@@ -645,8 +645,8 @@ fn attach_wsl_partition(session: &mut Session<LiveState>) -> TaskResult<String> 
     Ok(partition)
 }
 
-/// Private image used before the staged transaction is copied to the identified partition.
-fn recovery_image(session: &Session<LiveState>) -> PathBuf {
+/// Private backing image for fixture preparation and journal staging.
+fn fixture_image(session: &Session<LiveState>) -> PathBuf {
     session
         .directory()
         .join("recovery-image")
@@ -656,23 +656,28 @@ fn recovery_image(session: &Session<LiveState>) -> PathBuf {
 /// Releases session scratch after no Linux requester can still be using the image.
 /// # Errors
 /// Returns unresolved WSL ownership, unexpected scratch contents or file removal failure.
-fn remove_recovery_image(session: &Session<LiveState>) -> TaskResult<()> {
+fn remove_fixture_image(session: &Session<LiveState>) -> TaskResult<()> {
     if session.state().wsl != WslAttachment::Detached {
-        return Err(io::Error::other("recovery image remains owned by the WSL session").into());
+        return Err(io::Error::other("fixture image remains owned by the WSL session").into());
     }
-    let image = recovery_image(session);
+    let image = fixture_image(session);
     let directory = image
         .parent()
-        .ok_or_else(|| io::Error::other("recovery image has no parent"))?;
+        .ok_or_else(|| io::Error::other("fixture image has no parent"))?;
     match fs::symlink_metadata(directory) {
         // Reject junctions as well as symbolic links before opening the known child paths.
         Ok(metadata) if metadata.is_dir() && metadata.file_attributes() & 0x400 == 0 => {}
         Ok(_) => {
             return Err(
-                io::Error::other("recovery image directory is not session-owned storage").into(),
+                io::Error::other("fixture image directory is not session-owned storage").into(),
             );
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    match fs::remove_dir(image.with_extension("mount")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
     let probe = image.with_extension("probe");
@@ -702,51 +707,58 @@ fn format_storage(
     let partition = attach_wsl_partition(session)?;
     session.publish(Phase::Intent(Operation::Format))?;
     let helper = linux_path(helper)?;
-    match workload {
-        LiveWorkload::Assurance => {
-            let image = recovery_image(session);
-            let directory = image
-                .parent()
-                .ok_or_else(|| io::Error::other("recovery image has no parent"))?;
-            fs::create_dir(directory)?;
-            let length = scope(session)?.partition.length;
-            fs::File::create_new(&image)?.set_len(length)?;
-            let path = linux_path(&image)?;
-            format_filesystem(&path, &helper, workload)?;
-            eprintln!("live recovery fixture: stage the pending journal transaction");
-            stage_live_journal_recovery(&image)?;
-            wsl_words(&[
-                "--exec",
-                "dd",
-                &format!("if={path}"),
-                &format!("of={partition}"),
-                "bs=1M",
-                "conv=fsync,notrunc",
-                "status=none",
-            ])?;
-            let staged = wsl_words(&["--exec", "debugfs", "-R", "stats -h", &partition])?;
-            let features = superblock_features(&staged)?;
-            if !features.contains(&"has_journal") || !features.contains(&"needs_recovery") {
-                return Err(io::Error::other(
-                    "the disposable partition lacks the staged journal recovery marker",
-                )
-                .into());
-            }
-            println!(
-                "live recovery fixture: pending internal transaction transferred to the disposable partition"
-            );
+    let image = fixture_image(session);
+    let directory = image
+        .parent()
+        .ok_or_else(|| io::Error::other("fixture image has no parent"))?;
+    fs::create_dir(directory)?;
+    let mount = image.with_extension("mount");
+    fs::create_dir(&mount)?;
+    let length = scope(session)?.partition.length;
+    fs::File::create_new(&image)?.set_len(length)?;
+    let path = linux_path(&image)?;
+    let mount = linux_path(&mount)?;
+    format_filesystem(&path, &mount, &helper, workload)?;
+    if matches!(workload, LiveWorkload::Assurance) {
+        eprintln!("live recovery fixture: stage the pending journal transaction");
+        stage_live_journal_recovery(&image)?;
+    }
+    wsl_words(&[
+        "--exec",
+        "dd",
+        &format!("if={path}"),
+        &format!("of={partition}"),
+        "bs=1M",
+        "conv=fsync,notrunc",
+        "status=none",
+    ])?;
+    if matches!(workload, LiveWorkload::Assurance) {
+        let staged = wsl_words(&["--exec", "debugfs", "-R", "stats -h", &partition])?;
+        let features = superblock_features(&staged)?;
+        if !features.contains(&"has_journal") || !features.contains(&"needs_recovery") {
+            return Err(io::Error::other(
+                "the disposable partition lacks the staged journal recovery marker",
+            )
+            .into());
         }
-        LiveWorkload::RandomIo => format_filesystem(&partition, &helper, workload)?,
+        println!(
+            "live recovery fixture: pending internal transaction transferred to the disposable partition"
+        );
     }
     session.publish(Phase::Observed(Operation::Format))?;
     finish_wsl(session, wsl)?;
-    remove_recovery_image(session)
+    remove_fixture_image(session)
 }
 
 /// Prepares the clean home filesystem before any test-specific journal staging.
 /// # Errors
 /// Returns formatting, fixture construction or independent filesystem check failures.
-fn format_filesystem(target: &str, helper: &str, workload: LiveWorkload) -> TaskResult<()> {
+fn format_filesystem(
+    target: &str,
+    mount: &str,
+    helper: &str,
+    workload: LiveWorkload,
+) -> TaskResult<()> {
     wsl_words(&[
         "--exec",
         "mke2fs",
@@ -756,7 +768,7 @@ fn format_filesystem(target: &str, helper: &str, workload: LiveWorkload) -> Task
         "-b",
         "4096",
         "-O",
-        "metadata_csum,64bit",
+        "metadata_csum,64bit,dir_index",
         target,
     ])?;
     wsl_words(&["--exec", "debugfs", "-w", "-R", "mkdir /live-ci", target])?;
@@ -785,11 +797,55 @@ fn format_filesystem(target: &str, helper: &str, workload: LiveWorkload) -> Task
             io::Error::other("test directory lacks explicit POSIX write permission").into(),
         );
     }
-    wsl_words(&["--exec", helper, "live-directory", target])?;
+    // Loop-mount the scratch image so an interrupted population cannot keep the GPT partition busy.
+    wsl_words(&["--exec", "mount", "-t", "ext4", "-o", "loop", target, mount])?;
+    wsl_words(&["--exec", helper, "live-directory", mount])?;
+    wsl_words(&["--exec", "umount", mount])?;
     if matches!(workload, LiveWorkload::RandomIo) {
         wsl_words(&["--exec", helper, "live-random-files", target])?;
     }
     wsl_words(&["--exec", "e2fsck", "-fn", target])?;
+    let report = wsl_words(&["--exec", "debugfs", "-R", "stats -h", target])?;
+    require_clean_superblock(&report)?;
+    require_large_directory(target)
+}
+
+/// Checks the indexed directory and link counts from the unmounted image.
+/// # Errors
+/// Returns oracle errors, a missing directory index or unexpected link counts.
+fn require_large_directory(target: &str) -> TaskResult<()> {
+    const INDEX_FLAG: u32 = 0x1000;
+    let report = wsl_words(&[
+        "--exec",
+        "debugfs",
+        "-R",
+        "stat /live-ci/large-directory",
+        target,
+    ])?;
+    let flags = report
+        .split_once("Flags:")
+        .and_then(|(_, fields)| fields.split_whitespace().next())
+        .and_then(|value| value.strip_prefix("0x"))
+        .ok_or_else(|| io::Error::other("large directory stat lacks inode flags"))?;
+    if u32::from_str_radix(flags, 16)? & INDEX_FLAG == 0 {
+        return Err(io::Error::other("live directory lacks an on-disk HTree").into());
+    }
+    for name in ["large-target-0", "large-target-1"] {
+        let report = wsl_words(&[
+            "--exec",
+            "debugfs",
+            "-R",
+            &format!("stat /live-ci/{name}"),
+            target,
+        ])?;
+        let links = report
+            .lines()
+            .find_map(|line| line.strip_prefix("Links:"))
+            .and_then(|fields| fields.split_whitespace().next());
+        if links != Some("50001") {
+            return Err(io::Error::other(format!("unexpected link count for {name}")).into());
+        }
+    }
     Ok(())
 }
 
@@ -1592,7 +1648,7 @@ fn cleanup(root: &Path, session: &mut Session<LiveState>) -> TaskResult<()> {
         return Ok(());
     }
     finish_wsl(session, wsl)?;
-    remove_recovery_image(session)?;
+    remove_fixture_image(session)?;
     if let Some(disk) = storage::disk(&vhdx(session))? {
         if session
             .state()
@@ -1804,16 +1860,19 @@ mod tests {
                     },
                 )?;
                 session.publish(Phase::Intent(Operation::Format))?;
-                let image = recovery_image(&session);
+                let image = fixture_image(&session);
                 fs::create_dir(
                     image
                         .parent()
                         .ok_or_else(|| io::Error::other("missing image directory"))?,
                 )?;
+                let mount = image.with_extension("mount");
+                fs::create_dir(&mount)?;
                 fs::write(&image, b"staged recovery fixture")?;
                 fs::write(image.with_extension("probe"), b"probe")?;
-                assert!(remove_recovery_image(&session).is_err());
+                assert!(remove_fixture_image(&session).is_err());
                 assert!(image.exists());
+                assert!(mount.is_dir());
                 let mut effects = Vec::new();
                 assert!(
                     finish_wsl(&mut session, |arguments| {
@@ -1834,8 +1893,9 @@ mod tests {
                 assert_eq!(effects.last().and_then(Option::as_deref), Some(interrupted));
                 let mut recovered: Session<LiveState> = Session::load(&fixture, "sessions", &id)?;
                 assert_eq!(recovered.state().wsl, WslAttachment::Detaching);
-                assert!(remove_recovery_image(&recovered).is_err());
+                assert!(remove_fixture_image(&recovered).is_err());
                 assert!(image.exists());
+                assert!(mount.is_dir());
                 let mut shutdowns = 0;
                 finish_wsl(&mut recovered, |arguments| {
                     match arguments.first().and_then(|value| value.to_str()) {
@@ -1851,10 +1911,11 @@ mod tests {
                 let mut completed: Session<LiveState> = Session::load(&fixture, "sessions", &id)?;
                 assert_eq!(completed.state().wsl, WslAttachment::Detached);
                 assert_eq!(completed.phase(), Phase::Observed(Operation::ShutdownWsl));
-                remove_recovery_image(&completed)?;
+                remove_fixture_image(&completed)?;
                 assert!(!image.exists());
+                assert!(!mount.exists());
                 assert!(!image.with_extension("probe").exists());
-                remove_recovery_image(&completed)?;
+                remove_fixture_image(&completed)?;
                 finish_wsl(&mut completed, |_| {
                     Err(
                         io::Error::other("completed finalization repeated an external effect")

@@ -32,11 +32,11 @@ fn execute(arguments: Vec<String>) -> io::Result<()> {
         [command, image, names @ ..] if command == "encryption-namespace" && !names.is_empty() => {
             namespace(Path::new(image), names)
         }
-        [command, image] if command == "live-directory" => live(Path::new(image)),
+        [command, root] if command == "live-directory" => live_directory(Path::new(root)),
         [command, image] if command == "live-random-files" => random_files(Path::new(image)),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "ext4-fixture <populate-mounted ROOT COUNT NAME_BYTES|encryption-namespace IMAGE PATH...|live-directory IMAGE|live-random-files IMAGE>",
+            "ext4-fixture <populate-mounted ROOT COUNT NAME_BYTES|encryption-namespace IMAGE PATH...|live-directory MOUNT_ROOT|live-random-files IMAGE>",
         )),
     }
 }
@@ -238,38 +238,26 @@ fn namespace(image: &Path, names: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+/// Populates the live volume through the Linux filesystem so ext4 maintains the index and link counts.
+/// # Errors
+/// Returns creation or link errors. The caller discards the image after partial population.
+fn live_directory(root: &Path) -> io::Result<()> {
+    let root = root.join("live-ci");
+    let directory = root.join("large-directory");
+    fs::create_dir(&directory)?;
+    for (group, range) in [(0, 0..50_000), (1, 50_000..100_000)] {
+        let target = root.join(format!("large-target-{group}"));
+        File::create_new(&target)?;
+        for index in range {
+            fs::hard_link(&target, directory.join(format!("entry-{index:06}")))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// The workload has a fixed independently known namespace count and bounded inode link count.
-    /// # Errors
-    /// Returns request serialization or UTF-8 errors.
-    /// # Panics
-    /// Panics when the fixture does not describe all 100000 names.
-    #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture assertions intentionally fail the test; fallible preparation retains its diagnostics"
-    )]
-    fn live_namespace_contract() -> io::Result<()> {
-        let mut bytes = Vec::new();
-        live_commands(&mut bytes)?;
-        let text = String::from_utf8(bytes).map_err(io::Error::other)?;
-        assert_eq!(
-            text.lines().filter(|line| line.starts_with("ln ")).count(),
-            100000
-        );
-        assert_eq!(
-            text.lines()
-                .filter(|line| line.ends_with("links_count 50001"))
-                .count(),
-            2
-        );
-        assert!(text.contains("entry-000000"));
-        assert!(text.contains("entry-099999"));
-        Ok(())
-    }
-
     /// Mounted profiles preserve native generated names and independently requested padding.
     /// # Errors
     /// Returns filesystem or generated-directory cleanup failures.
