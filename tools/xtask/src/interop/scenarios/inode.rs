@@ -1,5 +1,13 @@
 //! Inode semantics observed through e2fsprogs and production mount/commit/recovery operations.
 
+use super::crash::{enumerate_effect_cuts, require_completed_effect_probe, require_stopped_effect};
+use super::debugfs::{
+    debugfs_free_space, debugfs_require_absent, debugfs_require_file, debugfs_require_xattr,
+    debugfs_require_xattr_absent, verify_internal_e2fsck_clean,
+};
+use super::htree::format_htree_image;
+use super::image::read_image_block;
+use super::mutation::{mutation_file_metadata, mutation_root_file, mutation_xattr_name};
 use super::*;
 
 /// Verifies accepted inode layouts, directory reference state and journaled data crash endpoints.

@@ -1,5 +1,14 @@
 //! Orphan recovery exercised through raw ext4 fixtures and independent e2fsprogs observations.
 
+use super::crash::{
+    effect_cut_stem, enumerate_effect_cuts, require_completed_effect_probe, require_stopped_effect,
+};
+use super::debugfs::{
+    debugfs_free_space, debugfs_request_output, debugfs_require_absent, debugfs_require_file,
+    verify_internal_e2fsck_clean,
+};
+use super::image::{copy_exact_bytes, read_image_block, write_image_block};
+use super::journal_image::jbd2_crc32c;
 use super::*;
 
 /// Independent tracker encoding used by the kernel RO differential cases.

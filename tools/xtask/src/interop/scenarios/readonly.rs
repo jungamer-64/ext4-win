@@ -1,5 +1,10 @@
 //! Observable RO recovery is compared with native kernel mounts of independent image copies.
 
+use super::image::read_image_block;
+use super::journal_fixtures::{
+    detach_loop_device, is_loop_device_path, journal_fixture_directory,
+    parse_journal_fixture_manifest,
+};
 use super::*;
 use ext4_core::{DeviceWriteAccess, MountAccess, ReadOnlyRecovery};
 
