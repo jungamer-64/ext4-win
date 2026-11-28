@@ -1,6 +1,6 @@
 //! One completion owner drains native caches and paging mutations before clearing recovery.
 
-use super::*;
+use super::{raw_volume::RawVolumeOperation, *};
 use crate::memory::DriverVec;
 use crate::state::{
     KernelDevice, KernelFileObject, PreparedVolumeClose, SealedVolumeClose, StreamCacheLease,

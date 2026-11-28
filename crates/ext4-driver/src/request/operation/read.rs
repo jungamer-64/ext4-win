@@ -1,0 +1,551 @@
+//! Read admission and epoch validation until a top-level read can complete.
+
+use super::*;
+
+/// Read-only request retaining handle authority through current committed read admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReadRequestKind {
+    /// Regular file data read.
+    Read,
+    /// File information query.
+    QueryInformation,
+    /// Extended-attribute query.
+    QueryEa,
+    /// Security descriptor query.
+    QuerySecurity,
+    /// Committed payload allocation query.
+    GetRetrievalPointers,
+    /// Committed volume allocation bitmap.
+    GetVolumeBitmap,
+    /// Reparse-point FSCTL query.
+    GetReparsePoint,
+    /// Committed directory comparison-state query.
+    QueryDirectoryCasefold,
+}
+
+/// Read request after data-stream authority has been fixed at actor admission.
+#[derive(Debug)]
+enum PreparedReadRequest {
+    /// Descriptor query pins one immutable UUID mapping before metadata reads can suspend.
+    Security(crate::identity::IdentitySnapshot),
+    /// Regular-file data read with handle or paging stream authority.
+    Data(crate::request::file_info::RegularFileDataAuthority),
+    /// Non-data read class whose existing handle/device authority remains sufficient.
+    Other(ReadRequestKind),
+}
+
+impl PreparedReadRequest {
+    /// Captures a paging stream lease before the operation may suspend or outlive CCB cleanup.
+    /// # Errors
+    ///
+    /// Returns a stream-identity or lease failure for paging data reads.
+    fn prepare(
+        kind: ReadRequestKind,
+        owned: &mut OwnedIrp,
+        access: &MountedVolumeAccess<'_>,
+    ) -> DriverResult<Self> {
+        if kind == ReadRequestKind::Read {
+            crate::request::file_info::prepare_regular_file_data_authority(owned.request(), access)
+                .map(Self::Data)
+        } else if kind == ReadRequestKind::QuerySecurity {
+            access.identity_snapshot().map(Self::Security)
+        } else {
+            Ok(Self::Other(kind))
+        }
+    }
+
+    /// Reports whether the operation owns cleanup-independent paging stream authority.
+    const fn is_paging(&self) -> bool {
+        matches!(self, Self::Data(authority) if authority.is_paging())
+    }
+}
+
+/// Explicit ownership phase of one top-level read operation.
+#[derive(Debug)]
+enum ReadOperationState {
+    /// A non-paging data read is ready to transfer its IRP to the stream oplock package.
+    CheckingOplock {
+        /// Unique top-level completion authority before FsRtl delegation.
+        owned: OwnedIrp,
+        /// Operation-owned storage transcript that has not observed an epoch.
+        read: EpochReadOperation,
+        /// Stream lease and normalized check flags.
+        check: OplockCheck,
+    },
+    /// FsRtl owns the data-read IRP during an oplock break wait.
+    OplockDelegated {
+        /// Operation-owned storage transcript retained without IRP completion authority.
+        read: EpochReadOperation,
+    },
+    /// The reactor restored the data-read IRP after FsRtl completion.
+    OplockReady {
+        /// Unique top-level completion authority returned by FsRtl.
+        owned: OwnedIrp,
+        /// Operation-owned storage transcript that has not observed an epoch.
+        read: EpochReadOperation,
+        /// Exact immediate or callback-published oplock status.
+        status: wdk_sys::NTSTATUS,
+    },
+    /// IRP and transcript are available for one concrete event.
+    Running {
+        /// Unique top-level completion authority.
+        owned: OwnedIrp,
+        /// Operation-owned storage transcript.
+        read: EpochReadOperation,
+    },
+    /// The cached-read worker owns the IRP; the actor retains only its publication range.
+    Cached {
+        /// Validated start for synchronous position publication.
+        start: ext4_core::FileOffset,
+        /// Maximum Cache Manager transfer selected before submission.
+        requested: usize,
+    },
+    /// Direct read waits for Cache Manager coherency before entering the ext4 read path.
+    Purging {
+        /// Unique top-level completion authority.
+        owned: OwnedIrp,
+        /// Immutable read transcript retained without being advanced.
+        read: EpochReadOperation,
+    },
+    /// Terminal completion consumed the IRP; only the box remains to be dropped.
+    Terminal,
+}
+
+/// One completion-driven read whose core transcript revalidates committed inode dependencies.
+#[derive(Debug)]
+struct ReadRequestOperation {
+    /// Concrete mounted lower devices.
+    devices: MountedStorageRoute,
+    /// Request semantics plus any paging stream lease captured at admission.
+    request: PreparedReadRequest,
+    /// Mutable CNG objects and work buffers owned across every read suspension.
+    crypto: CngOperation,
+    /// Explicit operation phase.
+    state: ReadOperationState,
+}
+
+impl ReadRequestOperation {
+    /// Captures the stream check required by a non-paging data read.
+    /// # Errors
+    ///
+    /// Returns a FILE_OBJECT identity or finite stream-lease failure before the oplock package is
+    /// invoked. Paging reads already own a cleanup-independent stream lease and do not break
+    /// handle oplocks.
+    fn prepare_oplock_check(
+        request: &PreparedReadRequest,
+        owned: &mut OwnedIrp,
+        access: &MountedVolumeAccess<'_>,
+    ) -> DriverResult<Option<OplockCheck>> {
+        match request {
+            PreparedReadRequest::Data(authority) if !authority.is_paging() => {
+                owned.request().with_active(|active| {
+                    let file_object = active.current_stack()?.file_object()?;
+                    access
+                        .acquire_oplock_stream_lease(file_object)
+                        .map(OplockCheck::ordinary)
+                        .map(Some)
+                })
+            }
+            PreparedReadRequest::Data(_)
+            | PreparedReadRequest::Other(_)
+            | PreparedReadRequest::Security(_) => Ok(None),
+        }
+    }
+
+    /// Allocates and initializes one read operation while preserving IRP ownership on failure.
+    /// # Errors
+    ///
+    /// Returns the still-owned IRP when mounted-state lookup, crypto acquisition, or
+    /// operation allocation fails.
+    fn try_new(
+        mut owned: OwnedIrp,
+        kind: ReadRequestKind,
+        access: &mut MountedVolumeAccess<'_>,
+    ) -> Result<Box<dyn CompletionOperation>, AdmitOperationError> {
+        let request = match PreparedReadRequest::prepare(kind, &mut owned, access) {
+            Ok(request) => request,
+            Err(error) => return Err(AdmitOperationError::new(error, owned)),
+        };
+        let oplock = match Self::prepare_oplock_check(&request, &mut owned, access) {
+            Ok(oplock) => oplock,
+            Err(error) => return Err(AdmitOperationError::new(error, owned)),
+        };
+        let paging = request.is_paging();
+        let trace = access.operational_trace();
+        let crypto = match access.new_crypto_operation() {
+            Ok(crypto) => crypto,
+            Err(error) => return Err(AdmitOperationError::new(error, owned)),
+        };
+        let read = EpochReadOperation::new(access.mounted_profile());
+        let devices = access.storage_route();
+        match memory::boxed_try_map(
+            (owned, crypto, request, oplock),
+            |(owned, crypto, request, oplock)| {
+                let state = match oplock {
+                    Some(check) => ReadOperationState::CheckingOplock { owned, read, check },
+                    None => ReadOperationState::Running { owned, read },
+                };
+                Self {
+                    devices,
+                    request,
+                    crypto,
+                    state,
+                }
+            },
+        ) {
+            Ok(operation) => {
+                if paging {
+                    trace.record(
+                        OperationalPath::PagingRead,
+                        STATUS_SUCCESS,
+                        OperationalOutcome::Selected,
+                    );
+                }
+                Ok(operation)
+            }
+            Err(error) => {
+                let (error, (owned, _crypto, _request, _oplock)) = error.into_parts();
+                Err(AdmitOperationError::new(error, owned))
+            }
+        }
+    }
+
+    /// Executes the driver read surface for one ephemeral committed pass.
+    /// # Errors
+    ///
+    /// Returns an error from request decoding, ext4 reads, output serialization, or control-plane
+    /// validation for the selected request kind.
+    fn execute_pass(
+        request: &PreparedReadRequest,
+        owned: &mut OwnedIrp,
+        access: &MountedVolumeAccess<'_>,
+        read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
+    ) -> DriverResult<IrpCompletion> {
+        match request {
+            PreparedReadRequest::Data(authority) => {
+                crate::request::file_info::read(owned.request(), read, authority)
+            }
+            PreparedReadRequest::Other(ReadRequestKind::QueryInformation) => {
+                crate::request::file_info::query(
+                    owned.request(),
+                    read,
+                    crate::state::VolumeSerialNumber::from_uuid(access.volume_identity().uuid()),
+                )
+            }
+            PreparedReadRequest::Other(ReadRequestKind::QueryEa) => {
+                crate::request::ea::query(owned.request(), read)
+            }
+            PreparedReadRequest::Security(mapping) => {
+                crate::request::security::query(owned.request(), read, &mapping.get().map)
+            }
+            PreparedReadRequest::Other(ReadRequestKind::GetRetrievalPointers) => {
+                let mut request = owned.request();
+                crate::request::file_system_control::authorize_path_handle(&mut request, access)?;
+                crate::request::retrieval::query(request, read, access.volume_geometry())
+            }
+            PreparedReadRequest::Other(ReadRequestKind::GetVolumeBitmap) => {
+                let mut request = owned.request();
+                request.with_active(|active| {
+                    let opened =
+                        crate::state::OpenedVolume::decode(active.current_stack()?.file_object()?)?;
+                    if !access.owns_volume(opened.volume()) {
+                        return Err(DriverError::InvalidDeviceRequest);
+                    }
+                    access.authorize_handle(opened.file_object())
+                })?;
+                crate::request::retrieval::volume_bitmap(request, read, access.volume_geometry())
+            }
+            PreparedReadRequest::Other(ReadRequestKind::QueryDirectoryCasefold) => {
+                let mut request = owned.request();
+                crate::request::file_system_control::authorize_path_handle(&mut request, access)?;
+                crate::request::fsctl::query_directory_casefold(request, read)
+            }
+            PreparedReadRequest::Other(ReadRequestKind::GetReparsePoint) => {
+                let mut request = owned.request();
+                crate::request::file_system_control::authorize_path_handle(&mut request, access)?;
+                crate::request::reparse::get_reparse_point(request, read)
+            }
+            PreparedReadRequest::Other(ReadRequestKind::Read | ReadRequestKind::QuerySecurity) => {
+                crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
+                    .bugcheck()
+            }
+        }
+    }
+
+    /// Completes and consumes one terminal top-level IRP.
+    fn complete(owned: OwnedIrp, result: DriverResult<IrpCompletion>) -> OperationTransition {
+        OperationTransition::Complete(owned.prepare_result(result))
+    }
+
+    /// Discards stale observations while retaining the same handle or paging-stream authority.
+    /// No file position has been published, and committed versions stay stable for this actor turn.
+    fn restart_current_read(
+        &mut self,
+        owned: OwnedIrp,
+        access: &mut MountedVolumeAccess<'_>,
+    ) -> CompletionEvent {
+        self.state = ReadOperationState::Running {
+            owned,
+            read: EpochReadOperation::new(access.mounted_profile()),
+        };
+        CompletionEvent::Core(OperationEvent::Admitted)
+    }
+}
+
+impl OplockContinuation for ReadRequestOperation {
+    fn resume_after_oplock(
+        mut self: Box<Self>,
+        owned: OwnedIrp,
+        status: wdk_sys::NTSTATUS,
+    ) -> Box<dyn CompletionOperation> {
+        let state = core::mem::replace(&mut self.state, ReadOperationState::Terminal);
+        let ReadOperationState::OplockDelegated { read } = state else {
+            crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
+                .bugcheck();
+        };
+        self.state = ReadOperationState::OplockReady {
+            owned,
+            read,
+            status,
+        };
+        self
+    }
+}
+
+impl MountedVolumeOperation for ReadRequestOperation {
+    fn advance_mounted(
+        mut self: Box<Self>,
+        mut event: CompletionEvent,
+        access: &mut MountedVolumeAccess<'_>,
+    ) -> OperationTransition {
+        loop {
+            let state = core::mem::replace(&mut self.state, ReadOperationState::Terminal);
+            let (mut owned, read, core_event, cache_prepared) = match (state, event) {
+                (ReadOperationState::CheckingOplock { owned, read, check }, event) => {
+                    return match event.into_core() {
+                        OperationEvent::Admitted => {
+                            self.state = ReadOperationState::OplockDelegated { read };
+                            OperationTransition::CheckOplock {
+                                check,
+                                owned,
+                                suspended: self,
+                            }
+                        }
+                        OperationEvent::CancelRequested => {
+                            Self::complete(owned, Err(DriverError::from(Error::OperationCancelled)))
+                        }
+                        OperationEvent::TimerElapsed
+                        | OperationEvent::StorageCompleted(_)
+                        | OperationEvent::DeviceWriteAccessCompleted(_)
+                        | OperationEvent::DeviceLengthCompleted(_)
+                        | OperationEvent::IntentGranted(_)
+                        | OperationEvent::CommitGranted(_)
+                        | OperationEvent::VisibilityGranted(_)
+                        | OperationEvent::CheckpointGranted(_) => {
+                            Self::complete(owned, Err(DriverError::InternalInvariantViolation))
+                        }
+                    };
+                }
+                (ReadOperationState::OplockReady { owned, read, status }, event) => match event.into_core() {
+                        OperationEvent::Admitted if status >= STATUS_SUCCESS => {
+                            (owned, read, OperationEvent::Admitted, false)
+                        }
+                        OperationEvent::Admitted => {
+                            return Self::complete(owned, Err(DriverError::OplockFailure(status)));
+                        }
+                        OperationEvent::CancelRequested => {
+                            return Self::complete(owned, Err(Error::OperationCancelled.into()));
+                        }
+                        OperationEvent::TimerElapsed
+                        | OperationEvent::StorageCompleted(_)
+                        | OperationEvent::DeviceWriteAccessCompleted(_)
+                        | OperationEvent::DeviceLengthCompleted(_)
+                        | OperationEvent::IntentGranted(_)
+                        | OperationEvent::CommitGranted(_)
+                        | OperationEvent::VisibilityGranted(_)
+                        | OperationEvent::CheckpointGranted(_) => {
+                            return Self::complete(owned, Err(DriverError::InternalInvariantViolation));
+                        }
+                },
+                (
+                    ReadOperationState::Cached { start, requested },
+                    CompletionEvent::PassiveCompleted(PassiveWorkCompletion::Read {
+                        mut owned,
+                        result,
+                    }),
+                ) => {
+                    if result == Err(DriverError::CacheManagerFailure(STATUS_RETRY)) {
+                        event = self.restart_current_read(owned, access);
+                        continue;
+                    }
+                    let result = crate::request::file_info::finish_cached_read(
+                        owned.request(),
+                        start,
+                        requested,
+                        result,
+                    );
+                    return Self::complete(owned, result);
+                }
+                (
+                    ReadOperationState::Purging { owned, read },
+                    CompletionEvent::PassiveCompleted(PassiveWorkCompletion::Purge(result)),
+                ) => match result {
+                    Ok(()) => (owned, read, OperationEvent::Admitted, true),
+                    Err(DriverError::CacheManagerFailure(STATUS_RETRY)) => {
+                        event = self.restart_current_read(owned, access);
+                        continue;
+                    }
+                    Err(error) => {
+                        record_cache_coherency_failure(error, access);
+                        return Self::complete(owned, Err(error));
+                    }
+                },
+                (ReadOperationState::Running { owned, read }, event) => {
+                    (owned, read, event.into_core(), false)
+                }
+                _ => {
+                    crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
+                        .bugcheck()
+                }
+            };
+            if !cache_prepared
+                && matches!(core_event, OperationEvent::Admitted)
+                && matches!(self.request, PreparedReadRequest::Data(_))
+            {
+                let PreparedReadRequest::Data(authority) = &self.request else {
+                    crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
+                    .bugcheck()
+                };
+                let plan = match crate::request::file_info::prepare_read_cache_plan(
+                    owned.request(),
+                    authority,
+                    access,
+                ) {
+                    Ok(plan) => plan,
+                    Err(error) => return Self::complete(owned, Err(error)),
+                };
+                match plan {
+                    crate::request::file_info::ReadCachePlan::Cached {
+                        file_object,
+                        offset,
+                        start,
+                        requested,
+                    } => {
+                        self.state = ReadOperationState::Cached { start, requested };
+                        return OperationTransition::SubmitPassiveWork {
+                            work: crate::irp::PassiveWork::Read {
+                                file_object,
+                                owned,
+                                offset,
+                                length: requested,
+                            },
+                            suspended: self,
+                        };
+                    }
+                    crate::request::file_info::ReadCachePlan::PurgeBeforeDirect(work) => {
+                        self.state = ReadOperationState::Purging { owned, read };
+                        return OperationTransition::SubmitPassiveWork {
+                            work,
+                            suspended: self,
+                        };
+                    }
+                    crate::request::file_info::ReadCachePlan::Direct => {}
+                }
+            }
+            let request = &self.request;
+            let transition = access.with_metadata_cache(|cache, access| {
+                read.run(
+                    core_event,
+                    match access.committed_read(cache) {
+                        Ok(context) => context,
+                        Err(error) => return ReadTransition::Complete(Ok(Err(error))),
+                    },
+                    &mut self.crypto,
+                    |pass| match Self::execute_pass(request, &mut owned, access, pass) {
+                        Err(DriverError::Core(Error::OperationSuspended)) => {
+                            Err(Error::OperationSuspended)
+                        }
+                        result => Ok(result),
+                    },
+                )
+            });
+            return match transition {
+                ReadTransition::SubmitLower { request, suspended } => {
+                    self.state = ReadOperationState::Running {
+                        owned,
+                        read: suspended,
+                    };
+                    OperationTransition::SubmitLower {
+                        devices: self.devices,
+                        request,
+                        suspended: self,
+                    }
+                }
+                ReadTransition::Complete(Ok(result)) => {
+                    if self.request.is_paging() {
+                        access
+                            .operational_trace()
+                            .record_result(OperationalPath::PagingRead, &result);
+                    }
+                    Self::complete(owned, result)
+                }
+                ReadTransition::Complete(Err(error)) => {
+                    if error == Error::ReadConflict {
+                        event = self.restart_current_read(owned, access);
+                        continue;
+                    }
+                    let result = Err(DriverError::from(error));
+                    if self.request.is_paging() {
+                        access
+                            .operational_trace()
+                            .record_result::<IrpCompletion>(OperationalPath::PagingRead, &result);
+                    }
+                    Self::complete(owned, result)
+                }
+            };
+        }
+    }
+
+    fn record_mounted_storage_failure(
+        &mut self,
+        failure: StorageFailureClass,
+        access: &mut MountedVolumeAccess<'_>,
+    ) {
+        if matches!(
+            failure,
+            StorageFailureClass::DurabilityUnknown { .. } | StorageFailureClass::ReadUnreliable
+        ) {
+            match failure {
+                StorageFailureClass::ReadUnreliable => {
+                    access.record_read_unreliable();
+                }
+                StorageFailureClass::DurabilityUnknown { .. } => {
+                    access.record_durability_unknown();
+                }
+                StorageFailureClass::Terminal => {}
+            }
+        }
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "the read operation moves only through the reactor while its VCB and owned buffers stay retained"
+)]
+// SAFETY: The VCB remains stable until reactor drain, and the unique IRP moves only
+// between this box and completion envelopes.
+unsafe impl Send for ReadRequestOperation {}
+
+impl_mounted_operation_adapter!(ReadRequestOperation);
+
+/// Allocates one concrete read operation.
+/// # Errors
+///
+/// Returns the still-owned IRP when read admission or operation allocation fails.
+pub(crate) fn read(
+    owned: OwnedIrp,
+    kind: ReadRequestKind,
+    access: &mut MountedVolumeAccess<'_>,
+) -> Result<Box<dyn CompletionOperation>, AdmitOperationError> {
+    ReadRequestOperation::try_new(owned, kind, access)
+}

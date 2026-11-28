@@ -1,7 +1,7 @@
 //! Handle finalization precedes optional journaled allocation release and namespace deletion. Storage removal or
 //! journal failure cannot suppress share, lock, notification, or private-cache-map release.
 
-use super::*;
+use super::{mutation::MutationRequestOperation, *};
 use crate::irp::reactor::CLEANUP_HANDLE_BARRIER;
 
 /// Sole resource-release ownership phase of one CLEANUP IRP.

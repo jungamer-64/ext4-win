@@ -72,7 +72,9 @@ impl OperationStackPhase {
                 _ => None,
             };
         }
-        match display.strip_prefix("<ext4win::request::operation::MutationRequestOperation>::")? {
+        match display
+            .strip_prefix("<ext4win::request::operation::mutation::MutationRequestOperation>::")?
+        {
             "advance_event" => Some(Self::Event),
             "advance_resolution" | "resolve_event" => Some(Self::Resolve),
             "reserve_mutation" => Some(Self::Reserve),
@@ -110,10 +112,10 @@ impl OperationStackPhase {
 const ACTIVE_CANCEL_CALLBACK: &str = "ext4win::irp::cancel::active_irp_cancelled";
 
 /// Required per-operation retry and observation timer callback.
-const OPERATION_TIMER_CALLBACK: &str = "ext4win::irp::reactor::operation_timer_dpc";
+const OPERATION_TIMER_CALLBACK: &str = "ext4win::irp::reactor::timers::operation_timer_dpc";
 
 /// Required delayed-close and ownership timer callback.
-const ACTOR_TIMER_CALLBACK: &str = "ext4win::irp::reactor::actor_timer_dpc";
+const ACTOR_TIMER_CALLBACK: &str = "ext4win::irp::reactor::timers::actor_timer_dpc";
 
 /// Prefix retained in both the audited LLVM IR and linked PE image.
 const ARTIFACT_ID_MARKER: &str = "EXT4WIN_ARTIFACT_ID=";
@@ -1676,7 +1678,7 @@ impl IrModule {
                     Some(
                         "ext4_core::volume::mount::MountOperation"
                             | "ext4win::request::operation::directory::DirectoryRequestOperation"
-                            | "ext4win::request::operation::ReadRequestOperation"
+                            | "ext4win::request::operation::read::ReadRequestOperation"
                             | "ext4win::request::operation::mdl::MdlOperation"
                     )
                 )
@@ -2723,9 +2725,9 @@ mod tests {
              define internal i32 @complete(ptr %device, ptr %irp, ptr %context) {{\n  {completion_return}\n}}\n\
              ; ext4win::irp::cancel::active_irp_cancelled\n\
              define internal void @active_cancel(ptr %device, ptr %irp) {{\n  ret void\n}}\n\
-             ; ext4win::irp::reactor::operation_timer_dpc\n\
+             ; ext4win::irp::reactor::timers::operation_timer_dpc\n\
              define internal void @operation_timer(ptr %dpc, ptr %context, ptr %arg1, ptr %arg2) {{\n  ret void\n}}\n\
-             ; ext4win::irp::reactor::actor_timer_dpc\n\
+             ; ext4win::irp::reactor::timers::actor_timer_dpc\n\
              define internal void @actor_timer(ptr %dpc, ptr %context, ptr %arg1, ptr %arg2) {{\n  ret void\n}}\n\
              ; <ext4win::state::volume::MountedVolumeAccess>::publish_durable\n\
              define internal void @publish() {{\n{publish_body}\n  ret void\n}}\n\
@@ -3105,7 +3107,7 @@ mod tests {
                 "define internal void @phase() {\n  call void @operation()\n  ret void\n}\n",
             ),
             (
-                "<ext4win::request::operation::ReadRequestOperation as ext4win::irp::reactor::MountedVolumeOperation>::advance_mounted",
+                "<ext4win::request::operation::read::ReadRequestOperation as ext4win::irp::reactor::MountedVolumeOperation>::advance_mounted",
                 "phase",
                 "define internal void @phase() {\n  call void @operation()\n  ret void\n}\n",
             ),
@@ -3115,7 +3117,7 @@ mod tests {
                 "",
             ),
             (
-                "<ext4win::request::operation::MutationRequestOperation>::prepare_commit",
+                "<ext4win::request::operation::mutation::MutationRequestOperation>::prepare_commit",
                 "alias",
                 "@alias = internal alias void (), ptr @phase\n\
                  define internal void @phase() {\n  call void @operation()\n  ret void\n}\n",
@@ -3152,7 +3154,7 @@ mod tests {
     fn operation_stack_accepts_iteration_and_library_recursion() -> Result<(), GateError> {
         let module = IrModule::parse(
             "define void @DriverEntry() {\n  call void @operation()\n  ret void\n}\n\
-             ; <ext4win::request::operation::MutationRequestOperation>::reserve_mutation\n\
+             ; <ext4win::request::operation::mutation::MutationRequestOperation>::reserve_mutation\n\
              define internal void @operation() {\n  br label %step\n\
              step:\n  call void @library()\n  br i1 true, label %step, label %done\n\
              done:\n  ret void\n}\n\
@@ -3173,8 +3175,8 @@ mod tests {
     fn preparation_returns_to_its_executor() -> Result<(), GateError> {
         for (dispatch, prepare) in [
             (
-                "<ext4win::request::operation::MutationRequestOperation>::advance_event",
-                "<ext4win::request::operation::MutationRequestOperation>::prepare_commit",
+                "<ext4win::request::operation::mutation::MutationRequestOperation>::advance_event",
+                "<ext4win::request::operation::mutation::MutationRequestOperation>::prepare_commit",
             ),
             (
                 "<ext4_core::volume::mount::MountOperation>::drive_step",
@@ -3738,10 +3740,13 @@ define void @DriverEntry() {
         LinkMap::parse(&map)?;
         for (display, symbol) in [
             (
-                "ext4win::irp::reactor::operation_timer_dpc",
+                "ext4win::irp::reactor::timers::operation_timer_dpc",
                 "operation_timer",
             ),
-            ("ext4win::irp::reactor::actor_timer_dpc", "actor_timer"),
+            (
+                "ext4win::irp::reactor::timers::actor_timer_dpc",
+                "actor_timer",
+            ),
         ] {
             let missing = fixture.replace(display, "fixture::unrelated_callback");
             let report = IrModule::parse(&missing)?.analyze_release()?;

@@ -1,0 +1,788 @@
+//! Cancel-safe pending queues, terminal reservations and scheduler admission.
+
+use super::*;
+
+/// Selector borrowed only during a locked pending-queue traversal.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum PendingIrpSelection {
+    /// Cleanup may cancel only eligible ordinary requests on its FILE_OBJECT.
+    Cleanup(KernelFileObject),
+    /// Admit work only from the class whose execution and notification reserves are available.
+    Execution(ExecutionClass),
+}
+impl PendingIrpSelection {
+    /// Selects ordinary requests that Cleanup owns cancellation authority over.
+    pub(super) const fn cleanup(file_object: KernelFileObject) -> Self {
+        Self::Cleanup(file_object)
+    }
+}
+
+/// Pending-queue admission rolled back on drop unless transferred to queue-owned bookkeeping.
+#[derive(Debug)]
+struct OperationReservation<'counter> {
+    /// Counter retained by its borrow until rollback or queue publication.
+    pending: &'counter AtomicUsize,
+}
+
+impl<'counter> OperationReservation<'counter> {
+    /// Reserves one request in this independent pending queue budget.
+    /// # Errors
+    ///
+    /// Returns [`DriverError::DeviceBusy`] when this finite pending queue budget is exhausted.
+    pub(super) fn acquire(pending: &'counter AtomicUsize) -> DriverResult<Self> {
+        pending
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current
+                    .checked_add(1)
+                    .filter(|next| *next <= MAX_OPERATIONS)
+            })
+            .map_err(|_| DriverError::DeviceBusy)?;
+        Ok(Self { pending })
+    }
+
+    /// Moves this reservation into queue-owned context bookkeeping.
+    fn publish(self) {
+        core::mem::forget(self);
+    }
+}
+
+impl Drop for OperationReservation<'_> {
+    fn drop(&mut self) {
+        release_operation_reservation(self.pending);
+    }
+}
+
+/// Releases one operation capacity unit.
+pub(super) fn release_operation_reservation(admitted: &AtomicUsize) {
+    if admitted.fetch_sub(1, Ordering::AcqRel) == 0 {
+        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+    }
+}
+
+/// CSQ insertion callback.
+/// # Safety
+///
+/// `csq` must be the first field of a live reactor and `irp` an unlinked pending IRP.
+#[cfg(not(test))]
+#[expect(
+    unsafe_code,
+    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+)]
+pub(super) unsafe extern "C" fn csq_insert_irp(csq: PIO_CSQ, irp: PIRP) {
+    let Some(reactor) = (unsafe {
+        // SAFETY: Native initialization binds this callback to the first-field CSQ.
+        reactor_from_csq(csq)
+    }) else {
+        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+    };
+    unsafe {
+        // SAFETY: The CSQ calls insertion with its lock held and an unlinked live IRP.
+        reactor.insert_irp(irp);
+    }
+}
+
+/// CSQ removal callback.
+/// # Safety
+///
+/// `irp` must currently be linked in this reactor's pending list under the CSQ lock.
+#[cfg(not(test))]
+#[expect(
+    unsafe_code,
+    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+)]
+pub(super) unsafe extern "C" fn csq_remove_irp(csq: PIO_CSQ, irp: PIRP) {
+    let Some(reactor) = (unsafe {
+        // SAFETY: Native initialization binds this callback to the first-field CSQ.
+        reactor_from_csq(csq)
+    }) else {
+        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+    };
+    unsafe {
+        // SAFETY: The CSQ calls removal with its lock held and this IRP still linked.
+        reactor.remove_irp(irp);
+    }
+}
+
+/// CSQ FIFO peek callback.
+/// # Safety
+///
+/// A non-null `irp` must be linked in this queue and `context` is an optional FILE_OBJECT key.
+#[cfg(not(test))]
+#[expect(
+    unsafe_code,
+    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+)]
+pub(super) unsafe extern "C" fn csq_peek_next_irp(csq: PIO_CSQ, irp: PIRP, context: PVOID) -> PIRP {
+    let Some(reactor) = (unsafe {
+        // SAFETY: Native initialization binds this callback to the first-field CSQ.
+        reactor_from_csq(csq)
+    }) else {
+        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+    };
+    unsafe {
+        // SAFETY: The CSQ holds the queue lock and validates the optional starting IRP.
+        reactor.peek_next_irp(irp, context)
+    }
+}
+
+/// CSQ spin-lock acquisition callback.
+/// # Safety
+///
+/// `irql` must point to writable saved-IRQL storage supplied by the I/O Manager.
+#[cfg(not(test))]
+#[expect(
+    unsafe_code,
+    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+)]
+pub(super) unsafe extern "C" fn csq_acquire_lock(csq: PIO_CSQ, irql: wdk_sys::PKIRQL) {
+    let Some(reactor) = (unsafe {
+        // SAFETY: Native initialization binds this callback to the first-field CSQ.
+        reactor_from_csq(csq)
+    }) else {
+        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+    };
+    let Some(irql) = (unsafe {
+        // SAFETY: The CSQ framework supplies writable storage for this callback.
+        irql.as_mut()
+    }) else {
+        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+    };
+    *irql = unsafe {
+        // SAFETY: Stable reactor-owned lock.
+        ffi::KeAcquireSpinLockRaiseToDpc(reactor.lock.get())
+    };
+}
+
+/// CSQ spin-lock release callback.
+/// # Safety
+///
+/// `irql` must be the value returned by the matching acquisition callback.
+#[cfg(not(test))]
+#[expect(
+    unsafe_code,
+    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+)]
+pub(super) unsafe extern "C" fn csq_release_lock(csq: PIO_CSQ, irql: wdk_sys::KIRQL) {
+    let Some(reactor) = (unsafe {
+        // SAFETY: Native initialization binds this callback to the first-field CSQ.
+        reactor_from_csq(csq)
+    }) else {
+        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+    };
+    unsafe {
+        // SAFETY: Releases the matching CSQ acquisition.
+        ffi::KeReleaseSpinLock(reactor.lock.get(), irql);
+    }
+}
+
+/// CSQ cancellation callback owning terminal completion of one never-started IRP.
+/// # Safety
+///
+/// The CSQ framework must have atomically removed `irp` before invoking this callback.
+#[cfg(not(test))]
+#[expect(
+    unsafe_code,
+    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+)]
+pub(super) unsafe extern "C" fn csq_complete_canceled_irp(csq: PIO_CSQ, irp: PIRP) {
+    let Some(reactor) = (unsafe {
+        // SAFETY: Native initialization binds this callback to the first-field CSQ.
+        reactor_from_csq(csq)
+    }) else {
+        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+    };
+    let owned = unsafe {
+        // SAFETY: The CSQ removed this live IRP exclusively before invoking cancellation.
+        OwnedIrp::from_queued_raw(
+            reactor.device,
+            irp,
+            #[cfg(not(test))]
+            crate::irp::notification::IrpNotification::Dispatch,
+        )
+    };
+    release_operation_reservation(reactor.pending_budget(owned.execution_class()));
+    let _status = owned.prepare_cancelled().notify();
+}
+
+/// Recovers a reactor from its first-field CSQ pointer.
+/// # Safety
+///
+/// `csq` must identify a live reactor initialized by `CompletionReactor::initialize_at`.
+#[cfg(not(test))]
+#[expect(
+    unsafe_code,
+    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+)]
+unsafe fn reactor_from_csq<'reactor>(csq: PIO_CSQ) -> Option<&'reactor CompletionReactor> {
+    let reactor = NonNull::new(csq.cast::<CompletionReactor>())?;
+    Some(unsafe {
+        // SAFETY: `repr(C)` first-field layout makes both addresses identical.
+        reactor.as_ref()
+    })
+}
+
+/// Initializes one intrusive list head.
+/// # Safety
+///
+/// `head` must point to exclusive writable storage that remains live for the list lifetime.
+#[expect(
+    unsafe_code,
+    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+)]
+pub(super) unsafe fn initialize_list_head(head: PLIST_ENTRY) {
+    unsafe {
+        // SAFETY: Caller supplies writable stable storage; retaining the raw pointer keeps
+        // both self-links usable by later list operations without a whole-node reborrow.
+        (*head).Flink = head;
+    };
+    unsafe {
+        // SAFETY: The same exclusive storage owns the backward self-link.
+        (*head).Blink = head;
+    }
+}
+
+/// Returns whether one initialized intrusive list is empty.
+/// # Safety
+///
+/// `head` must identify a live initialized list protected against concurrent mutation.
+#[expect(
+    unsafe_code,
+    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+)]
+pub(super) unsafe fn list_is_empty(head: PLIST_ENTRY) -> bool {
+    unsafe {
+        // SAFETY: Caller retains the initialized head for this single pointer observation.
+        (*head).Flink == head
+    }
+}
+
+/// Removes and returns the head entry of a nonempty intrusive list.
+/// # Safety
+///
+/// `head` must identify a live initialized list whose owning lock is held by the caller.
+#[expect(
+    unsafe_code,
+    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+)]
+pub(super) unsafe fn remove_head_list(head: PLIST_ENTRY) -> Option<NonNull<LIST_ENTRY>> {
+    let entry = unsafe {
+        // SAFETY: Caller holds the list's owning lock.
+        (*head).Flink
+    };
+    if entry == head {
+        return None;
+    }
+    unsafe {
+        // SAFETY: `entry` is the first linked node under the caller-held list lock.
+        remove_entry_list(entry);
+    }
+    NonNull::new(entry)
+}
+
+/// Inserts an unlinked entry at one intrusive list tail.
+/// # Safety
+///
+/// The caller must hold the list lock; both pointers must be live and `entry` must be unlinked.
+#[expect(
+    unsafe_code,
+    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+)]
+pub(super) unsafe fn insert_tail_list(head: PLIST_ENTRY, entry: PLIST_ENTRY) {
+    let previous = unsafe {
+        // SAFETY: The caller holds the initialized list's lock. Its tail may be the head itself.
+        (*head).Blink
+    };
+    unsafe {
+        // SAFETY: The caller exclusively supplies this unlinked node, distinct from the head.
+        (*entry).Flink = head;
+    };
+    unsafe {
+        // SAFETY: The same unlinked node owns its backward link.
+        (*entry).Blink = previous;
+    }
+    unsafe {
+        // SAFETY: Previous is the live tail of the same initialized list.
+        (*previous).Flink = entry;
+    }
+    unsafe {
+        // SAFETY: The locked head remains writable even when `previous` aliases it.
+        (*head).Blink = entry;
+    }
+}
+
+/// Removes one entry from its initialized intrusive list.
+/// # Safety
+///
+/// The caller must hold the list lock and `entry` must be a live linked member.
+#[expect(
+    unsafe_code,
+    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+)]
+unsafe fn remove_entry_list(entry: PLIST_ENTRY) {
+    let previous = unsafe {
+        // SAFETY: Entry remains linked under its owning lock; no node reference invalidates links.
+        (*entry).Blink
+    };
+    let next = unsafe {
+        // SAFETY: The same locked entry retains its initialized forward link.
+        (*entry).Flink
+    };
+    unsafe {
+        // SAFETY: Previous remains live in the same locked list.
+        (*previous).Flink = next;
+    }
+    unsafe {
+        // SAFETY: Next remains live in the same locked list.
+        (*next).Blink = previous;
+    }
+    unsafe {
+        // SAFETY: Removal now uniquely owns the detached entry for self-link initialization.
+        initialize_list_head(entry);
+    }
+}
+
+/// Embedded pending-list entry for one top-level IRP.
+/// # Safety
+///
+/// A non-null `irp` must be live and exclusively retained by the CSQ operation.
+#[expect(
+    unsafe_code,
+    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+)]
+pub(super) unsafe fn irp_list_entry(irp: PIRP) -> Option<PLIST_ENTRY> {
+    let irp = NonNull::new(irp)?;
+    let entry = unsafe {
+        // SAFETY: CSQ ownership retains this IRP allocation and its in-bounds list entry. The
+        // projection creates no reference to fields independently accessed by cancellation.
+        irp.byte_add(IRP_LIST_ENTRY_OFFSET)
+    };
+    Some(entry.cast().as_ptr())
+}
+
+/// Byte offset of `IRP.Tail.Overlay.ListEntry`.
+const IRP_LIST_ENTRY_OFFSET: usize = core::mem::offset_of!(wdk_sys::IRP, Tail)
+    + core::mem::offset_of!(wdk_sys::_IRP__bindgen_ty_4__bindgen_ty_1, __bindgen_anon_2)
+    + core::mem::offset_of!(
+        wdk_sys::_IRP__bindgen_ty_4__bindgen_ty_1__bindgen_ty_2,
+        ListEntry
+    );
+
+/// Recovers an IRP from its embedded pending-list entry.
+/// # Safety
+///
+/// `entry` must be the embedded list node of a live WDK IRP.
+#[expect(
+    unsafe_code,
+    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+)]
+pub(super) unsafe fn irp_from_list_entry(entry: PLIST_ENTRY) -> PIRP {
+    entry
+        .cast::<u8>()
+        .wrapping_sub(IRP_LIST_ENTRY_OFFSET)
+        .cast::<wdk_sys::IRP>()
+}
+
+/// Tests one queued IRP against the synchronous selector under the CSQ lock.
+/// # Safety
+///
+/// `irp` must be a live queued IRP whose context cannot change while the queue lock is held.
+#[expect(
+    unsafe_code,
+    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+)]
+unsafe fn queued_irp_matches_context(irp: PIRP, context: PVOID) -> bool {
+    let Some(irp) = (unsafe {
+        // SAFETY: The caller retains the live queued IRP for this context observation.
+        KernelIrp::from_raw(irp)
+    }) else {
+        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+    };
+    if context.is_null() {
+        return unsafe {
+            // SAFETY: Queue membership retains the published context throughout this comparison.
+            irp.published_queue_context_matches(core::ptr::null_mut(), false, None)
+        };
+    }
+    let selection = unsafe {
+        // SAFETY: `remove_next_irp` lends this exact selector for the synchronous CSQ traversal.
+        &*context.cast::<PendingIrpSelection>()
+    };
+    match selection {
+        PendingIrpSelection::Cleanup(file_object) => unsafe {
+            // SAFETY: The queue lock retains the captured request throughout this comparison.
+            irp.published_queue_context_matches(file_object.as_ptr().cast(), true, None)
+        },
+        PendingIrpSelection::Execution(class) => unsafe {
+            // SAFETY: The queue lock retains the captured execution class throughout selection.
+            irp.published_queue_context_matches(core::ptr::null_mut(), false, Some(*class))
+        },
+    }
+}
+
+impl CompletionReactor {
+    /// Returns the embedded CSQ address.
+    #[cfg(not(test))]
+    pub(super) fn csq_ptr(&self) -> PIO_CSQ {
+        core::ptr::addr_of!(self.csq).cast_mut()
+    }
+
+    /// Captures a request under the device owner's dispatch lease and emits its admission event.
+    pub(crate) fn receive(&self, received: ReceivedIrp, major: DispatchMajor) -> NTSTATUS {
+        if self.state() != ReactorState::Running {
+            return received.complete_result(Err(DriverError::InvalidDeviceRequest));
+        }
+        let pending = match PendingIrp::capture(received, major) {
+            Ok(pending) => pending,
+            Err(status) => return status,
+        };
+        let class = pending.execution_class();
+        let reservation = if class == ExecutionClass::Finalization {
+            None
+        } else {
+            match OperationReservation::acquire(self.pending_budget(class)) {
+                Ok(reservation) => Some(reservation),
+                Err(error) => return pending.reject(error),
+            }
+        };
+        let status = pending.dispatch_status();
+        self.enqueue(pending, reservation, class);
+        status
+    }
+
+    /// Removes and completes every queued ordinary request for one FILE_OBJECT.
+    #[expect(
+        unsafe_code,
+        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    )]
+    pub(super) fn cancel_pending_ordinary(&self, file_object: KernelFileObject) {
+        let selection = PendingIrpSelection::cleanup(file_object);
+        loop {
+            let irp = self.remove_next_irp(Some(&selection));
+            if irp.is_null() {
+                return;
+            }
+            let owned = unsafe {
+                // SAFETY: CSQ removal returned this live IRP with exclusive queue ownership.
+                OwnedIrp::from_queued_raw(
+                    self.device,
+                    irp,
+                    #[cfg(not(test))]
+                    crate::irp::notification::IrpNotification::Deferred(NonNull::from(self)),
+                )
+            };
+            release_operation_reservation(self.pending_budget(owned.execution_class()));
+            let _status = owned.prepare_cancelled().notify();
+        }
+    }
+
+    /// Publishes a pending IRP to the CSQ, then wakes the reactor for its admission event.
+    #[expect(
+        unsafe_code,
+        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    )]
+    fn enqueue(
+        &self,
+        pending: PendingIrp,
+        reservation: Option<OperationReservation<'_>>,
+        class: ExecutionClass,
+    ) {
+        let irp = pending.publish();
+        if let Some(reservation) = reservation {
+            reservation.publish();
+        }
+        if class == ExecutionClass::Finalization {
+            self.terminal_pending.fetch_add(1, Ordering::AcqRel);
+            #[cfg(not(test))]
+            let old_irql = unsafe {
+                // SAFETY: The initialized reactor lock protects the terminal FIFO.
+                ffi::KeAcquireSpinLockRaiseToDpc(self.lock.get())
+            };
+            let entry = unsafe {
+                // SAFETY: Pending ownership retains this live IRP and its unlinked node.
+                irp_list_entry(irp)
+            }
+            .unwrap_or_else(|| {
+                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
+            });
+            unsafe {
+                // SAFETY: The queue lock owns transfer of this unlinked IRP into the terminal FIFO.
+                insert_tail_list(self.terminal_head.get(), entry);
+            }
+            #[cfg(not(test))]
+            unsafe {
+                // SAFETY: Releases the exact acquisition above.
+                ffi::KeReleaseSpinLock(self.lock.get(), old_irql);
+            }
+            self.wake();
+            return;
+        }
+        #[cfg(not(test))]
+        unsafe {
+            // SAFETY: Context and reservation ownership transfer before CSQ insertion; inline
+            // cancellation may consume the IRP, so it is not touched afterward.
+            ffi::IoCsqInsertIrp(
+                self.csq_ptr(),
+                irp,
+                core::ptr::null_mut::<wdk_sys::IO_CSQ_IRP_CONTEXT>(),
+            );
+        }
+        #[cfg(test)]
+        unsafe {
+            // SAFETY: The isolated test queue owns this live unlinked fixture IRP.
+            self.insert_irp(irp);
+        }
+        self.wake();
+    }
+
+    /// Removes the next queued IRP matching an optional synchronous selection.
+    #[expect(
+        unsafe_code,
+        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    )]
+    pub(super) fn remove_next_irp(&self, selection: Option<&PendingIrpSelection>) -> PIRP {
+        let context = selection.map_or(core::ptr::null_mut(), |selection| {
+            core::ptr::from_ref(selection).cast_mut().cast::<c_void>()
+        });
+        #[cfg(not(test))]
+        unsafe {
+            // SAFETY: The CSQ serializes removal with insertion and cancellation.
+            ffi::IoCsqRemoveNextIrp(self.csq_ptr(), context)
+        }
+        #[cfg(test)]
+        {
+            let irp = unsafe {
+                // SAFETY: The isolated test reactor serializes its pending-list access.
+                self.peek_next_irp(core::ptr::null_mut(), context)
+            };
+            if !irp.is_null() {
+                unsafe {
+                    // SAFETY: The preceding peek returned this still-linked fixture IRP.
+                    self.remove_irp(irp);
+                }
+            }
+            irp
+        }
+    }
+
+    /// Inserts one IRP at the pending FIFO tail while the CSQ lock is held.
+    /// # Safety
+    ///
+    /// The caller must hold the queue lock and `irp` must be live and currently unlinked.
+    #[expect(
+        unsafe_code,
+        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    )]
+    unsafe fn insert_irp(&self, irp: PIRP) {
+        let Some(entry) = (unsafe {
+            // SAFETY: The caller retains exclusive queue ownership of this live IRP.
+            irp_list_entry(irp)
+        }) else {
+            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+        };
+        unsafe {
+            // SAFETY: The queue lock protects the initialized head and unlinked entry.
+            insert_tail_list(self.pending_head.get(), entry);
+        }
+    }
+
+    /// Removes one pending IRP while the CSQ lock is held.
+    /// # Safety
+    ///
+    /// The caller must hold the queue lock and `irp` must be live and linked in this queue.
+    #[expect(
+        unsafe_code,
+        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    )]
+    unsafe fn remove_irp(&self, irp: PIRP) {
+        let Some(entry) = (unsafe {
+            // SAFETY: The caller retains exclusive queue ownership of this linked IRP.
+            irp_list_entry(irp)
+        }) else {
+            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+        };
+        unsafe {
+            // SAFETY: The queue lock protects the linked entry and its neighbors.
+            remove_entry_list(entry);
+        }
+    }
+
+    /// Finds the next pending IRP matching an optional FILE_OBJECT identity.
+    /// # Safety
+    ///
+    /// The caller must hold the queue lock; a non-null `irp` must be live and linked in this queue.
+    #[expect(
+        unsafe_code,
+        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    )]
+    unsafe fn peek_next_irp(&self, irp: PIRP, context: PVOID) -> PIRP {
+        let head = self.pending_head.get();
+        let mut entry = if irp.is_null() {
+            unsafe {
+                // SAFETY: Initialized list is held under the CSQ lock.
+                (*head).Flink
+            }
+        } else {
+            let Some(entry) = (unsafe {
+                // SAFETY: The caller proves this non-null IRP is live and linked.
+                irp_list_entry(irp)
+            }) else {
+                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+            };
+            unsafe {
+                // SAFETY: The supplied IRP remains linked under the CSQ lock.
+                (*entry).Flink
+            }
+        };
+        while entry != head {
+            let candidate = unsafe {
+                // SAFETY: `entry` is a live IRP list node protected by the queue lock.
+                irp_from_list_entry(entry)
+            };
+            if unsafe {
+                // SAFETY: The same queue ownership retains the candidate and its context.
+                queued_irp_matches_context(candidate, context)
+            } {
+                return candidate;
+            }
+            entry = unsafe {
+                // SAFETY: Current entry remains linked under the CSQ lock.
+                (*entry).Flink
+            };
+        }
+        core::ptr::null_mut()
+    }
+
+    /// Chooses the finite pending budget while terminal lifetime supplies its own bound.
+    pub(super) fn pending_budget(&self, class: ExecutionClass) -> &AtomicUsize {
+        match class {
+            ExecutionClass::Ordinary => &self.ordinary_pending,
+            ExecutionClass::Release => &self.release_pending,
+            ExecutionClass::Verification => &self.verification_pending,
+            ExecutionClass::Paging => &self.paging_pending,
+            ExecutionClass::Finalization => &self.terminal_pending,
+        }
+    }
+
+    /// Removes one non-cancellable handle-finalization request under the queue lock.
+    #[expect(
+        unsafe_code,
+        reason = "the shared native queue lock grants exclusive terminal FIFO ownership"
+    )]
+    pub(super) fn remove_terminal_irp(&self) -> PIRP {
+        #[cfg(not(test))]
+        let old_irql = unsafe {
+            // SAFETY: Stable reactor lifetime retains its initialized queue lock.
+            ffi::KeAcquireSpinLockRaiseToDpc(self.lock.get())
+        };
+        let node = unsafe {
+            // SAFETY: Native lock or isolated single-threaded fixture owns this terminal FIFO.
+            remove_head_list(self.terminal_head.get())
+        };
+        #[cfg(not(test))]
+        unsafe {
+            // SAFETY: Releases the exact acquisition above.
+            ffi::KeReleaseSpinLock(self.lock.get(), old_irql);
+        }
+        node.map_or(core::ptr::null_mut(), |node| unsafe {
+            // SAFETY: This removed node belongs to one uniquely owned pending IRP.
+            irp_from_list_entry(node.as_ptr())
+        })
+    }
+
+    /// Converts pending CSQ ownership into explicit operation admission events.
+    #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    )]
+    pub(super) fn admit_pending_requests(&self) -> bool {
+        if self.state() != ReactorState::Running {
+            self.with_scheduler(Scheduler::begin_drain);
+        }
+        let mut admitted_any = false;
+        for class in [
+            ExecutionClass::Finalization,
+            ExecutionClass::Verification,
+            ExecutionClass::Release,
+            ExecutionClass::Paging,
+            ExecutionClass::Ordinary,
+        ] {
+            while self.with_scheduler(|scheduler| scheduler.available(class)) {
+                let notification = match self.notifications.reserve(&self.completion_rundown, class)
+                {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                };
+                let selection = PendingIrpSelection::Execution(class);
+                let irp = if class == ExecutionClass::Finalization {
+                    self.remove_terminal_irp()
+                } else {
+                    self.remove_next_irp(Some(&selection))
+                };
+                if irp.is_null() {
+                    break;
+                }
+                admitted_any = true;
+                release_operation_reservation(self.pending_budget(class));
+                let mut owned = unsafe {
+                    // SAFETY: Removal owns the live IRP and actor admission supplies its worker permit.
+                    OwnedIrp::from_queued_raw(
+                        self.device,
+                        irp,
+                        crate::irp::notification::IrpNotification::Worker(notification),
+                    )
+                };
+                let index = self.reserve_active_slot(class).unwrap_or_else(|_| {
+                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
+                });
+                let accounting = owned.take_disk_accounting();
+                self.with_slots(|slots| {
+                    let payloads = &mut slots.payloads;
+                    let slot = payloads.get_mut(index).unwrap_or_else(|| {
+                        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
+                    });
+                    if slot.disk_accounting.is_some() {
+                        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+                    }
+                    slot.disk_accounting = Some(accounting);
+                });
+                if class != ExecutionClass::Finalization {
+                    let envelope = self.cancel_envelopes.get(index).unwrap_or_else(|| {
+                        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
+                    });
+                    owned.install_active_cancellation(NonNull::from(envelope));
+                }
+                let admitted = self.with_finalization(|pool| {
+                    self.with_target(|target| {
+                        crate::request::dispatch::admit_owned(owned, target, self.trace, pool)
+                    })
+                });
+                let completion = match admitted {
+                    Ok(crate::request::dispatch::AdmittedRequest::Operation(operation)) => {
+                        self.install_admitted_at(index, operation);
+                        continue;
+                    }
+                    Ok(crate::request::dispatch::AdmittedRequest::Complete(completion)) => {
+                        completion
+                    }
+                    Err(error) => {
+                        let (error, owned) = error.into_parts();
+                        owned.prepare_result(Err(error))
+                    }
+                };
+                self.retire_cancel_slot(index);
+                self.release_disk_accounting(index);
+                let identity = self
+                    .with_scheduler(|scheduler| scheduler.identity(index))
+                    .unwrap_or_else(|| {
+                        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
+                    });
+                if !self.with_scheduler(|scheduler| scheduler.complete(identity)) {
+                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+                }
+                let _status = completion.notify();
+            }
+        }
+        admitted_any
+    }
+}
