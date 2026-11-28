@@ -1,0 +1,461 @@
+use crate::disk_format::extent::{Extent, ExtentLength, LogicalBlock};
+
+use super::backing::ExternalJournalLayout;
+use super::*;
+
+use crate::disk::block::{BlockAddress, BlockSize};
+use crate::disk::endian::{DiskOffset, put_be_u32};
+use crate::disk_format::superblock::RecoveryState;
+use crate::{Error, Result};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::marker::PhantomData;
+
+/// Stable UUID used by private JBD2 wire fixtures.
+pub(super) const TEST_UUID: [u8; 16] = [
+    0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F,
+];
+
+/// HEAD, inode 12 with a 128-byte record, and a tail for TID 8.
+/// The CRC is a known answer over the first 156 bytes.
+fn inode_delta_block() -> [u8; 4096] {
+    let mut block = [0; 4096];
+    for (target, value) in block.iter_mut().zip([
+        9, 0, 8, 0, 0, 0, 0, 0, 8, 0, 0, 0, 6, 0, 132, 0, 12, 0, 0, 0,
+    ]) {
+        *target = value;
+    }
+    for (target, value) in block.iter_mut().skip(148).zip([8, 0, 104, 15, 8, 0, 0, 0]) {
+        *target = value;
+    }
+    for (target, value) in block.iter_mut().skip(156).zip(0xdbfe1c9e_u32.to_le_bytes()) {
+        *target = value;
+    }
+    block
+}
+
+/// # Panics
+/// Fails if an authenticated program is published as clean or a changed reread causes effects.
+#[test]
+fn semantic_recovery_obligation_survives_the_consuming_read_handoff() {
+    let result = (|| -> Result<()> {
+        use super::JournalRecoveryCompletion;
+        use crate::{CompletedStorageTransfer, StorageCompletion, StorageRequest};
+        let journal = test_external_journal::<LoadedJournal>(
+            2,
+            JBD2_FEATURE_INCOMPAT_FAST_COMMIT,
+            512,
+            8,
+            2,
+            2,
+            1000,
+        )?;
+        let size = journal.data.geometry.block_size;
+        let data = inode_delta_block();
+        for change_reread in [false, true] {
+            let mut operation = JournalRecoveryOperation::new(
+                Journal {
+                    data: journal.data.try_clone()?,
+                    state: PhantomData,
+                },
+                RecoveryState::NeedsRecovery,
+            )?;
+            let mut delta_reads = 0_usize;
+            let outcome = loop {
+                let Some(mut request) = operation.next_request()? else {
+                    break Ok(());
+                };
+                let StorageRequest::Read { offset, buffer, .. } = &mut request else {
+                    return Err(Error::JournalCorrupt);
+                };
+                buffer.fill(0);
+                if offset.get() == 257 * 4096 {
+                    delta_reads = delta_reads
+                        .checked_add(1)
+                        .ok_or(Error::ArithmeticOverflow)?;
+                    crate::memory::copy_exact(buffer, &data)?;
+                    if change_reread && delta_reads == 2 {
+                        *buffer.get_mut(24).ok_or(Error::JournalCorrupt)? ^= 1;
+                    }
+                }
+                let length = request.byte_count();
+                if let Err(error) = operation.complete(StorageCompletion::success(
+                    CompletedStorageTransfer::from_request(request),
+                    length,
+                )) {
+                    break Err(error);
+                }
+            };
+            assert_eq!(delta_reads, 2);
+            if change_reread {
+                assert_eq!(outcome, Err(Error::ChecksumMismatch));
+            } else {
+                outcome?;
+                let JournalRecoveryCompletion::Deltas(seed) = operation.into_recovered()? else {
+                    return Err(Error::JournalCorrupt);
+                };
+                assert_eq!(seed.program().records().len(), 1);
+                let full = seed.prepare_commit(
+                    size,
+                    vec![JournalBlock::new(BlockAddress::new(10), vec![0x44; 4096])],
+                )?;
+                assert_eq!(
+                    full.checkpoint.clean_journal.0.cursor.sequence,
+                    JournalSequence::new(9)
+                );
+            }
+        }
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}
+
+/// # Panics
+/// Fails if a full commit leaves earlier same-TID deltas with an independent replay effect.
+#[test]
+fn committed_full_transaction_invalidates_the_earlier_delta_tid() {
+    let result = (|| -> Result<()> {
+        use super::{CleanJournal, JournalRecoveryCompletion};
+        use crate::{CompletedStorageTransfer, StorageCompletion, StorageRequest, StorageTarget};
+        let journal = test_external_journal::<CleanJournal>(
+            2,
+            JBD2_FEATURE_INCOMPAT_FAST_COMMIT,
+            512,
+            7,
+            0,
+            2,
+            1000,
+        )?;
+        let size = journal.data.geometry.block_size;
+        let old_delta = inode_delta_block();
+        let full = journal.prepare_commit(
+            size,
+            vec![JournalBlock::new(BlockAddress::new(10), vec![0x44; 4096])],
+        )?;
+        let mut operation = JournalRecoveryOperation::new(
+            test_external_journal::<LoadedJournal>(
+                2,
+                JBD2_FEATURE_INCOMPAT_FAST_COMMIT,
+                512,
+                8,
+                2,
+                2,
+                1000,
+            )?,
+            RecoveryState::NeedsRecovery,
+        )?;
+        let mut homes = 0_usize;
+        let mut delta_reads = 0_usize;
+        while let Some(mut request) = operation.next_request()? {
+            match &mut request {
+                StorageRequest::Read { offset, buffer, .. } => {
+                    buffer.fill(0);
+                    if offset.get() == 257 * 4096 {
+                        delta_reads = delta_reads
+                            .checked_add(1)
+                            .ok_or(Error::ArithmeticOverflow)?;
+                        crate::memory::copy_exact(buffer, &old_delta)?;
+                    } else if *offset == full.commit_write.offset {
+                        crate::memory::copy_exact(buffer, &full.commit_write.bytes)?;
+                    } else if let Some(bytes) =
+                        full.precommit.iter().find_map(|request| match request {
+                            StorageRequest::Write {
+                                offset: write_offset,
+                                buffer,
+                                ..
+                            } if *write_offset == *offset => Some(buffer),
+                            _ => None,
+                        })
+                    {
+                        crate::memory::copy_exact(buffer, bytes)?;
+                    }
+                }
+                StorageRequest::Write {
+                    target: StorageTarget::Filesystem,
+                    offset,
+                    buffer,
+                } => {
+                    assert_eq!(offset.get(), 10 * 4096);
+                    assert!(buffer.iter().all(|byte| *byte == 0x44));
+                    homes = homes.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+                }
+                StorageRequest::Write { .. } | StorageRequest::Flush { .. } => {}
+            }
+            let length = request.byte_count();
+            operation.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                length,
+            ))?;
+        }
+        assert_eq!(homes, 1);
+        assert_eq!(delta_reads, 1);
+        assert!(matches!(
+            operation.into_recovered()?,
+            JournalRecoveryCompletion::Clean(_)
+        ));
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}
+
+/// # Panics
+/// Fails if the circular log enters the separator or delta area, reserved-length subtraction
+/// wraps, a legacy zero reservation loses its default, or unused fields change ordinary logs.
+#[test]
+fn full_and_delta_record_domains_share_only_backing_coverage() {
+    let result = (|| -> Result<()> {
+        let size = BlockSize::from_superblock_log(2)?;
+        let mut raw = test_superblock(size, JBD2_FEATURE_INCOMPAT_FAST_COMMIT, 4096, 1, 9, 0, 1)?;
+        let geometry = JournalGeometry::from_superblock(&raw, size, 4096, 1)?;
+        assert_eq!(geometry.ring.maxlen, 3840);
+        assert_eq!(geometry.ring.next(3839)?, 1);
+        let area = geometry.fast_commits()?.ok_or(Error::UnsupportedJournal)?;
+        assert_eq!((area.first, area.end), (3841, 4096));
+        assert_eq!(geometry.backing().0, 4096);
+        raw.start = 3840;
+        assert_eq!(
+            JournalGeometry::from_superblock(&raw, size, 4096, 1),
+            Err(Error::UnsupportedJournal)
+        );
+        raw.start = 0;
+        for reserved in [u32::MAX, 4096, 4095] {
+            raw.fast_commit_blocks = reserved;
+            assert_eq!(
+                JournalGeometry::from_superblock(&raw, size, 4096, 1),
+                Err(Error::UnsupportedJournal)
+            );
+        }
+        raw.fast_commit_blocks = 1;
+        let geometry = JournalGeometry::from_superblock(&raw, size, 4096, 1)?;
+        let area = geometry.fast_commits()?.ok_or(Error::UnsupportedJournal)?;
+        assert_eq!((area.first, area.end), (4096, 4096));
+        raw.incompat = 0;
+        raw.fast_commit_blocks = u32::MAX;
+        let ordinary = JournalGeometry::from_superblock(&raw, size, 4096, 1)?;
+        assert_eq!(ordinary.ring.maxlen, 4096);
+        assert!(ordinary.fast_commits()?.is_none());
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}
+
+/// Builds one test JBD2 superblock domain value without passing through its wire parser.
+/// # Errors
+///
+/// Returns an error when the block-sized retained image cannot be represented or allocated.
+pub(super) fn test_superblock(
+    block_size: BlockSize,
+    incompat: u32,
+    maxlen: u32,
+    first: u32,
+    sequence: u32,
+    start: u32,
+    head: u32,
+) -> Result<JournalSuperblock> {
+    Ok(JournalSuperblock {
+        raw: vec![
+            0_u8;
+            usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?
+        ],
+        version: JournalSuperblockVersion::V2,
+        block_size: block_size.bytes(),
+        maxlen,
+        first,
+        sequence: JournalSequence::new(sequence),
+        start,
+        errno: 0,
+        compat: 0,
+        incompat,
+        ro_compat: 0,
+        uuid: TEST_UUID,
+        checksum_type: JBD2_CHECKSUM_CRC32C,
+        fast_commit_blocks: 0,
+        head,
+        nr_users: 1,
+        first_user: TEST_UUID,
+    })
+}
+
+/// Builds an identity-mapped external journal with a selected typestate.
+/// # Errors
+///
+/// Returns an error for invalid block size, layout, profile, ring, cursor, or allocation.
+pub(super) fn test_external_journal<State>(
+    block_log: u32,
+    incompat: u32,
+    maxlen: u32,
+    sequence: u32,
+    start: u32,
+    head: u32,
+    filesystem_blocks: u64,
+) -> Result<Journal<State>> {
+    let block_size = BlockSize::from_superblock_log(block_log)?;
+    let superblock_block = 1024_u32
+        .checked_div(block_size.bytes())
+        .and_then(|value| value.checked_add(1))
+        .ok_or(Error::ArithmeticOverflow)?;
+    let first = superblock_block
+        .checked_add(1)
+        .ok_or(Error::ArithmeticOverflow)?;
+    let superblock = test_superblock(block_size, incompat, maxlen, first, sequence, start, head)?;
+    let profile = JournalProfile::from_superblock(&superblock)?;
+    let geometry = JournalGeometry::from_superblock(&superblock, block_size, maxlen, first)?;
+    let ring = geometry.ring;
+    let cursor = JournalCursor::from_superblock(&superblock, ring)?;
+    Ok(Journal {
+        data: JournalData {
+            location: JournalLocation::External(ExternalJournalLayout::new(
+                maxlen,
+                superblock_block,
+            )?),
+            superblock,
+            profile,
+            geometry,
+            cursor,
+            home_space: super::FilesystemHomeSpace {
+                uuid: crate::FilesystemUuid::from_bytes(TEST_UUID),
+                block_size,
+                block_count: filesystem_blocks,
+                mmp: None,
+            },
+        },
+        state: PhantomData,
+    })
+}
+
+/// Builds a known-answer commit whose first sector is durable and later sector remains stale.
+/// # Errors
+///
+/// Returns an error when fixed fixture fields fall outside the journal block.
+pub(super) fn partial_commit_block_fixture() -> Result<Vec<u8>> {
+    let mut block = vec![0_u8; 1024];
+    crate::memory::copy_exact(
+        block
+            .get_mut(..JOURNAL_HEADER_BYTES)
+            .ok_or(Error::TruncatedStructure)?,
+        &[
+            0xC0, 0x3B, 0x39, 0x98, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x11,
+        ],
+    )?;
+    put_be_u32(
+        &mut block,
+        DiskOffset::new(JOURNAL_COMMIT_CHECKSUM_OFFSET),
+        0xF3C6_0B55,
+    )?;
+    block
+        .get_mut(512..)
+        .ok_or(Error::TruncatedStructure)?
+        .fill(0xA5);
+    Ok(block)
+}
+
+/// # Panics
+///
+/// Panics when unsupported JBD2 feature combinations enter the validated domain.
+#[test]
+fn journal_profile_rejects_every_unsupported_feature_boundary() {
+    let outcome = (|| -> Result<()> {
+        let block_size = BlockSize::from_superblock_log(0)?;
+        let mut cases = [
+            (JBD2_FEATURE_COMPAT_CHECKSUM, 0, 0, 0, JBD2_CHECKSUM_CRC32C),
+            (
+                0,
+                JBD2_FEATURE_INCOMPAT_CSUM_V2 | JBD2_FEATURE_INCOMPAT_CSUM_V3,
+                0,
+                0,
+                JBD2_CHECKSUM_CRC32C,
+            ),
+            (0, JBD2_FEATURE_INCOMPAT_ASYNC_COMMIT, 0, 0, 0),
+            (0, 0x8000_0000, 0, 0, 0),
+            (0, 0, 1, 0, 0),
+            (0, 0, 0, 5, 0),
+            (0, JBD2_FEATURE_INCOMPAT_CSUM_V3, 0, 0, 1),
+        ];
+        for (compat, incompat, ro_compat, errno, checksum_type) in &mut cases {
+            let mut superblock = test_superblock(block_size, *incompat, 64, 2, 9, 0, 2)?;
+            superblock.compat = *compat;
+            superblock.ro_compat = *ro_compat;
+            superblock.errno = *errno;
+            superblock.checksum_type = *checksum_type;
+            assert_eq!(
+                JournalProfile::from_superblock(&superblock),
+                Err(Error::UnsupportedJournal)
+            );
+        }
+
+        for incompat in [
+            0,
+            JBD2_FEATURE_INCOMPAT_CSUM_V2,
+            JBD2_FEATURE_INCOMPAT_CSUM_V3,
+            JBD2_FEATURE_INCOMPAT_CSUM_V3
+                | JBD2_FEATURE_INCOMPAT_64BIT
+                | JBD2_FEATURE_INCOMPAT_REVOKE,
+        ] {
+            let superblock = test_superblock(block_size, incompat, 64, 2, 9, 0, 2)?;
+            assert!(JournalProfile::from_superblock(&superblock).is_ok());
+        }
+        Ok(())
+    })();
+    assert_eq!(outcome, Ok(()));
+}
+
+/// # Panics
+///
+/// Panics when cursor recovery does not distinguish dirty, v1-clean, and v2-clean semantics.
+#[test]
+fn cursor_uses_start_for_dirty_and_head_for_clean_v2() {
+    let outcome = (|| -> Result<()> {
+        let block_size = BlockSize::from_superblock_log(0)?;
+        let clean = test_superblock(block_size, 0, 32, 2, 41, 0, 9)?;
+        let ring = JournalGeometry::from_superblock(&clean, block_size, 32, 2)?.ring;
+        assert_eq!(
+            JournalCursor::from_superblock(&clean, ring)?,
+            JournalCursor {
+                sequence: JournalSequence::new(42),
+                head: 9,
+            }
+        );
+
+        let never_started = test_superblock(block_size, 0, 32, 2, 1, 0, 0)?;
+        assert_eq!(
+            JournalCursor::from_superblock(&never_started, ring)?,
+            JournalCursor {
+                sequence: JournalSequence::new(2),
+                head: 2,
+            }
+        );
+
+        let dirty = test_superblock(block_size, 0, 32, 2, 41, 7, 9)?;
+        assert_eq!(
+            JournalCursor::from_superblock(&dirty, ring)?,
+            JournalCursor {
+                sequence: JournalSequence::new(41),
+                head: 7,
+            }
+        );
+
+        let mut v1 = clean;
+        v1.version = JournalSuperblockVersion::V1;
+        assert_eq!(
+            JournalCursor::from_superblock(&v1, ring)?,
+            JournalCursor {
+                sequence: JournalSequence::new(42),
+                head: 2,
+            }
+        );
+        Ok(())
+    })();
+    assert_eq!(outcome, Ok(()));
+}
+
+/// Creates one initialized extent for internal-journal layout tests.
+/// # Errors
+///
+/// Returns an error when `len` is not an encodable nonzero initialized extent length.
+pub(super) fn test_extent(logical: u32, len: u16, physical: u64) -> Result<Extent> {
+    Ok(Extent::initialized(
+        LogicalBlock::from_u32(logical),
+        ExtentLength::new(len)?,
+        BlockAddress::new(physical),
+    ))
+}
