@@ -257,26 +257,6 @@ struct CreateCompletionOwner<'a> {
     device: KernelDevice,
 }
 
-/// Create completion authority paired with rights proven for the exact opened object.
-#[derive(Debug)]
-struct AuthorizedCreateCompletionOwner<'a> {
-    /// Security of a child whose initial handle was checked before inode staging.
-    target: AuthorizedTarget,
-    /// Sole FILE_OBJECT attachment and IRP completion authority.
-    owner: CreateCompletionOwner<'a>,
-    /// Concrete handle rights returned by the Security Reference Monitor boundary.
-    granted_access: GrantedAccess,
-}
-
-/// Distinguishes existing-object authority from checked prepared child security.
-#[derive(Debug)]
-enum AuthorizedTarget {
-    /// No new inode is being prepared.
-    Existing,
-    /// Exact security used both for authorization and inode construction.
-    Child(Ext4Security),
-}
-
 impl<'a> PreparedCreateRequest<'a> {
     /// Decodes the create request from the current IRP stack.
     /// # Errors
