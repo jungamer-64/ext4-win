@@ -1,0 +1,917 @@
+//! Namespace and file observations across encryption key publication and revocation.
+
+use super::*;
+
+/// Supported v2 policy plus an independently chosen key identifier and file nonce.
+fn namespace_context(identifier: u8) -> [u8; 40] {
+    let mut bytes = [identifier; 40];
+    for (destination, source) in bytes.iter_mut().zip([2, 1, 4, 0, 0, 0, 0, 0]) {
+        *destination = source;
+    }
+    bytes
+}
+
+/// Selects the routing provider and installs a matching key for an independently encoded parent.
+/// # Errors
+/// Returns fixture, mount, context encoding, or key publication failure.
+fn encrypted_namespace_fixture() -> Result<(Fixture, DirectoryNodeId)> {
+    encrypted_namespace_fixture_from(Fixture::new()?)
+}
+
+/// Installs an independently encoded directory policy on a caller-selected filesystem profile.
+/// # Errors
+/// Returns namespace construction, independent context encoding, mount or key publication failure.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the checked key identifier field has the exact 16-byte source width"
+)]
+fn encrypted_namespace_fixture_from(mut fixture: Fixture) -> Result<(Fixture, DirectoryNodeId)> {
+    let parent = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        pass.create_directory(
+            root,
+            &Ext4Name::new(b"encrypted")?,
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+        )
+        .map(|directory| directory.id())
+    })?;
+    let offset = fixture_inode_offset(&fixture.disk, NodeId::Directory(parent))?;
+    if fixture_u32(
+        &fixture.disk.filesystem,
+        offset.checked_add(32).ok_or(Error::ArithmeticOverflow)?,
+    )? & 0x1000_0000
+        != 0
+    {
+        let name = Ext4Name::new(&[b'x'; 255])?;
+        fixture.mutate(|pass| {
+            let parent = pass.directory(parent)?;
+            pass.create_file(
+                parent,
+                &name,
+                NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+            )
+            .map(|_file| ())
+        })?;
+        fixture.mutate(|pass| {
+            let parent = pass.directory(parent)?;
+            pass.unlink_file(parent, &name)
+        })?;
+    }
+    let key = FscryptMasterKey::from_raw(&[7; 32], &mut PlainCrypto)?;
+    let mut context = namespace_context(0x31);
+    context
+        .get_mut(8..24)
+        .ok_or(Error::InvalidEncryptionContext)?
+        .copy_from_slice(&key.identifier().bytes());
+    fixture
+        .disk
+        .encode_inode(NodeId::Directory(parent), 0x80800, Some(&context))?;
+    fixture.disk.enable_verity_feature()?;
+    fixture.remount()?;
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let change = ResolvedKeyChange::add(&fixture.epoch, &fixture.coordinator, ticket, key)?;
+    fixture.publish_keys(change)?;
+    fixture.crypto = Box::try_new(ContextCrypto { nonce: 0x50 }).map_err(|_| Error::OutOfMemory)?;
+    Ok((fixture, parent))
+}
+
+/// # Errors
+/// Propagates filesystem, encrypted namespace, journal, key transition or remount failure.
+/// # Panics
+/// Fails if folded ciphertext routes, source spelling, keyless identity or empty index transitions diverge.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions observe keyed and keyless namespace behavior through production transactions and reads"
+)]
+fn encrypted_casefold_namespace_survives_key_removal_and_index_transitions() -> Result<()> {
+    for features in [0, 0x8000] {
+        let (mut fixture, parent) =
+            encrypted_namespace_fixture_from(casefold_fixture(features, 1)?)?;
+        let stored = Ext4Name::new("Straße".as_bytes())?;
+        let alias = Ext4Name::new(b"strasse")?;
+        let upper = Ext4Name::new(b"STRASSE")?;
+        let (file, child) = fixture.mutate(|pass| {
+            let parent = pass.directory(parent)?;
+            pass.set_directory_casefold(parent, DirectoryCasefold::Enabled)?;
+            let file = pass.create_file(
+                parent,
+                &stored,
+                NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+            )?;
+            let child = pass.create_directory(
+                parent,
+                &Ext4Name::new(b"Child")?,
+                NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+            )?;
+            pass.create_file(
+                child,
+                &Ext4Name::new("Résumé".as_bytes())?,
+                NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+            )?;
+            pass.rename_child(
+                child,
+                &Ext4Name::new("RÉSUMÉ".as_bytes())?,
+                parent,
+                &Ext4Name::new(b"moved")?,
+                NamespaceDestination::Vacant,
+            )?;
+            pass.unlink_file(parent, &Ext4Name::new(b"MOVED")?)?;
+            Ok((file.id(), child.id()))
+        })?;
+        assert!(
+            matches!(fixture.read(|pass| pass.lookup_child(parent, &alias))?, ChildLookup::Found(child) if child.name() == &stored && *child.node() == NodeId::File(file))
+        );
+        assert_eq!(
+            fixture.mutate(|pass| {
+                let parent = pass.directory(parent)?;
+                pass.create_file(
+                    parent,
+                    &upper,
+                    NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+                )
+                .map(|_file| ())
+            }),
+            Err(Error::NameAlreadyExists)
+        );
+        let child_offset = fixture_inode_offset(&fixture.disk, NodeId::Directory(child))?;
+        assert_eq!(
+            fixture_u32(
+                &fixture.disk.filesystem,
+                child_offset
+                    .checked_add(32)
+                    .ok_or(Error::ArithmeticOverflow)?
+            )? & 0x4000_0800,
+            0x4000_0800
+        );
+        fixture.mutate(|pass| {
+            let parent = pass.directory(parent)?;
+            pass.rename_child(parent, &alias, parent, &upper, NamespaceDestination::Vacant)?;
+            for index in 0..24 {
+                let name = format!("É-{index:02}-{}", "x".repeat(180));
+                pass.create_file(
+                    parent,
+                    &Ext4Name::new(name.as_bytes())?,
+                    NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+                )?;
+            }
+            Ok(())
+        })?;
+        let container = fixture.mutate(|pass| {
+            let root = pass.directory(DirectoryNodeId::ROOT)?;
+            let container = pass.create_directory(
+                root,
+                &Ext4Name::new(b"container")?,
+                NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+            )?;
+            pass.rename_child(
+                root,
+                &Ext4Name::new(b"encrypted")?,
+                container,
+                &Ext4Name::new(b"moved-parent")?,
+                NamespaceDestination::Vacant,
+            )?;
+            Ok(container.id())
+        })?;
+        assert!(
+            matches!(fixture.read(|pass| pass.lookup_child(parent, &Ext4Name::new(b"..")?))?, ChildLookup::Found(found) if *found.node() == NodeId::Directory(container))
+        );
+        fixture.mutate(|pass| {
+            let root = pass.directory(DirectoryNodeId::ROOT)?;
+            let container = pass.directory(container)?;
+            pass.rename_child(
+                container,
+                &Ext4Name::new(b"moved-parent")?,
+                root,
+                &Ext4Name::new(b"encrypted")?,
+                NamespaceDestination::Vacant,
+            )?;
+            let parent = pass.directory(parent)?;
+            let sibling = pass.create_directory(
+                parent,
+                &Ext4Name::new(b"Sibling")?,
+                NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+            )?;
+            pass.rename_child(
+                parent,
+                &Ext4Name::new(b"CHILD")?,
+                sibling,
+                &Ext4Name::new(b"nested")?,
+                NamespaceDestination::Vacant,
+            )?;
+            pass.rename_child(
+                sibling,
+                &Ext4Name::new(b"NESTED")?,
+                parent,
+                &Ext4Name::new(b"Child")?,
+                NamespaceDestination::Vacant,
+            )?;
+            pass.remove_empty_directory(parent, &Ext4Name::new(b"SIBLING")?)?;
+            pass.remove_empty_directory(root, &Ext4Name::new(b"container")?)
+        })?;
+        let parent_offset = fixture_inode_offset(&fixture.disk, NodeId::Directory(parent))?;
+        let root_block = usize::try_from(fixture_u32(
+            &fixture.disk.filesystem,
+            parent_offset
+                .checked_add(60)
+                .ok_or(Error::ArithmeticOverflow)?,
+        )?)
+        .map_err(|_| Error::ArithmeticOverflow)?;
+        let version_offset = root_block
+            .checked_mul(4096)
+            .and_then(|offset| offset.checked_add(28))
+            .ok_or(Error::ArithmeticOverflow)?;
+        assert_eq!(fixture.disk.filesystem.get(version_offset), Some(&6));
+        assert!(
+            matches!(fixture.read(|pass| pass.lookup_child(parent, &stored))?, ChildLookup::Found(child) if child.name() == &upper && *child.node() == NodeId::File(file))
+        );
+        let key = FscryptMasterKey::from_raw(&[7; 32], &mut PlainCrypto)?;
+        let identifier = key.identifier();
+        let ticket = fixture.coordinator.admit_mutation()?;
+        let change =
+            ResolvedKeyChange::remove(&fixture.epoch, &fixture.coordinator, ticket, identifier)?;
+        let effects = fixture.disk.storage_effects;
+        fixture.publish_keys(change)?;
+        assert_eq!(fixture.disk.storage_effects, effects);
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(parent, &alias)),
+            Err(Error::MissingEncryptionKey)
+        ));
+        let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
+        let mut files = Vec::new();
+        let mut child_name = None;
+        while let Some(entry) = fixture.read(|pass| pass.next_directory_entry(&mut reader))? {
+            let entry = entry.into_entry();
+            if matches!(entry.name().bytes(), b"." | b"..") {
+                continue;
+            }
+            assert!(entry.name().bytes().len() <= 255);
+            assert!(
+                matches!(fixture.read(|pass| pass.lookup_child(parent, entry.name()))?, ChildLookup::Found(found) if found.node() == entry.node())
+            );
+            match entry.node() {
+                NodeId::File(_) => files.push(entry.name().try_to_owned_name()?),
+                NodeId::Directory(_) => child_name = Some(entry.name().try_to_owned_name()?),
+                NodeId::Symlink(_) => return Err(Error::WrongInodeKind),
+            }
+        }
+        assert_eq!(files.len(), 25);
+        assert!(
+            files
+                .iter()
+                .any(|name| name.bytes().starts_with(b"_fscrypt_."))
+        );
+        assert!(
+            files
+                .iter()
+                .any(|name| !name.bytes().starts_with(b"_fscrypt_."))
+        );
+        fixture.mutate(|pass| {
+            let parent = pass.directory(parent)?;
+            for name in &files {
+                pass.unlink_file(parent, name)?;
+            }
+            pass.remove_empty_directory(
+                parent,
+                child_name.as_ref().ok_or(Error::DirectoryEntryNotFound)?,
+            )
+        })?;
+        let ticket = fixture.coordinator.admit_mutation()?;
+        let change = ResolvedKeyChange::add(&fixture.epoch, &fixture.coordinator, ticket, key)?;
+        fixture.publish_keys(change)?;
+        fixture.mutate(|pass| {
+            let parent = pass.directory(parent)?;
+            pass.set_directory_casefold(parent, DirectoryCasefold::Disabled)?;
+            for name in [b"A", b"a"] {
+                pass.create_file(
+                    parent,
+                    &Ext4Name::new(name)?,
+                    NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+                )?;
+            }
+            Ok(())
+        })?;
+        assert_ne!(fixture.disk.filesystem.get(version_offset), Some(&6));
+        fixture.mutate(|pass| {
+            let parent = pass.directory(parent)?;
+            for name in [b"A", b"a"] {
+                pass.unlink_file(parent, &Ext4Name::new(name)?)?;
+            }
+            pass.set_directory_casefold(parent, DirectoryCasefold::Enabled)
+        })?;
+        fixture.remount()?;
+        assert_eq!(fixture.disk.filesystem.get(version_offset), Some(&6));
+        let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
+        let mut entries = 0;
+        while fixture
+            .read(|pass| pass.next_directory_entry(&mut reader))?
+            .is_some()
+        {
+            entries += 1;
+        }
+        assert_eq!(entries, 2);
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns encoded fixture, encrypted namespace, key or committed read failure.
+/// # Panics
+/// Fails if strict rejection or whole-name opaque fallback depends on encryption.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "invalid UTF-8 has independently specified strict and opaque observable outcomes"
+)]
+fn encrypted_casefold_preserves_filesystem_invalid_encoding_policy() -> Result<()> {
+    for flags in [0, 1] {
+        let (mut fixture, parent) = encrypted_namespace_fixture_from(casefold_fixture(0, flags)?)?;
+        fixture.mutate(|pass| {
+            let parent = pass.directory(parent)?;
+            pass.set_directory_casefold(parent, DirectoryCasefold::Enabled)
+        })?;
+        let invalid = Ext4Name::new(b"Mixed\xff")?;
+        let effects = fixture.disk.storage_effects;
+        let result = fixture.mutate(|pass| {
+            let parent = pass.directory(parent)?;
+            pass.create_file(
+                parent,
+                &invalid,
+                NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+            )
+            .map(|file| file.id())
+        });
+        if flags == 1 {
+            assert_eq!(result, Err(Error::InvalidName));
+            assert_eq!(fixture.disk.storage_effects, effects);
+        } else {
+            let file = result?;
+            assert!(
+                matches!(fixture.read(|pass| pass.lookup_child(parent, &invalid))?, ChildLookup::Found(child) if *child.node() == NodeId::File(file))
+            );
+            assert!(matches!(
+                fixture.read(|pass| pass.lookup_child(parent, &Ext4Name::new(b"mixed\xff")?))?,
+                ChildLookup::NotFound
+            ));
+            fixture.mutate(|pass| {
+                let parent = pass.directory(parent)?;
+                pass.unlink_file(parent, &invalid)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns fixture, namespace, allocation, encryption, commit, or read failure.
+/// # Panics
+/// Fails if staged contexts cannot support child creation, external-xattr movement, or data reads.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions compare committed names and plaintext after staged-context mutations"
+)]
+fn encrypted_creation_uses_staged_contexts_for_names_links_and_contents() -> Result<()> {
+    let (mut fixture, parent) = encrypted_namespace_fixture()?;
+    let (directory, file) = fixture.mutate(|pass| {
+        let parent = pass.directory(parent)?;
+        let directory = pass.create_directory(
+            parent,
+            &Ext4Name::new(b"sub")?,
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+        )?;
+        let file = pass.create_file(
+            directory,
+            &Ext4Name::new(b"payload")?,
+            NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+        )?;
+        pass.create_file(
+            directory,
+            &Ext4Name::new(b"a:b")?,
+            NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+        )?;
+        pass.reserve_file_allocation(file, FileAllocationSize::from_bytes(8192))?;
+        let node = pass.node(NodeId::File(file.id()))?;
+        pass.set_xattr(
+            node,
+            XattrName::new(XattrNamespace::User, b"large")?,
+            XattrValue::new(&[b'X'; 512])?,
+        )?;
+        pass.write_file_range(file, FileOffset::from_bytes(5), b"secret")?;
+        let source = pass.hard_link_source(HardLinkNodeId::File(file.id()))?;
+        pass.create_hard_link(
+            source,
+            directory,
+            &Ext4Name::new(b"link")?,
+            NamespaceDestination::Vacant,
+        )?;
+        pass.rename_child(
+            directory,
+            &Ext4Name::new(b"payload")?,
+            directory,
+            &Ext4Name::new(b"renamed")?,
+            NamespaceDestination::Vacant,
+        )?;
+        Ok((directory.id(), file.id()))
+    })?;
+    // Remount discards keys. The new snapshot must reacquire the same master key explicitly.
+    fixture.remount()?;
+    let key = FscryptMasterKey::from_raw(&[7; 32], &mut PlainCrypto)?;
+    let ticket = fixture.coordinator.admit_mutation()?;
+    fixture.publish_keys(ResolvedKeyChange::add(
+        &fixture.epoch,
+        &fixture.coordinator,
+        ticket,
+        key,
+    )?)?;
+    for name in [b"renamed".as_slice(), b"link".as_slice()] {
+        let name = Ext4Name::new(name)?;
+        let found = fixture.read(|pass| pass.lookup_child(directory, &name))?;
+        assert!(matches!(found, ChildLookup::Found(child) if *child.node() == NodeId::File(file)));
+    }
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(directory, &Ext4Name::new(b"a:b")?))?,
+        ChildLookup::Found(_)
+    ));
+    let mut bytes = [0xff; 11];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut bytes))?,
+        ReadBytes::from_usize(11)
+    );
+    assert_eq!(&bytes, b"\0\0\0\0\0secret");
+    Ok(())
+}
+
+/// # Errors
+/// Returns fixture, context selection, verity preparation, commit or verified-read failure.
+/// # Panics
+/// Fails if new encrypted inode contexts cannot cover staged data and post-EOF verity metadata.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions compare verified plaintext after same-transaction creation and verity enablement"
+)]
+fn new_encrypted_inode_can_enable_verity_in_its_creation_transaction() -> Result<()> {
+    let (mut fixture, parent) = encrypted_namespace_fixture()?;
+    let enable = FsverityEnable::new(
+        FsverityHashAlgorithm::Sha256,
+        FsverityBlockSize::new(1024)?,
+        FsveritySalt::empty(),
+        FsveritySignature::empty(),
+    );
+    let file = fixture.mutate(|pass| {
+        let parent = pass.directory(parent)?;
+        let file = pass.create_file(
+            parent,
+            &Ext4Name::new(b"verified")?,
+            NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+        )?;
+        pass.write_file_range(file, FileOffset::from_bytes(8192), b"verified")?;
+        pass.enable_verity(file, &enable)?;
+        Ok(file.id())
+    })?;
+    let mut bytes = [0; 8];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(8192), &mut bytes))?,
+        ReadBytes::from_usize(8)
+    );
+    assert_eq!(&bytes, b"verified");
+    Ok(())
+}
+
+/// # Errors
+/// Returns fixture, derivation, or pre-publication failure.
+/// # Panics
+/// Fails if key-only publication touches storage or abandoned preparation changes presence.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions compare publication and persistence boundaries"
+)]
+fn mount_keys_publish_without_storage_and_disappear_on_remount() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let before = (
+        fixture_crc32c(u32::MAX, &fixture.disk.filesystem),
+        fixture_crc32c(u32::MAX, &fixture.disk.journal),
+    );
+    let key = FscryptMasterKey::from_raw(&[7; 32], &mut PlainCrypto)?;
+    let identifier = key.identifier();
+    assert_eq!(
+        identifier.bytes(),
+        [
+            0x11, 0x01, 0x42, 0x0d, 0x49, 0x92, 0x90, 0xb0, 0x05, 0xfc, 0x68, 0x15, 0x27, 0x25,
+            0x71, 0x59
+        ]
+    );
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let change = ResolvedKeyChange::add(&fixture.epoch, &fixture.coordinator, ticket, key)?;
+    fixture.publish_keys(change)?;
+    assert_eq!(
+        fixture.epoch.fscrypt_key_presence(identifier),
+        FscryptKeyPresence::Present
+    );
+    let published = fixture.epoch.sequence();
+
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let abandoned =
+        ResolvedKeyChange::remove(&fixture.epoch, &fixture.coordinator, ticket, identifier)?
+            .reserve(
+                fixture.coordinator.grant_intent(ticket),
+                &fixture.coordinator,
+            )?
+            .prepare(
+                fixture
+                    .coordinator
+                    .acquire_commit(ticket)?
+                    .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
+                &mut fixture.coordinator,
+                &fixture.epoch,
+            )?;
+    abandoned
+        .abort(&mut fixture.coordinator)
+        .map_err(|(error, _prepared)| error)?;
+    assert_eq!(fixture.epoch.sequence(), published);
+    assert_eq!(
+        fixture.epoch.fscrypt_key_presence(identifier),
+        FscryptKeyPresence::Present
+    );
+
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let removal =
+        ResolvedKeyChange::remove(&fixture.epoch, &fixture.coordinator, ticket, identifier)?;
+    fixture.publish_keys(removal)?;
+    assert_eq!(
+        fixture.epoch.fscrypt_key_presence(identifier),
+        FscryptKeyPresence::Absent
+    );
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let absent =
+        ResolvedKeyChange::remove(&fixture.epoch, &fixture.coordinator, ticket, identifier)?;
+    fixture.publish_keys(absent)?;
+
+    let key = FscryptMasterKey::from_raw(&[7; 32], &mut PlainCrypto)?;
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let addition = ResolvedKeyChange::add(&fixture.epoch, &fixture.coordinator, ticket, key)?;
+    fixture.publish_keys(addition)?;
+    assert_eq!(
+        before,
+        (
+            fixture_crc32c(u32::MAX, &fixture.disk.filesystem),
+            fixture_crc32c(u32::MAX, &fixture.disk.journal),
+        )
+    );
+    let (_, remounted, _, _mmp) = fixture.disk.mount(MountAccess::ReadWrite)?.into_parts();
+    assert_eq!(
+        remounted.fscrypt_key_presence(identifier),
+        FscryptKeyPresence::Absent
+    );
+    Ok(())
+}
+
+/// # Errors
+/// Returns fixture, derivation, or publication failure.
+/// # Panics
+/// Fails if a stale key snapshot overwrites a newer one or key publication reverts file metadata.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions distinguish key-resource conflicts from independent file progress"
+)]
+fn key_publication_revalidates_keys_and_retains_independent_file_commits() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let first = FscryptMasterKey::from_raw(&[1; 32], &mut PlainCrypto)?;
+    let first_id = first.identifier();
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let first = ResolvedKeyChange::add(&fixture.epoch, &fixture.coordinator, ticket, first)?;
+    let second = FscryptMasterKey::from_raw(&[2; 32], &mut PlainCrypto)?;
+    let second_id = second.identifier();
+    let stale_ticket = fixture.coordinator.admit_mutation()?;
+    let stale = ResolvedKeyChange::add(&fixture.epoch, &fixture.coordinator, stale_ticket, second)?;
+    fixture.publish_keys(first)?;
+    assert!(matches!(
+        stale.reserve(
+            fixture.coordinator.grant_intent(stale_ticket),
+            &fixture.coordinator
+        ),
+        Err(Error::ClusterReferenceConflict)
+    ));
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let second = FscryptMasterKey::from_raw(&[2; 32], &mut PlainCrypto)?;
+    let pending = ResolvedKeyChange::add(&fixture.epoch, &fixture.coordinator, ticket, second)?;
+    let b = fixture.b;
+    fixture.mutate(|pass| {
+        let file = pass.file(b)?;
+        pass.write_file_range(file, FileOffset::ZERO, &[b'B'; 8192])
+    })?;
+    let a = fixture.a;
+    let mut pending_data = [0; 1];
+    let (pending_read, request) = fixture.suspend_payload(a, &mut pending_data)?;
+    fixture.publish_keys(pending)?;
+    let completion = fixture.disk.complete(request)?;
+    match pending_read.run(
+        OperationEvent::StorageCompleted(completion),
+        fixture
+            .coordinator
+            .read_context(fixture.cache.access(&fixture.epoch))?,
+        &mut PlainCrypto,
+        |pass| pass.read_file(a, FileOffset::ZERO, &mut pending_data),
+    ) {
+        ReadTransition::Complete(result) => assert_eq!(result?, ReadBytes::from_usize(1)),
+        ReadTransition::SubmitLower { .. } => return Err(Error::DeviceIo),
+    }
+    assert_eq!(pending_data, [b'a']);
+    assert_eq!(
+        fixture.epoch.fscrypt_key_presence(first_id),
+        FscryptKeyPresence::Present
+    );
+    assert_eq!(
+        fixture.epoch.fscrypt_key_presence(second_id),
+        FscryptKeyPresence::Present
+    );
+    let mut data = [0; 8192];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(b, FileOffset::ZERO, &mut data))?,
+        ReadBytes::from_usize(data.len())
+    );
+    assert_eq!(data, [b'B'; 8192]);
+    // Exercise the allocation ownership retained by the key epoch in a subsequent disk mutation.
+    fixture.mutate(|pass| {
+        let file = pass.file(b)?;
+        pass.truncate_file(file, FileSize::from_bytes(0))
+    })?;
+    Ok(())
+}
+
+/// # Errors
+/// Returns fixture, independent inode encoding, read admission, or key publication failures.
+/// # Panics
+/// Fails if a read consumes encrypted bytes after its master key is removed.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions observe revocation before cipher execution and output copy"
+)]
+fn key_removal_revokes_encrypted_reads_and_resolved_mutations() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let a = fixture.a;
+    let key = FscryptMasterKey::from_raw(&[7; 32], &mut PlainCrypto)?;
+    let identifier = key.identifier();
+    let mut context = namespace_context(0x55);
+    for (byte, identifier_byte) in context.iter_mut().skip(8).zip(identifier.bytes()) {
+        *byte = identifier_byte;
+    }
+    fixture
+        .disk
+        .encode_inode(NodeId::File(a), 0x0008_0800, Some(&context))?;
+    let b = fixture.b;
+    fixture
+        .disk
+        .encode_inode(NodeId::File(b), 0x0008_0800, Some(&context))?;
+    let (profile, epoch, coordinator, _mmp) =
+        fixture.disk.mount(MountAccess::ReadWrite)?.into_parts();
+    fixture.profile = profile;
+    fixture.epoch = epoch;
+    fixture.coordinator = coordinator;
+    fixture.cache = MetadataCache::try_new(&fixture.epoch)?;
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let addition = ResolvedKeyChange::add(&fixture.epoch, &fixture.coordinator, ticket, key)?;
+    fixture.publish_keys(addition)?;
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let other_key = FscryptMasterKey::from_raw(&[9; 32], &mut PlainCrypto)?;
+    let pending_keys =
+        ResolvedKeyChange::add(&fixture.epoch, &fixture.coordinator, ticket, other_key)?;
+    fixture.mutate(|pass| {
+        let file = pass.file(b)?;
+        pass.truncate_file(file, FileSize::from_bytes(0))
+    })?;
+    fixture.publish_keys(pending_keys)?;
+    let payload = fixture
+        .read(|pass| pass.node_data_allocation(NodeId::File(a), FileOffset::ZERO))?
+        .and_then(DataAllocationRun::physical)
+        .ok_or(Error::InvalidExtentTree)?;
+    let mut output = [0; 1];
+    let mut read = EpochReadOperation::new(&fixture.profile);
+    let mut event = OperationEvent::Admitted;
+    let (read, request) = loop {
+        match read.run(
+            event,
+            fixture
+                .coordinator
+                .read_context(fixture.cache.access(&fixture.epoch))?,
+            &mut PlainCrypto,
+            |pass| pass.read_file(a, FileOffset::ZERO, &mut output),
+        ) {
+            ReadTransition::SubmitLower { request, suspended } if matches!(&request, StorageRequest::Read { offset, .. } if *offset == payload) =>
+            {
+                break (suspended, request);
+            }
+            ReadTransition::SubmitLower { request, suspended } => {
+                event = OperationEvent::StorageCompleted(fixture.disk.complete(request)?);
+                read = suspended;
+            }
+            ReadTransition::Complete(result) => {
+                result?;
+                return Err(Error::DeviceIo);
+            }
+        }
+    };
+    let pending_ticket = fixture.coordinator.admit_mutation()?;
+    let (pending, ()) = fixture.disk.resolve(
+        &fixture.profile,
+        &fixture.epoch,
+        &fixture.coordinator,
+        pending_ticket,
+        &mut PlainCrypto,
+        |pass| {
+            let file = pass.file(a)?;
+            pass.truncate_file(file, FileSize::from_bytes(0))
+        },
+    )?;
+    let reserved_ticket = fixture.coordinator.admit_mutation()?;
+    let (reserved, ()) = fixture.disk.resolve(
+        &fixture.profile,
+        &fixture.epoch,
+        &fixture.coordinator,
+        reserved_ticket,
+        &mut PlainCrypto,
+        |pass| {
+            let file = pass.file(a)?;
+            pass.truncate_file(file, FileSize::from_bytes(0))
+        },
+    )?;
+    let reserved = reserved.reserve(
+        fixture.coordinator.grant_intent(reserved_ticket),
+        &fixture.coordinator,
+    )?;
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let removal =
+        ResolvedKeyChange::remove(&fixture.epoch, &fixture.coordinator, ticket, identifier)?;
+    fixture.publish_keys(removal)?;
+    assert!(matches!(
+        pending.reserve(
+            fixture.coordinator.grant_intent(pending_ticket),
+            &fixture.coordinator
+        ),
+        Err(Error::ClusterReferenceConflict)
+    ));
+    assert!(matches!(
+        reserved.prepare_commit(
+            fixture
+                .coordinator
+                .acquire_commit(reserved_ticket)?
+                .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache
+        ),
+        Err(Error::ClusterReferenceConflict)
+    ));
+    let completion = fixture.disk.complete(request)?;
+    match read.run(
+        OperationEvent::StorageCompleted(completion),
+        fixture
+            .coordinator
+            .read_context(fixture.cache.access(&fixture.epoch))?,
+        &mut PlainCrypto,
+        |pass| pass.read_file(a, FileOffset::ZERO, &mut output),
+    ) {
+        ReadTransition::Complete(result) => assert_eq!(result, Err(Error::ReadConflict)),
+        ReadTransition::SubmitLower { .. } => return Err(Error::DeviceIo),
+    }
+    assert_eq!(output, [0]);
+    Ok(())
+}
+
+/// # Errors
+/// Returns fixture, independent encryption-context encoding, or read failures.
+/// # Panics
+/// Fails if rename inserts a plaintext or foreign-policy child into an encrypted directory.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "encryption policy assertions follow fallible fixture setup"
+)]
+fn rename_requires_the_encrypted_destination_policy() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let destination = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        Ok(pass
+            .create_directory(
+                root,
+                &Ext4Name::new(b"encrypted")?,
+                NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+            )?
+            .id())
+    })?;
+    fixture.disk.encode_inode(
+        NodeId::Directory(destination),
+        0x0008_0800,
+        Some(&namespace_context(0x11)),
+    )?;
+    for encrypted_source in [false, true] {
+        if encrypted_source {
+            fixture.disk.encode_inode(
+                NodeId::File(fixture.a),
+                0x0008_0800,
+                Some(&namespace_context(0x22)),
+            )?;
+        }
+        fixture.cache = MetadataCache::try_new(&fixture.epoch)?;
+        assert!(matches!(
+            fixture.mutate(|pass| {
+                let root = pass.directory(DirectoryNodeId::ROOT)?;
+                let target = pass.directory(destination)?;
+                pass.rename_child(
+                    root,
+                    &Ext4Name::new(b"concurrent-a")?,
+                    target,
+                    &Ext4Name::new(b"moved")?,
+                    NamespaceDestination::Vacant,
+                )
+            }),
+            Err(Error::UnsupportedEncryption)
+        ));
+        assert!(matches!(
+            fixture
+                .read(|pass| pass
+                    .lookup_child(DirectoryNodeId::ROOT, &Ext4Name::new(b"concurrent-a")?))?,
+            ChildLookup::Found(_)
+        ));
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns fixture, enumeration, exact lookup, unlink or recovery failures.
+/// # Panics
+/// Fails if any supported ciphertext length loses its keyless namespace identity.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions compare enumeration and lookup against independently encoded ciphertext names"
+)]
+fn locked_long_names_support_lookup_and_unlink() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let (directory, files) = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let directory = pass.create_directory(
+            root,
+            &Ext4Name::new(b"locked-long")?,
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+        )?;
+        let mut files = Vec::new();
+        for length in [184, 192, 255] {
+            let file = pass.create_file(
+                directory,
+                &Ext4Name::new(&vec![b'x'; length])?,
+                NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+            )?;
+            files.push(file.id());
+        }
+        Ok((directory.id(), files))
+    })?;
+    fixture.disk.encode_inode(
+        NodeId::Directory(directory),
+        0x0008_0800,
+        Some(&namespace_context(0x11)),
+    )?;
+    for file in files {
+        fixture.disk.encode_inode(
+            NodeId::File(file),
+            0x0008_0800,
+            Some(&namespace_context(0x11)),
+        )?;
+    }
+    fixture.remount()?;
+    let mut reader = DirectoryReader::new(directory, DirectoryScanCursor::start());
+    let mut names = Vec::new();
+    while let Some(scanned) = fixture.read(|pass| pass.next_directory_entry(&mut reader))? {
+        let entry = scanned.into_entry();
+        if matches!(entry.name().bytes(), b"." | b"..") {
+            continue;
+        }
+        assert!(entry.name().bytes().len() <= 255);
+        let visible = entry.name();
+        let found = fixture.read(|pass| pass.lookup_child(directory, visible))?;
+        assert!(matches!(found, ChildLookup::Found(child) if child.node() == entry.node()));
+        names.push(entry.name().try_to_owned_name()?);
+    }
+    assert_eq!(names.len(), 3);
+    for name in names {
+        fixture.mutate(|pass| {
+            let directory = pass.directory(directory)?;
+            pass.unlink_file(directory, &name)
+        })?;
+    }
+    fixture.remount()?;
+    let mut reader = DirectoryReader::new(directory, DirectoryScanCursor::start());
+    let mut remaining = 0;
+    while fixture
+        .read(|pass| pass.next_directory_entry(&mut reader))?
+        .is_some()
+    {
+        remaining += 1;
+    }
+    assert_eq!(remaining, 2);
+    Ok(())
+}

@@ -1,0 +1,840 @@
+//! Allocation, initialized ranges and inode reuse across transaction boundaries.
+
+use super::*;
+
+/// # Errors
+/// Propagates fixture, boundary-size mutation, commit, remount or inode encoding failure.
+/// # Panics
+/// Fails if persisted EOF exceeds ext4 limits or rejected requests issue storage effects.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions compare committed inode bytes and physical effects with independent size limits"
+)]
+fn inode_size_limits_survive_commit_and_guard_mount_admission() -> Result<()> {
+    for (huge_file, maximum) in [(false, 2_199_023_251_456_u64), (true, 17_592_186_040_320)] {
+        let mut disk = Disk::fixture();
+        let flags = fixture_u32(&disk.filesystem, 1124)?;
+        let flags = if huge_file { flags | 8 } else { flags & !8 };
+        for (target, byte) in disk
+            .filesystem
+            .iter_mut()
+            .skip(1124)
+            .zip(flags.to_le_bytes())
+        {
+            *target = byte;
+        }
+        let checksum = fixture_crc32c(
+            u32::MAX,
+            disk.filesystem.get(1024..2044).ok_or(Error::DeviceRange)?,
+        );
+        for (target, byte) in disk
+            .filesystem
+            .iter_mut()
+            .skip(2044)
+            .zip(checksum.to_le_bytes())
+        {
+            *target = byte;
+        }
+        let mut fixture = Fixture::from_disk(disk)?;
+        let id = fixture.a;
+        let last = FileOffset::from_bytes(maximum - 1);
+        fixture.mutate(|pass| {
+            let file = pass.file(id)?;
+            pass.extend_file(file, FileSize::from_bytes(maximum))?;
+            pass.write_file_range(file, last, b"x")
+        })?;
+        fixture.remount()?;
+        let node = NodeId::File(id);
+        let metadata = fixture.read(|pass| pass.load_node_metadata(node))?;
+        assert_eq!(metadata.size().bytes(), maximum);
+        let offset = fixture_inode_offset(&fixture.disk, node)?;
+        assert_eq!(
+            u64::from(fixture_u32(&fixture.disk.filesystem, offset + 4)?)
+                | (u64::from(fixture_u32(&fixture.disk.filesystem, offset + 108)?) << 32),
+            maximum
+        );
+        let mut byte = [0];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(id, last, &mut byte))?,
+            ReadBytes::from_usize(1)
+        );
+        assert_eq!(byte, *b"x");
+        let outside = maximum + 1;
+        let effects = fixture.disk.storage_effects;
+        assert_eq!(
+            fixture.mutate(|pass| {
+                let file = pass.file(id)?;
+                pass.extend_file(file, FileSize::from_bytes(outside))
+            }),
+            Err(Error::InvalidWriteRange)
+        );
+        assert_eq!(
+            fixture.mutate(|pass| {
+                let file = pass.file(id)?;
+                pass.write_file_range(file, FileOffset::from_bytes(maximum), b"x")
+            }),
+            Err(Error::InvalidWriteRange)
+        );
+        assert_eq!(
+            fixture.mutate(|pass| {
+                let file = pass.file(id)?;
+                pass.reserve_file_allocation(file, FileAllocationSize::from_bytes(outside))
+            }),
+            Err(Error::InvalidWriteRange)
+        );
+        assert_eq!(
+            fixture.mutate(|pass| {
+                let file = pass.file(id)?;
+                pass.set_file_allocation(file, FileAllocationSize::from_bytes(outside))
+            }),
+            Err(Error::InvalidWriteRange)
+        );
+        assert_eq!(fixture.disk.storage_effects, effects);
+
+        for (position, value) in [
+            (
+                offset + 4,
+                u32::try_from(outside & u64::from(u32::MAX))
+                    .map_err(|_| Error::ArithmeticOverflow)?,
+            ),
+            (
+                offset + 108,
+                u32::try_from(outside >> 32).map_err(|_| Error::ArithmeticOverflow)?,
+            ),
+        ] {
+            for (target, byte) in fixture
+                .disk
+                .filesystem
+                .iter_mut()
+                .skip(position)
+                .zip(value.to_le_bytes())
+            {
+                *target = byte;
+            }
+        }
+        let inode_flags = fixture_u32(&fixture.disk.filesystem, offset + 32)?;
+        fixture.disk.encode_inode(node, inode_flags, None)?;
+        fixture.disk.storage_effects = 0;
+        assert_eq!(
+            fixture.disk.mount(MountAccess::ReadWrite).err(),
+            Some(Error::InvalidInode)
+        );
+        assert_eq!(fixture.disk.storage_effects, 0);
+        let (profile, epoch, coordinator, _) = fixture
+            .disk
+            .mount(MountAccess::ReadOnly {
+                recovery: ReadOnlyRecovery::NoLoad,
+            })?
+            .into_parts();
+        fixture.profile = profile;
+        fixture.epoch = epoch;
+        fixture.coordinator = coordinator;
+        fixture.cache = MetadataCache::try_new(&fixture.epoch)?;
+        assert_eq!(
+            fixture.read(|pass| pass.load_node_metadata(node)).err(),
+            Some(Error::InvalidInode)
+        );
+        assert_eq!(fixture.disk.storage_effects, 0);
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns fixture, allocation, xattr, or commit failure.
+/// # Panics
+/// Fails if allocation changes EOF or releasing data allocation changes inode attributes.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions compare committed allocation and EOF after independent mutations"
+)]
+fn allocation_reservation_and_release_preserve_empty_file_attributes() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let id = fixture.a;
+    fixture.mutate(|pass| {
+        let file = pass.file(id)?;
+        pass.truncate_file(file, FileSize::from_bytes(0))?;
+        let node = pass.node(NodeId::File(id))?;
+        pass.set_xattr(
+            node,
+            XattrName::new(XattrNamespace::User, b"allocation-metadata")?,
+            XattrValue::new(&[0x5a; 256])?,
+        )
+    })?;
+    let baseline = fixture.read(|pass| pass.load_node_metadata(NodeId::File(id)))?;
+    let metadata_allocation = baseline.allocation_size().bytes();
+    assert!(metadata_allocation > 0);
+    for bound in [32_768, 0] {
+        fixture.mutate(|pass| {
+            let file = pass.file(id)?;
+            pass.set_file_allocation(file, FileAllocationSize::from_bytes(bound))
+        })?;
+        let metadata = fixture.read(|pass| pass.load_node_metadata(NodeId::File(id)))?;
+        assert_eq!(metadata.size().bytes(), 0);
+        assert_eq!(
+            metadata.allocation_size().bytes(),
+            metadata_allocation + bound
+        );
+    }
+    fixture.mutate(|pass| {
+        let file = pass.file(id)?;
+        pass.write_file_range(file, FileOffset::ZERO, b"x")?;
+        pass.truncate_file(file, FileSize::from_bytes(0))?;
+        pass.set_file_allocation(file, FileAllocationSize::from_bytes(0))
+    })?;
+    fixture.remount()?;
+    let metadata = fixture.read(|pass| pass.load_node_metadata(NodeId::File(id)))?;
+    assert_eq!(metadata.size().bytes(), 0);
+    assert_eq!(metadata.allocation_size().bytes(), metadata_allocation);
+    let attribute = fixture.read(|pass| {
+        pass.read_xattr(
+            NodeId::File(id),
+            &XattrName::new(XattrNamespace::User, b"allocation-metadata")?,
+        )
+    })?;
+    assert_eq!(
+        attribute.as_ref().map(XattrValue::bytes),
+        Some([0x5a; 256].as_slice())
+    );
+    Ok(())
+}
+
+/// # Errors
+/// Returns reservation, release, metadata or persisted payload observation failures.
+/// # Panics
+/// Fails if releasing unused allocation changes EOF, timestamps, attributes or visible bytes.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions compare persisted ext4 observations before and after allocation release"
+)]
+fn allocation_tail_release_preserves_payload_and_metadata() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let id = fixture.a;
+    let baseline = fixture.read(|pass| pass.load_node_metadata(NodeId::File(id)))?;
+    let bound = u64::from(fixture.epoch.geometry().cluster_size().bytes()) * 8;
+    fixture.mutate(|pass| {
+        let file = pass.file(id)?;
+        pass.reserve_file_allocation(file, FileAllocationSize::from_bytes(bound))
+    })?;
+    let reserved = fixture.read(|pass| pass.load_node_metadata(NodeId::File(id)))?;
+    assert!(reserved.allocation_size() > baseline.allocation_size());
+    assert!(fixture.mutate(|pass| {
+        let file = pass.file(id)?;
+        pass.trim_file_allocation(file)
+    })?);
+    fixture.remount()?;
+    let released = fixture.read(|pass| pass.load_node_metadata(NodeId::File(id)))?;
+    assert_eq!(released.size(), reserved.size());
+    assert_eq!(released.allocation_size(), baseline.allocation_size());
+    assert_eq!(released.times(), reserved.times());
+    assert_eq!(released.security(), reserved.security());
+    let mut payload = [0xff; 1];
+    fixture.read(|pass| pass.read_file(id, FileOffset::ZERO, &mut payload))?;
+    assert_eq!(payload, [b'a']);
+    fixture.mutate(|pass| {
+        let file = pass.file(id)?;
+        pass.truncate_file(file, FileSize::from_bytes(0))?;
+        let node = pass.node(NodeId::File(id))?;
+        pass.set_xattr(
+            node,
+            XattrName::new(XattrNamespace::User, b"tail-metadata")?,
+            XattrValue::new(&[0x5a; 256])?,
+        )?;
+        pass.reserve_file_allocation(file, FileAllocationSize::from_bytes(bound))
+    })?;
+    let before = fixture.read(|pass| pass.load_node_metadata(NodeId::File(id)))?;
+    assert!(fixture.mutate(|pass| {
+        let file = pass.file(id)?;
+        pass.trim_file_allocation(file)
+    })?);
+    fixture.remount()?;
+    let empty = fixture.read(|pass| pass.load_node_metadata(NodeId::File(id)))?;
+    assert_eq!(empty.size().bytes(), 0);
+    assert!(empty.allocation_size().bytes() > 0);
+    assert!(empty.allocation_size() < before.allocation_size());
+    let attribute = fixture.read(|pass| {
+        pass.read_xattr(
+            NodeId::File(id),
+            &XattrName::new(XattrNamespace::User, b"tail-metadata")?,
+        )
+    })?;
+    assert_eq!(
+        attribute.as_ref().map(XattrValue::bytes),
+        Some([0x5a; 256].as_slice())
+    );
+    Ok(())
+}
+
+/// # Errors
+/// Returns sparse write, trim or remount failure.
+/// # Panics
+/// Fails if allocation cleanup fills sparse holes or modifies an unreserved data map.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "independent EOF, allocation and payload observations protect sparse cleanup"
+)]
+fn allocation_tail_release_keeps_sparse_holes() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let id = fixture.a;
+    let offset = u64::from(fixture.epoch.geometry().cluster_size().bytes()) * 2;
+    fixture.mutate(|pass| {
+        let file = pass.file(id)?;
+        pass.write_file_range(file, FileOffset::from_bytes(offset), b"Z")
+    })?;
+    let before = fixture.read(|pass| pass.load_node_metadata(NodeId::File(id)))?;
+    let other = fixture.b;
+    assert!(!fixture.mutate(|pass| {
+        let file = pass.file(id)?;
+        let changed = pass.trim_file_allocation(file)?;
+        // A transaction may combine a no-op trim with a mutation of another inode.
+        let other = pass.file(other)?;
+        pass.write_file_range(other, FileOffset::ZERO, b"B")?;
+        Ok(changed)
+    })?);
+    fixture.remount()?;
+    let after = fixture.read(|pass| pass.load_node_metadata(NodeId::File(id)))?;
+    assert_eq!(before, after);
+    let mut payload = [0xff; 1];
+    fixture.read(|pass| pass.read_file(id, FileOffset::from_bytes(offset / 2), &mut payload))?;
+    assert_eq!(payload, [0]);
+    Ok(())
+}
+
+/// # Errors
+/// Returns fixture reservation, independent inode encoding or remount failure.
+/// # Panics
+/// Fails if reclaiming an immutable file's allocation changes persistent storage.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "independent inode flags and device effects verify the rejected allocation release"
+)]
+fn protected_allocation_tail_release_has_no_storage_effect() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let id = fixture.a;
+    fixture.mutate(|pass| {
+        let file = pass.file(id)?;
+        pass.reserve_file_allocation(file, FileAllocationSize::from_bytes(32_768))
+    })?;
+    // Independently encode EXT4_EXTENTS_FL | EXT4_IMMUTABLE_FL.
+    fixture
+        .disk
+        .encode_inode(NodeId::File(id), 0x0008_0010, None)?;
+    fixture.remount()?;
+    let before = fixture.disk.storage_effects;
+    assert_eq!(
+        fixture.mutate(|pass| {
+            let file = pass.file(id)?;
+            pass.trim_file_allocation(file)
+        }),
+        Err(Error::UnsupportedInodeMutation)
+    );
+    assert_eq!(fixture.disk.storage_effects, before);
+    Ok(())
+}
+
+/// # Errors
+/// Returns fixture encoding, mounting, allocation or recovery failure.
+/// # Panics
+/// Fails if allocation consumes reserved blocks, a rejected pass writes, or frees stay unavailable.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions check committed and rejected allocation effects against independent reservation bytes"
+)]
+fn reserved_blocks_bound_staged_allocation_and_survive_remount() -> Result<()> {
+    let baseline = Fixture::new()?;
+    let reserved = u32::try_from(baseline.epoch.geometry().free_cluster_count().as_u64())
+        .map_err(|_| Error::ArithmeticOverflow)?
+        .checked_sub(1)
+        .ok_or(Error::NoSpace)?;
+    let mut disk = Disk::fixture();
+    for (destination, source) in disk
+        .filesystem
+        .get_mut(1032..1036)
+        .ok_or(Error::DeviceRange)?
+        .iter_mut()
+        .zip(reserved.to_le_bytes())
+    {
+        *destination = source;
+    }
+    let crc = fixture_crc32c(
+        u32::MAX,
+        disk.filesystem.get(1024..2044).ok_or(Error::DeviceRange)?,
+    );
+    for (destination, source) in disk
+        .filesystem
+        .get_mut(2044..2048)
+        .ok_or(Error::DeviceRange)?
+        .iter_mut()
+        .zip(crc.to_le_bytes())
+    {
+        *destination = source;
+    }
+    let mut fixture = Fixture::from_disk(disk)?;
+    let file = fixture.a;
+    let block_bytes = u64::from(fixture.epoch.geometry().block_size().bytes());
+    let two_blocks = FileAllocationSize::from_bytes(
+        block_bytes
+            .checked_mul(2)
+            .ok_or(Error::ArithmeticOverflow)?,
+    );
+    let three_blocks = FileAllocationSize::from_bytes(
+        block_bytes
+            .checked_mul(3)
+            .ok_or(Error::ArithmeticOverflow)?,
+    );
+    let four_blocks = FileAllocationSize::from_bytes(
+        block_bytes
+            .checked_mul(4)
+            .ok_or(Error::ArithmeticOverflow)?,
+    );
+    assert_eq!(
+        fixture.epoch.geometry().available_cluster_count().as_u64(),
+        1
+    );
+    let effects = fixture.disk.storage_effects;
+    assert_eq!(
+        fixture.mutate(|pass| {
+            let file = pass.file(file)?;
+            pass.reserve_file_allocation(file, four_blocks)
+        }),
+        Err(Error::NoSpace)
+    );
+    assert_eq!(fixture.disk.storage_effects, effects);
+    assert_eq!(
+        fixture.epoch.geometry().available_cluster_count().as_u64(),
+        1
+    );
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.reserve_file_allocation(file, two_blocks)
+    })?;
+    assert_eq!(
+        fixture.epoch.geometry().available_cluster_count().as_u64(),
+        0
+    );
+    assert_eq!(
+        fixture.epoch.geometry().free_cluster_count().as_u64(),
+        u64::from(reserved)
+    );
+    fixture.remount()?;
+    assert_eq!(
+        fixture.epoch.geometry().available_cluster_count().as_u64(),
+        0
+    );
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, 1032)?, reserved);
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, 1364)?, 0);
+    let effects = fixture.disk.storage_effects;
+    assert_eq!(
+        fixture.mutate(|pass| {
+            let file = pass.file(file)?;
+            pass.reserve_file_allocation(file, three_blocks)
+        }),
+        Err(Error::NoSpace)
+    );
+    assert_eq!(fixture.disk.storage_effects, effects);
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.write_file_range(file, FileOffset::ZERO, b"reserved-space overwrite")
+    })?;
+    let other = fixture.b;
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.truncate_file(file, FileSize::from_bytes(0))?;
+        let other = pass.file(other)?;
+        pass.reserve_file_allocation(other, two_blocks)
+    })?;
+    assert_eq!(
+        fixture.epoch.geometry().available_cluster_count().as_u64(),
+        1
+    );
+    Ok(())
+}
+
+/// # Errors
+/// Propagates fixture setup, independent inode decoding, and committed allocation observation failures.
+/// # Panics
+/// Fails if direct-map admission exposes unwritten or sparse bytes, or changes physical coordinates.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions compare the direct map with independent inode extent fields and zero-read contracts"
+)]
+fn contiguous_storage_requires_initialized_payload_and_matches_inode_vector() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    let bytes = u64::from(fixture.epoch.geometry().block_size().bytes());
+    let initialized =
+        alloc::vec![b'a'; usize::try_from(bytes).map_err(|_| Error::ArithmeticOverflow)?];
+    fixture.mutate(|pass| {
+        let target = pass.file(file)?;
+        pass.write_file_range(target, FileOffset::ZERO, &initialized)
+    })?;
+    let inode = fixture_inode_offset(&fixture.disk, NodeId::File(file))?;
+    let physical_low = u64::from(fixture_u32(&fixture.disk.filesystem, inode + 60)?);
+    let high: [u8; 2] = fixture
+        .disk
+        .filesystem
+        .get(inode + 58..inode + 60)
+        .ok_or(Error::DeviceRange)?
+        .try_into()
+        .map_err(|_| Error::DeviceRange)?;
+    let physical_block = physical_low | (u64::from(u16::from_le_bytes(high)) << 32);
+    let expected_physical = physical_block
+        .checked_mul(bytes)
+        .ok_or(Error::ArithmeticOverflow)?;
+    let storage = fixture.read(|pass| pass.contiguous_file_storage(file))?;
+    assert_eq!(storage.physical().get(), expected_physical);
+    assert_eq!(
+        storage.logical_size().bytes(),
+        u64::from(fixture_u32(&fixture.disk.filesystem, inode + 4)?)
+    );
+    let previous = storage.initialized_length().bytes();
+    fixture.mutate(|pass| {
+        let target = pass.file(file)?;
+        pass.reserve_file_allocation(target, FileAllocationSize::from_bytes(previous + bytes))?;
+        pass.extend_file(target, FileSize::from_bytes(previous + bytes))
+    })?;
+    assert_eq!(
+        fixture.read(|pass| pass.contiguous_file_storage(file)),
+        Err(Error::UnsupportedInodeMutation)
+    );
+    fixture.mutate(|pass| {
+        let target = pass.file(file)?;
+        pass.truncate_file(target, FileSize::from_bytes(0))?;
+        pass.extend_file(target, FileSize::from_bytes(bytes))
+    })?;
+    assert_eq!(
+        fixture.read(|pass| pass.contiguous_file_storage(file)),
+        Err(Error::UnsupportedInodeMutation)
+    );
+    Ok(())
+}
+
+/// # Errors
+/// Returns fixture, independent descriptor decoding or committed read failures.
+/// # Panics
+/// Panics if the Windows-facing allocation observation differs from the on-disk bitmap.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "fallible fixture setup propagates errors while assertions compare independent bitmap bytes"
+)]
+fn committed_allocation_bitmap_matches_independent_descriptor_bytes() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let source = &fixture.disk.filesystem;
+    let field = |offset: usize| -> Result<u32> {
+        let bytes: [u8; 4] = source
+            .get(offset..offset.checked_add(4).ok_or(Error::ArithmeticOverflow)?)
+            .ok_or(Error::DeviceRange)?
+            .try_into()
+            .map_err(|_| Error::DeviceRange)?;
+        Ok(u32::from_le_bytes(bytes))
+    };
+    let block_bytes = 1024_usize
+        .checked_shl(field(1048)?)
+        .ok_or(Error::ArithmeticOverflow)?;
+    let descriptor = usize::try_from(field(1044)?)
+        .map_err(|_| Error::ArithmeticOverflow)?
+        .checked_add(1)
+        .and_then(|block| block.checked_mul(block_bytes))
+        .ok_or(Error::ArithmeticOverflow)?;
+    let bitmap = usize::try_from(field(descriptor)?)
+        .map_err(|_| Error::ArithmeticOverflow)?
+        .checked_mul(block_bytes)
+        .ok_or(Error::ArithmeticOverflow)?;
+    let expected: [u8; 16] = source
+        .get(bitmap..bitmap.checked_add(16).ok_or(Error::ArithmeticOverflow)?)
+        .ok_or(Error::DeviceRange)?
+        .try_into()
+        .map_err(|_| Error::DeviceRange)?;
+    let mut actual = [0xA5; 16];
+    let count =
+        fixture.read(|pass| pass.read_cluster_bitmap(ClusterAddress::new(0), &mut actual))?;
+    assert_eq!(count.as_u64(), 128);
+    assert_eq!(actual, expected);
+    let total = fixture.epoch.geometry().cluster_count().as_u64();
+    assert_eq!(
+        fixture.read(|pass| pass.read_cluster_bitmap(ClusterAddress::new(total), &mut actual)),
+        Err(Error::DeviceRange)
+    );
+    Ok(())
+}
+
+/// # Errors
+/// Returns fixture, mutation, durability or payload-read failures.
+/// # Panics
+/// Fails if released journal images overwrite a successor owner's bytes after checkpoint.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions compare committed payloads with independent write inputs"
+)]
+fn block_release_retires_staged_images_across_persistence_policies() -> Result<()> {
+    for offset in [FileOffset::ZERO, FileOffset::from_bytes(4096)] {
+        let mut fixture = Fixture::new()?;
+        let a = fixture.a;
+        let b = fixture.b;
+        fixture
+            .disk
+            .encode_inode(NodeId::File(a), 0x0008_4000, None)?;
+        fixture.remount()?;
+        fixture.mutate(|pass| {
+            let a = pass.file(a)?;
+            let b = pass.file(b)?;
+            pass.write_file_range(a, offset, b"J")?;
+            pass.truncate_file(a, FileSize::from_bytes(0))?;
+            pass.truncate_file(b, FileSize::from_bytes(0))?;
+            pass.write_file_range(b, FileOffset::ZERO, b"NEW")
+        })?;
+        let mut output = [0; 3];
+        fixture.read(|pass| pass.read_file(b, FileOffset::ZERO, &mut output))?;
+        assert_eq!(&output, b"NEW");
+        fixture.remount()?;
+        fixture.read(|pass| pass.read_file(b, FileOffset::ZERO, &mut output))?;
+        assert_eq!(&output, b"NEW");
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns fixture, write-plan, storage-flush, remount or payload-read failures.
+/// # Panics
+/// Fails if allocation overwrites a committed owner before its retirement is committed.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions observe the old filesystem after an interrupted commit"
+)]
+fn allocation_preserves_committed_owners_until_the_retirement_commit() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let a = fixture.a;
+    let b = fixture.b;
+    fixture
+        .disk
+        .encode_inode(NodeId::File(a), 0x0008_4000, None)?;
+    fixture.remount()?;
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let (resolved, ()) = fixture.disk.resolve(
+        &fixture.profile,
+        &fixture.epoch,
+        &fixture.coordinator,
+        ticket,
+        &mut PlainCrypto,
+        |pass| {
+            let a = pass.file(a)?;
+            let b = pass.file(b)?;
+            pass.write_file_range(a, FileOffset::ZERO, b"J")?;
+            pass.truncate_file(a, FileSize::from_bytes(0))?;
+            pass.truncate_file(b, FileSize::from_bytes(0))?;
+            pass.write_file_range(b, FileOffset::ZERO, b"NEW")
+        },
+    )?;
+    let prepared = resolved
+        .reserve(
+            fixture.coordinator.grant_intent(ticket),
+            &fixture.coordinator,
+        )?
+        .prepare_commit(
+            fixture
+                .coordinator
+                .acquire_commit(ticket)?
+                .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache,
+        )?;
+    let ordered = fixture.disk.sequence(prepared.start())?;
+    let payload_sequence = fixture.disk.transfer(ordered.submit())?;
+    drop(payload_sequence);
+    fixture.remount()?;
+    for (file, expected) in [(a, b'a'), (b, b'b')] {
+        let mut output = [0; 1];
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut output))?;
+        assert_eq!(output, [expected]);
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns fixture, inode allocation, namespace, commit, remount or payload-read failure.
+/// # Panics
+/// Fails if retiring committed or newly created inodes prevents an atomic replacement.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions observe the replacement namespace and contents after commit and remount"
+)]
+fn transaction_inode_retirement_preserves_replacement_and_next_transaction_allocation() -> Result<()>
+{
+    let mut fixture = Fixture::new()?;
+    let replacement = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        pass.unlink_file(root, &Ext4Name::new(b"concurrent-a")?)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        let transient = pass.create_file(root, &Ext4Name::new(b"transient")?, metadata)?;
+        pass.write_file_range(transient, FileOffset::ZERO, b"temporary")?;
+        pass.unlink_file(root, &Ext4Name::new(b"transient")?)?;
+        let replacement = pass.create_file(root, &Ext4Name::new(b"replacement")?, metadata)?;
+        pass.write_file_range(replacement, FileOffset::ZERO, b"replacement")?;
+        Ok(replacement.id())
+    })?;
+    fixture.remount()?;
+    let mut bytes = [0; 11];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(replacement, FileOffset::ZERO, &mut bytes))?,
+        ReadBytes::from_usize(11)
+    );
+    assert_eq!(&bytes, b"replacement");
+    for name in [b"concurrent-a".as_slice(), b"transient".as_slice()] {
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &Ext4Name::new(name)?))?,
+            ChildLookup::NotFound
+        ));
+    }
+    let next = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let next = pass.create_file(
+            root,
+            &Ext4Name::new(b"next")?,
+            NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+        )?;
+        pass.write_file_range(next, FileOffset::ZERO, b"next")?;
+        Ok(next.id())
+    })?;
+    fixture.remount()?;
+    let mut bytes = [0; 4];
+    fixture.read(|pass| pass.read_file(next, FileOffset::ZERO, &mut bytes))?;
+    assert_eq!(&bytes, b"next");
+    Ok(())
+}
+
+/// # Errors
+/// Returns fixture, hard-link, resolution, commit or inode-reuse failures.
+/// # Panics
+/// Fails if a surviving link retires its allocation or final unlink omits its retirement.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions observe resolved lifecycle publications and committed namespace behavior"
+)]
+fn final_unlink_publishes_retirement_before_inode_reuse() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    let offset = fixture_inode_offset(&fixture.disk, NodeId::File(file))?
+        .checked_add(100)
+        .ok_or(Error::ArithmeticOverflow)?;
+    let original_generation = fixture_u32(&fixture.disk.filesystem, offset)?;
+    assert_ne!(original_generation, 0);
+    fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let source = pass.hard_link_source(HardLinkNodeId::File(file))?;
+        pass.create_hard_link(
+            source,
+            root,
+            &Ext4Name::new(b"retained-alias")?,
+            NamespaceDestination::Vacant,
+        )
+    })?;
+    for (name, final_link) in [
+        (b"retained-alias".as_slice(), false),
+        (b"concurrent-a".as_slice(), true),
+    ] {
+        let ticket = fixture.coordinator.admit_mutation()?;
+        let (resolved, ()) = fixture.disk.resolve(
+            &fixture.profile,
+            &fixture.epoch,
+            &fixture.coordinator,
+            ticket,
+            &mut PlainCrypto,
+            |pass| {
+                let root = pass.directory(DirectoryNodeId::ROOT)?;
+                pass.unlink_file(root, &Ext4Name::new(name)?)
+            },
+        )?;
+        let reserved = resolved.reserve(
+            fixture.coordinator.grant_intent(ticket),
+            &fixture.coordinator,
+        )?;
+        let updates = reserved.node_metadata_updates();
+        assert_eq!(
+            updates.iter().any(|update| matches!(update,
+                NodeMetadataUpdate::Retired { inode } if *inode == NodeId::File(file).inode()
+            )),
+            final_link
+        );
+        assert_eq!(
+            updates.iter().any(|update| matches!(update,
+                NodeMetadataUpdate::Live { metadata, .. } if metadata.node() == NodeId::File(file)
+            )),
+            !final_link
+        );
+        let ready = reserved.prepare_commit(
+            fixture
+                .coordinator
+                .acquire_commit(ticket)?
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache,
+        )?;
+        fixture.epoch =
+            fixture
+                .disk
+                .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+    }
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, offset)?,
+        original_generation
+    );
+    let replacement = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let replacement = pass.create_file(
+            root,
+            &Ext4Name::new(b"concurrent-a")?,
+            NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+        )?;
+        pass.write_file_range(replacement, FileOffset::ZERO, b"replacement")?;
+        Ok(replacement.id())
+    })?;
+    // This fixture's first-free allocator must exercise the retired number, not a fresh slot.
+    assert_eq!(replacement, file);
+    fixture.remount()?;
+    let replacement_generation = fixture_u32(&fixture.disk.filesystem, offset)?;
+    assert_ne!(replacement_generation, 0);
+    assert_ne!(replacement_generation, original_generation);
+    let mut bytes = [0; 11];
+    fixture.read(|pass| pass.read_file(replacement, FileOffset::ZERO, &mut bytes))?;
+    assert_eq!(&bytes, b"replacement");
+
+    let name = Ext4Name::new(b"concurrent-a")?;
+    fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        pass.unlink_file(root, &name)
+    })?;
+    let end = offset.checked_add(4).ok_or(Error::ArithmeticOverflow)?;
+    for (byte, source) in fixture
+        .disk
+        .filesystem
+        .get_mut(offset..end)
+        .ok_or(Error::DeviceRange)?
+        .iter_mut()
+        .zip(u32::MAX.to_le_bytes())
+    {
+        *byte = source;
+    }
+    fixture.remount()?;
+    let wrapped = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        Ok(pass.create_file(root, &name, metadata)?.id())
+    })?;
+    assert_eq!(wrapped, file);
+    fixture.remount()?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, offset)?, 1);
+    Ok(())
+}
