@@ -33,6 +33,7 @@ use journal_fixtures::{journal_fixture_directory, parse_journal_fixture_manifest
 use journal_image::JournalInteropCase;
 use journal_replay::{verify_external_journal_fixture, verify_linux_generated_journal_case};
 use live_recovery::verify_live_recovery_fixture;
+#[cfg(windows)]
 pub(crate) use live_recovery::{
     LIVE_RECOVERY_PATH, LIVE_RECOVERY_PAYLOAD, stage_live_journal_recovery,
 };
