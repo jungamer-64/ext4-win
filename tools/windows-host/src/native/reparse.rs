@@ -22,6 +22,25 @@ use windows_sys::{
     },
 };
 
+/// Owns one `FILE_FULL_EA_INFORMATION` buffer at the longword alignment required by Windows.
+#[repr(align(4))]
+struct AlignedEa<const N: usize> {
+    /// Serialized EA record bytes passed to `NtSetEaFile`.
+    bytes: [u8; N],
+}
+
+impl<const N: usize> AlignedEa<N> {
+    /// Creates an aligned EA record from its serialized bytes.
+    const fn new(bytes: [u8; N]) -> Self {
+        Self { bytes }
+    }
+
+    /// Borrows the exact serialized record without changing its alignment.
+    const fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// Creates one empty probe file and checks the actual Windows FSCTL and EA contracts.
 /// The probe belongs to the caller's disposable volume.
 /// # Errors
@@ -48,14 +67,14 @@ fn lifecycle(file: &FileHandle) -> io::Result<()> {
         b'p', 0, b'h', 0, b'a', 0, b'.', 0, b'b', 0, b'i', 0, b'n', 0,
     ];
     // FILE_FULL_EA_INFORMATION with one name ("PROBE") and one value byte.
-    let ea = [
+    let ea = AlignedEa::new([
         0, 0, 0, 0, 0, 5, 1, 0, b'P', b'R', b'O', b'B', b'E', 0, 0x51,
-    ];
-    let delete_ea = [0, 0, 0, 0, 0, 5, 0, 0, b'P', b'R', b'O', b'B', b'E', 0];
+    ]);
+    let delete_ea = AlignedEa::new([0, 0, 0, 0, 0, 5, 0, 0, b'P', b'R', b'O', b'B', b'E', 0]);
     let [tag0, tag1, tag2, tag3] = IO_REPARSE_TAG_SYMLINK.to_le_bytes();
     let delete_reparse = [tag0, tag1, tag2, tag3, 0, 0, 0, 0];
 
-    set_ea(file, &ea, STATUS_SUCCESS)?;
+    set_ea(file, ea.as_bytes(), STATUS_SUCCESS)?;
     fsctl(
         file,
         FSCTL_SET_REPARSE_POINT,
@@ -70,8 +89,8 @@ fn lifecycle(file: &FileHandle) -> io::Result<()> {
         &mut [0xA5; 38],
         STATUS_NOT_A_REPARSE_POINT,
     )?;
-    require_ea(file, &ea)?;
-    set_ea(file, &delete_ea, STATUS_SUCCESS)?;
+    require_ea(file, ea.as_bytes())?;
+    set_ea(file, delete_ea.as_bytes(), STATUS_SUCCESS)?;
     fsctl(
         file,
         FSCTL_SET_REPARSE_POINT,
@@ -79,7 +98,7 @@ fn lifecycle(file: &FileHandle) -> io::Result<()> {
         &mut [],
         STATUS_SUCCESS,
     )?;
-    set_ea(file, &ea, STATUS_EAS_NOT_SUPPORTED)?;
+    set_ea(file, ea.as_bytes(), STATUS_EAS_NOT_SUPPORTED)?;
 
     let mut short = [0xA5; 27];
     fsctl(
@@ -135,8 +154,8 @@ fn lifecycle(file: &FileHandle) -> io::Result<()> {
         &mut output,
         STATUS_NOT_A_REPARSE_POINT,
     )?;
-    set_ea(file, &ea, STATUS_SUCCESS)?;
-    require_ea(file, &ea)
+    set_ea(file, ea.as_bytes(), STATUS_SUCCESS)?;
+    require_ea(file, ea.as_bytes())
 }
 
 /// Returns the information published to user mode with the exact expected status.
@@ -240,4 +259,19 @@ fn require_ea(file: &FileHandle, expected: &[u8]) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AlignedEa;
+
+    /// The wrapper keeps EA records at the longword alignment required by the native API.
+    ///
+    /// # Panics
+    /// Panics if the alignment wrapper no longer provides the required longword boundary.
+    #[test]
+    fn ea_records_use_longword_alignment() {
+        assert_eq!(core::mem::align_of::<AlignedEa<15>>(), 4);
+        assert_eq!(core::mem::align_of::<AlignedEa<14>>(), 4);
+    }
 }
