@@ -55,6 +55,61 @@ fn execute(arguments: Vec<String>) -> io::Result<Value> {
     {
         return Ok(json!({"usage": usage().to_string(), "success": true}));
     }
+    let parsed = parse_arguments(&command, arguments)?;
+    match command.as_str() {
+        "host" => Ok(host_tools()),
+        "service" => service(parsed.option("--name").unwrap_or("ext4win")),
+        "volume" => volume(parsed.required_input()?),
+        "stack" => execute_stack(&parsed),
+        "completion" => execute_completion(&parsed),
+        "extent" => execute_extent(&parsed),
+        "waits" => execute_waits(&parsed),
+        _ => Err(usage()),
+    }
+}
+
+/// Parsed command arguments after generic grammar and option-count validation.
+#[derive(Debug)]
+struct ParsedArguments {
+    /// The selected command's single positional operand, if supplied.
+    input: Option<String>,
+    /// Values in command-line order, including repeatable address and match options.
+    options: BTreeMap<String, Vec<String>>,
+}
+
+impl ParsedArguments {
+    /// Returns the one positional input required by the selected diagnostic.
+    /// # Errors
+    /// Returns the command usage when the positional input is missing.
+    fn required_input(&self) -> io::Result<&str> {
+        self.input.as_deref().ok_or_else(usage)
+    }
+
+    /// Returns the first value supplied for an option.
+    fn option(&self, name: &str) -> Option<&str> {
+        self.options
+            .get(name)
+            .and_then(|values| values.first())
+            .map(String::as_str)
+    }
+}
+
+/// Parses one command's positional input and options.
+/// # Errors
+/// Returns malformed, repeated, or command-incompatible arguments.
+fn parse_arguments(
+    command: &str,
+    arguments: impl IntoIterator<Item = String>,
+) -> io::Result<ParsedArguments> {
+    let permitted: &[&str] = match command {
+        "host" | "volume" => &[],
+        "service" => &["--name"],
+        "stack" => &["--limit", "--rva"],
+        "completion" => &["--max-blocks"],
+        "extent" => &["--superblock", "--block", "--inode", "--generation"],
+        "waits" => &["--limit", "--match", "--encoding"],
+        _ => return Err(usage()),
+    };
     let mut input = None;
     let mut options = BTreeMap::<String, Vec<String>>::new();
     let mut words = arguments.into_iter();
@@ -66,147 +121,150 @@ fn execute(arguments: Vec<String>) -> io::Result<Value> {
             return Err(usage());
         }
     }
-    let permitted: &[&str] = match command.as_str() {
-        "host" | "volume" => &[],
-        "service" => &["--name"],
-        "stack" => &["--limit", "--rva"],
-        "completion" => &["--max-blocks"],
-        "extent" => &["--superblock", "--block", "--inode", "--generation"],
-        "waits" => &["--limit", "--match", "--encoding"],
-        _ => return Err(usage()),
-    };
     if options.keys().any(|key| !permitted.contains(&key.as_str()))
         || options
             .iter()
             .any(|(key, values)| values.len() != 1 && key != "--match" && key != "--rva")
+        || matches!(command, "host" | "service" | "extent") && input.is_some()
     {
         return Err(usage());
     }
-    if matches!(command.as_str(), "host" | "service" | "extent") && input.is_some() {
-        return Err(usage());
+    Ok(ParsedArguments { input, options })
+}
+
+/// Executes the recorded stack-frame diagnostic.
+/// # Errors
+/// Returns artifact, parsing, or numeric-input failures.
+fn execute_stack(arguments: &ParsedArguments) -> io::Result<Value> {
+    let snapshot =
+        artifact::Snapshot::read(Path::new(arguments.required_input()?), &["sys", "map"])?;
+    let map = text(snapshot.bytes("map")?)?;
+    let frames = pe::frames(snapshot.bytes("sys")?, map)?;
+    let limit = positive(arguments.option("--limit").unwrap_or("20"))?;
+    let mut addresses = Vec::new();
+    for rva in arguments.options.get("--rva").into_iter().flatten() {
+        let rva = number(rva)?;
+        let frame = frames
+            .iter()
+            .find(|frame| frame.begin <= rva && rva < frame.end);
+        addresses.push(json!({"rva": rva, "frame": frame.map(pe::Frame::report),
+            "offset_in_function": frame.and_then(|frame| rva.checked_sub(frame.begin))}));
     }
-    let required_input = || input.as_deref().ok_or_else(usage);
-    let option = |name: &str| {
-        options
-            .get(name)
-            .and_then(|values| values.first())
-            .map(String::as_str)
-    };
-    match command.as_str() {
-        "host" => Ok(host_tools()),
-        "service" => service(option("--name").unwrap_or("ext4win")),
-        "volume" => volume(required_input()?),
-        "stack" | "completion" => {
-            let kinds: &[&str] = if command == "stack" {
-                &["sys", "map"]
-            } else {
-                &["sys", "map", "ir"]
-            };
-            let snapshot = artifact::Snapshot::read(Path::new(required_input()?), kinds)?;
-            let mut report = if command == "stack" {
-                let map = text(snapshot.bytes("map")?)?;
-                let frames = pe::frames(snapshot.bytes("sys")?, map)?;
-                let limit = positive(option("--limit").unwrap_or("20"))?;
-                let mut addresses = Vec::new();
-                for rva in options.get("--rva").into_iter().flatten() {
-                    let rva = number(rva)?;
-                    let frame = frames
-                        .iter()
-                        .find(|frame| frame.begin <= rva && rva < frame.end);
-                    addresses.push(json!({"rva": rva, "frame": frame.map(pe::Frame::report),
-                        "offset_in_function": frame.and_then(|frame| rva.checked_sub(frame.begin))}));
-                }
-                json!({"function_count": frames.len(), "largest_frames": frames.iter().take(limit).map(pe::Frame::report).collect::<Vec<_>>(), "addresses": addresses,
-                    "scope": "Fixed prolog frames only; excludes return addresses, callees, dynamic allocation and interrupts."})
-            } else {
-                completion::check(
-                    text(snapshot.bytes("ir")?)?,
-                    positive(option("--max-blocks").unwrap_or("64"))?,
-                )?
-            };
-            let object = report
-                .as_object_mut()
-                .ok_or_else(|| invalid("non-object analysis report"))?;
-            object.insert("artifact_id".into(), json!(snapshot.identity));
-            object.insert("recorded_source_sha256".into(), json!(snapshot.source));
-            object.insert("artifact_sha256".into(), json!(snapshot.digests));
-            object.insert("success".into(), json!(true));
-            Ok(report)
+    let report = json!({"function_count": frames.len(), "largest_frames": frames.iter().take(limit).map(pe::Frame::report).collect::<Vec<_>>(), "addresses": addresses,
+        "scope": "Fixed prolog frames only; excludes return addresses, callees, dynamic allocation and interrupts."});
+    decorate_snapshot_report(snapshot, report)
+}
+
+/// Executes the recorded completion-reactor diagnostic.
+/// # Errors
+/// Returns artifact, text, or numeric-input failures.
+fn execute_completion(arguments: &ParsedArguments) -> io::Result<Value> {
+    let snapshot = artifact::Snapshot::read(
+        Path::new(arguments.required_input()?),
+        &["sys", "map", "ir"],
+    )?;
+    let report = completion::check(
+        text(snapshot.bytes("ir")?)?,
+        positive(arguments.option("--max-blocks").unwrap_or("64"))?,
+    )?;
+    decorate_snapshot_report(snapshot, report)
+}
+
+/// Adds the immutable artifact identity to one analysis report.
+/// # Errors
+/// Returns an error when a diagnostic does not produce an object report.
+fn decorate_snapshot_report(snapshot: artifact::Snapshot, mut report: Value) -> io::Result<Value> {
+    let object = report
+        .as_object_mut()
+        .ok_or_else(|| invalid("non-object analysis report"))?;
+    object.insert("artifact_id".into(), json!(snapshot.identity));
+    object.insert("recorded_source_sha256".into(), json!(snapshot.source));
+    object.insert("artifact_sha256".into(), json!(snapshot.digests));
+    object.insert("success".into(), json!(true));
+    Ok(report)
+}
+
+/// Executes the extent checksum diagnostic.
+/// # Errors
+/// Returns input, file, numeric, or checksum failures.
+fn execute_extent(arguments: &ParsedArguments) -> io::Result<Value> {
+    let superblock = fs::read(arguments.option("--superblock").ok_or_else(usage)?)?;
+    let block = fs::read(arguments.option("--block").ok_or_else(usage)?)?;
+    let inode = number(arguments.option("--inode").ok_or_else(usage)?)?;
+    let generation = number(arguments.option("--generation").ok_or_else(usage)?)?;
+    let mut report = extent::check(&superblock, inode, generation, &block)?;
+    let fields = report
+        .as_object_mut()
+        .ok_or_else(|| invalid("non-object checksum report"))?;
+    fields.insert(
+        "superblock_sha256".into(),
+        json!(artifact::digest(&superblock)),
+    );
+    fields.insert("block_sha256".into(), json!(artifact::digest(&block)));
+    Ok(report)
+}
+
+/// Executes the bounded thread-section diagnostic.
+/// # Errors
+/// Returns input, encoding, decoding, or matching failures.
+fn execute_waits(arguments: &ParsedArguments) -> io::Result<Value> {
+    let encoding = arguments.option("--encoding").unwrap_or("utf-8");
+    if !matches!(encoding, "utf-8" | "utf8" | "utf-16" | "utf-16le" | "ascii") {
+        return Err(invalid(
+            "supported encodings: utf-8, utf-16, utf-16le, ascii",
+        ));
+    }
+    let content = decode_log(fs::read(arguments.required_input()?)?, encoding)?;
+    let defaults = vec![
+        "ext4win!".to_owned(),
+        "FltpPerformPost".to_owned(),
+        "FltpQueryInformation".to_owned(),
+        "CcCopyRead".to_owned(),
+        "CcWaitFor".to_owned(),
+        "FsRtlCheckOplock".to_owned(),
+    ];
+    waits(
+        &content,
+        arguments.options.get("--match").unwrap_or(&defaults),
+        positive(arguments.option("--limit").unwrap_or("20"))?,
+    )
+}
+
+/// Decodes one diagnostic log according to its explicit encoding.
+/// # Errors
+/// Returns malformed byte order marks, invalid text, or unsupported byte sequences.
+fn decode_log(bytes: Vec<u8>, encoding: &str) -> io::Result<String> {
+    if encoding.starts_with("utf-16") {
+        if bytes.len() % 2 != 0 {
+            return Err(invalid("truncated UTF-16 log"));
         }
-        "extent" => {
-            let superblock = fs::read(option("--superblock").ok_or_else(usage)?)?;
-            let block = fs::read(option("--block").ok_or_else(usage)?)?;
-            let inode = number(option("--inode").ok_or_else(usage)?)?;
-            let generation = number(option("--generation").ok_or_else(usage)?)?;
-            let mut report = extent::check(&superblock, inode, generation, &block)?;
-            let fields = report
-                .as_object_mut()
-                .ok_or_else(|| invalid("non-object checksum report"))?;
-            fields.insert(
-                "superblock_sha256".into(),
-                json!(artifact::digest(&superblock)),
-            );
-            fields.insert("block_sha256".into(), json!(artifact::digest(&block)));
-            Ok(report)
-        }
-        "waits" => {
-            if !matches!(
-                option("--encoding").unwrap_or("utf-8"),
-                "utf-8" | "utf8" | "utf-16" | "utf-16le" | "ascii"
-            ) {
-                return Err(invalid(
-                    "supported encodings: utf-8, utf-16, utf-16le, ascii",
-                ));
+        let (bytes, big_endian) = if encoding == "utf-16" {
+            match bytes.split_at_checked(2) {
+                Some(([0xff, 0xfe], tail)) => (tail, false),
+                Some(([0xfe, 0xff], tail)) => (tail, true),
+                _ => return Err(invalid("UTF-16 log requires a byte-order mark")),
             }
-            let bytes = fs::read(required_input()?)?;
-            let encoding = option("--encoding").unwrap_or("utf-8");
-            let content = if encoding.starts_with("utf-16") {
-                if bytes.len() % 2 != 0 {
-                    return Err(invalid("truncated UTF-16 log"));
-                }
-                let (bytes, big_endian) = if encoding == "utf-16" {
-                    match bytes.split_at_checked(2) {
-                        Some(([0xff, 0xfe], tail)) => (tail, false),
-                        Some(([0xfe, 0xff], tail)) => (tail, true),
-                        _ => return Err(invalid("UTF-16 log requires a byte-order mark")),
-                    }
+        } else {
+            (bytes.as_slice(), false)
+        };
+        let units: Vec<_> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                if big_endian {
+                    u16::from_be_bytes(*pair)
                 } else {
-                    (bytes.as_slice(), false)
-                };
-                let units: Vec<_> = bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|pair| {
-                        if big_endian {
-                            u16::from_be_bytes(*pair)
-                        } else {
-                            u16::from_le_bytes(*pair)
-                        }
-                    })
-                    .collect();
-                String::from_utf16(&units).map_err(io::Error::other)?
-            } else {
-                if encoding == "ascii" && !bytes.is_ascii() {
-                    return Err(invalid("non-ASCII byte in ASCII log"));
+                    u16::from_le_bytes(*pair)
                 }
-                String::from_utf8(bytes).map_err(io::Error::other)?
-            };
-            let defaults = vec![
-                "ext4win!".to_owned(),
-                "FltpPerformPost".to_owned(),
-                "FltpQueryInformation".to_owned(),
-                "CcCopyRead".to_owned(),
-                "CcWaitFor".to_owned(),
-                "FsRtlCheckOplock".to_owned(),
-            ];
-            waits(
-                &content,
-                options.get("--match").unwrap_or(&defaults),
-                positive(option("--limit").unwrap_or("20"))?,
-            )
+            })
+            .collect();
+        String::from_utf16(&units).map_err(io::Error::other)
+    } else {
+        if encoding == "ascii" && !bytes.is_ascii() {
+            return Err(invalid("non-ASCII byte in ASCII log"));
         }
-        _ => Err(usage()),
+        String::from_utf8(bytes).map_err(io::Error::other)
     }
 }
 

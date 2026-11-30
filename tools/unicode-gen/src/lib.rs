@@ -83,19 +83,50 @@ struct Properties {
     /// Assigned-age ranges supported by this fixed database.
     assigned: Vec<(u32, u32)>,
 }
+
+/// Serialized scalar mappings produced before the table header and ranges.
+struct GeneratedMappings {
+    /// Fixed-width records describing each non-identity scalar mapping.
+    records: Vec<u8>,
+    /// UTF-8 mapping payload addressed by the records.
+    payload: Vec<u8>,
+    /// Number of records emitted into `records`.
+    count: u32,
+}
+
 /// Authenticates sources, derives closed scalar mappings and tests canonical equivalence.
 /// # Errors
 /// Returns source, parser, conversion or normalization-conformance failure.
 fn build(cache: &Path) -> GenerationResult<Vec<u8>> {
     let sources = source::load(cache)?;
-    let source = |name| {
-        sources
-            .get(name)
-            .map(String::as_str)
-            .ok_or_else(|| io::Error::other("missing Unicode source"))
-    };
+    let properties = parse_properties(&sources)?;
+    let mappings = generate_mappings(&properties)?;
+    validate_normalization(
+        &properties,
+        required_source(&sources, "NormalizationTest.txt")?,
+    )?;
+    encode_table(&properties, mappings)
+}
+
+/// Returns one authenticated UCD source by its fixed name.
+/// # Errors
+/// Returns an error when the authenticated source set is incomplete.
+fn required_source<'a>(
+    sources: &'a BTreeMap<&'static str, String>,
+    name: &'static str,
+) -> GenerationResult<&'a str> {
+    sources
+        .get(name)
+        .map(String::as_str)
+        .ok_or_else(|| io::Error::other("missing Unicode source").into())
+}
+
+/// Parses the UCD property files that define the runtime mapping.
+/// # Errors
+/// Returns malformed source fields or invalid Unicode ranges.
+fn parse_properties(sources: &BTreeMap<&'static str, String>) -> GenerationResult<Properties> {
     let mut properties = Properties::default();
-    for line in source("UnicodeData.txt")?.lines() {
+    for line in required_source(sources, "UnicodeData.txt")?.lines() {
         let fields: Vec<_> = line.split(';').collect();
         let cp = hex(field(&fields, 0)?)?;
         let class = field(&fields, 3)?.parse()?;
@@ -109,7 +140,7 @@ fn build(cache: &Path) -> GenerationResult<Vec<u8>> {
                 .insert(cp, sequence(decomposition)?);
         }
     }
-    for line in source("CaseFolding.txt")?.lines() {
+    for line in required_source(sources, "CaseFolding.txt")?.lines() {
         let fields = property_fields(line);
         if fields.is_empty() {
             continue;
@@ -120,7 +151,7 @@ fn build(cache: &Path) -> GenerationResult<Vec<u8>> {
                 .insert(hex(field(&fields, 0)?)?, sequence(field(&fields, 2)?)?);
         }
     }
-    for line in source("DerivedCoreProperties.txt")?.lines() {
+    for line in required_source(sources, "DerivedCoreProperties.txt")?.lines() {
         let fields = property_fields(line);
         if fields.is_empty() {
             continue;
@@ -129,7 +160,7 @@ fn build(cache: &Path) -> GenerationResult<Vec<u8>> {
             properties.ignored.push(range(field(&fields, 0)?)?);
         }
     }
-    for line in source("DerivedAge.txt")?.lines() {
+    for line in required_source(sources, "DerivedAge.txt")?.lines() {
         let fields = property_fields(line);
         if fields.is_empty() {
             continue;
@@ -141,6 +172,13 @@ fn build(cache: &Path) -> GenerationResult<Vec<u8>> {
         reason = "task-owned scalar ranges use a total tuple comparator and no user callback"
     )]
     properties.assigned.sort_unstable();
+    Ok(properties)
+}
+
+/// Generates the closed mapping records for every supported scalar.
+/// # Errors
+/// Returns invalid scalar mappings or record-count overflow.
+fn generate_mappings(properties: &Properties) -> GenerationResult<GeneratedMappings> {
     let mut records = Vec::new();
     let mut payload = Vec::new();
     let mut count = 0_u32;
@@ -168,7 +206,18 @@ fn build(cache: &Path) -> GenerationResult<Vec<u8>> {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Unicode record count overflow"))?;
     }
-    for line in source("NormalizationTest.txt")?.lines() {
+    Ok(GeneratedMappings {
+        records,
+        payload,
+        count,
+    })
+}
+
+/// Checks the independent normalization corpus against the parsed properties.
+/// # Errors
+/// Returns a normalization conformance failure.
+fn validate_normalization(properties: &Properties, source: &str) -> GenerationResult<()> {
+    for line in source.lines() {
         let fields = property_fields(line);
         if fields.is_empty() || field(&fields, 0)?.starts_with('@') {
             continue;
@@ -205,15 +254,22 @@ fn build(cache: &Path) -> GenerationResult<Vec<u8>> {
             }
         }
     }
+    Ok(())
+}
+
+/// Encodes the stable table header, assigned ranges, records and mapping payload.
+/// # Errors
+/// Returns integer conversion failures while writing the table header.
+fn encode_table(properties: &Properties, mappings: GeneratedMappings) -> GenerationResult<Vec<u8>> {
     let mut output = Vec::from(*b"U121CF03");
-    output.extend_from_slice(&count.to_le_bytes());
+    output.extend_from_slice(&mappings.count.to_le_bytes());
     output.extend_from_slice(&u32::try_from(properties.assigned.len())?.to_le_bytes());
-    output.extend_from_slice(&records);
-    for (start, end) in properties.assigned {
+    output.extend_from_slice(&mappings.records);
+    for &(start, end) in &properties.assigned {
         output.extend_from_slice(&start.to_le_bytes());
         output.extend_from_slice(&end.to_le_bytes());
     }
-    output.extend_from_slice(&payload);
+    output.extend_from_slice(&mappings.payload);
     Ok(output)
 }
 /// Ordered normalization phases with distinct mapping authority.

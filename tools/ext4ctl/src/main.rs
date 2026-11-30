@@ -136,102 +136,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
                 _ => return Err(USAGE.to_owned()),
             }
         }
-        "policy" => {
-            let action = args.next().ok_or_else(|| USAGE.to_owned())?;
-            let target = args.next().ok_or_else(|| USAGE.to_owned())?;
-            match action.as_str() {
-                "show" => Command::PolicyShow(target),
-                "set" => {
-                    let mut access = None;
-                    let mut recovery = None;
-                    let mut recovery_memory = None;
-                    while let Some(option) = args.next() {
-                        let value = args
-                            .next()
-                            .ok_or_else(|| format!("{option} requires a value"))?;
-                        match option.as_str() {
-                            "--access" if access.is_none() => {
-                                access = Some(match value.as_str() {
-                                    "read-write" => ext4_control::AccessMode::ReadWrite,
-                                    "read-only" => ext4_control::AccessMode::ReadOnly,
-                                    _ => return Err(format!("invalid access mode: {value}")),
-                                })
-                            }
-                            "--recovery" if recovery.is_none() => {
-                                recovery = Some(match value.as_str() {
-                                    "replay" => ext4_core::ReadOnlyRecovery::Replay,
-                                    "noload" => ext4_core::ReadOnlyRecovery::NoLoad,
-                                    "memory" => ext4_core::ReadOnlyRecovery::Memory {
-                                        limit: ext4_core::RecoveryMemoryLimit::DEFAULT,
-                                    },
-                                    _ => return Err(format!("invalid recovery mode: {value}")),
-                                });
-                            }
-                            "--recovery-memory" if recovery_memory.is_none() => {
-                                let bytes = value
-                                    .parse::<usize>()
-                                    .map_err(|error| format!("invalid recovery budget: {error}"))?;
-                                recovery_memory = Some(
-                                    ext4_core::RecoveryMemoryLimit::new(bytes)
-                                        .map_err(|error| error.to_string())?,
-                                );
-                            }
-                            _ => {
-                                return Err(format!("unknown or repeated policy option: {option}"));
-                            }
-                        }
-                    }
-                    if access.is_none() && recovery.is_none() && recovery_memory.is_none() {
-                        return Err("policy set requires at least one option".to_owned());
-                    }
-                    Command::PolicySet {
-                        target,
-                        access,
-                        recovery,
-                        recovery_memory,
-                    }
-                }
-                _ => return Err(USAGE.to_owned()),
-            }
-        }
-        "identity" => {
-            let action = args.next().ok_or_else(|| USAGE.to_owned())?;
-            let target = args.next().ok_or_else(|| USAGE.to_owned())?;
-            match action.as_str() {
-                "show" => Command::Show(target),
-                "clear" => Command::Replace {
-                    target,
-                    users: Vec::new(),
-                    groups: Vec::new(),
-                },
-                "replace" => {
-                    let mut users = Vec::new();
-                    let mut groups = Vec::new();
-                    while let Some(option) = args.next() {
-                        let entries = match option.as_str() {
-                            "--user" => &mut users,
-                            "--group" => &mut groups,
-                            _ => return Err(format!("unknown mapping option: {option}")),
-                        };
-                        let account = args.next().ok_or_else(|| {
-                            format!("{option} requires an account or SID and numeric ID")
-                        })?;
-                        let id = args
-                            .next()
-                            .ok_or_else(|| format!("{option} requires a numeric ID"))?
-                            .parse::<u32>()
-                            .map_err(|error| format!("invalid numeric ID: {error}"))?;
-                        entries.push((account, id));
-                    }
-                    Command::Replace {
-                        target,
-                        users,
-                        groups,
-                    }
-                }
-                _ => return Err(USAGE.to_owned()),
-            }
-        }
+        "policy" => parse_policy(&mut args)?,
+        "identity" => parse_identity(&mut args)?,
         _ => return Err(USAGE.to_owned()),
     };
     if let Some(extra) = args.next() {
@@ -239,6 +145,113 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
     }
     Ok(command)
 }
+
+/// Parses the policy subcommand before any native operation.
+/// # Errors
+/// Returns usage or a malformed option diagnostic.
+fn parse_policy(args: &mut impl Iterator<Item = String>) -> Result<Command, String> {
+    let action = args.next().ok_or_else(|| USAGE.to_owned())?;
+    let target = args.next().ok_or_else(|| USAGE.to_owned())?;
+    let command = match action.as_str() {
+        "show" => Command::PolicyShow(target),
+        "set" => {
+            let mut access = None;
+            let mut recovery = None;
+            let mut recovery_memory = None;
+            while let Some(option) = args.next() {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("{option} requires a value"))?;
+                match option.as_str() {
+                    "--access" if access.is_none() => {
+                        access = Some(match value.as_str() {
+                            "read-write" => ext4_control::AccessMode::ReadWrite,
+                            "read-only" => ext4_control::AccessMode::ReadOnly,
+                            _ => return Err(format!("invalid access mode: {value}")),
+                        })
+                    }
+                    "--recovery" if recovery.is_none() => {
+                        recovery = Some(match value.as_str() {
+                            "replay" => ext4_core::ReadOnlyRecovery::Replay,
+                            "noload" => ext4_core::ReadOnlyRecovery::NoLoad,
+                            "memory" => ext4_core::ReadOnlyRecovery::Memory {
+                                limit: ext4_core::RecoveryMemoryLimit::DEFAULT,
+                            },
+                            _ => return Err(format!("invalid recovery mode: {value}")),
+                        });
+                    }
+                    "--recovery-memory" if recovery_memory.is_none() => {
+                        let bytes = value
+                            .parse::<usize>()
+                            .map_err(|error| format!("invalid recovery budget: {error}"))?;
+                        recovery_memory = Some(
+                            ext4_core::RecoveryMemoryLimit::new(bytes)
+                                .map_err(|error| error.to_string())?,
+                        );
+                    }
+                    _ => {
+                        return Err(format!("unknown or repeated policy option: {option}"));
+                    }
+                }
+            }
+            if access.is_none() && recovery.is_none() && recovery_memory.is_none() {
+                return Err("policy set requires at least one option".to_owned());
+            }
+            Command::PolicySet {
+                target,
+                access,
+                recovery,
+                recovery_memory,
+            }
+        }
+        _ => return Err(USAGE.to_owned()),
+    };
+    Ok(command)
+}
+
+/// Parses the identity subcommand before any native operation.
+/// # Errors
+/// Returns usage or a malformed option diagnostic.
+fn parse_identity(args: &mut impl Iterator<Item = String>) -> Result<Command, String> {
+    let action = args.next().ok_or_else(|| USAGE.to_owned())?;
+    let target = args.next().ok_or_else(|| USAGE.to_owned())?;
+    let command = match action.as_str() {
+        "show" => Command::Show(target),
+        "clear" => Command::Replace {
+            target,
+            users: Vec::new(),
+            groups: Vec::new(),
+        },
+        "replace" => {
+            let mut users = Vec::new();
+            let mut groups = Vec::new();
+            while let Some(option) = args.next() {
+                let entries = match option.as_str() {
+                    "--user" => &mut users,
+                    "--group" => &mut groups,
+                    _ => return Err(format!("unknown mapping option: {option}")),
+                };
+                let account = args
+                    .next()
+                    .ok_or_else(|| format!("{option} requires an account or SID and numeric ID"))?;
+                let id = args
+                    .next()
+                    .ok_or_else(|| format!("{option} requires a numeric ID"))?
+                    .parse::<u32>()
+                    .map_err(|error| format!("invalid numeric ID: {error}"))?;
+                entries.push((account, id));
+            }
+            Command::Replace {
+                target,
+                users,
+                groups,
+            }
+        }
+        _ => return Err(USAGE.to_owned()),
+    };
+    Ok(command)
+}
+
 /// Displays ext4 UUID bytes without native GUID byte-order conversion.
 #[cfg(windows)]
 fn uuid_text(uuid: ext4_core::FilesystemUuid) -> String {
