@@ -744,7 +744,7 @@ impl ReactorTarget {
     fn acquire_storage_submission(
         &mut self,
         authority: crate::state::StorageSubmissionSource,
-    ) -> DriverResult<Option<crate::kernel::stream::StorageSubmissionLease>> {
+    ) -> DriverResult<Option<crate::kernel::stream::storage::StorageSubmissionLease>> {
         match self {
             Self::ControlDevice(_) => Ok(None),
             Self::MountedVolume(binding) => binding

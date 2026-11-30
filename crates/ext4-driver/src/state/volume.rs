@@ -141,7 +141,7 @@ pub(super) enum MountedVolumeState {
         error: DriverError,
     },
     /// Removal or media replacement revoked data authority; only handle release remains legal.
-    StorageRevoked(crate::kernel::stream::StorageRevocation),
+    StorageRevoked(crate::kernel::stream::storage::StorageRevocation),
     /// The unique retirement worker owns physical teardown.
     Retiring,
 }
@@ -706,7 +706,7 @@ impl MountedVolumeAccess<'_> {
     )]
     pub(crate) fn prepare_query_removal(
         &self,
-    ) -> DriverResult<crate::kernel::stream::QueryRemovalPreparation> {
+    ) -> DriverResult<crate::kernel::stream::storage::QueryRemovalPreparation> {
         self.authorize_durability()?;
         self.volume_control.authorize_query_removal()?;
         unsafe {
@@ -747,7 +747,7 @@ impl MountedVolumeAccess<'_> {
         unsafe_code,
         reason = "the actor and its device rundown retain the pinned VCB and native header"
     )]
-    pub(crate) fn storage_access(&self) -> crate::kernel::stream::VolumeStorageAccess {
+    pub(crate) fn storage_access(&self) -> crate::kernel::stream::storage::VolumeStorageAccess {
         unsafe {
             // SAFETY: The mounted actor owns the pinned VCB until terminal reactor join.
             self.volume.stream_context.storage_access()
@@ -769,7 +769,7 @@ impl MountedVolumeAccess<'_> {
     pub(crate) fn authorize_storage_submission(
         &mut self,
         authority: StorageSubmissionSource,
-    ) -> DriverResult<crate::kernel::stream::StorageSubmissionLease> {
+    ) -> DriverResult<crate::kernel::stream::storage::StorageSubmissionLease> {
         self.authorize_submission_authority(authority)?;
         let permit = self.storage_access().acquire_submission()?;
         self.authorize_submission_authority(authority)?;
@@ -1418,7 +1418,7 @@ impl MountedVolumeAccess<'_> {
     pub(crate) fn begin_key_removal(
         &self,
         owner: KernelFileObject,
-    ) -> DriverResult<crate::kernel::stream::KeyRemovalLease> {
+    ) -> DriverResult<crate::kernel::stream::storage::KeyRemovalLease> {
         self.authorize_key_removal(owner)?;
         self.storage_access().begin_key_removal()
     }

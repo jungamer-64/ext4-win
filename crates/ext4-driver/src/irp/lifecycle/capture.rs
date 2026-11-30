@@ -2170,9 +2170,9 @@ mod tests {
                         super::super::OwnedIrp::from_queued_raw(device, irp)
                     };
                     for phase in [
-                        crate::kernel::stream::SnapshotPhase::Open,
-                        crate::kernel::stream::SnapshotPhase::Draining,
-                        crate::kernel::stream::SnapshotPhase::Frozen,
+                        crate::kernel::stream::storage::SnapshotPhase::Open,
+                        crate::kernel::stream::storage::SnapshotPhase::Draining,
+                        crate::kernel::stream::storage::SnapshotPhase::Frozen,
                     ] {
                         assert!(
                             !crate::request::operation::snapshot_should_wait(&mut owned, phase),
@@ -3250,8 +3250,8 @@ mod tests {
                         super::super::OwnedIrp::from_queued_raw(device, irp)
                     };
                     for phase in [
-                        crate::kernel::stream::SnapshotPhase::Draining,
-                        crate::kernel::stream::SnapshotPhase::Frozen,
+                        crate::kernel::stream::storage::SnapshotPhase::Draining,
+                        crate::kernel::stream::storage::SnapshotPhase::Frozen,
                     ] {
                         assert_eq!(
                             crate::request::operation::snapshot_should_wait(&mut owned, phase),
@@ -3316,7 +3316,7 @@ mod tests {
     )]
     fn memory_manager_size_requests_progress_on_the_paging_lane() {
         use super::super::scheduler::ExecutionClass;
-        use crate::kernel::stream::SnapshotPhase;
+        use crate::kernel::stream::storage::SnapshotPhase;
         let mut device = wdk_sys::DEVICE_OBJECT::default();
         let mut file = wdk_sys::FILE_OBJECT::default();
         for (major, flags, expected, waits_draining, waits_frozen) in [

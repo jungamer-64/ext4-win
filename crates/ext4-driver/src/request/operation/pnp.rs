@@ -2,7 +2,7 @@
 //! The ext4 recovery marker remains set, so cancellation needs no disk rewrite to resume.
 
 use super::*;
-use crate::kernel::stream::QueryRemovalPreparation;
+use crate::kernel::stream::storage::QueryRemovalPreparation;
 use crate::state::PreparedStreamCacheDrain;
 
 /// Independent journal barriers before cache capture and after paging writeback.

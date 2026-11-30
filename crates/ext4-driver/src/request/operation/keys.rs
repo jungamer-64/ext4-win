@@ -9,7 +9,7 @@ enum KeyRequest {
     /// Operation-owned cryptographic objects derive and authenticate the supplied key.
     Add(CngOperation),
     /// Native namespace exclusion remains held through removal publication or abort.
-    Remove(crate::kernel::stream::KeyRemovalLease),
+    Remove(crate::kernel::stream::storage::KeyRemovalLease),
 }
 
 impl KeyRequest {

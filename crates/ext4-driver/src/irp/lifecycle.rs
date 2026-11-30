@@ -857,7 +857,7 @@ impl ReceivedIrp {
     pub(crate) fn cancel_remove(
         self,
         _lower: KernelDevice,
-        _publisher: &crate::kernel::stream::StorageRemovalPublisher,
+        _publisher: &crate::kernel::stream::storage::StorageRemovalPublisher,
     ) -> NTSTATUS {
         let status = unsafe {
             // SAFETY: This is the original unqueued CANCEL_REMOVE; the system thread and
@@ -1364,7 +1364,7 @@ impl OwnedIrp {
     pub(crate) fn prepare_query_remove_forward(
         self,
         lower: KernelDevice,
-        storage: crate::kernel::stream::VolumeStorageAccess,
+        storage: crate::kernel::stream::storage::VolumeStorageAccess,
     ) -> PreparedPnpForward {
         let Self {
             target,
@@ -1766,7 +1766,7 @@ pub(super) struct PnpSubmission {
     /// Mounted partition route retained by notification rundown.
     lower: KernelDevice,
     /// Observation only; terminal removal can veto a still-unsubmitted query.
-    storage: crate::kernel::stream::VolumeStorageAccess,
+    storage: crate::kernel::stream::storage::VolumeStorageAccess,
 }
 
 impl PreparedPnpForward {

@@ -61,7 +61,7 @@ pub(crate) enum PassiveWork {
     SectorSize {
         /// Borrowed native admission; the suspended mounted operation and worker rundown
         /// retain its VCB until completion.
-        storage: crate::kernel::stream::VolumeStorageAccess,
+        storage: crate::kernel::stream::storage::VolumeStorageAccess,
         /// Referenced VPB real device released when this work finishes or fails before queueing.
         query: crate::kernel::storage::SectorSizeQuery,
         /// Mount-owned logical unit that the native result must agree with.

@@ -162,7 +162,8 @@ impl CleanupOperation {
         mut owned: OwnedIrp,
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
-        if access.storage_access().snapshot_phase() == crate::kernel::stream::SnapshotPhase::Frozen
+        if access.storage_access().snapshot_phase()
+            == crate::kernel::stream::storage::SnapshotPhase::Frozen
         {
             self.state = CleanupState::Releasing(owned);
             return OperationTransition::DeferOperation { suspended: self };

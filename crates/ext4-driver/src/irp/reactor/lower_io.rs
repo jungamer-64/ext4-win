@@ -405,7 +405,7 @@ impl CompletionReactor {
     fn acquire_operation_submission(
         &self,
         operation: &dyn CompletionOperation,
-    ) -> DriverResult<Option<crate::kernel::stream::StorageSubmissionLease>> {
+    ) -> DriverResult<Option<crate::kernel::stream::storage::StorageSubmissionLease>> {
         let permit = self.with_target(|target| {
             target.acquire_storage_submission(operation.storage_submission_source())
         })?;

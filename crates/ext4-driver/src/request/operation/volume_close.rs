@@ -457,7 +457,7 @@ impl MountedVolumeOperation for VolumeCloseOperation {
                 CompletionEvent::Core(OperationEvent::Admitted)
             )
         ) && access.storage_access().snapshot_phase()
-            != crate::kernel::stream::SnapshotPhase::Open
+            != crate::kernel::stream::storage::SnapshotPhase::Open
         {
             return OperationTransition::DeferOperation { suspended: self };
         }

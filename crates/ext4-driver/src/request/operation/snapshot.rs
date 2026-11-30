@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::irp::{ActorRequest, DataIoKind, PreparedRequest};
-use crate::kernel::stream::{SnapshotLease, SnapshotPhase};
+use crate::kernel::stream::storage::{SnapshotLease, SnapshotPhase};
 use crate::memory::DriverVec;
 use crate::state::StreamCacheLease;
 
