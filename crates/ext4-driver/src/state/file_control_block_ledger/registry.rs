@@ -1,0 +1,406 @@
+//! Pinned stream ownership and its non-owning lookup indexes.
+
+use super::FileControlBlock;
+use crate::kernel::{
+    fatal::KernelWideInconsistency,
+    status::{DriverError, DriverResult},
+};
+use crate::memory::{self, DriverVec};
+use alloc::boxed::Box;
+use core::{pin::Pin, ptr::NonNull};
+use ext4_core::{InodeId, NodeId};
+
+/// Owning pinned storage and its two projections mutate under the ledger resource.
+/// Reserving all three allocations precedes insertion; deletion repairs swapped positions.
+pub(in crate::state) struct FcbRegistry {
+    /// The sole ownership authority; moving boxes cannot move an FCB.
+    owned: DriverVec<Pin<Box<FileControlBlock>>>,
+    /// Current inode allocations projected to owning positions; retired streams have no binding.
+    nodes: FcbIndex,
+    /// Observed pointer addresses projected to owning positions; never pointer constructors.
+    pointers: FcbIndex,
+}
+
+/// One occupied open-addressed index cell.
+#[derive(Clone, Copy)]
+struct FcbIndexEntry {
+    /// Node or address key in the index's single identity domain.
+    key: u64,
+    /// Position in the registry's owning storage.
+    owner: usize,
+}
+
+/// Fallibly growing index; deletion rehashes the following cluster without tombstones.
+struct FcbIndex {
+    /// Power-of-two slot storage, kept at most half occupied.
+    slots: DriverVec<Option<FcbIndexEntry>>,
+}
+
+impl FcbIndex {
+    /// Creates an allocation-free empty index.
+    const fn new() -> Self {
+        Self {
+            slots: DriverVec::new(),
+        }
+    }
+
+    /// Locates the requested key or the first vacant slot.
+    fn slot(&self, key: u64) -> Option<usize> {
+        let mut hash = (key ^ (key >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        hash ^= hash >> 31;
+        let mask = self.slots.len().checked_sub(1)?;
+        let mut position = usize::try_from(hash & u64::try_from(mask).ok()?).ok()?;
+        for _ in 0..self.slots.len() {
+            match self.slots.as_slice().get(position)? {
+                None => return Some(position),
+                Some(entry) if entry.key == key => return Some(position),
+                Some(_) => position = position.wrapping_add(1) & mask,
+            }
+        }
+        None
+    }
+
+    /// Projects an existing key to its owning position.
+    fn owner(&self, key: u64) -> Option<usize> {
+        self.slot(key)
+            .and_then(|slot| self.slots.as_slice().get(slot))
+            .and_then(Option::as_ref)
+            .map(|entry| entry.owner)
+    }
+
+    /// Admits enough index storage for the resulting owner count.
+    /// # Errors
+    /// Returns insufficient resources before ownership changes.
+    fn reserve(&mut self, owners: usize) -> DriverResult<()> {
+        let required = owners
+            .checked_mul(2)
+            .and_then(usize::checked_next_power_of_two)
+            .ok_or(DriverError::InsufficientResources)?
+            .max(16);
+        if required <= self.slots.len() {
+            return Ok(());
+        }
+        let mut next = Self {
+            slots: DriverVec::try_repeated_copy(None, required)?,
+        };
+        for entry in self.slots.iter().flatten().copied() {
+            next.set(entry.key, entry.owner);
+        }
+        *self = next;
+        Ok(())
+    }
+
+    /// Updates a previously admitted slot without allocation.
+    fn set(&mut self, key: u64, owner: usize) {
+        let slot = self.slot(key).unwrap_or_else(|| {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
+        });
+        let cell = self.slots.as_mut_slice().get_mut(slot).unwrap_or_else(|| {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
+        });
+        *cell = Some(FcbIndexEntry { key, owner });
+    }
+
+    /// Erases a key and restores search termination at the next vacant slot.
+    fn remove(&mut self, key: u64) {
+        let slot = self.slot(key).unwrap_or_else(|| {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
+        });
+        let cell = self.slots.as_mut_slice().get_mut(slot).unwrap_or_else(|| {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
+        });
+        if cell.take().is_none() {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
+        }
+        let mask = self.slots.len().saturating_sub(1);
+        let mut position = slot.wrapping_add(1) & mask;
+        loop {
+            let entry = self
+                .slots
+                .as_mut_slice()
+                .get_mut(position)
+                .and_then(Option::take);
+            let Some(entry) = entry else {
+                break;
+            };
+            self.set(entry.key, entry.owner);
+            position = position.wrapping_add(1) & mask;
+        }
+    }
+}
+
+impl FcbRegistry {
+    /// Creates all projections without allocating.
+    pub(super) const fn new() -> Self {
+        Self {
+            owned: DriverVec::new(),
+            nodes: FcbIndex::new(),
+            pointers: FcbIndex::new(),
+        }
+    }
+    /// Existing owning count.
+    pub(super) fn len(&self) -> usize {
+        self.owned.len()
+    }
+    /// Whether any lifetime authority remains.
+    pub(in crate::state) fn is_empty(&self) -> bool {
+        self.owned.is_empty()
+    }
+    /// Iterates owners for operations whose contract covers all resident streams.
+    pub(in crate::state) fn iter(&self) -> core::slice::Iter<'_, Pin<Box<FileControlBlock>>> {
+        self.owned.iter()
+    }
+    /// Reads one indexed owner without deriving authority from an unchecked pointer.
+    pub(super) fn get(&self, index: usize) -> Option<&Pin<Box<FileControlBlock>>> {
+        self.owned.as_slice().get(index)
+    }
+    /// Projects a node identity to owning storage.
+    pub(super) fn node_index(&self, node: NodeId) -> Option<usize> {
+        self.nodes
+            .owner(Self::inode_key(node.inode()))
+            .filter(|index| self.get(*index).is_some_and(|owner| owner.node() == node))
+    }
+    /// Validates pointer membership through its address index.
+    pub(super) fn pointer_index(&self, pointer: NonNull<FileControlBlock>) -> Option<usize> {
+        self.pointers.owner(Self::pointer_key(pointer))
+    }
+    /// Resolves a retained stream only while it still owns the current inode allocation.
+    /// # Errors
+    /// Returns file-closed after retirement or an invariant failure for an unretained pointer.
+    pub(super) fn current_node(&self, pointer: NonNull<FileControlBlock>) -> DriverResult<NodeId> {
+        let index = self
+            .pointer_index(pointer)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        let node = self
+            .get(index)
+            .ok_or(DriverError::InternalInvariantViolation)?
+            .node();
+        if self.node_index(node) != Some(index) {
+            return Err(DriverError::FileClosed);
+        }
+        Ok(node)
+    }
+    /// Encodes the single allocation domain shared by every ext4 inode kind.
+    fn inode_key(inode: InodeId) -> u64 {
+        u64::from(inode.as_u32())
+    }
+    /// Ends the current allocation binding without consuming native lifetime ownership.
+    pub(super) fn retire_inode(&mut self, inode: InodeId) {
+        let key = Self::inode_key(inode);
+        if self.nodes.owner(key).is_some() {
+            self.nodes.remove(key);
+        }
+    }
+    /// Observes an address exclusively for membership; storage retains pointer provenance.
+    fn pointer_key(pointer: NonNull<FileControlBlock>) -> u64 {
+        u64::try_from(pointer.as_ptr().addr()).unwrap_or_else(|_| {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
+        })
+    }
+    /// Reserves ownership and both projections before publishing one FCB.
+    /// # Errors
+    /// Returns the unchanged candidate on allocation failure or a duplicate current allocation.
+    pub(in crate::state) fn try_push_owned(
+        &mut self,
+        value: Pin<Box<FileControlBlock>>,
+    ) -> Result<(), memory::PushError<Pin<Box<FileControlBlock>>>> {
+        let node = Self::inode_key(value.node().inode());
+        if self.nodes.owner(node).is_some() {
+            return Err(memory::PushError::Reserve {
+                error: DriverError::InternalInvariantViolation,
+                value,
+            });
+        }
+        let count = self
+            .len()
+            .checked_add(1)
+            .ok_or(DriverError::InsufficientResources);
+        let reserve = count.and_then(|count| {
+            self.nodes.reserve(count)?;
+            self.pointers.reserve(count)?;
+            let capacity = count
+                .checked_next_power_of_two()
+                .ok_or(DriverError::InsufficientResources)?
+                .max(16);
+            self.owned.try_reserve_exact(
+                capacity
+                    .checked_sub(self.len())
+                    .ok_or(DriverError::InsufficientResources)?,
+            )
+        });
+        if let Err(error) = reserve {
+            return Err(memory::PushError::Reserve { error, value });
+        }
+        let pointer = Self::pointer_key(NonNull::from(value.as_ref().get_ref()));
+        let position = self.len();
+        self.owned.push_reserved_owned(value)?;
+        self.nodes.set(node, position);
+        self.pointers.set(pointer, position);
+        Ok(())
+    }
+    /// Erases projections and repairs the owner moved into the vacated position.
+    pub(super) fn swap_remove(&mut self, index: usize) -> Option<Pin<Box<FileControlBlock>>> {
+        let owner = self.get(index)?;
+        let node = Self::inode_key(owner.node().inode());
+        let pointer = Self::pointer_key(NonNull::from(owner.as_ref().get_ref()));
+        if self.nodes.owner(node) == Some(index) {
+            self.nodes.remove(node);
+        }
+        self.pointers.remove(pointer);
+        let removed = self.owned.swap_remove(index);
+        if let Some(moved) = self.get(index) {
+            let node = Self::inode_key(moved.node().inode());
+            let pointer = Self::pointer_key(NonNull::from(moved.as_ref().get_ref()));
+            if self.nodes.owner(node) == Some(self.len()) {
+                self.nodes.set(node, index);
+            }
+            self.pointers.set(pointer, index);
+        }
+        removed
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::super::{
+        FileControlBlockLedger, StagedNodeStreamMetadata, find_file_control_block_in_table,
+    };
+    use super::*;
+    use crate::kernel::{
+        operational_trace::OperationalTrace,
+        stream::{StreamSizes, VolumeStream},
+    };
+    use ext4_core::DirectoryNodeId;
+
+    /// # Errors
+    /// Returns fixture allocation or native stream initialization failures.
+    /// # Panics
+    /// Fails if retired owners hide a reused inode or regain its current binding during release.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "assertions observe current allocation identity independently from native lifetime"
+    )]
+    fn inode_reuse_preserves_retired_streams_until_their_own_release() -> DriverResult<()> {
+        let volume_stream = VolumeStream::try_new_volume(
+            StreamSizes::EMPTY,
+            OperationalTrace::host_test(),
+            crate::kernel::io_reliability::IoReliabilityOwner::try_new()?.observe()?,
+        )?;
+        let ledger = FileControlBlockLedger::try_new()?;
+        let node = NodeId::Directory(DirectoryNodeId::ROOT);
+        let allocate = || {
+            ledger.staged_file_control_block(
+                NonNull::dangling(),
+                &volume_stream,
+                StagedNodeStreamMetadata {
+                    node,
+                    sizes: StreamSizes::EMPTY,
+                },
+                OperationalTrace::host_test(),
+            )
+        };
+        let mut table = FcbRegistry::new();
+        let first = allocate()?;
+        let first_pointer = NonNull::from(first.as_ref().get_ref());
+        table
+            .try_push_owned(first)
+            .map_err(|failure| failure.into_parts().0)?;
+        assert_eq!(table.current_node(first_pointer), Ok(node));
+        table.retire_inode(node.inode());
+        assert_eq!(table.node_index(node), None);
+        assert_eq!(table.pointer_index(first_pointer), Some(0));
+        assert_eq!(
+            table.current_node(first_pointer),
+            Err(DriverError::FileClosed)
+        );
+
+        let second = allocate()?;
+        let second_pointer = NonNull::from(second.as_ref().get_ref());
+        table
+            .try_push_owned(second)
+            .map_err(|failure| failure.into_parts().0)?;
+        assert_eq!(
+            find_file_control_block_in_table(&table, node),
+            Some(second_pointer)
+        );
+        assert_eq!(
+            table.current_node(first_pointer),
+            Err(DriverError::FileClosed)
+        );
+        assert_eq!(table.current_node(second_pointer), Ok(node));
+        table.retire_inode(node.inode());
+
+        let third = allocate()?;
+        let third_pointer = NonNull::from(third.as_ref().get_ref());
+        table
+            .try_push_owned(third)
+            .map_err(|failure| failure.into_parts().0)?;
+        assert_eq!(
+            find_file_control_block_in_table(&table, node),
+            Some(third_pointer)
+        );
+        drop(table.swap_remove(0));
+        assert_eq!(table.pointer_index(first_pointer), None);
+        assert_eq!(table.pointer_index(third_pointer), Some(0));
+        assert_eq!(
+            find_file_control_block_in_table(&table, node),
+            Some(third_pointer)
+        );
+
+        drop(table.swap_remove(0));
+        assert_eq!(table.pointer_index(third_pointer), None);
+        assert_eq!(table.pointer_index(second_pointer), Some(0));
+        assert_eq!(table.node_index(node), None);
+        assert_eq!(
+            table.current_node(second_pointer),
+            Err(DriverError::FileClosed)
+        );
+        drop(table.swap_remove(0));
+        assert!(table.is_empty());
+        Ok(())
+    }
+
+    /// # Panics
+    /// Panics if growth, cluster deletion or address reuse loses another resident owner.
+    #[test]
+    fn indexed_membership_survives_growth_deletion_and_reuse() {
+        let result = (|| -> DriverResult<()> {
+            let mut index = FcbIndex::new();
+            for owner in 0_usize..8192 {
+                index.reserve(
+                    owner
+                        .checked_add(1)
+                        .ok_or(DriverError::InsufficientResources)?,
+                )?;
+                index.set(
+                    u64::try_from(owner).map_err(|_| DriverError::InsufficientResources)?,
+                    owner,
+                );
+            }
+            for owner in (0_usize..8192).step_by(2) {
+                index.remove(u64::try_from(owner).map_err(|_| DriverError::InsufficientResources)?);
+            }
+            for owner in 0_usize..8192 {
+                let key = u64::try_from(owner).map_err(|_| DriverError::InsufficientResources)?;
+                assert_eq!(
+                    index.owner(key),
+                    if owner % 2 == 0 { None } else { Some(owner) }
+                );
+                if owner % 2 == 0 {
+                    index.set(key, 8192);
+                }
+            }
+            for owner in 0_usize..8192 {
+                let key = u64::try_from(owner).map_err(|_| DriverError::InsufficientResources)?;
+                assert_eq!(
+                    index.owner(key),
+                    Some(if owner % 2 == 0 { 8192 } else { owner })
+                );
+            }
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
+}

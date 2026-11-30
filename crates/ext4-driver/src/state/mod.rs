@@ -45,9 +45,7 @@ use crate::kernel::ffi;
 use crate::kernel::operational_trace::OperationalTrace;
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::kernel::storage::{MountedStorage, MountedStorageRoute};
-use crate::kernel::stream::{
-    NodeStream, SizeProjection, StreamContext, StreamMetadataPublication, StreamSizes, VolumeStream,
-};
+use crate::kernel::stream::{NodeStream, StreamContext, StreamSizes, VolumeStream};
 use crate::memory::{self, DriverVec, InPlaceInitialization};
 
 mod control_device;
@@ -80,7 +78,16 @@ pub(crate) use directory_notification::*;
 #[cfg(test)]
 use file_control_block::NativeFileByteRange;
 pub(crate) use file_control_block::*;
-pub(crate) use file_control_block_ledger::*;
+pub(crate) use file_control_block_ledger::{
+    CompletedStreamCacheDrain, CompletedVolumeLockStreamDrain, ExistingNodeOpenPolicy,
+    ExistingStreamResidency, FileObjectCacheLease, NewFileControlBlockAdmission,
+    OplockMutationLease, OplockStreamLease, PagingFileSetupLease, PagingStreamLease,
+    PreparedStreamCacheDrain, PreparedStreamDeletion, PreparedStreamPublication,
+    PreparedStreamRelocation, PreparedStreamSizeChange, PreparedStreamSizeChanges,
+    PreparedStreamVerity, PreparedStreamWriteOpen, StreamCacheLease, StreamDeletionLease,
+    StreamPublicationPreparation, StreamRelocationLease, StreamSizeChangeLease,
+    StreamSizeChangePlan, StreamVerityLease, StreamWriteOpenLease, VolumeLockStreamDrainLease,
+};
 use file_control_block_ledger::{FileControlBlockLedger, FileControlBlockShareCheck};
 use file_object_shares::FileObjectShares;
 pub(crate) use kernel_object::*;
@@ -91,7 +98,6 @@ use open_object::FileDeletionCause;
 pub(crate) use open_object::*;
 #[cfg(test)]
 use open_object::{OpenedHandleKind, OpenedHandleState, select_close_release_plan};
-use volume::MountedVolumeRef;
 #[cfg(test)]
 use volume::MountedVolumeState;
 pub(crate) use volume::*;

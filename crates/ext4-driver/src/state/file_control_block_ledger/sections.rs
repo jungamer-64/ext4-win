@@ -1,0 +1,922 @@
+//! Native section exclusion acquired before commit and retained through stream publication.
+
+use super::{
+    DeferredStreamLease, FileControlBlock, FileControlBlockLedger, NodeStreamMetadata,
+    StreamCacheLease, StreamMetadataUpdates, StreamProjectionFailure, StreamProjectionOutcome,
+    find_file_control_block_in_table, ledger_file_control_block_open_state,
+};
+use crate::kernel::{
+    fatal::KernelWideInconsistency,
+    status::{DriverError, DriverResult},
+    stream::{SizeProjection, StreamMetadataPublication, StreamSizes},
+};
+use crate::memory::DriverVec;
+use core::ptr::NonNull;
+use ext4_core::NodeId;
+
+/// One explicit FCB retention authority used while durable metadata is published outside the
+/// ledger resource.
+#[derive(Debug)]
+struct StreamPublicationLease {
+    /// Sole retention authority for the stream publication call.
+    retained: DeferredStreamLease,
+}
+
+#[expect(
+    unsafe_code,
+    reason = "the explicit lease retains the exact FCB pointer while publishing outside the ledger"
+)]
+impl StreamPublicationLease {
+    /// Publishes one complete epoch-tagged stream projection through the native Cc/MM boundary.
+    /// # Errors
+    ///
+    /// Returns a pre-commit native-header failure separately from a committed native-header
+    /// publication whose Cache Manager projection failed.
+    fn publish(
+        &self,
+        metadata: NodeStreamMetadata,
+        epoch: ext4_core::EpochSequence,
+        projection: SizeProjection,
+    ) -> DriverResult<StreamMetadataPublication> {
+        let fcb = unsafe {
+            // SAFETY: This lease keeps the FCB table entry alive until its own Drop completes.
+            self.retained.fcb.as_ref()
+        };
+        fcb.stream_context.publish_node_metadata(
+            metadata.sizes(),
+            metadata.snapshot(),
+            epoch,
+            projection,
+        )
+    }
+}
+
+/// Native work required by a final stream projection, independent of whether EOF changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StreamSizeChangeKind {
+    /// Only changed cache dimensions require admission.
+    Resize,
+    /// A reset also excludes executable images and checks truncation at unchanged EOF.
+    Reset,
+}
+
+impl StreamSizeChangeKind {
+    /// Selects the gate shared by preparation and post-worker revalidation.
+    fn select(
+        node: NodeId,
+        current: StreamSizes,
+        target: StreamSizes,
+        reset: Option<NodeId>,
+    ) -> Option<Self> {
+        if reset == Some(node) {
+            Some(Self::Reset)
+        } else if !current.same_cache_dimensions(target) {
+            Some(Self::Resize)
+        } else {
+            None
+        }
+    }
+
+    /// Projects the selected semantic requirement into one native section acquisition.
+    fn operation(self, sizes: StreamSizes) -> crate::kernel::section::SectionMutationOperation {
+        match self {
+            Self::Resize => crate::kernel::section::SectionMutationOperation::Resize(sizes),
+            Self::Reset => crate::kernel::section::SectionMutationOperation::Reset(sizes),
+        }
+    }
+}
+
+/// How a selected size gate establishes its exclusion before commit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SizeGatePreparation {
+    /// A passive worker acquires the stream resources, runs Cc/MM checks and seals the section.
+    Passive,
+    /// The paging end-of-file requester's own main-resource ownership is the exclusion. A
+    /// passive worker would wait for that resource while the requester waits for this request.
+    Requester,
+}
+
+/// Selects the gate covering one final stream projection, if its native sizes or reset require
+/// one. `requester` names the stream whose main resource the paging end-of-file requester owns.
+/// # Errors
+/// Rejects a requester-covered change other than growth: no purge or truncation check can run
+/// under that exclusion, and Memory Manager end-of-file requests only extend a section.
+fn select_size_gate(
+    node: NodeId,
+    current: StreamSizes,
+    target: StreamSizes,
+    reset: Option<NodeId>,
+    requester: Option<NodeId>,
+) -> DriverResult<Option<(StreamSizeChangeKind, SizeGatePreparation)>> {
+    let Some(kind) = StreamSizeChangeKind::select(node, current, target, reset) else {
+        return Ok(None);
+    };
+    if requester != Some(node) {
+        return Ok(Some((kind, SizeGatePreparation::Passive)));
+    }
+    if kind != StreamSizeChangeKind::Resize || target.file_size() < current.file_size() {
+        return Err(DriverError::InternalInvariantViolation);
+    }
+    Ok(Some((kind, SizeGatePreparation::Requester)))
+}
+
+/// Captured stream and exact size-check semantics not yet submitted to Cc/MM.
+#[derive(Debug)]
+pub(crate) struct StreamSizeChangeLease {
+    /// Shared stream retained through native gate acquisition.
+    stream: StreamCacheLease,
+    /// Regular-file identity whose final projection selected this gate.
+    node: NodeId,
+    /// Final native cache-map size tuple selected from the mutation projection.
+    target_sizes: StreamSizes,
+    /// Image and truncation semantics established by the resolving operation.
+    kind: StreamSizeChangeKind,
+}
+
+impl StreamSizeChangeLease {
+    /// Acquires the native cache/section exclusion gate and returns its unique release authority.
+    /// # Errors
+    ///
+    /// Returns the exact cache failure, mapped-view truncation conflict, or executable-image sharing conflict.
+    pub(crate) fn execute(
+        self,
+        policy: crate::kernel::section::PurgeFailurePolicy,
+    ) -> DriverResult<PreparedStreamSizeChange> {
+        let section = self
+            .stream
+            .stream()
+            .stream_context
+            .prepare_section_mutation(self.kind.operation(self.target_sizes), policy)?;
+        Ok(PreparedStreamSizeChange {
+            exclusion: SizeChangeExclusion::Sealed { _permit: section },
+            stream: self.stream,
+            node: self.node,
+            target_sizes: self.target_sizes,
+            kind: self.kind,
+        })
+    }
+}
+
+/// Preallocated size/reset gates selected from the mutation's sole metadata projection.
+/// A reset uses one permit for image exclusion and truncation, even at unchanged EOF.
+#[derive(Debug)]
+pub(crate) struct StreamSizeChangePlan {
+    /// Ledger that granted every retained stream lease.
+    owner: NonNull<FileControlBlockLedger>,
+    /// Native gates not yet submitted to the cache-work executor.
+    remaining: DriverVec<StreamSizeChangeLease>,
+    /// Successfully acquired gates retained until durable size publication.
+    prepared: DriverVec<PreparedStreamSizeChange>,
+    /// Immutable number of stream gates selected before the first native call.
+    total: usize,
+}
+
+impl StreamSizeChangePlan {
+    /// Selects the greatest remaining stream identity for native Cc/MM preparation.
+    ///
+    /// Every plan uses this order, so overlapping multi-stream mutations cannot retain their
+    /// native gates in opposite orders.
+    pub(crate) fn next(&mut self) -> Option<StreamSizeChangeLease> {
+        let index = self
+            .remaining
+            .iter()
+            .enumerate()
+            .max_by_key(|(_index, lease)| lease.node.inode().as_u32())
+            .map(|(index, _lease)| index)?;
+        self.remaining.swap_remove(index)
+    }
+
+    /// Retains one successful native gate in this exact mutation plan.
+    /// # Errors
+    ///
+    /// Returns an invariant error if the gate belongs to another ledger or exceeds the
+    /// preallocated plan.
+    pub(crate) fn record_completion(
+        &mut self,
+        completed: PreparedStreamSizeChange,
+    ) -> DriverResult<()> {
+        if completed.owner() != self.owner || self.prepared.len() >= self.total {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        if let Err(error) = self.prepared.push_reserved_owned(completed) {
+            let (error, completed) = error.into_parts();
+            drop(completed);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Converts an exhausted plan to commit-lifetime gate ownership.
+    /// # Errors
+    ///
+    /// Returns an invariant error unless every selected native gate was acquired exactly once.
+    pub(crate) fn into_prepared(self) -> DriverResult<Option<PreparedStreamSizeChanges>> {
+        if !self.remaining.is_empty() || self.prepared.len() != self.total {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        if self.total == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(PreparedStreamSizeChanges {
+                prepared: self.prepared,
+            }))
+        }
+    }
+}
+
+/// All native regular-file size gates retained through one durable metadata publication.
+#[derive(Debug)]
+pub(crate) struct PreparedStreamSizeChanges {
+    /// Drop releases every gate only after the publication owner consumes this value.
+    prepared: DriverVec<PreparedStreamSizeChange>,
+}
+
+impl PreparedStreamSizeChanges {
+    /// Selects which thread brings Cc to this node's committed size, if a gate covers it.
+    fn size_projection(&self, node: NodeId) -> Option<SizeProjection> {
+        self.prepared
+            .iter()
+            .find(|change| change.node == node)
+            .map(|change| match change.exclusion {
+                SizeChangeExclusion::Sealed { .. } => SizeProjection::Reactor,
+                SizeChangeExclusion::Requester => SizeProjection::Requester,
+            })
+    }
+}
+
+/// Metadata and the exact gates admitted for it before durable commit.
+#[derive(Debug)]
+pub(crate) struct PreparedStreamPublication {
+    /// Visibility resolves live streams by inode under the ledger lock.
+    updates: StreamMetadataUpdates,
+    /// Each entry selects which owner projects changed dimensions to Cc.
+    size_changes: Option<PreparedStreamSizeChanges>,
+    /// Stronger exclusion for a cleanup deletion that superseded its size gates.
+    _deletion: Option<PreparedStreamDeletion>,
+}
+
+/// Native preparation can suspend before constructing a commit-ready publication.
+pub(crate) enum StreamPublicationPreparation {
+    /// The current metadata is covered by retained native authority.
+    Ready(PreparedStreamPublication),
+    /// A passive worker must acquire the next gate, then resolve against the new epoch.
+    SizeChange {
+        /// First ordered lease moved to native work.
+        stream: StreamSizeChangeLease,
+        /// Remaining work and acquired gates.
+        plan: StreamSizeChangePlan,
+        /// A cleanup deletion retains its stronger exclusion across re-resolution.
+        deletion: Option<PreparedStreamDeletion>,
+    },
+}
+
+/// Exclusion that keeps other main-resource owners out of one stream's size change.
+#[derive(Debug)]
+enum SizeChangeExclusion {
+    /// Unique section release authority acquired by passive preparation.
+    Sealed {
+        /// Released when the gate ends, before the stream retention lease.
+        _permit: crate::kernel::section::SealedSectionMutation,
+    },
+    /// The synchronous paging end-of-file requester owns the main resource until its IRP
+    /// completes, and the operation retains that IRP beyond this gate. Its own ownership
+    /// excludes every ordinary and section owner; a driver thread acquiring the resource would
+    /// wait for that requester, which is waiting for this request.
+    Requester,
+}
+
+/// Successful native size-change gate retained through durable size publication.
+#[derive(Debug)]
+pub(crate) struct PreparedStreamSizeChange {
+    /// Ends before the stream retention lease.
+    exclusion: SizeChangeExclusion,
+    /// Stream lease released only after the native gate is ended.
+    stream: StreamCacheLease,
+    /// Regular-file identity protected by this gate.
+    node: NodeId,
+    /// Exact final cache-map dimensions against which native truncation and purge were performed.
+    target_sizes: StreamSizes,
+    /// Exact native work completed under this permit.
+    kind: StreamSizeChangeKind,
+}
+
+impl PreparedStreamSizeChange {
+    /// Returns the ledger identity carried by this retained native gate.
+    fn owner(&self) -> NonNull<FileControlBlockLedger> {
+        self.stream.retained.owner
+    }
+
+    /// Returns whether this gate protects the exact final stream projection.
+    fn matches(&self, node: NodeId, target_sizes: StreamSizes, kind: StreamSizeChangeKind) -> bool {
+        self.node == node
+            && self.target_sizes.same_cache_dimensions(target_sizes)
+            && self.kind == kind
+    }
+}
+
+/// Exact regular-file stream retained before a namespace deletion calls Cc/MM.
+#[derive(Debug)]
+pub(crate) struct StreamDeletionLease {
+    /// Shared stream retained independently from the cleaned-up handle.
+    stream: StreamCacheLease,
+    /// Typed inode identity fixed by the deletion state machine.
+    node: NodeId,
+}
+
+impl StreamDeletionLease {
+    /// Flushes every native section and returns the unique commit-lifetime deletion gate.
+    /// # Errors
+    ///
+    /// Returns cannot-delete while an image or mapped data section remains, or the exact native
+    /// flush failure. A coherent shared cache map remains under delayed-close ownership.
+    pub(crate) fn execute(
+        self,
+        policy: crate::kernel::section::PurgeFailurePolicy,
+    ) -> DriverResult<PreparedStreamDeletion> {
+        let section = self
+            .stream
+            .stream()
+            .stream_context
+            .prepare_section_mutation(
+                crate::kernel::section::SectionMutationOperation::Delete,
+                policy,
+            )?;
+        Ok(PreparedStreamDeletion {
+            _section: section,
+            stream: self.stream,
+            node: self.node,
+        })
+    }
+}
+
+/// Successful stream-deletion gate retained through disposition publication or durable unlink.
+#[derive(Debug)]
+pub(crate) struct PreparedStreamDeletion {
+    /// Unique section release authority drops before the stream retention lease.
+    _section: crate::kernel::section::SealedSectionMutation,
+    /// Stream lease released only after the native gate is ended.
+    stream: StreamCacheLease,
+    /// Exact inode whose cleanup deletion this gate authorizes.
+    node: NodeId,
+}
+
+impl PreparedStreamDeletion {
+    /// Returns the exact inode excluded from a weaker size-change gate.
+    pub(crate) const fn node(&self) -> NodeId {
+        self.node
+    }
+
+    /// Returns whether this native gate authorizes the exact FCB/node pair.
+    pub(crate) fn authorizes(&self, fcb: NonNull<FileControlBlock>, node: NodeId) -> bool {
+        self.node == node && self.stream.retained.fcb == fcb
+    }
+}
+
+/// Resident regular-file stream retained before an existing write-open calls MM.
+#[derive(Debug)]
+pub(crate) struct StreamWriteOpenLease {
+    /// Shared stream retained independently from the not-yet-attached create FILE_OBJECT.
+    stream: StreamCacheLease,
+    /// Typed inode identity fixed by create resolution.
+    node: NodeId,
+}
+
+impl StreamWriteOpenLease {
+    /// Flushes an executable image and returns the unique write-open publication gate.
+    /// # Errors
+    ///
+    /// Returns sharing-violation while an image section remains, or the exact native failure.
+    pub(crate) fn execute(self) -> DriverResult<PreparedStreamWriteOpen> {
+        let section = self
+            .stream
+            .stream()
+            .stream_context
+            .prepare_section_mutation(
+                crate::kernel::section::SectionMutationOperation::WriteOpen,
+                crate::kernel::section::PurgeFailurePolicy::DestructiveCreate,
+            )?;
+        Ok(PreparedStreamWriteOpen {
+            _section: section,
+            stream: self.stream,
+            node: self.node,
+        })
+    }
+}
+
+/// Successful write-open gate retained until the exact FILE_OBJECT/FCB claim is published.
+#[derive(Debug)]
+pub(crate) struct PreparedStreamWriteOpen {
+    /// Unique section release authority drops before the stream retention lease.
+    _section: crate::kernel::section::SealedSectionMutation,
+    /// Stream lease released only after the native gate is ended.
+    stream: StreamCacheLease,
+    /// Exact regular-file inode authorized by the image-section check.
+    node: NodeId,
+}
+
+impl PreparedStreamWriteOpen {
+    /// Returns whether this native gate authorizes the exact FCB/node pair.
+    pub(crate) fn authorizes(&self, fcb: NonNull<FileControlBlock>, node: NodeId) -> bool {
+        self.node == node && self.stream.retained.fcb == fcb
+    }
+}
+
+impl FileControlBlockLedger {
+    /// Preallocates every live regular-file gate implied by the final size projection and reset intent.
+    ///
+    /// Directory and symbolic-link metadata publications do not participate in mapped data-file
+    /// truncation. A regular-file FCB that is not currently resident needs no native gate; future
+    /// opens initialize from the durable epoch after publication. A reset requires admission even
+    /// at unchanged EOF; its provisional create claim retains the FCB until publication.
+    /// # Errors
+    ///
+    /// Returns the exact allocation, finite lease, or native stream-snapshot failure before any
+    /// Cache Manager or Memory Manager call is submitted.
+    #[expect(
+        unsafe_code,
+        reason = "the ledger resource serializes FCB lookup and deferred-lease acquisition"
+    )]
+    fn prepare_stream_size_changes(
+        &self,
+        updates: &StreamMetadataUpdates,
+        deletion: Option<NodeId>,
+        reset: Option<NodeId>,
+        requester: Option<NodeId>,
+    ) -> DriverResult<StreamSizeChangePlan> {
+        if let Some(node) = reset
+            && (!matches!(node, NodeId::File(_))
+                || deletion == Some(node)
+                || !updates.nodes.iter().any(|update| update.node() == node))
+        {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        if let Some(node) = requester
+            && (!matches!(node, NodeId::File(_)) || deletion == Some(node) || reset == Some(node))
+        {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        let capacity = updates.nodes.len();
+        let mut remaining: DriverVec<StreamSizeChangeLease> =
+            DriverVec::try_with_capacity(capacity)?;
+        let mut prepared: DriverVec<PreparedStreamSizeChange> =
+            DriverVec::try_with_capacity(capacity)?;
+        // Lease releases reacquire the ledger resource, so failures drop them after its scope.
+        let mut failed_lease = None;
+        let mut failed_change = None;
+        let acquisition = {
+            let _guard = self.lock.acquire();
+            let table = unsafe {
+                // SAFETY: The executive resource serializes table lookup and lifetime mutation.
+                &*self.table.get()
+            };
+            let mut result = Ok(());
+            for (index, update) in updates.nodes.iter().enumerate() {
+                if !matches!(update.node(), NodeId::File(_)) || deletion == Some(update.node()) {
+                    continue;
+                }
+                if updates
+                    .nodes
+                    .iter()
+                    .take(index)
+                    .any(|earlier| earlier.node() == update.node())
+                {
+                    result = Err(DriverError::InternalInvariantViolation);
+                    break;
+                }
+                let Some(fcb) = find_file_control_block_in_table(table, update.node()) else {
+                    continue;
+                };
+                let fcb_ref = unsafe {
+                    // SAFETY: The owning table retains this FCB while the resource is held.
+                    fcb.as_ref()
+                };
+                let current = match fcb_ref.stream_sizes() {
+                    Ok(current) => current,
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
+                };
+                let (kind, preparation) = match select_size_gate(
+                    update.node(),
+                    current,
+                    update.sizes(),
+                    reset,
+                    requester,
+                ) {
+                    Ok(Some(gate)) => gate,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
+                };
+                let mut state = ledger_file_control_block_open_state(table, fcb);
+                if let Err(error) = unsafe {
+                    // SAFETY: The ledger resource uniquely serializes this open-state transition.
+                    state.as_mut()
+                }
+                .acquire_deferred_lease()
+                {
+                    result = Err(error);
+                    break;
+                }
+                let stream = StreamCacheLease {
+                    retained: DeferredStreamLease {
+                        owner: NonNull::from(self),
+                        fcb,
+                    },
+                };
+                if preparation == SizeGatePreparation::Requester {
+                    let change = PreparedStreamSizeChange {
+                        exclusion: SizeChangeExclusion::Requester,
+                        stream,
+                        node: update.node(),
+                        target_sizes: update.sizes(),
+                        kind,
+                    };
+                    if let Err(error) = prepared.push_reserved_owned(change) {
+                        let (error, change) = error.into_parts();
+                        failed_change = Some(change);
+                        result = Err(error);
+                        break;
+                    }
+                    continue;
+                }
+                let lease = StreamSizeChangeLease {
+                    stream,
+                    node: update.node(),
+                    target_sizes: update.sizes(),
+                    kind,
+                };
+                if let Err(error) = remaining.push_reserved_owned(lease) {
+                    let (error, lease) = error.into_parts();
+                    failed_lease = Some(lease);
+                    result = Err(error);
+                    break;
+                }
+            }
+            result
+        };
+        drop(failed_lease);
+        drop(failed_change);
+        acquisition?;
+        let total = remaining
+            .len()
+            .checked_add(prepared.len())
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        Ok(StreamSizeChangePlan {
+            owner: NonNull::from(self),
+            remaining,
+            prepared,
+            total,
+        })
+    }
+
+    /// Binds the current metadata to exact gates or returns the first missing native operation.
+    /// # Errors
+    /// Returns an ownership, size observation, or native-preparation allocation failure.
+    pub(in crate::state) fn prepare_stream_publication(
+        &self,
+        updates: StreamMetadataUpdates,
+        mut sizes: Option<PreparedStreamSizeChanges>,
+        deletion: Option<PreparedStreamDeletion>,
+        reset: Option<NodeId>,
+        requester: impl FnOnce() -> DriverResult<Option<NodeId>>,
+    ) -> DriverResult<StreamPublicationPreparation> {
+        if deletion
+            .as_ref()
+            .is_some_and(|gate| gate.stream.retained.owner != NonNull::from(self))
+        {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        let deletion_node = deletion.as_ref().map(PreparedStreamDeletion::node);
+        if let Some(prepared) = sizes.as_ref()
+            && !self.prepared_stream_size_changes_match(&updates, prepared, deletion_node, reset)?
+        {
+            drop(sizes.take());
+        }
+        if sizes.is_none() {
+            let mut plan =
+                self.prepare_stream_size_changes(&updates, deletion_node, reset, requester()?)?;
+            if let Some(stream) = plan.next() {
+                return Ok(StreamPublicationPreparation::SizeChange {
+                    stream,
+                    plan,
+                    deletion,
+                });
+            }
+            sizes = plan.into_prepared()?;
+        }
+        Ok(StreamPublicationPreparation::Ready(
+            PreparedStreamPublication {
+                updates,
+                size_changes: sizes,
+                _deletion: deletion,
+            },
+        ))
+    }
+
+    /// Verifies that retained native gates cover the exact current size-changing projection.
+    ///
+    /// A false result means the operation must release these gates and repeat preparation before
+    /// it can retain a fresh resource intent. Ledger or stream ownership corruption remains a
+    /// machine invariant failure rather than a retryable mismatch.
+    /// # Errors
+    ///
+    /// Returns a native size snapshot failure or an ownership invariant error.
+    #[expect(
+        unsafe_code,
+        reason = "the ledger resource serializes FCB lookup while retained gates keep matched streams live"
+    )]
+    fn prepared_stream_size_changes_match(
+        &self,
+        updates: &StreamMetadataUpdates,
+        prepared: &PreparedStreamSizeChanges,
+        deletion: Option<NodeId>,
+        reset: Option<NodeId>,
+    ) -> DriverResult<bool> {
+        if prepared
+            .prepared
+            .iter()
+            .any(|change| change.owner() != NonNull::from(self))
+        {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        let _guard = self.lock.acquire();
+        let table = unsafe {
+            // SAFETY: The executive resource serializes table traversal and FCB size snapshots.
+            &*self.table.get()
+        };
+        let mut expected = 0_usize;
+        for update in updates.nodes.iter() {
+            if !matches!(update.node(), NodeId::File(_)) || deletion == Some(update.node()) {
+                continue;
+            }
+            let Some(fcb) = find_file_control_block_in_table(table, update.node()) else {
+                continue;
+            };
+            let current = unsafe {
+                // SAFETY: The owning table retains this FCB while the ledger resource is held.
+                fcb.as_ref()
+            }
+            .stream_sizes()?;
+            let Some(kind) =
+                StreamSizeChangeKind::select(update.node(), current, update.sizes(), reset)
+            else {
+                continue;
+            };
+            expected = expected
+                .checked_add(1)
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            if !prepared
+                .prepared
+                .iter()
+                .any(|change| change.matches(update.node(), update.sizes(), kind))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(expected == prepared.prepared.len())
+    }
+
+    /// Retains the exact regular-file stream for native deletion preparation.
+    ///
+    /// Directories and symbolic links cannot own Windows data/image sections and therefore need no
+    /// native gate. A regular-file FCB must still be the ledger's exact node owner.
+    /// # Errors
+    ///
+    /// Returns an ownership invariant or finite deferred-lease failure before any Cc/MM call.
+    #[expect(
+        unsafe_code,
+        reason = "the ledger resource serializes exact FCB lookup and deferred-lease acquisition"
+    )]
+    pub(in crate::state) fn prepare_stream_deletion(
+        &self,
+        fcb: NonNull<FileControlBlock>,
+        node: NodeId,
+    ) -> DriverResult<Option<StreamDeletionLease>> {
+        if !matches!(node, NodeId::File(_)) {
+            return Ok(None);
+        }
+        let _guard = self.lock.acquire();
+        let table = unsafe {
+            // SAFETY: The executive resource serializes table lookup and lifetime mutation.
+            &*self.table.get()
+        };
+        if find_file_control_block_in_table(table, node) != Some(fcb) {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        let mut state = ledger_file_control_block_open_state(table, fcb);
+        unsafe {
+            // SAFETY: The ledger resource uniquely serializes this open-state transition.
+            state.as_mut()
+        }
+        .acquire_deferred_lease()?;
+        Ok(Some(StreamDeletionLease {
+            stream: StreamCacheLease {
+                retained: DeferredStreamLease {
+                    owner: NonNull::from(self),
+                    fcb,
+                },
+            },
+            node,
+        }))
+    }
+
+    /// Retains the exact resident regular-file stream reserved by an existing write-open claim.
+    /// # Errors
+    ///
+    /// Returns a finite deferred-lease failure before any MM call.
+    pub(in crate::state) fn prepare_stream_write_open(
+        &self,
+        fcb: NonNull<FileControlBlock>,
+        node: NodeId,
+    ) -> DriverResult<StreamWriteOpenLease> {
+        Ok(StreamWriteOpenLease {
+            stream: self.retain_regular_stream(fcb, node)?,
+            node,
+        })
+    }
+
+    /// Retires freed allocations before any fallible native projection, preserving their exact
+    /// pointer lifetimes. Live streams are retained through short leases while the ledger
+    /// resource is released for each native Cc/MM call. Each size change is projected by the
+    /// thread its retained gate selects; an update without a gate must leave the native cache
+    /// dimensions unchanged, and the stream rejects it before its header commits otherwise.
+    /// # Errors
+    ///
+    /// Returns the exact stream-lease or Cc/MM publication failure.
+    #[expect(
+        unsafe_code,
+        reason = "the ledger resource exclusively owns the post-commit allocation binding transition"
+    )]
+    pub(in crate::state) fn publish_stream_metadata(
+        &self,
+        prepared: &PreparedStreamPublication,
+        epoch: ext4_core::EpochSequence,
+    ) -> StreamProjectionOutcome {
+        let updates = &prepared.updates;
+        {
+            let _guard = self.lock.acquire();
+            let table = unsafe {
+                // SAFETY: The ledger resource exclusively owns allocation binding transitions.
+                &mut *self.table.get()
+            };
+            for inode in updates.retired.iter() {
+                table.retire_inode(*inode);
+            }
+        }
+        let mut published_streams = 0usize;
+        let mut first_failure = None;
+        let mut remaining_updates = updates.nodes.iter();
+        while let Some(update) = remaining_updates.next() {
+            let unexamined_updates = remaining_updates.len();
+            let lease = match self.acquire_stream_publication_lease(update.node()) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    return StreamProjectionOutcome::Incomplete(StreamProjectionFailure {
+                        error: first_failure.unwrap_or(error),
+                        published_streams,
+                        unexamined_updates,
+                    });
+                }
+            };
+            let Some(lease) = lease else {
+                continue;
+            };
+            let projection = prepared
+                .size_changes
+                .as_ref()
+                .and_then(|changes| changes.size_projection(update.node()))
+                .unwrap_or(SizeProjection::Unchanged);
+            match lease.publish(*update, epoch, projection) {
+                Ok(StreamMetadataPublication::Complete) => {
+                    published_streams = published_streams.checked_add(1).unwrap_or_else(|| {
+                        KernelWideInconsistency::file_control_block_ownership_corruption()
+                            .bugcheck()
+                    });
+                }
+                Ok(StreamMetadataPublication::CacheProjectionFailed { status }) => {
+                    published_streams = published_streams.checked_add(1).unwrap_or_else(|| {
+                        KernelWideInconsistency::file_control_block_ownership_corruption()
+                            .bugcheck()
+                    });
+                    first_failure.get_or_insert(DriverError::CacheManagerFailure(status));
+                }
+                Err(error) => {
+                    return StreamProjectionOutcome::Incomplete(StreamProjectionFailure {
+                        error: first_failure.unwrap_or(error),
+                        published_streams,
+                        unexamined_updates,
+                    });
+                }
+            }
+        }
+        first_failure.map_or(StreamProjectionOutcome::Complete, |error| {
+            StreamProjectionOutcome::Incomplete(StreamProjectionFailure {
+                error,
+                published_streams,
+                unexamined_updates: 0,
+            })
+        })
+    }
+
+    /// Acquires an explicit stream lease before releasing the ledger resource for a Cc/MM call.
+    /// # Errors
+    ///
+    /// Returns insufficient resources when the finite deferred-lease count is exhausted.
+    #[expect(
+        unsafe_code,
+        reason = "the ledger resource serializes the table and deferred-lease transition"
+    )]
+    fn acquire_stream_publication_lease(
+        &self,
+        node: NodeId,
+    ) -> DriverResult<Option<StreamPublicationLease>> {
+        let _guard = self.lock.acquire();
+        let table = unsafe {
+            // SAFETY: The executive resource serializes table lookup and lifetime mutation.
+            &*self.table.get()
+        };
+        let Some(fcb) = find_file_control_block_in_table(table, node) else {
+            return Ok(None);
+        };
+        let mut state = ledger_file_control_block_open_state(table, fcb);
+        unsafe {
+            // SAFETY: The resource remains held and the FCB was found in this owning table.
+            state.as_mut()
+        }
+        .acquire_deferred_lease()?;
+        Ok(Some(StreamPublicationLease {
+            retained: DeferredStreamLease {
+                owner: NonNull::from(self),
+                fcb,
+            },
+        }))
+    }
+}
+
+#[cfg(test)]
+mod size_gate_tests {
+    use super::*;
+    use ext4_core::DirectoryNodeId;
+
+    /// # Errors
+    /// Returns fixture size construction failures.
+    /// # Panics
+    /// Fails if a requester-owned stream is given passive preparation, which would wait for the
+    /// main resource that requester owns, or if that exclusion admits anything but growth.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "fixture construction returns Result while assertions check gate selection"
+    )]
+    fn requester_exclusion_covers_only_its_own_growth() -> DriverResult<()> {
+        let cluster = ext4_core::ClusterSize::new(4_096)?;
+        let sizes = |bytes| {
+            StreamSizes::try_from_ext4(
+                ext4_core::FileSize::from_bytes(bytes),
+                ext4_core::FileAllocationSize::from_bytes(bytes),
+                cluster,
+            )
+        };
+        let (small, large) = (sizes(4_096)?, sizes(65_536)?);
+        // Selection depends only on stream identity; the plan restricts gates to regular files.
+        let node = NodeId::Directory(DirectoryNodeId::ROOT);
+        assert_eq!(
+            select_size_gate(node, small, small, None, Some(node)),
+            Ok(None)
+        );
+        assert_eq!(
+            select_size_gate(node, small, large, None, Some(node)),
+            Ok(Some((
+                StreamSizeChangeKind::Resize,
+                SizeGatePreparation::Requester
+            )))
+        );
+        assert_eq!(
+            select_size_gate(node, large, small, None, Some(node)),
+            Err(DriverError::InternalInvariantViolation)
+        );
+        assert_eq!(
+            select_size_gate(node, small, small, Some(node), Some(node)),
+            Err(DriverError::InternalInvariantViolation)
+        );
+        for target in [small, large] {
+            assert_eq!(
+                select_size_gate(node, large, target, None, None),
+                Ok((target != large)
+                    .then_some((StreamSizeChangeKind::Resize, SizeGatePreparation::Passive)))
+            );
+        }
+        assert_eq!(
+            select_size_gate(node, small, small, Some(node), None),
+            Ok(Some((
+                StreamSizeChangeKind::Reset,
+                SizeGatePreparation::Passive
+            )))
+        );
+        Ok(())
+    }
+}

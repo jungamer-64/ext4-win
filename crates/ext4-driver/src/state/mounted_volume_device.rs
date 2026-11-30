@@ -4,7 +4,7 @@ use super::*;
 #[cfg(not(test))]
 use crate::kernel::operational_trace::{OperationalOutcome, OperationalPath};
 use crate::kernel::volume_verify::{VerificationDevice, observe_current_vpb};
-use crate::{kernel::stream::MediaReplacement, volume_label::WindowsVolumeLabel};
+use crate::{kernel::stream::storage::MediaReplacement, volume_label::WindowsVolumeLabel};
 
 /// Windows volume serial number derived from the ext4 filesystem UUID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,9 +45,9 @@ struct MountedVolumeDeviceExtension {
     #[cfg(not(test))]
     pending_retirement: UnsafeCell<Option<RetirementWork>>,
     /// Captured before actor publication; usable only under the header's live dispatch lease.
-    storage: crate::kernel::stream::VolumeStorageAccess,
+    storage: crate::kernel::stream::storage::VolumeStorageAccess,
     /// PnP-only publication authority; storage workers retain only the narrower access view.
-    removal: crate::kernel::stream::StorageRemovalPublisher,
+    removal: crate::kernel::stream::storage::StorageRemovalPublisher,
     /// Immutable lower route used by device-scoped PnP requests without a FILE_OBJECT.
     lower: KernelDevice,
     /// Sole shutdown-notification ownership, consumed once by dismount or removal.
@@ -857,9 +857,9 @@ impl MountedVolumeDevice {
                     }
                     crate::irp::PnpMinor::SurpriseRemoval | crate::irp::PnpMinor::Remove => {
                         let notification = if minor == crate::irp::PnpMinor::Remove {
-                            crate::kernel::stream::StorageRemovalNotification::Final
+                            crate::kernel::stream::storage::StorageRemovalNotification::Final
                         } else {
-                            crate::kernel::stream::StorageRemovalNotification::Surprise
+                            crate::kernel::stream::storage::StorageRemovalNotification::Surprise
                         };
                         extension.removal.publish(notification);
                         reactor.storage_removal_published();

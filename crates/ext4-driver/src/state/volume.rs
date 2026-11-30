@@ -2348,6 +2348,139 @@ impl MountedVolumeAccess<'_> {
     }
 }
 
+impl VolumeControlBlock {
+    /// Binds the volume stream header after the VCB has been pinned at its final heap address.
+    /// # Errors
+    ///
+    /// Returns an invariant error if mount publication attempts to bind this VCB more than once.
+    #[expect(
+        unsafe_code,
+        reason = "Pin and private construction establish the native VCB owner lifetime"
+    )]
+    pub(super) fn bind_stream_owner(
+        self: Pin<&Self>,
+        control_device: KernelDevice,
+    ) -> DriverResult<()> {
+        let vcb = self.get_ref();
+        unsafe {
+            // SAFETY: `PhantomPinned` prevents safe relocation and the stream is destroyed before
+            // the enclosing pinned VCB allocation is released.
+            vcb.stream_context
+                .bind_volume_owner(NonNull::from(vcb), control_device)
+        }
+    }
+
+    /// Returns the advanced-header address published through direct volume FILE_OBJECTs.
+    pub(crate) fn stream_header(&self) -> NonNull<c_void> {
+        self.stream_context.header()
+    }
+
+    /// Returns the direct-volume stream's shared section-object set.
+    /// # Errors
+    ///
+    /// Returns an invariant error if the volume's native header is malformed.
+    pub(crate) fn stream_section_objects(
+        &self,
+    ) -> DriverResult<NonNull<wdk_sys::SECTION_OBJECT_POINTERS>> {
+        self.stream_context.section_objects()
+    }
+
+    /// Initializes the volume-wide FsRtl notification state after this VCB reaches stable storage.
+    /// # Errors
+    ///
+    /// Returns an error when FsRtl cannot allocate the notifier synchronization state.
+    pub(super) fn initialize_directory_change_notifier(&mut self) -> DriverResult<()> {
+        self.directory_change_notifier.initialize()
+    }
+
+    /// Returns the volume-wide directory notification state.
+    pub(crate) const fn directory_change_notifier(&self) -> &DirectoryChangeNotifier {
+        &self.directory_change_notifier
+    }
+
+    /// Reports one committed namespace name change to pending directory watchers.
+    pub(crate) fn report_directory_change(&self, mut change: DirectoryChange) {
+        if let Some(removal) = change.tunnel.take() {
+            self.name_tunnel.removed(*removal);
+        }
+        self.directory_change_notifier.report(change);
+    }
+}
+
+#[derive(Debug)]
+/// Missing-child node kind selected before an ext4 namespace create transaction starts.
+pub(crate) enum ChildCreationTarget {
+    /// Create a regular file with prebuilt metadata.
+    File(NewFileMetadata),
+    /// Create a directory with prebuilt metadata.
+    Directory(NewDirectoryMetadata),
+}
+
+/// Driver publication values prepared for a child staged in an ephemeral mutation pass.
+#[derive(Debug)]
+pub(crate) struct PendingChildCreation {
+    /// Stable synchronized FCB ledger owned by the mounted VCB.
+    file_control_blocks: NonNull<FileControlBlockLedger>,
+    /// VCB that owns any FCB opened for the staged node.
+    volume: MountedVolumeRef,
+    /// Node identity allocated by the staged transaction.
+    node: NodeId,
+}
+
+impl PendingChildCreation {
+    /// Returns the node identity allocated by the staged create transaction.
+    pub(crate) const fn node(&self) -> NodeId {
+        self.node
+    }
+
+    /// Opens the staged node's FCB and records its share claim atomically.
+    /// # Errors
+    ///
+    /// Returns an error when FCB allocation/reference growth or Windows share validation fails.
+    #[expect(
+        unsafe_code,
+        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    )]
+    pub(crate) fn open_file_control_block(
+        &self,
+        file_object: KernelFileObject,
+        desired_access: GrantedAccess,
+        share_access: ShareAccess,
+        stream_metadata: StagedNodeStreamMetadata,
+    ) -> DriverResult<NewFileControlBlockAdmission> {
+        if stream_metadata.node() != self.node {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        unsafe {
+            // SAFETY: The mounted VCB outlives all admitted operations and FILE_OBJECT contexts.
+            self.file_control_blocks.as_ref()
+        }
+        .open_new(
+            self.volume.as_non_null(),
+            stream_metadata,
+            self.volume.trace(),
+            file_object,
+            desired_access,
+            share_access,
+        )
+    }
+
+    /// Sets or replaces one xattr on the staged child in this create transaction.
+    /// # Errors
+    ///
+    /// Returns an error when the staged node rejects xattr mutation.
+    pub(crate) fn set_xattr(
+        &mut self,
+        transaction: &mut MutationResolvePass<'_, '_, '_>,
+        name: XattrName,
+        value: XattrValue,
+    ) -> DriverResult<()> {
+        let node = transaction.node(self.node)?;
+        transaction.set_xattr(node, name, value)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod query_removal_tests {
     use super::{DriverError, MountedVolumeState, VolumeControlPlane};
