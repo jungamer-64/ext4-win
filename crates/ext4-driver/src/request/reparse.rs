@@ -29,12 +29,11 @@ const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
 /// Maximum target length when substitute and print names share one UTF-16 path region.
 const MAXIMUM_SYMLINK_PATH_CODE_UNITS: usize =
     (MAXIMUM_REPARSE_DATA_BUFFER_SIZE - SYMLINK_PATH_BUFFER_OFFSET) / core::mem::size_of::<u16>();
-/// Smallest `FSCTL_GET_REPARSE_POINT` output that receives any Microsoft-tag reparse data.
+/// Minimum output capacity for a partial `FSCTL_GET_REPARSE_POINT` response.
 ///
-/// Shorter buffers fail without data; larger ones that cannot hold the complete buffer receive a
-/// prefix whose header still reports the complete `ReparseDataLength`.
+/// The partial-return threshold uses the GUID-capable structure size even for a Microsoft tag.
 const MINIMUM_REPARSE_QUERY_OUTPUT_SIZE: usize =
-    core::mem::size_of::<wdk_sys::REPARSE_DATA_BUFFER>();
+    core::mem::size_of::<wdk_sys::REPARSE_GUID_DATA_BUFFER>();
 
 /// Reparse metadata attached to one ext4 node without forcing its target into Windows wire form.
 #[derive(Debug, Eq, PartialEq)]
@@ -451,8 +450,8 @@ impl SymlinkReparseData {
 
     /// Packs an `FSCTL_GET_REPARSE_POINT` response with the reserved header field cleared.
     ///
-    /// An output that holds the fixed structure but not the complete buffer receives the leading
-    /// bytes of the complete response; an output shorter than the fixed structure is unchanged.
+    /// An undersized output receives a prefix only if it can hold the GUID-capable structure.
+    /// The prefix retains the full `ReparseDataLength`. A smaller output is left unchanged.
     /// # Errors
     ///
     /// Returns an error when a derived length is not representable or allocation fails.
@@ -710,8 +709,8 @@ mod tests {
 
     use super::{
         DeletedReparseTag, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, MAXIMUM_SYMLINK_PATH_CODE_UNITS,
-        MINIMUM_REPARSE_QUERY_OUTPUT_SIZE, REPARSE_GUID_DATA_BUFFER_HEADER_SIZE, ReparseInput,
-        ReparseQueryOutput, SYMLINK_PATH_BUFFER_OFFSET, SymlinkReparseData, UnparsedPathLength,
+        REPARSE_GUID_DATA_BUFFER_HEADER_SIZE, ReparseInput, ReparseQueryOutput,
+        SYMLINK_PATH_BUFFER_OFFSET, SymlinkReparseData, UnparsedPathLength,
         parse_delete_reparse_buffer, wire_offset,
     };
 
@@ -896,14 +895,14 @@ mod tests {
     ///
     /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
-    fn output_shorter_than_fixed_structure_reports_required_length_without_data() {
-        let mut output = vec![0xA5; MINIMUM_REPARSE_QUERY_OUTPUT_SIZE - 1];
+    fn output_at_27_bytes_reports_required_length_without_data() {
+        let mut output = [0xA5; 27];
 
         assert_eq!(
-            pack_fsctl_target(b"target", true, output.as_mut_slice()),
+            pack_fsctl_target(b"target", true, &mut output),
             Ok(ReparseQueryOutput::TooSmall { required: 32 })
         );
-        assert!(output.iter().all(|byte| *byte == 0xA5));
+        assert_eq!(output, [0xA5; 27]);
     }
 
     /// # Panics
@@ -917,7 +916,7 @@ mod tests {
             pack_fsctl_target(b"target", true, complete.as_mut_slice()),
             Ok(ReparseQueryOutput::Complete(32))
         );
-        for length in [MINIMUM_REPARSE_QUERY_OUTPUT_SIZE, 31] {
+        for length in [28, 31] {
             let mut output = vec![0; length];
             assert_eq!(
                 pack_fsctl_target(b"target", true, output.as_mut_slice()),
