@@ -36,63 +36,61 @@ const OPERATIONAL_TRACE_HEADER: &str = "operational-trace-v1.h";
 /// Prefix shared with the production reachability verifier.
 const ARTIFACT_ID_MARKER: &str = "EXT4WIN_ARTIFACT_ID=";
 
-fn main() -> Result<(), Box<dyn Error>> {
-    const CONFIGURATION_REGISTRY_SOURCE: &str = "native/configuration_registry.c";
-    const IDENTITY_SOURCE: &str = "native/identity.c";
-    const SECURITY_CAPTURE_SOURCE: &str = "native/security_capture.c";
-    const STREAM_CONTEXT_SOURCE: &str = "native/stream_context.c";
-    const OPERATIONAL_TRACE_SOURCE: &str = "native/operational_trace.c";
-    const VOLUME_DISCOVERY_SOURCE: &str = "native/volume_discovery.c";
-    const NAME_EXPRESSION_SOURCE: &str = "native/name_expression.c";
-    const FILE_OBJECT_FLAGS_SOURCE: &str = "native/file_object_flags.c";
-    const DEVICE_OBJECT_FLAGS_SOURCE: &str = "native/device_object_flags.c";
-    const DISK_ACCOUNTING_SOURCE: &str = "native/disk_accounting.c";
-    const TUNNEL_CACHE_SOURCE: &str = "native/tunnel_cache.c";
-    const VOLUME_VERIFY_SOURCE: &str = "native/volume_verify.c";
+/// Native translation units compiled into the driver and tracked by Cargo.
+const NATIVE_SOURCES: &[&str] = &[
+    "native/identity.c",
+    "native/configuration_registry.c",
+    "native/security_capture.c",
+    "native/stream_context.c",
+    "native/operational_trace.c",
+    "native/volume_discovery.c",
+    "native/name_expression.c",
+    "native/file_object_flags.c",
+    "native/device_object_flags.c",
+    "native/disk_accounting.c",
+    "native/tunnel_cache.c",
+    "native/volume_verify.c",
+];
 
-    println!("cargo:rerun-if-changed={IDENTITY_SOURCE}");
-    println!("cargo:rerun-if-changed=native/requestor_subject.h");
-    println!("cargo:rerun-if-changed={CONFIGURATION_REGISTRY_SOURCE}");
-    println!("cargo:rerun-if-changed=native/configuration_persistence.h");
-    println!("cargo:rerun-if-changed={SECURITY_CAPTURE_SOURCE}");
-    println!("cargo:rerun-if-changed=native/cluster_control_capture.h");
-    println!("cargo:rerun-if-changed=native/requestor_access.h");
-    println!("cargo:rerun-if-changed=native/requestor_buffer.h");
-    println!("cargo:rerun-if-changed=native/requestor_context.h");
-    println!("cargo:rerun-if-changed=native/io_manager_input.h");
-    println!("cargo:rerun-if-changed=native/input_validation.h");
-    println!("cargo:rerun-if-changed={STREAM_CONTEXT_SOURCE}");
-    println!("cargo:rerun-if-changed=native/cache_initialization.h");
-    println!("cargo:rerun-if-changed=native/fast_io_transfer.h");
-    println!("cargo:rerun-if-changed=native/fast_io_query.h");
-    println!("cargo:rerun-if-changed=native/fast_io_lock.h");
-    println!("cargo:rerun-if-changed=native/file_lock_completion.h");
-    println!("cargo:rerun-if-changed=native/oplock_control.h");
-    println!("cargo:rerun-if-changed=native/paging_file.h");
-    println!("cargo:rerun-if-changed=native/directory_notification.h");
-    println!("cargo:rerun-if-changed=native/notification_access.h");
-    println!("cargo:rerun-if-changed=native/stream_metadata.h");
-    println!("cargo:rerun-if-changed=native/cache_close.h");
-    println!("cargo:rerun-if-changed=native/data_protection.h");
-    println!("cargo:rerun-if-changed=native/section_deletion.h");
-    println!("cargo:rerun-if-changed=native/fs_filter_callbacks.h");
-    println!("cargo:rerun-if-changed={OPERATIONAL_TRACE_SOURCE}");
-    println!("cargo:rerun-if-changed=native/operational_trace.h");
-    println!("cargo:rerun-if-changed={VOLUME_DISCOVERY_SOURCE}");
-    println!("cargo:rerun-if-changed=native/volume_publication.h");
-    println!("cargo:rerun-if-changed=native/volume_event.h");
-    println!("cargo:rerun-if-changed=native/discovery_io.h");
-    println!("cargo:rerun-if-changed={NAME_EXPRESSION_SOURCE}");
-    println!("cargo:rerun-if-changed={FILE_OBJECT_FLAGS_SOURCE}");
-    println!("cargo:rerun-if-changed={DEVICE_OBJECT_FLAGS_SOURCE}");
-    println!("cargo:rerun-if-changed=native/device_object_flags.h");
-    println!("cargo:rerun-if-changed={DISK_ACCOUNTING_SOURCE}");
-    println!("cargo:rerun-if-changed={TUNNEL_CACHE_SOURCE}");
-    println!("cargo:rerun-if-changed={VOLUME_VERIFY_SOURCE}");
-    println!("cargo:rerun-if-changed=native/volume_verify.h");
-    println!("cargo:rerun-if-changed=native/tunnel_cache.h");
-    println!("cargo:rerun-if-changed=native/file_object_flags.h");
-    println!("cargo:rerun-if-changed=native/disk_accounting.h");
+/// Repository-owned headers consumed by the native driver sources.
+const NATIVE_HEADERS: &[&str] = &[
+    "native/requestor_subject.h",
+    "native/configuration_persistence.h",
+    "native/cluster_control_capture.h",
+    "native/requestor_access.h",
+    "native/requestor_buffer.h",
+    "native/requestor_context.h",
+    "native/io_manager_input.h",
+    "native/input_validation.h",
+    "native/cache_initialization.h",
+    "native/fast_io_transfer.h",
+    "native/fast_io_query.h",
+    "native/fast_io_lock.h",
+    "native/file_lock_completion.h",
+    "native/oplock_control.h",
+    "native/paging_file.h",
+    "native/directory_notification.h",
+    "native/notification_access.h",
+    "native/stream_metadata.h",
+    "native/cache_close.h",
+    "native/data_protection.h",
+    "native/section_deletion.h",
+    "native/fs_filter_callbacks.h",
+    "native/operational_trace.h",
+    "native/volume_publication.h",
+    "native/volume_event.h",
+    "native/discovery_io.h",
+    "native/device_object_flags.h",
+    "native/volume_verify.h",
+    "native/tunnel_cache.h",
+    "native/file_object_flags.h",
+    "native/disk_accounting.h",
+];
+
+fn main() -> Result<(), Box<dyn Error>> {
+    for input in NATIVE_SOURCES.iter().chain(NATIVE_HEADERS) {
+        println!("cargo:rerun-if-changed={input}");
+    }
     println!("cargo:rerun-if-changed={LIFECYCLE_CONTROL_CONTRACT}");
     println!("cargo:rerun-if-changed={OPERATIONAL_TRACE_CONTRACT}");
     println!("cargo:rerun-if-env-changed={ARTIFACT_ID_ENVIRONMENT}");
@@ -142,20 +140,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         native.includes(&wdk_include_paths);
     }
 
-    native
-        .include(&out_directory)
-        .file(IDENTITY_SOURCE)
-        .file(CONFIGURATION_REGISTRY_SOURCE)
-        .file(SECURITY_CAPTURE_SOURCE)
-        .file(STREAM_CONTEXT_SOURCE)
-        .file(OPERATIONAL_TRACE_SOURCE)
-        .file(VOLUME_DISCOVERY_SOURCE)
-        .file(NAME_EXPRESSION_SOURCE)
-        .file(FILE_OBJECT_FLAGS_SOURCE)
-        .file(DEVICE_OBJECT_FLAGS_SOURCE)
-        .file(DISK_ACCOUNTING_SOURCE)
-        .file(TUNNEL_CACHE_SOURCE)
-        .file(VOLUME_VERIFY_SOURCE);
+    native.include(&out_directory).files(NATIVE_SOURCES);
 
     if is_msvc_frontend {
         native.flag("/kernel").flag("/W4").flag("/WX");
