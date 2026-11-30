@@ -1831,6 +1831,171 @@ pub struct Superblock {
     features: FeatureSet,
 }
 
+/// Filesystem-wide directory hashing and name comparison settings.
+struct ParsedDirectoryMetadata {
+    /// Four-word directory hash seed.
+    hash_seed: DirectoryHashSeed,
+    /// Signed or unsigned base hash interpretation.
+    hash_signedness: DirectoryHashSignedness,
+    /// Default HTree hash algorithm.
+    default_hash_version: DirectoryHashVersion,
+    /// Optional casefold encoding selected by the filesystem.
+    casefold: Option<super::name::NameSemantics>,
+}
+
+/// Validates the checksum selected by the feature policy.
+/// # Errors
+/// Returns a checksum mismatch or truncated checksum input.
+fn validate_superblock_checksum(
+    raw: &[u8],
+    checksum: MetadataChecksum,
+    validation: SuperblockChecksumValidation,
+) -> Result<()> {
+    match (checksum, validation) {
+        (MetadataChecksum::None, _)
+        | (MetadataChecksum::Crc32c, SuperblockChecksumValidation::DeferredToJournalReplay) => {}
+        (MetadataChecksum::Crc32c, SuperblockChecksumValidation::Required) => {
+            let expected = le_u32(raw, disk_offset(SUPERBLOCK_CHECKSUM_OFFSET))?;
+            let checksum_input = raw
+                .get(..SUPERBLOCK_CHECKSUM_OFFSET)
+                .ok_or(Error::TruncatedStructure)?;
+            if ext4_crc32c(u32::MAX, checksum_input) != expected {
+                return Err(Error::ChecksumMismatch);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decodes the filesystem UUID used by journal matching and checksum seeding.
+/// # Errors
+/// Returns a truncated UUID field.
+fn parse_filesystem_uuid(raw: &[u8]) -> Result<[u8; 16]> {
+    let mut uuid = [0_u8; 16];
+    memory::copy_exact(
+        &mut uuid,
+        raw.get(104..120).ok_or(Error::TruncatedStructure)?,
+    )?;
+    Ok(uuid)
+}
+
+/// Selects the internal, external, or absent journal placement.
+/// # Errors
+/// Returns an invalid journal inode/UUID combination.
+fn parse_journal_mode(raw: &[u8], features: FeatureSet) -> Result<JournalMode> {
+    let journal_inode = le_u32(raw, disk_offset(224))?;
+    let mut journal_uuid = [0_u8; 16];
+    memory::copy_exact(
+        &mut journal_uuid,
+        raw.get(208..224).ok_or(Error::TruncatedStructure)?,
+    )?;
+    let journal_uuid = JournalUuid::from_bytes(journal_uuid);
+    if !features.has_journal() {
+        return Ok(JournalMode::None);
+    }
+    if journal_inode == 0 {
+        if journal_uuid.is_zero() {
+            return Err(Error::InvalidSuperblock);
+        }
+        Ok(JournalMode::External(journal_uuid))
+    } else {
+        if !journal_uuid.is_zero() {
+            return Err(Error::InvalidSuperblock);
+        }
+        Ok(JournalMode::Internal(InodeId::try_from(journal_inode)?))
+    }
+}
+
+/// Decodes the orphan file and legacy orphan-chain head.
+/// # Errors
+/// Returns an orphan inode outside the validated inode domain.
+fn parse_orphan_state(
+    raw: &[u8],
+    features: FeatureSet,
+    inode_count: InodeCount,
+) -> Result<(Option<OrphanFile>, Option<InodeId>)> {
+    let orphan_id = |value| -> Result<Option<InodeId>> {
+        if value == 0 {
+            return Ok(None);
+        }
+        if value > inode_count.as_u32() {
+            return Err(Error::InvalidOrphanTracking);
+        }
+        Ok(Some(InodeId::try_from(value)?))
+    };
+    let orphan_file = if features.declared.compatible.bits() & COMPAT_ORPHAN_FILE != 0 {
+        Some(OrphanFile {
+            inode: orphan_id(le_u32(raw, disk_offset(0x280))?)?
+                .ok_or(Error::InvalidOrphanTracking)?,
+            present: features.declared.read_only_compatible.bits() & RO_COMPAT_ORPHAN_PRESENT != 0,
+        })
+    } else {
+        None
+    };
+    let last_orphan = orphan_id(le_u32(raw, disk_offset(0xe8))?)?;
+    Ok((orphan_file, last_orphan))
+}
+
+/// Decodes the filesystem-wide directory hashing and casefold settings.
+/// # Errors
+/// Returns invalid hash, casefold or truncated metadata fields.
+fn parse_directory_metadata(raw: &[u8], features: FeatureSet) -> Result<ParsedDirectoryMetadata> {
+    let hash_seed = DirectoryHashSeed::from_words([
+        le_u32(raw, disk_offset(DIRECTORY_HASH_SEED_OFFSET))?,
+        le_u32(raw, disk_offset(DIRECTORY_HASH_SEED_OFFSET + 4))?,
+        le_u32(raw, disk_offset(DIRECTORY_HASH_SEED_OFFSET + 8))?,
+        le_u32(raw, disk_offset(DIRECTORY_HASH_SEED_OFFSET + 12))?,
+    ]);
+    let default_hash_version = DirectoryHashVersion::from_raw(
+        *raw.get(DEFAULT_DIRECTORY_HASH_VERSION_OFFSET)
+            .ok_or(Error::TruncatedStructure)?,
+    )?;
+    let hash_signedness =
+        DirectoryHashSignedness::from_flags(le_u32(raw, disk_offset(FILESYSTEM_FLAGS_OFFSET))?);
+    let casefold = if features.declared.incompatible.bits() & INCOMPAT_CASEFOLD != 0 {
+        Some(super::name::NameSemantics::from_encoding(
+            le_u16(raw, disk_offset(0x27c))?,
+            le_u16(raw, disk_offset(0x27e))?,
+        )?)
+    } else {
+        None
+    };
+    Ok(ParsedDirectoryMetadata {
+        hash_seed,
+        hash_signedness,
+        default_hash_version,
+        casefold,
+    })
+}
+
+/// Checks that the independent MMP record is within the filesystem data domain.
+/// # Errors
+/// Returns invalid geometry or a truncated MMP field.
+fn parse_mmp(
+    raw: &[u8],
+    features: FeatureSet,
+    first_data_block: BlockAddress,
+    block_count: BlockCount,
+    block_size: BlockSize,
+    checksum_seed: ChecksumSeed,
+) -> Result<Option<super::mmp::MmpParameters>> {
+    if features.declared.incompatible.bits() & INCOMPAT_MMP != 0 {
+        let block = BlockAddress::new(le_u64(raw, disk_offset(0x168))?);
+        if block.get() <= first_data_block.get() || block.get() >= block_count.as_u64() {
+            return Err(Error::MmpCorrupt);
+        }
+        Ok(Some(super::mmp::MmpParameters {
+            block,
+            bytes: block_size,
+            seed: (features.metadata_checksum() == MetadataChecksum::Crc32c)
+                .then_some(checksum_seed.as_u32()),
+            update_seconds: le_u16(raw, disk_offset(0x166))?,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
 impl Superblock {
     /// Compares the immutable interpretation fixed by a mounted session. Allocation counters,
     /// health, labels and journal/orphan session markers may legitimately differ on media.
@@ -2127,104 +2292,22 @@ impl Superblock {
             block_count,
             geometry.blocks_per_cluster,
         )?;
-        match (features.metadata_checksum(), checksum_validation) {
-            (MetadataChecksum::None, _) => {}
-            (MetadataChecksum::Crc32c, SuperblockChecksumValidation::DeferredToJournalReplay) => {}
-            (MetadataChecksum::Crc32c, SuperblockChecksumValidation::Required) => {
-                let expected = le_u32(raw, disk_offset(SUPERBLOCK_CHECKSUM_OFFSET))?;
-                let checksum_input = raw
-                    .get(..SUPERBLOCK_CHECKSUM_OFFSET)
-                    .ok_or(Error::TruncatedStructure)?;
-                if ext4_crc32c(u32::MAX, checksum_input) != expected {
-                    return Err(Error::ChecksumMismatch);
-                }
-            }
-        }
-        let journal_inode = le_u32(raw, disk_offset(224))?;
-        let mut uuid = [0_u8; 16];
-        memory::copy_exact(
-            &mut uuid,
-            raw.get(104..120).ok_or(Error::TruncatedStructure)?,
-        )?;
+        validate_superblock_checksum(raw, features.metadata_checksum(), checksum_validation)?;
+        let uuid = parse_filesystem_uuid(raw)?;
         let volume_label = Ext4VolumeLabel::parse(raw)?;
-        let mut journal_uuid = [0_u8; 16];
-        memory::copy_exact(
-            &mut journal_uuid,
-            raw.get(208..224).ok_or(Error::TruncatedStructure)?,
-        )?;
-        let journal_uuid = JournalUuid::from_bytes(journal_uuid);
-        let journal_mode = if features.has_journal() {
-            if journal_inode == 0 {
-                if journal_uuid.is_zero() {
-                    return Err(Error::InvalidSuperblock);
-                }
-                JournalMode::External(journal_uuid)
-            } else {
-                if !journal_uuid.is_zero() {
-                    return Err(Error::InvalidSuperblock);
-                }
-                JournalMode::Internal(InodeId::try_from(journal_inode)?)
-            }
-        } else {
-            JournalMode::None
-        };
+        let journal_mode = parse_journal_mode(raw, features)?;
         let checksum_seed = features.checksum_seed_source().seed(raw, &uuid)?;
-        let orphan_id = |value| -> Result<Option<InodeId>> {
-            if value == 0 {
-                return Ok(None);
-            }
-            if value > inode_count.as_u32() {
-                return Err(Error::InvalidOrphanTracking);
-            }
-            Ok(Some(InodeId::try_from(value)?))
-        };
-        let orphan_file = if le_u32(raw, disk_offset(92))? & COMPAT_ORPHAN_FILE != 0 {
-            Some(OrphanFile {
-                inode: orphan_id(le_u32(raw, disk_offset(0x280))?)?
-                    .ok_or(Error::InvalidOrphanTracking)?,
-                present: le_u32(raw, disk_offset(100))? & RO_COMPAT_ORPHAN_PRESENT != 0,
-            })
-        } else {
-            None
-        };
-        let last_orphan = orphan_id(le_u32(raw, disk_offset(0xe8))?)?;
-        let directory_hash_seed = DirectoryHashSeed::from_words([
-            le_u32(raw, disk_offset(DIRECTORY_HASH_SEED_OFFSET))?,
-            le_u32(raw, disk_offset(DIRECTORY_HASH_SEED_OFFSET + 4))?,
-            le_u32(raw, disk_offset(DIRECTORY_HASH_SEED_OFFSET + 8))?,
-            le_u32(raw, disk_offset(DIRECTORY_HASH_SEED_OFFSET + 12))?,
-        ]);
-        let default_directory_hash_version = DirectoryHashVersion::from_raw(
-            *raw.get(DEFAULT_DIRECTORY_HASH_VERSION_OFFSET)
-                .ok_or(Error::TruncatedStructure)?,
+        let (orphan_file, last_orphan) = parse_orphan_state(raw, features, inode_count)?;
+        let directory = parse_directory_metadata(raw, features)?;
+        let mmp = parse_mmp(
+            raw,
+            features,
+            first_data_block,
+            block_count,
+            block_size,
+            checksum_seed,
         )?;
-        let directory_hash_signedness =
-            DirectoryHashSignedness::from_flags(le_u32(raw, disk_offset(FILESYSTEM_FLAGS_OFFSET))?);
         let uuid = FilesystemUuid::from_bytes(uuid);
-        let casefold = if le_u32(raw, disk_offset(96))? & INCOMPAT_CASEFOLD != 0 {
-            Some(super::name::NameSemantics::from_encoding(
-                le_u16(raw, disk_offset(0x27c))?,
-                le_u16(raw, disk_offset(0x27e))?,
-            )?)
-        } else {
-            None
-        };
-
-        let mmp = if le_u32(raw, disk_offset(96))? & INCOMPAT_MMP != 0 {
-            let block = BlockAddress::new(le_u64(raw, disk_offset(0x168))?);
-            if block.get() <= first_data_block.get() || block.get() >= block_count.as_u64() {
-                return Err(Error::MmpCorrupt);
-            }
-            Some(super::mmp::MmpParameters {
-                block,
-                bytes: block_size,
-                seed: (features.metadata_checksum() == MetadataChecksum::Crc32c)
-                    .then_some(checksum_seed.as_u32()),
-                update_seconds: le_u16(raw, disk_offset(0x166))?,
-            })
-        } else {
-            None
-        };
         Ok(Self {
             block_size,
             inode_count,
@@ -2251,10 +2334,10 @@ impl Superblock {
             uuid,
             volume_label,
             checksum_seed,
-            directory_hash_seed,
-            directory_hash_signedness,
-            default_directory_hash_version,
-            casefold,
+            directory_hash_seed: directory.hash_seed,
+            directory_hash_signedness: directory.hash_signedness,
+            default_directory_hash_version: directory.default_hash_version,
+            casefold: directory.casefold,
             mmp,
             features,
         })

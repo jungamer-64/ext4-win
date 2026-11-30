@@ -50,6 +50,67 @@ pub(in crate::volume) fn prepare_orphan_batch(
         return Err(Error::InvalidOrphanTracking);
     }
     let mut inode = RecoverableOrphanInode::parse(raw)?;
+    let released = release_orphan_tail(&mut mutation, &mut inode)?;
+    let progress = if released.is_empty() {
+        if let RecoverableOrphanInode::Unlinked(_) = inode {
+            mutation.reclaim_inode(inode.raw())?;
+        }
+        mutation.inode_updates.insert(inode.finish()?)?;
+        OrphanProgress::Complete
+    } else {
+        let allocation = target.allocation.releasing(superblock, &released)?;
+        let encoded = superblock
+            .inode_data_encoding()
+            .encode_allocation_size(allocation.size(superblock)?)?;
+        inode.raw_mut().set_encoded_allocation_size(encoded)?;
+        mutation
+            .inode_updates
+            .insert(StagedInodeRecord::Recovering(inode))?;
+        OrphanProgress::Remaining(allocation)
+    };
+    let (clusters, mut next_superblock) = mutation.committed_cluster_state()?;
+    let mut metadata = mutation.recovery_images()?.into_blocks();
+    if matches!(progress, OrphanProgress::Complete) {
+        clear_orphan_tracking(
+            &mut mutation.volume,
+            &mut metadata,
+            target,
+            &mut next_superblock,
+        )?;
+    }
+    if metadata.len() > ORPHAN_METADATA_BUDGET {
+        return Err(Error::TransactionTooLarge);
+    }
+    let sequence = if let Some(journal) = journal {
+        let prepared = journal.prepare_commit(block_size, metadata)?;
+        StorageRequestSequence::checkpoint(prepared, &[], |journal| OrphanBatchCompletion {
+            journal: Some(journal),
+            clusters,
+            superblock: next_superblock,
+        })?
+    } else {
+        StorageRequestSequence::home_updates(
+            metadata,
+            block_size,
+            OrphanBatchCompletion {
+                journal: None,
+                clusters,
+                superblock: next_superblock,
+            },
+        )?
+    };
+    Ok((sequence, progress))
+}
+
+/// Stages extent retirement within one group and the batch credit budget.
+/// # Errors
+/// Returns storage, mapping, allocation or staged-image failure.
+fn release_orphan_tail(
+    mutation: &mut MetadataMutation<'_, '_>,
+    inode: &mut RecoverableOrphanInode,
+) -> Result<Vec<BlockAddress>> {
+    let superblock = mutation.volume.superblock;
+    let block_size = superblock.block_size();
     // Secure retirement contributes complete journaled data images in addition to metadata.
     // One data-reference retirement bounds each batch before journal-credit admission below.
     let release_budget = if inode.raw().flags()?.zero_on_deallocation() {
@@ -58,7 +119,7 @@ pub(in crate::volume) fn prepare_orphan_batch(
         RELEASE_BLOCK_BUDGET
     };
     let data = inode.data()?;
-    let cutoff = match &inode {
+    let cutoff = match inode {
         RecoverableOrphanInode::Unlinked(_) => 0,
         RecoverableOrphanInode::Truncating(_) => {
             round_up_div(data.size().bytes(), u64::from(block_size.bytes()))?
@@ -131,78 +192,45 @@ pub(in crate::volume) fn prepare_orphan_batch(
             }
         }
     }
-    let progress = if released.is_empty() {
-        if let RecoverableOrphanInode::Unlinked(_) = inode {
-            mutation.reclaim_inode(inode.raw())?;
+    Ok(released)
+}
+
+/// Withdraws tracking only for a fully reclaimed or truncated orphan.
+/// # Errors
+/// Returns stale tracking, storage or primary checksum failures.
+fn clear_orphan_tracking(
+    volume: &mut EpochReadView<'_, '_>,
+    metadata: &mut Vec<JournalBlock>,
+    target: &OrphanRecoveryTarget,
+    superblock: &mut Superblock,
+) -> Result<()> {
+    let block_size = superblock.block_size();
+    match target.tracking.source {
+        OrphanSource::File {
+            block,
+            slot,
+            context,
+        } => {
+            let image = metadata_image(volume, metadata, block)?;
+            context.remove(image.bytes_mut(), block, slot, target.tracking.inode)?;
         }
-        mutation.inode_updates.insert(inode.finish()?)?;
-        OrphanProgress::Complete
-    } else {
-        let allocation = target.allocation.releasing(superblock, &released)?;
-        let encoded = superblock
-            .inode_data_encoding()
-            .encode_allocation_size(allocation.size(superblock)?)?;
-        inode.raw_mut().set_encoded_allocation_size(encoded)?;
-        mutation
-            .inode_updates
-            .insert(StagedInodeRecord::Recovering(inode))?;
-        OrphanProgress::Remaining(allocation)
-    };
-    let (clusters, mut next_superblock) = mutation.committed_cluster_state()?;
-    let mut metadata = mutation.recovery_images()?.into_blocks();
-    if matches!(progress, OrphanProgress::Complete) {
-        match target.tracking.source {
-            OrphanSource::File {
-                block,
-                slot,
-                context,
-            } => {
-                let image = metadata_image(&mut mutation.volume, &mut metadata, block)?;
-                context.remove(image.bytes_mut(), block, slot, target.tracking.inode)?;
+        OrphanSource::Chain { next } => {
+            let image = metadata_image(volume, metadata, Superblock::primary_block(block_size))?;
+            let offset: usize = if block_size.bytes() == 1024 { 0 } else { 1024 };
+            let end = offset.checked_add(1024).ok_or(Error::ArithmeticOverflow)?;
+            let raw = image
+                .bytes_mut()
+                .get_mut(offset..end)
+                .ok_or(Error::InvalidSuperblock)?;
+            if le_u32(raw, disk_offset(0xe8))? != target.tracking.inode.as_u32() {
+                return Err(Error::InvalidOrphanTracking);
             }
-            OrphanSource::Chain { next } => {
-                let image = metadata_image(
-                    &mut mutation.volume,
-                    &mut metadata,
-                    Superblock::primary_block(block_size),
-                )?;
-                let offset: usize = if block_size.bytes() == 1024 { 0 } else { 1024 };
-                let end = offset.checked_add(1024).ok_or(Error::ArithmeticOverflow)?;
-                let raw = image
-                    .bytes_mut()
-                    .get_mut(offset..end)
-                    .ok_or(Error::InvalidSuperblock)?;
-                if le_u32(raw, disk_offset(0xe8))? != target.tracking.inode.as_u32() {
-                    return Err(Error::InvalidOrphanTracking);
-                }
-                put_le_u32(raw, disk_offset(0xe8), next.map_or(0, InodeId::as_u32))?;
-                Superblock::refresh_checksum(raw)?;
-                next_superblock = Superblock::parse_mutable(raw)?;
-            }
+            put_le_u32(raw, disk_offset(0xe8), next.map_or(0, InodeId::as_u32))?;
+            Superblock::refresh_checksum(raw)?;
+            *superblock = Superblock::parse_mutable(raw)?;
         }
     }
-    if metadata.len() > ORPHAN_METADATA_BUDGET {
-        return Err(Error::TransactionTooLarge);
-    }
-    let sequence = if let Some(journal) = journal {
-        let prepared = journal.prepare_commit(block_size, metadata)?;
-        StorageRequestSequence::checkpoint(prepared, &[], |journal| OrphanBatchCompletion {
-            journal: Some(journal),
-            clusters,
-            superblock: next_superblock,
-        })?
-    } else {
-        StorageRequestSequence::home_updates(
-            metadata,
-            block_size,
-            OrphanBatchCompletion {
-                journal: None,
-                clusters,
-                superblock: next_superblock,
-            },
-        )?
-    };
-    Ok((sequence, progress))
+    Ok(())
 }
 
 /// Coalesces a tracker edit with any already staged inode/group/superblock image.

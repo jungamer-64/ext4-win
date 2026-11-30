@@ -253,88 +253,9 @@ impl DirectoryReader {
         if let ReaderState::Failed(error) = self.state {
             return Err(error);
         }
-        view.observe_inode(self.directory.inode())?;
-        let publication = view.published_epoch().ok_or(Error::DeviceIo)?;
-        let version = view.inode_version(self.directory.inode());
-        if let Some(binding) = &self.binding {
-            let matches = match binding {
-                DirectoryReadBinding::Observed {
-                    filesystem: origin,
-                    version: expected,
-                } => *origin == publication.mount && Some(*expected) == version,
-                DirectoryReadBinding::Resolution {
-                    filesystem: origin,
-                    epoch: expected,
-                } => {
-                    *origin == publication.mount
-                        && version.is_none()
-                        && *expected == publication.sequence
-                }
-            };
-            if !matches {
-                self.state = ReaderState::Failed(Error::ReadConflict);
-                return Err(Error::ReadConflict);
-            }
-        } else {
-            self.binding = Some(match version {
-                Some(version) => DirectoryReadBinding::Observed {
-                    filesystem: publication.mount,
-                    version,
-                },
-                None => DirectoryReadBinding::Resolution {
-                    filesystem: publication.mount,
-                    epoch: publication.sequence,
-                },
-            });
-        }
+        self.bind_epoch(view)?;
         if let ReaderState::Opening(id) = self.state {
-            let directory = view.load_directory(id)?;
-            if directory.protection().is_verity() {
-                return Err(Error::UnsupportedVerity);
-            }
-            let inode = directory.inode();
-            let storage = if let InodeStorage::InlineData(data) = inode.storage() {
-                self.skip = self.cursor.ordinal;
-                DirectoryStorageWalk::Inline(data.directory_entries(inode.id())?.into_iter())
-            } else {
-                let mapping = ExtentMappingCursor::new(
-                    inode.extent_root()?,
-                    view.superblock.block_size(),
-                    view.extent_tree_context(inode),
-                )?;
-                let layout = match inode.directory_storage_kind()? {
-                    DirectoryStorageKind::HTree => DirectoryLayout::Root,
-                    DirectoryStorageKind::Linear => {
-                        let (logical, offset) = match self.cursor.position {
-                            DirectoryScanPosition::Linear { logical, offset } => {
-                                (u64::from(logical), offset)
-                            }
-                            DirectoryScanPosition::Start | DirectoryScanPosition::Ordinal(_) => {
-                                (0, 0)
-                            }
-                            _ => {
-                                self.skip = self.cursor.ordinal;
-                                (0, 0)
-                            }
-                        };
-                        DirectoryLayout::Linear(LinearWalk {
-                            logical,
-                            offset,
-                            records: None,
-                        })
-                    }
-                };
-                DirectoryStorageWalk::Mapped { mapping, layout }
-            };
-            if self.skip != 0 {
-                self.cursor.ordinal = 0;
-            }
-            self.state = ReaderState::Walking(memory::try_box(DirectoryWalk {
-                directory,
-                storage,
-                pending: None,
-            })?);
-            return Ok(ReaderStep::Progress);
+            return self.open_walk(id, view);
         }
         let ReaderState::Walking(walk) = &mut self.state else {
             return Ok(ReaderStep::End);
@@ -456,6 +377,102 @@ impl DirectoryReader {
                 Ok(ReaderStep::End)
             }
         }
+    }
+
+    /// Revalidates the inode observation before reusing any retained traversal state.
+    /// # Errors
+    /// Returns a read conflict when the recorded mount or inode version has changed.
+    fn bind_epoch(&mut self, view: &mut EpochReadView<'_, '_>) -> Result<()> {
+        view.observe_inode(self.directory.inode())?;
+        let publication = view.published_epoch().ok_or(Error::DeviceIo)?;
+        let version = view.inode_version(self.directory.inode());
+        if let Some(binding) = &self.binding {
+            let matches = match binding {
+                DirectoryReadBinding::Observed {
+                    filesystem: origin,
+                    version: expected,
+                } => *origin == publication.mount && Some(*expected) == version,
+                DirectoryReadBinding::Resolution {
+                    filesystem: origin,
+                    epoch: expected,
+                } => {
+                    *origin == publication.mount
+                        && version.is_none()
+                        && *expected == publication.sequence
+                }
+            };
+            if !matches {
+                self.state = ReaderState::Failed(Error::ReadConflict);
+                return Err(Error::ReadConflict);
+            }
+        } else {
+            self.binding = Some(match version {
+                Some(version) => DirectoryReadBinding::Observed {
+                    filesystem: publication.mount,
+                    version,
+                },
+                None => DirectoryReadBinding::Resolution {
+                    filesystem: publication.mount,
+                    epoch: publication.sequence,
+                },
+            });
+        }
+        Ok(())
+    }
+
+    /// Opens inline or mapped storage at the retained resume position.
+    /// # Errors
+    /// Returns storage, allocation or malformed-directory errors.
+    fn open_walk(
+        &mut self,
+        id: DirectoryNodeId,
+        view: &mut EpochReadView<'_, '_>,
+    ) -> Result<ReaderStep> {
+        let directory = view.load_directory(id)?;
+        if directory.protection().is_verity() {
+            return Err(Error::UnsupportedVerity);
+        }
+        let inode = directory.inode();
+        let storage = if let InodeStorage::InlineData(data) = inode.storage() {
+            self.skip = self.cursor.ordinal;
+            DirectoryStorageWalk::Inline(data.directory_entries(inode.id())?.into_iter())
+        } else {
+            let mapping = ExtentMappingCursor::new(
+                inode.extent_root()?,
+                view.superblock.block_size(),
+                view.extent_tree_context(inode),
+            )?;
+            let layout = match inode.directory_storage_kind()? {
+                DirectoryStorageKind::HTree => DirectoryLayout::Root,
+                DirectoryStorageKind::Linear => {
+                    let (logical, offset) = match self.cursor.position {
+                        DirectoryScanPosition::Linear { logical, offset } => {
+                            (u64::from(logical), offset)
+                        }
+                        DirectoryScanPosition::Start | DirectoryScanPosition::Ordinal(_) => (0, 0),
+                        _ => {
+                            self.skip = self.cursor.ordinal;
+                            (0, 0)
+                        }
+                    };
+                    DirectoryLayout::Linear(LinearWalk {
+                        logical,
+                        offset,
+                        records: None,
+                    })
+                }
+            };
+            DirectoryStorageWalk::Mapped { mapping, layout }
+        };
+        if self.skip != 0 {
+            self.cursor.ordinal = 0;
+        }
+        self.state = ReaderState::Walking(memory::try_box(DirectoryWalk {
+            directory,
+            storage,
+            pending: None,
+        })?);
+        Ok(ReaderStep::Progress)
     }
 }
 
