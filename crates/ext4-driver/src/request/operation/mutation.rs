@@ -1119,6 +1119,229 @@ fn requester_size_exclusion(owned: &mut OwnedIrp) -> DriverResult<Option<ext4_co
 }
 
 impl MutationRequestOperation {
+    /// Integrates one passive completion while keeping completion-specific handling out of the
+    /// general state/event dispatcher.
+    fn advance_passive_completion(
+        mut self: Box<Self>,
+        completion: crate::irp::PassiveWorkCompletion,
+        access: &mut MountedVolumeAccess<'_>,
+    ) -> MutationStep {
+        let state = core::mem::replace(&mut self.state, MutationOperationState::Terminal);
+        match (state, completion) {
+            (
+                MutationOperationState::VerifyingCreateAdmission { owned, association },
+                crate::irp::PassiveWorkCompletion::VerifyVolume(result),
+            ) => {
+                // Revocation outranks the association outcome it caused.
+                let result = access
+                    .authorize_storage()
+                    .and(result)
+                    .and_then(|()| association.confirmed());
+                match result {
+                    Ok(()) => self.restart_resolution(owned, None, None, access),
+                    Err(error) => MutationStep::Transition(self.complete_error(owned, error)),
+                }
+            }
+            (
+                MutationOperationState::CacheWriting { publication },
+                crate::irp::PassiveWorkCompletion::Write { owned, result },
+            ) => {
+                if result == Err(DriverError::CacheManagerFailure(STATUS_RETRY)) {
+                    return self.restart_resolution(owned, None, None, access);
+                }
+                match crate::request::file_info::finish_cached_write(publication, result) {
+                    Ok(completion) => MutationStep::Transition(OperationTransition::Complete(
+                        self.prepare_success(owned, TopLevelCompletion::Normal(completion)),
+                    )),
+                    Err(error) => {
+                        record_cache_coherency_failure(error, access);
+                        MutationStep::Transition(self.complete_error(owned, error))
+                    }
+                }
+            }
+            (
+                MutationOperationState::CachePurging {
+                    owned,
+                    epoch,
+                    resolve,
+                },
+                crate::irp::PassiveWorkCompletion::Purge(result),
+            )
+            | (
+                MutationOperationState::MetadataFlushing {
+                    owned,
+                    epoch,
+                    resolve,
+                },
+                crate::irp::PassiveWorkCompletion::Flush(result),
+            ) => match result {
+                Ok(()) => MutationStep::Resolve {
+                    operation: self,
+                    owned,
+                    attempt: ResolutionAttempt {
+                        epoch,
+                        resolve,
+                        size_changes: None,
+                        deletion: None,
+                    },
+                    event: OperationEvent::Admitted,
+                },
+                Err(DriverError::CacheManagerFailure(STATUS_RETRY)) => {
+                    self.restart_resolution(owned, None, None, access)
+                }
+                Err(error) => {
+                    record_cache_coherency_failure(error, access);
+                    MutationStep::Transition(self.complete_error(owned, error))
+                }
+            },
+            (
+                MutationOperationState::PreparingSizeChange {
+                    owned,
+                    mut plan,
+                    deletion,
+                },
+                crate::irp::PassiveWorkCompletion::PrepareSizeChange(result),
+            ) => match result {
+                Ok(size_change) => {
+                    if let Err(error) = plan.record_completion(size_change) {
+                        return MutationStep::Transition(self.complete_error(owned, error));
+                    }
+                    if let Some(stream) = plan.next() {
+                        self.state = MutationOperationState::PreparingSizeChange {
+                            owned,
+                            plan,
+                            deletion,
+                        };
+                        MutationStep::Transition(OperationTransition::SubmitPassiveWork {
+                            work: crate::irp::PassiveWork::prepare_size_change(
+                                stream,
+                                self.purge_policy,
+                            ),
+                            suspended: self,
+                        })
+                    } else {
+                        let size_changes = match plan.into_prepared() {
+                            Ok(size_changes) => size_changes,
+                            Err(error) => {
+                                return MutationStep::Transition(self.complete_error(owned, error));
+                            }
+                        };
+                        self.restart_resolution(owned, size_changes, deletion, access)
+                    }
+                }
+                Err(error) => {
+                    record_cache_coherency_failure(error, access);
+                    MutationStep::Transition(self.complete_error(owned, error))
+                }
+            },
+            (
+                MutationOperationState::PreparingDeletion {
+                    owned,
+                    size_changes,
+                },
+                crate::irp::PassiveWorkCompletion::PrepareDeletion(result),
+            ) => match result {
+                Ok(deletion) => {
+                    self.restart_resolution(owned, size_changes, Some(deletion), access)
+                }
+                Err(error) => {
+                    record_cache_coherency_failure(error, access);
+                    MutationStep::Transition(self.complete_error(owned, error))
+                }
+            },
+            (
+                MutationOperationState::PreparingRelocation { owned },
+                crate::irp::PassiveWorkCompletion::PrepareRelocation(result),
+            ) => match result {
+                Ok(prepared) => {
+                    let PreparedMutationRequest::Relocation(relocation) = &mut self.request else {
+                        return MutationStep::Transition(
+                            self.complete_error(owned, DriverError::InternalInvariantViolation),
+                        );
+                    };
+                    if let Err(error) = relocation.seal(prepared) {
+                        return MutationStep::Transition(self.complete_error(owned, error));
+                    }
+                    self.restart_resolution(owned, None, None, access)
+                }
+                Err(error) => {
+                    record_cache_coherency_failure(error, access);
+                    MutationStep::Transition(self.complete_error(owned, error))
+                }
+            },
+            (
+                MutationOperationState::PreparingVerity { owned },
+                crate::irp::PassiveWorkCompletion::PrepareVerity(result),
+            ) => match result {
+                Ok(prepared) => {
+                    let PreparedMutationRequest::Verity(preparation @ VerityPreparation::Preparing) =
+                        &mut self.request
+                    else {
+                        return MutationStep::Transition(
+                            self.complete_error(owned, DriverError::InternalInvariantViolation),
+                        );
+                    };
+                    *preparation = VerityPreparation::Sealed(prepared);
+                    self.restart_resolution(owned, None, None, access)
+                }
+                Err(error) => {
+                    record_cache_coherency_failure(error, access);
+                    MutationStep::Transition(self.complete_error(owned, error))
+                }
+            },
+            (
+                MutationOperationState::PreparingWriteOpen { owned },
+                crate::irp::PassiveWorkCompletion::PrepareWriteOpen(result),
+            ) => match result {
+                Ok(write_open) => {
+                    if self.write_open.replace(write_open).is_some() {
+                        return MutationStep::Transition(
+                            self.complete_error(owned, DriverError::InternalInvariantViolation),
+                        );
+                    }
+                    self.restart_resolution(owned, None, None, access)
+                }
+                Err(error) => {
+                    record_cache_coherency_failure(error, access);
+                    MutationStep::Transition(self.complete_error(owned, error))
+                }
+            },
+            _ => {
+                crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
+                    .bugcheck()
+            }
+        }
+    }
+
+    /// Applies a volume failure to the commit/checkpoint states that can still observe it.
+    fn advance_volume_failure(
+        mut self: Box<Self>,
+        error: DriverError,
+        access: &mut MountedVolumeAccess<'_>,
+    ) -> MutationStep {
+        let state = core::mem::replace(&mut self.state, MutationOperationState::Terminal);
+        let transition = match state {
+            MutationOperationState::AwaitingCommit { owned, .. } => {
+                self.complete_error(owned, error)
+            }
+            MutationOperationState::AwaitingVisibility { context, .. } => {
+                self.fail_commit_path(context, error, access)
+            }
+            MutationOperationState::AwaitingCheckpoint(pending) => {
+                // The upper request already acknowledged its durable commit. The pending
+                // checkpoint owns no new effect; foreign media ownership requires recovery.
+                drop(pending);
+                access.record_durability_unknown();
+                OperationTransition::Retired
+            }
+            _ => {
+                crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
+                    .bugcheck()
+            }
+        };
+        MutationStep::Transition(transition)
+    }
+
     /// Integrates one event, returning resolution work only after this phase's temporaries die.
     ///
     /// The independent frame is required by the bounded kernel stack. Commit and checkpoint
@@ -1136,188 +1359,7 @@ impl MutationRequestOperation {
             }
             CompletionEvent::Core(event) => event,
             CompletionEvent::PassiveCompleted(completion) => {
-                let state = core::mem::replace(&mut self.state, MutationOperationState::Terminal);
-                match (state, completion) {
-                    (
-                        MutationOperationState::VerifyingCreateAdmission { owned, association },
-                        crate::irp::PassiveWorkCompletion::VerifyVolume(result),
-                    ) => {
-                        // Revocation outranks the association outcome it caused.
-                        let result = access
-                            .authorize_storage()
-                            .and(result)
-                            .and_then(|()| association.confirmed());
-                        return match result {
-                            Ok(()) => self.restart_resolution(owned, None, None, access),
-                            Err(error) => {
-                                MutationStep::Transition(self.complete_error(owned, error))
-                            }
-                        };
-                    }
-                    (
-                        MutationOperationState::CacheWriting { publication },
-                        crate::irp::PassiveWorkCompletion::Write { owned, result },
-                    ) => {
-                        if result == Err(DriverError::CacheManagerFailure(STATUS_RETRY)) {
-                            return self.restart_resolution(owned, None, None, access);
-                        }
-                        return match crate::request::file_info::finish_cached_write(
-                            publication,
-                            result,
-                        ) {
-                            Ok(completion) => MutationStep::Transition(OperationTransition::Complete(self.prepare_success(
-                                owned,
-                                TopLevelCompletion::Normal(completion),
-                            ))),
-                            Err(error) => {
-                                record_cache_coherency_failure(error, access);
-                                MutationStep::Transition(self.complete_error(owned, error))
-                            }
-                        };
-                    }
-                    (
-                        MutationOperationState::CachePurging {
-                            owned,
-                            epoch,
-                            resolve,
-                        },
-                        crate::irp::PassiveWorkCompletion::Purge(result),
-                    ) | (
-                        MutationOperationState::MetadataFlushing { owned, epoch, resolve },
-                        crate::irp::PassiveWorkCompletion::Flush(result),
-                    ) => {
-                        return match result {
-                            Ok(()) => MutationStep::Resolve { operation: self, owned, attempt: ResolutionAttempt {
-                                    epoch,
-                                    resolve,
-                                    size_changes: None,
-                                    deletion: None,
-                                }, event: OperationEvent::Admitted },
-                            Err(DriverError::CacheManagerFailure(STATUS_RETRY)) => {
-                                self.restart_resolution(owned, None, None, access)
-                            }
-                            Err(error) => {
-                                record_cache_coherency_failure(error, access);
-                                MutationStep::Transition(self.complete_error(owned, error))
-                            }
-                        };
-                    }
-                    (
-                        MutationOperationState::PreparingSizeChange {
-                            owned,
-                            mut plan,
-                            deletion,
-                        },
-                        crate::irp::PassiveWorkCompletion::PrepareSizeChange(result),
-                    ) => {
-                        return match result {
-                            Ok(size_change) => {
-                                if let Err(error) = plan.record_completion(size_change) {
-                                    return MutationStep::Transition(self.complete_error(owned, error));
-                                }
-                                if let Some(stream) = plan.next() {
-                                    self.state = MutationOperationState::PreparingSizeChange {
-                                        owned,
-                                        plan,
-                                        deletion,
-                                    };
-                                    MutationStep::Transition(OperationTransition::SubmitPassiveWork {
-                                        work: crate::irp::PassiveWork::prepare_size_change(stream, self.purge_policy),
-                                        suspended: self,
-                                    })
-                                } else {
-                                    let size_changes = match plan.into_prepared() {
-                                        Ok(size_changes) => size_changes,
-                                        Err(error) => return MutationStep::Transition(self.complete_error(owned, error)),
-                                    };
-                                    self.restart_resolution(
-                                        owned,
-                                        size_changes,
-                                        deletion,
-                                        access,
-                                    )
-                                }
-                            }
-                            Err(error) => {
-                                record_cache_coherency_failure(error, access);
-                                MutationStep::Transition(self.complete_error(owned, error))
-                            }
-                        };
-                    }
-                    (
-                        MutationOperationState::PreparingDeletion {
-                            owned,
-                            size_changes,
-                        },
-                        crate::irp::PassiveWorkCompletion::PrepareDeletion(result),
-                    ) => {
-                        return match result {
-                            Ok(deletion) => {
-                                self.restart_resolution(owned, size_changes, Some(deletion), access)
-                            }
-                            Err(error) => {
-                                record_cache_coherency_failure(error, access);
-                                MutationStep::Transition(self.complete_error(owned, error))
-                            }
-                        };
-                    }
-                    (MutationOperationState::PreparingRelocation { owned }, crate::irp::PassiveWorkCompletion::PrepareRelocation(result)) => {
-                        return match result {
-                            Ok(prepared) => {
-                                let PreparedMutationRequest::Relocation(relocation) = &mut self.request else {
-                                    return MutationStep::Transition(self.complete_error(owned, DriverError::InternalInvariantViolation));
-                                };
-                                if let Err(error) = relocation.seal(prepared) {
-                                    return MutationStep::Transition(self.complete_error(owned, error));
-                                }
-                                self.restart_resolution(owned, None, None, access)
-                            }
-                            Err(error) => {
-                                record_cache_coherency_failure(error, access);
-                                MutationStep::Transition(self.complete_error(owned, error))
-                            }
-                        };
-                    }
-                    (MutationOperationState::PreparingVerity { owned }, crate::irp::PassiveWorkCompletion::PrepareVerity(result)) => {
-                        return match result {
-                            Ok(prepared) => {
-                                let PreparedMutationRequest::Verity(preparation @ VerityPreparation::Preparing) = &mut self.request else {
-                                    return MutationStep::Transition(self.complete_error(owned, DriverError::InternalInvariantViolation));
-                                };
-                                *preparation = VerityPreparation::Sealed(prepared);
-                                self.restart_resolution(owned, None, None, access)
-                            }
-                            Err(error) => {
-                                record_cache_coherency_failure(error, access);
-                                MutationStep::Transition(self.complete_error(owned, error))
-                            }
-                        };
-                    }
-                    (
-                        MutationOperationState::PreparingWriteOpen { owned },
-                        crate::irp::PassiveWorkCompletion::PrepareWriteOpen(result),
-                    ) => {
-                        return match result {
-                            Ok(write_open) => {
-                                if self.write_open.replace(write_open).is_some() {
-                                    return MutationStep::Transition(self.complete_error(
-                                        owned,
-                                        DriverError::InternalInvariantViolation,
-                                    ));
-                                }
-                                self.restart_resolution(owned, None, None, access)
-                            }
-                            Err(error) => {
-                                record_cache_coherency_failure(error, access);
-                                MutationStep::Transition(self.complete_error(owned, error))
-                            }
-                        };
-                    }
-                    _ => {
-                        crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
-                            .bugcheck()
-                    }
-                }
+                return self.advance_passive_completion(completion, access);
             }
             CompletionEvent::SnapshotCompleted(_) | CompletionEvent::TrimCompleted { .. } => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption(
@@ -1325,20 +1367,7 @@ impl MutationRequestOperation {
                 .bugcheck();
             }
             CompletionEvent::VolumeFailed(error) => {
-                let state = core::mem::replace(&mut self.state, MutationOperationState::Terminal);
-                let transition = match state {
-                    MutationOperationState::AwaitingCommit { owned, .. } => self.complete_error(owned, error),
-                    MutationOperationState::AwaitingVisibility { context, .. } => self.fail_commit_path(context, error, access),
-                    MutationOperationState::AwaitingCheckpoint(pending) => {
-                        // The upper request already acknowledged its durable commit. The pending
-                        // checkpoint owns no new effect; foreign media ownership requires recovery.
-                        drop(pending);
-                        access.record_durability_unknown();
-                        OperationTransition::Retired
-                    }
-                    _ => crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck(),
-                };
-                return MutationStep::Transition(transition);
+                return self.advance_volume_failure(error, access);
             }
         };
         let state = core::mem::replace(&mut self.state, MutationOperationState::Terminal);
@@ -1382,100 +1411,7 @@ impl MutationRequestOperation {
                 owned,
                 status,
                 resume,
-            } => {
-                let oplock_error = match event {
-                    OperationEvent::CancelRequested => {
-                        Some(DriverError::from(Error::OperationCancelled))
-                    }
-                    OperationEvent::Admitted if status >= STATUS_SUCCESS => None,
-                    OperationEvent::Admitted => Some(DriverError::OplockFailure(status)),
-                    _ => {
-                        return MutationStep::Transition(
-                            self.complete_error(owned, DriverError::InvalidDeviceRequest),
-                        );
-                    }
-                };
-                match resume {
-                    OplockResume::RestartMetadataMutation => {
-                        if let Some(error) = oplock_error {
-                            return MutationStep::Transition(self.complete_error(owned, error));
-                        }
-                        self.restart_resolution(owned, None, None, access)
-                    }
-                    OplockResume::ContinueResolution { epoch, resolve } => {
-                        if let Some(error) = oplock_error {
-                            if self.request.kind() != MutationRequestKind::CleanupDeletion {
-                                return MutationStep::Transition(self.complete_error(owned, error));
-                            }
-                            if self.cleanup_deferred_error.is_none() {
-                                self.cleanup_deferred_error = Some(error);
-                            }
-                        }
-                        self.prepare_resolution(
-                            owned,
-                            ResolutionAttempt {
-                                epoch,
-                                resolve,
-                                size_changes: None,
-                                deletion: None,
-                            },
-                            access,
-                        )
-                    }
-                    OplockResume::RestartExistingCreate { plan, exclusion } => {
-                        if let Some(error) = oplock_error {
-                            return MutationStep::Transition(self.complete_error(owned, error));
-                        }
-                        let result = plan.checked(status, exclusion);
-                        match result {
-                            Ok(checked) => {
-                                self.create_oplock = Some(checked);
-                                self.restart_resolution(owned, None, None, access)
-                            }
-                            Err(error) => {
-                                MutationStep::Transition(self.complete_error(owned, error))
-                            }
-                        }
-                    }
-                    OplockResume::RestartCleanupDeletion { parent } => {
-                        if let Some(error) = oplock_error {
-                            return MutationStep::Transition(self.complete_error(owned, error));
-                        }
-                        if self.request.kind() != MutationRequestKind::CleanupDeletion
-                            || self.cleanup_deletion.is_none()
-                        {
-                            return MutationStep::Transition(
-                                self.complete_error(owned, DriverError::InternalInvariantViolation),
-                            );
-                        }
-                        if !self
-                            .cleanup_parent_oplock
-                            .iter()
-                            .any(|authority| authority.authorizes(parent))
-                        {
-                            return MutationStep::Transition(
-                                self.complete_error(owned, DriverError::InternalInvariantViolation),
-                            );
-                        }
-                        self.restart_resolution(owned, None, None, access)
-                    }
-                    OplockResume::ContinueNamespaceOplocks { pending, next } => {
-                        if let Some(error) = oplock_error {
-                            return MutationStep::Transition(self.complete_error(owned, error));
-                        }
-                        if !matches!(
-                            self.request.kind(),
-                            MutationRequestKind::Create | MutationRequestKind::SetInformation
-                        ) || self.namespace_oplocks.is_some()
-                        {
-                            return MutationStep::Transition(
-                                self.complete_error(owned, DriverError::InternalInvariantViolation),
-                            );
-                        }
-                        self.continue_namespace_oplocks(owned, pending, next, access)
-                    }
-                }
-            }
+            } => self.resume_oplock_event(owned, status, resume, event, access),
             MutationOperationState::OplockDelegated { .. } => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                     .bugcheck()
@@ -1565,48 +1501,9 @@ impl MutationRequestOperation {
             MutationOperationState::PublishingDurable { context, .. } => MutationStep::Transition(
                 self.fail_commit_path(context, Error::DeviceIo.into(), access),
             ),
-            MutationOperationState::AwaitingCheckpoint(pending) => match event {
-                OperationEvent::Admitted => MutationStep::Transition(OperationTransition::Wait {
-                    condition: WaitCondition::Checkpoint {
-                        epoch: pending.epoch(),
-                    },
-                    suspended: {
-                        self.state = MutationOperationState::AwaitingCheckpoint(pending);
-                        self
-                    },
-                }),
-                OperationEvent::CheckpointGranted(checkpoint) => {
-                    let (operation, publication, epoch) = pending.into_parts();
-                    let sequence = match access.start_checkpoint(operation, checkpoint) {
-                        Ok(sequence) => sequence,
-                        Err((Error::MmpOwnershipLost, _checkpoint)) => {
-                            return MutationStep::Transition(self.fail_checkpoint(publication,
-                                StorageFailureClass::DurabilityUnknown { completed: 0 }, access));
-                        }
-                        Err(_) => crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck(),
-                    };
-                    MutationStep::Transition(self.drive_checkpoint_home(
-                        sequence,
-                        publication,
-                        epoch,
-                    ))
-                }
-                OperationEvent::TimerElapsed
-                | OperationEvent::StorageCompleted(_)
-                | OperationEvent::DeviceWriteAccessCompleted(_)
-                | OperationEvent::DeviceLengthCompleted(_)
-                | OperationEvent::CancelRequested
-                | OperationEvent::IntentGranted(_)
-                | OperationEvent::CommitGranted(_)
-                | OperationEvent::VisibilityGranted(_) => {
-                    let (_, publication, _) = pending.into_parts();
-                    MutationStep::Transition(self.fail_checkpoint(
-                        publication,
-                        StorageFailureClass::DurabilityUnknown { completed: 0 },
-                        access,
-                    ))
-                }
-            },
+            MutationOperationState::AwaitingCheckpoint(pending) => {
+                self.await_checkpoint(pending, event, access)
+            }
             MutationOperationState::CheckpointIo {
                 phase,
                 publication,
@@ -1627,6 +1524,105 @@ impl MutationRequestOperation {
             }
             MutationOperationState::Terminal => {
                 MutationStep::Transition(OperationTransition::Retired)
+            }
+        }
+    }
+
+    /// Routes a completed oplock break to the continuation that owns its exclusion.
+    fn resume_oplock_event(
+        mut self: Box<Self>,
+        owned: OwnedIrp,
+        status: wdk_sys::NTSTATUS,
+        resume: OplockResume,
+        event: OperationEvent,
+        access: &mut MountedVolumeAccess<'_>,
+    ) -> MutationStep {
+        let oplock_error = match event {
+            OperationEvent::CancelRequested => Some(DriverError::from(Error::OperationCancelled)),
+            OperationEvent::Admitted if status >= STATUS_SUCCESS => None,
+            OperationEvent::Admitted => Some(DriverError::OplockFailure(status)),
+            _ => {
+                return MutationStep::Transition(
+                    self.complete_error(owned, DriverError::InvalidDeviceRequest),
+                );
+            }
+        };
+        match resume {
+            OplockResume::RestartMetadataMutation => {
+                if let Some(error) = oplock_error {
+                    return MutationStep::Transition(self.complete_error(owned, error));
+                }
+                self.restart_resolution(owned, None, None, access)
+            }
+            OplockResume::ContinueResolution { epoch, resolve } => {
+                if let Some(error) = oplock_error {
+                    if self.request.kind() != MutationRequestKind::CleanupDeletion {
+                        return MutationStep::Transition(self.complete_error(owned, error));
+                    }
+                    if self.cleanup_deferred_error.is_none() {
+                        self.cleanup_deferred_error = Some(error);
+                    }
+                }
+                self.prepare_resolution(
+                    owned,
+                    ResolutionAttempt {
+                        epoch,
+                        resolve,
+                        size_changes: None,
+                        deletion: None,
+                    },
+                    access,
+                )
+            }
+            OplockResume::RestartExistingCreate { plan, exclusion } => {
+                if let Some(error) = oplock_error {
+                    return MutationStep::Transition(self.complete_error(owned, error));
+                }
+                let result = plan.checked(status, exclusion);
+                match result {
+                    Ok(checked) => {
+                        self.create_oplock = Some(checked);
+                        self.restart_resolution(owned, None, None, access)
+                    }
+                    Err(error) => MutationStep::Transition(self.complete_error(owned, error)),
+                }
+            }
+            OplockResume::RestartCleanupDeletion { parent } => {
+                if let Some(error) = oplock_error {
+                    return MutationStep::Transition(self.complete_error(owned, error));
+                }
+                if self.request.kind() != MutationRequestKind::CleanupDeletion
+                    || self.cleanup_deletion.is_none()
+                {
+                    return MutationStep::Transition(
+                        self.complete_error(owned, DriverError::InternalInvariantViolation),
+                    );
+                }
+                if !self
+                    .cleanup_parent_oplock
+                    .iter()
+                    .any(|authority| authority.authorizes(parent))
+                {
+                    return MutationStep::Transition(
+                        self.complete_error(owned, DriverError::InternalInvariantViolation),
+                    );
+                }
+                self.restart_resolution(owned, None, None, access)
+            }
+            OplockResume::ContinueNamespaceOplocks { pending, next } => {
+                if let Some(error) = oplock_error {
+                    return MutationStep::Transition(self.complete_error(owned, error));
+                }
+                if !matches!(
+                    self.request.kind(),
+                    MutationRequestKind::Create | MutationRequestKind::SetInformation
+                ) || self.namespace_oplocks.is_some()
+                {
+                    return MutationStep::Transition(
+                        self.complete_error(owned, DriverError::InternalInvariantViolation),
+                    );
+                }
+                self.continue_namespace_oplocks(owned, pending, next, access)
             }
         }
     }

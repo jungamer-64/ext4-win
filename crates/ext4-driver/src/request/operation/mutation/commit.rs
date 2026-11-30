@@ -3,6 +3,53 @@
 use super::*;
 
 impl MutationRequestOperation {
+    /// Starts checkpoint I/O only after the durable commit receives its checkpoint grant.
+    pub(super) fn await_checkpoint(
+        mut self: Box<Self>,
+        pending: PendingCheckpoint,
+        event: OperationEvent,
+        access: &mut MountedVolumeAccess<'_>,
+    ) -> MutationStep {
+        match event {
+            OperationEvent::Admitted => MutationStep::Transition(OperationTransition::Wait {
+                condition: WaitCondition::Checkpoint {
+                    epoch: pending.epoch(),
+                },
+                suspended: {
+                    self.state = MutationOperationState::AwaitingCheckpoint(pending);
+                    self
+                },
+            }),
+            OperationEvent::CheckpointGranted(checkpoint) => {
+                let (operation, publication, epoch) = pending.into_parts();
+                let sequence = match access.start_checkpoint(operation, checkpoint) {
+                    Ok(sequence) => sequence,
+                    Err((Error::MmpOwnershipLost, _checkpoint)) => {
+                        return MutationStep::Transition(self.fail_checkpoint(publication,
+                            StorageFailureClass::DurabilityUnknown { completed: 0 }, access));
+                    }
+                    Err(_) => crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck(),
+                };
+                MutationStep::Transition(self.drive_checkpoint_home(sequence, publication, epoch))
+            }
+            OperationEvent::TimerElapsed
+            | OperationEvent::StorageCompleted(_)
+            | OperationEvent::DeviceWriteAccessCompleted(_)
+            | OperationEvent::DeviceLengthCompleted(_)
+            | OperationEvent::CancelRequested
+            | OperationEvent::IntentGranted(_)
+            | OperationEvent::CommitGranted(_)
+            | OperationEvent::VisibilityGranted(_) => {
+                let (_, publication, _) = pending.into_parts();
+                MutationStep::Transition(self.fail_checkpoint(
+                    publication,
+                    StorageFailureClass::DurabilityUnknown { completed: 0 },
+                    access,
+                ))
+            }
+        }
+    }
+
     /// Submits one commit-phase request after storing its exact expected completion identity.
     fn submit_commit_request(
         mut self: Box<Self>,

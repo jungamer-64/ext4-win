@@ -651,45 +651,7 @@ impl MutationRequestOperation {
                             self.complete_error(owned, DriverError::InternalInvariantViolation),
                         );
                     }
-                    if self
-                        .cleanup_parent_oplock
-                        .iter()
-                        .any(|authority| authority.authorizes(parent))
-                    {
-                        return MutationStep::Transition(
-                            self.complete_error(owned, DriverError::InternalInvariantViolation),
-                        );
-                    }
-                    let (mutation, stream) = match operations
-                        .acquire_node_oplock_mutation(ext4_core::NodeId::Directory(parent))
-                    {
-                        Ok(pair) => pair,
-                        Err(error) => {
-                            return MutationStep::Transition(self.complete_error(owned, error));
-                        }
-                    };
-                    if let Err(failure) =
-                        self.cleanup_parent_oplock
-                            .try_push_owned(CleanupParentOplockAuthority {
-                                parent,
-                                _mutation: mutation,
-                            })
-                    {
-                        return MutationStep::Transition(
-                            self.complete_error(owned, failure.into_parts().0),
-                        );
-                    }
-                    let Some(stream) = stream else {
-                        return self.restart_resolution(owned, None, None, operations);
-                    };
-                    self.state = MutationOperationState::OplockDelegated {
-                        resume: OplockResume::RestartCleanupDeletion { parent },
-                    };
-                    return MutationStep::Transition(OperationTransition::CheckOplock {
-                        check: OplockCheck::parent_removal(stream),
-                        owned,
-                        suspended: self,
-                    });
+                    return self.acquire_cleanup_parent_oplock(owned, parent, operations);
                 }
                 Ok(DriverResolveDisposition::CheckNamespaceOplocks { plan }) => {
                     drop(pass);
@@ -707,44 +669,7 @@ impl MutationRequestOperation {
                             self.complete_error(owned, DriverError::InternalInvariantViolation),
                         );
                     }
-                    drop(self.namespace_oplocks.take());
-                    let first = plan.first();
-                    let (mutation, stream) = match operations
-                        .acquire_node_oplock_mutation(ext4_core::NodeId::Directory(first.parent()))
-                    {
-                        Ok(pair) => pair,
-                        Err(error) => {
-                            return MutationStep::Transition(self.complete_error(owned, error));
-                        }
-                    };
-                    let pending = PendingNamespaceOplocks {
-                        plan,
-                        first: mutation,
-                        second: None,
-                    };
-                    let Some(stream) = stream else {
-                        return self.continue_namespace_oplocks(
-                            owned,
-                            pending,
-                            plan.second(),
-                            operations,
-                        );
-                    };
-                    let check = match first.effect() {
-                        NamespaceParentOplockEffect::Change => OplockCheck::parent_change(stream),
-                        NamespaceParentOplockEffect::Removal => OplockCheck::parent_removal(stream),
-                    };
-                    self.state = MutationOperationState::OplockDelegated {
-                        resume: OplockResume::ContinueNamespaceOplocks {
-                            pending,
-                            next: plan.second(),
-                        },
-                    };
-                    return MutationStep::Transition(OperationTransition::CheckOplock {
-                        check,
-                        owned,
-                        suspended: self,
-                    });
+                    return self.acquire_namespace_oplocks(owned, plan, operations);
                 }
                 Ok(DriverResolveDisposition::PrepareDispositionDeletion { fcb, node }) => {
                     drop(pass);
@@ -841,35 +766,7 @@ impl MutationRequestOperation {
                             self.complete_error(owned, DriverError::InternalInvariantViolation),
                         );
                     }
-                    drop(self.create_oplock.take());
-                    let (mutation, stream) =
-                        match operations.acquire_node_oplock_mutation(plan.node) {
-                            Ok(admission) => admission,
-                            Err(error) => {
-                                return MutationStep::Transition(self.complete_error(owned, error));
-                            }
-                        };
-                    let Some(stream) = stream else {
-                        self.create_oplock = match plan.checked(wdk_sys::STATUS_SUCCESS, mutation) {
-                            Ok(checked) => Some(checked),
-                            Err(error) => {
-                                return MutationStep::Transition(self.complete_error(owned, error));
-                            }
-                        };
-                        return self.restart_resolution(owned, None, None, operations);
-                    };
-                    let check = OplockCheck::create(stream, plan.policy, plan.sharing);
-                    self.state = MutationOperationState::OplockDelegated {
-                        resume: OplockResume::RestartExistingCreate {
-                            plan,
-                            exclusion: mutation,
-                        },
-                    };
-                    return MutationStep::Transition(OperationTransition::CheckOplock {
-                        check,
-                        owned,
-                        suspended: self,
-                    });
+                    return self.check_existing_create_oplock(owned, plan, operations);
                 }
                 Ok(DriverResolveDisposition::ReserveOplock { fcb, open_count }) => {
                     drop(pass);
@@ -882,36 +779,7 @@ impl MutationRequestOperation {
                             self.complete_error(owned, DriverError::InternalInvariantViolation),
                         );
                     }
-                    if !self
-                        .create_oplock
-                        .as_ref()
-                        .is_some_and(|checked| checked.permits_atomic_establishment())
-                    {
-                        return MutationStep::Transition(
-                            self.complete_error(owned, DriverError::OplockNotGranted),
-                        );
-                    }
-                    let stream = match operations.acquire_claimed_oplock_stream_lease(fcb) {
-                        Ok(stream) => stream,
-                        Err(error) => {
-                            return MutationStep::Transition(self.complete_error(owned, error));
-                        }
-                    };
-                    let reservation =
-                        match AtomicOplockReservation::acquire(stream, open_count, &owned) {
-                            Ok(reservation) => reservation,
-                            Err(error) => {
-                                return MutationStep::Transition(self.complete_error(owned, error));
-                            }
-                        };
-                    self.pending_existing_create
-                        .as_mut()
-                        .unwrap_or_else(|| {
-                            crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
-                                .bugcheck()
-                        })
-                        .accept_oplock_reservation(reservation);
-                    return self.restart_resolution(owned, None, None, operations);
+                    return self.reserve_create_oplock(owned, fcb, open_count, operations);
                 }
                 Ok(DriverResolveDisposition::Mutation(prepared)) => {
                     while let Some(parent) = crate::state::DirectoryChange::uncovered_parent(
@@ -1031,5 +899,168 @@ impl MutationRequestOperation {
                 MutationStep::Transition(self.complete_error(owned, DriverError::from(error)))
             }
         }
+    }
+
+    /// Retains the parent exclusion before delegating a cleanup oplock break.
+    fn acquire_cleanup_parent_oplock(
+        mut self: Box<Self>,
+        owned: OwnedIrp,
+        parent: ext4_core::DirectoryNodeId,
+        operations: &mut MountedVolumeAccess<'_>,
+    ) -> MutationStep {
+        if self
+            .cleanup_parent_oplock
+            .iter()
+            .any(|authority| authority.authorizes(parent))
+        {
+            return MutationStep::Transition(
+                self.complete_error(owned, DriverError::InternalInvariantViolation),
+            );
+        }
+        let (mutation, stream) =
+            match operations.acquire_node_oplock_mutation(ext4_core::NodeId::Directory(parent)) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    return MutationStep::Transition(self.complete_error(owned, error));
+                }
+            };
+        if let Err(failure) =
+            self.cleanup_parent_oplock
+                .try_push_owned(CleanupParentOplockAuthority {
+                    parent,
+                    _mutation: mutation,
+                })
+        {
+            return MutationStep::Transition(self.complete_error(owned, failure.into_parts().0));
+        }
+        let Some(stream) = stream else {
+            return self.restart_resolution(owned, None, None, operations);
+        };
+        self.state = MutationOperationState::OplockDelegated {
+            resume: OplockResume::RestartCleanupDeletion { parent },
+        };
+        MutationStep::Transition(OperationTransition::CheckOplock {
+            check: OplockCheck::parent_removal(stream),
+            owned,
+            suspended: self,
+        })
+    }
+
+    /// Starts a parent oplock plan while holding both exclusion obligations in sequence.
+    fn acquire_namespace_oplocks(
+        mut self: Box<Self>,
+        owned: OwnedIrp,
+        plan: NamespaceOplockPlan,
+        operations: &mut MountedVolumeAccess<'_>,
+    ) -> MutationStep {
+        drop(self.namespace_oplocks.take());
+        let first = plan.first();
+        let (mutation, stream) = match operations
+            .acquire_node_oplock_mutation(ext4_core::NodeId::Directory(first.parent()))
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                return MutationStep::Transition(self.complete_error(owned, error));
+            }
+        };
+        let pending = PendingNamespaceOplocks {
+            plan,
+            first: mutation,
+            second: None,
+        };
+        let Some(stream) = stream else {
+            return self.continue_namespace_oplocks(owned, pending, plan.second(), operations);
+        };
+        let check = match first.effect() {
+            NamespaceParentOplockEffect::Change => OplockCheck::parent_change(stream),
+            NamespaceParentOplockEffect::Removal => OplockCheck::parent_removal(stream),
+        };
+        self.state = MutationOperationState::OplockDelegated {
+            resume: OplockResume::ContinueNamespaceOplocks {
+                pending,
+                next: plan.second(),
+            },
+        };
+        MutationStep::Transition(OperationTransition::CheckOplock {
+            check,
+            owned,
+            suspended: self,
+        })
+    }
+
+    /// Starts the pre-share oplock check for an existing-node create.
+    fn check_existing_create_oplock(
+        mut self: Box<Self>,
+        owned: OwnedIrp,
+        plan: crate::request::create::CreateOplockPlan,
+        operations: &mut MountedVolumeAccess<'_>,
+    ) -> MutationStep {
+        drop(self.create_oplock.take());
+        let (mutation, stream) = match operations.acquire_node_oplock_mutation(plan.node) {
+            Ok(admission) => admission,
+            Err(error) => {
+                return MutationStep::Transition(self.complete_error(owned, error));
+            }
+        };
+        let Some(stream) = stream else {
+            self.create_oplock = match plan.checked(wdk_sys::STATUS_SUCCESS, mutation) {
+                Ok(checked) => Some(checked),
+                Err(error) => {
+                    return MutationStep::Transition(self.complete_error(owned, error));
+                }
+            };
+            return self.restart_resolution(owned, None, None, operations);
+        };
+        let check = OplockCheck::create(stream, plan.policy, plan.sharing);
+        self.state = MutationOperationState::OplockDelegated {
+            resume: OplockResume::RestartExistingCreate {
+                plan,
+                exclusion: mutation,
+            },
+        };
+        MutationStep::Transition(OperationTransition::CheckOplock {
+            check,
+            owned,
+            suspended: self,
+        })
+    }
+
+    /// Reserves an atomic oplock against the exact provisional share claim.
+    fn reserve_create_oplock(
+        mut self: Box<Self>,
+        owned: OwnedIrp,
+        fcb: core::ptr::NonNull<crate::state::FileControlBlock>,
+        open_count: core::num::NonZeroU32,
+        operations: &mut MountedVolumeAccess<'_>,
+    ) -> MutationStep {
+        if !self
+            .create_oplock
+            .as_ref()
+            .is_some_and(|checked| checked.permits_atomic_establishment())
+        {
+            return MutationStep::Transition(
+                self.complete_error(owned, DriverError::OplockNotGranted),
+            );
+        }
+        let stream = match operations.acquire_claimed_oplock_stream_lease(fcb) {
+            Ok(stream) => stream,
+            Err(error) => {
+                return MutationStep::Transition(self.complete_error(owned, error));
+            }
+        };
+        let reservation = match AtomicOplockReservation::acquire(stream, open_count, &owned) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                return MutationStep::Transition(self.complete_error(owned, error));
+            }
+        };
+        self.pending_existing_create
+            .as_mut()
+            .unwrap_or_else(|| {
+                crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
+                    .bugcheck()
+            })
+            .accept_oplock_reservation(reservation);
+        self.restart_resolution(owned, None, None, operations)
     }
 }

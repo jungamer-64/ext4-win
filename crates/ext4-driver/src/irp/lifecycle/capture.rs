@@ -1359,10 +1359,6 @@ impl PreparedRequest {
     /// # Errors
     ///
     /// Returns a completion payload when the major is not queueable or security capture fails.
-    #[expect(
-        unsafe_code,
-        reason = "the requesting dispatch thread observes its own ownership of a retained stream"
-    )]
     fn capture(
         target: &ActiveIrp<'_>,
         stack: super::CurrentIrpStackLocation<'_>,
@@ -1370,53 +1366,7 @@ impl PreparedRequest {
     ) -> Result<(Self, QueueCancellationKey), IrpCompletion> {
         let generic_key = || QueueCancellationKey::from_stack(stack);
         match major {
-            DispatchMajor::DeviceControl => {
-                let control = stack.device_control().map_err(IrpCompletion::from_error)?;
-                if control.io_control_code() == super::super::IOCTL_VOLSNAP_FLUSH_AND_HOLD_WRITES {
-                    return Ok((Self::Snapshot, QueueCancellationKey::Device));
-                }
-                let length = control.input_buffer_length().as_usize();
-                if length > ext4_security::MAX_MAPPING_BYTES {
-                    return Err(IrpCompletion::from_error(DriverError::InvalidBufferSize));
-                }
-                let input = target
-                    .buffered_input(control.input_buffer_length())
-                    .map_err(IrpCompletion::from_error)?;
-                use crate::administration::AdministrationCommand;
-                let command = match control.io_control_code() {
-                    ext4_security::QUERY_IDENTITY_IOCTL => {
-                        AdministrationCommand::Identity(crate::identity::IdentityCommand::Query(
-                            ext4_core::FilesystemUuid::from_bytes(input.try_into().map_err(
-                                |_| IrpCompletion::from_error(DriverError::InvalidParameter),
-                            )?),
-                        ))
-                    }
-                    ext4_security::REPLACE_IDENTITY_IOCTL => {
-                        AdministrationCommand::Identity(crate::identity::IdentityCommand::Replace(
-                            ext4_security::Replacement::decode(input)
-                                .map_err(|error| IrpCompletion::from_error(error.into()))?,
-                        ))
-                    }
-                    ext4_control::QUERY_POLICY_IOCTL => {
-                        AdministrationCommand::Policy(crate::policy::PolicyCommand::Query(
-                            ext4_core::FilesystemUuid::from_bytes(input.try_into().map_err(
-                                |_| IrpCompletion::from_error(DriverError::InvalidParameter),
-                            )?),
-                        ))
-                    }
-                    ext4_control::REPLACE_POLICY_IOCTL => {
-                        AdministrationCommand::Policy(crate::policy::PolicyCommand::Replace(
-                            ext4_control::PolicyReplacement::decode(input)
-                                .map_err(|error| IrpCompletion::from_error(error.into()))?,
-                        ))
-                    }
-                    _ => return Err(IrpCompletion::from_error(DriverError::InvalidDeviceRequest)),
-                };
-                Ok((
-                    Self::Administration(Some(command)),
-                    QueueCancellationKey::Device,
-                ))
-            }
+            DispatchMajor::DeviceControl => Self::capture_device_control(target, stack),
             DispatchMajor::Create => Ok((Self::Create, generic_key())),
             DispatchMajor::Read => Ok((
                 match stack.mdl_action(false).map_err(IrpCompletion::from_error)? {
@@ -1445,56 +1395,7 @@ impl PreparedRequest {
             DispatchMajor::QueryInformation => {
                 Ok((Self::QueryInformation(target.data_io_kind()), generic_key()))
             }
-            DispatchMajor::SetInformation => {
-                let operation = stack.set_file().map(|set| set.operation());
-                if target.data_io_kind() == DataIoKind::Paging
-                    && matches!(operation, Ok(super::SetFileOperation::Resize))
-                {
-                    let header = stack
-                        .file_object()
-                        .map_err(IrpCompletion::from_error)?
-                        .stream_header();
-                    // Dispatch runs on the requesting thread; ownership observed here persists
-                    // until this synchronous request completes.
-                    let exclusion = unsafe {
-                        // SAFETY: The active request retains this FILE_OBJECT's FsContext.
-                        crate::kernel::stream::RequesterSectionExclusion::observe(header)
-                    };
-                    Ok((Self::SectionEndOfFile(exclusion), generic_key()))
-                } else if matches!(
-                    operation,
-                    Ok(super::SetFileOperation::Rename(_)
-                        | super::SetFileOperation::RenameEx(_)
-                        | super::SetFileOperation::Link(_)
-                        | super::SetFileOperation::LinkEx(_))
-                ) {
-                    #[expect(
-                        unsafe_code,
-                        reason = "the active dispatch owns the device and IRP during synchronous capture"
-                    )]
-                    let subject = unsafe {
-                        // SAFETY: The active request view retains both native objects during capture.
-                        crate::kernel::requestor_subject::RequestorSubject::capture(
-                            target.device(),
-                            target.irp,
-                        )
-                    }
-                    .map_err(IrpCompletion::from_error)?;
-                    Ok((Self::NamespaceInformation(subject), generic_key()))
-                } else {
-                    let kind = match operation {
-                        Ok(super::SetFileOperation::AdvanceValidDataLength) => {
-                            PreparedSetInformation::AdvanceValidDataLength
-                        }
-                        Ok(super::SetFileOperation::ValidDataLength) => {
-                            PreparedSetInformation::ValidDataLength
-                        }
-                        Ok(_) => PreparedSetInformation::Mutation,
-                        Err(error) => PreparedSetInformation::Rejected(error),
-                    };
-                    Ok((Self::SetInformation(kind), generic_key()))
-                }
-            }
+            DispatchMajor::SetInformation => Self::capture_set_information(target, stack),
             DispatchMajor::QueryVolumeInformation => {
                 Ok((Self::QueryVolumeInformation, generic_key()))
             }
@@ -1651,6 +1552,130 @@ impl PreparedRequest {
             DispatchMajor::Close | DispatchMajor::Cleanup | DispatchMajor::PlugAndPlay => {
                 Err(IrpCompletion::from_error(DriverError::InvalidDeviceRequest))
             }
+        }
+    }
+
+    /// Captures snapshot and administration controls in their issuing context.
+    /// # Errors
+    /// Returns an IRP completion when the stack fields or captured inputs are rejected.
+    fn capture_device_control(
+        target: &ActiveIrp<'_>,
+        stack: super::CurrentIrpStackLocation<'_>,
+    ) -> Result<(Self, QueueCancellationKey), IrpCompletion> {
+        let control = stack.device_control().map_err(IrpCompletion::from_error)?;
+        if control.io_control_code() == super::super::IOCTL_VOLSNAP_FLUSH_AND_HOLD_WRITES {
+            return Ok((Self::Snapshot, QueueCancellationKey::Device));
+        }
+        let length = control.input_buffer_length().as_usize();
+        if length > ext4_security::MAX_MAPPING_BYTES {
+            return Err(IrpCompletion::from_error(DriverError::InvalidBufferSize));
+        }
+        let input = target
+            .buffered_input(control.input_buffer_length())
+            .map_err(IrpCompletion::from_error)?;
+        use crate::administration::AdministrationCommand;
+        let command = match control.io_control_code() {
+            ext4_security::QUERY_IDENTITY_IOCTL => AdministrationCommand::Identity(
+                crate::identity::IdentityCommand::Query(ext4_core::FilesystemUuid::from_bytes(
+                    input
+                        .try_into()
+                        .map_err(|_| IrpCompletion::from_error(DriverError::InvalidParameter))?,
+                )),
+            ),
+            ext4_security::REPLACE_IDENTITY_IOCTL => {
+                AdministrationCommand::Identity(crate::identity::IdentityCommand::Replace(
+                    ext4_security::Replacement::decode(input)
+                        .map_err(|error| IrpCompletion::from_error(error.into()))?,
+                ))
+            }
+            ext4_control::QUERY_POLICY_IOCTL => AdministrationCommand::Policy(
+                crate::policy::PolicyCommand::Query(ext4_core::FilesystemUuid::from_bytes(
+                    input
+                        .try_into()
+                        .map_err(|_| IrpCompletion::from_error(DriverError::InvalidParameter))?,
+                )),
+            ),
+            ext4_control::REPLACE_POLICY_IOCTL => {
+                AdministrationCommand::Policy(crate::policy::PolicyCommand::Replace(
+                    ext4_control::PolicyReplacement::decode(input)
+                        .map_err(|error| IrpCompletion::from_error(error.into()))?,
+                ))
+            }
+            _ => return Err(IrpCompletion::from_error(DriverError::InvalidDeviceRequest)),
+        };
+        Ok((
+            Self::Administration(Some(command)),
+            QueueCancellationKey::Device,
+        ))
+    }
+
+    /// Captures the issuing thread or subject required by the set-information protocol.
+    /// # Errors
+    /// Returns an IRP completion when the stack fields or captured inputs are rejected.
+    #[expect(
+        unsafe_code,
+        reason = "the issuing thread observes its retained stream exclusion"
+    )]
+    fn capture_set_information(
+        target: &ActiveIrp<'_>,
+        stack: super::CurrentIrpStackLocation<'_>,
+    ) -> Result<(Self, QueueCancellationKey), IrpCompletion> {
+        let operation = stack.set_file().map(|set| set.operation());
+        if target.data_io_kind() == DataIoKind::Paging
+            && matches!(operation, Ok(super::SetFileOperation::Resize))
+        {
+            let header = stack
+                .file_object()
+                .map_err(IrpCompletion::from_error)?
+                .stream_header();
+            // Dispatch runs on the requesting thread; ownership observed here persists
+            // until this synchronous request completes.
+            let exclusion = unsafe {
+                // SAFETY: The active request retains this FILE_OBJECT's FsContext.
+                crate::kernel::stream::RequesterSectionExclusion::observe(header)
+            };
+            Ok((
+                Self::SectionEndOfFile(exclusion),
+                QueueCancellationKey::from_stack(stack),
+            ))
+        } else if matches!(
+            operation,
+            Ok(super::SetFileOperation::Rename(_)
+                | super::SetFileOperation::RenameEx(_)
+                | super::SetFileOperation::Link(_)
+                | super::SetFileOperation::LinkEx(_))
+        ) {
+            #[expect(
+                unsafe_code,
+                reason = "the active dispatch owns the device and IRP during synchronous capture"
+            )]
+            let subject = unsafe {
+                // SAFETY: The active request view retains both native objects during capture.
+                crate::kernel::requestor_subject::RequestorSubject::capture(
+                    target.device(),
+                    target.irp,
+                )
+            }
+            .map_err(IrpCompletion::from_error)?;
+            Ok((
+                Self::NamespaceInformation(subject),
+                QueueCancellationKey::from_stack(stack),
+            ))
+        } else {
+            let kind = match operation {
+                Ok(super::SetFileOperation::AdvanceValidDataLength) => {
+                    PreparedSetInformation::AdvanceValidDataLength
+                }
+                Ok(super::SetFileOperation::ValidDataLength) => {
+                    PreparedSetInformation::ValidDataLength
+                }
+                Ok(_) => PreparedSetInformation::Mutation,
+                Err(error) => PreparedSetInformation::Rejected(error),
+            };
+            Ok((
+                Self::SetInformation(kind),
+                QueueCancellationKey::from_stack(stack),
+            ))
         }
     }
 }

@@ -1,5 +1,6 @@
 //! IRP major-function dispatch table for the ext4 FSD boundary.
 
+use alloc::boxed::Box;
 use wdk_sys::{DRIVER_OBJECT, NTSTATUS, PDEVICE_OBJECT, PDRIVER_OBJECT, PIRP};
 
 use crate::{
@@ -15,7 +16,8 @@ use super::operation::{
     AdmitOperationError, ImmediateRequestKind, MutationRequestKind, ReadRequestKind,
 };
 use crate::irp::reactor::{
-    AdmittedOperation, HandleOperationLane, OperationAdmission, PostCleanupRequest, ReactorTarget,
+    AdmittedOperation, CompletionOperation, HandleOperationLane, OperationAdmission,
+    PostCleanupRequest, ReactorTarget,
 };
 use crate::state::{DriverDeviceKind, HandleAdmissionState};
 
@@ -708,6 +710,78 @@ fn post_cleanup_lane(
     }
 }
 
+/// Scheduler lane selected from the request's execution protocol.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HandleRequestClass {
+    /// Ordinary handle operation using the selected execution class.
+    Ordinary,
+    /// Operation allowed after cleanup but before close.
+    PostCleanup(PostCleanupRequest),
+    /// Cleanup transition for the handle.
+    Cleanup,
+    /// Close transition for the handle.
+    Close,
+}
+
+/// FILE_OBJECT lifecycle publication that follows operation admission.
+enum LifecyclePublication {
+    /// No lifecycle transition is needed.
+    None,
+    /// Begin cleanup after the operation is admitted.
+    Cleanup(crate::state::PreparedHandleAdmission),
+    /// Begin close after the operation is admitted.
+    Close(crate::state::PreparedHandleAdmission),
+}
+
+/// Concrete operation selected after request decoding and target validation.
+#[derive(Clone, Copy, Debug)]
+enum Admission {
+    /// Administrative control request.
+    Administration,
+    /// Snapshot barrier request.
+    Snapshot,
+    /// Discard request.
+    Trim,
+    /// Volume query-remove request.
+    QueryRemove,
+    /// Handle cleanup request.
+    Cleanup,
+    /// Handle close request.
+    Close,
+    /// MDL transfer request.
+    Mdl(crate::irp::MdlTransfer),
+    /// Volume mount request.
+    Mount(crate::irp::MountAdmission),
+    /// Volume verification request.
+    Verify(crate::irp::VerifyVolumeTarget),
+    /// Handle read or information query.
+    Read(ReadRequestKind),
+    /// Directory enumeration request.
+    Directory,
+    /// Direct volume data request.
+    Raw(crate::state::RawVolumeOperationKind),
+    /// Filesystem mutation request.
+    Mutation(MutationRequestKind),
+    /// Flush request.
+    Flush,
+    /// Volume close or shutdown request.
+    VolumeClose(super::operation::VolumeCloseRequest),
+    /// Immediate metadata request.
+    Immediate(ImmediateRequestKind),
+    /// Directory notification request.
+    Notification,
+    /// Byte-range lock request.
+    ByteRangeLock,
+    /// Oplock control request.
+    OplockControl(PreparedOplockControl),
+    /// Volume control request.
+    VolumeControl(super::operation::VolumeControlRequestKind),
+    /// Volume information query.
+    VolumeQuery,
+    /// Unsupported request retained for terminal completion.
+    Unsupported,
+}
+
 /// Converts one CSQ-owned request into a concrete consuming operation.
 ///
 /// Classification is copied out before `owned` moves so no pointer into queue metadata can enter
@@ -769,58 +843,44 @@ pub(crate) fn admit_owned(
             )));
         }
     }
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum HandleRequestClass {
-        Device,
-        /// Cc retains the stream; its notification must not wait behind a Cc-calling handle request.
-        CacheNotification,
-        Ordinary,
-        Paging,
-        PostCleanup(PostCleanupRequest),
-        Cleanup,
-        Close,
-    }
+    let (admission, data_io_kind) = match classify_request(&mut owned, target) {
+        Ok(classification) => classification,
+        Err(error) => return Err(AdmitOperationError::new(error, owned)),
+    };
+    let handle_class = classify_handle_request(&admission, data_io_kind);
+    let (operation_admission, lifecycle_publication) =
+        match prepare_handle_lane(&mut owned, handle_class) {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => {
+                return Ok(AdmittedRequest::Complete(
+                    owned.prepare_result(Ok(IrpCompletion::EMPTY)),
+                ));
+            }
+            Err(error) => return Err(AdmitOperationError::new(error, owned)),
+        };
 
-    enum LifecyclePublication {
-        None,
-        Cleanup(crate::state::PreparedHandleAdmission),
-        Close(crate::state::PreparedHandleAdmission),
+    let operation = dispatch_admission(admission, owned, target, trace, finalization)?;
+    match lifecycle_publication {
+        LifecyclePublication::None => {}
+        LifecyclePublication::Cleanup(prepared) => prepared.begin_cleanup(),
+        LifecyclePublication::Close(prepared) => prepared.begin_close(),
     }
+    Ok(AdmittedRequest::Operation(AdmittedOperation::new(
+        operation,
+        operation_admission,
+    )))
+}
 
-    enum Admission {
-        Administration,
-        Snapshot,
-        Trim,
-        QueryRemove,
-        Cleanup,
-        Close,
-        Mdl(crate::irp::MdlTransfer),
-        Mount(crate::irp::MountAdmission),
-        Verify(crate::irp::VerifyVolumeTarget),
-        Read(ReadRequestKind),
-        Directory,
-        Raw(crate::state::RawVolumeOperationKind),
-        Mutation(MutationRequestKind),
-        Flush,
-        VolumeClose(super::operation::VolumeCloseRequest),
-        Immediate(ImmediateRequestKind),
-        Notification,
-        ByteRangeLock,
-        OplockControl(PreparedOplockControl),
-        VolumeControl(super::operation::VolumeControlRequestKind),
-        VolumeQuery,
-        Unsupported,
-    }
-
-    let admission = match owned.actor_request() {
+/// Decodes the captured request without consuming its queued IRP.
+/// # Errors
+/// Returns a captured stack error or rejects a verify against the wrong device kind.
+fn classify_captured(owned: &OwnedIrp, target: &ReactorTarget) -> DriverResult<Admission> {
+    Ok(match owned.actor_request() {
         ActorRequest::Captured(PreparedRequest::Administration(_)) => Admission::Administration,
         ActorRequest::Captured(PreparedRequest::Snapshot) => Admission::Snapshot,
         ActorRequest::Captured(PreparedRequest::VerifyVolume(verify)) => {
             if !matches!(target, ReactorTarget::MountedVolume(_)) {
-                return Err(AdmitOperationError::new(
-                    DriverError::InvalidDeviceRequest,
-                    owned,
-                ));
+                return Err(DriverError::InvalidDeviceRequest);
             }
             Admission::Verify(*verify)
         }
@@ -856,7 +916,7 @@ pub(crate) fn admit_owned(
                 Admission::Mutation(MutationRequestKind::SetInformation)
             }
             PreparedSetInformation::Rejected(error) => {
-                return Err(AdmitOperationError::new(*error, owned));
+                return Err(*error);
             }
         },
         ActorRequest::Captured(
@@ -890,7 +950,7 @@ pub(crate) fn admit_owned(
         }
         ActorRequest::Captured(PreparedRequest::Mount(mount)) => match mount {
             Ok(mount) => Admission::Mount(*mount),
-            Err(error) => return Err(AdmitOperationError::new(*error, owned)),
+            Err(error) => return Err(*error),
         },
         ActorRequest::Captured(PreparedRequest::OplockControl(control)) => {
             Admission::OplockControl(*control)
@@ -968,8 +1028,17 @@ pub(crate) fn admit_owned(
                 crate::irp::PreparedKeyControl::Remove => MutationRequestKind::RemoveEncryptionKey,
             })
         }
-    };
+    })
+}
 
+/// Classifies direct-volume data separately before selecting the handle lane.
+/// # Errors
+/// Returns a capture or open-context error.
+fn classify_request(
+    owned: &mut OwnedIrp,
+    target: &ReactorTarget,
+) -> DriverResult<(Admission, Option<DataIoKind>)> {
+    let admission = classify_captured(owned, target)?;
     let data_io_kind = match owned.actor_request() {
         ActorRequest::Captured(PreparedRequest::Read(read)) => Some(read.kind()),
         ActorRequest::Captured(PreparedRequest::Write(write)) => Some(write.kind()),
@@ -990,139 +1059,135 @@ pub(crate) fn admit_owned(
         match super::file_info::is_direct_volume_data(owned.request()) {
             Ok(true) => Admission::Raw(kind),
             Ok(false) => admission,
-            Err(error) => return Err(AdmitOperationError::new(error, owned)),
+            Err(error) => return Err(error),
         }
     } else {
         admission
     };
-    let handle_class = match &admission {
-        Admission::Mdl(_) => HandleRequestClass::Ordinary,
+    Ok((admission, data_io_kind))
+}
+
+/// Selects ordering for the decoded operation and its original I/O protocol.
+fn classify_handle_request(
+    admission: &Admission,
+    data_io_kind: Option<DataIoKind>,
+) -> Option<HandleRequestClass> {
+    match admission {
+        Admission::Mdl(_) => Some(HandleRequestClass::Ordinary),
         Admission::Administration
         | Admission::Snapshot
         | Admission::Mount(_)
         | Admission::Verify(_)
-        | Admission::QueryRemove => HandleRequestClass::Device,
+        | Admission::QueryRemove => None,
         // Memory Manager may own section synchronization while it waits for its size query or
         // extension; neither may queue behind handle work that needs that synchronization.
         Admission::Read(ReadRequestKind::Read | ReadRequestKind::QueryInformation)
         | Admission::Mutation(MutationRequestKind::SetInformation)
             if data_io_kind == Some(DataIoKind::Paging) =>
         {
-            HandleRequestClass::Paging
+            None
         }
         Admission::Directory | Admission::Read(_) | Admission::Raw(_) | Admission::VolumeQuery => {
-            HandleRequestClass::Ordinary
+            Some(HandleRequestClass::Ordinary)
         }
-        Admission::Mutation(MutationRequestKind::Create) => HandleRequestClass::Device,
+        Admission::Mutation(MutationRequestKind::Create) => None,
         Admission::Mutation(MutationRequestKind::Write)
             if data_io_kind == Some(DataIoKind::Paging) =>
         {
-            HandleRequestClass::Paging
+            None
         }
-        Admission::Cleanup => HandleRequestClass::Cleanup,
-        Admission::Mutation(_) => HandleRequestClass::Ordinary,
-        Admission::Flush => HandleRequestClass::PostCleanup(PostCleanupRequest::FlushBuffers),
-        Admission::Immediate(ImmediateRequestKind::AdvanceValidDataLength) => {
-            HandleRequestClass::CacheNotification
-        }
-        Admission::VolumeClose(super::operation::VolumeCloseRequest::Shutdown) => {
-            HandleRequestClass::Device
-        }
+        Admission::Cleanup => Some(HandleRequestClass::Cleanup),
+        Admission::Mutation(_) => Some(HandleRequestClass::Ordinary),
+        Admission::Flush => Some(HandleRequestClass::PostCleanup(
+            PostCleanupRequest::FlushBuffers,
+        )),
+        // Cc already retains the stream, so its notification bypasses handle ordering.
+        Admission::Immediate(ImmediateRequestKind::AdvanceValidDataLength) => None,
+        Admission::VolumeClose(super::operation::VolumeCloseRequest::Shutdown) => None,
         Admission::VolumeClose(super::operation::VolumeCloseRequest::Dismount) => {
-            HandleRequestClass::Ordinary
+            Some(HandleRequestClass::Ordinary)
         }
-        Admission::Close => HandleRequestClass::Close,
+        Admission::Close => Some(HandleRequestClass::Close),
         Admission::Trim
         | Admission::Immediate(_)
         | Admission::Notification
         | Admission::ByteRangeLock
         | Admission::OplockControl(_)
-        | Admission::VolumeControl(_) => HandleRequestClass::Ordinary,
-        Admission::Unsupported => HandleRequestClass::Device,
-    };
+        | Admission::VolumeControl(_) => Some(HandleRequestClass::Ordinary),
+        Admission::Unsupported => None,
+    }
+}
 
-    let (operation_admission, lifecycle_publication) = if matches!(
-        handle_class,
-        HandleRequestClass::Device
-            | HandleRequestClass::Paging
-            | HandleRequestClass::CacheNotification
-    ) {
-        (OperationAdmission::Device, LifecyclePublication::None)
-    } else {
-        let prepared = match super::file_info::prepare_handle_admission(owned.request()) {
-            Ok(prepared) => prepared,
-            Err(error) => return Err(AdmitOperationError::new(error, owned)),
+/// Prepares handle ordering and its deferred lifecycle effect. A context-free Close needs no lane.
+/// # Errors
+/// Returns missing, invalid or closed handle context.
+fn prepare_handle_lane(
+    owned: &mut OwnedIrp,
+    handle_class: Option<HandleRequestClass>,
+) -> DriverResult<Option<(OperationAdmission, LifecyclePublication)>> {
+    let Some(handle_class) = handle_class else {
+        return Ok(Some((
+            OperationAdmission::Device,
+            LifecyclePublication::None,
+        )));
+    };
+    let Some(prepared) = super::file_info::prepare_handle_admission(owned.request())? else {
+        return if handle_class == HandleRequestClass::Close {
+            Ok(None)
+        } else {
+            Err(DriverError::InvalidParameter)
         };
-        match prepared {
-            None if handle_class == HandleRequestClass::Close => {
-                return Ok(AdmittedRequest::Complete(
-                    owned.prepare_result(Ok(IrpCompletion::EMPTY)),
-                ));
-            }
-            None => {
-                return Err(AdmitOperationError::new(
-                    DriverError::InvalidParameter,
-                    owned,
-                ));
-            }
-            Some(prepared) => {
-                let file_object = prepared.file_object();
-                let state = prepared.state();
-                match handle_class {
-                    HandleRequestClass::Ordinary => {
-                        let lane = match open_handle_lane(state, owned.execution_class()) {
-                            Ok(lane) => lane,
-                            Err(error) => return Err(AdmitOperationError::new(error, owned)),
-                        };
-                        (
-                            OperationAdmission::Handle { file_object, lane },
-                            LifecyclePublication::None,
-                        )
-                    }
-                    HandleRequestClass::PostCleanup(request) => {
-                        let lane = match post_cleanup_lane(state, request) {
-                            Ok(lane) => lane,
-                            Err(error) => return Err(AdmitOperationError::new(error, owned)),
-                        };
-                        (
-                            OperationAdmission::Handle { file_object, lane },
-                            LifecyclePublication::None,
-                        )
-                    }
-                    HandleRequestClass::Cleanup => {
-                        if !matches!(
-                            state,
-                            HandleAdmissionState::OpenHandle
-                                | HandleAdmissionState::CleanupDraining
-                        ) {
-                            return Err(AdmitOperationError::new(DriverError::FileClosed, owned));
-                        }
-                        (
-                            OperationAdmission::Handle {
-                                file_object,
-                                lane: HandleOperationLane::Cleanup,
-                            },
-                            LifecyclePublication::Cleanup(prepared),
-                        )
-                    }
-                    HandleRequestClass::Close => (
-                        OperationAdmission::Handle {
-                            file_object,
-                            lane: HandleOperationLane::PostCleanup(PostCleanupRequest::Close),
-                        },
-                        LifecyclePublication::Close(prepared),
-                    ),
-                    HandleRequestClass::Device
-                    | HandleRequestClass::Paging
-                    | HandleRequestClass::CacheNotification => {
-                        (OperationAdmission::Device, LifecyclePublication::None)
-                    }
-                }
-            }
-        }
     };
+    let file_object = prepared.file_object();
+    let state = prepared.state();
+    let (lane, publication) = match handle_class {
+        HandleRequestClass::Ordinary => (
+            open_handle_lane(state, owned.execution_class())?,
+            LifecyclePublication::None,
+        ),
+        HandleRequestClass::PostCleanup(request) => (
+            post_cleanup_lane(state, request)?,
+            LifecyclePublication::None,
+        ),
+        HandleRequestClass::Cleanup => {
+            if !matches!(
+                state,
+                HandleAdmissionState::OpenHandle | HandleAdmissionState::CleanupDraining
+            ) {
+                return Err(DriverError::FileClosed);
+            }
+            (
+                HandleOperationLane::Cleanup,
+                LifecyclePublication::Cleanup(prepared),
+            )
+        }
+        HandleRequestClass::Close => (
+            HandleOperationLane::PostCleanup(PostCleanupRequest::Close),
+            LifecyclePublication::Close(prepared),
+        ),
+    };
+    Ok(Some((
+        OperationAdmission::Handle { file_object, lane },
+        publication,
+    )))
+}
 
-    let operation = match admission {
+/// Allocates the operation selected by admission classification.
+///
+/// This boundary owns only operation construction. Snapshot/media checks, handle lanes, and
+/// lifecycle publication remain in `admit_owned` so each admission phase has one owner.
+/// # Errors
+///
+/// Returns the still-owned IRP when the selected operation rejects the target or cannot allocate
+/// its state machine.
+fn dispatch_admission(
+    admission: Admission,
+    owned: OwnedIrp,
+    target: &mut ReactorTarget,
+    trace: crate::kernel::operational_trace::OperationalTrace,
+    finalization: &mut crate::irp::FinalizationPool,
+) -> Result<Box<dyn CompletionOperation>, AdmitOperationError> {
+    match admission {
         Admission::Snapshot => {
             target.with_mounted_access(|access| super::operation::snapshot(owned, access))
         }
@@ -1194,16 +1259,7 @@ pub(crate) fn admit_owned(
             DriverError::InvalidDeviceRequest,
             owned,
         )),
-    }?;
-    match lifecycle_publication {
-        LifecyclePublication::None => {}
-        LifecyclePublication::Cleanup(prepared) => prepared.begin_cleanup(),
-        LifecyclePublication::Close(prepared) => prepared.begin_close(),
     }
-    Ok(AdmittedRequest::Operation(AdmittedOperation::new(
-        operation,
-        operation_admission,
-    )))
 }
 
 /// Admission either owns a scheduled operation or has already prepared terminal completion.
