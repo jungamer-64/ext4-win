@@ -127,372 +127,9 @@ impl CompletionReactor {
         trace: OperationalTrace,
     ) -> DriverResult<()> {
         let reactor_storage = NonNull::new(reactor).ok_or(DriverError::InvalidParameter)?;
-        let completion_rundown = CompletionRundown::try_new()?;
-        #[cfg(not(test))]
-        let notifications =
-            crate::irp::notification::NotificationPool::try_new(device, reactor_storage)?;
-        let finalization = crate::request::operation::prepare_finalization()?;
-        #[cfg(not(test))]
-        let finalization_work = PassiveWorkEnvelope::prepare_reserve(
-            device,
-            completion_rundown
-                .acquire()?
-                .ok_or(DriverError::InvalidDeviceRequest)?,
-        )?;
-        #[cfg(not(test))]
-        let mut target = target;
-        #[cfg(not(test))]
-        let journal_close_work = match &mut target {
-            ReactorTarget::MountedVolume(binding) => binding.with_access(|access| {
-                if access.mounted_profile().journal_target()
-                    == Some(ext4_core::StorageTarget::ExternalJournal)
-                {
-                    PassiveWorkEnvelope::prepare_request(
-                        device,
-                        completion_rundown
-                            .acquire()?
-                            .ok_or(DriverError::InvalidDeviceRequest)?,
-                    )
-                    .map(Some)
-                } else {
-                    Ok(None)
-                }
-            })?,
-            ReactorTarget::ControlDevice(_) => None,
-        };
-        // Complete fallible preparation before moving resource owners into raw fields. Every
-        // remaining field constructor is infallible; native setup below is guarded as one value.
-        let destination = unsafe {
-            // SAFETY: This field belongs to exclusive final-address initialization.
-            core::ptr::addr_of_mut!((*reactor).paging_pending)
-        };
-        unsafe {
-            // SAFETY: The projected destination is initialized once before reactor publication.
-            destination.write(AtomicUsize::new(0));
-        };
-        let destination = unsafe {
-            // SAFETY: This field belongs to exclusive final-address initialization.
-            core::ptr::addr_of_mut!((*reactor).terminal_pending)
-        };
-        unsafe {
-            // SAFETY: The projected destination is initialized once before reactor publication.
-            destination.write(AtomicUsize::new(0));
-        };
-        let destination = unsafe {
-            // SAFETY: This field belongs to exclusive final-address initialization.
-            core::ptr::addr_of_mut!((*reactor).deferred_notification_head)
-        };
-        unsafe {
-            // SAFETY: The projected destination is initialized once before reactor publication.
-            destination.write(UnsafeCell::new(LIST_ENTRY::default()));
-        };
-        let destination = unsafe {
-            // SAFETY: This field belongs to exclusive final-address initialization.
-            core::ptr::addr_of_mut!((*reactor).terminal_head)
-        };
-        unsafe {
-            // SAFETY: The projected destination is initialized once before reactor publication.
-            destination.write(UnsafeCell::new(LIST_ENTRY::default()));
-        };
-        let destination = unsafe {
-            // SAFETY: This field belongs to exclusive final-address initialization.
-            core::ptr::addr_of_mut!((*reactor).finalization)
-        };
-        unsafe {
-            // SAFETY: The projected destination is initialized once before reactor publication.
-            destination.write(UnsafeCell::new(finalization));
-        };
-        #[cfg(not(test))]
-        let destination = unsafe {
-            // SAFETY: This field belongs to exclusive final-address initialization.
-            core::ptr::addr_of_mut!((*reactor).finalization_work)
-        };
-        #[cfg(not(test))]
-        unsafe {
-            // SAFETY: The projected destination is initialized once before reactor publication.
-            destination.write(UnsafeCell::new(Some(finalization_work)));
-        };
-        #[cfg(not(test))]
-        let destination = unsafe {
-            // SAFETY: Mount initialization exclusively owns this disjoint field's storage.
-            core::ptr::addr_of_mut!((*reactor).journal_close_work)
-        };
-        #[cfg(not(test))]
-        unsafe {
-            // SAFETY: This disjoint field is initialized once before any actor or device observer.
-            destination.write(UnsafeCell::new(journal_close_work));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).csq)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(wdk_sys::IO_CSQ::default());
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).lock)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(UnsafeCell::new(0));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).pending_head)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(UnsafeCell::new(LIST_ENTRY::default()));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).completion_head)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(UnsafeCell::new(LIST_ENTRY::default()));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).control_completion_head)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(UnsafeCell::new(LIST_ENTRY::default()));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).passive_completion_head)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(UnsafeCell::new(LIST_ENTRY::default()));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).oplock_completion_head)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(UnsafeCell::new(LIST_ENTRY::default()));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).ordinary_pending)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(AtomicUsize::new(0));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).release_pending)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(AtomicUsize::new(0));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).verification_pending)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(AtomicUsize::new(0));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).wake_event)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(UnsafeCell::new(wdk_sys::KEVENT::default()));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).startup_event)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(UnsafeCell::new(wdk_sys::KEVENT::default()));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).timer_ready)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(AtomicU64::new(0));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).delayed_close_ready)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(AtomicU8::new(0));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).cancel_ready)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(AtomicU64::new(0));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).lifecycle)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(AtomicU8::new(ReactorState::Starting.as_raw()));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).completion_rundown)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(completion_rundown);
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).thread_handle)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(AtomicPtr::new(core::ptr::null_mut()));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).delayed_close_timer)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(ActorTimerEnvelope::inert(ActorTimerPurpose::DelayedClose));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).delayed_close_timer_state)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(UnsafeCell::new(ActorTimerState::Idle));
-        }
-        let destination = unsafe {
-            // SAFETY: Exclusive final-address initialization owns this disjoint native timer.
-            core::ptr::addr_of_mut!((*reactor).ownership_timer)
-        };
-        unsafe {
-            // SAFETY: No callback exists until the subsequent final-address timer initialization.
-            destination.write(ActorTimerEnvelope::inert(ActorTimerPurpose::Ownership));
-        }
-        let destination = unsafe {
-            // SAFETY: Exclusive initialization owns the actor's timer obligation and observation.
-            core::ptr::addr_of_mut!((*reactor).ownership_timer_state)
-        };
-        unsafe {
-            // SAFETY: This field is initialized once before actor or callback publication.
-            destination.write(UnsafeCell::new(ActorTimerState::Idle));
-        }
-        let destination = unsafe {
-            // SAFETY: Exclusive initialization owns this callback publication atomic.
-            core::ptr::addr_of_mut!((*reactor).ownership_timer_ready)
-        };
-        unsafe {
-            // SAFETY: No DPC or actor can observe this field before initialization completes.
-            destination.write(AtomicU8::new(0));
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).device)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(device);
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).trace)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(trace);
-        }
-        let destination = unsafe {
-            // SAFETY: Raw projection into the caller's exclusive, final-address reactor storage.
-            core::ptr::addr_of_mut!((*reactor).target)
-        };
-        unsafe {
-            // SAFETY: This field is initialized exactly once before any reactor observer exists.
-            destination.write(UnsafeCell::new(target));
-        }
-        let actor_slots = unsafe {
-            // SAFETY: The unpublished reactor owns the uninitialized slot registry.
-            core::ptr::addr_of_mut!((*reactor).slots)
-        };
-        let actor_slots = UnsafeCell::raw_get(actor_slots);
-        let destination = unsafe {
-            // SAFETY: Project the disjoint array without borrowing the registry.
-            core::ptr::addr_of_mut!((*actor_slots).payloads)
-        };
-        let slots = unsafe {
-            // SAFETY: UnsafeCell and MaybeUninit preserve layout; every slot is exclusively owned.
-            &mut *destination.cast::<[core::mem::MaybeUninit<ShellSlot>; MAX_OPERATIONS]>()
-        };
-        for slot in slots {
-            slot.write(ShellSlot::vacant());
-        }
-        let destination = unsafe {
-            // SAFETY: Project the uninitialized array without borrowing the complete reactor.
-            core::ptr::addr_of_mut!((*reactor).operation_timers)
-        };
-        let slots = unsafe {
-            // SAFETY: MaybeUninit preserve layout; every slot is exclusively owned.
-            &mut *destination
-                .cast::<[core::mem::MaybeUninit<OperationTimerEnvelope>; MAX_OPERATIONS]>()
-        };
-        for (index, slot) in slots.iter_mut().enumerate() {
-            slot.write(OperationTimerEnvelope::inert(index));
-        }
-        let destination = unsafe {
-            // SAFETY: Project the uninitialized array without borrowing the complete reactor.
-            core::ptr::addr_of_mut!((*reactor).cancel_envelopes)
-        };
-        let slots = unsafe {
-            // SAFETY: MaybeUninit preserve layout; every slot is exclusively owned.
-            &mut *destination
-                .cast::<[core::mem::MaybeUninit<ActiveCancelEnvelope>; MAX_OPERATIONS]>()
-        };
-        for (index, slot) in slots.iter_mut().enumerate() {
-            slot.write(ActiveCancelEnvelope::inert(index));
-        }
-        let scheduler = unsafe {
-            // SAFETY: The scheduler field is still uninitialized and exclusively owned.
-            core::ptr::addr_of_mut!((*actor_slots).scheduler)
-        };
-        let scheduler = unsafe {
-            // SAFETY: UnsafeCell and MaybeUninit preserve Scheduler layout and alignment.
-            &mut *scheduler.cast::<core::mem::MaybeUninit<Scheduler>>()
-        };
-        Scheduler::initialize(scheduler);
-        #[cfg(not(test))]
-        let notification_destination = unsafe {
-            // SAFETY: This final-address field is uninitialized and uniquely owned; the pool
-            // finished all fallible construction before other fields moved into this storage.
-            core::ptr::addr_of_mut!((*reactor).notifications)
-        };
-        #[cfg(not(test))]
-        unsafe {
-            // SAFETY: The projected field has not been initialized and remains exclusively owned.
-            notification_destination.write(notifications);
-        }
         let initialization = unsafe {
-            // SAFETY: Every field and array element now holds a valid value at its final address.
-            InPlaceInitialization::assume_init(reactor_storage)
+            // SAFETY: The caller supplies exclusive, uninitialized storage at its final address.
+            Self::initialize_storage(reactor_storage, device, target, trace)?
         };
         #[cfg(not(test))]
         {
@@ -629,66 +266,9 @@ impl CompletionReactor {
         }
 
         #[cfg(not(test))]
-        {
-            unsafe {
-                // SAFETY: Stable reactor-owned spin-lock storage.
-                ffi::KeInitializeSpinLock(reactor.lock.get());
-            }
-            unsafe {
-                // SAFETY: Stable event storage initialized before thread publication.
-                ffi::KeInitializeEvent(
-                    reactor.wake_event.get(),
-                    wdk_sys::_EVENT_TYPE::SynchronizationEvent,
-                    0,
-                );
-            }
-            unsafe {
-                // SAFETY: Stable event storage initialized before thread publication.
-                ffi::KeInitializeEvent(
-                    reactor.startup_event.get(),
-                    wdk_sys::_EVENT_TYPE::NotificationEvent,
-                    0,
-                );
-            }
-            let mut attributes = wdk_sys::OBJECT_ATTRIBUTES {
-                Length: u32::try_from(core::mem::size_of::<wdk_sys::OBJECT_ATTRIBUTES>())
-                    .map_err(|_| DriverError::InvalidParameter)?,
-                Attributes: wdk_sys::OBJ_KERNEL_HANDLE,
-                ..wdk_sys::OBJECT_ATTRIBUTES::default()
-            };
-            let mut thread_handle = core::ptr::null_mut();
-            let status = unsafe {
-                // SAFETY: Teardown joins this thread before releasing reactor storage.
-                ffi::PsCreateSystemThread(
-                    core::ptr::addr_of_mut!(thread_handle),
-                    wdk_sys::SYNCHRONIZE,
-                    core::ptr::addr_of_mut!(attributes),
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    Some(completion_reactor_thread),
-                    reactor_storage.as_ptr().cast::<c_void>(),
-                )
-            };
-            if status < STATUS_SUCCESS {
-                if !thread_handle.is_null() {
-                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-                }
-                return Err(DriverError::InsufficientResources);
-            }
-            if thread_handle.is_null() {
-                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-            }
-            reactor
-                .thread_handle
-                .store(thread_handle.cast::<c_void>(), Ordering::Release);
-            if let Err(error) = reactor.await_start() {
-                unsafe {
-                    // SAFETY: The refused thread no longer touches reactor storage; joining it
-                    // precedes guard rollback of the unpublished reactor.
-                    reactor.join_refused_thread();
-                }
-                return Err(error);
-            }
+        unsafe {
+            // SAFETY: Native queues and callback envelopes are initialized, and rollback retains the reactor until startup returns.
+            reactor.start_worker(reactor_storage)?;
         }
         // Host tests drive the actor directly on their own stack.
         #[cfg(test)]
@@ -696,6 +276,246 @@ impl CompletionReactor {
             .lifecycle
             .store(ReactorState::Running.as_raw(), Ordering::Release);
         initialization.publish();
+        Ok(())
+    }
+
+    /// Constructs every field in final-address storage before native registration can fail.
+    /// # Safety
+    /// The destination must be uninitialized and exclusively owned through guard publication or rollback.
+    /// # Errors
+    /// Returns failure to allocate a rundown owner, a notification pool or required work items.
+    #[expect(
+        unsafe_code,
+        reason = "fields and large fixed arrays must be written directly to their final address"
+    )]
+    unsafe fn initialize_storage(
+        reactor_storage: NonNull<Self>,
+        device: KernelDevice,
+        target: ReactorTarget,
+        trace: OperationalTrace,
+    ) -> DriverResult<InPlaceInitialization<Self>> {
+        let reactor = reactor_storage.as_ptr();
+        let completion_rundown = CompletionRundown::try_new()?;
+        #[cfg(not(test))]
+        let notifications =
+            crate::irp::notification::NotificationPool::try_new(device, reactor_storage)?;
+        let finalization = crate::request::operation::prepare_finalization()?;
+        #[cfg(not(test))]
+        let finalization_work = PassiveWorkEnvelope::prepare_reserve(
+            device,
+            completion_rundown
+                .acquire()?
+                .ok_or(DriverError::InvalidDeviceRequest)?,
+        )?;
+        #[cfg(not(test))]
+        let mut target = target;
+        #[cfg(not(test))]
+        let journal_close_work = match &mut target {
+            ReactorTarget::MountedVolume(binding) => binding.with_access(|access| {
+                if access.mounted_profile().journal_target()
+                    == Some(ext4_core::StorageTarget::ExternalJournal)
+                {
+                    PassiveWorkEnvelope::prepare_request(
+                        device,
+                        completion_rundown
+                            .acquire()?
+                            .ok_or(DriverError::InvalidDeviceRequest)?,
+                    )
+                    .map(Some)
+                } else {
+                    Ok(None)
+                }
+            })?,
+            ReactorTarget::ControlDevice(_) => None,
+        };
+        // Complete fallible preparation before moving resource owners into raw fields. Every
+        // remaining field constructor is infallible; native setup below is guarded as one value.
+        macro_rules! initialize_fields {
+            ($($(#[$attribute:meta])* $field:ident: $value:expr),+ $(,)?) => {$({
+                $(#[$attribute])*
+                let destination = unsafe {
+                    // SAFETY: The caller owns exclusive storage at the final reactor address.
+                    core::ptr::addr_of_mut!((*reactor).$field)
+                };
+                $(#[$attribute])*
+                unsafe {
+                    // SAFETY: Each listed field is initialized once before any reactor observer exists.
+                    destination.write($value);
+                }
+            })+};
+        }
+        initialize_fields! {
+            paging_pending: AtomicUsize::new(0),
+            terminal_pending: AtomicUsize::new(0),
+            deferred_notification_head: UnsafeCell::new(LIST_ENTRY::default()),
+            terminal_head: UnsafeCell::new(LIST_ENTRY::default()),
+            finalization: UnsafeCell::new(finalization),
+            #[cfg(not(test))]
+            finalization_work: UnsafeCell::new(Some(finalization_work)),
+            #[cfg(not(test))]
+            journal_close_work: UnsafeCell::new(journal_close_work),
+            csq: wdk_sys::IO_CSQ::default(),
+            lock: UnsafeCell::new(0),
+            pending_head: UnsafeCell::new(LIST_ENTRY::default()),
+            completion_head: UnsafeCell::new(LIST_ENTRY::default()),
+            control_completion_head: UnsafeCell::new(LIST_ENTRY::default()),
+            passive_completion_head: UnsafeCell::new(LIST_ENTRY::default()),
+            oplock_completion_head: UnsafeCell::new(LIST_ENTRY::default()),
+            ordinary_pending: AtomicUsize::new(0),
+            release_pending: AtomicUsize::new(0),
+            verification_pending: AtomicUsize::new(0),
+            wake_event: UnsafeCell::new(wdk_sys::KEVENT::default()),
+            startup_event: UnsafeCell::new(wdk_sys::KEVENT::default()),
+            timer_ready: AtomicU64::new(0),
+            delayed_close_ready: AtomicU8::new(0),
+            cancel_ready: AtomicU64::new(0),
+            lifecycle: AtomicU8::new(ReactorState::Starting.as_raw()),
+            completion_rundown: completion_rundown,
+            thread_handle: AtomicPtr::new(core::ptr::null_mut()),
+            delayed_close_timer: ActorTimerEnvelope::inert(ActorTimerPurpose::DelayedClose),
+            delayed_close_timer_state: UnsafeCell::new(ActorTimerState::Idle),
+            ownership_timer: ActorTimerEnvelope::inert(ActorTimerPurpose::Ownership),
+            ownership_timer_state: UnsafeCell::new(ActorTimerState::Idle),
+            ownership_timer_ready: AtomicU8::new(0),
+            device: device,
+            trace: trace,
+            target: UnsafeCell::new(target),
+        }
+        let actor_slots = unsafe {
+            // SAFETY: The unpublished reactor owns the uninitialized slot registry.
+            core::ptr::addr_of_mut!((*reactor).slots)
+        };
+        let actor_slots = UnsafeCell::raw_get(actor_slots);
+        let destination = unsafe {
+            // SAFETY: Project the disjoint array without borrowing the registry.
+            core::ptr::addr_of_mut!((*actor_slots).payloads)
+        };
+        let slots = unsafe {
+            // SAFETY: UnsafeCell and MaybeUninit preserve layout; every slot is exclusively owned.
+            &mut *destination.cast::<[core::mem::MaybeUninit<ShellSlot>; MAX_OPERATIONS]>()
+        };
+        for slot in slots {
+            slot.write(ShellSlot::vacant());
+        }
+        let destination = unsafe {
+            // SAFETY: Project the uninitialized array without borrowing the complete reactor.
+            core::ptr::addr_of_mut!((*reactor).operation_timers)
+        };
+        let slots = unsafe {
+            // SAFETY: MaybeUninit preserve layout; every slot is exclusively owned.
+            &mut *destination
+                .cast::<[core::mem::MaybeUninit<OperationTimerEnvelope>; MAX_OPERATIONS]>()
+        };
+        for (index, slot) in slots.iter_mut().enumerate() {
+            slot.write(OperationTimerEnvelope::inert(index));
+        }
+        let destination = unsafe {
+            // SAFETY: Project the uninitialized array without borrowing the complete reactor.
+            core::ptr::addr_of_mut!((*reactor).cancel_envelopes)
+        };
+        let slots = unsafe {
+            // SAFETY: MaybeUninit preserve layout; every slot is exclusively owned.
+            &mut *destination
+                .cast::<[core::mem::MaybeUninit<ActiveCancelEnvelope>; MAX_OPERATIONS]>()
+        };
+        for (index, slot) in slots.iter_mut().enumerate() {
+            slot.write(ActiveCancelEnvelope::inert(index));
+        }
+        let scheduler = unsafe {
+            // SAFETY: The scheduler field is still uninitialized and exclusively owned.
+            core::ptr::addr_of_mut!((*actor_slots).scheduler)
+        };
+        let scheduler = unsafe {
+            // SAFETY: UnsafeCell and MaybeUninit preserve Scheduler layout and alignment.
+            &mut *scheduler.cast::<core::mem::MaybeUninit<Scheduler>>()
+        };
+        Scheduler::initialize(scheduler);
+        #[cfg(not(test))]
+        let notification_destination = unsafe {
+            // SAFETY: This final-address field is uninitialized and uniquely owned; the pool
+            // finished all fallible construction before other fields moved into this storage.
+            core::ptr::addr_of_mut!((*reactor).notifications)
+        };
+        #[cfg(not(test))]
+        unsafe {
+            // SAFETY: The projected field has not been initialized and remains exclusively owned.
+            notification_destination.write(notifications);
+        }
+        Ok(unsafe {
+            // SAFETY: Every field and array element now holds a valid value at its final address.
+            InPlaceInitialization::assume_init(reactor_storage)
+        })
+    }
+
+    /// Starts the actor and joins it on startup refusal before the caller can roll back storage.
+    /// # Safety
+    /// The pointer must identify this unpublished reactor with initialized queues and callbacks.
+    /// # Errors
+    /// Returns a thread creation or expanded-stack startup failure.
+    #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "native startup borrows the stable reactor until successful handoff or synchronous join"
+    )]
+    unsafe fn start_worker(&self, reactor_storage: NonNull<Self>) -> DriverResult<()> {
+        unsafe {
+            // SAFETY: Stable reactor-owned spin-lock storage.
+            ffi::KeInitializeSpinLock(self.lock.get());
+        }
+        unsafe {
+            // SAFETY: Stable event storage initialized before thread publication.
+            ffi::KeInitializeEvent(
+                self.wake_event.get(),
+                wdk_sys::_EVENT_TYPE::SynchronizationEvent,
+                0,
+            );
+        }
+        unsafe {
+            // SAFETY: Stable event storage initialized before thread publication.
+            ffi::KeInitializeEvent(
+                self.startup_event.get(),
+                wdk_sys::_EVENT_TYPE::NotificationEvent,
+                0,
+            );
+        }
+        let mut attributes = wdk_sys::OBJECT_ATTRIBUTES {
+            Length: u32::try_from(core::mem::size_of::<wdk_sys::OBJECT_ATTRIBUTES>())
+                .map_err(|_| DriverError::InvalidParameter)?,
+            Attributes: wdk_sys::OBJ_KERNEL_HANDLE,
+            ..wdk_sys::OBJECT_ATTRIBUTES::default()
+        };
+        let mut thread_handle = core::ptr::null_mut();
+        let status = unsafe {
+            // SAFETY: Teardown joins this thread before releasing reactor storage.
+            ffi::PsCreateSystemThread(
+                core::ptr::addr_of_mut!(thread_handle),
+                wdk_sys::SYNCHRONIZE,
+                core::ptr::addr_of_mut!(attributes),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                Some(completion_reactor_thread),
+                reactor_storage.as_ptr().cast::<c_void>(),
+            )
+        };
+        if status < STATUS_SUCCESS {
+            if !thread_handle.is_null() {
+                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+            }
+            return Err(DriverError::InsufficientResources);
+        }
+        if thread_handle.is_null() {
+            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+        }
+        self.thread_handle
+            .store(thread_handle.cast::<c_void>(), Ordering::Release);
+        if let Err(error) = self.await_start() {
+            unsafe {
+                // SAFETY: The refused thread no longer touches reactor storage; joining it
+                // precedes guard rollback of the unpublished self.
+                self.join_refused_thread();
+            }
+            return Err(error);
+        }
         Ok(())
     }
 
