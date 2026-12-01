@@ -509,8 +509,7 @@ impl MutationRequestOperation {
         access: &mut MountedVolumeAccess<'_>,
     ) -> MutationStep {
         while let Some(requirement) = pending.next_requirement() {
-            let (mutation, stream) = match access.acquire_node_oplock_mutation(requirement.node())
-            {
+            let (mutation, stream) = match access.acquire_node_oplock_mutation(requirement.node()) {
                 Ok(pair) => pair,
                 Err(error) => return MutationStep::Transition(self.complete_error(owned, error)),
             };

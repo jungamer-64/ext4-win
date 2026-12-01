@@ -1563,10 +1563,11 @@ impl PreparedHardLinkMutation {
 
     /// Exact oplock authority required before this prepared write can be staged.
     fn oplock_plan(&self) -> NamespaceOplockPlan {
-        self.destination.complete_oplock_plan(NamespaceOplockPlan::single(
-            self.target_parent,
-            self.destination.oplock_effect(),
-        ))
+        self.destination
+            .complete_oplock_plan(NamespaceOplockPlan::single(
+                self.target_parent,
+                self.destination.oplock_effect(),
+            ))
     }
 
     /// Stages the already authorized hard-link mutation.
@@ -1592,12 +1593,13 @@ impl PreparedHardLinkMutation {
                 &self.target_name,
                 NamespaceDestination::Vacant,
             )?,
-            PreparedNamespaceDestination::Replace { existing_name, .. } => mutation.create_hard_link(
-                source,
-                target_parent,
-                &self.target_name,
-                NamespaceDestination::Replace { existing_name },
-            )?,
+            PreparedNamespaceDestination::Replace { existing_name, .. } => mutation
+                .create_hard_link(
+                    source,
+                    target_parent,
+                    &self.target_name,
+                    NamespaceDestination::Replace { existing_name },
+                )?,
         }
         crate::short_name::store(
             mutation,

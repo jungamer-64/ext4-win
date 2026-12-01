@@ -82,7 +82,10 @@ pub(crate) fn query(
 ///
 /// Nothing is copied, and the warning status carries the required length. Windows converts this
 /// to `STATUS_BUFFER_TOO_SMALL` for the caller.
-fn short_output_completion(required: usize, capacity: usize) -> Option<DriverResult<IrpCompletion>> {
+fn short_output_completion(
+    required: usize,
+    capacity: usize,
+) -> Option<DriverResult<IrpCompletion>> {
     (required > capacity).then(|| IrpCompletion::buffer_overflow(required))
 }
 /// Whether setting a representable descriptor produced metadata requiring commit.

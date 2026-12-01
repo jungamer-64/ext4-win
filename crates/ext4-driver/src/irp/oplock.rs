@@ -969,9 +969,8 @@ pub unsafe extern "system" fn ext4win_oplock_wait_complete(
 mod tests {
     use super::{
         NamespaceOplockPlan, NamespaceOplockRequirement, NamespaceParentOplock,
-        NamespaceParentOplockEffect, OplockCallbackProtocol,
-        classify_atomic_oplock_status, cleanup_oplock_flags, parent_change_oplock_flags,
-        parent_removal_oplock_flags,
+        NamespaceParentOplockEffect, OplockCallbackProtocol, classify_atomic_oplock_status,
+        cleanup_oplock_flags, parent_change_oplock_flags, parent_removal_oplock_flags,
     };
     use crate::irp::CreateDeletion;
     use crate::kernel::status::DriverError;
