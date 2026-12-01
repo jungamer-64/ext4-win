@@ -586,7 +586,7 @@ pub(super) fn run(root: &Path, output: &Path, artifact: &str) -> io::Result<()> 
                             }
                             #[expect(
                                 clippy::disallowed_methods,
-                                reason = "host-only latency ordering invokes an infallible numeric comparator and is outside kernel reachability"
+                                reason = "`u64` latencies order totally, so comparison cannot panic; the in-place unstable sort adds no allocation"
                             )]
                             samples.sort_unstable();
                             let elapsed = last

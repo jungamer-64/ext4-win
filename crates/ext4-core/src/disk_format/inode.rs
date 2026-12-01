@@ -1,7 +1,7 @@
 //! Inode parsing and domain typing.
 
 use alloc::vec::Vec;
-use core::num::NonZeroU16;
+use core::num::{NonZeroU16, NonZeroU64};
 
 use crate::disk::block::BlockSize;
 use crate::disk::endian::{DiskOffset, le_u16, le_u32};
@@ -75,6 +75,8 @@ const LEGACY_I_BLOCKS_LIMIT: u64 = 0xffff_ffff;
 const WIDE_I_BLOCKS_LIMIT: u64 = 0xffff_ffff_ffff;
 /// Unit used by sector-count `i_blocks` encodings.
 const SECTOR_BYTES: u64 = 512;
+/// Byte capacity addressable by the legacy `i_blocks` sector count.
+const LEGACY_I_BLOCKS_BYTE_CAPACITY: u64 = LEGACY_I_BLOCKS_LIMIT * SECTOR_BYTES;
 /// Permission and special-mode bits allowed apart from the inode file type.
 const PERMISSION_BITS: u16 = 0o7777;
 
@@ -353,12 +355,8 @@ impl InodeDataEncoding {
     pub(crate) fn maximum_file_size(self) -> FileSize {
         let block_bytes = u64::from(self.block_size.bytes());
         let blocks = match self.block_count {
-            #[expect(
-                clippy::arithmetic_side_effects,
-                reason = "BlockSize retains a nonzero byte width and the sector-capacity product is constant"
-            )]
             InodeBlockCountEncoding::LegacySectors => {
-                (LEGACY_I_BLOCKS_LIMIT * SECTOR_BYTES) / block_bytes
+                LEGACY_I_BLOCKS_BYTE_CAPACITY / NonZeroU64::from(self.block_size.nonzero_bytes())
             }
             InodeBlockCountEncoding::HugeFile => super::extent::LOGICAL_BLOCK_EXCLUSIVE_END,
         };

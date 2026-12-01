@@ -56,7 +56,7 @@ pub(crate) fn frames(bytes: &[u8], map: &str) -> io::Result<Vec<Frame>> {
         .collect();
     #[expect(
         clippy::disallowed_methods,
-        reason = "host-only report ordering compares integer frame sizes and has no production kernel allocation constraint"
+        reason = "`Reverse<u64>` keys order totally, so comparison cannot panic; the stable sort keeps tied frames in runtime-function table order"
     )]
     frames.sort_by_key(|frame| core::cmp::Reverse(frame.stack));
     Ok(frames)

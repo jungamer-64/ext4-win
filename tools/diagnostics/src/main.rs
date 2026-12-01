@@ -8,7 +8,7 @@ mod completion;
 mod extent;
 mod pe;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 use std::{
     env, fs, io,
@@ -390,14 +390,14 @@ fn host_tools() -> Value {
             )
         })
         .collect();
-    let mut installed = Vec::new();
+    let mut installed = BTreeSet::new();
     for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(base) = env::var_os(variable) {
             let base = PathBuf::from(base);
             for name in names {
                 let executable = base.join("LLVM/bin").join(format!("{name}.exe"));
                 if executable.is_file() {
-                    installed.push(executable);
+                    installed.insert(executable);
                 }
             }
             if let Ok(architectures) = fs::read_dir(base.join("Windows Kits/10/Debuggers")) {
@@ -405,19 +405,13 @@ fn host_tools() -> Value {
                     for name in ["cdb.exe", "kd.exe"] {
                         let executable = directory.path().join(name);
                         if executable.is_file() {
-                            installed.push(executable);
+                            installed.insert(executable);
                         }
                     }
                 }
             }
         }
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "host-only diagnostic path sorting has no kernel allocation or panic constraint; PathBuf ordering is total"
-    )]
-    installed.sort();
-    installed.dedup();
     json!({"success": true, "platform": env::consts::OS, "build_environment": environment, "path_tools": tools, "installed_tools": installed})
 }
 

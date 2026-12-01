@@ -93,6 +93,11 @@ impl BlockSize {
         self.0.get()
     }
 
+    /// Returns the block size as a divisor that cannot be zero.
+    pub(crate) const fn nonzero_bytes(self) -> NonZeroU32 {
+        self.0
+    }
+
     /// Maps a block number to an absolute byte offset.
     ///
     /// # Errors
