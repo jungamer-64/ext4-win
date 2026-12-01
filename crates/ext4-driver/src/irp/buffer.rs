@@ -12,16 +12,24 @@ pub(crate) struct CurrentIrpStackLocation<'owner> {
 }
 
 impl<'owner> CurrentIrpStackLocation<'owner> {
-    /// Reads the major-function discriminator retained by the current active IRP owner.
+    /// Borrows the I/O Manager-owned stack location for the duration of one decode.
+    ///
+    /// Decodes re-borrow through this accessor instead of retaining a reference, because the
+    /// stack location stays I/O Manager-owned while the IRP is active.
     #[expect(
         unsafe_code,
-        reason = "the lifetime-bound stack view retains this initialized discriminator"
+        reason = "the stack location is I/O Manager-owned memory that this view reaches only through its raw pointer"
     )]
-    pub(super) fn raw_major_function(self) -> wdk_sys::UCHAR {
+    fn location(&self) -> &wdk_sys::IO_STACK_LOCATION {
         unsafe {
-            // SAFETY: The active completion owner retains this stack location for the view's lifetime.
-            self.stack.as_ref().MajorFunction
+            // SAFETY: Construction borrows the active completion owner for `'owner`, which keeps
+            // this non-null stack location live; the returned borrow is bounded by `&self`.
+            self.stack.as_ref()
         }
+    }
+    /// Reads the major-function discriminator retained by the current active IRP owner.
+    pub(super) fn raw_major_function(self) -> wdk_sys::UCHAR {
+        self.location().MajorFunction
     }
     /// Decodes the device-scoped Plug and Play minor without requiring a FILE_OBJECT.
     pub(crate) fn pnp_minor(self) -> PnpMinor {
@@ -43,10 +51,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "the active owner retains the current stack and its operation-specific buffer extents"
     )]
     pub(super) fn buffered_lengths(self) -> DriverResult<BufferedSystemBufferLengths> {
-        let stack = unsafe {
-            // SAFETY: Construction borrows the active IRP owner for this stack view's lifetime.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let (input, output) = match u32::from(stack.MajorFunction) {
             wdk_sys::IRP_MJ_CREATE => {
                 let input = unsafe {
@@ -179,16 +184,8 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     }
 
     /// Returns the raw minor-function byte for local enum decoding only.
-    #[expect(
-        unsafe_code,
-        reason = "the minor function lives in the I/O Manager-owned IO_STACK_LOCATION, which this view reaches only through its raw stack pointer"
-    )]
     fn raw_minor_function(self) -> wdk_sys::UCHAR {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         stack.MinorFunction
     }
 
@@ -212,11 +209,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "the FILE_OBJECT is read from the I/O Manager-owned stack location and wrapped as a kernel handle from its raw pointer"
     )]
     fn kernel_file_object(self) -> Result<KernelFileObject, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         unsafe {
             // SAFETY: The active IRP stack retains its FILE_OBJECT for this owner-bound view.
             KernelFileObject::from_raw(stack.FileObject)
@@ -234,11 +227,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "mount parameters are the MountVolume arm of the stack-location C union, valid only for IRP_MN_MOUNT_VOLUME and read through the raw stack pointer"
     )]
     pub(crate) fn mount_volume(self) -> Result<MountVolumeStack, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let mount = unsafe {
             // SAFETY: The caller has selected this accessor only for
             // IRP_MN_MOUNT_VOLUME, where the MountVolume union arm is active.
@@ -273,8 +262,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "kernel-origin verify admission selects this initialized union and retains the supplied objects through IRP completion"
     )]
     pub(crate) fn verify_volume(self) -> DriverResult<VerifyVolumeTarget> {
-        // SAFETY: The active IRP owns the current initialized stack for this lexical view.
-        let stack = unsafe { self.stack.as_ref() };
+        let stack = self.location();
         // SAFETY: Capture calls this only for the IRP_MN_VERIFY_VOLUME kernel union arm.
         let verify = unsafe { stack.Parameters.VerifyVolume };
         // SAFETY: The I/O Manager retains this VPB through the pending verify IRP.
@@ -296,11 +284,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "FSCTL parameters are the FileSystemControl arm of the stack-location C union, valid only for IRP_MN_USER_FS_REQUEST"
     )]
     pub(crate) fn file_system_control(self) -> Result<FileSystemControlStack, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let control = unsafe {
             // SAFETY: The caller selects this accessor only for
             // IRP_MN_USER_FS_REQUEST, where FileSystemControl is active.
@@ -324,10 +308,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "IOCTL parameters are the DeviceControl arm of the stack-location C union, valid only for IRP_MJ_DEVICE_CONTROL"
     )]
     pub(crate) fn device_control(self) -> Result<DeviceControlStack, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active device-control IRP.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let control = unsafe {
             // SAFETY: The caller selects this accessor only for IRP_MJ_DEVICE_CONTROL.
             stack.Parameters.DeviceIoControl
@@ -350,11 +331,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "create parameters and the security context are the Create arm of the stack-location C union, valid only for IRP_MJ_CREATE"
     )]
     pub(crate) fn create(self) -> Result<CreateStack, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let create = unsafe {
             // SAFETY: The caller selects this accessor only for IRP_MJ_CREATE,
             // where the Create union arm is active.
@@ -395,10 +372,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         requestor_mode: wdk_sys::KPROCESSOR_MODE,
         policy: CreateAccessCheck,
     ) -> DriverResult<CreateAccessState<'owner>> {
-        let stack = unsafe {
-            // SAFETY: `stack` belongs to the active create IRP retained by the owner borrow.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let create = unsafe {
             // SAFETY: The caller selects this accessor only for IRP_MJ_CREATE.
             stack.Parameters.Create
@@ -441,11 +415,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "volume query parameters are the QueryVolume arm of the stack-location C union, valid only for IRP_MJ_QUERY_VOLUME_INFORMATION"
     )]
     pub(crate) fn query_volume(self) -> Result<QueryVolumeStack, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let query = unsafe {
             // SAFETY: The caller selects this accessor only for
             // IRP_MJ_QUERY_VOLUME_INFORMATION, where QueryVolume is active.
@@ -467,11 +437,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "volume set parameters are the SetVolume arm of the stack-location C union, valid only for IRP_MJ_SET_VOLUME_INFORMATION"
     )]
     pub(crate) fn set_volume(self) -> Result<SetVolumeStack, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let set = unsafe {
             // SAFETY: The caller selects this accessor only for
             // IRP_MJ_SET_VOLUME_INFORMATION, where SetVolume is active.
@@ -493,11 +459,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "file query parameters are the QueryFile arm of the stack-location C union, valid only for IRP_MJ_QUERY_INFORMATION"
     )]
     pub(crate) fn query_file(self) -> Result<QueryFileStack, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let query = unsafe {
             // SAFETY: The caller selects this accessor only for
             // IRP_MJ_QUERY_INFORMATION, where QueryFile is active.
@@ -520,11 +482,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "set-information parameters, including the nested AdvanceOnly arm and target FILE_OBJECT, are C union fields valid only for IRP_MJ_SET_INFORMATION"
     )]
     pub(crate) fn set_file(self) -> Result<SetFileStack<'owner>, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let set = unsafe {
             // SAFETY: The caller selects this accessor only for
             // IRP_MJ_SET_INFORMATION, where SetFile is active.
@@ -604,11 +562,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "directory query parameters are the QueryDirectory arm of the stack-location C union, valid only for IRP_MN_QUERY_DIRECTORY"
     )]
     pub(crate) fn query_directory(self) -> Result<QueryDirectoryStack, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let query = unsafe {
             // SAFETY: The caller selects this accessor only for
             // IRP_MN_QUERY_DIRECTORY, where QueryDirectory is active.
@@ -646,10 +600,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     pub(crate) fn query_directory_file_name(
         self,
     ) -> Result<Option<NonNull<wdk_sys::UNICODE_STRING>>, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack during capture.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let query = unsafe {
             // SAFETY: The caller selects this accessor only for IRP_MN_QUERY_DIRECTORY.
             stack.Parameters.QueryDirectory
@@ -667,11 +618,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "notification parameters are the NotifyDirectory arm of the stack-location C union, valid only for IRP_MN_NOTIFY_CHANGE_DIRECTORY"
     )]
     pub(crate) fn notify_directory(self) -> Result<NotifyDirectoryStack, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let notify = unsafe {
             // SAFETY: The caller selects this accessor only for
             // IRP_MN_NOTIFY_CHANGE_DIRECTORY, where NotifyDirectory is active.
@@ -696,10 +643,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     pub(crate) fn notify_directory_ex(
         self,
     ) -> Result<DirectoryNotifyInformationClass, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack for this callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let notify = unsafe {
             // SAFETY: The caller selects this accessor only for
             // IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX, where NotifyDirectoryEx is active.
@@ -720,11 +664,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "EA query parameters are the QueryEa arm of the stack-location C union, valid only for IRP_MJ_QUERY_EA"
     )]
     pub(crate) fn query_ea(self) -> Result<QueryEaStack, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let query = unsafe {
             // SAFETY: The caller selects this accessor only for IRP_MJ_QUERY_EA,
             // where QueryEa is active.
@@ -761,10 +701,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     pub(crate) fn query_ea_name_list(
         self,
     ) -> Result<Option<(NonNull<c_void>, IrpBufferLength)>, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack during capture.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let query = unsafe {
             // SAFETY: The caller selects this accessor only for IRP_MJ_QUERY_EA.
             stack.Parameters.QueryEa
@@ -786,11 +723,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "EA set parameters are the SetEa arm of the stack-location C union, valid only for IRP_MJ_SET_EA"
     )]
     pub(crate) fn set_ea(self) -> Result<SetEaStack, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let set = unsafe {
             // SAFETY: The caller selects this accessor only for IRP_MJ_SET_EA,
             // where SetEa is active.
@@ -812,11 +745,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "security query parameters are the QuerySecurity arm of the stack-location C union, valid only for IRP_MJ_QUERY_SECURITY"
     )]
     pub(crate) fn query_security(self) -> Result<QuerySecurityStack, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let query = unsafe {
             // SAFETY: The caller selects this accessor only for
             // IRP_MJ_QUERY_SECURITY, where QuerySecurity is active.
@@ -839,11 +768,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "security set parameters and the descriptor pointer are the SetSecurity arm of the stack-location C union, valid only for IRP_MJ_SET_SECURITY"
     )]
     pub(crate) fn set_security(self) -> Result<SetSecurityStack, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let set = unsafe {
             // SAFETY: The caller selects this accessor only for
             // IRP_MJ_SET_SECURITY, where SetSecurity is active.
@@ -868,11 +793,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "read parameters and the QuadPart byte offset are C union fields of the stack location, valid only for IRP_MJ_READ"
     )]
     pub(crate) fn read(self) -> Result<ReadStack, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let read = unsafe {
             // SAFETY: The caller selects this accessor only for IRP_MJ_READ,
             // where Read is active.
@@ -899,11 +820,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         reason = "write parameters and the QuadPart byte offset are C union fields of the stack location, valid only for IRP_MJ_WRITE"
     )]
     pub(crate) fn write(self) -> Result<WriteStack, DriverError> {
-        let stack = unsafe {
-            // SAFETY: `stack` is non-null and belongs to the active IRP stack
-            // for the current dispatch callback.
-            self.stack.as_ref()
-        };
+        let stack = self.location();
         let write = unsafe {
             // SAFETY: The caller selects this accessor only for IRP_MJ_WRITE,
             // where Write is active.

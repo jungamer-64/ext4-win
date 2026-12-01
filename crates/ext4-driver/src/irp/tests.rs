@@ -1144,10 +1144,6 @@ fn mount_volume_stack_preserves_vpb_and_target() {
 }
 
 #[test]
-#[expect(
-    unsafe_code,
-    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
-)]
 fn file_system_control_stack_decodes_supported_user_control() {
     let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
     let file_object = NonNull::from(&mut file_object_storage);
@@ -1170,11 +1166,12 @@ fn file_system_control_stack_decodes_supported_user_control() {
         assert!(control.is_ok());
         if let Ok(control) = control {
             assert_eq!(
-                current.file_object().ok().map(ActiveFileObject::address),
-                unsafe {
-                    // SAFETY: The owning test allocation remains live through this comparison.
-                    KernelFileObject::from_raw(file_object.as_ptr())
-                }
+                current
+                    .file_object()
+                    .ok()
+                    .map(ActiveFileObject::address)
+                    .map(KernelFileObject::as_non_null),
+                Some(file_object)
             );
             assert_eq!(control.input_buffer_length().as_usize(), 32);
             assert_eq!(control.output_buffer_length().as_usize(), 128);
@@ -1365,10 +1362,6 @@ fn oplock_control_action_is_conservative_at_the_buffered_boundary() {
 }
 
 #[test]
-#[expect(
-    unsafe_code,
-    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
-)]
 fn create_stack_preserves_access_share_options_and_ea_length() {
     let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
     let file_object = NonNull::from(&mut file_object_storage);
@@ -1408,11 +1401,12 @@ fn create_stack_preserves_access_share_options_and_ea_length() {
         assert!(create.is_ok());
         if let Ok(create) = create {
             assert_eq!(
-                current.file_object().ok().map(ActiveFileObject::address),
-                unsafe {
-                    // SAFETY: The owning test allocation remains live through this comparison.
-                    KernelFileObject::from_raw(file_object.as_ptr())
-                }
+                current
+                    .file_object()
+                    .ok()
+                    .map(ActiveFileObject::address)
+                    .map(KernelFileObject::as_non_null),
+                Some(file_object)
             );
             assert_eq!(create.file_attributes(), 0x20);
             let parameters = create.parameters();
@@ -1924,10 +1918,6 @@ fn create_stack_rejects_unsupported_options_before_handler() {
 }
 
 #[test]
-#[expect(
-    unsafe_code,
-    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
-)]
 fn query_ea_stack_decodes_name_selection_length_and_emission() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
     let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
@@ -1951,11 +1941,12 @@ fn query_ea_stack_decodes_name_selection_length_and_emission() {
         assert!(query.is_ok());
         if let Ok(query) = query {
             assert_eq!(
-                current.file_object().ok().map(ActiveFileObject::address),
-                unsafe {
-                    // SAFETY: The owning test allocation remains live through this comparison.
-                    KernelFileObject::from_raw(file_object.as_ptr())
-                }
+                current
+                    .file_object()
+                    .ok()
+                    .map(ActiveFileObject::address)
+                    .map(KernelFileObject::as_non_null),
+                Some(file_object)
             );
             assert_eq!(query.entry_emission(), EaEntryEmission::Single);
             assert_eq!(query.length().as_usize(), 128);
@@ -2034,10 +2025,6 @@ fn query_ea_stack_distinguishes_restart_from_current_cursor() {
 }
 
 #[test]
-#[expect(
-    unsafe_code,
-    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
-)]
 fn set_ea_stack_preserves_file_object_and_length() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
     let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
@@ -2053,11 +2040,12 @@ fn set_ea_stack_preserves_file_object_and_length() {
         assert!(set.is_ok());
         if let Ok(set) = set {
             assert_eq!(
-                current.file_object().ok().map(ActiveFileObject::address),
-                unsafe {
-                    // SAFETY: The owning test allocation remains live through this comparison.
-                    KernelFileObject::from_raw(file_object.as_ptr())
-                }
+                current
+                    .file_object()
+                    .ok()
+                    .map(ActiveFileObject::address)
+                    .map(KernelFileObject::as_non_null),
+                Some(file_object)
             );
             assert_eq!(set.length().as_usize(), 64);
         }
@@ -2065,10 +2053,6 @@ fn set_ea_stack_preserves_file_object_and_length() {
 }
 
 #[test]
-#[expect(
-    unsafe_code,
-    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
-)]
 fn query_security_stack_preserves_file_object_information_and_length() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
     let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
@@ -2088,11 +2072,12 @@ fn query_security_stack_preserves_file_object_information_and_length() {
         assert!(query.is_ok());
         if let Ok(query) = query {
             assert_eq!(
-                current.file_object().ok().map(ActiveFileObject::address),
-                unsafe {
-                    // SAFETY: The owning test allocation remains live through this comparison.
-                    KernelFileObject::from_raw(file_object.as_ptr())
-                }
+                current
+                    .file_object()
+                    .ok()
+                    .map(ActiveFileObject::address)
+                    .map(KernelFileObject::as_non_null),
+                Some(file_object)
             );
             assert_eq!(
                 query.selection().required_information(),
@@ -2230,10 +2215,6 @@ fn volume_information_stack_rejects_unsupported_class_before_handler() {
 }
 
 #[test]
-#[expect(
-    unsafe_code,
-    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
-)]
 fn set_security_stack_preserves_file_object_information_and_descriptor() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
     let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
@@ -2253,11 +2234,12 @@ fn set_security_stack_preserves_file_object_information_and_descriptor() {
         assert!(set.is_ok());
         if let Ok(set) = set {
             assert_eq!(
-                current.file_object().ok().map(ActiveFileObject::address),
-                unsafe {
-                    // SAFETY: The owning test allocation remains live through this comparison.
-                    KernelFileObject::from_raw(file_object.as_ptr())
-                }
+                current
+                    .file_object()
+                    .ok()
+                    .map(ActiveFileObject::address)
+                    .map(KernelFileObject::as_non_null),
+                Some(file_object)
             );
             assert_eq!(
                 set.selection().required_information(),
@@ -2628,10 +2610,6 @@ fn set_file_stack_decodes_position_information() {
 }
 
 #[test]
-#[expect(
-    unsafe_code,
-    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
-)]
 fn query_file_stack_preserves_file_object_length_and_class() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
     let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
@@ -2650,11 +2628,12 @@ fn query_file_stack_preserves_file_object_length_and_class() {
         assert!(query.is_ok());
         if let Ok(query) = query {
             assert_eq!(
-                current.file_object().ok().map(ActiveFileObject::address),
-                unsafe {
-                    // SAFETY: The owning test allocation remains live through this comparison.
-                    KernelFileObject::from_raw(file_object.as_ptr())
-                }
+                current
+                    .file_object()
+                    .ok()
+                    .map(ActiveFileObject::address)
+                    .map(KernelFileObject::as_non_null),
+                Some(file_object)
             );
             assert_eq!(query.length().as_usize(), 64);
             assert_eq!(
@@ -2728,10 +2707,6 @@ fn query_file_stack_decodes_name_attribute_tag_and_link_classes() {
 }
 
 #[test]
-#[expect(
-    unsafe_code,
-    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
-)]
 fn set_file_stack_preserves_file_object_length_and_class() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
     let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
@@ -2753,11 +2728,12 @@ fn set_file_stack_preserves_file_object_length_and_class() {
         assert!(set.is_ok());
         if let Ok(set) = set {
             assert_eq!(
-                current.file_object().ok().map(ActiveFileObject::address),
-                unsafe {
-                    // SAFETY: The owning test allocation remains live through this comparison.
-                    KernelFileObject::from_raw(file_object.as_ptr())
-                }
+                current
+                    .file_object()
+                    .ok()
+                    .map(ActiveFileObject::address)
+                    .map(KernelFileObject::as_non_null),
+                Some(file_object)
             );
             assert_eq!(set.length().as_usize(), 40);
             assert_eq!(set.operation(), SetFileOperation::Basic);
@@ -2878,10 +2854,6 @@ fn file_information_stack_rejects_unsupported_class_before_handler() {
 }
 
 #[test]
-#[expect(
-    unsafe_code,
-    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
-)]
 fn query_directory_stack_decodes_restart_pattern_length_class_and_emission() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
     let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
@@ -2905,11 +2877,12 @@ fn query_directory_stack_decodes_restart_pattern_length_class_and_emission() {
         assert!(query.is_ok());
         if let Ok(query) = query {
             assert_eq!(
-                current.file_object().ok().map(ActiveFileObject::address),
-                unsafe {
-                    // SAFETY: The owning test allocation remains live through this comparison.
-                    KernelFileObject::from_raw(file_object.as_ptr())
-                }
+                current
+                    .file_object()
+                    .ok()
+                    .map(ActiveFileObject::address)
+                    .map(KernelFileObject::as_non_null),
+                Some(file_object)
             );
             assert_eq!(query.cursor_position(), DirectoryCursorPosition::Restart);
             assert!(current.query_directory_file_name().ok().flatten().is_some());
@@ -3074,10 +3047,6 @@ fn query_directory_stack_decodes_index_cursor() {
 }
 
 #[test]
-#[expect(
-    unsafe_code,
-    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
-)]
 fn notify_directory_stack_decodes_filter_and_scope() {
     let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
     let file_object = NonNull::from(&mut file_object_storage);
@@ -3103,11 +3072,12 @@ fn notify_directory_stack_decodes_filter_and_scope() {
         assert!(notification.is_ok());
         if let Ok(notification) = notification {
             assert_eq!(
-                current.file_object().ok().map(ActiveFileObject::address),
-                unsafe {
-                    // SAFETY: The owning test allocation remains live through this comparison.
-                    KernelFileObject::from_raw(file_object.as_ptr())
-                }
+                current
+                    .file_object()
+                    .ok()
+                    .map(ActiveFileObject::address)
+                    .map(KernelFileObject::as_non_null),
+                Some(file_object)
             );
             assert_eq!(
                 notification.completion_filter(),
