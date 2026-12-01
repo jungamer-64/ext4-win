@@ -56,7 +56,13 @@ pub(crate) use wdk_sys::ntddk::{
 #[cfg(test)]
 #[expect(
     unsafe_code,
+    reason = "the host stand-in keeps the `unsafe fn` signature of the native import it replaces, so callers compile unchanged under `cfg(test)`"
+)]
+#[expect(
     non_snake_case,
+    reason = "the host stand-in keeps the kernel export's identifier so `cfg(test)` substitutes it for the `wdk_sys` import by name"
+)]
+#[expect(
     clippy::panic,
     clippy::disallowed_macros,
     reason = "host admission tests must not simulate kernel device allocation"
@@ -80,7 +86,13 @@ pub(crate) unsafe fn IoCreateDevice(
 #[cfg(test)]
 #[expect(
     unsafe_code,
+    reason = "the host stand-in keeps the `unsafe fn` signature of the native import it replaces, so callers compile unchanged under `cfg(test)`"
+)]
+#[expect(
     non_snake_case,
+    reason = "the host stand-in keeps the kernel export's identifier so `cfg(test)` substitutes it for the `wdk_sys` import by name"
+)]
+#[expect(
     clippy::panic,
     clippy::disallowed_macros,
     reason = "host admission tests cannot delete a kernel device they never acquired"
@@ -96,7 +108,13 @@ pub(crate) unsafe fn IoDeleteDevice(_device: wdk_sys::PDEVICE_OBJECT) {
 #[cfg(test)]
 #[expect(
     unsafe_code,
+    reason = "the host stand-in keeps the `unsafe fn` signature of the native import it replaces, so callers compile unchanged under `cfg(test)`"
+)]
+#[expect(
     non_snake_case,
+    reason = "the host stand-in keeps the kernel export's identifier so `cfg(test)` substitutes it for the `wdk_sys` import by name"
+)]
+#[expect(
     clippy::panic,
     clippy::disallowed_macros,
     reason = "host tests must not report native sharing behavior without the I/O Manager"
@@ -118,7 +136,13 @@ pub(crate) unsafe fn IoCheckShareAccess(
 #[cfg(test)]
 #[expect(
     unsafe_code,
+    reason = "the host stand-in keeps the `unsafe fn` signature of the native import it replaces, so callers compile unchanged under `cfg(test)`"
+)]
+#[expect(
     non_snake_case,
+    reason = "the host stand-in keeps the kernel export's identifier so `cfg(test)` substitutes it for the `wdk_sys` import by name"
+)]
+#[expect(
     clippy::panic,
     clippy::disallowed_macros,
     reason = "host tests cannot consume a native claim that they never acquired"
@@ -137,7 +161,13 @@ pub(crate) unsafe fn IoRemoveShareAccess(
 #[cfg(test)]
 #[expect(
     unsafe_code,
+    reason = "the host stand-in keeps the `unsafe fn` signature of the native import it replaces, so callers compile unchanged under `cfg(test)`"
+)]
+#[expect(
     non_snake_case,
+    reason = "the host stand-in keeps the kernel export's identifier so `cfg(test)` substitutes it for the `wdk_sys` import by name"
+)]
+#[expect(
     clippy::panic,
     clippy::disallowed_macros,
     reason = "host tests must supply timestamps before crossing the kernel clock boundary"
@@ -153,7 +183,13 @@ pub(crate) unsafe fn KeQuerySystemTimePrecise(_time: wdk_sys::PLARGE_INTEGER) {
 #[cfg(test)]
 #[expect(
     unsafe_code,
+    reason = "the host stand-in keeps the `unsafe fn` signature of the native import it replaces, so callers compile unchanged under `cfg(test)`"
+)]
+#[expect(
     non_snake_case,
+    reason = "the host stand-in keeps the kernel export's identifier so `cfg(test)` substitutes it for the `wdk_sys` import by name"
+)]
+#[expect(
     clippy::panic,
     clippy::disallowed_macros,
     reason = "host fixtures cannot synthesize kernel monotonic clock observations"
@@ -173,7 +209,13 @@ pub(crate) use wdk_sys::ntddk::MmMapLockedPagesSpecifyCache;
 #[cfg(test)]
 #[expect(
     unsafe_code,
+    reason = "the host stand-in keeps the `unsafe fn` signature of the native import it replaces, so callers compile unchanged under `cfg(test)`"
+)]
+#[expect(
     non_snake_case,
+    reason = "the host stand-in keeps the kernel export's identifier so `cfg(test)` substitutes it for the `wdk_sys` import by name"
+)]
+#[expect(
     clippy::panic,
     clippy::disallowed_macros,
     reason = "fail closed if a host fixture attempts a kernel-only physical-page mapping"
@@ -255,9 +297,15 @@ unsafe extern "system" {
 #[cfg(test)]
 #[expect(
     unsafe_code,
+    reason = "the host stand-in keeps the `unsafe fn` signature of the native import it replaces, so callers compile unchanged under `cfg(test)`"
+)]
+#[expect(
     non_snake_case,
+    reason = "the host stand-in keeps the kernel export's identifier so `cfg(test)` substitutes it for the `wdk_sys` import by name"
+)]
+#[expect(
     clippy::too_many_arguments,
-    reason = "the host test build preserves the exact external symbol shape without linking a kernel-only library"
+    reason = "the stand-in mirrors every parameter of the external `WdmlibIoCreateDeviceSecure` ABI"
 )]
 /// Host-test stand-in for a kernel-library boundary that production links and checks separately.
 /// # Safety

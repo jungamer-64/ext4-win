@@ -1689,9 +1689,15 @@ mod tests {
     #[test]
     #[expect(
         clippy::expect_used,
+        reason = "fixture inode identifiers are nonzero literals, so `InodeId` construction cannot fail"
+    )]
+    #[expect(
         clippy::indexing_slicing,
+        reason = "every vector's block size and tail offset lie within the 4096-byte storage"
+    )]
+    #[expect(
         clippy::disallowed_methods,
-        reason = "fixed on-disk vectors use known nonzero inode IDs and explicit in-bounds byte ranges"
+        reason = "each copied field range has exactly the width of its encoded source"
     )]
     fn external_extent_checksum_matches_independent_crc32c_vectors() {
         // Known answers from bitwise CRC32C (reflected polynomial 0x82f63b78), with no final xor.
@@ -1730,8 +1736,11 @@ mod tests {
     #[test]
     #[expect(
         clippy::expect_used,
+        reason = "fixture inode identifiers are nonzero literals, so `InodeId` construction cannot fail"
+    )]
+    #[expect(
         clippy::disallowed_methods,
-        reason = "fixed nonzero inode and equal-length field copies construct malformed tail fixtures"
+        reason = "the capacity field range has exactly the width of its little-endian encoding"
     )]
     fn external_extent_checksum_rejects_invalid_tail_bounds() {
         let context = ExtentTreeContext::metadata_csum(

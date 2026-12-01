@@ -61,6 +61,9 @@ unsafe extern "system" {
 #[cfg(test)]
 #[expect(
     unsafe_code,
+    reason = "the host stand-in keeps the `unsafe fn` signature of the `extern` declaration it replaces, so callers compile unchanged under `cfg(test)`"
+)]
+#[expect(
     clippy::panic,
     clippy::disallowed_macros,
     reason = "host tests must not simulate kernel structural admission"
@@ -76,6 +79,9 @@ unsafe fn validate_full_ea(_bytes: *const u8, _length: u32, _offset: *mut u32) -
 #[cfg(test)]
 #[expect(
     unsafe_code,
+    reason = "the host stand-in keeps the `unsafe fn` signature of the `extern` declaration it replaces, so callers compile unchanged under `cfg(test)`"
+)]
+#[expect(
     clippy::panic,
     clippy::disallowed_macros,
     reason = "host tests must not simulate FsRtl structural admission"
