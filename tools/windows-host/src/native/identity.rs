@@ -374,7 +374,7 @@ fn set_privilege(token: &OwnedHandle, name: &str, enabled: bool) -> io::Result<(
 pub(super) fn with_restore_privilege<T: Send>(
     work: impl FnOnce() -> io::Result<T> + Send,
 ) -> io::Result<T> {
-    with_thread_privilege("SeRestorePrivilege", work)
+    with_thread_privileges(&[("SeRestorePrivilege", true)], work)
 }
 
 /// Queries kernel module residency with SeDebugPrivilege on a private, joined thread.
@@ -383,7 +383,7 @@ pub(super) fn with_restore_privilege<T: Send>(
 pub(super) fn with_debug_privilege<T: Send>(
     work: impl FnOnce() -> io::Result<T> + Send,
 ) -> io::Result<T> {
-    with_thread_privilege("SeDebugPrivilege", work)
+    with_thread_privileges(&[("SeDebugPrivilege", true)], work)
 }
 
 /// Runs symbolic-link operations with a private token that has the required privilege enabled.
@@ -392,14 +392,15 @@ pub(super) fn with_debug_privilege<T: Send>(
 pub(super) fn with_create_symbolic_link_privilege<T: Send>(
     work: impl FnOnce() -> io::Result<T> + Send,
 ) -> io::Result<T> {
-    with_thread_privilege("SeCreateSymbolicLinkPrivilege", work)
+    with_thread_privileges(&[("SeCreateSymbolicLinkPrivilege", true)], work)
 }
 
-/// Runs synchronous work with one enabled privilege on a private impersonation token.
+/// Runs synchronous work on a private impersonation token with each listed privilege set to the
+/// given enabled state; unlisted privileges keep the process token's state.
 /// # Errors
 /// Returns privilege admission, operation, reversion or thread failure.
-fn with_thread_privilege<T: Send>(
-    privilege: &str,
+fn with_thread_privileges<T: Send>(
+    privileges: &[(&str, bool)],
     work: impl FnOnce() -> io::Result<T> + Send,
 ) -> io::Result<T> {
     std::thread::scope(|scope| {
@@ -407,7 +408,9 @@ fn with_thread_privilege<T: Send>(
             .spawn_scoped(scope, || {
                 let source = process_token()?;
                 let token = impersonation(&source)?;
-                set_privilege(&token, privilege, true)?;
+                for &(privilege, enabled) in privileges {
+                    set_privilege(&token, privilege, enabled)?;
+                }
                 let assigned = unsafe {
                     // SAFETY: This newly created thread has no earlier impersonation; the private
                     // token remains retained through explicit reversion and thread completion.
@@ -429,7 +432,7 @@ fn with_thread_privilege<T: Send>(
                 completed(result, reversion)
             })?
             .join()
-            .map_err(|_| io::Error::other(format!("{privilege} thread panicked")))?
+            .map_err(|_| io::Error::other("privilege-scoped thread panicked"))?
     })
 }
 
