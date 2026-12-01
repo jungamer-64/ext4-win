@@ -24,6 +24,17 @@ impl<T> ShortLock<T> {
             state: UnsafeCell::new(state),
         }
     }
+    /// Borrows the state through exclusive ownership of the lock, without acquiring it.
+    #[cfg_attr(
+        test,
+        expect(
+            dead_code,
+            reason = "its only exclusive owner, the native MDL completion queue, is compiled out of host unit tests"
+        )
+    )]
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        self.state.get_mut()
+    }
     /// Lends exclusive state for one bounded, nonblocking, allocation-free callback.
     #[expect(
         unsafe_code,

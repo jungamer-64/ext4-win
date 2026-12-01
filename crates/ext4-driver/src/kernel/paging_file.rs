@@ -6,10 +6,8 @@
 
 use super::notification::AdmissionNotification;
 use super::status::{DriverError, DriverResult};
-use crate::memory::NativeAllocation;
+use crate::memory::{NativeAllocation, ShortLock};
 use crate::state::{KernelDevice, KernelFileObject};
-#[cfg(not(test))]
-use core::cell::UnsafeCell;
 use core::{ffi::c_void, ptr::NonNull};
 use ext4_core::{ByteOffset, FileSize};
 
@@ -236,15 +234,8 @@ enum Phase {
 
 /// Address-stable, nonpaged shared state; all phase and event transitions share one lock.
 pub(super) struct PagingFile {
-    /// Kernel transition serialization, including notification publication.
-    #[cfg(not(test))]
-    lock: UnsafeCell<wdk_sys::KSPIN_LOCK>,
-    /// No Rust reference to this phase escapes its transition scope.
-    #[cfg(not(test))]
-    phase: UnsafeCell<Phase>,
-    /// Host synchronization executes the same lifecycle transitions.
-    #[cfg(test)]
-    phase: std::sync::Mutex<Phase>,
+    /// Transition serialization, including notification publication.
+    phase: ShortLock<Phase>,
     /// Signaled exactly when no original IRP owns a transfer obligation.
     idle: AdmissionNotification,
     /// Signaled when the unique setup or extension has resolved.
@@ -272,12 +263,7 @@ impl PagingFile {
     pub(super) fn try_new() -> DriverResult<NativeAllocation<Self>> {
         let owner = NativeAllocation::from_box(crate::memory::boxed_try_with(|| {
             Ok(Self {
-                #[cfg(not(test))]
-                lock: UnsafeCell::new(0),
-                #[cfg(not(test))]
-                phase: UnsafeCell::new(Phase::Vacant),
-                #[cfg(test)]
-                phase: std::sync::Mutex::new(Phase::Vacant),
+                phase: ShortLock::new(Phase::Vacant),
                 idle: AdmissionNotification::new(),
                 setup_done: AdmissionNotification::new(),
             })
@@ -288,26 +274,8 @@ impl PagingFile {
     }
 
     /// Serializes a complete logical transition with its notification projection.
-    #[cfg_attr(
-        not(test),
-        expect(
-            unsafe_code,
-            reason = "the nonpaged phase is accessed only under its enclosing spin lock"
-        )
-    )]
     fn transition<R>(&self, operation: impl FnOnce(&mut Phase) -> R) -> R {
-        #[cfg(not(test))]
-        {
-            // SAFETY: This retained nonpaged owner keeps its initialized spin lock live.
-            let irql = unsafe { super::ffi::KeAcquireSpinLockRaiseToDpc(self.lock.get()) };
-            // SAFETY: The lock grants unique phase access until release below.
-            let result = operation(unsafe { &mut *self.phase.get() });
-            // SAFETY: The same thread releases its lock and restores its incoming IRQL.
-            unsafe { super::ffi::KeReleaseSpinLock(self.lock.get(), irql) };
-            result
-        }
-        #[cfg(test)]
-        operation(&mut self.phase.lock().unwrap_or_else(|_| corruption()))
+        self.phase.with(operation)
     }
 
     /// Special-file ownership includes unpublished setup and completed retirement.

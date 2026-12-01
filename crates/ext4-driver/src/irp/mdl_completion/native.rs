@@ -8,10 +8,10 @@ use crate::{
         ffi,
         status::{DriverError, DriverResult},
     },
-    memory,
+    memory::{self, ShortLock},
 };
 use alloc::boxed::Box;
-use core::{cell::UnsafeCell, ffi::c_void, marker::PhantomPinned, pin::Pin, ptr::NonNull};
+use core::{ffi::c_void, marker::PhantomPinned, pin::Pin, ptr::NonNull};
 use wdk_sys::{FILE_OBJECT, NTSTATUS, PFILE_OBJECT};
 
 /// An independently owned native reference pins the FILE_OBJECT and its stream-owned inbox.
@@ -71,9 +71,7 @@ struct Inbox {
 /// Address-stable stream-owned completion inbox; C receives only preparation access.
 pub(crate) struct MdlCompletionQueue {
     /// Serializes both IRP linkage and the idle-to-running ownership transfer.
-    lock: UnsafeCell<wdk_sys::KSPIN_LOCK>,
-    /// Mutated only under `lock`.
-    inbox: UnsafeCell<Inbox>,
+    inbox: ShortLock<Inbox>,
     /// Native callbacks retain this address through the stream lifetime.
     _pin: PhantomPinned,
 }
@@ -85,8 +83,7 @@ impl MdlCompletionQueue {
     pub(crate) fn try_new() -> DriverResult<Pin<Box<Self>>> {
         memory::boxed_try_with(|| {
             Ok(Self {
-                lock: UnsafeCell::new(0),
-                inbox: UnsafeCell::new(Inbox {
+                inbox: ShortLock::new(Inbox {
                     work_item: None,
                     requests: CompletionFifo::new(),
                     cycle: WorkerCycle::Idle,
@@ -102,28 +99,6 @@ impl MdlCompletionQueue {
         core::ptr::from_ref(self.get_ref()).cast_mut().cast()
     }
 
-    /// Borrows mutable inbox state under one spin-lock/APC-independent scope.
-    #[expect(
-        unsafe_code,
-        reason = "the callback borrow cannot escape the native spin lock"
-    )]
-    fn with_inbox<R>(&self, operation: impl FnOnce(&mut Inbox) -> R) -> R {
-        let irql = unsafe {
-            // SAFETY: The pinned nonpaged lock starts at the WDK zero state.
-            ffi::KeAcquireSpinLockRaiseToDpc(self.lock.get())
-        };
-        let inbox = unsafe {
-            // SAFETY: This lock scope uniquely owns all inbox and IRP linkage mutation.
-            &mut *self.inbox.get()
-        };
-        let result = operation(inbox);
-        unsafe {
-            // SAFETY: This thread acquired the lock and restores the incoming IRQL.
-            ffi::KeReleaseSpinLock(self.lock.get(), irql);
-        }
-        result
-    }
-
     /// Ensures a worker exists before Cc can expose an MDL chain.
     /// # Safety
     /// `file` must remain live for this PASSIVE_LEVEL call and belong to the retaining stream.
@@ -134,7 +109,7 @@ impl MdlCompletionQueue {
         reason = "stream retention covers related-device lookup and worker preparation"
     )]
     unsafe fn prepare(&self, file: PFILE_OBJECT) -> DriverResult<()> {
-        if self.with_inbox(|inbox| inbox.work_item.is_some()) {
+        if self.inbox.with(|inbox| inbox.work_item.is_some()) {
             return Ok(());
         }
         let device = unsafe {
@@ -146,7 +121,7 @@ impl MdlCompletionQueue {
             ffi::IoAllocateWorkItem(device)
         })
         .ok_or(DriverError::InsufficientResources)?;
-        let unused = self.with_inbox(|inbox| {
+        let unused = self.inbox.with(|inbox| {
             if inbox.work_item.is_some() {
                 Some(candidate)
             } else {
@@ -196,7 +171,7 @@ impl MdlCompletionQueue {
             // SAFETY: The independent publication reference retains this stream's pinned inbox.
             queue.as_ref()
         };
-        let scheduled = queue.with_inbox(|inbox| {
+        let scheduled = queue.inbox.with(|inbox| {
             // A live driver-owned chain proves preparation succeeded. Losing its reserved worker
             // cannot return an ordinary error: chain release at elevated IRQL would then be abandoned.
             let work_item = inbox.work_item.unwrap_or_else(|| {
@@ -274,7 +249,7 @@ unsafe extern "C" fn worker(_device: wdk_sys::PDEVICE_OBJECT, context: *mut c_vo
         &*context.cast::<MdlCompletionQueue>()
     };
     loop {
-        let next = queue.with_inbox(|inbox| {
+        let next = queue.inbox.with(|inbox| {
             if let Some(next) = inbox.requests.pop() {
                 return Ok(next);
             }

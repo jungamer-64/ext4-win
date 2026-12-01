@@ -12,8 +12,7 @@ use ext4_shared::Shared;
 
 use super::notification::AdmissionNotification;
 use super::status::{DriverError, DriverResult};
-#[cfg(not(test))]
-use core::cell::UnsafeCell;
+use crate::memory::ShortLock;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 #[cfg(not(test))]
 use wdk::file_system::{ResourceGuard, ResourceRef};
@@ -58,15 +57,11 @@ pub(super) struct SectionSynchronization {
     /// Acquire/release observation consumed by native cache callbacks.
     phase: AtomicU8,
     /// Serializes state publication with resetting and signaling the notification.
-    #[cfg(not(test))]
-    lock: UnsafeCell<wdk_sys::KSPIN_LOCK>,
+    lock: ShortLock<()>,
     /// Signaled exactly while ordinary acquisitions are admitted.
     ordinary: AdmissionNotification,
     /// Signaled while paging is admitted, including successor preparations.
     paging: AdmissionNotification,
-    /// Host counterpart of the transition lock.
-    #[cfg(test)]
-    lock: std::sync::Mutex<()>,
 }
 
 impl core::fmt::Debug for SectionSynchronization {
@@ -86,12 +81,9 @@ impl SectionSynchronization {
             scans: AtomicU32::new(0),
             scans_released: AdmissionNotification::new(),
             phase: AtomicU8::new(0),
-            #[cfg(not(test))]
-            lock: UnsafeCell::new(0),
+            lock: ShortLock::new(()),
             ordinary: AdmissionNotification::new(),
             paging: AdmissionNotification::new(),
-            #[cfg(test)]
-            lock: std::sync::Mutex::new(()),
         })?;
         owner.get().ordinary.initialize();
         owner.get().paging.initialize();
@@ -144,31 +136,8 @@ impl SectionSynchronization {
     }
 
     /// Keeps a transition and its notification publication under the same lock.
-    #[cfg_attr(
-        not(test),
-        expect(
-            unsafe_code,
-            reason = "only atomics and the retained notification are touched under the native spin lock"
-        )
-    )]
     fn transition<T>(&self, operation: impl FnOnce() -> T) -> T {
-        #[cfg(not(test))]
-        let irql = unsafe {
-            // SAFETY: The shared owner retains this nonpaged, zero-initialized spin lock.
-            super::ffi::KeAcquireSpinLockRaiseToDpc(self.lock.get())
-        };
-        #[cfg(test)]
-        let _guard = self.lock.lock().unwrap_or_else(|_| {
-            super::fatal::KernelWideInconsistency::file_control_block_ownership_corruption()
-                .bugcheck()
-        });
-        let result = operation();
-        #[cfg(not(test))]
-        unsafe {
-            // SAFETY: This same thread holds the lock and restores its incoming IRQL.
-            super::ffi::KeReleaseSpinLock(self.lock.get(), irql);
-        }
-        result
+        self.lock.with(|()| operation())
     }
 
     /// Begins only after the previous owner published Idle and signaled its notification.
