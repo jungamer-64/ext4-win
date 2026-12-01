@@ -203,6 +203,46 @@ pub(crate) struct DirectoryParent {
     pub(crate) name: WindowsName,
 }
 
+/// Resolves a non-root directory's parent from its dot-dot entry.
+/// # Errors
+/// Rejects a missing or self-referential dot-dot entry and propagates storage failure.
+fn directory_parent_id(
+    read: &mut impl CommittedReadPass,
+    directory: DirectoryNodeId,
+) -> DriverResult<DirectoryNodeId> {
+    match read.lookup_child(directory, &Ext4Name::new(b"..")?)? {
+        ChildLookup::Found(child) => match *child.node() {
+            ext4_core::NodeId::Directory(parent) if parent != directory => Ok(parent),
+            _ => Err(ext4_core::Error::InvalidDirectoryEntry.into()),
+        },
+        ChildLookup::NotFound => Err(ext4_core::Error::InvalidDirectoryEntry.into()),
+    }
+}
+
+/// Reports whether `directory` is `ancestor` or lies below it in the committed directory tree.
+/// # Errors
+/// Rejects cyclic or malformed ancestry and propagates storage or allocation failure.
+pub(crate) fn directory_is_within(
+    read: &mut impl CommittedReadPass,
+    ancestor: DirectoryNodeId,
+    mut directory: DirectoryNodeId,
+) -> DriverResult<bool> {
+    let mut visited = DriverVec::new();
+    loop {
+        if directory == ancestor {
+            return Ok(true);
+        }
+        if directory == DirectoryNodeId::ROOT {
+            return Ok(false);
+        }
+        if visited.as_slice().contains(&directory) {
+            return Err(ext4_core::Error::InvalidDirectoryEntry.into());
+        }
+        visited.try_push(directory)?;
+        directory = directory_parent_id(read, directory)?;
+    }
+}
+
 /// Resolves a non-root directory's unique containing link.
 /// # Errors
 /// Rejects malformed/ambiguous parent relations, unavailable names, or storage/allocation failure.
@@ -210,13 +250,7 @@ pub(crate) fn directory_parent(
     read: &mut impl CommittedReadPass,
     directory: DirectoryNodeId,
 ) -> DriverResult<DirectoryParent> {
-    let parent = match read.lookup_child(directory, &Ext4Name::new(b"..")?)? {
-        ChildLookup::Found(child) => match *child.node() {
-            ext4_core::NodeId::Directory(parent) if parent != directory => parent,
-            _ => return Err(ext4_core::Error::InvalidDirectoryEntry.into()),
-        },
-        ChildLookup::NotFound => return Err(ext4_core::Error::InvalidDirectoryEntry.into()),
-    };
+    let parent = directory_parent_id(read, directory)?;
     let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
     let mut name = None;
     while let Some(scanned) = read.next_directory_entry(&mut reader)? {

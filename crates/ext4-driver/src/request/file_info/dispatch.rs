@@ -52,6 +52,7 @@ pub(crate) fn set(
     pending_disposition: &mut Option<PendingDispositionDeletion>,
     prepared_deletion: Option<&PreparedStreamDeletion>,
     namespace_oplocks: Option<NamespaceOplockPlan>,
+    descendant_oplocks: DescendantOplockProgress,
     mapping: &ext4_security::IdentityMap,
 ) -> DriverResult<SetFileResolution> {
     set_file_information(
@@ -61,6 +62,7 @@ pub(crate) fn set(
         pending_disposition,
         prepared_deletion,
         namespace_oplocks,
+        descendant_oplocks,
         mapping,
     )
 }

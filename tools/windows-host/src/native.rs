@@ -2635,6 +2635,26 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
     }
 
+    /// # Panics
+    /// Fails if NTFS, the reference for this contract, disagrees with the open-namespace scenario.
+    #[test]
+    fn native_open_namespace_denial_contract() {
+        let result = (|| {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(io::Error::other)?
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "ext4win-open-namespace-{}-{nonce}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&root)?;
+            let result = verify_open_namespace_denial(&root, NamespaceAccess::Descriptor);
+            completed(result, std::fs::remove_dir(&root))
+        })();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
     /// Checks real attribute-only volume queries, exact service absence and native GUID encoding.
     /// # Errors
     /// Returns host observation or field decoding failures.
@@ -2691,6 +2711,9 @@ pub use directory::{
 };
 mod short_names;
 pub use short_names::verify_short_name_lifecycle;
+
+mod open_namespace;
+pub use open_namespace::verify_open_namespace_denial;
 
 mod reparse;
 pub use reparse::verify_reparse_point_lifecycle;

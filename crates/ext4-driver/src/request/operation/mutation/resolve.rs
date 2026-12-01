@@ -12,6 +12,8 @@ struct DriverResolveState<'a> {
     cleanup_parent_oplock: &'a [CleanupParentOplockAuthority],
     /// Exact authorized parent plan for create or set-information namespace mutation.
     namespace_oplocks: Option<NamespaceOplockPlan>,
+    /// Whether a directory rename already broke its descendants' oplocks.
+    descendant_oplocks: crate::request::file_info::DescendantOplockProgress,
     /// Completed pre-share create oplock inputs, independent from share admission.
     create_oplock: Option<&'a crate::request::create::CheckedCreateOplock>,
     /// Disposition deletion plan retained across its native preflight.
@@ -48,6 +50,11 @@ enum DriverResolveDisposition {
     CheckNamespaceOplocks {
         /// Current-epoch plan derived without staging an ext4 write.
         plan: NamespaceOplockPlan,
+    },
+    /// A directory rename must break oplocks of inodes opened below it.
+    CheckDescendantOplocks {
+        /// Descendant inodes observed in the current epoch.
+        nodes: crate::memory::DriverVec<ext4_core::NodeId>,
     },
     /// A resident regular-file create must flush its executable image outside the actor.
     PrepareWriteOpen {
@@ -210,6 +217,7 @@ impl MutationRequestOperation {
                     state.disposition_deletion,
                     state.prepared_deletion,
                     state.namespace_oplocks,
+                    state.descendant_oplocks,
                     &mapping.get().map,
                 )? {
                     crate::request::file_info::SetFileResolution::Complete(completion) => Ok(
@@ -220,6 +228,9 @@ impl MutationRequestOperation {
                     }
                     crate::request::file_info::SetFileResolution::CheckNamespaceOplocks(plan) => {
                         Ok(DriverResolveDisposition::CheckNamespaceOplocks { plan })
+                    }
+                    crate::request::file_info::SetFileResolution::CheckDescendantOplocks(nodes) => {
+                        Ok(DriverResolveDisposition::CheckDescendantOplocks { nodes })
                     }
                     crate::request::file_info::SetFileResolution::Mutation(publication) => Ok(
                         DriverResolveDisposition::Mutation(PendingDriverPublication::new(
@@ -539,6 +550,48 @@ impl MutationRequestOperation {
         self.restart_resolution(owned, None, None, access)
     }
 
+    /// Reserves and checks the next renamed-directory descendant, or retains the full authority.
+    ///
+    /// Each check runs the rename IRP against the descendant's oplock. FsRtl breaks batch, filter
+    /// and handle-caching oplocks for a rename of an ancestor directory, so their holders can
+    /// close before the rename observes whether any descendant handle remains.
+    pub(super) fn continue_descendant_oplocks(
+        mut self: Box<Self>,
+        owned: OwnedIrp,
+        mut pending: PendingDescendantOplocks,
+        access: &mut MountedVolumeAccess<'_>,
+    ) -> MutationStep {
+        while let Some(node) = pending.next_node() {
+            let (mutation, stream) = match access.acquire_node_oplock_mutation(node) {
+                Ok(pair) => pair,
+                Err(error) => return MutationStep::Transition(self.complete_error(owned, error)),
+            };
+            if let Err(error) = pending.reserve(mutation) {
+                return MutationStep::Transition(self.complete_error(owned, error));
+            }
+            if let Some(stream) = stream {
+                self.state = MutationOperationState::OplockDelegated {
+                    resume: OplockResume::ContinueDescendantOplocks { pending },
+                };
+                return MutationStep::Transition(OperationTransition::CheckOplock {
+                    check: OplockCheck::ordinary(stream),
+                    owned,
+                    suspended: self,
+                });
+            }
+        }
+        if self
+            .descendant_oplocks
+            .replace(pending.authorize())
+            .is_some()
+        {
+            return MutationStep::Transition(
+                self.complete_error(owned, DriverError::InternalInvariantViolation),
+            );
+        }
+        self.restart_resolution(owned, None, None, access)
+    }
+
     /// Integrates one resolution event outside the event-dispatch frame.
     ///
     /// Keeping resolution scratch out of the trampoline also keeps it off commit/checkpoint
@@ -607,6 +660,11 @@ impl MutationRequestOperation {
                     cleanup_deletion: &mut self.cleanup_deletion,
                     cleanup_parent_oplock: self.cleanup_parent_oplock.as_slice(),
                     namespace_oplocks: self.namespace_oplocks.as_ref().map(|held| held.plan),
+                    descendant_oplocks: if self.descendant_oplocks.is_some() {
+                        crate::request::file_info::DescendantOplockProgress::Broken
+                    } else {
+                        crate::request::file_info::DescendantOplockProgress::Unchecked
+                    },
                     create_oplock: self.create_oplock.as_ref(),
                     disposition_deletion: &mut self.disposition_deletion,
                     prepared_deletion: deletion.as_ref(),
@@ -660,6 +718,25 @@ impl MutationRequestOperation {
                         );
                     }
                     return self.acquire_namespace_oplocks(owned, plan, operations);
+                }
+                Ok(DriverResolveDisposition::CheckDescendantOplocks { nodes }) => {
+                    drop(pass);
+                    if self.request.kind() != MutationRequestKind::SetInformation
+                        || size_changes.is_some()
+                        || deletion.is_some()
+                        || self.descendant_oplocks.is_some()
+                    {
+                        return MutationStep::Transition(
+                            self.complete_error(owned, DriverError::InternalInvariantViolation),
+                        );
+                    }
+                    let pending = match PendingDescendantOplocks::new(nodes) {
+                        Ok(pending) => pending,
+                        Err(error) => {
+                            return MutationStep::Transition(self.complete_error(owned, error));
+                        }
+                    };
+                    return self.continue_descendant_oplocks(owned, pending, operations);
                 }
                 Ok(DriverResolveDisposition::PrepareDispositionDeletion { fcb, node }) => {
                     drop(pass);

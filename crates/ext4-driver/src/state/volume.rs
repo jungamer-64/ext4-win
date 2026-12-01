@@ -1782,6 +1782,13 @@ impl MountedVolumeAccess<'_> {
             .defer_cleanup_delete(fcb, target);
     }
 
+    /// Snapshots every namespace link through which a handle is still active.
+    /// # Errors
+    /// Returns allocation failure.
+    pub(crate) fn open_namespace_links(&self) -> DriverResult<DriverVec<OpenNamespaceLink>> {
+        self.volume.file_control_blocks.open_namespace_links()
+    }
+
     /// Requires an existing replacement target to have no active handles.
     /// # Errors
     ///

@@ -176,6 +176,9 @@ pub(crate) enum SetFileResolution {
     /// A fully resolved namespace mutation must establish parent-directory oplock authority before
     /// it can stage any ext4 write.
     CheckNamespaceOplocks(NamespaceOplockPlan),
+    /// A directory rename must break oplocks of these inodes, each opened through a link inside
+    /// the renamed subtree, before it can decide whether any handle still blocks the rename.
+    CheckDescendantOplocks(DriverVec<NodeId>),
     /// Ext4 mutation requires commit and the driver publication is fully prepared.
     Mutation(SetFilePublication),
 }
@@ -509,6 +512,7 @@ pub(super) fn set_file_information(
     pending_disposition: &mut Option<PendingDispositionDeletion>,
     prepared_deletion: Option<&PreparedStreamDeletion>,
     namespace_oplocks: Option<NamespaceOplockPlan>,
+    descendant_oplocks: DescendantOplockProgress,
     mapping: &ext4_security::IdentityMap,
 ) -> DriverResult<SetFileResolution> {
     if let Some(pending) = pending_disposition.as_ref() {
@@ -543,6 +547,17 @@ pub(super) fn set_file_information(
             mutation: rename,
             file_object,
         } => {
+            if let NodeId::Directory(directory) = rename.source_node {
+                let open = open_descendants(operations, mutation, directory)?;
+                if !open.is_empty() {
+                    return match descendant_oplocks {
+                        DescendantOplockProgress::Unchecked => {
+                            Ok(SetFileResolution::CheckDescendantOplocks(open))
+                        }
+                        DescendantOplockProgress::Broken => Err(DriverError::AccessDenied),
+                    };
+                }
+            }
             let Some(prepared) =
                 PreparedRenameMutation::prepare(rename, operations, mutation, &request, mapping)?
             else {
@@ -561,6 +576,37 @@ pub(super) fn set_file_information(
             )?))
         }
     }
+}
+
+/// Progress of the oplock breaks that precede a directory rename with open descendants.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DescendantOplockProgress {
+    /// No descendant oplock has been checked for this request.
+    Unchecked,
+    /// Every descendant observed before the breaks was checked, and new grants stay excluded.
+    Broken,
+}
+
+/// Collects inodes opened through a link inside `directory`'s subtree.
+///
+/// Opens by file reference occupy no namespace position and are not attributed to a directory.
+/// # Errors
+/// Returns malformed ancestry, storage, or allocation failure.
+fn open_descendants(
+    operations: &MountedVolumeAccess<'_>,
+    read: &mut impl CommittedReadPass,
+    directory: DirectoryNodeId,
+) -> DriverResult<DriverVec<NodeId>> {
+    let mut open = DriverVec::new();
+    for link in operations.open_namespace_links()? {
+        if open.as_slice().contains(&link.node) {
+            continue;
+        }
+        if crate::namespace::directory_is_within(read, directory, link.parent)? {
+            open.try_push(link.node)?;
+        }
+    }
+    Ok(open)
 }
 
 /// Applies the set-information classes that share the ordinary mutation frame.

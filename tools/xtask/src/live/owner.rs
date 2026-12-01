@@ -1103,6 +1103,11 @@ fn exercise_io(session: &mut Session<LiveState>, mount: &Path) -> TaskResult<Vec
         &root,
         windows_host::NamespaceAccess::RestorePrivilege,
     )?;
+    println!("live filesystem I/O: verify rename denial for open targets and descendants");
+    windows_host::verify_open_namespace_denial(
+        &root,
+        windows_host::NamespaceAccess::RestorePrivilege,
+    )?;
     println!("live filesystem I/O: verify short-name opens, collisions, hard links and tunneling");
     windows_host::verify_short_name_lifecycle(
         &root,

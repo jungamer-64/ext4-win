@@ -73,6 +73,15 @@ pub(crate) struct PagingStreamLease {
     file_object: KernelFileObject,
 }
 
+/// Node reached through a namespace link that has an active handle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OpenNamespaceLink {
+    /// Inode opened through the link.
+    pub(crate) node: NodeId,
+    /// Directory that contains the link.
+    pub(crate) parent: DirectoryNodeId,
+}
+
 /// One node stream retained across an FsRtl oplock operation.
 #[derive(Debug)]
 pub(crate) struct OplockStreamLease {
@@ -2204,6 +2213,36 @@ impl FileControlBlockLedger {
         }
         .locations
         .ensure_openable(location)
+    }
+
+    /// Snapshots every namespace link through which a handle is still active.
+    ///
+    /// The snapshot grants no authority. A caller that defers a decision across a suspension
+    /// takes a fresh snapshot before acting on it.
+    /// # Errors
+    /// Returns allocation failure.
+    #[expect(
+        unsafe_code,
+        reason = "the ledger resource serializes table traversal and open-state observation"
+    )]
+    pub(super) fn open_namespace_links(&self) -> DriverResult<DriverVec<OpenNamespaceLink>> {
+        let _guard = self.lock.acquire();
+        let table = unsafe {
+            // SAFETY: The executive resource serializes table traversal.
+            &*self.table.get()
+        };
+        let mut links = DriverVec::new();
+        for fcb in table.iter() {
+            let state = unsafe {
+                // SAFETY: The table owns this FCB and the resource remains held for observation.
+                &*fcb.open_state.get()
+            };
+            let node = fcb.node();
+            state.locations.report_active_link_parents(|parent| {
+                links.try_push(OpenNamespaceLink { node, parent })
+            })?;
+        }
+        Ok(links)
     }
 
     /// Requires a currently open inode to permit ordinary namespace replacement.

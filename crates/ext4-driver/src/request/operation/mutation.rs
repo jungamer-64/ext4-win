@@ -342,6 +342,11 @@ enum OplockResume {
         /// Mutation reservations acquired before any corresponding FsRtl call.
         pending: PendingNamespaceOplocks,
     },
+    /// A descendant check of a directory rename completed and the remaining checks must advance.
+    ContinueDescendantOplocks {
+        /// Descendant reservations acquired before any corresponding FsRtl call.
+        pending: PendingDescendantOplocks,
+    },
 }
 
 /// Parent-directory mutation authority retained across cleanup deletion re-resolution.
@@ -423,6 +428,62 @@ impl NamespaceOplockAuthority {
     /// Reports whether this authority covers the exact current-epoch preflight plan.
     fn authorizes(&self, plan: NamespaceOplockPlan) -> bool {
         self.plan == plan
+    }
+}
+
+/// Oplock checks for inodes opened below a directory being renamed, not all complete yet.
+#[derive(Debug)]
+struct PendingDescendantOplocks {
+    /// Descendant inodes observed before the first break.
+    nodes: crate::memory::DriverVec<ext4_core::NodeId>,
+    /// Grant exclusions for the leading `nodes`, each acquired before its check.
+    reservations: crate::memory::DriverVec<crate::state::OplockMutationLease>,
+}
+
+/// Descendant grant exclusions retained until the directory rename publishes or fails.
+///
+/// Holding them keeps a broken handle-caching or batch oplock from being granted again while the
+/// rename re-resolves, so a remaining handle is a final denial rather than a retry.
+#[derive(Debug)]
+struct DescendantOplockAuthority {
+    /// Grant exclusion for every checked descendant.
+    _reservations: crate::memory::DriverVec<crate::state::OplockMutationLease>,
+}
+
+impl PendingDescendantOplocks {
+    /// Starts checks for the observed descendants.
+    /// # Errors
+    /// Returns allocation failure for the reservation storage.
+    fn new(nodes: crate::memory::DriverVec<ext4_core::NodeId>) -> DriverResult<Self> {
+        let reservations = crate::memory::DriverVec::try_with_capacity(nodes.len())?;
+        Ok(Self {
+            nodes,
+            reservations,
+        })
+    }
+
+    /// First descendant that has no reservation yet.
+    fn next_node(&self) -> Option<ext4_core::NodeId> {
+        self.nodes.as_slice().get(self.reservations.len()).copied()
+    }
+
+    /// Records the reservation for the node returned by `next_node`.
+    /// # Errors
+    /// Returns an invariant violation when every node is already reserved.
+    fn reserve(&mut self, reservation: crate::state::OplockMutationLease) -> DriverResult<()> {
+        if self.reservations.len() >= self.nodes.len() {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        self.reservations
+            .try_push_owned(reservation)
+            .map_err(|failure| failure.into_parts().0)
+    }
+
+    /// Converts fully checked reservations into retained authority.
+    fn authorize(self) -> DescendantOplockAuthority {
+        DescendantOplockAuthority {
+            _reservations: self.reservations,
+        }
     }
 }
 
@@ -690,6 +751,8 @@ pub(super) struct MutationRequestOperation {
     cleanup_parent_oplock: crate::memory::DriverVec<CleanupParentOplockAuthority>,
     /// Parent-directory authority retained for create or set-information namespace mutation.
     namespace_oplocks: Option<NamespaceOplockAuthority>,
+    /// Descendant grant exclusions retained for a directory rename after its breaks.
+    descendant_oplocks: Option<DescendantOplockAuthority>,
     /// Checked parent exclusions for actual metadata changes, retained through publication.
     metadata_oplocks: crate::memory::DriverVec<crate::state::OplockMutationLease>,
     /// Fully allocated disposition state retained while its native preflight runs.
@@ -945,6 +1008,7 @@ impl MutationRequestOperation {
                     cleanup_deletion: None,
                     cleanup_parent_oplock: crate::memory::DriverVec::new(),
                     namespace_oplocks: None,
+                    descendant_oplocks: None,
                     metadata_oplocks: crate::memory::DriverVec::new(),
                     disposition_deletion: None,
                     pending_existing_create: None,
@@ -1654,6 +1718,19 @@ impl MutationRequestOperation {
                     );
                 }
                 self.continue_namespace_oplocks(owned, pending, access)
+            }
+            OplockResume::ContinueDescendantOplocks { pending } => {
+                if let Some(error) = oplock_error {
+                    return MutationStep::Transition(self.complete_error(owned, error));
+                }
+                if self.request.kind() != MutationRequestKind::SetInformation
+                    || self.descendant_oplocks.is_some()
+                {
+                    return MutationStep::Transition(
+                        self.complete_error(owned, DriverError::InternalInvariantViolation),
+                    );
+                }
+                self.continue_descendant_oplocks(owned, pending, access)
             }
         }
     }

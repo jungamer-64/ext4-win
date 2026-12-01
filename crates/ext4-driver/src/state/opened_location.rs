@@ -14,6 +14,7 @@ use core::{
     cell::{Cell, Ref, RefCell, RefMut},
     ptr::NonNull,
 };
+use ext4_core::DirectoryNodeId;
 
 /// One inode's selected links, allocated on its first namespace handle.
 pub(super) struct OpenedLocations {
@@ -316,6 +317,29 @@ impl OpenedLocations {
         LinkLease::retain(table.try_acquire()?, index)?
             .prepare_rename(destination, None)
             .map(Some)
+    }
+    /// Reports the parent of each link that has an active handle and still occupies the namespace.
+    /// # Errors
+    /// Propagates the first failure returned by `report`.
+    pub(super) fn report_active_link_parents(
+        &self,
+        mut report: impl FnMut(DirectoryNodeId) -> DriverResult<()>,
+    ) -> DriverResult<()> {
+        let Some(table) = &self.table else {
+            return Ok(());
+        };
+        for slot in borrow(table.get()).slots.iter().flatten() {
+            let LinkIdentity::Link(link) = &slot.identity else {
+                continue;
+            };
+            if link.active_handles == 0 || matches!(link.deletion, LinkDeletion::Deleted) {
+                continue;
+            }
+            if let OpenedLocation::DirectoryEntry { parent, .. } = &link.location {
+                report(*parent)?;
+            }
+        }
+        Ok(())
     }
     /// # Errors
     /// Rejects only the selected link; node-only checks apply to uniquely linked directories.

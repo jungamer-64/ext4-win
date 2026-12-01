@@ -80,7 +80,7 @@ use file_control_block::NativeFileByteRange;
 pub(crate) use file_control_block::*;
 pub(crate) use file_control_block_ledger::{
     CompletedStreamCacheDrain, CompletedVolumeLockStreamDrain, ExistingNodeOpenPolicy,
-    ExistingStreamResidency, FileObjectCacheLease, NewFileControlBlockAdmission,
+    ExistingStreamResidency, FileObjectCacheLease, NewFileControlBlockAdmission, OpenNamespaceLink,
     OplockMutationLease, OplockStreamLease, PagingFileSetupLease, PagingStreamLease,
     PreparedStreamCacheDrain, PreparedStreamDeletion, PreparedStreamPublication,
     PreparedStreamRelocation, PreparedStreamSizeChange, PreparedStreamSizeChanges,

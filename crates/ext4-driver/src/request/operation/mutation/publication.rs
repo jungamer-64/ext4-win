@@ -361,6 +361,7 @@ impl PreparedPublication for MutationRequestOperation {
                 drop(self.create_oplock.take());
                 while self.cleanup_parent_oplock.pop().is_some() {}
                 drop(self.namespace_oplocks.take());
+                drop(self.descendant_oplocks.take());
                 while self.metadata_oplocks.pop().is_some() {}
                 if let PreparedMutationRequest::Verity(preparation) = &mut self.request {
                     drop(core::mem::replace(
