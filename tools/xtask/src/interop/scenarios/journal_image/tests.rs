@@ -1,10 +1,11 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use super::*;
 
 /// Known debugfs descriptor residue is canonicalized without relaxing production parsing.
-///
-/// # Panics
-///
-/// Panics if UUID placement, unused high-word cleanup, or checksum refresh regresses.
 #[test]
 fn debugfs_descriptor_normalizer_accepts_only_recognized_residue() {
     let result = (|| -> TaskResult<()> {
@@ -49,10 +50,6 @@ fn debugfs_descriptor_normalizer_accepts_only_recognized_residue() {
     );
 }
 /// Fixture commit timestamps are canonicalized only after their source checksum validates.
-///
-/// # Panics
-///
-/// Panics if deterministic timestamp encoding or commit checksum refresh regresses.
 #[test]
 fn debugfs_commit_normalizer_rechecks_and_refreshes_checksum() {
     let result = (|| -> TaskResult<()> {

@@ -1,5 +1,18 @@
 //! Process-boundary contracts: explicit paths, JSON evidence and nonzero checksum outcomes.
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
+
 extern crate alloc;
 use core::error::Error;
 use serde_json::{Value, json};
@@ -26,15 +39,7 @@ fn put(bytes: &mut [u8], offset: usize, data: &[u8]) -> io::Result<()> {
 }
 
 /// Checksum success and mismatch remain distinguishable after crossing the executable boundary.
-/// # Errors
-/// Returns fixture I/O, process, JSON or generated-directory cleanup failures.
-/// # Panics
-/// Panics if exit codes or emitted JSON lose the requested checksum result.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions intentionally fail executable contract tests after fallible setup"
-)]
 fn checksum_exit_contract() -> Result<(), Box<dyn Error>> {
     let instant = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let root = std::env::temp_dir().join(format!("ext4win-cli-{}-{instant}", std::process::id()));

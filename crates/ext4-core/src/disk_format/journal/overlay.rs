@@ -92,13 +92,15 @@ impl StorageReadOverlay for JournalOverlay<'_> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::*;
     use crate::disk::block::BlockAddress;
     use alloc::vec;
 
-    /// # Panics
-    /// Fails if exact and partial reads disagree, gaps are overwritten, or target domains mix.
     #[test]
     fn postimages_cover_only_their_physical_filesystem_bytes() {
         let result = (|| -> Result<()> {

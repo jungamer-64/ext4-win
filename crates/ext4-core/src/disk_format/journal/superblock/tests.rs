@@ -1,12 +1,22 @@
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
+
 use super::*;
 
 use crate::disk::block::BlockSize;
 use crate::disk::endian::{DiskOffset, put_be_u32};
 use crate::{Error, Result};
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn journal_superblock_checksum_starts_from_the_kernel_crc_state() {
     assert_eq!(
@@ -15,15 +25,7 @@ fn journal_superblock_checksum_starts_from_the_kernel_crc_state() {
     );
 }
 
-/// # Errors
-/// Returns a fixture-range, wire-field or journal parsing failure.
-/// # Panics
-/// Fails if checksum features do not control both validation and subsequent state encoding.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare Linux-generated v2/v3 superblocks and checksum-free wire profiles"
-)]
 fn journal_superblock_checksum_follows_the_feature_profile() -> Result<()> {
     let v2 = include_bytes!(
         "../../../../../../tools/xtask/fixtures/journal/external-1k-v2-32.journal.img"

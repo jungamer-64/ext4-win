@@ -723,6 +723,18 @@ impl ResolvedNode {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
@@ -827,14 +839,6 @@ mod tests {
         }
     }
 
-    /// # Errors
-    /// Returns an error if the encoded fixture ID cannot be decoded.
-    /// # Panics
-    /// Fails if parent selection attempts a file-ID lookup or changes its rejection status.
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions verify lookup ordering while fixture decoding uses its normal error path"
-    )]
     #[test]
     fn file_reference_rejects_parent_selection_before_inode_lookup() -> DriverResult<()> {
         let reference = CreateFileReference::decode(&[12, 0, 0, 0, 7, 0, 0, 0])?;
@@ -865,9 +869,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn create_file_reference_decodes_inode_and_generation() {
         let reference = 0x0000_0007_0000_0003_u64;
@@ -887,9 +888,6 @@ mod tests {
         assert_eq!(decoded.map(WindowsFileId::to_file_id_128), Ok(file_id_128));
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn create_file_reference_rejects_invalid_or_unsupported_wire_forms() {
         let zero_inode = (u64::from(u32::MAX) + 1).to_le_bytes();
@@ -919,9 +917,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn file_reference_create_accepts_only_existing_opens() {
         assert_eq!(
@@ -938,9 +933,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when direct volume opens accept create/replace dispositions.
     #[test]
     fn volume_open_accepts_only_existing_open_disposition() {
         assert_eq!(validate_volume_open_create(CreateDisposition::Open), Ok(()));
@@ -958,9 +950,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn create_path_name_decodes_absolute_relative_and_empty_names() {
         let absolute_units = [
@@ -1050,9 +1039,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn create_path_name_rejects_empty_inner_components() {
         let units = [
@@ -1067,10 +1053,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when each parsed component does not retain exactly the suffix following that
-    /// component in the original create name.
     #[test]
     fn create_path_components_retain_component_specific_unparsed_suffixes() {
         let units = [
@@ -1108,10 +1090,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when intermediate and final reparse encounters do not follow Windows create
-    /// semantics.
     #[test]
     fn reparse_encounters_redirect_intermediate_and_respect_final_open_mode() {
         for mode in [
@@ -1139,9 +1117,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn create_path_anchor_accepts_opened_relative_directory() {
         let vcb = NonNull::<VolumeControlBlock>::dangling();
@@ -1161,9 +1136,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     #[expect(
         unsafe_code,

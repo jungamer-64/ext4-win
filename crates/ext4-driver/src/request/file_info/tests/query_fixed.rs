@@ -1,9 +1,12 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use crate::kernel::status::DriverError;
 use crate::request::file_info::test_support::*;
 use alloc::vec;
 
-/// # Panics
-/// Panics if stream enumeration publishes a partial record or invents a directory data stream.
 #[test]
 fn unnamed_stream_information_has_exact_windows_record_and_preserves_short_output() {
     let sizes = crate::kernel::stream::StreamSizes::EMPTY;
@@ -36,9 +39,6 @@ fn unnamed_stream_information_has_exact_windows_record_and_preserves_short_outpu
     );
 }
 
-/// # Panics
-///
-/// Panics if EA information changes its Windows layout or overwrites bytes past the record.
 #[test]
 fn ea_information_reports_charge_and_rejects_short_output_before_writing() {
     let mut output = [0xA5_u8; 8];
@@ -53,9 +53,6 @@ fn ea_information_reports_charge_and_rejects_short_output_before_writing() {
     assert_eq!(short, [0xA5; 3]);
 }
 
-/// # Panics
-///
-/// Panics when a fixed information packer exposes stale padding bytes.
 #[test]
 fn fixed_query_information_packers_clear_every_padding_byte() {
     let stream_sizes = crate::kernel::stream::StreamSizes::EMPTY;
@@ -207,10 +204,6 @@ fn fixed_query_information_packers_clear_every_padding_byte() {
     );
 }
 
-/// # Panics
-///
-/// Panics if only a marked directory stops reporting the case-sensitive flag, or a short buffer
-/// receives a partial record.
 #[test]
 fn case_sensitive_information_reports_only_marked_directories() {
     use crate::metadata::DirectoryNameComparison;
@@ -238,10 +231,6 @@ fn case_sensitive_information_reports_only_marked_directories() {
     assert_eq!(short, [0xA5; 3]);
 }
 
-/// # Panics
-///
-/// Panics if `FILE_ID_INFORMATION` disagrees with the internal file reference or the volume
-/// serial, or a short buffer receives a partial record.
 #[test]
 fn id_information_reuses_the_internal_reference_and_volume_serial() {
     let metadata = test_metadata(super::FileMetadataKind::File);

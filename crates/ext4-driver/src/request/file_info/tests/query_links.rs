@@ -1,3 +1,8 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use super::*;
 use crate::request::file_info::test_support::*;
 use alloc::vec;
@@ -14,9 +19,6 @@ fn windows_hard_links(entries: &[(u64, &[u16])]) -> Option<super::WindowsHardLin
     Some(super::WindowsHardLinks { entries: projected })
 }
 
-/// # Panics
-///
-/// Panics when a short standard-link output buffer is accepted or mutated.
 #[test]
 fn standard_link_information_rejects_short_output() {
     let metadata = test_metadata(super::FileMetadataKind::File);
@@ -40,10 +42,6 @@ fn standard_link_information_rejects_short_output() {
     assert!(output.iter().all(|byte| *byte == 0xA5));
 }
 
-/// # Panics
-///
-/// Panics when FILE_LINKS_INFORMATION loses its header, alignment, parent ids, character
-/// counts, names, or exact completion length.
 #[test]
 fn hard_link_information_packs_complete_aligned_entries() {
     let links = windows_hard_links(&[(7, &[u16::from(b'a')]), (11, &[u16::from(b'b'), 0x00E9])]);
@@ -118,10 +116,6 @@ fn hard_link_information_packs_complete_aligned_entries() {
     );
 }
 
-/// # Panics
-///
-/// Panics when short hard-link output fails to report BytesNeeded, emits a partial record, or
-/// returns the wrong overflow information length.
 #[test]
 fn hard_link_information_returns_only_complete_entries_on_overflow() {
     let links = windows_hard_links(&[(7, &[u16::from(b'a')]), (11, &[u16::from(b'b'), 0x00E9])]);
@@ -185,9 +179,6 @@ fn hard_link_information_returns_only_complete_entries_on_overflow() {
     assert!(truncated.iter().all(|byte| *byte == 0xA5));
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn reparse_metadata_controls_attribute_tag_and_file_attributes() {
     assert_eq!(super::reparse_tag(super::FileMetadataReparsePoint::None), 0);

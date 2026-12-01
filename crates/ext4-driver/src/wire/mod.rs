@@ -279,13 +279,14 @@ impl<'a> LittleEndianOutput<'a> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::{LittleEndianInput, LittleEndianOutput, WireByteLen, WireOffset, WireRange};
     use crate::kernel::status::DriverError;
 
-    /// # Panics
-    ///
-    /// Panics when the checked range contract disagrees with the generated payload boundary.
     #[test]
     fn generated_wire_ranges_match_payload_boundaries() {
         let payload = [0_u8; 32];
@@ -310,9 +311,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when a scalar wire value cannot round-trip at an aligned or unaligned byte offset.
     #[test]
     fn generated_scalar_fields_are_alignment_independent() {
         for offset in 0..=8 {
@@ -336,9 +334,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn wire_range_rejects_overflowing_end() {
         assert_eq!(
@@ -347,9 +342,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn wire_range_rejects_end_before_start() {
         assert_eq!(
@@ -358,9 +350,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn wire_range_rejects_short_buffers() {
         let range = WireRange::new(WireOffset::new(2), WireByteLen::new(4));

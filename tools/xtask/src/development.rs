@@ -693,13 +693,15 @@ fn require_nonempty_corpus(corpus: &Path, target: &str) -> TaskResult<()> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::{
         fuzz_limits, parse_fuzz_targets, require_cargo_fuzz_version, require_fuzz_seed_length,
     };
 
-    /// # Panics
-    /// Fails if a successful Cargo invocation can hide an empty or missing elevated suite.
     #[test]
     fn elevated_test_gate_requires_observed_tests() {
         use super::require_elevated_test_completion;
@@ -713,8 +715,6 @@ mod tests {
     }
 
     /// Corpus admission and harness rejection use the same encoded-input byte limit.
-    /// # Panics
-    /// Fails if an empty or oversized seed can be silently discarded by the harness.
     #[test]
     fn fuzz_seed_length_uses_the_harness_budget() {
         assert!(require_fuzz_seed_length(0).is_err());
@@ -723,10 +723,6 @@ mod tests {
     }
 
     /// Version reports match only the exact pinned cargo-fuzz executable identity.
-    ///
-    /// # Panics
-    ///
-    /// Panics if whitespace normalization changes the identity or another version is accepted.
     #[test]
     fn cargo_fuzz_version_requires_exact_identity() {
         assert!(require_cargo_fuzz_version("cargo-fuzz 0.13.2\n", "0.13.2").is_ok());
@@ -735,10 +731,6 @@ mod tests {
     }
 
     /// Target discovery is deterministic and rejects names that could escape a corpus directory.
-    ///
-    /// # Panics
-    ///
-    /// Panics if sorting, duplicate rejection, or path-component validation regresses.
     #[test]
     fn fuzz_targets_are_unique_safe_path_components() {
         assert_eq!(

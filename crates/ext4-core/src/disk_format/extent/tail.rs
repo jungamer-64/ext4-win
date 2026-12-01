@@ -80,6 +80,18 @@ fn load_child(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod cursor_tests {
     use super::*;
     use crate::disk::block::DeviceLength;
@@ -88,15 +100,7 @@ mod cursor_tests {
         StorageTranscript,
     };
 
-    /// # Errors
-    /// Returns fixture encoding or traversal failures.
-    /// # Panics
-    /// Fails if an inode-resident leaf requests external I/O or loses entry validation.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture errors propagate while assertions verify extent semantics"
-    )]
     fn inode_resident_allocation_walk_checks_entries_without_external_reads() -> Result<()> {
         let mut root = [0_u8; 60];
         for (offset, value) in [(0, 0xf30a), (2, 2), (4, 4), (16, 3), (28, 0x8002)] {
@@ -182,15 +186,7 @@ mod cursor_tests {
         ))
     }
 
-    /// # Errors
-    /// Returns fixture construction or traversal errors.
-    /// # Panics
-    /// Fails if suspension loses a child, repeats an item, or loses cross-leaf ordering.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "test assertions report contract failures while fixture setup propagates errors"
-    )]
     fn allocation_walk_resumes_each_child_once_and_checks_cross_leaf_order() -> Result<()> {
         for second_logical in [8, 2] {
             let mut cursor = two_leaf_cursor()?;
@@ -236,15 +232,7 @@ mod cursor_tests {
         }
         Ok(())
     }
-    /// # Errors
-    /// Returns malformed fixture, mapping, or lower-completion failures.
-    /// # Panics
-    /// Fails if mapping reads an unrelated leaf, loses a gap, or accepts a child outside its parent.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixture construction is separate from mapping assertions"
-    )]
     fn mapping_retains_selected_path_across_suspension_and_gaps() -> Result<()> {
         for second_start in [8, 7] {
             let allocation = two_leaf_cursor()?;
@@ -542,18 +530,22 @@ fn remove_last_entry(node: &mut PathNode) -> Result<()> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Returns fixture decoding or traversal failures.
-    /// # Panics
-    /// Panics if sparse boundaries or unwritten physical locations are discarded by traversal.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture decoding propagates errors while assertions verify physical and sparse allocation semantics"
-    )]
     fn allocation_runs_preserve_unwritten_addresses_and_skip_sparse_blocks() -> Result<()> {
         // Independent on-disk root: initialized [0,2) at 100, unwritten [4,6) at 200.
         let root = [
@@ -625,8 +617,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    /// Panics if right-edge pruning reads an unrelated leaf, loses retained data, or leaks a node.
     #[test]
     fn prune_right_edge_retains_left_subtree_and_collapses_empty_ancestors() {
         let result = (|| -> Result<()> {
@@ -943,6 +933,18 @@ impl ExtentMappingCursor {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod mapping_tests {
     use super::*;
 
@@ -965,15 +967,7 @@ mod mapping_tests {
     }
 
     /// Only the selected route is needed; resident descendants serve adjacent coordinates.
-    /// # Errors
-    /// Returns fixture encoding or mapping failures.
-    /// # Panics
-    /// Panics when routing or transfer counts violate the requested-path contract.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture setup is fallible; assertions independently observe selected-route behavior"
-    )]
     fn selected_route_preserves_parent_interval_and_reuses_its_leaf() -> Result<()> {
         let mut root = [0_u8; 60];
         put_le_u16(&mut root, disk_offset(0), 0xf30a)?;

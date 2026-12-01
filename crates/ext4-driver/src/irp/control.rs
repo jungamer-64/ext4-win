@@ -677,11 +677,13 @@ impl DirectoryInformationClass {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod mdl_tests {
     use super::*;
 
-    /// # Panics
-    /// Fails if independent WDK control-code values select another operation or transfer method.
     #[test]
     fn standard_cluster_and_health_codes_match_the_windows_abi() {
         for (code, expected) in [
@@ -699,9 +701,6 @@ mod mdl_tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics if DPC changes the protocol or completion is decoded as page acquisition.
     #[test]
     fn windows_minor_bits_select_acquisition_and_consuming_completion() {
         assert_eq!(MdlAction::decode(0, false), Ok(None));

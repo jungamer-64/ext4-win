@@ -2004,20 +2004,24 @@ fn checked_u16(value: usize) -> Result<u16> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use alloc::vec;
 
     use super::*;
 
-    /// # Errors
-    /// Returns fixture construction, allocation or index/leaf validation failure.
-    /// # Panics
-    /// Fails if a keyed root hashes ciphertext or accepts an incompatible owning directory.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "format identifiers and stored hashes are independent of encryption-key availability"
-    )]
     fn keyed_index_profile_uses_stored_plaintext_hashes() -> Result<()> {
         let checksum = DirectoryChecksum::None;
         let seed = DirectoryHashSeed::from_words([0; 4]);
@@ -2095,15 +2099,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture allocation or record operation failure.
-    /// # Panics
-    /// Fails if aligned trailer words or complete stored name/hash relations are changed.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "literal on-disk vectors independently observe trailer offsets and mutation preservation"
-    )]
     fn encrypted_casefold_records_preserve_keyed_hashes() -> Result<()> {
         let encoding = DirectoryEntryEncoding::EncryptedCasefold;
         let mut bytes = memory::repeated_vec(0, 128)?;
@@ -2200,15 +2196,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture encoding or allocation failure.
-    /// # Panics
-    /// Fails if a name-only bound admits a trailer outside the same record or checksums omit it.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "malformed independent vectors exercise record-local trailer bounds and checksum coverage"
-    )]
     fn encrypted_casefold_trailers_require_complete_record_bounds() -> Result<()> {
         let encoding = DirectoryEntryEncoding::EncryptedCasefold;
         for (name_len, rec_len, major) in [
@@ -2245,15 +2233,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture allocation, parsing or mutation failure.
-    /// # Panics
-    /// Fails if independent full-block wire markers lose their byte-length meaning.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare independently encoded disk fields with directory behavior"
-    )]
     fn full_block_dirents_support_64k_read_and_mutation() -> Result<()> {
         for marker in [0_u16, u16::MAX] {
             let mut bytes = memory::repeated_vec(0, 65_536)?;
@@ -2350,9 +2330,6 @@ mod tests {
         result.ok()
     }
 
-    /// # Panics
-    ///
-    /// Panics when canonical HTree root fields stop being enforced.
     #[test]
     fn htree_root_rejects_reserved_depth_capacity_and_special_entry_corruption() {
         let seed = DirectoryHashSeed::from_words([1, 2, 3, 4]);
@@ -2482,9 +2459,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when index checksums stop covering used routing bytes.
     #[test]
     fn htree_root_checksum_rejects_routing_corruption() {
         let Some(directory_inode) = test_value(inode(11)) else {
@@ -2536,10 +2510,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when the semantically unused index-tail word is rejected or omitted from checksum
-    /// coverage.
     #[test]
     fn htree_tail_reserved_word_is_unused_but_checksum_covered() {
         let Some(directory_inode) = test_value(inode(11)) else {
@@ -2619,9 +2589,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when median split ordering or capacity semantics drift.
     #[test]
     fn index_insert_splits_at_entry_median_and_rejects_disordered_routes() {
         let Some(first) = test_value(DxEntry::new(0, 1)) else {
@@ -2670,9 +2637,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when a child table's zero sentinel stops inheriting its parent route boundary.
     #[test]
     fn index_first_route_inherits_the_effective_parent_boundary() {
         let Some(parent_first) = test_value(DxEntry::new(0, 10)) else {
@@ -2702,9 +2666,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when collision-continuation boundaries stop controlling leaf admission.
     #[test]
     fn leaf_hash_range_admits_upper_equality_only_for_continuations() {
         let hash = DirectoryHashScheme::from_metadata(

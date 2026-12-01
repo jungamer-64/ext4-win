@@ -900,18 +900,22 @@ impl Collision {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Returns name, record or allocation failures during fixture construction.
-    /// # Panics
-    /// Fails if multiple bounded passes reorder, repeat, or omit colliding names.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "the test uses Result for fallible fixture construction and assertions for semantic comparisons"
-    )]
     fn collision_selection_preserves_minor_hash_and_name_across_pages() -> Result<()> {
         let mut after = None;
         let mut actual = Vec::new();
@@ -972,15 +976,7 @@ mod tests {
         assert_eq!(actual, expected);
         Ok(())
     }
-    /// # Errors
-    /// Returns fixture construction or collision traversal errors.
-    /// # Panics
-    /// Fails if collision leaves, repeated selection passes, or the following suffix lose ordering.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixtures use Result; assertions compare independently ordered names"
-    )]
     fn cross_leaf_collision_walk_emits_all_pages_then_suffix() -> Result<()> {
         use crate::disk_format::superblock::{
             DirectoryHashSeed, DirectoryHashSignedness, DirectoryHashVersion,

@@ -1,4 +1,9 @@
 //! Independent record vectors and effect-level ownership protocol tests.
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use super::*;
 use crate::disk::block::{BlockAddress, BlockSize};
 use crate::disk::endian::{DiskOffset, put_fixed, put_le_u16, put_le_u32};
@@ -128,8 +133,6 @@ impl Device {
     }
 }
 
-/// # Panics
-/// Fails when a format vector, checksum domain or full-block preservation contract differs.
 #[test]
 fn independent_record_vector_and_checksum_domain() {
     let result = (|| -> Result<()> {
@@ -164,8 +167,6 @@ fn independent_record_vector_and_checksum_domain() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if ownership is granted before delayed readback and a fresh durable update.
 #[test]
 fn acquire_renew_release_preserve_physical_block_and_durability() {
     let result = (|| -> Result<()> {
@@ -213,8 +214,6 @@ fn acquire_renew_release_preserve_physical_block_and_durability() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if a reader changes storage or accepts an independently changing owner.
 #[test]
 fn readonly_observation_is_write_free_and_rejects_active_owners() {
     let result = (|| -> Result<()> {
@@ -253,8 +252,6 @@ fn readonly_observation_is_write_free_and_rejects_active_owners() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if lost or expired ownership can perform another update or clean release.
 #[test]
 fn revocation_and_latency_consume_authority() {
     let result = (|| -> Result<()> {
@@ -302,8 +299,6 @@ fn revocation_and_latency_consume_authority() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if a failed or short ownership write is interpreted as zero effect or a reusable lease.
 #[test]
 fn write_and_flush_failures_have_uncertain_effects() {
     let result = (|| -> Result<()> {
@@ -356,8 +351,6 @@ fn write_and_flush_failures_have_uncertain_effects() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if an early timer event admits peer observation or cancellation hides a durable claim.
 #[test]
 fn early_observation_and_cancel_preserve_effect_classification() {
     let result = (|| -> Result<()> {
@@ -408,8 +401,6 @@ fn early_observation_and_cancel_preserve_effect_classification() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if an extreme preference eliminates renewal slack or ignores the peer's advertised wait.
 #[test]
 fn interval_boundaries_retain_completion_slack() {
     let result = (|| -> Result<()> {
@@ -437,8 +428,6 @@ fn interval_boundaries_retain_completion_slack() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if a different owner with the same sequence can receive this mount's lease.
 #[test]
 fn delayed_claim_verification_compares_the_instance_identity() {
     let result = (|| -> Result<()> {
@@ -475,8 +464,6 @@ fn delayed_claim_verification_compares_the_instance_identity() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if a pending update suspends valid I/O, extends the old window, or revives expired authority.
 #[test]
 fn pending_renewal_retains_only_continuous_acknowledged_authority() {
     let result = (|| -> Result<()> {
@@ -523,8 +510,6 @@ fn pending_renewal_retains_only_continuous_acknowledged_authority() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if equal entropy permits exchanging durable proofs between independent mount sessions.
 #[test]
 fn renewal_proofs_are_bound_to_their_originating_session() {
     let result = (|| -> Result<()> {
@@ -552,8 +537,6 @@ fn renewal_proofs_are_bound_to_their_originating_session() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if equal-format foreign filesystem completion can retire another live mount's owner.
 #[test]
 fn release_consumes_only_its_own_completed_filesystem_scope() {
     let result = (|| -> Result<()> {
@@ -585,8 +568,6 @@ fn release_consumes_only_its_own_completed_filesystem_scope() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if a late ownership-write completion emits another effect after its admitted window ends.
 #[test]
 fn delayed_record_write_cannot_submit_a_post_expiry_flush() {
     let result = (|| -> Result<()> {
@@ -631,8 +612,6 @@ fn delayed_record_write_cannot_submit_a_post_expiry_flush() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if a late successful flush either restores authority or loses its acknowledged durability.
 #[test]
 fn late_flush_retains_durable_effect_without_restoring_ownership() {
     let result = (|| -> Result<()> {
@@ -682,8 +661,6 @@ fn late_flush_retains_durable_effect_without_restoring_ownership() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if a stale initial observation admits a claim or a claim resets its source deadline.
 #[test]
 fn acquisition_effects_retain_their_observation_freshness() {
     let result = (|| -> Result<()> {

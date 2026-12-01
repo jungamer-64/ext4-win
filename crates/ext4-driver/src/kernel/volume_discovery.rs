@@ -32,11 +32,13 @@ fn admits_automatic_publication(kind: &wdk_sys::GUID, attributes: u64) -> bool {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::*;
 
-    /// # Panics
-    /// Panics if GPT identity is confused with disk byte order or a different partition type.
     #[test]
     fn linux_data_is_not_basic_data_or_a_byte_swapped_guid() {
         assert!(admits_automatic_publication(&LINUX_FILESYSTEM_DATA, 0));
@@ -54,8 +56,6 @@ mod tests {
         assert!(!admits_automatic_publication(&swapped, 0));
     }
 
-    /// # Panics
-    /// Panics if automatic publication overrides an explicit on-disk restriction.
     #[test]
     fn explicit_partition_policy_is_preserved() {
         for attribute in [2, 1_u64 << 60, 1_u64 << 61, 1_u64 << 62, 1_u64 << 63] {

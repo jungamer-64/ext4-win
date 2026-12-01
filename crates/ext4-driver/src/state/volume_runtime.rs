@@ -979,12 +979,13 @@ impl PendingCheckpoint {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::VolumeFailureState;
 
-    /// # Panics
-    ///
-    /// Panics when failure-state transitions weaken an already stronger failure.
     #[test]
     fn volume_failure_transitions_are_monotonic() {
         for failure in [

@@ -1060,6 +1060,10 @@ fn align_to_four(value: usize) -> DriverResult<usize> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     /// Decodes independently prepared records without claiming kernel format admission.
     /// # Errors
@@ -1070,9 +1074,6 @@ mod tests {
         FullEaList { bytes: input }.decode()
     }
 
-    /// # Panics
-    ///
-    /// Panics if EA accounting includes wire offsets or query record alignment.
     #[test]
     fn ea_information_charges_one_header_and_packed_attribute_payloads() {
         let result = (|| -> Result<(), DriverError> {
@@ -1199,9 +1200,6 @@ mod tests {
         entries
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn full_ea_records_round_trip() {
         let alpha = WindowsEaName::new(b"alpha");
@@ -1235,9 +1233,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn enumeration_cursor_selects_zero_based_continuation() {
         assert_eq!(
@@ -1268,9 +1263,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn enumeration_cursor_rejects_non_entry_indexes() {
         assert_eq!(
@@ -1291,9 +1283,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when a variable EA buffer does not emit the largest complete prefix.
     #[test]
     fn fitting_prefix_stops_before_the_first_incomplete_record() {
         let entries = sample_ea_records();
@@ -1307,9 +1296,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn create_ea_empty_length_does_not_require_system_buffer() {
         let mut file_object = wdk_sys::FILE_OBJECT::default();
@@ -1340,9 +1326,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn get_ea_records_parse_names() {
         let mut input = vec![0; 32];
@@ -1372,9 +1355,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn invalid_ea_names_are_rejected() {
         for byte in (0..0x20).chain(b"\\/:*?\"<>|,+=[];".iter().copied()) {
@@ -1392,9 +1372,6 @@ mod tests {
         assert!(WindowsEaName::new(b"ext4win.eas").is_ok());
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn invalid_ea_flags_are_rejected() {
         let mut input = vec![0; 16];
@@ -1412,9 +1389,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn ea_value_rejects_lengths_outside_windows_wire_field() {
         let Some(length) = usize::from(u16::MAX).checked_add(1) else {
@@ -1429,11 +1403,13 @@ mod tests {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod contracts {
     use super::*;
 
-    /// # Panics
-    /// Fails when the Windows EA contract or its fixed fixture cannot be established.
     #[test]
     fn named_query_matches_windows_case_missing_and_duplicate_results() {
         let result = (|| -> DriverResult<()> {
@@ -1471,8 +1447,6 @@ mod contracts {
         assert_eq!(result, Ok(()));
     }
 
-    /// # Panics
-    /// Fails when the Windows EA contract or its fixed fixture cannot be established.
     #[test]
     fn canonical_name_updates_and_deletes_one_attribute() {
         let result = (|| -> DriverResult<()> {
@@ -1494,8 +1468,6 @@ mod contracts {
         assert_eq!(result, Ok(()));
     }
 
-    /// # Panics
-    /// Fails when the Windows EA contract or its fixed fixture cannot be established.
     #[test]
     fn full_length_names_and_required_flags_survive_atomic_storage() {
         let result = (|| -> DriverResult<()> {
@@ -1517,8 +1489,6 @@ mod contracts {
         assert_eq!(result, Ok(()));
     }
 
-    /// # Panics
-    /// Fails if malformed persisted offsets, terminators or noncanonical names become admitted EAs.
     #[test]
     fn persisted_ea_set_requires_canonical_record_bytes() {
         let result = (|| -> DriverResult<()> {

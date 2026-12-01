@@ -268,18 +268,22 @@ impl CacheStorage {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Returns fixture allocation or geometry failures.
-    /// # Panics
-    /// Fails if an incomplete image registers, replacement crosses a way, or storage grows.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixture setup is separate from four-way replacement assertions"
-    )]
     fn fixed_four_way_replacement_requires_complete_images_and_never_grows() -> Result<()> {
         let mut storage = CacheStorage {
             block_size: BlockSize::from_superblock_log(0)?,

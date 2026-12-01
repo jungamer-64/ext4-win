@@ -2704,6 +2704,10 @@ fn display_path(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
 mod tests {
     use super::{
         ACTIVE_CANCEL_CALLBACK, ARTIFACT_ID_MARKER, AnalysisReport, ArtifactIdentity,
@@ -2958,10 +2962,6 @@ mod tests {
     }
 
     /// The build identity must be unique, hexadecimal, and non-sentinel in every artifact.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a valid marker is rejected or invalid identities are accepted.
     #[test]
     fn artifact_identity_is_fail_closed() -> Result<(), GateError> {
         let valid = format!("{ARTIFACT_ID_MARKER}0123456789abcdef0123456789ABCDEF");
@@ -2988,10 +2988,6 @@ mod tests {
     }
 
     /// Map timestamp, image base, `DriverEntry`, and marker address must identify the signed PE.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a matching pair is rejected or a mismatched entry point is accepted.
     #[test]
     fn link_map_is_bound_to_signed_pe() -> Result<(), GateError> {
         let image_bytes = pe_fixture(true)?;
@@ -3054,10 +3050,6 @@ mod tests {
     }
 
     /// The final map must retain every production callback and protocol boundary.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if removing cancellation or discovery-closure authority is not detected.
     #[test]
     fn link_map_requires_production_roots() -> Result<(), GateError> {
         let map = link_map_fixture(
@@ -3076,10 +3068,6 @@ mod tests {
     }
 
     /// A native PE without an embedded Authenticode certificate table is not a production input.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the unsigned candidate is accepted.
     #[test]
     fn unsigned_pe_is_rejected() -> Result<(), GateError> {
         require(
@@ -3089,10 +3077,6 @@ mod tests {
     }
 
     /// Emitted operation execution cannot reenter itself directly, through another phase, or an alias.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a recursive fixture is accepted or its cycle cannot be reconstructed.
     #[test]
     fn operation_stack_rejects_recursive_execution() -> Result<(), GateError> {
         for (display, target, helpers) in [
@@ -3146,10 +3130,6 @@ mod tests {
     }
 
     /// Internal control-flow loops and recursive callees do not nest operation execution.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if iteration or independent library recursion is rejected.
     #[test]
     fn operation_stack_accepts_iteration_and_library_recursion() -> Result<(), GateError> {
         let module = IrModule::parse(
@@ -3169,8 +3149,6 @@ mod tests {
     }
 
     /// Acyclic phase nesting still retains both preparation frames.
-    /// # Errors
-    /// Returns malformed fixtures or failure to report the crossing between execution phases.
     #[test]
     fn preparation_returns_to_its_executor() -> Result<(), GateError> {
         for (dispatch, prepare) in [
@@ -3217,10 +3195,6 @@ mod tests {
     }
 
     /// Unreachable language-item sinks must not fail the production graph.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the fixture cannot be parsed or the invariant fails.
     #[test]
     fn unreachable_panic_is_allowed() -> Result<(), super::GateError> {
         let report = analyze_root_fixture(
@@ -3234,11 +3208,6 @@ mod tests {
     }
 
     /// A direct reachable panic reports the full root path.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the fixture cannot be parsed or the expected path is
-    /// absent.
     #[test]
     fn reachable_panic_reports_path() -> Result<(), super::GateError> {
         let report = analyze_root_fixture(
@@ -3258,10 +3227,6 @@ mod tests {
     }
 
     /// Release audits follow direct aliases all the way to forbidden execution.
-    ///
-    /// # Errors
-    ///
-    /// Returns malformed-fixture errors or a missed reachable trap.
     #[test]
     fn release_audits_follow_alias_chains() -> Result<(), GateError> {
         let mut fixture = release_contract_fixture(
@@ -3286,10 +3251,6 @@ mod tests {
     }
 
     /// Alias addresses participate in exported roots and typed indirect expansion.
-    ///
-    /// # Errors
-    ///
-    /// Returns malformed-fixture errors or a missed aliased callback.
     #[test]
     fn alias_addresses_reach_callbacks() -> Result<(), GateError> {
         for binding in ["internal", ""] {
@@ -3315,10 +3276,6 @@ mod tests {
     }
 
     /// An exported alias roots its internal body even without an in-module caller.
-    ///
-    /// # Errors
-    ///
-    /// Returns malformed-fixture errors or a missing exported root.
     #[test]
     fn exported_alias_roots_its_internal_function() -> Result<(), GateError> {
         let report = analyze_root_fixture(
@@ -3335,10 +3292,6 @@ mod tests {
     }
 
     /// Unresolved callable symbols and unsupported alias expressions cannot lose graph edges.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if unmodeled execution is accepted.
     #[test]
     fn callable_symbols_require_resolved_functions() -> Result<(), GateError> {
         for aliases in [
@@ -3371,11 +3324,6 @@ define void @DriverEntry() {
     }
 
     /// Function addresses stored by a root become callback edges.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the fixture cannot be parsed or the callback path is
-    /// not reported exactly once.
     #[test]
     fn address_store_roots_callback() -> Result<(), super::GateError> {
         let report = analyze_root_fixture(
@@ -3390,11 +3338,6 @@ define void @DriverEntry() {
     }
 
     /// Unknown indirect calls with no typed candidate fail closed.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the fixture cannot be parsed or unresolved execution
-    /// is not rejected.
     #[test]
     fn unresolved_indirect_call_fails_closed() -> Result<(), super::GateError> {
         let report = analyze_root_fixture(
@@ -3412,11 +3355,6 @@ define void @DriverEntry() {
     }
 
     /// Indirect calls expand to every address-taken compatible function.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the fixture cannot be parsed or the typed target is
-    /// not connected.
     #[test]
     fn indirect_call_reaches_typed_address_target() -> Result<(), super::GateError> {
         let report = analyze_root_fixture(
@@ -3434,10 +3372,6 @@ define void @DriverEntry() {
     }
 
     /// Callback-only roots fail closed when their indirect callee has no typed target.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if callback reachability ignores unresolved execution.
     #[test]
     fn callback_audit_rejects_unresolved_indirect_call() -> Result<(), super::GateError> {
         let module = IrModule::parse(&release_contract_fixture(
@@ -3456,10 +3390,6 @@ define void @DriverEntry() {
     }
 
     /// The durable-publication root fails closed when its indirect callee is unresolved.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if publication reachability ignores unresolved execution.
     #[test]
     fn durable_publication_audit_rejects_unresolved_indirect_call() -> Result<(), super::GateError>
     {
@@ -3479,11 +3409,6 @@ define void @DriverEntry() {
     }
 
     /// Only the enumerated fatal function may invoke the bugcheck import.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a fixture cannot be parsed or the bugcheck allowlist
-    /// admits the wrong caller.
     #[test]
     fn bugcheck_requires_enumerated_caller() -> Result<(), super::GateError> {
         let allowed = analyze_root_fixture(
@@ -3509,10 +3434,6 @@ define void @DriverEntry() {
     }
 
     /// Sink classification includes the explicit non-panic terminal classes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a required sink class is absent.
     #[test]
     fn terminal_sink_classes_are_explicit() -> Result<(), super::GateError> {
         require(
@@ -3530,11 +3451,6 @@ define void @DriverEntry() {
     }
 
     /// Only the first forbidden node on a selected path is reported.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the fixture cannot be parsed or nested terminal
-    /// machinery produces redundant paths.
     #[test]
     fn nested_sinks_report_frontier_only() -> Result<(), super::GateError> {
         let report = analyze_root_fixture(
@@ -3555,10 +3471,6 @@ define void @DriverEntry() {
 
     /// The release lower protocol accepts one paired registration/submission and only the private
     /// completion stop status.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the valid fixture is rejected or either protocol regression is missed.
     #[test]
     fn lower_release_protocol_is_artifact_checked() -> Result<(), super::GateError> {
         let valid =
@@ -3635,8 +3547,6 @@ define void @DriverEntry() {
     }
 
     /// Success may branch through accounting work, but cannot bypass or indefinitely defer submission.
-    /// # Errors
-    /// Returns an error if the control-flow audit accepts a broken handoff or rejects a complete one.
     #[test]
     fn lower_submission_audits_all_success_paths() -> Result<(), GateError> {
         for (flow, accepted) in [
@@ -3689,11 +3599,6 @@ define void @DriverEntry() {
     }
 
     /// Callback auditing must conservatively follow every resolved indirect target.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if an allocation reachable only through an indirect callback call is
-    /// omitted from the callback-specific report.
     #[test]
     fn callback_audit_follows_resolved_indirect_targets() -> Result<(), super::GateError> {
         let mut fixture = release_contract_fixture(
@@ -3720,11 +3625,6 @@ define void @DriverEntry() {
     }
 
     /// Both reactor timer callbacks are mandatory allocation-free, nonblocking release roots.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a timer is omitted from either artifact or its reachable work escapes
-    /// the callback audit.
     #[test]
     fn reactor_timer_callbacks_are_artifact_checked() -> Result<(), GateError> {
         let fixture =
@@ -3797,11 +3697,6 @@ define void @DriverEntry() {
     }
 
     /// Release audits must not disappear when an unrelated allocator import is absent.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the malformed lower protocol is accepted after removing the allocator
-    /// declaration that previously acted as a fail-open activation sentinel.
     #[test]
     fn release_contracts_do_not_depend_on_allocator_imports() -> Result<(), super::GateError> {
         let fixture =
@@ -3818,10 +3713,6 @@ define void @DriverEntry() {
     }
 
     /// Required callback and durable-publication roots are part of the release artifact contract.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if either missing root is silently accepted.
     #[test]
     fn release_contracts_require_specialized_roots() -> Result<(), super::GateError> {
         let fixture =
@@ -3849,10 +3740,6 @@ define void @DriverEntry() {
 
     /// Durable publication may move and release prepared values but cannot allocate or construct
     /// mutable CNG state.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if allocator reachability from durable publication is not rejected.
     #[test]
     fn durable_publication_rejects_allocator_reachability() -> Result<(), super::GateError> {
         let fixture = release_contract_fixture(

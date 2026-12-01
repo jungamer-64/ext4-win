@@ -33,16 +33,7 @@ fn select_at(fixture: &mut Fixture, cursor: TrimCursor) -> Result<TrimSelection>
     }
 }
 
-/// # Errors
-/// Propagates independent fixture, fragmented file allocation, truncate, scan or completion failure.
-/// # Panics
-/// Fails if range exhaustion skips free space, repeats an interval, or retains allocation exclusion
-/// after exact completion.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify bounded physical progress over independently fragmented allocation metadata"
-)]
 fn fragmented_free_space_resumes_after_range_budget_without_repeating_intervals() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let files = fixture.mutate(|pass| {
@@ -134,15 +125,7 @@ fn submit(fixture: &mut Fixture) -> Result<(TrimRequest, PendingTrim)> {
     }
 }
 
-/// # Errors
-/// Propagates fixture, reservation, ordinary metadata commit or completion mismatch failure.
-/// # Panics
-/// Fails if a live discard can erase an allocated block or stall unrelated in-place writes.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare independent bitmap ownership and physical completion boundaries"
-)]
 fn discard_reserves_free_clusters_until_exact_completion_and_allows_existing_data_writes()
 -> Result<()> {
     let mut fixture = Fixture::new()?;
@@ -204,15 +187,7 @@ fn discard_reserves_free_clusters_until_exact_completion_and_allows_existing_dat
     Ok(())
 }
 
-/// # Errors
-/// Propagates actual mutation staging, selection or completion failure.
-/// # Panics
-/// Fails if allocation chosen before discard admission reaches physical writes afterward.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe commit admission before any new home-write effect"
-)]
 fn already_resolved_allocation_rechecks_the_current_discard_reservation() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let ticket = fixture.coordinator.admit_mutation()?;
@@ -257,15 +232,7 @@ fn already_resolved_allocation_rechecks_the_current_discard_reservation() -> Res
     Ok(())
 }
 
-/// # Errors
-/// Propagates independent mount, reservation or retained completion mismatch failure.
-/// # Panics
-/// Fails if a foreign completion releases ranges, or revocation hides uncertain physical progress.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions exercise scoped completion ownership and uncertain effects"
-)]
 fn foreign_completion_retains_both_owners_and_revoked_completion_preserves_progress() -> Result<()>
 {
     let mut first = Fixture::new()?;

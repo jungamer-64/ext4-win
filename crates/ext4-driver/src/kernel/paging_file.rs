@@ -703,6 +703,18 @@ unsafe extern "system" fn ext4win_paging_retire_owner(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     use core::time::Duration;
@@ -731,15 +743,7 @@ mod tests {
         }
     }
 
-    /// # Errors
-    /// Returns fixture allocation, mapping or reservation failure.
-    /// # Panics
-    /// Fails if an owner retired during setup can publish or restore its revoked map.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixture setup precedes revocation assertions"
-    )]
     fn retired_initial_setup_cannot_publish_or_restore_reservation() -> DriverResult<()> {
         let mut device = wdk_sys::DEVICE_OBJECT::default();
         let mut file = wdk_sys::FILE_OBJECT::default();
@@ -763,15 +767,7 @@ mod tests {
         assert!(state.permits_mutation(PagingMutation::Delete));
         Ok(())
     }
-    /// # Errors
-    /// Returns fixture allocation or physical-domain validation failure.
-    /// # Panics
-    /// Fails if setup, extension, deletion or transfer bounds lose their physical ownership contract.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixture setup precedes lifecycle and known-coordinate assertions"
-    )]
     fn acknowledged_prefix_controls_transfers_extensions_and_mutation() -> DriverResult<()> {
         let mut device = wdk_sys::DEVICE_OBJECT::default();
         let mut file = wdk_sys::FILE_OBJECT::default();
@@ -861,15 +857,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture allocation, mapping or reservation failures before starting retirement.
-    /// # Panics
-    /// Fails if retirement skips an extension or returns before its forwarded completion.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible setup precedes joined-thread lifecycle assertions"
-    )]
     fn retirement_waits_for_setup_and_completion_while_other_handles_cannot_revoke()
     -> DriverResult<()> {
         let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -928,8 +916,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    /// Fails if physical map validation permits a signed overflow, empty prefix or unaligned address.
     #[test]
     fn physical_map_admission_bounds_native_arithmetic() {
         let mut device = wdk_sys::DEVICE_OBJECT::default();

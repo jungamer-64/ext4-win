@@ -198,18 +198,22 @@ impl StorageReadOverlay for RecoveryOverlay {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Returns bounded storage admission or range failures.
-    /// # Panics
-    /// Fails if overwrite order or independent device coordinates are lost.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare virtual reads against independently specified byte sequences"
-    )]
     fn overlapping_writes_keep_order_and_device_identity() -> Result<()> {
         let mut images = RecoveryOverlay::new(RecoveryMemoryLimit::DEFAULT);
         images.write(StorageTarget::Filesystem, ByteOffset::new(4), b"abcdef")?;

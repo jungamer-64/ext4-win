@@ -242,17 +242,21 @@ pub(crate) fn checked_output(outcome: CommandOutcome, description: &str) -> Task
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
-    /// # Errors
-    /// Returns native process, serialization or typed observation failures.
-    /// # Panics
-    /// Fails if empty, scalar or plural observations change meaning across the management boundary.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare real PowerShell output after fallible boundary execution"
-    )]
     fn management_observation_contract() -> TaskResult<()> {
         for (expression, expected) in [
             ("", Value::Null),
@@ -290,15 +294,7 @@ mod tests {
     }
 
     /// Native requester capture preserves both exit errors and uncertain timeout acceptance.
-    /// # Errors
-    /// Returns unexpected native process or pipe failures.
-    /// # Panics
-    /// Panics if a requester result loses its completion classification or diagnostics.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions intentionally fail process-supervision contracts after fallible execution"
-    )]
     fn requester_completion_contract() -> TaskResult<()> {
         let mut command = Command::new("cmd.exe");
         command

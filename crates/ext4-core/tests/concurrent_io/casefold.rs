@@ -2,15 +2,7 @@
 
 use super::*;
 
-/// # Errors
-/// Returns fixture preparation or independent inode-field encoding failure.
-/// # Panics
-/// Fails if a comparison flag is admitted without a directory and declared filesystem encoding.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "authenticated on-disk flag vectors must be rejected before mounted authority is published"
-)]
 fn comparison_flags_require_a_declared_directory_encoding() -> Result<()> {
     let mut missing_encoding = Fixture::new()?;
     let node = NodeId::Directory(DirectoryNodeId::ROOT);
@@ -41,15 +33,7 @@ fn comparison_flags_require_a_declared_directory_encoding() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Propagates mount, namespace transition, journal, remount or directory read failure.
-/// # Panics
-/// Fails if aliases change identity, duplicate names are admitted, or stored spelling is lost.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe namespace identities, stored spellings and transition failures"
-)]
 fn casefold_namespace_mutations_preserve_spelling_and_inheritance() -> Result<()> {
     for features in [0, 0x8000] {
         let mut fixture = casefold_fixture(features, 1)?;
@@ -179,15 +163,7 @@ fn casefold_namespace_mutations_preserve_spelling_and_inheritance() -> Result<()
     Ok(())
 }
 
-/// # Errors
-/// Propagates encoded fixture, allocation, index split, journal or read failure.
-/// # Panics
-/// Fails if folded index routes, case-only renames, invalid-byte policy or enumeration disagree.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe indexed namespace behavior through committed passes"
-)]
 fn casefold_htree_routes_aliases_and_preserves_invalid_encoding_policy() -> Result<()> {
     let mut fixture = casefold_fixture(0x8000, 0)?;
     let directory = fixture.mutate(|pass| {

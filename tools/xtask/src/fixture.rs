@@ -69,17 +69,21 @@ fn built_executable(stdout: &[u8]) -> TaskResult<PathBuf> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
-    /// # Errors
-    /// Returns a rejected valid artifact receipt.
-    /// # Panics
-    /// Fails if stale inferred paths or ambiguous Cargo output can select a fixture executable.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare independently supplied Cargo output with the selected artifact path"
-    )]
     fn cargo_fixture_receipt_requires_one_executable() -> TaskResult<()> {
         let output = br#"{"reason":"compiler-artifact","target":{"name":"ext4-fixture"},"executable":"/actual/fixture"}"#;
         assert_eq!(built_executable(output)?, PathBuf::from("/actual/fixture"));

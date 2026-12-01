@@ -484,6 +484,10 @@ impl FrameAuthenticator {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::*;
     /// Independent wire vector: HEAD, LINK(parent=2, inode=12, name=x), padded TAIL.
@@ -509,8 +513,6 @@ mod tests {
         }
         block
     }
-    /// # Panics
-    /// Fails if wire-coordinate origins, unwritten lengths or inode/namespace operands are conflated.
     #[test]
     fn independent_all_opcode_vector_retains_typed_operands() {
         let result = (|| -> Result<()> {
@@ -595,8 +597,6 @@ mod tests {
         assert_eq!(result, Ok(()));
     }
 
-    /// # Panics
-    /// Fails if the decoder skips authenticated padding between journal blocks.
     #[test]
     fn multi_block_padding_has_an_independent_crc() {
         let result = (|| -> Result<()> {
@@ -638,8 +638,6 @@ mod tests {
         assert_eq!(result, Ok(()));
     }
 
-    /// # Panics
-    /// Fails if the independent wire vector is misread or a changed reread is accepted.
     #[test]
     fn independent_batch_reauthenticates_reread() {
         let result = (|| -> Result<()> {
@@ -666,8 +664,6 @@ mod tests {
         assert_eq!(result, Ok(()));
     }
 
-    /// # Panics
-    /// Fails if a complete earlier tail is lost when uncommitted bytes remain in its last block.
     #[test]
     fn second_pass_stops_at_a_midblock_authenticated_boundary() {
         let result = (|| -> Result<()> {
@@ -698,8 +694,6 @@ mod tests {
         assert_eq!(result, Ok(()));
     }
 
-    /// # Panics
-    /// Fails if TID binding, per-tail CRC restart or padding exclusion differs from wire vectors.
     #[test]
     fn independent_complete_batches_preserve_only_the_committed_prefix() {
         let result = (|| -> Result<()> {
@@ -729,8 +723,6 @@ mod tests {
         })();
         assert_eq!(result, Ok(()));
     }
-    /// # Panics
-    /// Fails if corruption extends a prefix, stale TIDs replay, or uncommitted records are admitted.
     #[test]
     fn torn_or_stale_suffix_never_acquires_recovery_authority() {
         let result = (|| -> Result<()> {

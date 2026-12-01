@@ -1,8 +1,10 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use super::*;
 
-/// # Panics
-///
-/// Panics when read-start selection mixes handle-position and paging-I/O semantics.
 #[test]
 fn read_start_selection_separates_handle_and_paging_io() {
     let explicit = FileOffset::from_bytes(4096);
@@ -20,9 +22,6 @@ fn read_start_selection_separates_handle_and_paging_io() {
     );
 }
 
-/// # Panics
-///
-/// Panics when append-only writes retain a caller-selected starting point.
 #[test]
 fn append_only_write_selection_always_uses_end_of_file() {
     for starting_point in [
@@ -41,9 +40,6 @@ fn append_only_write_selection_always_uses_end_of_file() {
     }
 }
 
-/// # Panics
-///
-/// Panics when denied, positional, or paging write policy selects the wrong source.
 #[test]
 fn write_start_selection_enforces_access_and_paging_policy() {
     let explicit = FileOffset::from_bytes(8192);
@@ -89,9 +85,6 @@ fn write_start_selection_enforces_access_and_paging_policy() {
     );
 }
 
-/// # Panics
-///
-/// Panics when access policy reads a handle position before selecting the write source.
 #[test]
 fn write_start_policy_precedes_current_position_binding() {
     let denied_position_read = core::cell::Cell::new(false);
@@ -134,9 +127,6 @@ fn write_start_policy_precedes_current_position_binding() {
     assert_eq!(positional, Ok(super::WriteRangeAnchor::Fixed(position)));
 }
 
-/// # Panics
-///
-/// Panics when resolved ranges cross the signed Windows file-offset boundary.
 #[test]
 fn resolved_file_range_rejects_signed_end_overflow() {
     assert!(super::ResolvedFileRange::new(FileOffset::from_bytes(4096), 0).is_ok());
@@ -146,8 +136,6 @@ fn resolved_file_range_rejects_signed_end_overflow() {
     );
 }
 
-/// # Panics
-/// Fails if nonempty ordinary EOF reads become successful zero-byte operations.
 #[test]
 fn ordinary_read_lengths_preserve_eof_and_short_read_status() {
     for (offset, length, eof, expected) in [
@@ -165,8 +153,6 @@ fn ordinary_read_lengths_preserve_eof_and_short_read_status() {
     }
 }
 
-/// # Panics
-/// Fails if paging padding acquires authority to extend logical EOF.
 #[test]
 fn paging_write_lengths_exclude_bytes_outside_eof() {
     for (offset, length, eof, expected) in [

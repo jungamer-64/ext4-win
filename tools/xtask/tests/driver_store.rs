@@ -1,19 +1,23 @@
 //! Exercises the actual read-only SetupAPI worker process without installing a driver.
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 
 #[cfg(windows)]
 use std::{io, process::Command};
 
 /// Worker failures carry native diagnostics rather than a successful path observation.
-/// # Errors
-/// Returns worker launch or native diagnostic decoding failures.
-/// # Panics
-/// Fails if malformed or absent OEM identities produce successful JSON observations.
 #[cfg(windows)]
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify the actual worker executable's protocol after fallible process execution"
-)]
 fn driver_store_worker_rejects_unresolved_identity() -> io::Result<()> {
     for (oem, diagnostic) in [
         ("oem-not-a-number.inf", "invalid OEM INF name"),

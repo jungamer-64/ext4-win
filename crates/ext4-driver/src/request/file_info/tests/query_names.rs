@@ -1,8 +1,11 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use super::*;
 use crate::request::file_info::test_support::*;
 
-/// # Panics
-/// Panics when a root-relative path loses separators, stored casing, or Unicode components.
 #[test]
 fn relative_names_preserve_namespace_spelling() {
     let empty = super::assemble_relative_name(&[]);
@@ -28,8 +31,6 @@ fn relative_names_preserve_namespace_spelling() {
     }
 }
 
-/// # Panics
-/// Panics when name information fails to report the full byte length and exact initialized prefix.
 #[test]
 fn name_information_packs_specification_vectors() {
     let name = [0x005C, 0x8868, 0xD83D, 0xDE00];
@@ -66,8 +67,6 @@ fn name_information_packs_specification_vectors() {
     );
 }
 
-/// # Panics
-/// Panics when a subminimum query writes output, or root output adds a terminator to Information.
 #[test]
 fn name_information_enforces_minimum_and_root_length() {
     for length in 0..8 {

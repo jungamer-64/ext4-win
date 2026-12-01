@@ -1,8 +1,10 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use super::*;
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn rename_target_path_rejects_empty_and_root_only_names() {
     assert_eq!(

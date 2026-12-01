@@ -256,18 +256,22 @@ fn live_directory(root: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     /// Mounted profiles preserve native generated names and independently requested padding.
-    /// # Errors
-    /// Returns filesystem or generated-directory cleanup failures.
-    /// # Panics
-    /// Panics if native and padded profiles expose different names or hard-link content.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "filesystem assertions intentionally fail fixture contract tests after fallible setup"
-    )]
     fn mounted_name_profiles() -> io::Result<()> {
         let instant = SystemTime::now()
             .duration_since(UNIX_EPOCH)

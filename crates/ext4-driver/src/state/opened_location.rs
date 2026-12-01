@@ -627,6 +627,18 @@ fn borrow_mut<T>(table: &RefCell<T>) -> RefMut<'_, T> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     use ext4_core::{DirectoryNodeId, Ext4Name};
@@ -637,15 +649,7 @@ mod tests {
         OpenedLocation::try_directory_entry(DirectoryNodeId::ROOT, &Ext4Name::new(name)?)
     }
 
-    /// # Errors
-    /// Returns fixture allocation or finite reference exhaustion.
-    /// # Panics
-    /// Fails if one hard link affects another link's opens, cancellation or cleanup target.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible setup propagates; assertions check independent link lifecycles"
-    )]
     fn independent_links_keep_both_deletions_and_wait_only_for_their_own_handles()
     -> DriverResult<()> {
         let mut links = OpenedLocations::new();
@@ -705,15 +709,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture allocation or finite reference exhaustion.
-    /// # Panics
-    /// Fails if deferred final-link deletion loses its target or mandatory deletion can be cancelled.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions check finalization ownership after fallible fixture setup"
-    )]
     fn mandatory_deletion_retains_its_target_through_defer_and_pre_effect_abort() -> DriverResult<()>
     {
         let mut links = OpenedLocations::new();
@@ -742,16 +738,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Propagates link or preallocated deletion-target failures.
-    /// # Panics
-    /// Fails if a shared control handle consumes the paging owner's deletion or prevents a later
-    /// control reopen before owner cleanup, or if cleanup can unlink a still-active control link.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions observe paging-owner cleanup through ordinary live-link admission and final-link deletion"
-    )]
     fn paging_owner_deletion_waits_for_its_cleanup_and_remaining_control_handles()
     -> DriverResult<()> {
         let mut links = OpenedLocations::new();
@@ -780,15 +767,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture allocation or finite reference exhaustion.
-    /// # Panics
-    /// Fails if closing named handles loses deferred links before the file-id handle cleans up.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible setup propagates; assertions check retained cleanup obligations"
-    )]
     fn deferred_links_survive_named_handle_close_until_the_inode_cleanup_collects_them()
     -> DriverResult<()> {
         let mut links = OpenedLocations::new();
@@ -829,15 +808,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture allocation or finite reference exhaustion.
-    /// # Panics
-    /// Fails if coalesced handles split location, deletion or active-handle authority.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible setup propagates; assertions check coalesced link behavior"
-    )]
     fn coalesced_handles_follow_chained_renames_and_share_one_deletion() -> DriverResult<()> {
         let mut links = OpenedLocations::new();
         let a = links.acquire(location(b"a")?)?;

@@ -1,11 +1,20 @@
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
+
 use super::*;
 use crate::request::file_info::test_support::*;
 use alloc::vec;
 
-/// # Panics
-///
-/// Panics when a large EOF or sparse allocation charge is truncated or recomputed by a Windows
-/// information packer.
 #[test]
 fn large_file_information_preserves_eof_and_inode_allocation_size() {
     let metadata = test_metadata(super::FileMetadataKind::File);
@@ -79,17 +88,7 @@ fn large_file_information_preserves_eof_and_inode_allocation_size() {
     );
 }
 
-/// # Errors
-///
-/// Returns a fixture construction or information-packing error.
-/// # Panics
-///
-/// Panics if handle queries recompute sizes from ext4 metadata or accept a short fixed buffer.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture failures use Result; assertions verify the Windows wire contract"
-)]
 fn file_information_uses_stream_sizes_and_rejects_short_buffers() -> Result<(), DriverError> {
     let mut metadata = test_metadata(super::FileMetadataKind::File)
         .ok_or(DriverError::InternalInvariantViolation)?;
@@ -146,10 +145,6 @@ fn file_information_uses_stream_sizes_and_rejects_short_buffers() -> Result<(), 
     Ok(())
 }
 
-/// # Panics
-///
-/// Panics when fixed-layout link information no longer preserves its Windows link lifecycle
-/// contract.
 #[test]
 fn standard_link_information_projects_link_lifecycle_and_node_kind() {
     let metadata = test_metadata(super::FileMetadataKind::File);

@@ -1349,6 +1349,18 @@ fn copy_into(target: &mut [u8], offset: usize, source: &[u8]) -> Result<()> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::super::TestCryptographicOperation;
     use super::*;
@@ -1405,9 +1417,6 @@ mod tests {
         };
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn ext4_verity_metadata_layout_places_descriptor_size_tail() {
         let layout = must!(Ext4VerityMetadataLayout::new(
@@ -1428,9 +1437,6 @@ mod tests {
         assert_eq!(layout.metadata_end(), 77_824);
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn ext4_verity_metadata_layout_rejects_bad_descriptor_and_overflow() {
         let oversized_descriptor = must!(
@@ -1476,9 +1482,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fsverity_descriptor_round_trips_supported_layout() {
         let descriptor = must!(small_descriptor());
@@ -1487,15 +1490,7 @@ mod tests {
         assert_eq!(FsverityDescriptor::parse(&bytes), Ok(descriptor));
     }
 
-    /// # Errors
-    /// Returns parsing, signature construction or descriptor encoding failures.
-    /// # Panics
-    /// Fails if on-disk signature framing differs from the independent descriptor vector.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare a literal on-disk vector and its declared signature boundary"
-    )]
     fn descriptor_signature_framing_matches_disk_vector() -> Result<()> {
         let wire: [u8; 260] = core::array::from_fn(|offset| match offset {
             0 | 1 => 1,
@@ -1535,9 +1530,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fsverity_descriptor_rejects_reserved_and_unused_salt_bytes() {
         let mut unused_salt =
@@ -1565,9 +1557,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fsverity_descriptor_rejects_unsupported_algorithm_and_block_size() {
         let mut algorithm = must!(must!(small_descriptor()).to_bytes(&FsveritySignature::empty()));
@@ -1593,9 +1582,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fsverity_merkle_tree_matches_sha256_single_block_vector() {
         let mut crypto = TestCryptographicOperation;
@@ -1616,9 +1602,6 @@ mod tests {
         assert!(tree.blocks().is_empty());
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fsverity_merkle_tree_matches_sha256_multi_block_vector() {
         let mut crypto = TestCryptographicOperation;
@@ -1644,10 +1627,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when proof geometry, state transitions, or corruption detection diverge from the
-    /// tree image built by the same fs-verity domain.
     #[test]
     fn fsverity_verifier_authenticates_only_one_requested_block_path() {
         let mut crypto = TestCryptographicOperation;
@@ -1733,9 +1712,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fsverity_empty_file_has_zero_root_and_no_tree_blocks() {
         let mut crypto = TestCryptographicOperation;
@@ -1753,9 +1729,6 @@ mod tests {
         assert!(tree.blocks().is_empty());
     }
 
-    /// # Panics
-    ///
-    /// Panics when requested-block authentication diverges from stored SHA-256 or SHA-512 trees.
     #[test]
     fn fsverity_requested_block_verifier_walks_only_its_authentication_path() {
         let mut crypto = TestCryptographicOperation;
@@ -1799,9 +1772,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when data, leaf, parent, or descriptor-root corruption survives range verification.
     #[test]
     fn fsverity_requested_block_verifier_rejects_every_proof_layer_corruption() {
         let mut crypto = TestCryptographicOperation;

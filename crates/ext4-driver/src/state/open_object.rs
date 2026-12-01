@@ -2448,11 +2448,13 @@ pub(crate) fn queue_device_request(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod paging_deletion_tests {
     use super::*;
 
-    /// # Panics
-    /// Fails if kernel paging cleanup synthesizes ordinary handle deletion authority.
     #[test]
     fn kernel_paging_cleanup_retains_the_original_disposition_authority() {
         for (access, expected) in [

@@ -102,6 +102,18 @@ unsafe impl<T: Send> Send for NativeAllocation<T> {}
 unsafe impl<T: Sync> Sync for NativeAllocation<T> {}
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::NativeAllocation;
     use crate::{kernel::status::DriverResult, memory::boxed_try_with};
@@ -149,15 +161,7 @@ mod tests {
         value: usize,
     }
 
-    /// # Errors
-    /// Returns allocation failure before native registration.
-    /// # Panics
-    /// Fails if native self-links lose access after owner moves or destruction transfer.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "the test returns allocation errors while assertions check retained native access"
-    )]
     #[expect(
         unsafe_code,
         reason = "the native self-link accesses only retained interior-mutable storage until terminal release"
@@ -211,15 +215,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns allocation failure before any context is published.
-    /// # Panics
-    /// Fails if retained callbacks lose their storage or ownership transfer duplicates destruction.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "the test returns fallible allocation errors while assertion failures are reported by the test harness"
-    )]
     #[expect(
         unsafe_code,
         reason = "the test retains each native context through owner moves and withdraws every borrow before destruction"
@@ -263,15 +259,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns allocation failure before any native publication.
-    /// # Panics
-    /// Fails if untransferred ownership fails to destroy its value exactly once.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "the test returns fallible allocation errors while assertion failures are reported by the test harness"
-    )]
     fn unpublished_owner_rolls_back_once() -> DriverResult<()> {
         let drops = AtomicUsize::new(0);
         let owner = NativeAllocation::from_box(boxed_try_with(|| {

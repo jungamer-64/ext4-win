@@ -1366,12 +1366,14 @@ impl MutationCoordinatorState {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
 
     use crate::{Error, Result};
 
-    /// # Panics
-    /// Panics if the final identity cannot be issued or exhaustion reopens admission.
     #[test]
     fn mount_identity_exhaustion_is_permanent() {
         let sequence = super::MountIdentitySequence(super::AtomicUsize::new(usize::MAX - 1));
@@ -1382,8 +1384,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    /// Panics if simultaneous mount attempts receive the same origin or cannot be joined.
     #[test]
     fn concurrent_mounts_receive_distinct_origins() {
         std::thread::scope(|scope| {
@@ -1396,8 +1396,6 @@ mod tests {
         });
     }
 
-    /// # Panics
-    /// Panics if distinct resources are capped or a delta changes unrelated versions.
     #[test]
     fn resource_versions_publish_more_than_eight_thousand_distinct_inodes() {
         let result = (|| -> Result<()> {

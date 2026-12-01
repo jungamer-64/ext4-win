@@ -1795,11 +1795,21 @@ pub(crate) fn verify_live_vhdx(root: &Path, id: &OsStr, verifier: VerifierPlan) 
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Panics
-    /// Fails if a read-only filesystem inspection can accept pending recovery or an unclean state.
     #[test]
     fn persisted_superblock_must_be_clean_without_pending_recovery() {
         let report = "Filesystem features:  has_journal extents 64bit\nFilesystem state:  clean";
@@ -1811,8 +1821,6 @@ mod tests {
         assert!(require_clean_superblock("Filesystem state:  clean").is_err());
     }
 
-    /// # Panics
-    /// Fails if the post-write oracle accepts missing, ambiguous or different inode observations.
     #[test]
     fn persisted_probe_metadata_requires_independent_inode_fields() {
         let report = "Inode: 16 Type: regular Mode: 0644 Flags: 0x80000\nUser: 1000 Group: 100 Size: 8192\nLinks: 1 Blockcount: 16";
@@ -1822,15 +1830,7 @@ mod tests {
         assert!(require_persisted_probe_metadata(&format!("{report}\nLinks: 1")).is_err());
     }
 
-    /// # Errors
-    /// Returns durable fixture setup, reload or mandatory cleanup failures.
-    /// # Panics
-    /// Fails if interruption loses finalization responsibility or a completed shutdown is repeated.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible session setup and recovery surround assertions at external acceptance boundaries"
-    )]
     fn interrupted_wsl_finalization_retains_shutdown_responsibility() -> TaskResult<()> {
         let root = crate::process::repository_root()?;
         let fixture = crate::process::create_task_directory(&root, "wsl-finalization")?;
@@ -1936,8 +1936,6 @@ mod tests {
         combine_verification_and_cleanup(result, cleanup)
     }
 
-    /// # Panics
-    /// Fails if a DIF receipt without a unique successful native status is accepted.
     #[test]
     fn dif_requires_native_success() {
         let rejected = r#""StatusCode": 0xc0000c7e
@@ -1950,8 +1948,6 @@ mod tests {
         assert!(require_dif_success(r#""CurrentlyEnabled": Yes"#).is_err());
     }
 
-    /// # Panics
-    /// Fails if a recovered named selection could be mistaken for a session-owned DIF effect.
     #[test]
     fn persisted_verifier_effects_keep_their_release_authority() {
         assert!(matches!(
@@ -1965,15 +1961,7 @@ mod tests {
     }
 
     /// Runtime counters and independent GPT identities decide admission, not loose substrings.
-    /// # Errors
-    /// Returns unexpected fixture parsing errors.
-    /// # Panics
-    /// Panics if unknown or insufficient evidence is admitted.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "contract assertions intentionally fail the test; external observation parsing preserves error context"
-    )]
     fn runtime_and_partition_admission() -> TaskResult<()> {
         let report = "Verifier Flags: 0x0012091b\nMODULE: ext4win.sys (load: 1 / unload: 0)";
         let rules = VerifierPlan::Runtime;
@@ -2020,8 +2008,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    /// Fails if the boot workload accepts an unloaded image or an incomplete set of checks.
     #[test]
     fn boot_verifier_requires_deadlock_and_io_rules_on_the_loaded_driver() {
         let plan = VerifierPlan::ConfiguredAtBoot;

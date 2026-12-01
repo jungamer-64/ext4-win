@@ -698,18 +698,22 @@ fn validate_device_range(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Returns fixture allocation failure.
-    /// # Panics
-    /// Fails if a short or failed transfer reveals its successor, or a successful one loses it.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions check completion outcomes after fallible buffer construction"
-    )]
     fn pending_transfer_exposes_successor_only_after_complete_success() -> Result<()> {
         let request = || {
             Ok(StorageRequest::Write {
@@ -771,15 +775,7 @@ mod tests {
         }
     }
 
-    /// # Errors
-    /// Returns fixture construction or lower completion errors.
-    /// # Panics
-    /// Fails if a completed metadata read survives a provenance change or payload is lost.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "checks transcript retirement across cache generations"
-    )]
     fn disabled_cache_retires_metadata_and_keeps_payload() -> Result<()> {
         use crate::disk::block::BlockSize;
         use crate::disk::block_cache::CacheReuse;
@@ -823,8 +819,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    /// Panics if a completion with the wrong operation kind is accepted.
     #[test]
     fn completion_kind_is_part_of_the_transfer_identity() {
         let request = || StorageRequest::Write {

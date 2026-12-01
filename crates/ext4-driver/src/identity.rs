@@ -558,16 +558,20 @@ impl IdentityWork {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
-    /// # Errors
-    /// Returns identity fixture or prepared-work allocation failure.
-    /// # Panics
-    /// Panics if registry work requests mounted storage or loses a pre-effect cancellation outcome.
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture setup propagates failures while assertions check registry authority and cancellation"
-    )]
     #[test]
     fn registry_work_admission_is_independent_of_mounted_storage() -> DriverResult<()> {
         use crate::irp::PassiveWork;
@@ -644,14 +648,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns pool or shared-record allocation failure.
-    /// # Panics
-    /// Panics if replacement changes a pinned snapshot or loses failure facts.
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions check publication behavior while fixture setup propagates allocation failures"
-    )]
     #[test]
     fn publication_pins_old_generations_and_preserves_commit_facts() -> DriverResult<()> {
         let uuid = FilesystemUuid::from_bytes([7; 16]);
@@ -708,14 +704,6 @@ mod tests {
         );
         Ok(())
     }
-    /// # Errors
-    /// Returns owned fixture allocation or control-codec failure.
-    /// # Panics
-    /// Panics if short-buffer, queue failure or cancellation publishes a successor.
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions verify effect admission while resource setup propagates allocation failures"
-    )]
     #[test]
     fn pre_effect_failure_and_cancellation_keep_the_active_table() -> DriverResult<()> {
         let mut catalog = IdentityCatalog::empty();

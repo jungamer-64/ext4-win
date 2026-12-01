@@ -1,10 +1,11 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use super::*;
 
 /// The provenance grammar accepts exactly the three promised profiles and rejects path escape.
-///
-/// # Panics
-///
-/// Panics if a valid manifest is rejected or an unsafe fixture path is accepted.
 #[test]
 fn journal_manifest_parser_owns_profile_and_path_validation() {
     let manifest = fixture_manifest("external-1k-v2-32.filesystem.img");

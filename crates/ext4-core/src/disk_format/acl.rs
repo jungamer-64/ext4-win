@@ -412,18 +412,22 @@ fn append_entry(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Returns independent fixture decoding or serialization failures.
-    /// # Panics
-    /// Panics when fixed disk bytes or required validity constraints differ.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions validate independently encoded disk ACL vectors"
-    )]
     fn disk_acl_vectors() -> Result<()> {
         let bytes = [
             1, 0, 0, 0, 1, 0, 7, 0, 2, 0, 6, 0, 233, 3, 0, 0, 4, 0, 4, 0, 8, 0, 2, 0, 100, 0, 0, 0,

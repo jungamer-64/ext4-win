@@ -246,14 +246,14 @@ fn usage_error() -> io::Error {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::{Task, *};
 
     /// Every documented workflow has one exact name and ambiguous names remain rejected.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a documented workflow is missing or an unspecified umbrella name is accepted.
     #[test]
     fn task_parser_accepts_only_documented_commands() {
         assert_eq!(

@@ -1,14 +1,19 @@
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
+
 use super::*;
 
-/// # Errors
-/// Returns a rejected independent block-list transcript.
-/// # Panics
-/// Fails if valid empty allocation or ordered physical blocks cannot be observed.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "independent transcripts verify allocation observations rather than parser setup"
-)]
 fn block_queries_preserve_empty_and_ordered_allocation() -> TaskResult<()> {
     let banner = b"debugfs 1.47.2 (1-Jan-2025)\n";
     assert!(decode_debugfs_block_sequence(b"\n", banner)?.is_empty());
@@ -19,8 +24,6 @@ fn block_queries_preserve_empty_and_ordered_allocation() -> TaskResult<()> {
     Ok(())
 }
 
-/// # Panics
-/// Fails if failed lookups, partial output, or unrepresentable block numbers establish allocation.
 #[test]
 fn block_queries_reject_incomplete_observations() {
     let banner = b"debugfs 1.47.2 (1-Jan-2025)\n";
@@ -43,10 +46,6 @@ fn block_queries_reject_incomplete_observations() {
 }
 
 /// An empty listing or a failed read cannot substitute for an explicit missing-key result.
-///
-/// # Errors
-///
-/// Returns an error when independent oracle output is misclassified.
 #[test]
 fn xattr_absence_requires_an_explicit_completed_lookup() -> TaskResult<()> {
     let banner = "debugfs 9.8.7 (test oracle)\n";
@@ -80,15 +79,7 @@ fn xattr_absence_requires_an_explicit_completed_lookup() -> TaskResult<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture construction or stat/dump interpretation failure.
-/// # Panics
-/// Fails if storage padding changes file content or a dump length lacks independent evidence.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare independent stat and dump vectors with logical EOF"
-)]
 fn debugfs_inline_dumps_expose_only_logical_file_bytes() -> TaskResult<()> {
     for (size, capacity) in [(0, 60), (7, 60), (60, 60), (65, 80)] {
         let stat = format!(
@@ -113,15 +104,7 @@ fn debugfs_inline_dumps_expose_only_logical_file_bytes() -> TaskResult<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns decimal stat parsing or dump interpretation failure.
-/// # Panics
-/// Fails if numeric prefixes or unsupported storage lengths satisfy exact file observations.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions cover exact stat values and malformed external observations"
-)]
 fn debugfs_file_observations_require_exact_metadata_and_complete_dumps() -> TaskResult<()> {
     let stat = "Inode: 12 Type: regular\nUser: 0 Group: 0 Size: 7\nLinks: 1 Blockcount: 8\n";
     assert_eq!(debugfs_file_content(stat, b"PAYLOAD")?, b"PAYLOAD");
@@ -148,10 +131,6 @@ fn debugfs_file_observations_require_exact_metadata_and_complete_dumps() -> Task
 }
 
 /// Ordered block lists retain discontinuities while compacting adjacent runs.
-///
-/// # Panics
-///
-/// Panics if serialization changes debugfs block-list semantics.
 #[test]
 fn debugfs_block_range_serialization_preserves_ordered_runs() {
     let serialized = comma_separated_blocks(&[4, 5, 6, 9, 11, 12]);
@@ -160,15 +139,7 @@ fn debugfs_block_range_serialization_preserves_ordered_runs() {
     assert!(comma_separated_blocks(&[]).is_err());
 }
 
-/// # Errors
-/// Returns a misclassified independent stat transcript.
-/// # Panics
-/// Fails if an incomplete lookup or a command failure can establish file absence.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare exact file lookup diagnostics"
-)]
 fn stat_requires_a_completed_lookup() -> TaskResult<()> {
     let banner = "debugfs 1.47.2 (1-Jan-2025)\n";
     let missing = format!("{banner}/gone: File not found by ext2_lookup \n");

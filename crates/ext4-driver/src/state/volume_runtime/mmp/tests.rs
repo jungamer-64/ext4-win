@@ -1,4 +1,17 @@
 //! The actor controller consumes real mount, renewal and filesystem-close completions.
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
+
 use super::*;
 use alloc::{boxed::Box, vec::Vec};
 use ext4_core::{
@@ -315,8 +328,6 @@ fn ownership_disk(sequence: u32) -> Result<Device> {
     Ok(disk)
 }
 
-/// # Panics
-/// Fails if a close races renewal, the watchdog disappears, or normal close becomes revocation.
 #[test]
 fn close_waits_for_the_pending_renewal_before_physical_release() {
     let result = (|| -> Result<()> {
@@ -355,8 +366,6 @@ fn close_waits_for_the_pending_renewal_before_physical_release() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if a durable but late renewal can admit I/O or write a clean marker after revocation.
 #[test]
 fn a_late_actor_renewal_cannot_restore_admission_or_clean_release() {
     let result = (|| -> Result<()> {
@@ -389,8 +398,6 @@ fn a_late_actor_renewal_cannot_restore_admission_or_clean_release() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if retirement loses its cause, admits I/O, or lets a late completion restore authority.
 #[test]
 fn revocation_is_independent_of_reliability_and_rejects_late_completions() {
     let mut ownership = MediaOwnership::from_mount(None);
@@ -446,18 +453,10 @@ fn binding(
     )
 }
 
-/// # Errors
-/// Returns independent mount-fixture or close-preparation failure.
-/// # Panics
-/// Fails if a real writeback failure reopens the session or preserves paging admission.
 #[test]
 #[expect(
     unsafe_code,
     reason = "the local FILE_OBJECT outlives its mounted close preparation"
-)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fallible setup precedes terminal writeback assertions"
 )]
 fn unreliable_writeback_terminates_close_preparation() -> crate::kernel::status::DriverResult<()> {
     let mut disk = Device::fixture()?;
@@ -539,15 +538,7 @@ fn raw_target(
     })
 }
 
-/// # Errors
-/// Returns independent fixture, close-protocol or raw-submission failure.
-/// # Panics
-/// Fails if ended ext4 ownership blocks a retained raw owner, or unlock preserves its authority.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fallible fixture and protocol execution surround authority assertions"
-)]
 fn dismount_retains_raw_submissions_without_restoring_filesystem_ownership()
 -> crate::kernel::status::DriverResult<()> {
     use crate::state::{
@@ -642,19 +633,10 @@ fn dismount_retains_raw_submissions_without_restoring_filesystem_ownership()
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture or lifecycle preparation failure.
-/// # Panics
-/// Fails if unhealthy media cannot terminate, physical work is mistaken for clean state,
-/// or abandonment permits a recovery/MMP write before retirement.
 #[test]
 #[expect(
     unsafe_code,
     reason = "the local direct-volume identity outlives its close transition"
-)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fallible mount setup surrounds lifecycle and submission assertions"
 )]
 fn unhealthy_sessions_drain_and_retire_without_clean_publication()
 -> crate::kernel::status::DriverResult<()> {
@@ -701,9 +683,6 @@ fn unhealthy_sessions_drain_and_retire_without_clean_publication()
     Ok(())
 }
 
-/// # Panics
-/// Fails if a physically completed renewal resurrects abandoned media authority or
-/// authorizes a clean MMP release without filesystem-close durability.
 #[test]
 fn abandonment_joins_renewal_without_releasing_a_clean_record() {
     let result = (|| -> Result<()> {

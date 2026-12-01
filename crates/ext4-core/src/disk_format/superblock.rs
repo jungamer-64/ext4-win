@@ -75,12 +75,14 @@ impl ExtVolumeSignature {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod recognition_tests {
     use super::ExtVolumeSignature;
     use crate::Error;
 
-    /// # Panics
-    /// Panics if the ext magic is confused with a different signature or byte order.
     #[test]
     fn recognition_uses_the_superblock_magic_and_complete_input() {
         let raw: [u8; 1024] = core::array::from_fn(|offset| match offset {
@@ -105,8 +107,6 @@ mod recognition_tests {
         assert_eq!(ExtVolumeSignature::recognize(&swapped), Ok(None));
     }
 
-    /// # Panics
-    /// Panics if a journal device is offered as a filesystem or recognition becomes mount policy.
     #[test]
     fn journal_identity_and_mount_admission_are_separate_facts() {
         let journal: [u8; 1024] = core::array::from_fn(|offset| match offset {
@@ -2969,6 +2969,18 @@ fn round_up_div(value: u64, divisor: u64) -> Result<u64> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     use crate::disk::endian::put_le_u16;
@@ -2989,16 +3001,7 @@ mod tests {
         }
     }
 
-    /// # Errors
-    /// Returns fixture encoding failure or an unexpected admission result.
-    /// # Panics
-    /// Fails if a record, descriptor or inode-group geometry outside the ext4 layout is admitted,
-    /// or a conforming boundary value is rejected.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare independently chosen ext4 geometry boundaries with admission"
-    )]
     fn table_geometry_requires_whole_block_record_slots() -> Result<()> {
         // The fixture uses 1 KiB blocks, one 8192-block group and 256-byte inodes (4 per block).
         for (size, admitted) in [
@@ -3068,16 +3071,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture encoding failure or an unexpected admission result.
-    /// # Panics
-    /// Fails if group 0 may start anywhere but the primary superblock's block, or block 0 when a
-    /// bigalloc cluster contains that superblock.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare independently placed data domains with admission"
-    )]
     fn data_domain_starts_at_the_primary_superblock_block() -> Result<()> {
         // (s_log_block_size, s_log_cluster_size, s_first_data_block, admitted)
         for (log_block, log_cluster, first, admitted) in [
@@ -3116,16 +3110,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture encoding failure or an unexpected admission result.
-    /// # Panics
-    /// Fails if a group bitmap that overflows one block, splits a byte, or holds more members
-    /// than the descriptor counts can record is admitted, or a conforming one rejected.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare independently chosen group sizes with admission"
-    )]
     fn group_bitmaps_fit_one_block_and_the_descriptor_counts() -> Result<()> {
         // 1 KiB blocks after block 1 leave 4095 data blocks; each group owns 128 inodes.
         for (per_group, admitted) in [(8192, true), (2048, true), (8200, false), (2044, false)] {
@@ -3179,15 +3164,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns independent field encoding or superblock validation failure.
-    /// # Panics
-    /// Fails if the 64bit feature does not control the reserved count's high word.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare independently encoded block counts with available allocation space"
-    )]
     fn reserved_block_words_follow_the_64bit_feature() -> Result<()> {
         for wide in [false, true] {
             let mut raw = primary(false, false, false)?;
@@ -3223,15 +3200,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns independent field encoding or superblock validation failure.
-    /// # Panics
-    /// Fails if a partial reserved cluster is offered for allocation or availability underflows.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare block-unit reservation vectors with whole-cluster availability"
-    )]
     fn reserved_blocks_exclude_whole_bigalloc_clusters() -> Result<()> {
         for (reserved, available) in [
             (0, 16),
@@ -3268,15 +3237,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns independent field encoding or checksum generation failure.
-    /// # Panics
-    /// Fails if a reservation beyond the filesystem is admitted, or free space bounds it instead.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions check reservation bounds independently of current free space"
-    )]
     fn reserved_block_count_is_bounded_by_total_space() -> Result<()> {
         for (low, high, wide) in [(4097, 0, false), (0, 1, true)] {
             let mut raw = primary(false, false, false)?;
@@ -3302,15 +3263,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns independent fixture serialization or superblock parsing failure.
-    /// # Panics
-    /// Fails if recovery-session state replaces the persistent ext4 health-word authority.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare independent ext4 s_state vectors with parsed health"
-    )]
     fn health_state_vectors_are_independent_of_journal_recovery() -> Result<()> {
         for recovery in [false, true] {
             for (state, requires_check) in [(0, true), (1, false), (2, true), (3, true)] {
@@ -3365,15 +3318,7 @@ mod tests {
         Ok(bytes)
     }
 
-    /// # Errors
-    /// Returns fixture construction or parsing failures.
-    /// # Panics
-    /// Fails if metadata-owned inodes become namespace nodes or root/ordinary admission is lost.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions exercise namespace identity ownership independently of inode contents"
-    )]
     fn namespace_admission_excludes_filesystem_metadata() -> Result<()> {
         let mut bytes = primary(true, false, false)?;
         put_le_u32(&mut bytes, disk_offset(224), 31)?;
@@ -3393,10 +3338,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics when pre-enabled large-directory capability stops selecting the wider size/depth
-    /// profile or becomes required for standard HTree mounts.
     #[test]
     fn large_directory_feature_selects_explicit_size_and_index_profiles() {
         let required_incompat = INCOMPAT_FILETYPE | INCOMPAT_EXTENTS;

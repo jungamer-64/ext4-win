@@ -203,10 +203,20 @@ pub(crate) fn validate_bound(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
-    /// # Panics
-    /// Fails if initialization can share an old active block or cross the signed byte domain.
     #[test]
     fn bounds_keep_active_blocks_outside_initialization() {
         for (target, current, alignment, accepted) in [
@@ -229,15 +239,7 @@ mod tests {
         }
     }
 
-    /// # Errors
-    /// Returns invalid constant filesystem block geometry.
-    /// # Panics
-    /// Fails if MM page bounds truncate a filesystem block or overflow the native signed domain.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "constant geometry construction is fallible while assertions compare independent rounding vectors"
-    )]
     fn physical_allocation_rounds_without_changing_logical_eof() -> DriverResult<()> {
         let block = ext4_core::BlockSize::from_superblock_log(6)?;
         for (requested, expected) in [

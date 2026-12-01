@@ -436,6 +436,10 @@ pub(super) fn publish_volume_stream(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::*;
 
@@ -489,9 +493,6 @@ mod tests {
         received.with_active(|active| Ok(active.current_stack()?.create()?.parameters()))
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn create_file_object_flags_project_write_transfer_and_synchronization_modes() {
         let parameters = decoded_create_parameters(
@@ -514,9 +515,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn create_file_object_flags_project_nonalert_synchronous_io() {
         let parameters =

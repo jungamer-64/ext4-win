@@ -177,11 +177,13 @@ fn mark_protection(source_info: u32, flags: u32) -> DriverResult<bool> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::*;
 
-    /// # Panics
-    /// Fails if unsupported marking semantics become a silent no-op.
     #[test]
     fn supported_marking_requires_complete_semantic_admission() {
         assert_eq!(mark_protection(0, 0), Ok(false));

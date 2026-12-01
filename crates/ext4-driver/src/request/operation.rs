@@ -166,11 +166,6 @@ mod tests {
     }
 
     /// Keeps the ownership-preserving admission error consumer in the unit-test production graph.
-    ///
-    /// # Panics
-    ///
-    /// This test has no runtime failure path. Compilation fails if admission errors stop returning
-    /// the sole top-level IRP completion authority.
     #[test]
     fn admission_error_boundary_remains_linked() {
         let _split: fn(AdmitOperationError) -> (DriverError, OwnedIrp) = split_admission_error;

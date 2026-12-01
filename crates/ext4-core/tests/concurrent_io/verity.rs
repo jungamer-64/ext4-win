@@ -2,15 +2,7 @@
 
 use super::*;
 
-/// # Errors
-/// Returns fixture preparation, parameter construction or read failures.
-/// # Panics
-/// Fails if an undeclared filesystem feature can publish a verity inode or any storage effect.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe feature admission and unchanged physical storage"
-)]
 fn verity_requires_filesystem_feature_before_mutation() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
@@ -41,15 +33,7 @@ fn verity_requires_filesystem_feature_before_mutation() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns feature fixture, transaction, Merkle generation or verified read failures.
-/// # Panics
-/// Fails if verity hashes a prior disk image, loses staged writes, or rejects its signed layout.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare published verified bytes with independent write inputs"
-)]
 fn verity_covers_staged_ordered_and_journaled_file_images() -> Result<()> {
     for flags in [0x0008_0000, 0x0008_4000] {
         let mut disk = Disk::fixture();
@@ -111,15 +95,7 @@ fn verity_covers_staged_ordered_and_journaled_file_images() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, independent DAX flag encoding, remount or read failures.
-/// # Panics
-/// Fails if fs-verity enablement publishes a DAX/verity inode or issues any storage effect.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify the incompatible feature transition and unchanged durable storage"
-)]
 fn verity_rejects_dax_without_storage_effects() -> Result<()> {
     let mut disk = Disk::fixture();
     disk.enable_verity_feature()?;

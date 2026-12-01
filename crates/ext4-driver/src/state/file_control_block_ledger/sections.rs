@@ -858,20 +858,23 @@ impl FileControlBlockLedger {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod size_gate_tests {
     use super::*;
     use ext4_core::DirectoryNodeId;
 
-    /// # Errors
-    /// Returns fixture size construction failures.
-    /// # Panics
-    /// Fails if a requester-owned stream is given passive preparation, which would wait for the
-    /// main resource that requester owns, or if that exclusion admits anything but growth.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture construction returns Result while assertions check gate selection"
-    )]
     fn requester_exclusion_covers_only_its_own_growth() -> DriverResult<()> {
         let cluster = ext4_core::ClusterSize::new(4_096)?;
         let sizes = |bytes| {

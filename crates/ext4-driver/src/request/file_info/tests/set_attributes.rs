@@ -1,8 +1,11 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use crate::request::file_info::test_support::*;
 use ext4_core::{Ext4Times, Ext4Timestamp};
 
-/// # Panics
-/// Fails if attribute side effects overwrite explicit times or lose an unsuppressed change time.
 #[test]
 fn attribute_changes_preserve_only_explicit_or_suppressed_change_time() {
     use crate::state::{AutomaticTimeUpdate, HandleTimestampPolicy};
@@ -39,9 +42,6 @@ fn attribute_changes_preserve_only_explicit_or_suppressed_change_time() {
     );
 }
 
-/// # Panics
-///
-/// Panics when setting read-only attributes fails to update the POSIX write bits.
 #[test]
 fn basic_attributes_set_readonly_updates_posix_permissions() {
     let metadata = test_metadata_with_permissions(super::FileMetadataKind::File, 0o664, 0);
@@ -63,9 +63,6 @@ fn basic_attributes_set_readonly_updates_posix_permissions() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn basic_attributes_clear_readonly_restores_owner_write() {
     let metadata = test_metadata_with_permissions(super::FileMetadataKind::File, 0o444, 0);
@@ -87,9 +84,6 @@ fn basic_attributes_clear_readonly_restores_owner_write() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn basic_attributes_zero_preserves_existing_attributes() {
     let metadata = test_metadata_with_permissions(super::FileMetadataKind::File, 0o444, 0);

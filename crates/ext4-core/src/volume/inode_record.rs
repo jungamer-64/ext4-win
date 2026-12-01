@@ -1684,9 +1684,19 @@ impl<Bytes: AsRef<[u8]>> RawInodeRecord<Bytes> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
-    /// # Panics
-    /// Fails if recorded roots or block charges override reconstructed extent ownership.
     #[test]
     fn extent_delta_metadata_preserves_mapping_and_derived_block_charge() {
         let result = (|| -> Result<()> {
@@ -1727,8 +1737,6 @@ mod tests {
         assert_eq!(result, Ok(()));
     }
 
-    /// # Panics
-    /// Fails if metadata replay changes allocation, inode identity, attributes or repeated results.
     #[test]
     fn metadata_delta_replay_is_idempotent_and_preserves_storage() {
         let result = (|| -> Result<()> {
@@ -1762,15 +1770,7 @@ mod tests {
         assert_eq!(result, Ok(()));
     }
 
-    /// # Errors
-    /// Returns fixture construction or timestamp encoding failure.
-    /// # Panics
-    /// Fails if timestamp updates overwrite xattrs or lose declared epoch/precision.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare preserved xattr bytes and independent timestamp fields"
-    )]
     fn timestamp_updates_preserve_the_declared_xattr_boundary() -> Result<()> {
         let mut record = raw_record(11)?;
         record.bytes = memory::repeated_vec(0_u8, 256)?;
@@ -1830,15 +1830,7 @@ mod tests {
         Ext4Timestamp::from_seconds(7)
     }
 
-    /// # Errors
-    /// Returns fixture construction, attribute parsing, or retirement encoding failures.
-    /// # Panics
-    /// Fails if a freed value inode resembles an orphan-chain link or retains live storage.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions inspect the persisted retirement fields against independent disk values"
-    )]
     fn attribute_retirement_encodes_a_terminal_inode_marker() -> Result<()> {
         for count in [32, 8192, u32::MAX] {
             let mut raw = raw_record(16)?;
@@ -1918,9 +1910,6 @@ mod tests {
         )
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn allocated_inode_typestate_serializes_live_inode_kinds() {
         let file = initialized_file(11);
@@ -1989,9 +1978,6 @@ mod tests {
         assert_eq!(flags(&symlink.raw), Ok(0));
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn live_inode_link_typestate_serializes_deleted_state() {
         let file = initialized_file(14);
@@ -2026,9 +2012,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn sector_allocation_encoding_clears_stale_huge_file_state() {
         let record = raw_record(15);
@@ -2066,17 +2049,7 @@ mod tests {
         );
     }
 
-    /// # Errors
-    ///
-    /// Returns an inode construction or encoding error.
-    /// # Panics
-    ///
-    /// Panics if one metadata snapshot mixes or omits fields from its coherent inode view.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture failures use Result; assertions verify inode observations"
-    )]
     fn metadata_snapshot_preserves_one_complete_inode_view() -> Result<()> {
         let mut record = initialized_file(16)?;
         let eof = FileSize::from_bytes((1_u64 << 32) + 17);
@@ -2101,9 +2074,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn resize_inode_block_map_accepts_only_the_reserved_double_indirect_shape() {
         const DOUBLE_INDIRECT_OFFSET: usize = 92;

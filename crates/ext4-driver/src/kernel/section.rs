@@ -563,18 +563,22 @@ unsafe extern "system" fn ext4win_section_acquire_paging(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Returns allocation, channel or worker failure while joining every waiter.
-    /// # Panics
-    /// Fails if a partial release wakes a scan waiter or an unmatched release changes state.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixture setup precedes scan lifetime assertions"
-    )]
     fn balanced_scan_sections_release_only_the_last_waiter() -> DriverResult<()> {
         let owner = SectionSynchronization::try_new()?;
         owner.get().change_scan(ScanSectionChange::Enable)?;
@@ -606,15 +610,7 @@ mod tests {
         })
     }
 
-    /// # Errors
-    /// Returns allocation, channel or worker failures while retaining every waiter until joined.
-    /// # Panics
-    /// Fails if a successor preparation loses paging readiness or admits an ordinary waiter.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture failures propagate while assertions check both admission notifications"
-    )]
     fn successor_preparation_preserves_paging_notification() -> DriverResult<()> {
         let owner = SectionSynchronization::try_new()?;
         let sealed = SectionSynchronization::begin(&owner)?.seal()?;
@@ -654,15 +650,7 @@ mod tests {
         })
     }
 
-    /// # Errors
-    /// Returns allocation, channel or waiter failure.
-    /// # Panics
-    /// Fails if a retained paging waiter resumes before sealed authority is released.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "setup/worker failures return Result while admission is checked by assertions"
-    )]
     fn releasing_a_sealed_permit_resumes_retained_waiters() -> DriverResult<()> {
         let owner = SectionSynchronization::try_new()?;
         let sealed = SectionSynchronization::begin(&owner)?.seal()?;
@@ -688,15 +676,7 @@ mod tests {
         })
     }
 
-    /// # Errors
-    /// Returns allocation or finite lease failure before acquiring mutation authority.
-    /// # Panics
-    /// Fails if paging cannot drain preparation or a sealed permit permits new paging.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "setup failures return Result while assertions verify admission transitions"
-    )]
     fn mutation_permit_controls_callback_admission_and_release() -> DriverResult<()> {
         let owner = SectionSynchronization::try_new()?;
         let preparation = SectionSynchronization::begin(&owner)?;
@@ -712,9 +692,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    /// Fails if an owning thread's Cc/MM reentry waits on itself, or a new kernel exclusion
-    /// owner can acquire the resource that a sealed publication still requires.
     #[test]
     fn kernel_section_exclusion_waits_only_for_a_sealed_publication() {
         use wdk_sys::_FS_FILTER_SECTION_SYNC_TYPE::{SyncTypeCreateSection, SyncTypeOther};
@@ -733,16 +710,7 @@ mod tests {
         assert!(!creation.accepts(SectionPhase::Sealed));
     }
 
-    /// # Errors
-    /// Returns allocation, channel or waiter failure.
-    /// # Panics
-    /// Fails if a kernel exclusion waiter resumes before the sealed permit is released, or a
-    /// successor preparation that still admits paging blocks it.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "setup/worker failures return Result while admission is checked by assertions"
-    )]
     fn kernel_exclusion_resumes_when_the_sealed_permit_is_released() -> DriverResult<()> {
         let owner = SectionSynchronization::try_new()?;
         let sealed = SectionSynchronization::begin(&owner)?.seal()?;

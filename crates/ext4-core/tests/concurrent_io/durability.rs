@@ -45,15 +45,7 @@ pub(super) fn durable_label_change(
     Ok((ticket, pending.complete(fixture.disk.complete(request)?)?))
 }
 
-/// # Errors
-/// Returns fixture, commit preparation or storage setup failures.
-/// # Panics
-/// Fails if an unsuccessful or foreign flush yields publication authority.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe the commit publication boundary"
-)]
 fn failed_or_foreign_commit_flush_cannot_publish() -> Result<()> {
     for wrong_target in [false, true] {
         let mut fixture = Fixture::new()?;
@@ -88,15 +80,7 @@ fn failed_or_foreign_commit_flush_cannot_publish() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture or pre-revocation preparation failure.
-/// # Panics
-/// Fails if an issued commit acquisition or cached reader bypasses session revocation.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe externally revoked session authority"
-)]
 fn revoked_session_rejects_issued_commit_and_cached_reads() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let ticket = fixture.coordinator.admit_mutation()?;
@@ -145,15 +129,7 @@ fn revoked_session_rejects_issued_commit_and_cached_reads() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, storage or recovery failure.
-/// # Panics
-/// Fails if a durable commit can consume a visibility grant after ownership revocation.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions distinguish a durable effect from rejected publication"
-)]
 fn revoked_session_retains_durable_commit_for_fresh_mount_recovery() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let (ticket, durable) = durable_label_change(&mut fixture)?;
@@ -179,15 +155,7 @@ fn revoked_session_retains_durable_commit_for_fresh_mount_recovery() -> Result<(
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, storage or pre-revocation publication failure.
-/// # Panics
-/// Fails if a previously granted checkpoint starts writes or reconstructs admission after revocation.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe checkpoint authority and actual lower effects"
-)]
 fn revoked_session_rejects_an_issued_checkpoint_grant() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let (ticket, durable) = durable_label_change(&mut fixture)?;
@@ -221,15 +189,7 @@ fn revoked_session_rejects_an_issued_checkpoint_grant() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture or actual checkpoint storage failure.
-/// # Panics
-/// Fails if completed home/journal writes restore a revoked mount session.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe revocation after real durability effects"
-)]
 fn revoked_session_rejects_completed_checkpoint_publication() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let (ticket, durable) = durable_label_change(&mut fixture)?;
@@ -270,15 +230,7 @@ fn revoked_session_rejects_completed_checkpoint_publication() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, storage, or journal transition failures.
-/// # Panics
-/// Fails if rejected publication loses the durable mutation or accepts another mount or ticket.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify durable-state retention and publication through real storage"
-)]
 fn durable_publications_retain_state_after_mismatched_authority() -> Result<()> {
     let mut origin = Fixture::new()?;
     let mut other = Fixture::new()?;
@@ -405,15 +357,7 @@ fn durable_publications_retain_state_after_mismatched_authority() -> Result<()> 
     Ok(())
 }
 
-/// # Errors
-/// Returns mount, write, durability or read failures while recovering an interrupted extension.
-/// # Panics
-/// Fails if data flushed without an EOF commit becomes visible through sparse extension.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe bytes after an independently interrupted persistence boundary"
-)]
 fn sparse_extension_zeroes_initialized_storage_after_interrupted_write() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
@@ -471,15 +415,7 @@ fn sparse_extension_zeroes_initialized_storage_after_interrupted_write() -> Resu
     Ok(())
 }
 
-/// # Errors
-/// Returns storage, journal, or read failure while exercising the production commit protocol.
-/// # Panics
-/// Fails if journaled bytes reach home early or are absent from the published epoch overlay.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe physical storage and published reads across the commit boundary"
-)]
 fn journaled_file_data_publishes_before_home_checkpoint() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
@@ -565,15 +501,7 @@ fn journaled_file_data_publishes_before_home_checkpoint() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, acquisition, mutation-resolution or preparation failures.
-/// # Panics
-/// Fails if revocation revalidates an older lease or an owned preparation admits another commit.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify journal ownership through real resolve and prepare boundaries"
-)]
 fn journal_acquisition_revocation_and_preparation_are_exclusive() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let ticket = fixture.coordinator.admit_mutation()?;

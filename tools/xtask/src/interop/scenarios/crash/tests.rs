@@ -1,16 +1,21 @@
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
+
 use super::*;
 
 use super::super::journal_fixtures::journal_fixture_directory;
 
-/// # Errors
-/// Returns a rejected sector-aligned effect trace.
-/// # Panics
-/// Fails if reordered persistence or device-local flush survival is omitted from the matrix.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify independent crash persistence cases"
-)]
 fn fault_matrix_covers_sector_prefixes_and_reordered_writes() -> TaskResult<()> {
     use ext4_core::StorageTarget::{ExternalJournal, Filesystem};
     let effects = [
@@ -60,15 +65,7 @@ fn fault_matrix_covers_sector_prefixes_and_reordered_writes() -> TaskResult<()> 
     );
     Ok(())
 }
-/// # Errors
-/// Returns fixture, production mutation, recovery or task-directory finalization failures.
-/// # Panics
-/// Fails if a persisted commit can be acknowledged as the predecessor after recovery.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare production barrier outcomes with raw recovered labels"
-)]
 fn commit_flush_crashes_require_the_durable_successor() -> TaskResult<()> {
     let root = crate::process::repository_root()?;
     let directory = create_task_directory(&root, "commit-crash-contract")?;
@@ -149,10 +146,6 @@ fn commit_flush_crashes_require_the_durable_successor() -> TaskResult<()> {
 
 /// A journal flush cannot make filesystem writes durable. A later filesystem write can survive
 /// while an earlier completed write on that same device is lost.
-///
-/// # Panics
-///
-/// Panics if independently durable device state or write-prefix materialization regresses.
 #[test]
 fn crash_storage_keeps_device_durability_independent() {
     let root = std::env::temp_dir();

@@ -83,18 +83,22 @@ pub(crate) fn check(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     /// Known answers cover block geometries, UUID seeding, capacity-tail semantics and mismatch.
-    /// # Errors
-    /// Returns unexpected input-boundary failures.
-    /// # Panics
-    /// Panics if a spec-derived checksum or mismatch result changes.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "known-answer assertions fail this test; input preparation remains fallible"
-    )]
     fn known_answers() -> io::Result<()> {
         assert_eq!(crc(u32::MAX, b"123456789") ^ u32::MAX, 0xe306_9283);
         for (log, maximum, answer) in [

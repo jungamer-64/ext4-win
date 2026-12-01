@@ -2,15 +2,7 @@
 
 use super::*;
 
-/// # Errors
-/// Propagates value preparation, commit, read, replacement, release and remount failures.
-/// # Panics
-/// Fails if large values change bytes, expose value inodes as namespace, or leak allocation.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe opaque values, hidden inode roles and allocation recovery"
-)]
 fn attribute_value_inodes_replace_delete_and_preserve_inline_payload() -> Result<()> {
     for features in [0x400, 0x8400] {
         let mut fixture = fixture_with_incompatible_features(features)?;
@@ -104,15 +96,7 @@ fn attribute_value_inodes_replace_delete_and_preserve_inline_payload() -> Result
     Ok(())
 }
 
-/// # Errors
-/// Propagates value/data staging, orphan cleanup, removal and remount failures.
-/// # Panics
-/// Fails if truncation loses the surviving attribute charge or removal retains it.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare persistent allocation with independently rounded value lengths"
-)]
 fn attribute_value_charge_survives_orphan_truncation() -> Result<()> {
     let mut fixture = fixture_with_incompatible_features(0x400)?;
     let file = fixture.a;
@@ -149,15 +133,10 @@ fn attribute_value_charge_survives_orphan_truncation() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Propagates independently encoded reference construction, read, release and remount failures.
-/// # Panics
-/// Fails if shared value storage is freed early or an authenticated wrong count grants a mount.
 #[test]
 #[expect(
-    clippy::panic_in_result_fn,
     clippy::disallowed_methods,
-    reason = "checked disk vectors and assertions observe physical-entry ownership independently"
+    reason = "each copied inode-body range is taken from a source range of the same checked width"
 )]
 fn attribute_value_shared_references_and_corruption() -> Result<()> {
     let mut fixture = fixture_with_incompatible_features(0x400)?;
@@ -290,15 +269,7 @@ pub(super) const NAMED_ACL: [u8; 28] = [
     1, 0, 0, 0, 1, 0, 6, 0, 2, 0, 6, 0, 233, 3, 0, 0, 4, 0, 6, 0, 16, 0, 6, 0, 32, 0, 0, 0,
 ];
 
-/// # Errors
-/// Returns fixture, ACL or mutation failure.
-/// # Panics
-/// Panics when ACL mode synchronization or directory inheritance differs from the disk contract.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare independent ACL byte and permission vectors"
-)]
 fn posix_acl_mode_and_inheritance() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;
@@ -389,15 +360,7 @@ fn posix_acl_mode_and_inheritance() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture or xattr setup failure.
-/// # Panics
-/// Panics when malformed ACLs or illegal inode-kind policies are accepted.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify ACL rejection at the persistent mutation boundary"
-)]
 fn malformed_acl_mutations_leave_committed_policy_unchanged() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;
@@ -438,15 +401,7 @@ fn malformed_acl_mutations_leave_committed_policy_unchanged() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, xattr mutation or remount failure.
-/// # Panics
-/// Panics if an empty ACL remains stored or changes the remaining inode permissions.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify persistent absence as the empty ACL contract"
-)]
 fn empty_acl_values_remove_the_reserved_slot() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;
@@ -601,15 +556,7 @@ fn shared_xattr_fixture_values(
     Ok(fixture)
 }
 
-/// # Errors
-/// Propagates shared format-vector construction, reference release, read and remount failures.
-/// # Panics
-/// Fails if shared-block owners are mistaken for extra physical value entries.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe external value retention after removing a shared block owner"
-)]
 fn attribute_value_entries_in_shared_blocks_have_one_reference() -> Result<()> {
     let mut fixture = shared_xattr_fixture_values(2, 0x400, 5, 8192)?;
     fixture.remount()?;
@@ -656,15 +603,7 @@ fn attribute_value_entries_in_shared_blocks_have_one_reference() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns independent fixture construction failures.
-/// # Panics
-/// Fails if authenticated but inconsistent xattr ownership can grant mount or write authority.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions check mount rejection and absence of storage effects"
-)]
 fn external_xattr_counts_match_exact_inode_ownership_before_mount() -> Result<()> {
     for count in [0, 1, 3] {
         let mut fixture = shared_xattr_fixture(count)?;
@@ -678,15 +617,7 @@ fn external_xattr_counts_match_exact_inode_ownership_before_mount() -> Result<()
     Ok(())
 }
 
-/// # Errors
-/// Returns mount, mutation, read, or fixture construction failures.
-/// # Panics
-/// Fails if a valid shared block update alters another inode or leaves invalid ownership.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare independently encoded shared values after remount"
-)]
 fn shared_xattr_copy_on_write_and_release_preserve_other_owners() -> Result<()> {
     let mut fixture = shared_xattr_fixture(2)?;
     fixture.remount()?;
@@ -721,15 +652,7 @@ fn shared_xattr_copy_on_write_and_release_preserve_other_owners() -> Result<()> 
     Ok(())
 }
 
-/// # Errors
-/// Returns ext4 fixture, mutation, storage or allocation failures.
-/// # Panics
-/// Fails if opaque user values change inode-read or payload-write eligibility.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe opaque ext4 attributes and committed file contents"
-)]
 fn user_xattr_values_remain_opaque_through_metadata_and_content_mutation() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;

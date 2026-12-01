@@ -139,6 +139,18 @@ pub fn set_file_dacl(path: &Path, descriptor: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::super::super::{completed, field};
     use super::*;
@@ -198,15 +210,7 @@ mod tests {
         Ok(image)
     }
 
-    /// # Errors
-    /// Returns native token, file I/O, descriptor transfer or cleanup failure.
-    /// # Panics
-    /// Fails if native round-trip truncates the independently encoded ACL or changes an ACE.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "native setup and cleanup errors propagate while assertions compare complete ACL bytes"
-    )]
     fn native_large_dacl_round_trip_preserves_every_ace() -> io::Result<()> {
         let expected = large_descriptor()?;
         let nonce = std::time::SystemTime::now()
@@ -243,15 +247,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture construction failure.
-    /// # Panics
-    /// Fails if untrusted size, representation or component extents reach filesystem publication.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture errors propagate while assertions verify invalid-input classification"
-    )]
     fn rejects_unbounded_components_before_file_access() -> io::Result<()> {
         let path = Path::new("ext4win-invalid-descriptor-must-not-reach-file-access");
         let mut cases = vec![
@@ -295,8 +291,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    /// Fails if a valid null DACL or byte-count boundary is replaced by a word-alignment restriction.
     #[test]
     fn accepts_self_relative_null_dacl_through_the_byte_limit() {
         assert!(RelativeSecurityDescriptor::capture(&NULL_DACL).is_ok());

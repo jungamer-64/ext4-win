@@ -1,3 +1,16 @@
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
+
 use alloc::boxed::Box;
 use core::ffi::c_void;
 
@@ -27,15 +40,7 @@ use crate::state::{KernelDevice, KernelFileObject, WriteCommitment};
 /// IRP_MN_MOUNT_VOLUME as a stack-location minor function byte.
 const MOUNT_VOLUME_MINOR: wdk_sys::UCHAR = 1;
 
-/// # Errors
-/// Returns malformed fixture setup failure.
-/// # Panics
-/// Fails if a user-mode request can reach scan state before kernel-origin authorization.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture failures propagate while authorization is asserted"
-)]
 fn scan_lifetime_rejects_user_origin_before_file_object_access() -> Result<(), DriverError> {
     let mut device = wdk_sys::DEVICE_OBJECT::default();
     let mut irp = wdk_sys::IRP {
@@ -119,9 +124,6 @@ fn irp_status(irp: &wdk_sys::IRP) -> wdk_sys::NTSTATUS {
     }
 }
 
-/// # Panics
-/// Panics if a context-free Close acquires a handle barrier, consumes the finalization reserve,
-/// or a missing FILE_OBJECT is accepted as a context-free Close.
 #[test]
 #[expect(
     unsafe_code,
@@ -197,8 +199,6 @@ fn context_free_close_completes_at_admission() {
     }
 }
 
-/// # Panics
-/// Fails if terminal status publication interferes with independent I/O Manager cancellation.
 #[test]
 #[expect(
     unsafe_code,
@@ -264,15 +264,7 @@ fn current_stack_fixture(
     })
 }
 
-/// # Errors
-/// Returns fixture decoding or length conversion failure.
-/// # Panics
-/// Fails if an associated request uses its master as data or bypasses its MDL's extent.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify direct-I/O selection while fixture construction remains fallible"
-)]
 fn associated_data_requests_use_their_bounded_mdl() -> Result<(), DriverError> {
     let mut device = wdk_sys::DEVICE_OBJECT::default();
     let mut master = wdk_sys::IRP::default();
@@ -309,15 +301,7 @@ fn associated_data_requests_use_their_bounded_mdl() -> Result<(), DriverError> {
     })
 }
 
-/// # Errors
-/// Returns fixture decoding or length conversion failure.
-/// # Panics
-/// Fails if a non-buffered union value or associated master becomes a data buffer.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify the native union discriminator without making fixture setup infallible"
-)]
 fn data_without_mdl_requires_the_buffered_union_arm() -> Result<(), DriverError> {
     let mut device = wdk_sys::DEVICE_OBJECT::default();
     let mut master = wdk_sys::IRP::default();
@@ -357,8 +341,6 @@ fn data_without_mdl_requires_the_buffered_union_arm() -> Result<(), DriverError>
     Ok(())
 }
 
-/// # Panics
-/// Fails if native shared-memory access corrupts a checked window or its adjacent guard byte.
 #[test]
 #[expect(
     unsafe_code,
@@ -427,10 +409,6 @@ fn requestor_copies_preserve_windows_during_native_updates() {
     assert_eq!(shared.into_inner().last(), Some(&0xE7));
 }
 
-/// # Panics
-///
-/// Panics when buffered output becomes a Rust slice before the complete declared range has
-/// been initialized.
 #[test]
 fn buffered_output_initializes_only_its_declared_range_before_borrow() {
     let mut storage = [0xA5_u8; 17];
@@ -478,15 +456,7 @@ fn buffered_output_initializes_only_its_declared_range_before_borrow() {
     );
 }
 
-/// # Errors
-/// Returns fixture decoding or native length-conversion failures.
-/// # Panics
-/// Fails if the create EA prefix is rejected or exposed as writable output.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify the create-specific captured EA buffer contract"
-)]
 fn buffered_create_borrows_the_captured_ea_input() -> Result<(), DriverError> {
     let mut storage = [0_u8, 0, 0, 0, 0, 1, 1, 0, b'a', 0, b'v'];
     let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -517,16 +487,7 @@ fn buffered_create_borrows_the_captured_ea_input() -> Result<(), DriverError> {
     })
 }
 
-/// # Errors
-/// Returns fixture decoding or native length-conversion failures.
-/// # Panics
-/// Fails if output capacity is treated as initialized input, an excess prefix changes memory,
-/// or a valid output prefix writes beyond its declared range.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify the native buffer contract while fixture failures remain fallible"
-)]
 fn buffered_control_keeps_input_initialization_and_output_capacity_distinct()
 -> Result<(), DriverError> {
     let mut storage = [0xA5_u8; 17];
@@ -574,15 +535,7 @@ fn buffered_control_keeps_input_initialization_and_output_capacity_distinct()
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture decoding or native length-conversion failures.
-/// # Panics
-/// Fails if an empty prefix requires an allocation or a nonempty prefix accepts a null buffer.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify null/empty normalization at the actual IRP boundary"
-)]
 fn buffered_prefixes_normalize_empty_and_reject_nonempty_null_storage() -> Result<(), DriverError> {
     let mut device = wdk_sys::DEVICE_OBJECT::default();
     let mut stack = wdk_sys::IO_STACK_LOCATION {
@@ -623,15 +576,7 @@ fn buffered_prefixes_normalize_empty_and_reject_nonempty_null_storage() -> Resul
     })
 }
 
-/// # Errors
-/// Returns fixture decoding or native length-conversion failures.
-/// # Panics
-/// Fails if direct/neither transfers or a mount overlay can become system-buffer Rust slices.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify that distinct native buffer ownership protocols stay opaque"
-)]
 fn buffered_access_rejects_other_native_buffer_protocols() -> Result<(), DriverError> {
     for method in [2, 3] {
         let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -686,9 +631,6 @@ fn buffered_access_rejects_other_native_buffer_protocols() -> Result<(), DriverE
     })
 }
 
-/// # Panics
-/// Panics when aggregate publication destroys upstream-owned fields, writes beyond Information,
-/// or publishes a malformed prefix before rejecting it.
 #[test]
 fn all_information_publication_preserves_upstream_fields() {
     let mut output = [0xA5_u8; 120];
@@ -754,9 +696,6 @@ fn all_information_publication_preserves_upstream_fields() {
     assert_eq!(output, previous);
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,
@@ -785,9 +724,6 @@ fn null_dispatch_target_is_invalid_parameter() {
     );
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn decoded_dispatch_target_preserves_pointers() {
     let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -800,9 +736,6 @@ fn decoded_dispatch_target_preserves_pointers() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,
@@ -828,9 +761,6 @@ fn irp_completion_writes_status_and_information_together() {
     assert_eq!(irp.IoStatus.Information, 128);
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,
@@ -857,9 +787,6 @@ fn failed_irp_completion_writes_zero_information() {
     assert_eq!(irp.IoStatus.Information, 0);
 }
 
-/// # Panics
-///
-/// Panics when post-commit failure loses the committed byte count or exact status.
 #[test]
 fn committed_failure_preserves_information() {
     let completion = IrpCompletion::from_usize(4096);
@@ -874,9 +801,6 @@ fn committed_failure_preserves_information() {
     }
 }
 
-/// # Panics
-///
-/// Panics when an empty allocation can become an invalid dangling auxiliary buffer.
 #[test]
 fn create_reparse_buffer_rejects_empty_allocation() {
     assert_eq!(
@@ -885,10 +809,6 @@ fn create_reparse_buffer_rejects_empty_allocation() {
     );
 }
 
-/// # Panics
-///
-/// Panics when a mismatched tag, declared length, or actual write length can become a sealed
-/// symbolic-link completion buffer.
 #[test]
 fn create_symlink_reparse_buffer_seals_only_exact_matching_wire_data() {
     const VALID: [u8; 22] = [
@@ -928,10 +848,6 @@ fn create_symlink_reparse_buffer_seals_only_exact_matching_wire_data() {
     );
 }
 
-/// # Panics
-///
-/// Panics when create reparse completion does not transfer the exact allocation and publish the
-/// WDK reparse status pair.
 #[test]
 #[expect(
     unsafe_code,
@@ -996,9 +912,6 @@ fn create_reparse_completion_transfers_exact_auxiliary_buffer() {
     assert_eq!(reclaimed.as_deref(), Some(EXPECTED.as_slice()));
 }
 
-/// # Panics
-///
-/// Panics when a successful handle create does not publish its exact Windows create action.
 #[test]
 #[expect(
     unsafe_code,
@@ -1044,10 +957,6 @@ fn create_handle_completion_publishes_exact_action() {
     }
 }
 
-/// # Panics
-///
-/// Panics when a successful complete-if-oplocked create loses its alternate success status or
-/// exact Windows create action.
 #[test]
 #[expect(
     unsafe_code,
@@ -1087,9 +996,6 @@ fn create_oplock_break_completion_preserves_status_and_action() {
     );
 }
 
-/// # Panics
-///
-/// Panics when a failed create request publishes ownership into the IRP tail overlay.
 #[test]
 #[expect(
     unsafe_code,
@@ -1123,8 +1029,6 @@ fn failed_create_completion_never_publishes_auxiliary_buffer() {
     assert_eq!(irp.IoStatus.Information, 0);
 }
 
-/// # Panics
-/// Fails if failed share admission loses the nonblocking break effect in the native status block.
 #[test]
 fn failed_create_sharing_preserves_break_underway_information() {
     let mut device_object = wdk_sys::DEVICE_OBJECT::default();
@@ -1151,9 +1055,6 @@ fn failed_create_sharing_preserves_break_underway_information() {
     );
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn irp_buffer_length_preserves_zero_as_typed_empty() {
     let length = IrpBufferLength::from_ulong(0);
@@ -1164,9 +1065,6 @@ fn irp_buffer_length_preserves_zero_as_typed_empty() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn current_stack_location_rejects_null_pointer() {
     let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -1190,9 +1088,6 @@ fn current_stack_location_rejects_null_pointer() {
     );
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn unsupported_filesystem_control_minor_decodes_as_unsupported() {
     let mut stack = wdk_sys::IO_STACK_LOCATION {
@@ -1206,9 +1101,6 @@ fn unsupported_filesystem_control_minor_decodes_as_unsupported() {
     );
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn unsupported_directory_control_minor_decodes_as_unsupported() {
     let mut stack = wdk_sys::IO_STACK_LOCATION {
@@ -1222,9 +1114,6 @@ fn unsupported_directory_control_minor_decodes_as_unsupported() {
     );
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn mount_volume_stack_preserves_vpb_and_target() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -1254,9 +1143,6 @@ fn mount_volume_stack_preserves_vpb_and_target() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,
@@ -1297,9 +1183,6 @@ fn file_system_control_stack_decodes_supported_user_control() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn file_system_control_stack_rejects_unsupported_control_before_handler() {
     let mut stack = wdk_sys::IO_STACK_LOCATION {
@@ -1327,9 +1210,6 @@ fn file_system_control_stack_rejects_unsupported_control_before_handler() {
     }
 }
 
-/// # Panics
-///
-/// Panics when the payload-free lifecycle IOCTL loses its exact stack identity.
 #[test]
 fn device_control_stack_preserves_payload_shape_and_control_code() {
     let mut stack = wdk_sys::IO_STACK_LOCATION {
@@ -1359,9 +1239,6 @@ fn device_control_stack_preserves_payload_shape_and_control_code() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn ext4win_private_fsctl_codes_decode_to_domain_variants() {
     assert_eq!(
@@ -1390,8 +1267,6 @@ fn ext4win_private_fsctl_codes_decode_to_domain_variants() {
     );
 }
 
-/// # Panics
-/// Fails if a write-capable, non-reading or write-sharing handle admits protection preparation.
 #[test]
 #[expect(
     unsafe_code,
@@ -1424,9 +1299,6 @@ fn verity_preparation_requires_a_read_handle_excluding_write_sharing() {
     }
 }
 
-/// # Panics
-///
-/// Panics when the standard volume-control wire codes drift from the Windows ABI.
 #[test]
 fn standard_volume_fsctl_codes_decode_to_domain_variants() {
     assert_eq!(
@@ -1455,9 +1327,6 @@ fn standard_volume_fsctl_codes_decode_to_domain_variants() {
     );
 }
 
-/// # Panics
-///
-/// Panics when request and break-continuation oplock controls can cross the wrong mutation lane.
 #[test]
 fn oplock_control_action_is_conservative_at_the_buffered_boundary() {
     assert_eq!(
@@ -1495,9 +1364,6 @@ fn oplock_control_action_is_conservative_at_the_buffered_boundary() {
     );
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,
@@ -1590,9 +1456,6 @@ fn create_stack_preserves_access_share_options_and_ea_length() {
     }
 }
 
-/// # Panics
-///
-/// Panics when a special create stack flag is silently treated as an ordinary open.
 #[test]
 fn create_stack_rejects_unimplemented_special_flag_protocols() {
     for flag in [
@@ -1629,8 +1492,6 @@ fn create_stack_rejects_unimplemented_special_flag_protocols() {
     }
 }
 
-/// # Panics
-/// Fails if paging-file setup rejects the Memory Manager's creation and sharing contract.
 #[test]
 fn paging_file_create_accepts_initialization_and_shared_control_opens() {
     let decode = |access, disposition, share, options| {
@@ -1691,9 +1552,6 @@ fn paging_file_create_accepts_initialization_and_shared_control_opens() {
     );
 }
 
-/// # Panics
-///
-/// Panics when a destructive file disposition is accepted with `FILE_DIRECTORY_FILE`.
 #[test]
 fn create_stack_rejects_directory_destructive_dispositions() {
     for disposition in [
@@ -1721,9 +1579,6 @@ fn create_stack_rejects_directory_destructive_dispositions() {
     }
 }
 
-/// # Panics
-///
-/// Panics when existing-object dispositions do not add virtual operation access.
 #[test]
 fn create_parameters_separate_handle_access_from_operation_access() {
     let requested_access = wdk_sys::FILE_READ_ATTRIBUTES;
@@ -1777,9 +1632,6 @@ fn create_parameters_separate_handle_access_from_operation_access() {
     }
 }
 
-/// # Panics
-///
-/// Panics when delete-on-close bypasses its required `DELETE` authority.
 #[test]
 fn create_stack_rejects_delete_on_close_without_delete_access() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -1802,9 +1654,6 @@ fn create_stack_rejects_delete_on_close_without_delete_access() {
     }
 }
 
-/// # Panics
-///
-/// Panics when delete-on-close is not retained as an explicit create domain value.
 #[test]
 fn create_stack_decodes_authorized_delete_on_close() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -1838,9 +1687,6 @@ fn create_stack_decodes_authorized_delete_on_close() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn create_stack_decodes_no_intermediate_buffering() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -1896,9 +1742,6 @@ fn create_stack_decodes_no_intermediate_buffering() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn create_stack_decodes_open_reparse_point() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -1928,9 +1771,6 @@ fn create_stack_decodes_open_reparse_point() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn create_stack_decodes_file_reference_name_interpretation() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -1960,9 +1800,6 @@ fn create_stack_decodes_file_reference_name_interpretation() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn create_stack_decodes_alertable_synchronous_io() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -1995,9 +1832,6 @@ fn create_stack_decodes_alertable_synchronous_io() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn create_stack_rejects_synchronous_io_without_synchronize_access() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -2029,9 +1863,6 @@ fn create_stack_rejects_synchronous_io_without_synchronize_access() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn create_stack_rejects_conflicting_synchronous_io_modes() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -2064,9 +1895,6 @@ fn create_stack_rejects_conflicting_synchronous_io_modes() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn create_stack_rejects_unsupported_options_before_handler() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -2095,9 +1923,6 @@ fn create_stack_rejects_unsupported_options_before_handler() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,
@@ -2146,9 +1971,6 @@ fn query_ea_stack_decodes_name_selection_length_and_emission() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn query_ea_stack_decodes_index_selection() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -2178,9 +2000,6 @@ fn query_ea_stack_decodes_index_selection() {
     }
 }
 
-/// # Panics
-///
-/// Panics when restart and continuation requests collapse into one EA cursor transition.
 #[test]
 fn query_ea_stack_distinguishes_restart_from_current_cursor() {
     for (flags, expected) in [
@@ -2214,9 +2033,6 @@ fn query_ea_stack_distinguishes_restart_from_current_cursor() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,
@@ -2248,9 +2064,6 @@ fn set_ea_stack_preserves_file_object_and_length() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,
@@ -2290,9 +2103,6 @@ fn query_security_stack_preserves_file_object_information_and_length() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn query_security_stack_rejects_sacl_at_decode() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -2318,9 +2128,6 @@ fn query_security_stack_rejects_sacl_at_decode() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn query_security_stack_rejects_unsupported_bits_at_decode() {
     const LABEL_SECURITY_INFORMATION: wdk_sys::SECURITY_INFORMATION = 0x10;
@@ -2348,9 +2155,6 @@ fn query_security_stack_rejects_unsupported_bits_at_decode() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn set_volume_stack_preserves_length_and_class() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -2372,9 +2176,6 @@ fn set_volume_stack_preserves_length_and_class() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn query_volume_stack_decodes_supported_information_class() {
     for (raw, expected) in [
@@ -2406,9 +2207,6 @@ fn query_volume_stack_decodes_supported_information_class() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn volume_information_stack_rejects_unsupported_class_before_handler() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -2431,9 +2229,6 @@ fn volume_information_stack_rejects_unsupported_class_before_handler() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,
@@ -2473,9 +2268,6 @@ fn set_security_stack_preserves_file_object_information_and_descriptor() {
     }
 }
 
-/// # Panics
-///
-/// Panics when read starting points or lock keys are decoded incorrectly.
 #[test]
 fn read_stack_decodes_absolute_and_current_positions() {
     let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
@@ -2518,9 +2310,6 @@ fn read_stack_decodes_absolute_and_current_positions() {
     }
 }
 
-/// # Panics
-///
-/// Panics when invalid read sentinels cross the IRP boundary.
 #[test]
 fn read_stack_rejects_end_of_file_and_unknown_negative_positions() {
     for raw_offset in [
@@ -2555,9 +2344,6 @@ fn read_stack_rejects_end_of_file_and_unknown_negative_positions() {
     }
 }
 
-/// # Panics
-///
-/// Panics when write starting points or lock keys are decoded incorrectly.
 #[test]
 fn write_stack_decodes_absolute_current_and_end_positions() {
     let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
@@ -2604,9 +2390,6 @@ fn write_stack_decodes_absolute_current_and_end_positions() {
     }
 }
 
-/// # Panics
-///
-/// Panics when an unknown negative write position crosses the IRP boundary.
 #[test]
 fn write_stack_rejects_unknown_negative_position() {
     let mut stack = wdk_sys::IO_STACK_LOCATION {
@@ -2634,9 +2417,6 @@ fn write_stack_rejects_unknown_negative_position() {
     }
 }
 
-/// # Panics
-///
-/// Panics when paging flags are not isolated from normal handle I/O.
 #[test]
 fn dispatch_target_decodes_data_io_kind() {
     let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -2659,9 +2439,6 @@ fn dispatch_target_decodes_data_io_kind() {
     }
 }
 
-/// # Panics
-///
-/// Panics when desired access does not produce one exclusive write authority.
 #[test]
 fn granted_access_projects_regular_file_write_authority() {
     for (raw, expected) in [
@@ -2686,17 +2463,7 @@ fn granted_access_projects_regular_file_write_authority() {
 
 /// Forced user-mode checks must reach the native security check even when a kernel request
 /// carries previously granted access. The user-mode harness reports native checks unsupported.
-/// # Panics
-///
-/// Panics if cached kernel rights bypass a forced user-mode check.
-/// # Errors
-///
-/// Returns fixture construction failures or an unexpected trusted-kernel authorization error.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "test assertions report contract failures while Result propagates fixture setup errors"
-)]
 fn forced_user_access_does_not_reuse_kernel_grants() -> Result<(), DriverError> {
     let security = ext4_core::Ext4Security::new(
         ext4_core::Ext4Owner::new(
@@ -2750,9 +2517,6 @@ fn forced_user_access_does_not_reuse_kernel_grants() -> Result<(), DriverError> 
     Ok(())
 }
 
-/// # Panics
-///
-/// Panics if generic mapping expands descriptor-dependent maximum access prematurely.
 #[test]
 fn generic_mapping_preserves_maximum_for_security_evaluation() {
     assert_eq!(
@@ -2761,9 +2525,6 @@ fn generic_mapping_preserves_maximum_for_security_evaluation() {
     );
 }
 
-/// # Panics
-///
-/// Panics when `DELETE` is not retained as an explicit handle authority.
 #[test]
 fn granted_access_projects_delete_authority() {
     assert_eq!(
@@ -2786,9 +2547,6 @@ fn granted_access_projects_delete_authority() {
     assert_eq!(super::DeleteAccess::Granted.require(), Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when `FILE_WRITE_ATTRIBUTES` is not retained as an explicit handle authority.
 #[test]
 fn granted_access_projects_file_attributes_write_authority() {
     assert_eq!(
@@ -2806,9 +2564,6 @@ fn granted_access_projects_file_attributes_write_authority() {
     );
 }
 
-/// # Panics
-///
-/// Panics when no-intermediate append access is rejected before EOF is known.
 #[test]
 fn create_stack_accepts_no_intermediate_append_access() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -2845,9 +2600,6 @@ fn create_stack_accepts_no_intermediate_append_access() {
     }
 }
 
-/// # Panics
-///
-/// Panics when FilePositionInformation is not accepted for set-information.
 #[test]
 fn set_file_stack_decodes_position_information() {
     let mut stack = wdk_sys::IO_STACK_LOCATION {
@@ -2875,9 +2627,6 @@ fn set_file_stack_decodes_position_information() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,
@@ -2916,9 +2665,6 @@ fn query_file_stack_preserves_file_object_length_and_class() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn query_file_stack_decodes_name_attribute_tag_and_link_classes() {
     let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
@@ -2981,9 +2727,6 @@ fn query_file_stack_decodes_name_attribute_tag_and_link_classes() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,
@@ -3022,9 +2765,6 @@ fn set_file_stack_preserves_file_object_length_and_class() {
     }
 }
 
-/// # Panics
-///
-/// Panics when hard-link information classes return to the invalid-class boundary.
 #[test]
 fn set_file_stack_retains_eof_protocol_and_namespace_parent() {
     let mut file = wdk_sys::FILE_OBJECT::default();
@@ -3112,9 +2852,6 @@ fn set_file_stack_retains_eof_protocol_and_namespace_parent() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn file_information_stack_rejects_unsupported_class_before_handler() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -3140,9 +2877,6 @@ fn file_information_stack_rejects_unsupported_class_before_handler() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,
@@ -3189,9 +2923,6 @@ fn query_directory_stack_decodes_restart_pattern_length_class_and_emission() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn query_directory_stack_decodes_names_class() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -3217,8 +2948,6 @@ fn query_directory_stack_decodes_names_class() {
     }
 }
 
-/// # Panics
-/// Fails if a repeated search expression restarts enumeration without an explicit scan flag.
 #[test]
 fn query_directory_search_expression_does_not_select_cursor_position() {
     let result = (|| -> Result<(), DriverError> {
@@ -3260,9 +2989,6 @@ fn query_directory_search_expression_does_not_select_cursor_position() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when an identity-bearing directory class no longer enters its exact wire domain.
 #[test]
 fn query_directory_stack_decodes_identity_classes() {
     for (raw, expected) in [
@@ -3317,9 +3043,6 @@ fn query_directory_stack_decodes_identity_classes() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn query_directory_stack_decodes_index_cursor() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -3350,9 +3073,6 @@ fn query_directory_stack_decodes_index_cursor() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,
@@ -3421,10 +3141,6 @@ fn notify_directory_stack_decodes_filter_and_scope() {
     }
 }
 
-/// # Panics
-///
-/// Panics when the extended notify minor function or its output format is decoded through the
-/// standard notification contract.
 #[test]
 fn notify_directory_ex_stack_preserves_minor_and_information_class() {
     for (raw, expected) in [
@@ -3467,9 +3183,6 @@ fn notify_directory_ex_stack_preserves_minor_and_information_class() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn notify_directory_stack_rejects_empty_and_unknown_filters() {
     let mut stack = wdk_sys::IO_STACK_LOCATION {
@@ -3500,9 +3213,6 @@ fn notify_directory_stack_rejects_empty_and_unknown_filters() {
     }
 }
 
-/// # Panics
-///
-/// Panics when create oplock flags stop normalizing to one unambiguous domain policy.
 #[test]
 fn create_oplock_policy_rejects_ambiguous_flags() {
     let desired = DesiredAccess::from_raw(wdk_sys::FILE_READ_ATTRIBUTES);
@@ -3531,9 +3241,6 @@ fn create_oplock_policy_rejects_ambiguous_flags() {
     );
 }
 
-/// # Panics
-///
-/// Panics when filter-oplock reservation accepts anything except the documented exact open.
 #[test]
 fn reserve_filter_oplock_requires_exact_access_and_sharing() {
     let shared = ShareAccess::from_raw(FILE_SHARE_ACCESS_MASK);
@@ -3571,8 +3278,6 @@ fn reserve_filter_oplock_requires_exact_access_and_sharing() {
         Err(DriverError::InvalidParameter)
     );
 }
-/// # Panics
-/// Panics when normalized-name disclosure does not require traversal for a file-id open.
 #[test]
 fn normalized_names_retain_create_time_traversal_authority() {
     use crate::state::{NormalizedNameAccess, OpenedLocation};
@@ -3605,8 +3310,6 @@ fn normalized_names_retain_create_time_traversal_authority() {
     );
 }
 
-/// # Panics
-/// Panics if device-scoped PnP requires a FILE_OBJECT or loses documented minor semantics.
 #[test]
 fn pnp_minors_decode_without_a_file_object() {
     for (raw, expected, seeds_success) in [
@@ -3630,8 +3333,6 @@ fn pnp_minors_decode_without_a_file_object() {
     }
 }
 
-/// # Panics
-/// Fails if exclusive read admission loses FILE_DISALLOW_EXCLUSIVE while share accounting changes.
 #[test]
 fn exclusive_open_permission_is_independent_of_returned_handle_rights() {
     for (options, share, required) in [
@@ -3662,16 +3363,12 @@ fn exclusive_open_permission_is_independent_of_returned_handle_rights() {
     }
 }
 
-/// # Panics
-/// Fails if Windows reset completions lose their specification-defined result values.
 #[test]
 fn destructive_create_actions_use_native_information_values() {
     assert_eq!(super::CreateAction::Overwritten.as_ulong(), 3);
     assert_eq!(super::CreateAction::Superseded.as_ulong(), 0);
 }
 
-/// # Panics
-/// Fails when native EA rejection loses the offending record's byte offset.
 #[test]
 fn ea_validation_failure_preserves_record_offset() {
     let completion = IrpCompletion::from_error(DriverError::InvalidEaBuffer { offset: 28 });

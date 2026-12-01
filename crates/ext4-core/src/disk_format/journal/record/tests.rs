@@ -1,3 +1,8 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use super::*;
 
 use crate::disk::block::BlockAddress;
@@ -7,9 +12,6 @@ use alloc::vec;
 
 use super::super::tests::{TEST_UUID, partial_commit_block_fixture, test_external_journal};
 
-/// # Panics
-///
-/// Panics when descriptor UUID ownership or `SAME_UUID` encoding differs from JBD2.
 #[test]
 fn every_descriptor_requires_an_explicit_first_uuid() {
     let outcome = (|| -> Result<()> {
@@ -63,10 +65,6 @@ fn every_descriptor_requires_an_explicit_first_uuid() {
     assert_eq!(outcome, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when the feature-dependent tag stride or first-tag UUID position differs from the
-/// Linux `journal_tag_bytes()` wire contract.
 #[test]
 fn descriptor_tag_stride_matches_jbd2_feature_layout() {
     let outcome = (|| -> Result<()> {
@@ -110,9 +108,6 @@ fn descriptor_tag_stride_matches_jbd2_feature_layout() {
     assert_eq!(outcome, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when checksum-v2/v3 commit blocks populate the checksum-v1 metadata bytes.
 #[test]
 fn metadata_checksum_commit_header_keeps_v1_fields_zero() {
     let outcome = (|| -> Result<()> {
@@ -140,10 +135,6 @@ fn metadata_checksum_commit_header_keeps_v1_fields_zero() {
     assert_eq!(outcome, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when checksum-v2/v3 recovery rejects an authenticated partial commit or accepts a
-/// corrupted persisted header.
 #[test]
 fn metadata_checksum_commit_accepts_only_authenticated_zero_filled_tail() {
     let outcome = (|| -> Result<()> {
@@ -175,10 +166,6 @@ fn metadata_checksum_commit_accepts_only_authenticated_zero_filled_tail() {
     assert_eq!(outcome, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when a checksummed revoke block treats its block-end checksum tail as part of
-/// `r_count` instead of an independent wire field.
 #[test]
 fn revoke_count_excludes_the_independent_checksum_tail() {
     let outcome = (|| -> Result<()> {

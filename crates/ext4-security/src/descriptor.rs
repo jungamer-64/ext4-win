@@ -401,18 +401,22 @@ fn class(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Returns fixture construction failure.
-    /// # Panics
-    /// Fails if separate group entries combine partial rights for one composite request.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions verify projection after fallible fixture construction"
-    )]
     fn composite_group_projection_requires_one_complete_match() -> Result<(), Error> {
         let acl = ext4_core::PosixAcl::parse(&[
             1, 0, 0, 0, 1, 0, 6, 0, 4, 0, 4, 0, 8, 0, 2, 0, 200, 0, 0, 0, 16, 0, 6, 0, 32, 0, 0, 0,

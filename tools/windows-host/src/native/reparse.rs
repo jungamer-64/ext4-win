@@ -262,13 +262,14 @@ fn require_ea(file: &FileHandle, expected: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::AlignedEa;
 
     /// The wrapper keeps EA records at the longword alignment required by the native API.
-    ///
-    /// # Panics
-    /// Panics if the alignment wrapper no longer provides the required longword boundary.
     #[test]
     fn ea_records_use_longword_alignment() {
         assert_eq!(core::mem::align_of::<AlignedEa<15>>(), 4);

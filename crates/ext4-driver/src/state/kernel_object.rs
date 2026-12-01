@@ -683,6 +683,18 @@ impl KernelVpb {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
@@ -719,18 +731,10 @@ mod tests {
         fn ext4win_file_clear_flags(file: wdk_sys::PFILE_OBJECT, flags: wdk_sys::ULONG);
     }
 
-    /// # Errors
-    /// Returns failure of either joined flag-update worker.
-    /// # Panics
-    /// Fails if cache updates lose lifecycle or OS bits, or snapshots observe a revoked cleanup bit.
     #[test]
     #[expect(
         unsafe_code,
         reason = "the scoped native fixture owns its cache bit while Rust exercises production flag observations"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture and join failures propagate while assertions check concurrent native flag semantics"
     )]
     fn cache_flags_preserve_concurrent_cleanup_and_admission_observations() -> DriverResult<()> {
         let stable = wdk_sys::FO_HANDLE_CREATED | wdk_sys::FO_SYNCHRONOUS_IO;

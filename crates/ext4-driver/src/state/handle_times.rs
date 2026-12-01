@@ -109,12 +109,14 @@ impl HandleTimestampState {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::*;
     use ext4_core::Ext4Timestamp;
 
-    /// # Panics
-    /// Panics if one handle's suppression affects another handle or an unsuppressed field.
     #[test]
     fn independent_handles_preserve_only_selected_automatic_timestamps() {
         let first = HandleTimestampState::new();

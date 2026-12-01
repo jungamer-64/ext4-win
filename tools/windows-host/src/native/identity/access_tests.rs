@@ -1,4 +1,17 @@
 //! Windows Security Reference Monitor oracle using real, deny-only and restricted tokens.
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
+
 use super::*;
 use ext4_core::{Ext4Gid, Ext4Owner, Ext4Permissions, Ext4Security, Ext4Uid};
 use ext4_security::{
@@ -113,14 +126,6 @@ fn restricted(token: &OwnedHandle, sid: Sid, deny_only: bool) -> io::Result<Owne
         OwnedHandle::from_raw_handle(result)
     })
 }
-/// # Errors
-/// Returns oracle setup or native execution failure.
-/// # Panics
-/// Panics if the Windows observable class and maximum-right contracts differ.
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "native oracle failures propagate while assertions compare independently specified permission vectors"
-)]
 #[test]
 fn native_owner_group_priority_and_maximum_rights() -> io::Result<()> {
     let source = process_token()?;
@@ -209,14 +214,6 @@ fn native_owner_group_priority_and_maximum_rights() -> io::Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Requires an elevated token containing SeTakeOwnershipPrivilege and SeSecurityPrivilege.
-/// # Panics
-/// Panics if explicit privileged rights fail or maximum exploration includes them.
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "native privilege admission errors propagate while assertions verify explicit-only rights"
-)]
 #[test]
 #[ignore = "requires an elevated Windows token with ownership and security privileges"]
 fn native_explicit_privileges_contract() -> io::Result<()> {
@@ -244,16 +241,8 @@ fn native_explicit_privileges_contract() -> io::Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Requires an elevated token containing backup and restore privileges.
-/// # Panics
-/// Panics if native privilege evaluation treats a disabled privilege as operation authority.
 #[test]
 #[ignore = "requires an elevated Windows token with backup and restore privileges"]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "token errors propagate; assertions verify native privilege authority"
-)]
 fn native_backup_restore_privileges_contract() -> io::Result<()> {
     let source = process_token()?;
     let token = impersonation(&source)?;
@@ -292,17 +281,8 @@ fn native_backup_restore_privileges_contract() -> io::Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Requires an elevated token containing SeRestorePrivilege.
-/// # Panics
-/// Fails if the namespace scenario fails, the private token lacks restore authority, or an
-/// operation failure loses its native error code or changes the caller's effective identity.
 #[test]
 #[ignore = "requires an elevated Windows token with restore privilege"]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "native privilege admission and filesystem failures propagate before contract assertions"
-)]
 fn native_restore_namespace_contract() -> io::Result<()> {
     let caller = effective_identity()?;
     let nonce = std::time::SystemTime::now()
@@ -357,15 +337,7 @@ fn native_restore_namespace_contract() -> io::Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns native token, validated ACL, identity or descriptor failure.
-/// # Panics
-/// Panics if named-user precedence, ACL mask or composite group requests differ from POSIX.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "native token decisions are compared with independent POSIX ACL vectors"
-)]
 fn native_posix_acl_precedence_mask_and_group_requests() -> io::Result<()> {
     let source = process_token()?;
     let user = token_sid(&source, TokenUser)?;

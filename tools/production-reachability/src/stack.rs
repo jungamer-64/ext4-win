@@ -669,6 +669,10 @@ fn constant_elements(values: &str) -> Option<Vec<&str>> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
 mod tests {
     use super::*;
     use pe_unwind::{FrameTable, RuntimeFrame};
@@ -730,8 +734,6 @@ mod tests {
     }
 
     /// Vtable dispatch reaches only its slot and the measured chain sums frames and returns.
-    /// # Errors
-    /// Returns malformed fixtures or an unexpected measurement.
     #[test]
     fn vtable_dispatch_is_measured_against_reserve() -> GateResult<()> {
         let module = IrModule::parse(&dispatch_fixture(71_680))?;
@@ -756,8 +758,6 @@ mod tests {
     }
 
     /// A chain that leaves less than one standard stack is reported with its deepest path.
-    /// # Errors
-    /// Returns malformed fixtures or a missing budget violation.
     #[test]
     fn exhausted_reserve_is_rejected() -> GateResult<()> {
         let module = IrModule::parse(&dispatch_fixture(26_000))?;
@@ -784,8 +784,6 @@ mod tests {
     }
 
     /// Recursion, non-constant sizes and an executor outside every callout have no bound.
-    /// # Errors
-    /// Returns malformed fixtures or a missing violation.
     #[test]
     fn unbounded_stacks_are_rejected() -> GateResult<()> {
         let recursive = dispatch_fixture(71_680).replace(
@@ -823,8 +821,6 @@ mod tests {
     }
 
     /// A function pointer that is not a vtable load reaches every address-taken match.
-    /// # Errors
-    /// Returns malformed fixtures or an unexpected measurement.
     #[test]
     fn plain_function_pointers_use_signature_targets() -> GateResult<()> {
         let fixture = dispatch_fixture(71_680).replace(

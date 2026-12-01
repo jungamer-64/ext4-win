@@ -1,10 +1,13 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use super::*;
 use crate::irp::ReceivedIrp;
 use crate::request::file_info::test_support::*;
 use alloc::{vec, vec::Vec};
 
-/// # Panics
-/// Fails if ordinary rename replaces a directory/read-only file or bypasses a required access check.
 #[test]
 fn rename_replacement_preserves_directory_and_readonly_contracts() {
     assert_eq!(
@@ -67,9 +70,6 @@ fn namespace_information_input(units: &[u16]) -> Option<alloc::vec::Vec<u8>> {
     Some(input)
 }
 
-/// # Panics
-///
-/// Panics when rename-ex flags select the wrong collision policy or admit unsupported behavior.
 #[test]
 fn rename_ex_flags_decode_collision_and_reject_unsupported_semantics() {
     let mut input = [0_u8; super::FILE_NAMESPACE_NAME_OFFSET + 2];
@@ -114,9 +114,6 @@ fn rename_ex_flags_decode_collision_and_reject_unsupported_semantics() {
     );
 }
 
-/// # Panics
-///
-/// Panics when hard-link legacy/extended collision semantics drift.
 #[test]
 fn hard_link_flags_decode_collision_and_reject_unimplemented_semantics() {
     let mut input = [0_u8; super::FILE_NAMESPACE_NAME_OFFSET + 2];
@@ -158,9 +155,6 @@ fn hard_link_flags_decode_collision_and_reject_unimplemented_semantics() {
     }
 }
 
-/// # Panics
-///
-/// Panics when the Windows hard-link limit or archive transition drifts.
 #[test]
 fn hard_link_count_and_archive_boundaries_are_explicit() {
     let below_limit = Ext4LinkCount::new(1023);
@@ -196,9 +190,6 @@ fn hard_link_count_and_archive_boundaries_are_explicit() {
     );
 }
 
-/// # Panics
-///
-/// Panics when vacant and replacement destinations select the wrong parent effect.
 #[test]
 fn hard_link_destinations_preserve_parent_oplock_effects() {
     let vacant = super::PreparedNamespaceDestination::Vacant;
@@ -227,9 +218,6 @@ fn hard_link_destinations_preserve_parent_oplock_effects() {
     }
 }
 
-/// # Panics
-///
-/// Panics when namespace path bases or relative-path rejection drift.
 #[test]
 fn namespace_target_distinguishes_opened_parent_from_volume_root() {
     let truncated = [0_u8; core::mem::size_of::<wdk_sys::FILE_LINK_INFORMATION>() - 1];
@@ -278,9 +266,6 @@ fn namespace_target_distinguishes_opened_parent_from_volume_root() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn root_directory_requires_the_io_manager_resolved_parent() {
     let mut input = [0_u8; super::FILE_NAMESPACE_ROOT_DIRECTORY_OFFSET + 8];
@@ -298,8 +283,6 @@ fn root_directory_requires_the_io_manager_resolved_parent() {
     assert_eq!(super::has_root_directory(&input), Ok(true));
 }
 
-/// # Panics
-/// Panics if a captured DOS/NT prefix overrides the Windows-resolved parent or root-handle state.
 #[test]
 fn resolved_namespace_parent_uses_only_the_destination_leaf() {
     for name in ["\\??\\X:\\outside\\target", "relative\\target", "target"] {
@@ -335,9 +318,6 @@ fn resolved_namespace_parent_uses_only_the_destination_leaf() {
         }
     }
 }
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use super::super::{backing::InternalJournalLayout, tests::test_extent};
 use super::*;
 
@@ -9,9 +14,6 @@ use core::marker::PhantomData;
 
 use super::super::tests::{TEST_UUID, test_external_journal, test_superblock};
 
-/// # Panics
-///
-/// Panics when exact tag widths do not cause a second descriptor at the wire boundary.
 #[test]
 fn descriptor_capacity_drives_multi_descriptor_credits() {
     let outcome = (|| -> Result<()> {
@@ -77,9 +79,6 @@ fn descriptor_capacity_drives_multi_descriptor_credits() {
     assert_eq!(outcome, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when block-number width, ring wrapping, or sequence wrapping is encoded incorrectly.
 #[test]
 fn transaction_encoding_obeys_64bit_and_wrapping_domains() {
     let outcome = (|| -> Result<()> {
@@ -131,9 +130,6 @@ fn transaction_encoding_obeys_64bit_and_wrapping_domains() {
     assert_eq!(outcome, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when commit construction accepts duplicate, out-of-range, or journal-owned targets.
 #[test]
 fn commit_rejects_invalid_home_block_sets_before_serialization() {
     let outcome = (|| -> Result<()> {

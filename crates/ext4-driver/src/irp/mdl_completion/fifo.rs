@@ -101,19 +101,23 @@ unsafe fn driver_slots(irp: &mut KernelIrp) -> &mut [*mut c_void; 4] {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     use crate::kernel::status::{DriverError, DriverResult};
 
-    /// # Errors
-    /// Returns an invariant failure if a live test request cannot be represented or dequeued.
-    /// # Panics
-    /// Fails if consuming actions reorder, repeat, disappear or retain queue-owned slots.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixture construction accompanies assertions of completion ownership"
-    )]
     #[expect(
         unsafe_code,
         reason = "local initialized WDK records remain pinned throughout FIFO ownership"

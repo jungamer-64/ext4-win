@@ -389,10 +389,12 @@ unsafe extern "system" {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::*;
-    /// # Panics
-    /// Fails if handle permission can override inode protection or terminal volume reliability.
     #[test]
     fn cached_data_respects_inode_and_volume_protection() {
         assert!(data_transfer_admitted(0, 1, 1, false));
@@ -403,8 +405,6 @@ mod tests {
         assert!(data_transfer_admitted(1, 0, 0, true));
         assert!(!data_transfer_admitted(2, 1, 1, true));
     }
-    /// # Panics
-    /// Fails if Fast I/O bypasses independent gates or accepts an out-of-EOF/overflow range.
     #[test]
     fn transfer_requires_live_cached_in_eof_authority() {
         let flags = wdk_sys::FO_CACHE_SUPPORTED;
@@ -428,8 +428,6 @@ mod tests {
         assert_eq!(admitted_range(i64::MAX, 1, i64::MAX), None);
     }
 
-    /// # Panics
-    /// Fails if metadata queries require a cache map or bypass media/oplock exclusion.
     #[test]
     fn metadata_query_admission_is_independent_of_cache_residency() {
         assert!(metadata_query_admitted(0, 1, 1, 0, 0, 0));

@@ -1,7 +1,10 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use super::*;
 
-/// # Panics
-/// Fails if a literal or wildcard search ignores the open-time case policy or Windows Unicode folding.
 #[test]
 fn directory_search_uses_opened_case_policy_for_literal_and_wildcard_names() {
     let result = (|| -> DriverResult<()> {
@@ -29,9 +32,6 @@ fn directory_search_uses_opened_case_policy_for_literal_and_wildcard_names() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when the Windows wildcard matcher loses long-name matching semantics.
 #[test]
 fn directory_wildcard_pattern_matches_long_windows_names() {
     let pattern = super::DirectoryNameExpression::from_utf16(
@@ -81,9 +81,6 @@ fn directory_wildcard_pattern_matches_long_windows_names() {
     assert_eq!(pattern.matches(&rejected), Ok(false));
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn directory_wildcard_pattern_rejects_non_name_units() {
     assert_eq!(
@@ -102,10 +99,6 @@ fn directory_wildcard_pattern_rejects_non_name_units() {
     );
 }
 
-/// # Panics
-///
-/// Panics when a queue-owned UTF-16 pattern is not converted into the same wildcard domain
-/// used by the directory emitter.
 #[test]
 fn prepared_directory_pattern_uses_owned_utf16_units() {
     let mut units = crate::memory::DriverVec::new();
@@ -131,8 +124,6 @@ fn prepared_directory_pattern_uses_owned_utf16_units() {
     ));
 }
 
-/// # Panics
-/// Fails if a later expression or restart replaces the first captured search.
 #[test]
 fn initial_search_expression_survives_restart_and_later_requests() {
     let result = (|| -> DriverResult<()> {
@@ -169,8 +160,6 @@ fn initial_search_expression_survives_restart_and_later_requests() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if unsuccessful output publication consumes records or marks an initial query complete.
 #[test]
 fn directory_publication_requires_successful_copy() {
     let search = DirectorySearch::new();
@@ -192,8 +181,6 @@ fn directory_publication_requires_successful_copy() {
     assert!(search.completed());
 }
 
-/// # Panics
-/// Fails if DOS wildcard expressions are rejected or lose their Windows meaning.
 #[test]
 fn directory_dos_expressions_match_native_vectors() {
     let result = (|| -> DriverResult<()> {

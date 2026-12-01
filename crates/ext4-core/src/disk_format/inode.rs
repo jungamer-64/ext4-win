@@ -2136,16 +2136,20 @@ fn parse_times(raw: &[u8]) -> Result<Ext4Times> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
-    /// # Errors
-    /// Returns malformed reference accounting for an expected valid transition.
-    /// # Panics
-    /// Fails when DIR_NLINK state changes under increment/decrement or saturation.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare ext4 directory reference accounting transitions"
-    )]
     fn directory_link_accounting_preserves_uncounted_state() -> crate::Result<()> {
         use super::DirectoryLinkEncoding;
         let uncounted = Ext4LinkCount::UncountedDirectory;
@@ -2181,15 +2185,7 @@ mod tests {
     }
 
     /// Independent wire vectors cover signed base seconds, every epoch, and fractional precision.
-    /// # Errors
-    /// Returns a decoding or encoding failure for an expected valid time.
-    /// # Panics
-    /// Fails when the external ext4 time encoding or inode-field boundary differs.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare independent on-disk timestamp vectors"
-    )]
     fn timestamp_wire_vectors_and_declared_fields() -> crate::Result<()> {
         use super::{Ext4Timestamp, parse_times};
         use crate::disk::endian::put_le_u16;
@@ -2252,15 +2248,7 @@ mod tests {
     use crate::disk::endian::{put_le_u16, put_le_u32};
     use crate::error::{Error, Result};
 
-    /// # Errors
-    /// Returns fixture encoding failure or an unexpected layout result.
-    /// # Panics
-    /// Fails if an unaligned or out-of-record extra span is admitted, or an aligned one rejected.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare independently chosen i_extra_isize values with layout admission"
-    )]
     fn extra_field_span_is_word_aligned_within_the_record() -> Result<()> {
         for (extra, admitted) in [
             (0, true),
@@ -2327,9 +2315,6 @@ mod tests {
         Ok(raw)
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn directory_storage_kind_decodes_linear_and_htree() {
         let linear = inode_id().and_then(|id| {
@@ -2359,9 +2344,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn directory_storage_kind_rejects_non_directory_inode() {
         let file = inode_id().and_then(|id| {
@@ -2375,9 +2357,6 @@ mod tests {
         assert_eq!(file.directory_storage_kind(), Err(Error::WrongInodeKind));
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn large_file_size_fields_round_trip() {
         let encoding = inode_data_encoding();
@@ -2400,15 +2379,7 @@ mod tests {
         );
     }
 
-    /// # Errors
-    /// Returns unsupported block geometry or fixed-vector field conversion failure.
-    /// # Panics
-    /// Fails if file or large-directory codecs accept sizes outside the ext4 limits.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare both size codecs with independent byte-limit vectors"
-    )]
     fn inode_size_limits_follow_block_and_sector_domains() -> Result<()> {
         for (log, extent_max, sector_max) in [
             (0, 4_398_046_510_080_u64, 2_199_023_254_528_u64),
@@ -2460,9 +2431,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn legacy_file_encoding_rejects_large_file_fields() {
         let block_size = BlockSize::from_superblock_log(0);
@@ -2495,9 +2463,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn huge_file_encoding_selects_sector_and_filesystem_block_units() {
         let encoding = inode_data_encoding();
@@ -2565,9 +2530,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn legacy_block_count_rejects_high_bits_and_huge_units() {
         let block_size = BlockSize::from_superblock_log(0);
@@ -2609,9 +2571,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn link_count_rejects_deleted_inode_zero() {
         assert_eq!(Ext4LinkCount::new(0), Err(Error::InvalidInode));
@@ -2623,18 +2582,12 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn inode_mode_and_permissions_reject_mixed_domains() {
         assert_eq!(InodeMode::from_disk(0o644), Err(Error::WrongInodeKind));
         assert_eq!(Ext4Permissions::new(MODE_REGULAR), Err(Error::InvalidInode));
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn inode_flags_build_operation_capabilities() {
         let immutable = InodeFlags::from_u32(super::EXT4_IMMUTABLE_FL);

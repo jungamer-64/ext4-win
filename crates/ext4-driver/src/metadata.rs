@@ -670,6 +670,10 @@ fn decode_xattr_u32(bytes: &[u8], offset: usize) -> DriverResult<u32> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use alloc::vec;
 
@@ -684,9 +688,6 @@ mod tests {
     use crate::kernel::name_expression::NameCase;
     use ext4_core::DirectoryCasefold;
 
-    /// # Panics
-    ///
-    /// Panics when the marker payload changes or a malformed payload is accepted.
     #[test]
     fn case_sensitive_marker_round_trips_and_rejects_other_payloads() {
         let value = WindowsCaseSensitiveDirectory.to_xattr_value();
@@ -717,9 +718,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when casefold stops taking precedence or the marker stops forcing exact matching.
     #[test]
     fn directory_comparison_prefers_casefold_and_marks_strict_directories() {
         let marker = Some(WindowsCaseSensitiveDirectory);
@@ -751,9 +749,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn windows_overlay_round_trips_supported_attributes() {
         let attributes =
@@ -767,17 +762,11 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn windows_overlay_rejects_readonly_attribute() {
         assert!(WindowsAttributes::new(0x0000_0001).is_err());
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn windows_symlink_reparse_point_round_trips_target_and_relative_flag() {
         let target = SymlinkTarget::new(b"relative\\target");
@@ -795,9 +784,6 @@ mod tests {
         assert_eq!(WindowsSymlinkReparsePoint::parse(&value), Ok(point));
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn windows_symlink_reparse_point_rejects_invalid_xattr_payload() {
         let value = XattrValue::new(&[0_u8; 12]);
@@ -812,9 +798,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn windows_symlink_reparse_point_rejects_target_larger_than_xattr_capacity() {
         let target = vec![b'a'; XattrValue::MAX_BYTES - 12 + 1];

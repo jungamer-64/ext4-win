@@ -433,9 +433,11 @@ fn field<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], Error> 
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
-    /// # Panics
-    /// Fails if stored budgets select memory implicitly or a recovery mode is lost on roundtrip.
     #[test]
     fn recovery_selection_is_explicit_and_persistent() {
         use ext4_core::{MountAccess, ReadOnlyRecovery, RecoveryMemoryLimit};
@@ -474,9 +476,6 @@ mod tests {
         );
     }
     use super::*;
-    /// # Panics
-    /// Fails if equal bit numbers cross mask domains, unknown declarations disappear, or invalid
-    /// protocol headers, access tags or reserved bytes become authoritative observations.
     #[test]
     fn declared_features_have_independent_wire_domains() {
         let vector = [
@@ -521,8 +520,6 @@ mod tests {
             Err(Error::MalformedEncoding)
         );
     }
-    /// # Panics
-    /// Fails if physical progress is encoded inconsistently or impossible success is admitted.
     #[test]
     fn trim_progress_wire_contract() {
         let report = TrimReport {
@@ -564,8 +561,6 @@ mod tests {
         invalid[32..40].fill(0xff);
         assert_eq!(TrimReport::decode(&invalid), Err(Error::MalformedEncoding));
     }
-    /// # Panics
-    /// Fails if a directory control admits unknown tags or changes its independent wire vector.
     #[test]
     fn directory_casefold_wire_contract() {
         assert_eq!(
@@ -581,8 +576,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    /// Panics if wire facts change or an invalid boundary is admitted.
     #[test]
     fn known_answer_and_invalid_boundaries() {
         let snapshot = PolicySnapshot::defaults(FilesystemUuid::from_bytes([7; 16]));

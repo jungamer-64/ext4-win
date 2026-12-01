@@ -219,13 +219,14 @@ pub(crate) fn put_fixed(bytes: &mut [u8], offset: DiskOffset, source: &[u8]) -> 
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::{DiskByteLen, DiskOffset, DiskRange};
     use crate::error::Error;
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn disk_range_rejects_overflowing_end() {
         assert_eq!(
@@ -234,9 +235,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn disk_range_rejects_short_buffers() {
         let range = DiskRange::new(DiskOffset::new(2), DiskByteLen::new(4));

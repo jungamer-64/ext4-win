@@ -381,12 +381,13 @@ unsafe extern "system" {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::{OperationalOutcome, OperationalPath, OperationalTrace};
 
-    /// # Panics
-    ///
-    /// Panics if the checked-in contract aliases path identifiers or outcome values.
     #[test]
     fn event_schema_has_unique_nonzero_domains() {
         let events = [

@@ -940,11 +940,13 @@ pub(super) fn open_target_directory(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::*;
 
-    /// # Panics
-    /// Fails if a failed share claim erases a prior nonblocking break or misclassifies other failure.
     #[test]
     fn share_admission_failure_retains_only_observed_break_progress() {
         assert_eq!(
@@ -967,8 +969,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    /// Fails if ordinary share-admitted opens require another break or atomic opens lose their count.
     #[test]
     fn admitted_create_selects_only_publication_or_atomic_establishment() {
         assert!(matches!(
@@ -989,9 +989,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when a first-open stream or a read-only resident stream requests native MM work.
     #[test]
     fn existing_write_open_gate_requires_a_resident_writable_regular_file() {
         for access in [
@@ -1028,9 +1025,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when destructive directory errors lose target-option or root distinctions.
     #[test]
     fn destructive_create_rejects_root_and_non_directory_targets_with_exact_status() {
         let directory = NodeId::Directory(DirectoryNodeId::ROOT);
@@ -1044,8 +1038,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    /// Panics if reset attributes disagree with independently observed Windows protection and merge semantics.
     #[test]
     fn reset_attributes_require_protected_bits_and_select_replacement_semantics() {
         let current = wdk_sys::FILE_ATTRIBUTE_ARCHIVE | wdk_sys::FILE_ATTRIBUTE_HIDDEN;

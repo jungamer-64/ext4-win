@@ -435,13 +435,14 @@ fn release_file_and_handle(file_object: NonNull<wdk_sys::FILE_OBJECT>, handle: w
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::DriverError;
     use crate::memory;
 
-    /// # Panics
-    ///
-    /// Panics if a non-null kernel identity is rejected or host tests enter live PnP discovery.
     #[test]
     #[expect(
         unsafe_code,

@@ -280,6 +280,10 @@ unsafe extern "C" fn active_irp_cancelled(_device: PDEVICE_OBJECT, irp: PIRP) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use core::ffi::c_void;
     use core::ptr::NonNull;
@@ -304,9 +308,6 @@ mod tests {
         counter.store(recorded, Ordering::Release);
     }
 
-    /// # Panics
-    ///
-    /// Panics if an address-stable cancel envelope publishes anything except its fixed slot.
     #[test]
     #[expect(
         unsafe_code,

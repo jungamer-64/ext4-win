@@ -179,11 +179,13 @@ pub fn trim_volume(volume: &str) -> Result<TrimReport, TrimError> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::*;
 
-    /// # Panics
-    /// Fails if UUID selection chooses another filesystem, an absent target, or an ambiguous copy.
     #[test]
     fn filesystem_uuid_selects_exactly_one_mounted_volume() {
         let target = FilesystemUuid::from_bytes([1; 16]);

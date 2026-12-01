@@ -574,22 +574,26 @@ unsafe extern "C" fn notify_at_dispatch_level(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     use crate::irp::scheduler::{ExecutionClass, MAX_OPERATIONS};
 
-    /// # Errors
-    /// Returns fixture or pool allocation failure before any native callback is queued.
-    /// # Panics
-    /// Fails if one class consumes another's capacity or uses the wrong completion context.
     #[test]
     #[expect(
         unsafe_code,
         reason = "the local device survives pool destruction and reserved slots retain their rundown leases"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixture setup surrounds assertions of independent completion capacity"
     )]
     fn notification_classes_reserve_complete_budgets_and_reuse_released_capacity()
     -> DriverResult<()> {

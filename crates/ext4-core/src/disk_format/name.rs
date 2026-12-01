@@ -157,17 +157,21 @@ impl NameSemantics {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
-    /// # Errors
-    /// Propagates component construction, encoding admission or normalization failures.
-    /// # Panics
-    /// Fails if full folding, canonical order, age limits or whole-name fallback diverge.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions observe independent Unicode vectors and strict policy outcomes"
-    )]
     fn unicode_name_keys_preserve_filesystem_semantics() -> Result<()> {
         let names = NameSemantics::from_encoding(1, 1)?;
         for (left, right) in [
@@ -198,15 +202,7 @@ mod tests {
         assert!(names.key(component.bytes())?.bytes().len() > 255);
         Ok(())
     }
-    /// # Errors
-    /// Propagates normalization or malformed hex-vector failures.
-    /// # Panics
-    /// Fails if results differ from independently executed e2fsprogs 1.47.2 casefold outputs.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "reference outputs preserve the format's exact scalar-expansion and combining order"
-    )]
     fn filesystem_casefold_known_answers() -> Result<()> {
         for (input, expected) in [
             ("61cd85cd9dcd8562", "61ceb9cd9dceb962"),

@@ -80,21 +80,25 @@ impl ClusterMobility {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Returns finite protection-owner allocation failure.
-    /// # Panics
-    /// Fails if repeated marking duplicates ownership or cleanup releases another handle's claim.
     #[test]
     #[expect(
         unsafe_code,
         reason = "unpublished fixture FILE_OBJECTs remain live through their identity-only observations"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions observe protection ownership and exclusive movement admission"
     )]
     fn protection_owns_each_file_object_until_its_cleanup() -> DriverResult<()> {
         let mut first = wdk_sys::FILE_OBJECT::default();

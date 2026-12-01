@@ -1279,10 +1279,11 @@ pub(crate) enum AdmittedRequest {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
-    /// # Panics
-    ///
-    /// Panics if mounted-volume controls select mailbox execution instead of lower delegation.
     #[test]
     fn mounted_volume_controls_select_lower_delegation() {
         assert_eq!(
@@ -1306,8 +1307,6 @@ mod tests {
         DispatchPolicy, ImmediateDispatch, dispatch_policy, open_handle_lane, post_cleanup_lane,
     };
 
-    /// # Panics
-    /// Releases bypass ordinary ordering without gaining admission after cleanup closes the handle.
     #[test]
     fn open_handle_admission_preserves_release_progress_and_lifecycle() {
         assert_eq!(
@@ -1332,20 +1331,12 @@ mod tests {
     }
 
     /// Keeps the production operation-construction graph inside the unit-test reachability set.
-    ///
-    /// # Panics
-    ///
-    /// This test has no runtime failure path. Compilation fails if the concrete admission boundary
-    /// is removed or changes into a compatibility facade.
     #[test]
     fn operation_admission_boundary_remains_linked() {
         let boundary = super::admit_owned;
         let _ = boundary;
     }
 
-    /// # Panics
-    ///
-    /// Panics when the shutdown request stops using the passive-level queue.
     #[test]
     fn shutdown_is_queued_for_passive_level_flush() {
         assert_eq!(
@@ -1354,9 +1345,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when lock-control IRPs bypass the actor that sequences oplock and byte-lock state.
     #[test]
     fn lock_control_is_queued_for_stream_synchronization() {
         assert_eq!(
@@ -1365,9 +1353,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when cleanup stops using the actor barrier after cancelling earlier pending IRPs.
     #[test]
     fn cleanup_runs_on_actor_after_pending_irps_are_cancelled() {
         assert_eq!(
@@ -1376,9 +1361,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when close stops following create and cleanup on the same actor.
     #[test]
     fn close_runs_after_prior_file_object_operations() {
         assert_eq!(
@@ -1387,10 +1369,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when the named control device enters mounted-volume handle machinery or admits a
-    /// lifecycle request through the reactor it is responsible for stopping.
     #[test]
     fn control_device_lifecycle_requests_are_immediate_and_mounts_remain_queued() {
         assert_eq!(
@@ -1419,10 +1397,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when flush loses its post-cleanup lane while the handle is open, or remains
-    /// admissible after close begins.
     #[test]
     fn post_cleanup_requests_keep_one_lane_for_the_whole_live_handle() {
         for request in [PostCleanupRequest::FlushBuffers] {

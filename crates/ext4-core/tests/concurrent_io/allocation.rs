@@ -2,15 +2,7 @@
 
 use super::*;
 
-/// # Errors
-/// Propagates fixture, boundary-size mutation, commit, remount or inode encoding failure.
-/// # Panics
-/// Fails if persisted EOF exceeds ext4 limits or rejected requests issue storage effects.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare committed inode bytes and physical effects with independent size limits"
-)]
 fn inode_size_limits_survive_commit_and_guard_mount_admission() -> Result<()> {
     for (huge_file, maximum) in [(false, 2_199_023_251_456_u64), (true, 17_592_186_040_320)] {
         let mut disk = Disk::fixture();
@@ -140,15 +132,7 @@ fn inode_size_limits_survive_commit_and_guard_mount_admission() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, allocation, xattr, or commit failure.
-/// # Panics
-/// Fails if allocation changes EOF or releasing data allocation changes inode attributes.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare committed allocation and EOF after independent mutations"
-)]
 fn allocation_reservation_and_release_preserve_empty_file_attributes() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let id = fixture.a;
@@ -200,15 +184,7 @@ fn allocation_reservation_and_release_preserve_empty_file_attributes() -> Result
     Ok(())
 }
 
-/// # Errors
-/// Returns reservation, release, metadata or persisted payload observation failures.
-/// # Panics
-/// Fails if releasing unused allocation changes EOF, timestamps, attributes or visible bytes.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare persisted ext4 observations before and after allocation release"
-)]
 fn allocation_tail_release_preserves_payload_and_metadata() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let id = fixture.a;
@@ -267,15 +243,7 @@ fn allocation_tail_release_preserves_payload_and_metadata() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns sparse write, trim or remount failure.
-/// # Panics
-/// Fails if allocation cleanup fills sparse holes or modifies an unreserved data map.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "independent EOF, allocation and payload observations protect sparse cleanup"
-)]
 fn allocation_tail_release_keeps_sparse_holes() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let id = fixture.a;
@@ -303,15 +271,7 @@ fn allocation_tail_release_keeps_sparse_holes() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture reservation, independent inode encoding or remount failure.
-/// # Panics
-/// Fails if reclaiming an immutable file's allocation changes persistent storage.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "independent inode flags and device effects verify the rejected allocation release"
-)]
 fn protected_allocation_tail_release_has_no_storage_effect() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let id = fixture.a;
@@ -336,15 +296,7 @@ fn protected_allocation_tail_release_has_no_storage_effect() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture encoding, mounting, allocation or recovery failure.
-/// # Panics
-/// Fails if allocation consumes reserved blocks, a rejected pass writes, or frees stay unavailable.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions check committed and rejected allocation effects against independent reservation bytes"
-)]
 fn reserved_blocks_bound_staged_allocation_and_survive_remount() -> Result<()> {
     let baseline = Fixture::new()?;
     let reserved = u32::try_from(baseline.epoch.geometry().free_cluster_count().as_u64())
@@ -455,15 +407,7 @@ fn reserved_blocks_bound_staged_allocation_and_survive_remount() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture setup, independent inode decoding, and committed allocation observation failures.
-/// # Panics
-/// Fails if direct-map admission exposes unwritten or sparse bytes, or changes physical coordinates.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare the direct map with independent inode extent fields and zero-read contracts"
-)]
 fn contiguous_storage_requires_initialized_payload_and_matches_inode_vector() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
@@ -515,15 +459,7 @@ fn contiguous_storage_requires_initialized_payload_and_matches_inode_vector() ->
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, independent descriptor decoding or committed read failures.
-/// # Panics
-/// Panics if the Windows-facing allocation observation differs from the on-disk bitmap.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fallible fixture setup propagates errors while assertions compare independent bitmap bytes"
-)]
 fn committed_allocation_bitmap_matches_independent_descriptor_bytes() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let source = &fixture.disk.filesystem;
@@ -565,15 +501,7 @@ fn committed_allocation_bitmap_matches_independent_descriptor_bytes() -> Result<
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, mutation, durability or payload-read failures.
-/// # Panics
-/// Fails if released journal images overwrite a successor owner's bytes after checkpoint.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare committed payloads with independent write inputs"
-)]
 fn block_release_retires_staged_images_across_persistence_policies() -> Result<()> {
     for offset in [FileOffset::ZERO, FileOffset::from_bytes(4096)] {
         let mut fixture = Fixture::new()?;
@@ -601,15 +529,7 @@ fn block_release_retires_staged_images_across_persistence_policies() -> Result<(
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, write-plan, storage-flush, remount or payload-read failures.
-/// # Panics
-/// Fails if allocation overwrites a committed owner before its retirement is committed.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe the old filesystem after an interrupted commit"
-)]
 fn allocation_preserves_committed_owners_until_the_retirement_commit() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;
@@ -660,15 +580,7 @@ fn allocation_preserves_committed_owners_until_the_retirement_commit() -> Result
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, inode allocation, namespace, commit, remount or payload-read failure.
-/// # Panics
-/// Fails if retiring committed or newly created inodes prevents an atomic replacement.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe the replacement namespace and contents after commit and remount"
-)]
 fn transaction_inode_retirement_preserves_replacement_and_next_transaction_allocation() -> Result<()>
 {
     let mut fixture = Fixture::new()?;
@@ -713,15 +625,7 @@ fn transaction_inode_retirement_preserves_replacement_and_next_transaction_alloc
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, hard-link, resolution, commit or inode-reuse failures.
-/// # Panics
-/// Fails if a surviving link retires its allocation or final unlink omits its retirement.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe resolved lifecycle publications and committed namespace behavior"
-)]
 fn final_unlink_publishes_retirement_before_inode_reuse() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;

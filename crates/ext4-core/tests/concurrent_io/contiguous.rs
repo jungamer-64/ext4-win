@@ -2,16 +2,7 @@
 
 use super::*;
 
-/// # Errors
-/// Preserves fixture initialization, remount recovery and independent inode decoding failures.
-/// # Panics
-/// Fails if a physical initialization observation survives session replacement merely because
-/// the inode, generation and physical mapping still match the earlier mount.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fallible remount setup surrounds independent identity vectors and cross-session rejection assertions"
-)]
 fn physical_initialization_observation_is_scoped_to_its_issuing_mount() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
@@ -41,16 +32,7 @@ fn physical_initialization_observation_is_scoped_to_its_issuing_mount() -> Resul
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture, initialization, metadata publication or independent inode reads.
-/// # Panics
-/// Fails if logical EOF changes physical bounds, hidden initialized bytes are zeroed, or ordinary
-/// truncate fails to release the retained allocation after the fixed-map owner is gone.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fallible fixture operations surround independent EOF, extent, allocation and physical-payload assertions"
-)]
 fn initialized_allocation_retains_padding_across_logical_eof_and_extension() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
@@ -145,16 +127,7 @@ fn initialized_allocation_retains_padding_across_logical_eof_and_extension() -> 
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture, initialization, independent inode decoding or recovery failure.
-/// # Panics
-/// Fails if one transaction exceeds 64 KiB, chooses a small free hole, exposes stale bytes or
-/// changes the physical address or data of a prefix already acknowledged to a physical reader.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare checkpointed payload against independently addressed disk bytes and inode fields"
-)]
 fn contiguous_initialization_bounds_progress_and_preserves_physical_prefix() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
@@ -231,15 +204,7 @@ fn contiguous_initialization_bounds_progress_and_preserves_physical_prefix() -> 
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture, bounded setup, competing physical allocation or committed read failures.
-/// # Panics
-/// Fails if a later occupied tail can move the old map or submit any failed-pass media effect.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare a rejected exact-tail claim with independent media effects and the last committed prefix"
-)]
 fn contiguous_tail_collision_retains_last_durable_prefix_without_effects() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
@@ -283,15 +248,7 @@ fn contiguous_tail_collision_retains_last_durable_prefix_without_effects() -> Re
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture or bounded initialization resolution failure.
-/// # Panics
-/// Fails if physical-map setup may acknowledge before the transaction's home checkpoint.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe the resolved transaction's actual durability contract"
-)]
 fn contiguous_initialization_requires_home_checkpoint() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;

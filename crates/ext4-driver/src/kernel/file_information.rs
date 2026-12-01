@@ -159,17 +159,21 @@ impl StandardInformation {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
-    /// # Errors
-    /// Returns unexpected encoder failure.
-    /// # Panics
-    /// Fails if successful records retain padding or undersized output is partially changed.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible encoding and assertions check the wire publication contract"
-    )]
     fn fixed_records_initialize_padding_and_reject_before_writing() -> DriverResult<()> {
         let basic = BasicInformation {
             times: [1, 2, 3, 4],

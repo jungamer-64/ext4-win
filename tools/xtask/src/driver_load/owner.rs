@@ -1007,19 +1007,23 @@ pub(crate) fn verify_hosted_driver_load(root: &Path) -> TaskResult<()> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
     /// Initial activation permission survives preparation reload, but not committed start intent.
-    /// # Errors
-    /// Returns fixture, record decoding, publication or mandatory fixture cleanup failures.
-    /// # Panics
-    /// Fails if incomplete or consumed records admit initial activation.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions verify persisted activation boundaries without issuing native lifecycle effects"
-    )]
     fn initial_activation_consumes_prepared_session() -> TaskResult<()> {
         let root = crate::process::repository_root()?;
         let directory = crate::process::create_task_directory(&root, "activation-contract")?;
@@ -1058,8 +1062,6 @@ mod tests {
     }
 
     /// Exercises the production observation path against the platform's own XML report.
-    /// # Errors
-    /// Returns native inventory, decoding or mandatory fixture-directory cleanup failures.
     #[test]
     fn native_inventory_contract() -> TaskResult<()> {
         let root = crate::process::repository_root()?;
@@ -1070,15 +1072,7 @@ mod tests {
     }
 
     /// Package binding uses the machine DriverStore path and preserves exact recovery spelling.
-    /// # Errors
-    /// Returns missing machine-root or service-path resolution failures.
-    /// # Panics
-    /// Panics if the selected image is rejected or a changed service identity is admitted.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions check package and service admission after fallible path resolution"
-    )]
     fn service_mapping_contract() -> TaskResult<()> {
         let root = std::env::var("SystemRoot")?;
         let relative =
@@ -1202,15 +1196,7 @@ mod tests {
     }
 
     /// Machine-store observations match the platform thumbprint search without a Cert drive.
-    /// # Errors
-    /// Returns native store, process or JSON failures without modifying certificate-store contents.
-    /// # Panics
-    /// Panics if exact membership or an absent thumbprint is reported incorrectly.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare real read-only certificate observations after fallible execution"
-    )]
     fn certificate_membership_without_provider() -> TaskResult<()> {
         let reference = windows::management(
             "$root=[Security.Cryptography.X509Certificates.X509Store]::new('Root', 'LocalMachine'); \

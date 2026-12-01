@@ -1,6 +1,8 @@
-/// # Panics
-///
-/// Panics when transfer windows fail to cover the exact request in bounded, ordered chunks.
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 #[test]
 fn data_transfer_windows_partition_the_exact_request() {
     let total_value = super::MAX_DATA_TRANSFER_WINDOW_BYTES

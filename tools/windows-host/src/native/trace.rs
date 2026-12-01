@@ -487,13 +487,23 @@ unsafe extern "system" fn event(record: *mut EVENT_RECORD) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     use core::time::Duration;
     use std::time::Instant;
 
-    /// # Panics
-    /// Fails if reference samples lose count bits or accept another record's layout.
     #[test]
     fn reference_samples_are_distinct_from_operation_statuses() {
         let outcomes = BTreeMap::from([(2, "completed".to_owned())]);
@@ -517,15 +527,7 @@ mod tests {
     }
 
     /// Checks writable native string regions through the production control-buffer pointer.
-    /// # Errors
-    /// Returns allocation or native offset conversion failures.
-    /// # Panics
-    /// Fails if native writes cannot reach both complete string regions or corrupt the header.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "allocation and offset conversion errors propagate while assertions verify the ABI buffer"
-    )]
     fn property_pointer_covers_native_string_regions() -> io::Result<()> {
         let mut properties = Box::try_new(Properties {
             header: EVENT_TRACE_PROPERTIES::default(),
@@ -578,16 +580,8 @@ mod tests {
     }
 
     /// Exercises the real ETW ABI, enable-before-registration, scalar delivery and joined shutdown.
-    /// # Errors
-    /// Returns schema, native provider/session, delivery, artifact or explicit cleanup failures.
-    /// # Panics
-    /// Panics if the independent provider's three scalar records are decoded incorrectly.
     #[test]
     #[ignore = "requires an elevated Windows ETW host; cargo xtask verify-windows-host runs this required platform gate"]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "independent provider assertions intentionally fail the ABI contract test"
-    )]
     fn native_etw_contract() -> io::Result<()> {
         super::super::require_administrator()?;
         let instant = SystemTime::now()

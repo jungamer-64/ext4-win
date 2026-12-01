@@ -452,17 +452,21 @@ impl PreparedCreatePublication {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Returns invalid fixture mode.
-    /// # Panics
-    /// Panics if child metadata does not retain its prepared token-derived security.
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions verify the prepared metadata while fixture setup propagates invalid mode"
-    )]
     #[test]
     fn child_creation_preserves_authorized_kind_owner_and_mode() -> DriverResult<()> {
         let owner = ext4_core::Ext4Owner::new(
@@ -480,10 +484,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics if a first-open create can enter an existing-stream check state or loses the exact
-    /// handle count required by synchronous FsRtl establishment.
     #[test]
     fn new_create_oplock_state_has_only_ready_or_atomic_reservation() {
         assert!(matches!(

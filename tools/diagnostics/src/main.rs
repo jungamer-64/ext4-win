@@ -471,18 +471,22 @@ fn volume(path: &str) -> io::Result<Value> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     /// A bounded extraction reports omitted matches and keeps complete thread records.
-    /// # Errors
-    /// Returns unexpected extraction errors.
-    /// # Panics
-    /// Panics if section boundaries, counts, or CLI validation regress.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions intentionally fail contract tests after fallible preparation"
-    )]
     fn bounded_waits_and_inputs() -> io::Result<()> {
         let report = waits(
             "header\n THREAD a\n ext4win!one\n THREAD b\n other\n THREAD c\n ext4win!two\nquit:\n",

@@ -1110,9 +1110,11 @@ fn earlier_queued_intent_conflicts(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
-    /// # Panics
-    /// Exhaustion remains terminal rather than wrapping into a fresh retry budget.
     #[test]
     fn native_admission_has_a_finite_retry_budget() {
         let mut budget = super::NativeAdmissionBudget::new();
@@ -1165,9 +1167,6 @@ mod tests {
     }
 
     /// Verifies bounded admission and generation-safe slot reuse.
-    /// # Panics
-    ///
-    /// Panics when the scheduler violates its bounded slot identity contract.
     #[test]
     fn slot_bound_and_generation_reuse_are_exact() {
         let mut storage = core::mem::MaybeUninit::uninit();
@@ -1231,9 +1230,6 @@ mod tests {
     }
 
     /// Verifies conflict-aware FIFO intent admission without head-of-line blocking.
-    /// # Panics
-    ///
-    /// Panics when intent arbitration violates overlap or ticket ordering.
     #[test]
     fn conflicting_intents_are_fifo_while_disjoint_intents_progress() {
         let mut storage = core::mem::MaybeUninit::uninit();
@@ -1270,8 +1266,6 @@ mod tests {
         assert_eq!(scheduler.grant_next_intent(), None);
     }
 
-    /// # Panics
-    /// Fails if a monotonic observation can hold mutation authority or survive slot retirement.
     #[test]
     fn observation_timer_requires_released_mutation_authority() {
         let mut storage = core::mem::MaybeUninit::uninit();
@@ -1312,10 +1306,6 @@ mod tests {
     }
 
     /// Verifies native suspension lets conflicting paging finish before intent reacquisition.
-    /// # Panics
-    ///
-    /// Panics if native work retains its provisional intent or resumes mutation without
-    /// reacquiring its original ticket after the conflicting paging mutation completes.
     #[test]
     fn passive_work_releases_intent_until_conflicting_paging_completes() {
         let mut storage = core::mem::MaybeUninit::uninit();
@@ -1361,9 +1351,6 @@ mod tests {
     }
 
     /// Verifies serialized commit selection by mutation ticket.
-    /// # Panics
-    ///
-    /// Panics when commit selection or held-commit accounting is inconsistent.
     #[test]
     fn commit_queue_is_serialized_by_ticket() {
         let mut storage = core::mem::MaybeUninit::uninit();
@@ -1403,10 +1390,6 @@ mod tests {
         assert!(!scheduler.has_commit_work());
     }
 
-    /// # Panics
-    ///
-    /// Panics if oplock return cannot resume exactly once, loses cancellation, or accepts an old
-    /// completion after slot reuse. Both immediate return and callback completion use this boundary.
     #[test]
     fn oplock_return_restores_actor_ownership_before_ready_delivery() {
         let mut storage = core::mem::MaybeUninit::uninit();
@@ -1447,9 +1430,6 @@ mod tests {
     }
 
     /// Verifies cancellation behavior at every suspending scheduler phase.
-    /// # Panics
-    ///
-    /// Panics when cancellation loses work or bypasses a non-interruptible phase.
     #[test]
     #[expect(
         unsafe_code,
@@ -1538,10 +1518,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics if observing an empty cancel publication revokes cancellation for a later oplock
-    /// wait.
     #[test]
     fn oplock_wait_retains_future_cancellation_after_empty_poll() {
         let mut storage = core::mem::MaybeUninit::uninit();
@@ -1564,9 +1540,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics if one-way closing retains or later recovers top-level cancellation authority.
     #[test]
     fn closing_wait_revokes_cancellation_before_durability_drain() {
         let mut storage = core::mem::MaybeUninit::uninit();
@@ -1601,9 +1574,6 @@ mod tests {
     }
 
     /// Verifies pre-commit cancellation resumes without entering lower I/O and leaves no grant.
-    /// # Panics
-    ///
-    /// Panics when intent/commit waiting cancellation retains authority or enters a lower phase.
     #[test]
     fn precommit_cancellation_releases_scheduler_authority() {
         let mut storage = core::mem::MaybeUninit::uninit();
@@ -1656,9 +1626,6 @@ mod tests {
     }
 
     /// Verifies drain cancellation selects interruptible work and preserves terminal work.
-    /// # Panics
-    ///
-    /// Panics when drain admits new work, repeats cancellation, or cancels a terminal barrier.
     #[test]
     fn drain_rejects_admission_and_selects_interruptible_work() {
         let mut storage = core::mem::MaybeUninit::uninit();
@@ -1737,9 +1704,6 @@ mod tests {
     }
 
     /// Verifies per-handle FIFO lanes, terminal barriers, and cleanup cancellation selection.
-    /// # Panics
-    ///
-    /// Panics when operations on one handle escape their ordered lane.
     #[test]
     fn handle_fifo_barrier_and_ordinary_cancel_mask_are_model_owned() {
         let mut storage = core::mem::MaybeUninit::uninit();
@@ -1818,8 +1782,6 @@ mod tests {
         assert_eq!(scheduler.grant_wait(cleanup.index()), Some(cleanup));
     }
 
-    /// # Panics
-    /// Unlocks and break responses must run while an earlier rename retains its handle lane.
     #[test]
     fn releases_progress_while_an_oplock_wait_holds_the_handle() {
         let mut storage = core::mem::MaybeUninit::uninit();
@@ -1883,9 +1845,6 @@ mod tests {
         assert!(!scheduler.has_active());
     }
 
-    /// # Panics
-    /// Terminal context release must drain both independent releases and ordered work;
-    /// reusing an earlier slot cannot recreate an already retired dependency.
     #[test]
     fn terminal_handle_admission_drains_ordered_work_and_releases() {
         for (lane, barrier) in [
@@ -1977,8 +1936,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    /// Cancelling a queued operation must not let its successor overtake live earlier work.
     #[test]
     fn cancelled_handle_wait_preserves_other_dependencies() {
         let mut storage = core::mem::MaybeUninit::uninit();
@@ -2033,9 +1990,6 @@ mod tests {
     }
 
     /// Verifies retry events cannot target a recycled slot generation.
-    /// # Panics
-    ///
-    /// Panics when retry or cancellation authority survives slot reuse.
     #[test]
     fn retry_generation_and_effect_cancellation_are_stale_safe() {
         let mut storage = core::mem::MaybeUninit::uninit();
@@ -2066,9 +2020,6 @@ mod tests {
     }
 
     /// Verifies lower completion and cancellation converge in either arrival order.
-    /// # Panics
-    ///
-    /// Panics when a race leaves stale cancellation or slot ownership behind.
     #[test]
     fn cancel_and_lower_completion_orders_converge_without_stale_reuse() {
         let mut storage = core::mem::MaybeUninit::uninit();
@@ -2106,9 +2057,6 @@ mod tests {
     }
 
     /// Verifies mutation publication consumes exact mutation grants and no device-operation grants.
-    /// # Panics
-    ///
-    /// Panics when publication authority can be duplicated, mismatched, or retained.
     #[test]
     fn mutation_publication_consumes_exact_intent_and_commit_authority() {
         let mut storage = core::mem::MaybeUninit::uninit();

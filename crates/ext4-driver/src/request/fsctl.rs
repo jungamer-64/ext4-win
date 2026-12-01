@@ -85,11 +85,13 @@ fn validate_pathname_buffer(input: &[u8]) -> DriverResult<()> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod pathname_tests {
     use super::*;
 
-    /// # Panics
-    /// Fails if counted paths accept incomplete bytes, illegal UTF-16 or unrepresentable components.
     #[test]
     fn counted_pathname_validation_uses_the_real_component_codec() {
         let result = (|| -> DriverResult<()> {
@@ -799,6 +801,10 @@ fn parse_key_identifier(input: &[u8]) -> DriverResult<FscryptKeyIdentifier> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use alloc::{vec, vec::Vec};
 
@@ -841,9 +847,6 @@ mod tests {
         };
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_add_key_payload_decodes_linux_layout() {
         let payload = must!(add_key_payload(&RAW_KEY, RAW_KEY_IDENTIFIER));
@@ -854,9 +857,6 @@ mod tests {
         assert_eq!(decoded.raw_key, RAW_KEY);
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_add_key_payload_preserves_identifier_for_domain_validation() {
         let mut payload = must!(add_key_payload(&RAW_KEY, RAW_KEY_IDENTIFIER));
@@ -870,9 +870,6 @@ mod tests {
         assert_eq!(decoded.raw_key, RAW_KEY);
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_add_key_payload_rejects_v1_descriptor_and_hw_wrapped_keys() {
         let mut descriptor = must!(add_key_payload(&RAW_KEY, RAW_KEY_IDENTIFIER));
@@ -896,9 +893,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_remove_and_status_payloads_decode_identifier() {
         let identifier = RAW_KEY_IDENTIFIER;
@@ -915,9 +909,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_status_outputs_linux_layout() {
         let mut present = vec![0xFF; FSCRYPT_GET_KEY_STATUS_BYTES];
@@ -966,9 +957,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_remove_output_clears_status_flags() {
         let mut output = vec![0xFF; FSCRYPT_REMOVE_KEY_BYTES];
@@ -982,9 +970,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fsverity_enable_payload_decodes_supported_linux_layout() {
         let payload = enable_verity_payload(2, 4096, 0, 0, 0, 0);
@@ -996,9 +981,6 @@ mod tests {
         assert_eq!(decoded.block_size().bytes(), 4096);
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fsverity_enable_payload_maps_empty_buffers_to_core_domain() {
         let payload = enable_verity_payload(1, 1024, 0, 0, 0, 0);
@@ -1012,9 +994,6 @@ mod tests {
         assert!(enable.signature().bytes().is_empty());
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fsverity_enable_payload_rejects_external_salt_or_signature_buffers() {
         let payload = enable_verity_payload(1, 1024, 0x1000, 1, 0, 0);
@@ -1026,9 +1005,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fsverity_enable_payload_rejects_bad_pointer_pairs() {
         let bad_salt = enable_verity_payload(1, 1024, 0, 1, 0, 0);
@@ -1039,9 +1015,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when any generated nonzero reserved bit is accepted by the fs-verity decoder.
     #[test]
     fn fsverity_enable_payload_rejects_every_reserved_bit() {
         let baseline = must!(enable_verity_payload(1, 1024, 0, 0, 0, 0));

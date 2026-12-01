@@ -134,11 +134,13 @@ impl IoReliabilityObservation {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::*;
 
-    /// # Panics
-    /// Fails if native reads or writes can outlive a deadline without another actor publication.
     #[test]
     fn native_permissions_expire_at_the_observed_monotonic_boundary() {
         // Independent packed values: absolute 1000 ms deadline and the native policy's low bits.

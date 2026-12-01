@@ -180,12 +180,13 @@ const fn security_component(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::SecuritySelection;
 
-    /// # Panics
-    ///
-    /// Panics when validated component state does not round-trip to native information bits.
     #[test]
     fn required_information_round_trips_supported_bits() {
         let information = wdk_sys::OWNER_SECURITY_INFORMATION
@@ -198,9 +199,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when an empty security-information request does not fail at the typed boundary.
     #[test]
     fn rejects_an_empty_security_information_mask() {
         assert_eq!(
@@ -211,9 +209,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when Windows DACL inheritance state enters the POSIX owner/mode domain.
     #[test]
     fn rejects_dacl_inheritance_control_bits() {
         const UNPROTECTED_DACL_SECURITY_INFORMATION: wdk_sys::SECURITY_INFORMATION = 0x2000_0000;

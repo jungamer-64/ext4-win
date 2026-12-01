@@ -598,6 +598,10 @@ pub(crate) fn boxed_try_map<S, T>(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use alloc::alloc::Global;
     use core::alloc::{AllocError, Allocator, Layout};
@@ -669,8 +673,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    /// Fails if success or an early error releases an allocation containing secret bytes.
     #[test]
     fn sensitive_capture_erases_before_release_on_success_and_error() {
         for outcome in [Ok(()), Err(DriverError::InvalidParameter)] {
@@ -691,8 +693,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    /// Fails if allocation denial changes failure classification or releases unowned storage.
     #[test]
     fn sensitive_capture_preserves_allocation_failure() {
         let releases = Cell::new(0);
@@ -722,10 +722,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics if fallible in-place initialization leaks on rollback or remains guard-owned after
-    /// explicit publication.
     #[test]
     #[expect(
         unsafe_code,

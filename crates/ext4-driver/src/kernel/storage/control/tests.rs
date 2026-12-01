@@ -1,17 +1,22 @@
 //! Independent native DSM bytes and returned physical ownership through the typed event boundary.
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
+
 use super::*;
 use alloc::{boxed::Box, vec::Vec};
 use ext4_core::{CompletedStorageTransfer, MutationCoordinatorState, PendingTrim};
 
-/// # Errors
-/// Returns buffer admission failure before any native request.
-/// # Panics
-/// Fails if protection is confused with an unsuccessful physical availability query.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions check native completion semantics while allocation is fallible"
-)]
 fn write_availability_preserves_status_and_continuation() -> DriverResult<()> {
     for (status, expected) in [
         (
@@ -205,8 +210,6 @@ fn admitted_request() -> DriverResult<(TrimRequest, PendingTrim, MutationCoordin
     Ok((request, pending, coordinator))
 }
 
-/// # Panics
-/// Fails if the DSM header, aligned range placement or signed/unsigned scalar encoding differs.
 #[test]
 fn independent_dsm_input_vector_and_device_boundaries() {
     let result = (|| -> DriverResult<()> {
@@ -247,8 +250,6 @@ fn independent_dsm_input_vector_and_device_boundaries() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if uncertain lower effects are mistaken for unsubmitted commands or lose their owner.
 #[test]
 fn native_discard_outcomes_return_the_exact_physical_owner() {
     let result = (|| -> DriverResult<()> {
@@ -341,15 +342,7 @@ fn native_discard_outcomes_return_the_exact_physical_owner() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Errors
-/// Returns transfer allocation failure before constructing the independent native completion.
-/// # Panics
-/// Fails if a completed snapshot control loses its continuation, status, or zero-output contract.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fallible allocation precedes native boundary assertions"
-)]
 fn snapshot_completion_preserves_native_result_without_retry() -> DriverResult<()> {
     for (status, information, expected) in [
         (wdk_sys::STATUS_SUCCESS, 0, wdk_sys::STATUS_SUCCESS),

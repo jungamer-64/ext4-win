@@ -1,3 +1,8 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use alloc::boxed::Box;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
@@ -20,9 +25,6 @@ use super::{
     list_is_empty, remove_head_list, slot_bit,
 };
 
-/// # Panics
-/// Fails if an unqueued native verify cancellation becomes an unexpected event, or if a
-/// confirmed media mismatch is discarded when cancellation also becomes pending.
 #[test]
 fn verification_worker_completion_preserves_cancellation_and_media_failure() {
     use crate::irp::PassiveWorkCompletion;
@@ -51,8 +53,6 @@ fn verification_worker_completion_preserves_cancellation_and_media_failure() {
     }
 }
 
-/// # Panics
-/// Native completion remains deliverable even when cancellation wins a concurrent race.
 #[test]
 fn cancellation_preserves_native_completion() {
     let event = CompletionEvent::PassiveCompleted(crate::irp::PassiveWorkCompletion::Flush(Err(
@@ -70,8 +70,6 @@ fn cancellation_preserves_native_completion() {
     ));
 }
 
-/// # Panics
-/// Panics if normal queue exhaustion refuses terminal release or cancellation removes it.
 #[test]
 #[expect(
     unsafe_code,
@@ -188,9 +186,6 @@ fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation() {
 #[derive(Debug)]
 struct TestOperation;
 
-/// # Panics
-///
-/// Panics if the shared delayed-close timer loses its one-obligation state transition.
 #[test]
 fn delayed_close_timer_has_one_explicit_arming_obligation() {
     let armed = ActorTimerState::Idle.arm(());
@@ -198,9 +193,6 @@ fn delayed_close_timer_has_one_explicit_arming_obligation() {
     assert_eq!(armed.disarm(), ActorTimerState::Idle);
 }
 
-/// # Panics
-///
-/// Panics when a failed volume wait produces a success permit or loses the native status.
 #[test]
 fn durability_wait_distinguishes_pending_grant_and_volume_failure() {
     assert!(matches!(
@@ -479,11 +471,6 @@ fn consume_transition(transition: OperationTransition) {
 }
 
 /// Keeps both consuming trait-object transitions in the unit-test production graph.
-///
-/// # Panics
-///
-/// This test has no runtime failure path. Compilation fails if operations stop consuming one
-/// concrete event or durable publication gains a second construction path.
 #[test]
 fn consuming_operation_boundaries_remain_linked() {
     let _advance: fn(
@@ -498,10 +485,6 @@ fn consuming_operation_boundaries_remain_linked() {
     let _consume: fn(OperationTransition) = consume_transition;
 }
 
-/// # Panics
-///
-/// Panics if typed handle lanes lose their admission, cancellation, or terminal-barrier
-/// distinctions.
 #[test]
 #[expect(
     unsafe_code,
@@ -539,10 +522,6 @@ fn handle_admission_and_terminal_barriers_are_typed() {
     ));
 }
 
-/// # Panics
-///
-/// Panics if callback publication is lost before, or remains legal after, the exact
-/// effect-bearing write boundary.
 #[test]
 #[expect(
     unsafe_code,
@@ -627,9 +606,6 @@ fn active_cancel_is_consumed_by_one_exact_slot() {
     assert!(matches!(target, super::ReactorTarget::ControlDevice(_)));
 }
 
-/// # Panics
-///
-/// Panics if intrusive completion inbox removal or error-domain mapping changes silently.
 #[test]
 #[expect(
     unsafe_code,

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use super::*;
 use crate::request::file_info::test_support::*;
 
@@ -21,9 +26,6 @@ fn snapshot() -> Option<super::AllFileInformation> {
     })
 }
 
-/// # Panics
-/// Panics when aggregate fields violate the Windows layout, lose stream authority, or overwrite
-/// upstream-owned fields or bytes beyond the initialized prefix.
 #[test]
 fn all_information_packs_windows_layout_and_stream_authority() {
     let snapshot = snapshot();
@@ -55,9 +57,6 @@ fn all_information_packs_windows_layout_and_stream_authority() {
     assert_eq!(output.get(108..), Some([0xA5; 4].as_slice()));
 }
 
-/// # Panics
-/// Panics when a truncated aggregate loses fixed fields, rounds partial UTF-16 incorrectly, or
-/// accepts a buffer below the Windows minimum.
 #[test]
 fn all_information_preserves_partial_progress_and_minimum_size() {
     let snapshot = snapshot();

@@ -2270,14 +2270,14 @@ fn read_directory_request(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod environment_tests {
     use super::require_e2fsprogs_version;
 
     /// The environment contract accepts only the exact manifest release token.
-    ///
-    /// # Panics
-    ///
-    /// Panics if exact equality is rejected or release drift is accepted.
     #[test]
     fn e2fsprogs_release_must_match_manifest_exactly() {
         assert!(require_e2fsprogs_version("1.47.2", "1.47.2").is_ok());

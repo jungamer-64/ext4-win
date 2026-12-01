@@ -1275,15 +1275,19 @@ fn hash_source_record(hasher: &mut Sha256, relative_path: &str, contents: Option
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::*;
     use std::path::Path;
 
     /// Verification and later publication reject source changes inside their observation window.
-    ///
-    /// # Errors
-    ///
-    /// Returns fixture setup, source identity, contract violation, or mandatory cleanup failures.
     #[test]
     fn verification_snapshot_brackets_gate_work_and_publication() -> TaskResult<()> {
         let repository_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1328,10 +1332,6 @@ mod tests {
     }
 
     /// Artifact discovery requires all linker/package outputs and exactly one current-identity IR.
-    ///
-    /// # Errors
-    ///
-    /// Returns fixture I/O, discovery, contract violation, or cleanup errors.
     #[test]
     fn production_artifact_discovery_requires_complete_unique_evidence() -> TaskResult<()> {
         let repository_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1386,11 +1386,6 @@ mod tests {
     }
 
     /// License closure selection excludes build/development edges and rejects incomplete evidence.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the valid Cargo evidence fixture cannot be decoded.
-    ///
     #[test]
     fn license_closure_preserves_normal_dependency_responsibility() -> TaskResult<()> {
         let mut metadata: LicenseMetadata = serde_json::from_str(
@@ -1426,11 +1421,6 @@ mod tests {
     }
 
     /// Sealing carries actual upstream and project notices unchanged and detects later alteration.
-    ///
-    /// # Errors
-    ///
-    /// Returns source-discovery, Cargo, toolchain-document, hashing, I/O, or cleanup errors.
-    ///
     #[test]
     fn sealed_license_documents_preserve_source_and_reject_mutation() -> TaskResult<()> {
         let repository_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1507,10 +1497,6 @@ mod tests {
     }
 
     /// Durable recovery evidence is projected directly from the verified production identity.
-    ///
-    /// # Panics
-    ///
-    /// Panics if serialization drops, swaps, or splits an identity field.
     #[test]
     #[cfg(windows)]
     fn verified_bundle_recovery_identity() {
@@ -1532,10 +1518,6 @@ mod tests {
     }
 
     /// Artifact identities satisfy the build-script boundary without using the sentinel.
-    ///
-    /// # Panics
-    ///
-    /// Panics if identity generation fails or violates the exact build-script contract.
     #[test]
     fn artifact_identity_has_exact_boundary_shape() {
         let generated = ArtifactIdentity::create(Path::new("repository"));
@@ -1556,10 +1538,6 @@ mod tests {
         );
     }
     /// Windows Kit ordering is numeric and rejects noncanonical or partial directory names.
-    ///
-    /// # Panics
-    ///
-    /// Panics if lexical version traps order incorrectly or malformed names are accepted.
     #[test]
     fn windows_kit_version_parsing_preserves_numeric_tool_order() {
         let older = WindowsKitVersion::parse("10.0.9999.0");
@@ -1572,10 +1550,6 @@ mod tests {
         assert_eq!(WindowsKitVersion::parse("10.0.x.0"), None);
     }
     /// Production manifest fields preserve tool identity without admitting record injection.
-    ///
-    /// # Panics
-    ///
-    /// Panics if line boundaries survive normalization or required version fields are ambiguous.
     #[test]
     fn production_manifest_values_have_one_record_boundary() {
         assert_eq!(normalized_manifest_value("one\r\ntwo\n"), "one | two");
@@ -1591,10 +1565,6 @@ mod tests {
         assert!(required_version_line(report, "host:").is_err());
     }
     /// Snapshot records distinguish content changes, missing files, and path changes.
-    ///
-    /// # Panics
-    ///
-    /// Panics if two semantically different source records produce the same digest.
     #[test]
     fn source_records_bind_path_state_and_content() {
         let baseline = record_digest("crates/a.rs", Some(b"one"));

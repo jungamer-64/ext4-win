@@ -95,6 +95,18 @@ impl WindowsVolumeLabel {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use alloc::{vec, vec::Vec};
 
@@ -105,15 +117,7 @@ mod tests {
         text.encode_utf16().collect()
     }
 
-    /// # Errors
-    /// Returns invalid fixture labels or projection failure.
-    /// # Panics
-    /// Fails if UTF-8 labels lose characters, length, or round-trip identity.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture construction propagates; assertions check the projection contract"
-    )]
     fn utf8_labels_project_to_utf16_and_back() -> DriverResult<()> {
         for text in ["", "EXT4", "ラベル", "Ä\u{1F600}", "0123456789abcdef"] {
             let label = Ext4VolumeLabel::new(text.as_bytes())?;
@@ -140,15 +144,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns invalid fixture labels or projection failure.
-    /// # Panics
-    /// Fails if a non-UTF-8 label is not presented with replacement characters.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture construction propagates; assertions check the projection contract"
-    )]
     fn invalid_utf8_is_presented_with_replacement_characters() -> DriverResult<()> {
         let label = Ext4VolumeLabel::new(&[b'A', 0xE9, b'B', 0xFF, 0xFE])?;
         assert_eq!(
@@ -163,8 +159,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    /// Fails if unencodable or oversized Windows labels reach ext4.
     #[test]
     fn windows_labels_reject_unencodable_or_oversized_text() {
         for units in [

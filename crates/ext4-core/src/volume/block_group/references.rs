@@ -173,18 +173,22 @@ impl ClusterReferenceIndex {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Propagates range construction, allocation and successor preparation failures.
-    /// # Panics
-    /// Fails if count boundaries, coalescing or immutable epoch semantics change.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture failures propagate while assertions compare independent counts"
-    )]
     fn ownership_boundaries_and_epoch_deltas_match_dense_counts() -> Result<()> {
         let mut index = ClusterReferenceIndex::new();
         let mut expected = [0_u32; 32];
@@ -235,15 +239,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Propagates fixture construction and allocation errors.
-    /// # Panics
-    /// Fails if large contiguous ownership expands with volume size, or errors alter its epoch.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions verify the space bound and failure atomicity"
-    )]
     fn contiguous_ownership_stays_bounded_across_split_merge_and_failure() -> Result<()> {
         let mut index = ClusterReferenceIndex::new();
         index.append_owned_range(

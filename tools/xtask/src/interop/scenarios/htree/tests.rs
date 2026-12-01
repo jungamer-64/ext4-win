@@ -1,14 +1,19 @@
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
+
 use super::*;
 
-/// # Errors
-/// Returns a rejected complete oracle observation.
-/// # Panics
-/// Fails if a command failure can establish namespace absence or an atomic predecessor.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "independent oracle transcripts distinguish completed observations from failures"
-)]
 fn namespace_oracles_require_complete_observations() -> TaskResult<()> {
     let banner = "debugfs 1.47.2 (1-Jan-2025)\n";
     let listing = format!(

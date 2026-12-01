@@ -1622,6 +1622,18 @@ unsafe extern "C" fn lower_request_completed<O: Send + 'static, R: LowerCompleti
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use alloc::boxed::Box;
     use core::ptr::NonNull;
@@ -1682,9 +1694,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when operation stack encodings overlap or omit the expected transfer contract.
     #[test]
     fn lower_operations_have_exact_transfer_contracts() {
         assert!(LowerOperation::Trim.transfers_bytes());
@@ -1756,10 +1765,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when completion can overwrite a cancel caller that already restored the submitted
-    /// state, leaving neither side responsible for publication.
     #[test]
     fn completion_retries_when_cancel_returns_before_deferred_handoff() {
         let lifecycle = core::sync::atomic::AtomicU8::new(LOWER_CANCEL_CALLING);
@@ -1784,9 +1789,6 @@ mod tests {
         assert_eq!(lifecycle.load(Ordering::Acquire), LOWER_COMPLETED_QUEUED);
     }
 
-    /// # Panics
-    ///
-    /// Panics when conflicting lower transfer flags are accepted.
     #[test]
     fn transfer_method_rejects_conflicting_device_flags() {
         assert_eq!(
@@ -1803,9 +1805,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when rundown can close while a lease remains or admits work after closure.
     #[test]
     #[expect(
         unsafe_code,
@@ -1826,8 +1825,6 @@ mod tests {
         assert!(matches!(rundown.acquire(), Ok(None)));
     }
 
-    /// # Panics
-    /// Panics if teardown finishes before the publisher's final destination access.
     #[test]
     #[expect(
         unsafe_code,
@@ -1867,10 +1864,6 @@ mod tests {
         });
     }
 
-    /// # Panics
-    ///
-    /// Panics if the completion context stops being the envelope head or reclaim duplicates any
-    /// owned payload.
     #[test]
     #[expect(
         unsafe_code,
@@ -1953,15 +1946,7 @@ mod tests {
         }
     }
 
-    /// # Errors
-    /// Returns allocation, rundown acquisition, or envelope construction failure.
-    /// # Panics
-    /// Panics if registration exhaustion changes classification, loses ownership, or publishes.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "setup failures propagate while assertions check unsubmitted ownership and failure classification"
-    )]
     #[expect(
         unsafe_code,
         reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"

@@ -1218,6 +1218,10 @@ pub(crate) fn random_bytes(output: &mut [u8]) -> Ext4Result<()> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use ext4_core::{CryptographicOperation, Error};
     use wdk_sys::{STATUS_SUCCESS, STATUS_UNSUCCESSFUL};
@@ -1240,9 +1244,6 @@ mod tests {
         };
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn cng_status_mapping_preserves_success_and_crypto_failure() {
         assert_eq!(cng_status_to_core(STATUS_SUCCESS), Ok(()));
@@ -1252,10 +1253,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when retained hashes reject standard vectors after admission-owner release,
-    /// including reusable-hash reset semantics.
     #[test]
     fn reusable_cng_hashes_match_standard_vectors() {
         let provider = must!(CngProvider::try_open());
@@ -1284,9 +1281,6 @@ mod tests {
         assert_eq!(operation.sha256(b"abc"), Ok(sha256));
     }
 
-    /// # Panics
-    ///
-    /// Panics when CNG HKDF-SHA512 diverges from Linux fscrypt v2 derivation vectors.
     #[test]
     fn cng_hkdf_sha512_matches_fscrypt_v2_vectors() {
         let provider = must!(CngProvider::try_open());
@@ -1325,9 +1319,6 @@ mod tests {
         assert_eq!(filename_key, contents_key[..32]);
     }
 
-    /// # Panics
-    ///
-    /// Panics when CNG AES-256-XTS diverges from the IEEE 1619 vector used by Linux.
     #[test]
     fn cng_aes_256_xts_matches_linux_vector() {
         let provider = must!(CngProvider::try_open());
@@ -1361,10 +1352,6 @@ mod tests {
         assert_eq!(plaintext, original);
     }
 
-    /// # Panics
-    ///
-    /// Panics when manual CBC-CS3 diverges from Linux's RFC 3962 vectors, including the exact
-    /// one-block CBC rule and swapped exact-block tails.
     #[test]
     fn cng_cbc_cs3_matches_linux_rfc3962_vectors() {
         let provider = must!(CngProvider::try_open());

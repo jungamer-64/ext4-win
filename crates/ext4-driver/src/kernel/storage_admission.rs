@@ -524,18 +524,22 @@ unsafe extern "system" fn ext4win_storage_verify_required(state: *const StorageA
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Returns allocation or retained-observation budget failure.
-    /// # Panics
-    /// Fails if native admission bypasses inode protection, terminal close or reliability.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixture setup precedes native admission assertions"
-    )]
     fn native_io_classes_share_volume_policy_and_keep_writeback_independent()
     -> crate::kernel::status::DriverResult<()> {
         use crate::kernel::io_reliability::{IoReliabilityOwner, NativeIoPolicy};
@@ -569,18 +573,10 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture retention or native-observation allocation failure.
-    /// # Panics
-    /// Fails if physical verification bypasses create gating or restores failed runtime health.
     #[test]
     #[expect(
         unsafe_code,
         reason = "the scoped device allocation outlives admission and all atomic native observations"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixture ownership surrounds independent media and reliability assertions"
     )]
     fn physical_verify_gate_is_independent_from_runtime_reliability()
     -> crate::kernel::status::DriverResult<()> {
@@ -612,15 +608,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    /// Fails if native observations retain stale permission after actor publication.
-    /// # Errors
-    /// Returns allocation or reference-budget failure during setup.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions check native revocation while setup propagates allocation failure"
-    )]
     fn reliability_revokes_native_writes_and_reads_independently()
     -> crate::kernel::status::DriverResult<()> {
         use crate::kernel::io_reliability::{IoReliabilityOwner, NativeIoPolicy};
@@ -636,15 +624,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    /// Fails if reversible cancellation restores media or terminal filesystem admission.
-    /// # Errors
-    /// Returns allocation or reference-budget failure during setup.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions check cancellation while setup propagates allocation failure"
-    )]
     fn cancellation_does_not_restore_terminal_authority() -> crate::kernel::status::DriverResult<()>
     {
         let owner = crate::kernel::io_reliability::IoReliabilityOwner::try_new()?;
@@ -670,15 +650,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns only retained-policy allocation or budget failure during setup.
-    /// # Panics
-    /// Fails if reversible thaw bypasses removal, reliability, or one-way close revocation.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible setup precedes independent admission assertions"
-    )]
     fn snapshot_exclusion_drains_paging_and_never_restores_revoked_authority()
     -> crate::kernel::status::DriverResult<()> {
         use crate::kernel::io_reliability::{IoReliabilityOwner, NativeIoPolicy};

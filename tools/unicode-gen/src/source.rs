@@ -224,6 +224,18 @@ fn finish_cache_operation<T>(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     use std::env;
@@ -241,15 +253,7 @@ mod tests {
     }
 
     /// Cache reuse authenticates bytes and does not invoke transport; corruption fails closed.
-    /// # Errors
-    /// Returns fixture I/O, authentication or cleanup failures.
-    /// # Panics
-    /// Panics if cache reuse downloads or modified bytes are accepted.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions observe authenticated cache reuse and corruption rejection; fixture I/O remains fallible"
-    )]
     fn cache_authenticates_downloads_and_reuse() -> GenerationResult<()> {
         let cache = cache_directory()?;
         let result = (|| -> GenerationResult<()> {
@@ -279,15 +283,7 @@ mod tests {
     }
 
     /// Neither transport failures nor unauthenticated data become reusable cache entries.
-    /// # Errors
-    /// Returns fixture I/O, valid-source publication or cleanup failures.
-    /// # Panics
-    /// Panics if a failed acquisition is published or a competing writer replaces cached bytes.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions observe acquisition and publication failure semantics; fixture I/O remains fallible"
-    )]
     fn failed_downloads_leave_no_cache_entry() -> GenerationResult<()> {
         let cache = cache_directory()?;
         let result = (|| -> GenerationResult<()> {
@@ -316,15 +312,7 @@ mod tests {
     }
 
     /// Concurrent identical writers publish one complete entry and consume their staging files.
-    /// # Errors
-    /// Returns fixture, worker, publication or mandatory cleanup failures.
-    /// # Panics
-    /// Fails if concurrent publication changes authenticated bytes or leaves staging files.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions inspect the shared cache after joining all fallible publishers"
-    )]
     fn concurrent_publication_preserves_one_complete_entry() -> GenerationResult<()> {
         let cache = cache_directory()?;
         let result = (|| -> GenerationResult<()> {

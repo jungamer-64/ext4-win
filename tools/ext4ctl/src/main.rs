@@ -618,9 +618,11 @@ fn main() -> ExitCode {
     }
 }
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
-    /// # Panics
-    /// Fails if access-only RO retains private recovery or budget-only input enables it.
     #[test]
     fn recovery_options_select_one_complete_policy() {
         use ext4_core::{MountAccess, ReadOnlyRecovery, RecoveryMemoryLimit};
@@ -675,8 +677,6 @@ mod tests {
         }
     }
     use super::*;
-    /// # Panics
-    /// Fails if an observation command accepts a feature toggle or omits the mounted target.
     #[test]
     fn features_is_an_explicit_mounted_observation() {
         assert_eq!(
@@ -690,8 +690,6 @@ mod tests {
             assert!(parse(args.into_iter().map(str::to_owned)).is_err());
         }
     }
-    /// # Panics
-    /// Fails if a missing volume or extra operand can reach discard submission.
     #[test]
     fn trim_requires_one_explicit_volume() {
         assert_eq!(
@@ -702,8 +700,6 @@ mod tests {
             assert!(parse(args.into_iter().map(str::to_owned)).is_err());
         }
     }
-    /// # Panics
-    /// Panics if partial policy updates lose omission semantics or invalid budgets reach submission.
     #[test]
     fn policy_options_are_complete_before_submission() {
         assert_eq!(
@@ -743,8 +739,6 @@ mod tests {
             assert!(parse(args.into_iter().map(str::to_owned)).is_err());
         }
     }
-    /// # Panics
-    /// Fails if comparison controls accept incomplete or ambiguous transition operands.
     #[test]
     fn directory_comparison_grammar() {
         assert_eq!(
@@ -798,8 +792,6 @@ mod tests {
     }
 
     /// Full replacements retain each explicit pair and reject missing/overflowing operands.
-    /// # Panics
-    /// Panics if parsing loses mappings or accepts incomplete replacements.
     #[test]
     fn complete_replacement_grammar() {
         let args = [

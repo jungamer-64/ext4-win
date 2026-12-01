@@ -1473,6 +1473,18 @@ pub fn failed_unsubmitted_request(request: StorageRequest, error: Error) -> Stor
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     #[expect(
         unsafe_code,
@@ -1484,18 +1496,10 @@ mod tests {
         fn SetHandleInformation(handle: wdk_sys::HANDLE, mask: u32, flags: u32) -> i32;
     }
 
-    /// # Errors
-    /// Returns temporary-file, native fixture or required file-removal failure.
-    /// # Panics
-    /// Fails if rejected closes lose exclusion or a closed journal still prevents a successor open.
     #[test]
     #[expect(
         unsafe_code,
         reason = "scoped fixtures retain native device storage and own the real user-mode handle"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible native setup surrounds sharing and ownership assertions"
     )]
     fn journal_close_releases_sharing_while_old_routes_remain_live() -> std::io::Result<()> {
         use std::os::windows::{fs::OpenOptionsExt as _, io::IntoRawHandle as _};
@@ -1614,15 +1618,7 @@ mod tests {
     use crate::state::KernelDevice;
     use ext4_core::{ByteOffset, DeviceLength, Error, StorageRequest, StorageTarget};
 
-    /// # Errors
-    /// Returns invalid constant transfer geometry.
-    /// # Panics
-    /// Panics if invalid or changed storage geometry is published as a valid observation.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions fail the native geometry contract after fallible fixture construction"
-    )]
     fn sector_observation_rejects_changed_or_invalid_device_units() -> Result<(), DriverError> {
         let logical = crate::state::TransferSectorSize::from_bytes(512)?;
         let valid = wdk_sys::FILE_FS_SECTOR_SIZE_INFORMATION {
@@ -1686,18 +1682,10 @@ mod tests {
         }
     }
 
-    /// # Errors
-    /// Returns invalid transfer geometry or failure of the joined lifecycle-update worker.
-    /// # Panics
-    /// Fails if mutable native lifecycle bits affect the captured lower transfer constraints.
     #[test]
     #[expect(
         unsafe_code,
         reason = "the scoped fixture retains native storage while production C reads race only with atomic lifecycle updates"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "geometry and join failures propagate while assertions check concurrent native observations"
     )]
     fn transfer_capture_tolerates_concurrent_native_lifecycle_updates() -> Result<(), DriverError> {
         use core::sync::atomic::{AtomicU32, Ordering};
@@ -1778,15 +1766,7 @@ mod tests {
         })
     }
 
-    /// # Panics
-    /// Fails if independent record updates can read-modify-write another filesystem block.
-    /// # Errors
-    /// Returns fixture allocation or invalid constant block/sector geometry.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions check independent I/O admission while fixture construction propagates errors"
-    )]
     fn ownership_admission_requires_whole_logical_sectors() -> Result<(), DriverError> {
         let mut fixture = storage_fixture().ok_or(DriverError::InsufficientResources)?;
         for (sector, block_log, admitted) in [(512, 0, true), (4096, 0, false), (4096, 2, true)] {
@@ -1832,9 +1812,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when sector coverage loses the exact requested subrange.
     #[test]
     #[expect(
         unsafe_code,
@@ -1867,9 +1844,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when the exact retry status set changes silently.
     #[test]
     fn retry_status_constants_are_distinct() {
         let statuses = [
@@ -1883,8 +1857,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    /// Fails if raw verification retries, gains mutation authority or misclassifies read failure.
     #[test]
     fn verification_reads_never_retry_or_acquire_write_failure_semantics() {
         let Some(fixture) = storage_fixture() else {
@@ -1919,8 +1891,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    /// Fails if a media gate retries uncertain progress, changes its write image or loses its bound.
     #[test]
     #[expect(
         clippy::panic,
@@ -2014,8 +1984,6 @@ mod tests {
         assert!(matches!(request, StorageRequest::Read { .. }));
     }
 
-    /// # Panics
-    /// Fails if new-mount override is lost between the read and write halves of sector recovery.
     #[test]
     #[expect(
         clippy::panic,
@@ -2079,10 +2047,6 @@ mod tests {
         assert_eq!(next.transfer.as_slice().get(8), Some(&0x55));
     }
 
-    /// # Panics
-    ///
-    /// Panics if reads gain polling retries, lose their two fixed delays, or stop classifying
-    /// medium failures as read-unreliable.
     #[test]
     fn reads_retry_only_on_two_explicit_timer_permits() {
         let Some(fixture) = storage_fixture() else {
@@ -2161,10 +2125,6 @@ mod tests {
         assert_eq!(class, StorageFailureClass::ReadUnreliable);
     }
 
-    /// # Panics
-    ///
-    /// Panics if write or flush timeout is retried, or if a short/effect-unknown completion avoids
-    /// the durability-unknown path.
     #[test]
     fn write_and_flush_timeout_abort_without_retry() {
         let Some(fixture) = storage_fixture() else {
@@ -2239,8 +2199,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    /// Fails if an ownership write can be blindly retried, even for an otherwise retryable status.
     #[test]
     fn reconciliation_policy_retains_the_first_failed_effect() {
         let fixture = storage_fixture();
@@ -2274,10 +2232,6 @@ mod tests {
         assert_eq!(class, StorageFailureClass::Terminal);
     }
 
-    /// # Panics
-    ///
-    /// Panics if an effect-free busy write cannot be cancelled while awaiting its explicit retry
-    /// permit.
     #[test]
     fn effect_free_write_retry_retains_owned_request() {
         let Some(fixture) = storage_fixture() else {
@@ -2305,9 +2259,6 @@ mod tests {
         assert!(matches!(request, StorageRequest::Write { .. }));
     }
 
-    /// # Panics
-    ///
-    /// Panics if sector-covered read/write completion loses the exact core subrange.
     #[test]
     fn unaligned_transfers_complete_through_owned_buffers() {
         let Some(fixture) = storage_fixture() else {
@@ -2396,9 +2347,6 @@ mod tests {
         ));
     }
 
-    /// # Panics
-    ///
-    /// Panics if mount-length decoding or never-submitted failure conversion loses ownership.
     #[test]
     fn mount_probe_and_unsubmitted_failure_are_owned_completions() {
         let transfer = crate::irp::lower::AlignedTransferBuffer::try_zeroed(
@@ -2434,9 +2382,6 @@ mod tests {
         assert_eq!(result, Err(Error::DeviceIo));
     }
 
-    /// # Panics
-    ///
-    /// Panics if a missing external journal drops either the operation or the original request.
     #[test]
     fn preparation_failure_preserves_both_owned_values() {
         let Some(fixture) = storage_fixture() else {

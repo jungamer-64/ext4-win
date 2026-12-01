@@ -542,11 +542,13 @@ pub(crate) fn forget(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::*;
 
-    /// # Panics
-    /// Fails if independent DOS examples or persisted framing lose their contract.
     #[test]
     fn candidates_are_dos_components_with_sequence_and_extension() {
         let result = (|| -> DriverResult<()> {
@@ -572,8 +574,6 @@ mod tests {
         assert!(records(&[1, 0, 0, 0, 5], |_| Ok(())).is_err());
     }
 
-    /// # Panics
-    /// Fails if independent persisted vectors cross hard links, parent reuse or exact spellings.
     #[test]
     fn persisted_aliases_are_scoped_to_exact_links_and_parent_incarnations() {
         let bytes = b"\x01\0\0\0\x02\0\0\0\x07\0\0\0\x08\0\x05long-oneONE~1\x03\0\0\0\x09\0\0\0\x08\0\x05long-twoTWO~2";

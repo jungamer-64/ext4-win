@@ -397,18 +397,22 @@ impl DirectoryLookup<'_> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Returns malformed independent display framing or query routing failure.
-    /// # Panics
-    /// Fails if an unkeyed route trusts a stale hint when the complete ciphertext is available.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "literal ciphertext and independently calculated format hash observe routing authority"
-    )]
     fn complete_keyless_identity_uses_the_current_unkeyed_profile() -> Result<()> {
         use crate::disk_format::{
             dir::DirectoryIndexHash,
@@ -436,9 +440,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics when explicit ordinal seeks truncate the live 64-bit cursor domain.
     #[test]
     fn scan_cursor_preserves_ordinals_beyond_windows_file_index() {
         let mut cursor = DirectoryScanCursor::start();

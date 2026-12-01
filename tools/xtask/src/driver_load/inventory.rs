@@ -155,19 +155,23 @@ pub(super) fn packages(bytes: &[u8]) -> TaskResult<Vec<Package>> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
     /// Independent XML fixtures exercise provider selection, attributes, lists and encodings.
-    /// # Errors
-    /// Returns unexpected parsing or encoding failures.
-    /// # Panics
-    /// Fails if a complete observation loses its selected OEM identity or ambiguity.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare independent XML observations after fallible parsing"
-    )]
     fn structured_package_observations() -> TaskResult<()> {
         let xml = r#"<?xml version="1.0"?>
 <PnpUtil Version="10.0.28000" Command="/enum-drivers /files /format xml">
@@ -215,8 +219,6 @@ mod tests {
     }
 
     /// A failed inventory cannot become evidence that no ext4-win package is installed.
-    /// # Panics
-    /// Fails if malformed structure or incomplete selected identity is accepted.
     #[test]
     fn invalid_observations_do_not_establish_absence() {
         for bytes in [

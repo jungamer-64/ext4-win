@@ -692,17 +692,21 @@ fn select(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
-    /// # Errors
-    /// Propagates checked physical coordinate or alignment failure.
-    /// # Panics
-    /// Fails if inward projection discards a partial device block or silently wraps an offset.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions verify independent physical alignment boundary values"
-    )]
     fn device_alignment_never_expands_free_intervals() -> Result<()> {
         let alignment = TrimAlignment::new(4096)?;
         let range = alignment.inward(4097, 20_479)?.ok_or(Error::DeviceRange)?;
@@ -718,16 +722,7 @@ mod tests {
         }
         Ok(())
     }
-    /// # Errors
-    /// Propagates checked coordinate conversion failure.
-    /// # Panics
-    /// Fails if a byte-budget continuation skips the rest of a cluster or fails to exclude its
-    /// whole allocation unit while either physical half is in flight.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions verify independent byte and allocation-cluster domains"
-    )]
     fn byte_budget_retains_progress_inside_a_larger_allocation_cluster() -> Result<()> {
         let geometry = TrimGeometry {
             first: 0,

@@ -2,15 +2,7 @@
 
 use super::{durability::durable_label_change, *};
 
-/// # Errors
-/// Propagates fixture mount or truncated independent superblock-vector failure.
-/// # Panics
-/// Fails if a committed feature observation loses a declared mask or changes its on-disk domain.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare independently decoded on-disk flags against the mounted observation"
-)]
 fn committed_feature_observation_matches_independent_superblock_fields() -> Result<()> {
     let fixture = Fixture::new()?;
     let features = fixture.epoch.features();
@@ -31,15 +23,7 @@ fn committed_feature_observation_matches_independent_superblock_fields() -> Resu
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture construction or geometry failures.
-/// # Panics
-/// Fails if corrupted ownership or allocation can reach mount publication or a storage effect.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify rejection before any mount write or flush"
-)]
 fn persisted_metadata_checksums_precede_mount_authority() -> Result<()> {
     let fixture = Fixture::new()?;
     let inode = fixture_inode_offset(&fixture.disk, NodeId::File(fixture.a))?;
@@ -88,15 +72,7 @@ fn persisted_metadata_checksums_precede_mount_authority() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture construction, geometry or cache allocation failures.
-/// # Panics
-/// Fails if a disk inode can confer read or mutation authority without its checksum.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions exercise ordinary read and mutation boundaries after a corrupt storage read"
-)]
 fn persisted_inode_checksums_precede_access_and_mutation() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;
@@ -127,15 +103,7 @@ fn persisted_inode_checksums_precede_access_and_mutation() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture construction or wire-field range failures.
-/// # Panics
-/// Fails if clearing a required JBD2 CRC permits recovery or any storage effect.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions exercise the external journal probe and mount protocol on an independently generated journal"
-)]
 fn journal_checksum_zero_does_not_disable_authentication() -> Result<()> {
     let mut disk = Disk::fixture();
     disk.journal
@@ -150,15 +118,7 @@ fn journal_checksum_zero_does_not_disable_authentication() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture setup, durable commit preparation or unexpected mount failures.
-/// # Panics
-/// Fails if corrupt commit recovery modifies either device or publishes a successful mount.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare recovery results and both complete media images"
-)]
 fn active_commit_checksum_failure_preserves_the_log() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let (_ticket, durable) = durable_label_change(&mut fixture)?;
@@ -203,15 +163,7 @@ fn active_commit_checksum_failure_preserves_the_log() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture encoding failures.
-/// # Panics
-/// Fails if an unsupported format selector reaches journal replay or mount writes.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions check mount rejection and absence of external storage effects"
-)]
 fn mount_rejects_unsupported_format_selectors_before_storage_effects() -> Result<()> {
     for (offset, bytes) in [(1100, [2, 0, 0, 0].as_slice()), (1397, [2].as_slice())] {
         let mut disk = Disk::fixture();
@@ -239,15 +191,7 @@ fn mount_rejects_unsupported_format_selectors_before_storage_effects() -> Result
     Ok(())
 }
 
-/// # Errors
-/// Returns a malformed fixture range.
-/// # Panics
-/// Fails if an unsupported inode layout reaches mount publication or media effects.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe layout rejection across distinct mount and checksum-rescue protocols"
-)]
 fn mount_requires_linux_inode_layout_before_recovery() -> Result<()> {
     for (creator_os, access, checksum_damage) in [
         (1_u32, MountAccess::ReadWrite, 0_u32),

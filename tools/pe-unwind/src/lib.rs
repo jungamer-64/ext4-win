@@ -352,6 +352,18 @@ pub fn decode(bytes: &[u8]) -> Result<FrameTable, UnwindError> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     use alloc::{vec, vec::Vec};
@@ -415,15 +427,7 @@ mod tests {
     }
 
     /// Fixed allocations, entry lookup, chained records, and malformed wire data.
-    /// # Errors
-    /// Returns unexpected synthetic-field or parser failures.
-    /// # Panics
-    /// Panics when a known wire-format result changes.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "known-answer assertions intentionally fail this test after fallible fixture construction"
-    )]
     fn unwind_wire_contract() -> Result<(), UnwindError> {
         let mut bytes = fixture()?;
         let decoded = decode(&bytes)?;

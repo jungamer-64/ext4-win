@@ -1,14 +1,19 @@
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
+
 use super::*;
 
-/// # Errors
-/// Returns invalid fixture geometry or allocation-bound conversion failures.
-/// # Panics
-/// Fails if a Windows allocation request truncates below its rounded bound or extends EOF.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fallible geometry setup precedes independent Windows allocation vectors"
-)]
 fn allocation_requests_round_before_selecting_eof() -> DriverResult<()> {
     for (cluster, requested, current, allocation, eof) in [
         (4096, 5999, 6000, 8192, 6000),
@@ -40,8 +45,6 @@ fn allocation_requests_round_before_selecting_eof() -> DriverResult<()> {
 }
 
 /// Explicit VDL assignment cannot reduce initialization or expose bytes beyond EOF.
-/// # Panics
-/// Fails if an assignment changes the initialized bound or bypasses initial-open privilege.
 #[test]
 fn explicit_valid_data_length_preserves_initialized_ext4_bound() {
     use crate::irp::ValidDataLengthAccess::{Denied, Granted};
@@ -66,8 +69,6 @@ fn explicit_valid_data_length_preserves_initialized_ext4_bound() {
 use crate::request::file_info::test_support::*;
 use alloc::vec;
 
-/// # Panics
-/// Panics if a VDL notification attempts a resize or accepts initialization beyond EOF.
 #[test]
 fn valid_data_notifications_acknowledge_initialized_ranges_without_resize() {
     let eof = FileSize::from_bytes(8192);
@@ -83,9 +84,6 @@ fn valid_data_notifications_acknowledge_initialized_ranges_without_resize() {
     );
 }
 
-/// # Panics
-///
-/// Panics when fixed set-information records accept truncated or incorrectly packed fields.
 #[test]
 fn fixed_set_information_decoders_are_field_checked_and_length_bounded() {
     let basic_size = core::mem::size_of::<wdk_sys::FILE_BASIC_INFORMATION>();
@@ -224,8 +222,6 @@ fn fixed_set_information_decoders_are_field_checked_and_length_bounded() {
     }
 }
 
-/// # Panics
-/// Panics if sentinel decoding loses independent handle policy or changes kept metadata values.
 #[test]
 fn basic_timestamp_sentinels_keep_values_and_select_handle_policy() {
     use crate::state::{AutomaticTimeUpdate, HandleTimestampPolicy};
@@ -271,9 +267,6 @@ fn basic_timestamp_sentinels_keep_values_and_select_handle_policy() {
     );
 }
 
-/// # Panics
-///
-/// Panics when case-sensitivity input accepts a truncated record or an undefined flag.
 #[test]
 fn case_sensitive_set_input_is_length_bounded_and_flag_checked() {
     assert_eq!(

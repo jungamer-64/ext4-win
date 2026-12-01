@@ -76,18 +76,22 @@ pub(crate) fn mmp_time() -> Result<ext4_core::MmpTime, DriverError> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Panics
-    /// Fails if epoch conversion or the maximum ext4 timestamp loses ticks.
-    /// # Errors
-    /// Returns an error if a known-answer timestamp cannot be represented.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "known-answer assertions report test failures while fallible timestamp construction propagates errors"
-    )]
     fn windows_time_known_answers() -> Result<(), DriverError> {
         assert_eq!(
             windows_timestamp(Ext4Timestamp::from_seconds(0)),

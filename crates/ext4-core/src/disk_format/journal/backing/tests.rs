@@ -1,3 +1,8 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use super::super::tests::test_extent;
 use super::*;
 use crate::disk_format::extent::{Extent, ExtentLength, LogicalBlock};
@@ -29,9 +34,6 @@ fn external_device_header(block_log: u32, uuid: [u8; 16]) -> Result<[u8; 1024]> 
     Ok(raw)
 }
 
-/// # Panics
-///
-/// Panics when external journal headers are not UUID-first or use the wrong 1/2/4 KiB layout.
 #[test]
 fn external_journal_header_is_uuid_first_and_block_size_aware() {
     let outcome = (|| -> Result<()> {
@@ -66,9 +68,6 @@ fn external_journal_header_is_uuid_first_and_block_size_aware() {
     assert_eq!(outcome, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when internal journal holes, overlap, uninitialized storage, or range violations pass.
 #[test]
 fn internal_journal_layout_requires_complete_unique_initialized_storage() {
     let outcome = (|| -> Result<()> {

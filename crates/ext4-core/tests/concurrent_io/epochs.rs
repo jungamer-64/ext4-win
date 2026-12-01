@@ -2,15 +2,7 @@
 
 use super::*;
 
-/// # Errors
-/// Propagates fixture, context and provisional pass construction failures.
-/// # Panics
-/// Fails if read-only, foreign or revoked sessions can seal ordinary mutation staging.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions exercise current admission and revocation contracts"
-)]
 fn mutation_staging_requires_current_writable_session_admission() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let mut foreign = Fixture::new()?;
@@ -55,15 +47,7 @@ fn mutation_staging_requires_current_writable_session_admission() -> Result<()> 
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture construction or mutation resolution failures.
-/// # Panics
-/// Fails if equal disk UUIDs and local counters let one mount consume another mount's state.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe session isolation through production boundaries"
-)]
 fn mount_sessions_isolate_plans_grants_and_read_provenance() -> Result<()> {
     let mut origin = Fixture::new()?;
     let mut other = Fixture::new()?;
@@ -164,15 +148,7 @@ fn mount_sessions_isolate_plans_grants_and_read_provenance() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture setup, remount, namespace lookup or the independent successor mutation failure.
-/// # Panics
-/// Fails if a handled failure can publish partial namespace changes or recover staging authority.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe rejected commit authority and unchanged physical storage"
-)]
 fn handled_staging_failure_revokes_resolution_without_storage_effects() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;
@@ -215,15 +191,7 @@ fn handled_staging_failure_revokes_resolution_without_storage_effects() -> Resul
     Ok(())
 }
 
-/// # Errors
-/// Returns a fixture, resolve, or commit failure.
-/// # Panics
-/// Fails when a neighboring inode update erases a previously committed file size.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fallible setup is separate from concurrent publication assertions"
-)]
 fn shared_metadata_images_revalidate_before_overwriting_neighbors() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;
@@ -324,15 +292,7 @@ fn shared_metadata_images_revalidate_before_overwriting_neighbors() -> Result<()
     }
 }
 
-/// # Errors
-/// Returns fixture or mutation failure.
-/// # Panics
-/// Fails when a suspended reader interprets bytes after its inode releases their physical block.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture mutation is separate from read isolation assertions"
-)]
 fn block_reuse_revokes_the_suspended_read_before_copying_data() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let mut output = [0_u8; 1];
@@ -367,15 +327,7 @@ fn block_reuse_revokes_the_suspended_read_before_copying_data() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture or mutation failure.
-/// # Panics
-/// Fails when publication on another inode invalidates an otherwise unchanged payload read.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture mutation is separate from disjoint read progress assertions"
-)]
 fn unrelated_inode_publication_preserves_the_pending_payload_read() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;
@@ -402,15 +354,7 @@ fn unrelated_inode_publication_preserves_the_pending_payload_read() -> Result<()
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, mutation, or read failure.
-/// # Panics
-/// Fails when a retained whole metadata block supplies a newly observed neighbor's old record.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture storage and cache admission are separate from metadata freshness assertions"
-)]
 fn cache_replacement_keeps_new_inode_observations_current() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;
@@ -449,15 +393,7 @@ fn cache_replacement_keeps_new_inode_observations_current() -> Result<()> {
     }
 }
 
-/// # Errors
-/// Returns fixture, traversal, or mutation failure.
-/// # Panics
-/// Fails when entry metadata loses the inode version established by directory traversal.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture traversal is separate from entry projection consistency assertions"
-)]
 fn directory_entry_projection_retains_its_inode_dependency() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let mut walk = DirectoryReadOperation::new(
@@ -514,15 +450,7 @@ fn directory_entry_projection_retains_its_inode_dependency() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, resolve, or commit failure.
-/// # Panics
-/// Fails when metadata from an earlier publication is paired with current resource versions.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture commit is separate from current-context admission assertions"
-)]
 fn current_versions_reject_an_earlier_epoch_at_admission() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;
@@ -581,15 +509,7 @@ fn current_versions_reject_an_earlier_epoch_at_admission() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, directory resolution, or namespace mutation failure.
-/// # Panics
-/// Fails when decoded directory progress is reused by resolution against another epoch.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture setup is separate from directory resolution lifetime assertions"
-)]
 fn retained_directory_resolution_rejects_a_replacement_epoch() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let mut reader = DirectoryReader::new(DirectoryNodeId::ROOT, DirectoryScanCursor::start());
@@ -626,15 +546,7 @@ fn retained_directory_resolution_rejects_a_replacement_epoch() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, directory observation, or namespace mutation failures.
-/// # Panics
-/// Fails if a prepared publication can use directory observations invalidated before commit.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "the conflict assertion checks committed directory dependencies after fallible setup"
-)]
 fn committed_directory_reads_are_revalidated_before_publication() -> Result<()> {
     for observation in 0..3 {
         let mut fixture = Fixture::new()?;

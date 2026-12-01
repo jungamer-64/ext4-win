@@ -244,6 +244,14 @@ unsafe impl<T: Send> Send for SharedSlot<T> {}
     clippy::panic_in_result_fn,
     reason = "tests propagate fallible setup while assertion failures belong to the test harness"
 )]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::{Error, Shared, SharedSlot};
     use core::sync::atomic::{AtomicUsize, Ordering};
@@ -257,10 +265,6 @@ mod tests {
         }
     }
 
-    /// # Errors
-    /// Returns an allocation or reference acquisition failure.
-    /// # Panics
-    /// Panics if concurrent final holders fail to retain and destroy the value exactly once.
     #[test]
     fn final_release_destroys_the_value_once() -> Result<(), Error> {
         let drops = AtomicUsize::new(0);
@@ -287,10 +291,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns allocation or reference acquisition failure.
-    /// # Panics
-    /// Panics if a consumed reservation does not preserve the initialized value.
     #[test]
     fn reservation_initializes_shared_storage() -> Result<(), Error> {
         drop(SharedSlot::<u32>::try_new()?);
@@ -301,10 +301,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns allocation failure.
-    /// # Panics
-    /// Panics if reference exhaustion changes the count or loses the existing value.
     #[test]
     fn reference_exhaustion_preserves_ownership() -> Result<(), Error> {
         let owner = Shared::try_new(0xA5_u32)?;

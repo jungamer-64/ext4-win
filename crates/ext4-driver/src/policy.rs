@@ -375,18 +375,22 @@ impl PolicyWork {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     use ext4_core::{MountAccess, ReadOnlyRecovery};
 
-    /// # Errors
-    /// Propagates physical resource or policy codec failure.
-    /// # Panics
-    /// Panics if policy changes retroactively widen selected session authority.
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture setup propagates errors; assertions check immutable selection and uncertainty"
-    )]
     #[test]
     fn selection_is_fixed_and_uncertainty_blocks_new_sessions() -> DriverResult<()> {
         let uuid = FilesystemUuid::from_bytes([5; 16]);
@@ -441,14 +445,6 @@ mod tests {
         ));
         Ok(())
     }
-    /// # Errors
-    /// Propagates physical resource and codec failures.
-    /// # Panics
-    /// Panics if pre-effect failure publishes a successor or retains exclusive admission.
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions check the pre-effect contract while allocation failures propagate"
-    )]
     #[test]
     fn output_admission_and_worker_failure_preserve_durable_selection() -> DriverResult<()> {
         let uuid = FilesystemUuid::from_bytes([8; 16]);

@@ -126,15 +126,7 @@ fn write_single_payload_transaction(
     )
 }
 
-/// # Errors
-/// Propagates fixture and mount failure.
-/// # Panics
-/// Fails if recovery drops a committed transaction or refuses the incomplete form of the same tail.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare independent corruption and incomplete-write outcomes"
-)]
 fn damaged_descriptor_is_distinguished_from_an_incomplete_transaction() -> Result<()> {
     let mount_access = MountAccess::ReadOnly {
         recovery: ReadOnlyRecovery::Replay,
@@ -180,15 +172,7 @@ fn damaged_descriptor_is_distinguished_from_an_incomplete_transaction() -> Resul
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture creation and independently encoded record failures.
-/// # Panics
-/// Fails if a malformed revoke count causes a committed log to be retired.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe committed corruption and physical effects"
-)]
 fn invalid_revoke_count_preserves_the_committed_log() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let journal = &mut fixture.disk.journal;
@@ -209,15 +193,7 @@ fn invalid_revoke_count_preserves_the_committed_log() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture and read-only replay failure.
-/// # Panics
-/// Fails if the empty commit prevents recovery of its successor.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions inspect the successor transaction's independent home bytes"
-)]
 fn empty_commit_advances_recovery_to_its_successor() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let journal = &mut fixture.disk.journal;
@@ -247,15 +223,7 @@ fn empty_commit_advances_recovery_to_its_successor() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture encoding, crash injection, remount and file read failures.
-/// # Panics
-/// Fails if pre-commit ring reuse makes a durable fast commit undiscoverable.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe the crash point and subsequent allocation and file content"
-)]
 fn wrapped_conversion_keeps_fast_commit_discoverable_after_reordered_persistence() -> Result<()> {
     let mut fixture = Fixture::new()?;
     put(

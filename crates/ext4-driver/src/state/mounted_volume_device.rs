@@ -2059,20 +2059,24 @@ fn write_vpb_label(vpb: &mut wdk_sys::VPB, label: &WindowsVolumeLabel) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     use ext4_core::Ext4VolumeLabel;
 
     /// Closing intake settles admitted mounts before dismount, while unload waits for device deletion.
-    /// # Errors
-    /// Returns failure to reserve either mount while intake is open.
-    /// # Panics
-    /// Fails if a new mount enters after quiesce, or unload succeeds before the published device retires.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible mount reservations precede lifecycle assertions"
-    )]
     fn quiesce_drains_admitted_mounts_before_volume_retirement() -> DriverResult<()> {
         let census = MountedVolumeCensus::new();
         let publishing = census.reserve_mount()?;
@@ -2101,16 +2105,7 @@ mod tests {
     }
 
     /// A mount notification may query the published volume before mount-IRP acknowledgment.
-    /// # Errors
-    /// Returns fixture publication, verify retention or native retirement failure.
-    /// # Panics
-    /// Fails if acknowledgment timing changes media identity, or the successor's verify flag
-    /// selects verification for this mount after its own routing withdrawal.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "native fixture setup and retirement surround association-admission assertions"
-    )]
     fn published_mount_admits_reentry_before_io_manager_acknowledgment() -> DriverResult<()> {
         let mut fixture = VpbFixture::new()?;
         let publication = fixture.publish()?;
@@ -2138,16 +2133,7 @@ mod tests {
         fixture.finish()
     }
 
-    /// # Errors
-    /// Returns native fixture allocation/publication or finalization failure.
-    /// # Panics
-    /// Fails if success without acknowledgment, a new verify gate or a stale VPB permits
-    /// resubmission, or if own withdrawal and a foreign association change are conflated.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible native fixture setup surrounds exact identity and flag assertions"
-    )]
     fn media_verification_requires_same_association_and_explicit_acknowledgment() -> DriverResult<()>
     {
         let mut fixture = VpbFixture::new()?;
@@ -2217,16 +2203,7 @@ mod tests {
         fixture.finish()
     }
 
-    /// # Errors
-    /// Returns native fixture setup or finalization failure.
-    /// # Panics
-    /// Fails if media replacement leaves the verify gate armed, changes stale routing, or lets
-    /// retirement free a still-current VPB.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible setup and retirement surround replacement-routing assertions"
-    )]
     #[expect(
         unsafe_code,
         reason = "the fixture's real device retains its current VPB under the lock"
@@ -2520,15 +2497,7 @@ mod tests {
         })
     }
 
-    /// # Errors
-    /// Returns native fixture construction, create admission or retirement failure.
-    /// # Panics
-    /// Fails if file objects lose their mounted identity or association changes reference ownership.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible native setup and retirement surround FILE_OBJECT identity assertions"
-    )]
     fn create_association_retains_original_vpb_without_duplicating_routing_references()
     -> DriverResult<()> {
         let mut fixture = VpbFixture::new()?;
@@ -2572,15 +2541,7 @@ mod tests {
         fixture.finish()
     }
 
-    /// # Errors
-    /// Returns allocation, label or native retirement failure.
-    /// # Panics
-    /// Fails if retained native references lose their route, block a fresh mount, or affect its VPB.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible native setup and finalization surround remount/rundown assertions"
-    )]
     #[expect(
         unsafe_code,
         reason = "both host device allocations remain live until their distinct VPB owners finish"
@@ -2675,15 +2636,7 @@ mod tests {
         fixture.finish()
     }
 
-    /// # Errors
-    /// Returns native fixture setup or finalization failure.
-    /// # Panics
-    /// Fails if direct access loses remount exclusion or owner release leaves stale native flags.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible setup and retirement surround lock/remount assertions"
-    )]
     fn direct_access_excludes_remount_until_owner_release() -> DriverResult<()> {
         for locked in [false, true] {
             let mut fixture = VpbFixture::new()?;
@@ -2714,15 +2667,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns native fixture setup or finalization failure.
-    /// # Panics
-    /// Fails if publication modifies a rejected VPB or retirement erases lower-device removal policy.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "native failure-boundary assertions follow fallible fixture construction"
-    )]
     #[expect(
         unsafe_code,
         reason = "the fixture retains the successor allocation while inspecting native device-wide policy"

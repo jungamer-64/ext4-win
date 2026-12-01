@@ -1600,6 +1600,18 @@ const fn align_down(value: usize) -> usize {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use alloc::vec;
 
@@ -1611,8 +1623,6 @@ mod tests {
     use crate::memory;
 
     /// Fixed vectors from an independent ext4 encoder include unsigned names and padded values.
-    /// # Panics
-    /// Panics when an external-entry fingerprint differs from its disk-format vector.
     #[test]
     fn external_entry_hash_vectors() {
         for (name, value, expected) in [
@@ -1634,15 +1644,7 @@ mod tests {
         }
     }
 
-    /// # Errors
-    /// Returns parsing or name-construction failures for the independent inode-region vector.
-    /// # Panics
-    /// Fails if valid insertion-ordered inode attributes are rejected or values are mixed.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare an independent disk vector with its named attribute values"
-    )]
     fn inode_attributes_accept_unsorted_disk_entries() -> crate::Result<()> {
         // A 96-byte inode region: user.z was inserted before user.a. Offsets are relative to
         // the first entry, immediately after the four-byte header.
@@ -1674,15 +1676,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns name-construction or lookup failures for accepted vectors.
-    /// # Panics
-    /// Fails if a zero or name-consistent in-inode `e_hash` is rejected, or a stale one admitted.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare independently encoded inode regions with admission outcomes"
-    )]
     fn inode_attribute_hash_is_optional_but_authenticated_when_recorded() -> crate::Result<()> {
         // Hashes follow the independent external-entry vectors; 0x3231_3be6 is the
         // signed-byte name contribution for the 0x80, 0xff name over the same value.
@@ -1749,9 +1743,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn xattr_name_is_split_from_namespace() {
         let name = XattrName::new(XattrNamespace::User, b"ext4win").ok();
@@ -1765,9 +1756,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn xattr_set_rejects_duplicate_names() {
         let name = XattrName::new(XattrNamespace::System, b"posix_acl_access");
@@ -1780,9 +1768,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_context_is_private_inode_xattr() {
         let name = XattrName::new(XattrNamespace::User, b"visible");
@@ -1823,9 +1808,6 @@ mod tests {
         assert_eq!(parsed.encryption_context(), Some(&context));
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn duplicate_private_fscrypt_context_is_rejected() {
         let left_context = XattrValue::new(b"a");

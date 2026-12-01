@@ -124,18 +124,22 @@ pub(crate) fn field<const N: usize>(bytes: &[u8], offset: usize) -> io::Result<[
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     /// Immutable analysis bytes remain stable after replacement; damaged or ambiguous identities fail.
-    /// # Errors
-    /// Returns fixture I/O or unexpected snapshot failures.
-    /// # Panics
-    /// Panics if a snapshot observes replacement or malformed manifests are accepted.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions intentionally fail the immutable-snapshot contract test"
-    )]
     fn immutable_artifact_boundary() -> io::Result<()> {
         let instant = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -2240,11 +2240,21 @@ pub fn secure_random(output: &mut [u8]) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Panics
-    /// Fails if an empty or redacted inventory is accepted as evidence of image absence.
     #[test]
     fn redacted_driver_addrs_cannot_establish_image_absence() {
         for images in [&[][..], &[ptr::null_mut(); 2][..]] {
@@ -2255,16 +2265,8 @@ mod tests {
         }
     }
 
-    /// # Errors
-    /// Returns privilege admission or native inventory failure.
-    /// # Panics
-    /// Fails if the inventory misses the running kernel or reports an absent image as loaded.
     #[test]
     #[ignore = "requires an elevated Windows token containing SeDebugPrivilege"]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare the native image inventory with known system state"
-    )]
     fn native_loaded_driver_observation_contract() -> io::Result<()> {
         assert!(driver_image_loaded("ntoskrnl.exe")?);
         let absent = format!("ext4win-absent-{}.sys", std::process::id());
@@ -2272,15 +2274,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture, native cursor observation or explicit namespace cleanup failures.
-    /// # Panics
-    /// Fails if a short native query consumes the next equal-length directory name.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "the actual native directory harness is checked on a disposable independent filesystem fixture"
-    )]
     fn native_directory_retry_preserves_the_next_name() -> io::Result<()> {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2341,15 +2335,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns native alias acquisition, namespace observation or mandatory withdrawal failures.
-    /// # Panics
-    /// Fails if a retained volume alias is mistaken for the presence of its absent target device.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible native fixture ownership surrounds assertions about device absence"
-    )]
     fn stale_volume_binding_does_not_establish_device_presence() -> io::Result<()> {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2418,15 +2404,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns native volume discovery, filesystem query or explicit handle-release failures.
-    /// # Panics
-    /// Fails if a filesystem root query bypasses the mounted filesystem or device absence is lost.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare independent Windows filesystem and namespace observations"
-    )]
     fn filesystem_volume_observation_contract() -> io::Result<()> {
         let executable = std::env::current_exe()?;
         let root = executable
@@ -2480,9 +2458,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    /// Panics when the real Windows I/O Manager supplies aggregate handle fields that differ
-    /// from their independently queried values.
     #[test]
     fn aggregate_handle_fields_match_native_queries() {
         let result = (|| {
@@ -2506,8 +2481,6 @@ mod tests {
         })();
         assert!(result.is_ok(), "{result:?}");
     }
-    /// # Panics
-    /// Panics if native reset, allocation or timestamp observations disagree with their contracts.
     #[test]
     fn native_file_reset_allocation_and_timestamp_contracts() {
         let result = (|| {
@@ -2533,8 +2506,6 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
     }
 
-    /// # Panics
-    /// Panics if the host file system disagrees with the mapped-section contracts.
     #[test]
     fn native_mapped_section_contract() {
         let result = (|| {
@@ -2557,8 +2528,6 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
     }
 
-    /// # Panics
-    /// Fails if a native rename invalidates another handle for the same link or moves another link.
     #[test]
     fn native_shared_link_handles_follow_cross_directory_rename() {
         let result = (|| {
@@ -2615,8 +2584,6 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
     }
 
-    /// # Panics
-    /// Fails if Windows link-local deletion or coalescing rename differs from the expected contract.
     #[test]
     fn native_hard_link_deletion_and_coalescing_rename_contract() {
         let result = (|| {
@@ -2656,15 +2623,7 @@ mod tests {
     }
 
     /// Checks real attribute-only volume queries, exact service absence and native GUID encoding.
-    /// # Errors
-    /// Returns host observation or field decoding failures.
-    /// # Panics
-    /// Panics if native observation boundaries are not preserved.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions intentionally fail native host contracts after fallible observation"
-    )]
     fn host_observation_contract() -> io::Result<()> {
         let path = std::env::temp_dir();
         let queries = volume_information(&path)?;

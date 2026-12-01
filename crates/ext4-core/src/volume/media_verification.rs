@@ -101,6 +101,18 @@ impl MediaVerificationOperation {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     use crate::{CompletedStorageTransfer, StorageCompletion, StorageRequest};
@@ -129,15 +141,7 @@ mod tests {
         Ok(raw)
     }
 
-    /// # Errors
-    /// Returns fixture construction or raw-completion framing failure.
-    /// # Panics
-    /// Fails if verification uses an overlay, omits a physical primary read, or compares mutable accounting.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "independent physical vectors observe raw read coordinates and mounted-identity outcomes"
-    )]
     fn physical_primary_identity_is_independent_from_mutable_mount_metadata() -> Result<()> {
         let raw = primary()?;
         let expected = Superblock::parse_read_only(&raw)?;

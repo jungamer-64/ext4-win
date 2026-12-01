@@ -262,6 +262,18 @@ impl FcbRegistry {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod index_tests {
     use super::super::{
         FileControlBlockLedger, StagedNodeStreamMetadata, find_file_control_block_in_table,
@@ -273,15 +285,7 @@ mod index_tests {
     };
     use ext4_core::DirectoryNodeId;
 
-    /// # Errors
-    /// Returns fixture allocation or native stream initialization failures.
-    /// # Panics
-    /// Fails if retired owners hide a reused inode or regain its current binding during release.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions observe current allocation identity independently from native lifetime"
-    )]
     fn inode_reuse_preserves_retired_streams_until_their_own_release() -> DriverResult<()> {
         let volume_stream = VolumeStream::try_new_volume(
             StreamSizes::EMPTY,
@@ -362,8 +366,6 @@ mod index_tests {
         Ok(())
     }
 
-    /// # Panics
-    /// Panics if growth, cluster deletion or address reuse loses another resident owner.
     #[test]
     fn indexed_membership_survives_growth_deletion_and_reuse() {
         let result = (|| -> DriverResult<()> {

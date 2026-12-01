@@ -1,18 +1,22 @@
 //! Exercises the live remount requester's process contract on a local file.
 
 #![cfg(windows)]
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 
 use std::{fs, io, path::Path, process::Command};
 
-/// # Errors
-/// Returns fixture read, requester launch, or diagnostic decoding errors.
-/// # Panics
-/// Fails if the requester changes the file bytes or reports progress past a failed open.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify the actual requester executable after fallible process execution"
-)]
 fn remount_requester_separates_payload_and_progress() -> io::Result<()> {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let output = Command::new(env!("CARGO_BIN_EXE_xtask"))

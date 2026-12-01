@@ -2098,6 +2098,18 @@ fn ensure_native_success(status: NTSTATUS) -> Result<(), IrpCompletion> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use core::ffi::c_void;
 
@@ -2109,18 +2121,10 @@ mod tests {
         DispatchMajor, IrpCompletion, KernelIrp, PendingIrp, PreparedDirectoryControl, ReceivedIrp,
     };
 
-    /// # Errors
-    /// Returns fixture identity/capture failure before queued ownership exists.
-    /// # Panics
-    /// Fails if requestor-supplied tuples enter raw verification or snapshot exclusion blocks it.
     #[test]
     #[expect(
         unsafe_code,
         reason = "scoped native device, VPB, IRP and stack allocations survive consuming capture and rejection"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixture capture surrounds kernel-origin and finite-budget assertions"
     )]
     fn media_verification_capture_requires_kernel_origin_and_the_dispatch_device()
     -> crate::kernel::status::DriverResult<()> {
@@ -2228,18 +2232,10 @@ mod tests {
         }
     }
 
-    /// # Errors
-    /// Returns a fixture boundary failure before capture.
-    /// # Panics
-    /// Fails if capture failure or prequeue rejection loses status, marks pending, or writes output.
     #[test]
     #[expect(
         unsafe_code,
         reason = "the fixture retains device, IRP, stack and output through consuming completion"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture construction propagates errors while assertions check completion semantics"
     )]
     fn capture_and_prequeue_rejection_complete_without_publication()
     -> Result<(), crate::kernel::status::DriverError> {
@@ -2290,8 +2286,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    /// Fails if a host request without token authority queues a privileged FSCTL.
     #[test]
     #[expect(
         unsafe_code,
@@ -2331,18 +2325,10 @@ mod tests {
         }
     }
 
-    /// # Errors
-    /// Returns fixture capture or transfer construction failure.
-    /// # Panics
-    /// Panics if page acquisition tries to map absent caller byte buffers or grants another action.
     #[test]
     #[expect(
         unsafe_code,
         reason = "exclusive stack fixtures retain the device, FILE_OBJECT and IRP through completion"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture errors propagate while assertions verify MDL transfer admission"
     )]
     fn mdl_requests_are_captured_before_ordinary_byte_buffer_mapping()
     -> Result<(), crate::kernel::status::DriverError> {
@@ -2419,10 +2405,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics when cleanup or close inherits requestor-state allocation instead of its typed
-    /// lifecycle identity.
     #[test]
     #[expect(
         unsafe_code,
@@ -2463,9 +2445,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when lock-control loses its sealed major classification or handle cancellation key.
     #[test]
     #[expect(
         unsafe_code,
@@ -2508,9 +2487,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when queue classification can change after requestor-context capture.
     #[test]
     #[expect(
         unsafe_code,
@@ -2615,18 +2591,10 @@ mod tests {
         }
     }
 
-    /// # Errors
-    /// Returns fixture capture or allocation failure.
-    /// # Panics
-    /// Panics if a native cache transfer escapes its captured direction, capacity or FILE_OBJECT.
     #[test]
     #[expect(
         unsafe_code,
         reason = "exclusive stack fixtures retain every device, FILE_OBJECT, IRP and mapped byte through completion"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture errors propagate while assertions verify native transfer admission"
     )]
     fn cache_transfers_borrow_the_captured_prefix_and_file_object()
     -> Result<(), crate::kernel::status::DriverError> {
@@ -2746,9 +2714,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics when queued read capture retains the mutable caller mapping or re-reads stack state.
     #[test]
     #[expect(
         unsafe_code,
@@ -2826,9 +2791,6 @@ mod tests {
         assert_eq!(output, [0x55; 32]);
     }
 
-    /// # Panics
-    ///
-    /// Panics when queued write capture copies caller data or re-reads mutable stack state.
     #[test]
     #[expect(
         unsafe_code,
@@ -2927,9 +2889,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when direct-I/O capture ignores the MDL byte count or loses its mapped address.
     #[test]
     #[expect(
         unsafe_code,
@@ -3001,9 +2960,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when zero-byte write capture requires a mapping or a non-empty write accepts none.
     #[test]
     #[expect(
         unsafe_code,
@@ -3057,9 +3013,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when captured UTF-16 bytes are not converted without retaining the source buffer.
     #[test]
     fn captured_directory_pattern_becomes_owned_utf16() {
         let pattern = decode_directory_pattern(&[b'a', 0, 0x42, 0x30]);
@@ -3070,9 +3023,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when a truncated UTF-16 code unit is accepted.
     #[test]
     fn captured_directory_pattern_rejects_truncated_code_unit() {
         let pattern = decode_directory_pattern(b"a");
@@ -3082,9 +3032,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when cleanup matching re-decodes a stack or selects a device-wide request.
     #[test]
     #[expect(
         unsafe_code,
@@ -3156,8 +3103,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    /// Panics when a waiting request consumes release capacity or an ACK/unlock loses that lane.
     #[test]
     #[expect(
         unsafe_code,
@@ -3268,10 +3213,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when cleanup cancels a queued flush that remains legal after the cleanup barrier, or
-    /// when it stops cancelling an ordinary request from the same handle.
     #[test]
     fn cleanup_preserves_queued_flushes() {
         let flush = QueueContext {
@@ -3306,9 +3247,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    /// Fails if a Memory Manager size query or extension can share ordinary execution capacity,
-    /// or waits for a snapshot cache drain that may need its requester's section synchronization.
     #[test]
     #[expect(
         unsafe_code,
@@ -3409,9 +3347,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when DriverContext[0] publication is not taken and cleared exactly once.
     #[test]
     #[expect(
         unsafe_code,
@@ -3458,9 +3393,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when allocation-free lifecycle markers alias or fail to round-trip exactly.
     #[test]
     #[expect(
         unsafe_code,
@@ -3494,9 +3426,6 @@ mod tests {
         assert!(driver_storage.DriverContext[0].is_null());
     }
 
-    /// # Panics
-    ///
-    /// Panics when query-security overflow or native capture failure loses its status payload.
     #[test]
     fn security_completion_statuses_preserve_required_information() {
         let overflow = IrpCompletion::buffer_overflow(321);

@@ -99,12 +99,22 @@ impl WriteAdmission {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     use ext4_core::FileOffset;
 
-    /// # Panics
-    /// Fails if repeated checks are mistaken for repeated callback posting.
     #[test]
     fn repeated_cache_checks_preserve_retry_state() {
         let mut admission = WriteAdmission::new(false);
@@ -114,8 +124,6 @@ mod tests {
         assert!(WriteAdmission::new(true).checking());
     }
 
-    /// # Panics
-    /// Fails if a stale current-EOF plan proceeds to a cache copy or overflow is accepted.
     #[test]
     fn cache_copy_revalidates_the_committed_range() {
         assert_eq!(validate_copy_range(80, 40, 120), Ok(()));
@@ -137,15 +145,7 @@ mod tests {
         );
     }
 
-    /// # Errors
-    /// Returns an invalid fixed request fixture.
-    /// # Panics
-    /// Fails if current EOF selection changes read shortening or write rejection.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture conversion errors return Result while known answers use assertions"
-    )]
     fn mdl_ranges_use_current_eof() -> DriverResult<()> {
         let read = MdlTransferRequest::try_new(MdlTransfer::Read, FileOffset::from_bytes(80), 40)?;
         assert_eq!(bounded_length(read, 100), Ok(20));

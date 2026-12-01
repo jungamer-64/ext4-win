@@ -628,11 +628,13 @@ impl MetadataMutation<'_, '_> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::*;
 
-    /// # Panics
-    /// Fails if overlapping assignments lose surviving offsets or repeated replay changes poststates.
     #[test]
     fn range_assignments_preserve_fragments_initialization_and_idempotence() {
         let result = (|| -> Result<()> {

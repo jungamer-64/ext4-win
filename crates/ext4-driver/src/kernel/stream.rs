@@ -2207,10 +2207,19 @@ unsafe extern "system" {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
-    /// # Panics
-    /// Fails if a status raised inside Cc becomes replay authority, or if native provenance
-    /// inconsistent with its status can be accepted as a pre-transfer verification gate.
     #[test]
     fn cache_initialization_verification_requires_native_pre_entry_provenance() {
         use super::decode_cache_initialization;
@@ -2250,19 +2259,10 @@ mod tests {
         }
     }
 
-    /// # Errors
-    /// Propagates stream construction, native device binding or retained admission failures.
-    /// # Panics
-    /// Fails if create's pre-effect verification gate becomes a Cc failure, or if confirmation
-    /// can restore create admission after physical removal.
     #[test]
     #[expect(
         unsafe_code,
         reason = "scoped device and volume allocations outlive every captured admission and native flag observation"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixture setup precedes independent native-flag and terminal-removal assertions"
     )]
     fn create_media_admission_tracks_native_confirmation_without_restoring_removed_media()
     -> DriverResult<()> {
@@ -2316,15 +2316,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns allocation or scan-lifetime failure.
-    /// # Panics
-    /// Fails if scan retry status escapes its Windows request class or masks an I/O failure.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible stream setup precedes status assertions"
-    )]
     fn scan_conflicts_follow_the_windows_request_policy() -> DriverResult<()> {
         use super::{PurgeFailurePolicy, ScanSectionChange};
         let stream =
@@ -2356,18 +2348,10 @@ mod tests {
         stream.change_scan_section(ScanSectionChange::Disable)?;
         Ok(())
     }
-    /// # Errors
-    /// Returns stream allocation or reference-budget failure.
-    /// # Panics
-    /// Fails if key-removal exclusion is reusable, omitted or restores terminal media on release.
     #[test]
     #[expect(
         unsafe_code,
         reason = "local stream allocation remains live through every admission lease"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture errors propagate while assertions check exclusion lifetime"
     )]
     fn key_removal_exclusion_lasts_until_lease_release() -> DriverResult<()> {
         let owner = crate::kernel::io_reliability::IoReliabilityOwner::try_new()?;
@@ -2403,18 +2387,10 @@ mod tests {
     };
     use crate::kernel::status::{DriverError, DriverResult};
 
-    /// # Errors
-    /// Returns fixture allocation or unexpected close admission failure.
-    /// # Panics
-    /// Panics if sealing permits paging or also revokes the closing owner's lower I/O.
     #[test]
     #[expect(
         unsafe_code,
         reason = "the local volume fixture retains its atomic admission identities"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixture setup precedes semantic admission assertions"
     )]
     fn close_admission_drains_paging_before_sealing() -> DriverResult<()> {
         let volume = VolumeStream::try_new_volume(
@@ -2446,18 +2422,10 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns stream allocation or query preparation failure.
-    /// # Panics
-    /// Panics if reversible query closure blocks existing I/O, loses rollback, or undoes removal.
     #[test]
     #[expect(
         unsafe_code,
         reason = "this local volume fixture stays live and unmoved through every captured capability"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixture construction and assertions verify distinct PnP transitions"
     )]
     fn query_removal_closes_creates_and_cancellation_preserves_terminal_removal() -> DriverResult<()>
     {
@@ -2531,18 +2499,10 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns stream allocation failure.
-    /// # Panics
-    /// Panics if terminal storage removal restores I/O or permits premature final retirement.
     #[test]
     #[expect(
         unsafe_code,
         reason = "the local volume stream remains live and unmoved for every capability use"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture construction is fallible; assertions verify removal semantics"
     )]
     fn storage_removal_is_terminal_and_distinguishes_final_remove() -> DriverResult<()> {
         let volume = VolumeStream::try_new_volume(
@@ -2587,18 +2547,10 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns stream allocation failure.
-    /// # Panics
-    /// Panics if a replaced medium restores I/O, awaits PnP before retirement, or reports removal.
     #[test]
     #[expect(
         unsafe_code,
         reason = "the local volume stream remains live and unmoved for every capability use"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture construction is fallible; assertions verify replacement semantics"
     )]
     fn media_replacement_is_terminal_and_permits_retirement_without_removal() -> DriverResult<()> {
         let volume = VolumeStream::try_new_volume(
@@ -2645,10 +2597,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics if a lock-free cleanup is treated as ownership corruption or an actual native
-    /// rejection is silently accepted.
     #[test]
     fn cleanup_accepts_absent_locks_but_rejects_native_ownership_errors() {
         assert_eq!(
@@ -2667,17 +2615,7 @@ mod tests {
         }
     }
 
-    /// # Errors
-    ///
-    /// Returns a size-domain error if fixture construction fails.
-    /// # Panics
-    ///
-    /// Panics if a sparse stream loses its distinct allocation charge or VDL invariant.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture failures use Result; assertions check the size contract"
-    )]
     fn sparse_eof_still_defines_the_section_bound() -> DriverResult<()> {
         let sizes = StreamSizes::try_from_ext4(
             FileSize::from_bytes(9_000),
@@ -2692,17 +2630,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    ///
-    /// Returns a size-domain error if fixture construction fails.
-    /// # Panics
-    ///
-    /// Panics if cluster rounding alters the physical allocation charge.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture failures use Result; assertions check the allocation contract"
-    )]
     fn bigalloc_charge_and_section_rounding_remain_distinct() -> DriverResult<()> {
         let sizes = StreamSizes::try_from_ext4(
             FileSize::from_bytes(1_000),
@@ -2716,18 +2644,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    ///
-    /// Returns a size-domain error if fixture construction fails.
-    /// # Panics
-    ///
-    /// Panics if cache-map dimensions include the query-only allocation charge or omit a native
-    /// allocation-bound change.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture failures use Result; assertions check the cache-map size boundary"
-    )]
     fn cache_dimensions_exclude_charge_but_include_section_bounds() -> DriverResult<()> {
         let cluster = ClusterSize::new(4_096)?;
         let baseline = StreamSizes::try_from_ext4(
@@ -2758,17 +2675,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    ///
-    /// Returns a stream-construction error.
-    /// # Panics
-    ///
-    /// Panics if a staged stream accidentally exposes query metadata before commit publication.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture failures use Result; assertions check publication"
-    )]
     fn staged_stream_withholds_fast_query_metadata() -> DriverResult<()> {
         let stream =
             NodeStream::try_new_staged_node(StreamSizes::EMPTY, OperationalTrace::host_test())?;
@@ -2783,9 +2690,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics if the Rust metadata input no longer matches the fixed native ABI.
     #[test]
     fn native_stream_metadata_layout_matches_c_boundary() {
         assert_eq!(core::mem::size_of::<StreamMetadata>(), 56);
@@ -2795,17 +2699,7 @@ mod tests {
         assert_eq!(core::mem::offset_of!(StreamMetadata, writable_data), 52);
     }
 
-    /// # Errors
-    ///
-    /// Returns a stream-construction or projection error.
-    /// # Panics
-    ///
-    /// Panics if the production setter does not preserve the requested delete projection.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture failures use Result; assertions check the metadata query fallback gate"
-    )]
     fn namespace_query_fallback_projection_tracks_each_requested_state() -> DriverResult<()> {
         let stream =
             NodeStream::try_new_staged_node(StreamSizes::EMPTY, OperationalTrace::host_test())?;
@@ -2817,17 +2711,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    ///
-    /// Returns a fixture-construction error.
-    /// # Panics
-    ///
-    /// Panics if an unrepresentable size reaches the publication domain.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture failures use Result; assertions check overflow rejection"
-    )]
     fn rejects_signed_size_and_rounding_overflow_before_publication() -> DriverResult<()> {
         let cluster = ClusterSize::new(4_096)?;
         for (eof, charge) in [(u64::MAX, 0), (i64::MAX.cast_unsigned(), 0), (0, u64::MAX)] {
@@ -2851,18 +2735,10 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns stream, retained-policy or exclusion admission failure.
-    /// # Panics
-    /// Fails if snapshot release restores revoked media or leaves a healthy volume frozen.
     #[test]
     #[expect(
         unsafe_code,
         reason = "the scoped native volume retains admission storage through every lease"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible native setup precedes lease assertions"
     )]
     fn snapshot_lease_releases_only_its_own_reversible_gate() -> DriverResult<()> {
         let volume = VolumeStream::try_new_volume(

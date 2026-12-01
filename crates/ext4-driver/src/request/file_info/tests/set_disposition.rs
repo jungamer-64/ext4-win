@@ -1,8 +1,10 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use super::*;
 
-/// # Panics
-///
-/// Panics when extended disposition flags lose their non-POSIX or on-close semantics.
 #[test]
 fn extended_disposition_decodes_non_posix_and_on_close_semantics() {
     assert_eq!(
@@ -93,9 +95,6 @@ fn extended_disposition_decodes_non_posix_and_on_close_semantics() {
     }
 }
 
-/// # Panics
-///
-/// Panics when ON_CLOSE can target a handle not opened with FILE_DELETE_ON_CLOSE.
 #[test]
 fn on_close_disposition_requires_create_delete_on_close() {
     assert_eq!(
@@ -116,9 +115,6 @@ fn on_close_disposition_requires_create_delete_on_close() {
     );
 }
 
-/// # Panics
-///
-/// Panics when read-only deletion can bypass `FILE_WRITE_ATTRIBUTES`.
 #[test]
 fn readonly_deletion_override_requires_file_attributes_write_access() {
     let ordinary = wdk_sys::FILE_ATTRIBUTE_NORMAL;

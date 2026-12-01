@@ -272,18 +272,22 @@ pub(crate) fn directory_parent(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::WindowsName;
 
-    /// # Errors
-    /// Returns name conversion or allocation failure.
-    /// # Panics
-    /// Fails if exact and insensitive matching disagree with the supplied Unicode mapping.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions verify Windows spelling and supplied mapping after fallible capture"
-    )]
     fn lookup_policy_uses_the_supplied_mapping_without_normalization() -> super::DriverResult<()> {
         let upper = WindowsName::from_utf16(&[0x00c9, 0x0041])?;
         let lower = WindowsName::from_utf16(&[0x00e9, 0x0061])?;
@@ -304,9 +308,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn windows_name_converts_to_ext4_utf8_name() {
         let name = WindowsName::from_utf16(&[0x0063, 0x0061, 0x0066, 0x00E9]);
@@ -320,9 +321,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn windows_name_rejects_unpaired_surrogate_for_ext4_creation() {
         let name = WindowsName::from_utf16(&[0xD800]);

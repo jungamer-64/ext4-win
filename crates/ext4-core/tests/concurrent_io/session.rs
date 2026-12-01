@@ -12,15 +12,7 @@ fn health_word(disk: &Disk) -> Result<u16> {
     ))
 }
 
-/// # Errors
-/// Returns fixture, journaled marker, clean close or remount failure.
-/// # Panics
-/// Fails if normal writable-session recovery appears dirty or clean close clears an explicit error.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare committed health with independent ext4 state and recovery fields"
-)]
 fn persistent_dirty_marker_survives_clean_close_and_remount() -> Result<()> {
     let mut fixture = Fixture::new()?;
     assert_ne!(fixture_u32(&fixture.disk.filesystem, 1120)? & 4, 0);
@@ -44,15 +36,7 @@ fn persistent_dirty_marker_survives_clean_close_and_remount() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, resolution, journal preparation, storage or recovery failure.
-/// # Panics
-/// Fails if resolving or writing an uncommitted journal payload publishes persistent dirty health.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe journal commit authority and independent persistent state"
-)]
 fn uncommitted_dirty_marker_does_not_publish_health() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let ticket = fixture.coordinator.admit_mutation()?;
@@ -91,15 +75,7 @@ fn uncommitted_dirty_marker_does_not_publish_health() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture or read-only mount preparation failure.
-/// # Panics
-/// Fails if private read-only recovery can admit persistent dirty state or touch media.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe explicit read-only admission and the physical side-effect counter"
-)]
 fn read_only_session_cannot_record_a_dirty_marker() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let (profile, epoch, mut coordinator, _mmp) = fixture
@@ -215,15 +191,7 @@ fn close(
     }
 }
 
-/// # Errors
-/// Returns fixture, mount, mutation or finalization failure.
-/// # Panics
-/// Fails if counts, unsigned timestamp extensions or clean-close preservation disagree with disk fields.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare production effects with independently decoded ext4 fields"
-)]
 fn writable_mount_and_close_persist_session_clocks() -> Result<()> {
     let mut fixture = Fixture::new()?;
     seed_count(&mut fixture.disk, u16::MAX)?;
@@ -277,15 +245,7 @@ fn writable_mount_and_close_persist_session_clocks() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, mount or finalization failure.
-/// # Panics
-/// Fails if a read-only session changes any media byte or issues a write/flush.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe read-only storage and clock invariance"
-)]
 fn read_only_mount_and_close_preserve_all_session_fields() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let before = fixture.disk.filesystem.clone();
@@ -319,15 +279,7 @@ fn read_only_mount_and_close_preserve_all_session_fields() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture setup, journal replay or independent byte-decoding failure.
-/// # Panics
-/// Fails if a torn home image loses a committed mount or makes its checksum unrecoverable.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions inspect committed session recovery after a sector-prefix home write"
-)]
 fn journal_recovers_mount_clocks_after_torn_primary_checkpoint() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let initial_count = mount_count(&fixture.disk)?;
@@ -370,15 +322,7 @@ fn journal_recovers_mount_clocks_after_torn_primary_checkpoint() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture setup, replay or independent superblock decoding failure.
-/// # Panics
-/// Fails if a read-only completion can persist a partial primary with no durable replacement.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe filesystem and journal state across an interrupted checkpoint"
-)]
 fn read_only_replay_repairs_a_torn_completion_marker() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let initial_write_time = disk_time(&fixture.disk, 0x30, 0x274)?;
@@ -433,15 +377,7 @@ fn primary_checksum(disk: &Disk) -> Result<u32> {
     Ok(fixture_crc32c(u32::MAX, bytes))
 }
 
-/// # Errors
-/// Returns fixture setup, close checkpoint or journal recovery failure.
-/// # Panics
-/// Fails if clearing RECOVER before retiring the log hides a torn timestamp without metadata CRCs.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe recovery authority independently of the filesystem checksum feature"
-)]
 fn journal_recovers_close_clock_without_superblock_checksums() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let flags = fixture_u32(&fixture.disk.filesystem, 1124)? & !0x400;
@@ -526,15 +462,7 @@ fn journal_recovers_close_clock_without_superblock_checksums() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns mount or close failure.
-/// # Panics
-/// Fails if unsigned superblock clocks wrap outside their domain or encode pre-epoch dates.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare clock-domain boundaries with independent on-disk values"
-)]
 fn session_clocks_clamp_to_the_unsigned_40_bit_domain() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let (profile, _epoch, coordinator, _mmp) = fixture

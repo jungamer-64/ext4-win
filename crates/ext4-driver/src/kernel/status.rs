@@ -401,6 +401,10 @@ impl From<ext4_security::Error> for DriverError {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use ext4_core::Error;
     use wdk_sys::{
@@ -411,9 +415,6 @@ mod tests {
 
     use super::DriverError;
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn core_namespace_errors_map_to_name_statuses() {
         assert_eq!(
@@ -434,9 +435,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn core_space_and_mount_errors_map_to_fsd_statuses() {
         assert_eq!(
@@ -481,9 +479,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when cancellation loses its exact Windows completion status.
     #[test]
     fn cancellation_maps_to_status_cancelled() {
         assert_eq!(
@@ -492,9 +487,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when native create-security failures lose their exact NTSTATUS identity.
     #[test]
     fn create_security_failures_preserve_native_status() {
         let denied = wdk_sys::STATUS_ACCESS_DENIED;
@@ -506,27 +498,18 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when a Cache Manager exception loses its machine-readable NTSTATUS identity.
     #[test]
     fn cache_manager_failures_preserve_native_status() {
         let fault = wdk_sys::STATUS_IO_DEVICE_ERROR;
         assert_eq!(DriverError::CacheManagerFailure(fault).ntstatus(), fault);
     }
 
-    /// # Panics
-    ///
-    /// Panics when an FsRtl oplock result loses its exact NTSTATUS identity.
     #[test]
     fn oplock_failures_preserve_native_status() {
         let cancelled = wdk_sys::STATUS_CANCELLED;
         assert_eq!(DriverError::OplockFailure(cancelled).ntstatus(), cancelled);
     }
 
-    /// # Panics
-    ///
-    /// Panics when EA status mappings drift.
     #[test]
     fn ea_query_errors_map_to_ea_statuses() {
         assert_eq!(
@@ -539,8 +522,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    /// Fails if a nonempty reparse container loses the Windows file/directory failure distinction.
     #[test]
     fn reparse_container_errors_use_exact_statuses() {
         assert_eq!(
@@ -553,9 +534,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when the byte-range lock conflict status changes.
     #[test]
     fn byte_range_lock_conflict_uses_file_lock_conflict_status() {
         assert_eq!(
@@ -564,9 +542,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when volume lifecycle failures lose their Windows status identities.
     #[test]
     fn volume_lifecycle_errors_use_exact_statuses() {
         assert_eq!(
@@ -579,9 +554,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when Windows file-vs-directory create failures lose their exact status.
     #[test]
     fn create_target_kind_errors_use_exact_statuses() {
         assert_eq!(
@@ -594,9 +566,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn corrupt_and_bad_request_errors_remain_separate() {
         assert_eq!(
@@ -609,9 +578,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when namespace deletion statuses lose their Windows identities.
     #[test]
     fn deletion_errors_use_exact_statuses() {
         assert_eq!(

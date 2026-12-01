@@ -1,3 +1,8 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use crate::disk_format::extent::{Extent, ExtentLength, LogicalBlock};
 
 use super::backing::ExternalJournalLayout;
@@ -34,8 +39,6 @@ fn inode_delta_block() -> [u8; 4096] {
     block
 }
 
-/// # Panics
-/// Fails if an authenticated program is published as clean or a changed reread causes effects.
 #[test]
 fn semantic_recovery_obligation_survives_the_consuming_read_handoff() {
     let result = (|| -> Result<()> {
@@ -110,8 +113,6 @@ fn semantic_recovery_obligation_survives_the_consuming_read_handoff() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if a full commit leaves earlier same-TID deltas with an independent replay effect.
 #[test]
 fn committed_full_transaction_invalidates_the_earlier_delta_tid() {
     let result = (|| -> Result<()> {
@@ -198,9 +199,6 @@ fn committed_full_transaction_invalidates_the_earlier_delta_tid() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if the circular log enters the separator or delta area, reserved-length subtraction
-/// wraps, a legacy zero reservation loses its default, or unused fields change ordinary logs.
 #[test]
 fn full_and_delta_record_domains_share_only_backing_coverage() {
     let result = (|| -> Result<()> {
@@ -349,9 +347,6 @@ pub(super) fn partial_commit_block_fixture() -> Result<Vec<u8>> {
     Ok(block)
 }
 
-/// # Panics
-///
-/// Panics when unsupported JBD2 feature combinations enter the validated domain.
 #[test]
 fn journal_profile_rejects_every_unsupported_feature_boundary() {
     let outcome = (|| -> Result<()> {
@@ -399,9 +394,6 @@ fn journal_profile_rejects_every_unsupported_feature_boundary() {
     assert_eq!(outcome, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when cursor recovery does not distinguish dirty, v1-clean, and v2-clean semantics.
 #[test]
 fn cursor_uses_start_for_dirty_and_head_for_clean_v2() {
     let outcome = (|| -> Result<()> {

@@ -1,3 +1,16 @@
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
+
 use super::*;
 
 use crate::disk::block::BlockAddress;
@@ -10,8 +23,6 @@ use core::marker::PhantomData;
 
 use super::super::tests::{TEST_UUID, partial_commit_block_fixture, test_external_journal};
 
-/// # Panics
-/// Fails if commit or either recovery record class can address independently owned MMP data.
 #[test]
 fn mmp_home_block_is_excluded_from_commit_and_recovery() {
     let outcome = (|| -> Result<()> {
@@ -80,9 +91,6 @@ fn mmp_home_block_is_excluded_from_commit_and_recovery() {
     assert_eq!(outcome, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when revoke decisions use record order instead of wrapping transaction sequence.
 #[test]
 fn revoke_decisions_use_same_or_later_transaction_sequence() {
     let outcome = (|| -> Result<()> {
@@ -115,10 +123,6 @@ fn revoke_decisions_use_same_or_later_transaction_sequence() {
     assert_eq!(outcome, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when recovery discards an authenticated partial commit or accepts corruption in
-/// the active log.
 #[test]
 fn recovery_accepts_authenticated_partial_commit_and_rejects_corruption() {
     let outcome = (|| -> Result<()> {
@@ -195,15 +199,7 @@ fn recovery_accepts_authenticated_partial_commit_and_rejects_corruption() {
     assert_eq!(outcome, Ok(()));
 }
 
-/// # Errors
-/// Returns fixture encoding or journal scan failures.
-/// # Panics
-/// Fails if missing or stale commit records prevent recovery of the valid prefix.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare replay boundaries with independently selected wire fields"
-)]
 fn recovery_stops_before_a_missing_or_stale_commit() -> Result<()> {
     let journal = test_external_journal::<LoadedJournal>(
         0,
@@ -262,16 +258,7 @@ fn recovery_stops_before_a_missing_or_stale_commit() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture encoding or journal scan failures.
-/// # Panics
-/// Fails if a first tag for filesystem block 0 with a zero checksum field, as JBD2 writes it
-/// without checksum features, ends the descriptor's tag stream and drops its transaction.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare the recovered transaction with independently selected tags"
-)]
 fn recovery_replays_a_zero_valued_first_tag_for_block_zero() -> Result<()> {
     for incompat in [
         0,
@@ -333,10 +320,6 @@ fn recovery_replays_a_zero_valued_first_tag_for_block_zero() -> Result<()> {
     Ok(())
 }
 
-/// # Panics
-///
-/// Panics if a checksum-invalid primary can consume a clean journal or erase a dirty journal
-/// before a committed replacement primary payload has been validated.
 #[test]
 fn primary_repair_requires_committed_replacement_authority() {
     let outcome = (|| -> Result<()> {
@@ -374,9 +357,6 @@ fn primary_repair_requires_committed_replacement_authority() {
     assert_eq!(outcome, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when recovery allocation reservation can fail after entering validation or replay.
 #[test]
 fn recovery_reserves_bounded_address_memory_before_validation() {
     let outcome = (|| -> Result<()> {

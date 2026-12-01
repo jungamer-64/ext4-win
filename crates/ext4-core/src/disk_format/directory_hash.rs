@@ -366,6 +366,18 @@ fn rolling_hash(bytes: &[u8], encoding: NameByteEncoding) -> (u32, u32) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     //! Black-box known-answer coverage for the ext4 directory-hash boundary.
 
@@ -381,15 +393,7 @@ mod tests {
     const ORACLE_SEED: DirectoryHashSeed =
         DirectoryHashSeed::from_words([0x0403_0201, 0x0807_0605, 0x0c0b_0a09, 0x100f_0e0d]);
 
-    /// # Errors
-    /// Returns an error when the independent high-byte name vector cannot be constructed.
-    /// # Panics
-    /// Fails if filesystem-wide unsigned selection does not match independent hash vectors.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare effective base versions with independent e2fsprogs hashes"
-    )]
     fn filesystem_unsigned_selector_applies_to_base_versions() -> crate::Result<()> {
         let name = Ext4Name::from_disk(&[0x80, b'x'])?;
         for (version, major, minor) in [
@@ -410,10 +414,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics when signed and unsigned algorithms diverge from independently observed high-byte
-    /// results.
     #[test]
     fn all_versions_match_high_byte_known_answers() {
         let Ok(name) = Ext4Name::from_disk(&[0x80, b'x']) else {
@@ -477,10 +477,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when either block compressor stops honoring the name-length transition around its
-    /// input width.
     #[test]
     fn block_boundaries_match_known_answers() {
         let cases = [
@@ -509,9 +505,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when full ext4 component length is not processed across every compression block.
     #[test]
     fn maximum_name_length_matches_known_answers() {
         let bytes = vec![b'x'; 255];

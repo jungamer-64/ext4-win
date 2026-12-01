@@ -452,18 +452,22 @@ pub(crate) fn volume_bitmap(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Returns fixture geometry or Windows-header encoding errors.
-    /// # Panics
-    /// Panics if LCN rounding, full remaining length, physical origin or short-buffer behavior changes.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture setup is fallible; assertions check independent Windows allocation vectors"
-    )]
     fn bitmap_header_and_retrieval_coordinates_share_the_allocation_origin() -> DriverResult<()> {
         let layout = BitmapLayout::new(
             ext4_core::ClusterAddress::new(13),
@@ -537,15 +541,7 @@ mod tests {
         }))
     }
 
-    /// # Errors
-    /// Returns fixture allocation or encoding failures.
-    /// # Panics
-    /// Panics if a sparse page loses its resume coordinate, byte count, padding, or Windows status.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixture setup propagates errors; assertions check Windows allocation-query contracts"
-    )]
     fn sparse_pages_preserve_wire_prefix_and_resume_after_overflow() -> DriverResult<()> {
         let geometry = ClusterGeometry {
             origin: 0,
@@ -592,15 +588,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture allocation or encoding failures.
-    /// # Panics
-    /// Panics if allocated BIGALLOC fragments disappear or adjacent physical clusters fail to join.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixture setup propagates errors; assertions check Windows allocation-query contracts"
-    )]
     fn bigalloc_fragments_and_partial_final_cluster_report_physical_allocation() -> DriverResult<()>
     {
         let geometry = ClusterGeometry {
@@ -629,16 +617,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture allocation failures.
-    /// # Panics
-    /// Panics if short capacity, exhausted allocation, malformed physical coordinates, or lower
-    /// errors are accepted or reclassified as a successful partial page.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible fixture setup propagates errors; assertions check Windows allocation-query contracts"
-    )]
     fn boundary_and_observation_failures_remain_distinct() -> DriverResult<()> {
         let geometry = ClusterGeometry {
             origin: 0,

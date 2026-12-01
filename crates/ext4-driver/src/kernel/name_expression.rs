@@ -169,11 +169,13 @@ unsafe extern "system" {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::*;
 
-    /// # Panics
-    /// Fails if lookup folding disagrees with native expression matching for literal Unicode names.
     #[test]
     fn lookup_and_expression_use_the_same_windows_unicode_table() {
         let result = (|| -> DriverResult<()> {

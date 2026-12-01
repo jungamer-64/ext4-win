@@ -310,18 +310,22 @@ pub(crate) fn check(text: &str, budget: usize) -> io::Result<Value> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     /// Tests both initial contexts and independently malformed protocol paths.
-    /// # Errors
-    /// Returns unexpected parser or analysis failures.
-    /// # Panics
-    /// Panics if invalid completion protocols are admitted.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions fail the diagnostic contract test while preparation errors retain their context"
-    )]
     fn completion_paths() -> io::Result<()> {
         let ir = "define void @complete(ptr %irp) {\nentry:\n %previous = tail call noundef ptr @IoGetTopLevelIrp() #0\n %is_null = icmp eq ptr %previous, null\n br i1 %is_null, label %install, label %complete\ninstall:\n tail call void @IoSetTopLevelIrp(ptr noundef nonnull %irp) #0\n br label %complete\ncomplete:\n tail call void @wdk_sys_IoCompleteRequest(ptr noundef nonnull %irp, i8 0) #0\n tail call void @IoSetTopLevelIrp(ptr noundef %previous) #0\n ret void\n}\n";
         assert_eq!(check(ir, 64)?.get("paths"), Some(&json!(2)));

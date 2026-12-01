@@ -698,6 +698,10 @@ fn write_utf16(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
@@ -745,9 +749,6 @@ mod tests {
         windows_symlink_data(target, relative)?.pack_fsctl(output)
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn packs_relative_symlink_reparse_buffer() {
         let mut output = vec![0; 128];
@@ -779,9 +780,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn packs_absolute_symlink_without_relative_flag() {
         let mut output = vec![0; 128];
@@ -797,9 +795,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn native_relative_target_uses_windows_separators_on_wire() {
         let data = SymlinkReparseData::from_native_ext4_target(b"dir/file");
@@ -826,9 +821,6 @@ mod tests {
         assert!(parsed.is_relative());
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn native_rooted_target_becomes_windows_root_relative() {
         let data = SymlinkReparseData::from_native_ext4_target(b"/dir/file");
@@ -855,10 +847,6 @@ mod tests {
         assert!(parsed.is_relative());
     }
 
-    /// # Panics
-    ///
-    /// Panics when native POSIX separator normalization changes target meaning or accepts a path
-    /// component that Windows cannot represent losslessly.
     #[test]
     fn native_target_normalization_collapses_separators_and_rejects_windows_metacharacters() {
         let data = SymlinkReparseData::from_native_ext4_target(b"/dir//child/");
@@ -891,9 +879,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn output_at_27_bytes_reports_required_length_without_data() {
         let mut output = [0xA5; 27];
@@ -905,10 +890,6 @@ mod tests {
         assert_eq!(output, [0xA5; 27]);
     }
 
-    /// # Panics
-    ///
-    /// Panics when a fixed-structure output does not receive the leading bytes of the complete
-    /// response with the complete reparse data length.
     #[test]
     fn output_holding_fixed_structure_receives_complete_response_prefix() {
         let mut complete = vec![0; 32];
@@ -933,9 +914,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn create_redirect_packs_checked_unparsed_utf16_byte_length() {
         let mut output = vec![0; 128];
@@ -958,9 +936,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn unparsed_path_length_checks_utf16_byte_representation() {
         assert_eq!(
@@ -979,9 +954,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn symbolic_link_output_honors_windows_sixteen_kibibyte_limit() {
         let largest_target = vec![b'a'; MAXIMUM_SYMLINK_PATH_CODE_UNITS];
@@ -1009,9 +981,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn parses_symlink_reparse_buffer_target_and_relative_flag() {
         let mut input = vec![0; 128];
@@ -1030,9 +999,6 @@ mod tests {
         assert!(parsed.is_relative());
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn symlink_interpretation_rejects_other_tags() {
         let mut input = vec![0; 128];
@@ -1051,9 +1017,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn rejects_unsupported_symlink_reparse_flags() {
         let mut input = vec![0; 128];
@@ -1072,9 +1035,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn delete_reparse_requires_exact_empty_header() {
         /// Builds an empty-payload delete header of `length` bytes naming `tag`.

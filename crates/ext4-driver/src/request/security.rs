@@ -183,13 +183,14 @@ impl<'a> SetSecurityRequest<'a> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::short_output_completion;
     use crate::irp::IrpCompletion;
 
-    /// # Panics
-    ///
-    /// Panics when a short descriptor output is not reported as an overflow with its required size.
     #[test]
     fn short_descriptor_output_reports_overflow_with_required_length() {
         assert_eq!(

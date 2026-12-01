@@ -630,18 +630,22 @@ pub(super) fn run(root: &Path, output: &Path, artifact: &str) -> io::Result<()> 
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Returns trace-coordinate failures.
-    /// # Panics
-    /// Fails if concurrent writes to the control inode share a block or exceed its fixture.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible coordinate encoding is separate from independent disjoint-range assertions"
-    )]
     fn single_inode_control_has_disjoint_ranges_at_every_concurrency() -> io::Result<()> {
         for workers in [1, 8, 32] {
             let profile = Profile {
@@ -664,15 +668,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns payload encoding or latency selection failures.
-    /// # Panics
-    /// Fails if independent trace coordinates alias or the fixed block body changes.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible trace encoding is separate from independent byte and latency assertions"
-    )]
     fn trace_identity_and_latency_units_are_independent() -> io::Result<()> {
         let mut bytes = [0_u8; TRANSFER];
         seed(&mut bytes)?;
@@ -689,8 +685,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    /// Fails if a rejected worker strands another participant at a remaining barrier.
     #[test]
     fn early_failure_joins_every_remaining_trace_phase() {
         for phase in [Phase::Warming, Phase::Running, Phase::Flushing] {

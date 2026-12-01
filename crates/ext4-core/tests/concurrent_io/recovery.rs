@@ -2,15 +2,7 @@
 
 use super::*;
 
-/// # Errors
-/// Returns fixture setup, journal commit, private replay or read failures.
-/// # Panics
-/// Fails if private replay changes media, loses committed bytes, or grants media mutation.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions directly observe write-free replay through production I/O boundaries"
-)]
 fn read_only_recovery_preserves_media_and_mount_local_keys() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let ticket = fixture.coordinator.admit_mutation()?;
@@ -96,15 +88,7 @@ fn read_only_recovery_preserves_media_and_mount_local_keys() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture construction, ordinary RO recovery or committed read failures.
-/// # Panics
-/// Fails if NoLoad opens the journal, RO keeps recovery markers, or RO grants mutations.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe media bytes and authority across real mount transitions"
-)]
 fn standard_read_only_modes_follow_journal_selection() -> Result<()> {
     use ext4_core::{DeviceWriteAccess, ReadOnlyRecovery};
     let mut fixture = Fixture::new()?;
@@ -156,15 +140,7 @@ fn standard_read_only_modes_follow_journal_selection() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture preparation errors before strict checksum admission is observed.
-/// # Panics
-/// Fails if either standard RO mode accepts a checksum-invalid primary or writes before rejection.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions validate rejection before physical effects"
-)]
 fn standard_read_only_requires_authenticated_primary() -> Result<()> {
     for recovery in [
         ext4_core::ReadOnlyRecovery::Replay,
@@ -183,15 +159,7 @@ fn standard_read_only_requires_authenticated_primary() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture setup or root inode location errors.
-/// # Panics
-/// Fails when a read-only mount publishes a root that fails authentication.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe the error and physical effects at mount admission"
-)]
 fn read_only_mount_requires_an_authenticated_root() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let root = fixture_inode_offset(&fixture.disk, NodeId::Directory(DirectoryNodeId::ROOT))?;
@@ -215,15 +183,7 @@ fn read_only_mount_requires_an_authenticated_root() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns independent image editing or no-journal RO admission failure.
-/// # Panics
-/// Fails if read-only access requires a journal or mutation-only global inode validation.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions check journal-free physical images without granting update authority"
-)]
 fn read_only_home_view_needs_no_journal_or_global_inode_scan() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut disk = fixture.disk;
@@ -321,15 +281,7 @@ fn truncating_orphan_fixture() -> Result<Fixture> {
     Ok(fixture)
 }
 
-/// # Errors
-/// Returns mount, fixture, or post-recovery transaction failure.
-/// # Panics
-/// Fails if the initial published view disagrees with the recovered disk or its next checkpoint.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare published counters and first transaction with raw ext4 fields"
-)]
 fn writable_mount_publishes_checkpointed_orphan_state() -> Result<()> {
     let mut fixture = truncating_orphan_fixture()?;
     let node = NodeId::File(fixture.b);
@@ -359,15 +311,7 @@ fn writable_mount_publishes_checkpointed_orphan_state() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns raw-format fixture access or observer setup failure.
-/// # Panics
-/// Fails if a rejected final journal flush still publishes a mount or is retried.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify which mount effect failed and that no session was published"
-)]
 fn failed_orphan_checkpoint_flush_prevents_mount_publication() -> Result<()> {
     let mut fixture = truncating_orphan_fixture()?;
     let mut home_flushed = false;
@@ -397,15 +341,7 @@ fn failed_orphan_checkpoint_flush_prevents_mount_publication() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns independent linked-orphan fixture encoding or RO recovery failure.
-/// # Panics
-/// Fails if noload suppresses admitted orphan cleanup or writes its suppressed journal.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare independent orphan fields and physical effect boundaries"
-)]
 fn ro_orphan_cleanup_uses_selected_persistence_and_physical_access() -> Result<()> {
     use ext4_core::{DeviceWriteAccess, ReadOnlyRecovery};
     for recovery in [
@@ -455,15 +391,7 @@ fn ro_orphan_cleanup_uses_selected_persistence_and_physical_access() -> Result<(
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture/probe preparation failure before the injected interruption.
-/// # Panics
-/// Fails if failure or cancellation loses physical progress, publishes a mount or retries.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions check the authoritative physical effect outcome"
-)]
 fn read_only_recovery_failure_and_cancellation_preserve_effects() -> Result<()> {
     use ext4_core::{
         DeviceWriteAccess, MountMediaOutcome, MountProbeOperation, MountProbeTransition,

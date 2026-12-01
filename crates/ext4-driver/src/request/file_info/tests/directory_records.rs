@@ -1,9 +1,12 @@
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 use super::*;
 use crate::request::file_info::test_support::*;
 use alloc::vec;
 
-/// # Panics
-/// Fails if DOS aliases disappear from the documented short-name fields of any Both layout.
 #[test]
 fn both_directory_classes_serialize_the_bound_alias() {
     let result = (|| -> DriverResult<()> {
@@ -53,8 +56,6 @@ fn both_directory_classes_serialize_the_bound_alias() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if directory metadata truncates a 64-bit EOF or reports logical size as physical charge.
 #[test]
 fn directory_metadata_preserves_large_eof_and_allocation_charge() {
     let result = (|| -> DriverResult<()> {
@@ -94,8 +95,6 @@ fn directory_metadata_preserves_large_eof_and_allocation_charge() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if regular-file enumeration loses its EA byte charge in a legacy or extended class.
 #[test]
 fn directory_metadata_returns_regular_file_ea_charge() {
     let result = (|| -> DriverResult<()> {
@@ -131,9 +130,6 @@ fn directory_metadata_returns_regular_file_ea_charge() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when the names-only directory record loses its Windows wire layout.
 #[test]
 fn file_names_information_record_uses_name_only_layout() {
     let name = WindowsName::from_utf16(&[u16::from(b'a')]);
@@ -160,10 +156,6 @@ fn file_names_information_record_uses_name_only_layout() {
     assert_eq!(name_bytes.get(..2), Some(expected_name));
 }
 
-/// # Panics
-///
-/// Panics when an identity-bearing directory record loses its inode identity, reparse tag,
-/// short-name emptiness, or class-specific file-name offset.
 #[test]
 fn identity_directory_records_preserve_exact_windows_layouts() {
     let name = WindowsName::from_utf16(&[u16::from(b'a')]);

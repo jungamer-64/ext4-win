@@ -966,6 +966,10 @@ pub unsafe extern "system" fn ext4win_oplock_wait_complete(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::{
         NamespaceOplockPlan, NamespaceOplockRequirement, NamespaceParentOplock,
@@ -976,8 +980,6 @@ mod tests {
     use crate::kernel::status::DriverError;
     use ext4_core::DirectoryNodeId;
 
-    /// # Panics
-    /// Fails if a sharing conflict cannot request handle-cache release or nonblocking status is lost.
     #[test]
     fn create_break_flags_preserve_sharing_and_completion_semantics() {
         use crate::irp::{CreateSharingCheck, OplockCreatePolicy};
@@ -1001,10 +1003,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics if atomic create oplocks accept asynchronous ownership transfer or erase an exact
-    /// native rejection status.
     #[test]
     fn atomic_oplock_statuses_are_synchronous_and_exact() {
         assert_eq!(
@@ -1023,10 +1021,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics if cleanup loses the distinction between ordinary disposition and the exact handle
-    /// originally opened with `FILE_DELETE_ON_CLOSE`.
     #[test]
     fn cleanup_oplock_flags_follow_create_time_deletion() {
         assert_eq!(cleanup_oplock_flags(CreateDeletion::Retain), 0);
@@ -1036,9 +1030,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when link removal omits either mandatory parent-directory flag.
     #[test]
     fn parent_removal_oplock_flags_are_exact() {
         assert_eq!(
@@ -1047,9 +1038,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when a non-removing child change incorrectly claims link-removal semantics.
     #[test]
     fn parent_change_oplock_flags_are_exact() {
         assert_eq!(
@@ -1058,9 +1046,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when one-parent plans or same-parent rename coalescing lose removal precedence.
     #[test]
     fn namespace_oplock_plans_are_effect_and_order_exact() {
         let one =
@@ -1089,10 +1074,6 @@ mod tests {
         assert_eq!(same_parent.requirement(1), None);
     }
 
-    /// # Panics
-    ///
-    /// Panics if callback publication can complete out of order, duplicate a callback, or lose
-    /// the exact machine-readable status.
     #[test]
     fn callback_protocol_is_single_path_and_status_preserving() {
         let protocol = OplockCallbackProtocol::new();

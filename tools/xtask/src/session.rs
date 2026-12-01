@@ -355,18 +355,22 @@ impl BundleIdentity {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     /// Recovery observes only committed immutable records and checks publication identity.
-    /// # Errors
-    /// Returns fixture creation, publication, reload or generated-directory cleanup failures.
-    /// # Panics
-    /// Panics if recovery selects staged records or accepts mismatched committed identity.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions intentionally fail durable-publication contracts after fallible preparation"
-    )]
     fn recovery_publication_contract() -> TaskResult<()> {
         let root = crate::process::repository_root()?;
         let fixture = crate::process::create_task_directory(&root, "session-contract")?;

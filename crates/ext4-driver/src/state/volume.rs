@@ -2489,11 +2489,13 @@ impl PendingChildCreation {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod query_removal_tests {
     use super::{DriverError, MountedVolumeState, VolumeControlPlane};
 
-    /// # Panics
-    /// Panics if a retained direct FILE_OBJECT or terminal lifecycle can enter reversible removal.
     #[test]
     fn query_removal_requires_an_unlocked_volume_without_direct_file_objects() {
         let mut control = VolumeControlPlane::mounted();

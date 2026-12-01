@@ -1037,21 +1037,25 @@ unsafe fn finish_verification(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Returns invalid fixture identities before any worker owns the request.
-    /// # Panics
-    /// Panics if advisory delivery or worker-admission failure loses terminal IRP ownership.
     #[test]
     #[expect(
         unsafe_code,
         reason = "scoped fixtures retain the device, file and IRP until terminal notification"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture setup is fallible; assertions check completion ownership and status"
     )]
     fn volume_event_worker_returns_the_request_on_delivery_and_admission_failure()
     -> DriverResult<()> {

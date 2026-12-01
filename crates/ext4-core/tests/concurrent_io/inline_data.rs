@@ -2,15 +2,7 @@
 
 use super::*;
 
-/// # Errors
-/// Propagates fixture, private mount, content growth and reclamation failures.
-/// # Panics
-/// Fails if inline read-only access changes storage or growth loses its old prefix.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe lower effects, growth contents and final allocation accounting"
-)]
 fn inline_growth_and_read_only_mount_preserve_storage_contracts() -> Result<()> {
     let mut fixture = inline_fixture()?;
     let file = fixture.a;
@@ -66,15 +58,7 @@ fn inline_growth_and_read_only_mount_preserve_storage_contracts() -> Result<()> 
     Ok(())
 }
 
-/// # Errors
-/// Propagates independent field/checksum encoding failures.
-/// # Panics
-/// Fails if an authenticated but missing or undersized body can grant mount authority.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions check corruption rejection before lower storage effects"
-)]
 #[expect(
     clippy::disallowed_methods,
     reason = "checked format-vector fields have exact encoded widths"
@@ -114,15 +98,7 @@ fn inline_inode_admission_requires_its_complete_private_body() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Propagates mount, content, xattr, conversion and remount failures.
-/// # Panics
-/// Fails if inode-body data leaks, gaps retain bytes, or conversion loses content or ownership.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions directly observe content, allocation and opaque-attribute contracts"
-)]
 fn inline_file_updates_and_xattr_conversion_preserve_content() -> Result<()> {
     let mut fixture = inline_fixture()?;
     let file = fixture.a;
@@ -210,15 +186,7 @@ fn inline_file_updates_and_xattr_conversion_preserve_content() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Propagates directory, namespace, conversion and remount failures.
-/// # Panics
-/// Fails if two-region traversal, parent updates, growth or deletion loses namespace semantics.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe namespace and storage transitions across remount"
-)]
 fn inline_directories_enumerate_move_grow_and_delete() -> Result<()> {
     let mut fixture = inline_fixture()?;
     let owner = Ext4Owner::new(Ext4Uid::from_u32(1000), Ext4Gid::from_u32(1000));

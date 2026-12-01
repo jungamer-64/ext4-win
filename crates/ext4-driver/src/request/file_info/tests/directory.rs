@@ -1,6 +1,8 @@
-/// # Panics
-///
-/// Panics when Windows directory indices wrap instead of becoming the required zero sentinel.
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+
 #[test]
 fn directory_file_index_uses_zero_beyond_the_u32_ordinal_domain() {
     assert_eq!(super::directory_file_index(0), 0);
@@ -8,8 +10,6 @@ fn directory_file_index_uses_zero_beyond_the_u32_ordinal_domain() {
     assert_eq!(super::directory_file_index(u64::from(u32::MAX) + 1), 0);
 }
 
-/// # Panics
-/// Fails if name projection failure consumes an entry or an unsupported name stalls the scan.
 #[test]
 fn directory_name_selection_preserves_cursor_on_allocation_failure() {
     use super::*;
@@ -67,8 +67,6 @@ fn directory_name_selection_preserves_cursor_on_allocation_failure() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if exact-fit, first-call prefix, or deferred-name buffer contracts change.
 #[test]
 fn directory_capacity_preserves_first_and_subsequent_call_semantics() {
     use super::*;

@@ -186,12 +186,13 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::{FatalReason, KernelWideInconsistency};
 
-    /// # Panics
-    ///
-    /// Panics when the fatal reason payloads change unexpectedly.
     #[test]
     fn fatal_reasons_have_stable_bugcheck_parameters() {
         assert_eq!(FatalReason::RustPanicBoundaryViolation.as_parameter(), 1);
@@ -217,9 +218,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when the public constructors expose the wrong fatal reason.
     #[test]
     fn fatal_constructors_remain_specific() {
         assert_eq!(

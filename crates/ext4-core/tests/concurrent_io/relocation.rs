@@ -35,15 +35,7 @@ fn destination_run(fixture: &mut Fixture, count: u64) -> Result<ClusterAddress> 
     Err(Error::NoSpace)
 }
 
-/// # Errors
-/// Returns fixture, inode flag encoding, mount or physical relocation resolution failure.
-/// # Panics
-/// Fails if journaled relocation can acknowledge before its destination payload reaches home.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe the completion contract derived from exact staged relocation effects"
-)]
 fn relocation_requires_home_checkpoint_for_physical_destination_readers() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
@@ -71,15 +63,7 @@ fn relocation_requires_home_checkpoint_for_physical_destination_readers() -> Res
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, sparse extension, movement, bitmap or payload read failure.
-/// # Panics
-/// Fails if moving virtual clusters allocates a sparse hole or changes zero-read contents.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare sparse file contents and independent destination bitmap bits"
-)]
 fn relocation_preserves_sparse_virtual_clusters() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
@@ -114,15 +98,7 @@ fn relocation_preserves_sparse_virtual_clusters() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, policy, resolution, commit preparation or remount failure.
-/// # Panics
-/// Fails if uncommitted zero images destroy the old file or its physical home data.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe independent physical bytes before commit and after recovery"
-)]
 fn zero_retirement_does_not_modify_the_old_file_before_commit() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
@@ -176,15 +152,7 @@ fn zero_retirement_does_not_modify_the_old_file_before_commit() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, relocation, storage or remount failure.
-/// # Panics
-/// Fails if exact destination selection loses content, changes allocation charge or accepts reuse.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare independent input and physical destination bytes"
-)]
 fn relocation_preserves_payload_and_rejects_occupied_destination() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
@@ -225,15 +193,7 @@ fn relocation_preserves_payload_and_rejects_occupied_destination() -> Result<()>
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, policy selection, truncation or remount failure.
-/// # Panics
-/// Fails if retired physical storage retains any original payload after checkpoint.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe full original physical blocks after retirement"
-)]
 fn zero_deallocation_persists_policy_and_erases_retired_home_storage() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
@@ -272,15 +232,7 @@ fn zero_deallocation_persists_policy_and_erases_retired_home_storage() -> Result
     Ok(())
 }
 
-/// # Errors
-/// Returns inline fixture, namespace, conversion, truncation or physical read failures.
-/// # Panics
-/// Fails if zero retirement can retain resident payload or lose contents during extent conversion.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe payload preservation, allocation and physical retirement"
-)]
 fn zero_policy_converts_inline_file_before_accepting_retirement() -> Result<()> {
     let mut fixture = inline_fixture()?;
     let file = fixture.mutate(|pass| {

@@ -2,15 +2,7 @@
 
 use super::{xattr::NAMED_ACL, *};
 
-/// # Errors
-/// Returns fixture, namespace mutation or read failures.
-/// # Panics
-/// Fails if exact spelling does not distinguish distinct ext4 byte names.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe ext4 namespace spelling through production passes"
-)]
 fn exact_namespace_lookup_preserves_distinct_spellings() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let lower = Ext4Name::new("é".as_bytes())?;
@@ -41,15 +33,7 @@ fn exact_namespace_lookup_preserves_distinct_spellings() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, explicit timestamp, namespace, metadata or content mutation failures.
-/// # Panics
-/// Fails if metadata changes imply file access/content changes, or writes imply reads.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare each timestamp meaning with independent event inputs"
-)]
 fn inode_timestamps_distinguish_metadata_contents_and_access() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;
@@ -104,15 +88,7 @@ fn inode_timestamps_distinguish_metadata_contents_and_access() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, explicit timestamp, namespace or metadata-read failures.
-/// # Panics
-/// Fails if directory mutation changes access time or new inode timestamps are incomplete.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare directory and creation events with their supplied timestamps"
-)]
 fn directory_entry_changes_preserve_access_and_initialize_child_times() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let accessed = Ext4Timestamp::new(100, 10)?;
@@ -147,15 +123,7 @@ fn directory_entry_changes_preserve_access_and_initialize_child_times() -> Resul
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, independent encoding, or read failures.
-/// # Panics
-/// Fails if namespace operations bypass an inode's append-only flag.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "namespace admission assertions follow fallible fixture setup"
-)]
 fn append_only_inode_retains_its_names_and_link_count() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
@@ -200,15 +168,7 @@ fn append_only_inode_retains_its_names_and_link_count() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, namespace, or payload failures.
-/// # Panics
-/// Fails if unlink invalidates a surviving name or inline storage includes the terminator byte.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "observable namespace assertions follow fallible fixture setup"
-)]
 fn symlink_names_share_storage_until_the_final_unlink() -> Result<()> {
     for length in [59, 60, 61, 4095] {
         let mut fixture = Fixture::new()?;
@@ -260,15 +220,7 @@ fn symlink_names_share_storage_until_the_final_unlink() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture or lookup failures.
-/// # Panics
-/// Fails if native target admission creates a name for an unrepresentable target.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "native symlink admission assertions follow fallible setup"
-)]
 fn native_symlink_target_reserves_its_terminator_inside_one_block() -> Result<()> {
     let mut fixture = Fixture::new()?;
     for length in [4096, 4097] {
@@ -294,15 +246,7 @@ fn native_symlink_target_reserves_its_terminator_inside_one_block() -> Result<()
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, directory, resolve, or commit failures.
-/// # Panics
-/// Fails if a directory can enter its descendants or a stale ancestry proof can be committed.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "ancestry and conflict assertions follow fallible setup"
-)]
 fn directory_moves_revalidate_destination_ancestry() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a_name = Ext4Name::new(b"tree-a")?;
@@ -387,15 +331,7 @@ fn directory_moves_revalidate_destination_ancestry() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, privilege staging, data mutation, or remount failures.
-/// # Panics
-/// Fails if content mutation preserves execution authority or changes non-executable setgid.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare durable privilege state with independent modification inputs"
-)]
 fn content_mutation_retires_execution_privileges() -> Result<()> {
     for operation in 0..3 {
         let mut fixture = Fixture::new()?;
@@ -454,15 +390,7 @@ fn content_mutation_retires_execution_privileges() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, security mutation, xattr or remount failures.
-/// # Panics
-/// Fails if ownership changes retain execution privileges or discard access policy or mode semantics.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare durable ownership, setid and capability state with independent transition inputs"
-)]
 fn ownership_mutation_retires_execution_privileges() -> Result<()> {
     let uid_changed = Ext4Owner::new(Ext4Uid::from_u32(0), Ext4Gid::from_u32(1000));
     let gid_changed = Ext4Owner::new(Ext4Uid::from_u32(1000), Ext4Gid::from_u32(0));
@@ -536,15 +464,7 @@ fn ownership_mutation_retires_execution_privileges() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, flag encoding, metadata access or remount failures.
-/// # Panics
-/// Fails if retained node identities bypass append-only policy or a rejected edit reaches storage.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify mutation rejection and the unchanged persistent metadata endpoint"
-)]
 fn append_only_metadata_changes_are_rejected() -> Result<()> {
     for operation in 0..3 {
         let mut fixture = Fixture::new()?;

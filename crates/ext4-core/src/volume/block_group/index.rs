@@ -910,6 +910,18 @@ fn read_resize_pointer_block(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
@@ -952,15 +964,7 @@ mod tests {
         }
     }
 
-    /// # Errors
-    /// Returns fixture, allocation or storage-completion failures.
-    /// # Panics
-    /// Fails if reuse admits stale bytes or publication evicts unrelated metadata.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture errors propagate while independent lower-I/O counts and bytes assert coherence"
-    )]
     fn shared_metadata_reuse_survives_invalidation_publication_checkpoint_and_late_io() -> Result<()>
     {
         let (superblock, _allocation) = allocation_fixture(0, 4096, 128)?;
@@ -1311,15 +1315,7 @@ mod tests {
         CompletedStorageTransfer, StorageCompletion, StorageRequest, StorageTarget,
     };
 
-    /// # Errors
-    /// Returns an invalid fixture bit position.
-    /// # Panics
-    /// Fails if a covered free bit is missed or an uncovered edge bit is required.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare the range validator with individual bit membership"
-    )]
     fn allocation_bitmap_ranges_match_individual_bits_at_every_edge() -> Result<()> {
         for first in 0_u32..24 {
             for end in first + 1..=24 {
@@ -1430,15 +1426,7 @@ mod tests {
         Ok((superblock, MountedAllocationSnapshot { groups }))
     }
 
-    /// # Errors
-    /// Returns fixture, storage completion or descriptor validation failures.
-    /// # Panics
-    /// Fails if adjacent descriptors require repeated storage or lose their writable offsets.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions verify the storage contract while fixture failures propagate"
-    )]
     fn adjacent_descriptors_share_a_completed_filesystem_block() -> Result<()> {
         let (superblock, _) = allocation_fixture(0, 16385, 128)?;
         let mut transcript = StorageTranscript::new(
@@ -1481,15 +1469,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture, storage or inode decoding failures.
-    /// # Panics
-    /// Fails if a large table rereads a completed window or crosses its fixed read-ahead bound.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions verify bounded I/O while fixture failures propagate"
-    )]
     fn large_inode_table_reads_use_bounded_contiguous_windows() -> Result<()> {
         let (superblock, allocation) = allocation_fixture(0, 4096, 8192)?;
         let group = allocation.groups.first().ok_or(Error::InvalidSuperblock)?;
@@ -1539,15 +1519,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture or range-validation errors.
-    /// # Panics
-    /// Fails if distinct blocks in a shared BIGALLOC cluster lose their separate counts.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "test assertions report contract failures while fixture setup propagates errors"
-    )]
     fn range_counts_preserve_cluster_boundaries_and_shared_xattr_owners() -> Result<()> {
         let (superblock, allocation) = allocation_fixture(2, 4096, 128)?;
         let mut ranges = Vec::new();
@@ -1579,15 +1551,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns independent geometry, inode-field encoding or allocation failures.
-    /// # Panics
-    /// Fails if mounted allocation authority admits an unrecoverable secure-retirement profile.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare profile admission against independently encoded geometry and inode flags"
-    )]
     fn secure_retirement_requires_recovery_credits_before_allocation_publication() -> Result<()> {
         for (cluster_log, flags, links, accepted) in [
             (0, 0x0008_0001, 1, true),
@@ -1628,15 +1592,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture preparation errors.
-    /// # Panics
-    /// Fails if physical overlaps, free storage, or out-of-volume ranges are accepted.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "test assertions report contract failures while fixture setup propagates errors"
-    )]
     fn allocation_publication_rejects_conflicts_and_unallocated_blocks() -> Result<()> {
         let (superblock, mut allocation) = allocation_fixture(0, 4096, 128)?;
         for ownership in [BlockOwnership::Exclusive, BlockOwnership::SharedXattr] {
@@ -1686,15 +1642,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture or bitmap construction errors.
-    /// # Panics
-    /// Fails if a block range crossing cluster boundaries marks the wrong bitmap bits.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "test assertions report contract failures while fixture setup propagates errors"
-    )]
     fn metadata_ranges_mark_only_intersecting_allocation_clusters() -> Result<()> {
         let (superblock, _) = allocation_fixture(2, 4096, 128)?;
         let mut bitmap = memory::repeated_vec(0, 1024)?;
@@ -1732,15 +1680,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture construction, decoding, or completion errors.
-    /// # Panics
-    /// Fails if a completed descriptor, bitmap, or inode must be fetched again after suspension.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "test assertions report contract failures while fixture setup propagates errors"
-    )]
     fn index_build_consumes_metadata_once_across_individual_read_completions() -> Result<()> {
         let (superblock, _) = allocation_fixture(0, 4096, 128)?;
         let mut transcript = StorageTranscript::new(
@@ -1795,15 +1735,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixture construction or read-completion errors.
-    /// # Panics
-    /// Fails if an incomplete table read is cached, record offsets drift, or a read exceeds its group.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "test assertions report contract failures while fixture setup propagates errors"
-    )]
     fn inode_table_window_retains_only_completed_group_bounded_reads() -> Result<()> {
         let (superblock, allocation) = allocation_fixture(0, 4096, 128)?;
         let group = allocation.groups.first().ok_or(Error::InvalidSuperblock)?;
@@ -2063,15 +1995,7 @@ mod tests {
             Err(Error::DeviceIo)
         }
 
-        /// # Errors
-        /// Returns independent fixture or selected-path/decryption failures.
-        /// # Panics
-        /// Fails if an unrequested node/data block is read or decryption uses a physical coordinate.
         #[test]
-        #[expect(
-            clippy::panic_in_result_fn,
-            reason = "fixture and lower I/O failures propagate separately from route assertions"
-        )]
         fn encrypted_partial_read_uses_only_its_extent_route_and_logical_data_unit() -> Result<()> {
             let StreamFixture {
                 epoch,
@@ -2124,15 +2048,7 @@ mod tests {
             Ok(())
         }
 
-        /// # Errors
-        /// Returns independent fixture, inode parse, or proof traversal failures.
-        /// # Panics
-        /// Fails if unrelated file extents/data are needed or unauthenticated bytes become visible.
         #[test]
-        #[expect(
-            clippy::panic_in_result_fn,
-            reason = "independent fixture setup is separate from bounded proof and corruption assertions"
-        )]
         fn verity_range_reads_only_data_descriptor_and_required_proof_routes() -> Result<()> {
             let StreamFixture {
                 epoch,

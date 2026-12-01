@@ -800,6 +800,18 @@ fn trailing_unused_inode_count(bitmap: &[u8], bitmap_bits: u32) -> Result<u32> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::{
         BG_FREE_INODES_HI_OFFSET, BG_FREE_INODES_LO_OFFSET, BlockGroupDescriptorLayout,
@@ -807,16 +819,7 @@ mod tests {
     };
     use crate::error::{Error, Result};
 
-    /// # Errors
-    /// Returns descriptor field encoding or decoding failure.
-    /// # Panics
-    /// Fails if a count is truncated to the 16-bit field of a 32-byte descriptor, or a refused
-    /// write changes the descriptor.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare independently chosen counts with descriptor field contents"
-    )]
     fn counts_beyond_the_descriptor_fields_are_refused_unchanged() -> Result<()> {
         for (layout, count, accepted) in [
             (BlockGroupDescriptorLayout::Standard32, 65535, true),

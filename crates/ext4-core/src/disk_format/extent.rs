@@ -1488,6 +1488,18 @@ fn extent_block_checksum(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::{
         EXTENT_LEN_INITIALIZED_MAX, ExtentInitialization, ExtentLength, ExtentTreeContext,
@@ -1592,16 +1604,7 @@ mod tests {
         (walked, loaded)
     }
 
-    /// # Errors
-    /// Returns fixture encoding failures.
-    /// # Panics
-    /// Fails if a node whose entries disagree with its routed `ei_block` interval, or whose
-    /// header exceeds node capacity, is admitted.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture encoding is fallible; assertions compare admission outcomes"
-    )]
     fn extent_nodes_must_match_their_routed_interval() -> crate::Result<()> {
         let block_size = BlockSize::from_superblock_log(0)?;
         let (root, nodes) = routed_tree()?;
@@ -1658,15 +1661,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns fixed extent-vector decoding or allocation failure.
-    /// # Panics
-    /// Fails if an extent can allocate the reserved final logical-block value.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions validate independent extent bytes and the mutation constructor boundary"
-    )]
     fn extent_ranges_end_before_reserved_logical_block() -> crate::Result<()> {
         let mut raw = [0xfe, 0xff, 0xff, 0xff, 1, 0, 0, 0, 17, 0, 0, 0];
         let last = super::parse_extent(&raw, 0)?;
@@ -1691,9 +1686,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics when external extent checksum coverage differs from the on-disk contract.
     #[test]
     #[expect(
         clippy::expect_used,
@@ -1735,9 +1727,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when a truncated or out-of-block extent tail is accepted or rewritten.
     #[test]
     #[expect(
         clippy::expect_used,
@@ -1770,9 +1759,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn extent_length_decodes_initialized_maximum_and_uninitialized_minimum() {
         assert_eq!(
@@ -1788,9 +1774,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn extent_length_rejects_zero_and_values_above_the_ext4_domain() {
         assert_eq!(parse_extent_length(0), Err(Error::InvalidExtentTree));
@@ -1799,8 +1782,6 @@ mod tests {
             Err(Error::InvalidExtentTree)
         );
     }
-    /// # Panics
-    /// Fails if initializing one reserved block exposes adjacent unwritten storage.
     #[test]
     fn reserved_block_initialization_preserves_zero_read_neighbors() {
         let result = (|| -> crate::Result<()> {

@@ -681,6 +681,18 @@ fn fixed_record_writer(output: &mut [u8], size: usize) -> DriverResult<LittleEnd
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use alloc::{boxed::Box, vec, vec::Vec};
 
@@ -768,18 +780,10 @@ mod tests {
         }
     }
 
-    /// # Errors
-    /// Returns mount-fixture or native request construction failure.
-    /// # Panics
-    /// Fails if a label request interprets input before checking the open and its granted access.
     #[test]
     #[expect(
         unsafe_code,
         reason = "the native fixtures and pinned volume outlive each synchronous IRP view"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible native fixtures surround volume-label admission assertions"
     )]
     fn label_change_requires_a_writable_direct_volume_open() -> Result<(), DriverError> {
         use crate::kernel::storage::{LowerStorageDevice, MountedStorage};
@@ -864,15 +868,7 @@ mod tests {
         })
     }
 
-    /// # Errors
-    /// Returns fixture access, production mount or Windows record encoding failure.
-    /// # Panics
-    /// Fails if caller availability includes reserved blocks or physical free space excludes them.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare Windows record fields with independently decoded ext4 counts"
-    )]
     fn size_information_distinguishes_reserved_and_physical_free_space() -> Result<(), DriverError>
     {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -924,15 +920,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns malformed fixture labels or bounded serialization failures.
-    /// # Panics
-    /// Panics if partial volume-label output loses its header, byte count or full required length.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture construction propagates; assertions check the Windows record contract"
-    )]
     fn volume_information_returns_fixed_fields_and_label_prefixes() -> Result<(), DriverError> {
         let label = Ext4VolumeLabel::new(b"EXT4LAB")?;
         let serial = crate::state::VolumeSerialNumber::from_uuid(FilesystemUuid::from_bytes([
@@ -978,15 +966,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns invalid fixture geometry or bounded output errors.
-    /// # Panics
-    /// Panics when the specification's field offsets, effective unit or exact output length differ.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions intentionally fail the sector information contract after fallible fixture construction"
-    )]
     fn sector_information_preserves_physical_geometry_and_unknown_offsets()
     -> Result<(), DriverError> {
         for (logical, physical, performance) in [(512, 4096, 65536), (4096, 4096, 4096)] {
@@ -1030,9 +1010,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn file_fs_label_information_decodes_utf16_as_utf8() {
         let input = label_information_bytes(b"EXT4");
@@ -1049,9 +1026,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn file_fs_label_information_rejects_odd_label_byte_length() {
         let input = vec![1, 0, 0, 0, b'E'];
@@ -1061,9 +1035,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn file_fs_label_information_rejects_unpaired_surrogate() {
         let input = vec![2, 0, 0, 0, 0x00, 0xD8];
@@ -1073,9 +1044,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn file_fs_label_information_rejects_ext4_invalid_label() {
         let input = label_information_bytes(&[0]);
@@ -1085,9 +1053,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when generated UTF-16 or ext4 label boundaries are decoded inconsistently.
     #[test]
     fn generated_file_fs_labels_obey_utf16_and_ext4_boundaries() {
         let maximum_plus_one = Ext4VolumeLabel::MAX_BYTES.checked_add(1);
@@ -1136,9 +1101,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn device_information_preserves_underlying_media_characteristics() {
         let mut buffer = vec![0xA5; core::mem::size_of::<wdk_sys::FILE_FS_DEVICE_INFORMATION>()];
@@ -1165,8 +1127,6 @@ mod tests {
         }
     }
 
-    /// # Panics
-    /// Fails when mounted media authority is omitted from the native capability report.
     #[test]
     fn attribute_information_reports_read_only_media() {
         let mut buffer = [0; 128];
@@ -1177,9 +1137,6 @@ mod tests {
         assert!(matches!(attributes, Ok(flags) if flags & wdk_sys::FILE_READ_ONLY_VOLUME != 0));
     }
 
-    /// # Panics
-    /// Panics when the filesystem name, buffer boundaries, hard-link or file-id open capability
-    /// differ.
     #[test]
     fn attribute_information_reports_ext4_hard_links_and_file_id_opens() {
         let mut buffer = vec![0xA5; 128];

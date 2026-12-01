@@ -86,11 +86,13 @@ pub fn evaluate_access<E>(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::*;
     /// Explicit failures cannot be converted to a partial successful maximum grant.
-    /// # Panics
-    /// Panics if the access composition contract is violated.
     #[test]
     fn explicit_right_is_mandatory() {
         let result = evaluate_access::<()>(MAXIMUM_ALLOWED | 2, 0, |_, _| {
@@ -99,8 +101,6 @@ mod tests {
         assert_eq!(result, Ok(AccessDecision::Denied(-7)));
     }
     /// Probe execution failure is not equivalent to an ACL denial.
-    /// # Panics
-    /// Panics if the access composition contract is violated.
     #[test]
     fn native_failure_is_preserved() {
         assert_eq!(

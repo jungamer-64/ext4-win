@@ -1389,6 +1389,18 @@ fn fixed<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N]> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use alloc::vec;
 
@@ -1455,15 +1467,7 @@ mod tests {
         };
     }
 
-    /// # Errors
-    /// Returns raw-key admission or independent provider execution failure.
-    /// # Panics
-    /// Fails if the key namespace, SipHash variant, byte order or format hash bounds diverge.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixed HKDF and SipHash known answers observe independent primitive and format boundaries"
-    )]
     fn directory_hash_key_and_siphash_known_answers() -> Result<()> {
         let master = FscryptMasterKey::from_raw(&[0x42; 32], &mut TestCryptographicOperation)?;
         let nonce = FscryptFileNonce::new([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
@@ -1496,15 +1500,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns known-answer parsing, identity preparation or provider failure.
-    /// # Panics
-    /// Fails if route word order, complete/digest framing or display length differs from the vectors.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "base64url and SHA-256 wire vectors were prepared independently of the production codec"
-    )]
     fn keyless_route_display_known_answers() -> Result<()> {
         let hash = crate::disk_format::directory_hash::DirectoryHash {
             major: 0x1234_5678,
@@ -1533,9 +1529,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_v2_policy_parses_supported_aes_profile() {
         let policy = valid_policy_bytes();
@@ -1554,9 +1547,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_v2_context_parses_nonce_and_policy() {
         let mut context = [0_u8; FSCRYPT_CONTEXT_V2_BYTES];
@@ -1574,9 +1564,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_v2_context_serializes_linux_layout() {
         let parsed = must!(FscryptContextV2::parse(&valid_context_bytes()));
@@ -1589,9 +1576,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_v2_context_rejects_unsupported_features() {
         let mut unsupported_contents = valid_context_bytes();
@@ -1623,9 +1607,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_v2_context_rejects_wrong_size_and_reserved_bytes() {
         let context = valid_context_bytes();
@@ -1649,9 +1630,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_master_key_derives_identifier_and_per_file_keys() {
         let mut crypto = TestCryptographicOperation;
@@ -1669,9 +1647,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_master_key_rejects_invalid_raw_key_sizes() {
         let mut crypto = TestCryptographicOperation;
@@ -1685,9 +1660,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_key_set_is_sorted_unique_by_identifier() {
         let mut crypto = TestCryptographicOperation;
@@ -1707,9 +1679,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_key_set_rejects_duplicate_identifiers() {
         let mut crypto = TestCryptographicOperation;
@@ -1722,9 +1691,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_key_set_insert_and_remove_update_mount_state() {
         let mut crypto = TestCryptographicOperation;
@@ -1742,9 +1708,6 @@ mod tests {
         assert!(must!(set.remove(identifier)).is_none());
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_filename_key_encrypts_and_decrypts_padded_name() {
         let mut crypto = TestCryptographicOperation;
@@ -1764,9 +1727,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_nokey_name_roundtrips_ciphertext_with_windows_safe_bytes() {
         let ciphertext = b"\x00\xff/opaque encrypted name";
@@ -1792,15 +1752,7 @@ mod tests {
         assert_eq!(FscryptNoKeyName::from_display(b"plain"), Ok(None));
     }
 
-    /// # Errors
-    /// Returns allocation, display encoding, or independent hash-provider failures.
-    /// # Panics
-    /// Fails if long-name identity or the maximum visible component bound is lost.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions compare query identity across independently selected ciphertext boundary lengths"
-    )]
     fn keyless_names_cover_the_complete_ciphertext_length_domain() -> Result<()> {
         for length in 16..=255 {
             let ciphertext = memory::repeated_vec(0xa5, length)?;
@@ -1826,9 +1778,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn fscrypt_nokey_name_rejects_noncanonical_display() {
         assert_eq!(

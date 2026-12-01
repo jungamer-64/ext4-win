@@ -284,14 +284,15 @@ impl<T> FallibleVec<T> for Vec<T> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use alloc::vec;
 
     use super::{FallibleVec, heap_sort_by, reverse_checked};
 
-    /// # Panics
-    ///
-    /// Panics when checked insertion does not preserve stable element order.
     #[test]
     fn checked_insert_preserves_order_at_every_boundary() {
         let mut values = vec![2_u8, 4];
@@ -302,9 +303,6 @@ mod tests {
         assert!(values.try_insert(6, 9).is_err());
     }
 
-    /// # Panics
-    ///
-    /// Panics when checked removal returns the wrong value or changes order.
     #[test]
     fn checked_remove_preserves_remaining_order() {
         let mut values = vec![1_u8, 2, 3, 4, 5];
@@ -316,9 +314,6 @@ mod tests {
         assert!(values.try_remove_at(2).is_err());
     }
 
-    /// # Panics
-    ///
-    /// Panics when heap ordering differs from the complete comparison key.
     #[test]
     fn checked_heap_sort_orders_empty_singleton_and_duplicate_values() {
         let mut empty: [i32; 0] = [];
@@ -333,9 +328,6 @@ mod tests {
         assert_eq!(values, [-3, -1, 0, 2, 4, 4, 5, 9]);
     }
 
-    /// # Panics
-    ///
-    /// Panics when checked reversal mishandles an empty, odd, or even-length slice.
     #[test]
     fn checked_reverse_handles_every_parity() {
         let mut empty: [u8; 0] = [];

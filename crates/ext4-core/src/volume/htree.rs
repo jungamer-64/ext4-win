@@ -250,19 +250,23 @@ impl<Location: Copy> HtreePath<Location> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
     use crate::disk_format::dir::DirectoryChecksum;
 
-    /// # Errors
-    /// Returns route fixture or valid traversal setup failures.
-    /// # Panics
-    /// Fails if descending a successor revisits an old table or follows a back-edge.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "compares selected logical blocks against a hand-built tree"
-    )]
     fn advance_resumes_at_the_next_selected_subtree_and_rejects_back_edges() -> Result<()> {
         let root = DxIndex::root(
             1024,

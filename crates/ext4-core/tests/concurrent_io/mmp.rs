@@ -1,15 +1,7 @@
 //! Independent on-disk MMP vectors exercised through complete filesystem mount and close.
 use super::*;
 
-/// # Errors
-/// Returns independent MMP fixture preparation or standard RO recovery errors.
-/// # Panics
-/// Fails if standard RO treats an active MMP owner as admission failure or updates its record.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare the independent physical MMP record"
-)]
 fn standard_ro_does_not_claim_or_observe_mmp() -> Result<()> {
     for recovery in [
         ext4_core::ReadOnlyRecovery::Replay,
@@ -152,15 +144,7 @@ fn ownership_action(
     }
 }
 
-/// # Errors
-/// Returns independent fixture construction, ownership or journal-recovery failure.
-/// # Panics
-/// Fails if a torn session image authorizes physical recovery before its MMP claim.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe journal-authenticated MMP admission and physical write ordering"
-)]
 fn torn_session_primary_is_authenticated_before_physical_ownership() -> Result<()> {
     let mut disk = ownership_disk(0xff4d_4d50)?;
     let mut logged_primary = None;
@@ -247,15 +231,7 @@ fn torn_session_primary_is_authenticated_before_physical_ownership() -> Result<(
     Ok(())
 }
 
-/// # Errors
-/// Propagates independently encoded mount, journal, ownership and close failures.
-/// # Panics
-/// Fails if discovery consumes ownership time or release precedes filesystem completion.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe mount and physical durability boundaries"
-)]
 fn delayed_external_discovery_precedes_claim_and_complete_close_releases_it() -> Result<()> {
     let mut disk = ownership_disk(0xff4d_4d50)?;
     let mounted = disk.mount_observing(MountAccess::ReadWrite, |disk, boundary, millis| {
@@ -318,15 +294,7 @@ fn delayed_external_discovery_precedes_claim_and_complete_close_releases_it() ->
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture preparation or read-only mount failure.
-/// # Panics
-/// Fails if observation, active-owner rejection or corrupt-owner rejection writes media.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare complete device images and exact admission failures"
-)]
 fn readonly_and_rejected_owners_leave_both_devices_unchanged() -> Result<()> {
     for (sequence, reason) in [
         (0xff4d_4d50, None),
@@ -370,15 +338,7 @@ fn readonly_and_rejected_owners_leave_both_devices_unchanged() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture encoding or field access failure.
-/// # Panics
-/// Fails if a discovery token carries an obsolete journal cursor into replay.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions distinguish identity validation from a fresh cursor read"
-)]
 fn journal_cursor_is_read_again_after_exclusive_discovery() -> Result<()> {
     let mut disk = ownership_disk(0xff4d_4d50)?;
     let result = disk.mount_observing(MountAccess::ReadWrite, |disk, boundary, millis| {
@@ -395,15 +355,7 @@ fn journal_cursor_is_read_again_after_exclusive_discovery() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture preparation and exact physical boundary access failures.
-/// # Panics
-/// Fails if recovery uses a cursor read before the durable ownership claim.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe physical claim effects before replay admission"
-)]
 fn journal_cursor_is_read_again_under_the_acknowledged_claim() -> Result<()> {
     let mut disk = ownership_disk(0xff4d_4d50)?;
     let mut changed = false;

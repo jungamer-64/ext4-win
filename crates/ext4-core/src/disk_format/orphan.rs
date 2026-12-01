@@ -85,11 +85,13 @@ impl OrphanBlockContext {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod tests {
     use super::*;
 
-    /// # Panics
-    /// Panics if checksum binding, tail validation, or exact-slot removal violates the format.
     #[test]
     fn orphan_block_known_answers_bind_slots_and_physical_address() {
         let result = (|| -> Result<()> {

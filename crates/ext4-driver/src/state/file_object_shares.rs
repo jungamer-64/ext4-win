@@ -136,11 +136,21 @@ impl fmt::Debug for FileObjectShares {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Panics
-    /// Fails if foreign preallocation is claimed or a reservation is released before final cleanup.
     #[test]
     fn windows_allocation_obligation_waits_for_every_active_handle() {
         let mut state = FileControlBlockOpenState::new();
@@ -156,18 +166,10 @@ mod tests {
         assert!(!state.allocation_release_needed());
     }
 
-    /// # Errors
-    /// Returns stream-header, ledger or retained-cache-lease allocation failure.
-    /// # Panics
-    /// Panics if terminal writeback omits an active stream or loses it when its last handle closes.
     #[test]
     #[expect(
         unsafe_code,
         reason = "the fixture exclusively owns unpublished stream share state"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "setup returns errors while assertions verify terminal writeback retention"
     )]
     fn close_writeback_retains_active_streams_through_last_close() -> DriverResult<()> {
         let volume_stream = VolumeStream::try_new_volume(
@@ -220,18 +222,10 @@ mod tests {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns allocation or paging-reservation admission failure.
-    /// # Panics
-    /// Fails if an unpublished paging reservation admits dismount, or aborted setup leaves it busy.
     #[test]
     #[expect(
         unsafe_code,
         reason = "the isolated ledger and FILE_OBJECT outlive the paging reservation"
-    )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fallible setup surrounds dismount-admission assertions"
     )]
     fn paging_setup_excludes_dismount_until_its_reservation_is_aborted() -> DriverResult<()> {
         let stream = VolumeStream::try_new_volume(
@@ -275,8 +269,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    /// Panics if admission capacity depends on the native subset count or can overflow.
     #[test]
     fn admission_capacity_counts_metadata_opens_before_native_publication() {
         let mut shares = FileObjectShares::new();
@@ -295,9 +287,6 @@ mod tests {
         assert_eq!(shares.active_handle_count(), u32::MAX);
         assert_eq!(shares.native.OpenCount, 0);
     }
-    /// # Panics
-    ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
     #[test]
     fn file_control_block_starts_with_empty_share_access() {
         let state = FileControlBlockOpenState::new();
@@ -309,9 +298,6 @@ mod tests {
         assert_eq!(state.shares.native.SharedWrite, 0);
         assert_eq!(state.shares.native.SharedDelete, 0);
     }
-    /// # Panics
-    ///
-    /// Panics when ordinary namespace replacement can unlink an actively referenced inode.
     #[test]
     fn namespace_replacement_requires_no_active_handles() {
         let mut state = FileControlBlockOpenState::new();

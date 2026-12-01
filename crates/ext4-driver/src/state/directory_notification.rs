@@ -787,18 +787,22 @@ const DIRECTORY_NOTIFICATION_INODE_MARKER: u16 = 0x0100;
 pub(super) const DIRECTORY_NOTIFICATION_DIRECTORY_UNITS: usize = 5;
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
 mod tests {
     use super::*;
 
-    /// # Errors
-    /// Returns fixture name, event allocation or parent reservation failure.
-    /// # Panics
-    /// Fails if committed metadata can bypass its parent or duplicate links require another break.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "construction propagates errors; assertions verify parent admission"
-    )]
     fn metadata_events_require_parent_exclusion_until_publication() -> DriverResult<()> {
         let ledger = FileControlBlockLedger::try_new()?;
         let mut changes = DriverVec::new();
@@ -860,15 +864,7 @@ mod tests {
         )?)
     }
 
-    /// # Errors
-    /// Returns fixture name, permission, native descriptor or vector allocation failure.
-    /// # Panics
-    /// Fails if an enclosing watch skips a crossed directory or checks beyond its own anchor.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "fixture construction propagates errors while assertions verify path visibility"
-    )]
     fn recursive_notification_checks_only_the_intervening_directory_prefix() -> DriverResult<()> {
         let name = WindowsName::from_utf16(&[102])?;
         let mut steps = DriverVec::new();
@@ -918,8 +914,6 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    /// Fails when the native suffix or final-component byte offset differs from the Windows path.
     #[test]
     fn ancestor_notification_contains_relative_path_in_component_order() {
         let result = (|| -> DriverResult<()> {
@@ -940,8 +934,6 @@ mod tests {
         assert_eq!(result, Ok(()));
     }
 
-    /// # Panics
-    /// Fails if Unicode names lose UTF-16 units or the direct-parent notification boundary.
     #[test]
     fn notification_preserves_unicode_and_maximum_component() {
         let result = (|| -> DriverResult<()> {

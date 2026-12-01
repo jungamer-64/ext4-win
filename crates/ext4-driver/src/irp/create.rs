@@ -1470,11 +1470,13 @@ const ACCEPTED_CREATE_OPTIONS: wdk_sys::ULONG = DOMAIN_CREATE_OPTIONS | IGNORED_
 pub(super) const FILE_SHARE_ACCESS_MASK: wdk_sys::USHORT = 0x0007;
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
 mod privilege_tests {
     use super::{CreateDisposition, CreatePrivilegeAccess};
 
-    /// # Panics
-    /// Fails if privilege planning grants unrequested rights or treats a create-only disposition as an open.
     #[test]
     fn privilege_rights_follow_disposition_and_explicit_requests() {
         for disposition in [

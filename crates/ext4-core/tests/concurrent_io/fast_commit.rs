@@ -150,15 +150,7 @@ pub(super) fn allocated(disk: &Disk, block: u32) -> Result<bool> {
     Ok(*disk.filesystem.get(byte).ok_or(Error::DeviceRange)? & (1_u8 << (block % 8)) != 0)
 }
 
-/// # Errors
-/// Propagates fixture preparation, mount and recovered file-read failures.
-/// # Panics
-/// Fails if read-only replay touches either backing device or fails to expose the final mapping.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare recovered data and unchanged physical device images"
-)]
 fn read_only_mapping_replay_has_zero_backing_effects() -> Result<()> {
     let mut fixture = Fixture::new()?;
     assert!(!allocated(&fixture.disk, 1000)?);
@@ -196,15 +188,7 @@ fn read_only_mapping_replay_has_zero_backing_effects() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns independent delta construction, standard RO mount or committed payload read errors.
-/// # Panics
-/// Fails if standard replay loses a durable mapping or noload interprets journal deltas.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare raw allocation and payload observations for both standard RO modes"
-)]
 fn standard_ro_replays_mapping_and_noload_preserves_home_view() -> Result<()> {
     for recovery in [
         ext4_core::ReadOnlyRecovery::Replay,
@@ -252,15 +236,7 @@ fn standard_ro_replays_mapping_and_noload_preserves_home_view() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture preparation, independent encoding or mount failure.
-/// # Panics
-/// Fails if an interrupted home checkpoint cannot roll forward from the replacement full commit.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe failure before a checkpoint finishes and recovered allocation bits"
-)]
 fn interrupted_mapping_checkpoint_replays_the_complete_replacement() -> Result<()> {
     let mut fixture = Fixture::new()?;
     assert!(!allocated(&fixture.disk, 1000)?);
@@ -301,15 +277,7 @@ fn interrupted_mapping_checkpoint_replays_the_complete_replacement() -> Result<(
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture geometry, inode lookup and independent record construction failures.
-/// # Panics
-/// Fails if a second inode can steal a physical block or candidate rejection follows any write.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions check the full prospective ownership graph before persistence"
-)]
 fn conflicting_mapping_is_rejected_before_any_recovery_write() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let other = fixture_inode_offset(&fixture.disk, NodeId::File(fixture.b))?;
@@ -369,15 +337,7 @@ fn inject_binding(
     install_delta(fixture, &[(4, &link), (5, &unlink), (6, &image)])
 }
 
-/// # Errors
-/// Propagates ordinary HTree construction, independent log injection and mount failures.
-/// # Panics
-/// Fails if namespace replay changes final link counts or routes an indexed entry incorrectly.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare final name bindings and independent inode link-count fields"
-)]
 fn namespace_postconditions_preserve_final_counts_in_linear_and_indexed_directories() -> Result<()>
 {
     for indexed in [false, true] {
@@ -444,15 +404,7 @@ fn namespace_postconditions_preserve_final_counts_in_linear_and_indexed_director
     Ok(())
 }
 
-/// # Errors
-/// Propagates casefold admission, child creation, independent log injection and mount failures.
-/// # Panics
-/// Fails if logged plaintext names lose their parent's comparison rules or recorded spelling.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare recovered spelling and Unicode lookup equivalence"
-)]
 fn namespace_postconditions_use_the_admitted_parent_comparison() -> Result<()> {
     let mut fixture = casefold_fixture(0, 1)?;
     let (parent, file) = fixture.mutate(|pass| {
@@ -478,15 +430,7 @@ fn namespace_postconditions_use_the_admitted_parent_comparison() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Propagates independent records and production mount recovery failures.
-/// # Panics
-/// Fails if replay removes a replacement binding owned by a different inode.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify conditional unlink through the final namespace"
-)]
 fn conditional_unlink_preserves_a_different_inode_at_the_same_name() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;
@@ -546,15 +490,7 @@ fn inject_creation(fixture: &mut Fixture, inode: u32) -> Result<()> {
     install_delta(fixture, &[(3, &binding), (1, &add), (6, &image)])
 }
 
-/// # Errors
-/// Propagates independent create records, production recovery and new file-read failures.
-/// # Panics
-/// Fails if exact inode allocation, reconstructed generation or repeated accounting differs.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare new namespace identity, data and allocation counters"
-)]
 fn new_file_creation_claims_the_logged_inode_once() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let free_inodes = fixture_u32(&fixture.disk.filesystem, 1040)?;
@@ -601,15 +537,7 @@ fn new_file_creation_claims_the_logged_inode_once() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture construction, independent records or production admission failures.
-/// # Panics
-/// Fails if creation replaces root or an occupied generation without any retirement postcondition.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe preserved root and occupied identity ownership before writes"
-)]
 fn creation_rejects_root_and_unretired_occupied_generations() -> Result<()> {
     for root in [true, false] {
         let mut fixture = Fixture::new()?;
@@ -673,15 +601,7 @@ fn namespace_operand(parent: DirectoryNodeId, child: NodeId, name: &[u8]) -> Vec
     value
 }
 
-/// # Errors
-/// Propagates base-directory construction, independent vector construction or mount recovery failure.
-/// # Panics
-/// Fails if replay reads a source-only layout, omits HTree growth or allocates twice on reapplication.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe rebuilt directory routing, stable allocation and recovered bindings"
-)]
 fn namespace_replay_derives_growth_before_using_recorded_parent_layout() -> Result<()> {
     let mut fixture = Fixture::new()?;
     fixture.mutate(|pass| {
@@ -791,15 +711,7 @@ fn birth_inode(fixture: &Fixture, inode: u32, kind: BirthKind, links: u16) -> Re
     Ok(value)
 }
 
-/// # Errors
-/// Propagates independently constructed directory/file/symlink records and production recovery.
-/// # Panics
-/// Fails if dot entries, structural counts, nested namespace or repeated allocation differ.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe initialized directory bodies and stable recovered allocation"
-)]
 fn nested_directory_creation_initializes_parentage_and_fast_symlinks_once() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let root = fixture_inode_offset(&fixture.disk, NodeId::Directory(DirectoryNodeId::ROOT))?;
@@ -916,15 +828,7 @@ fn nested_directory_creation_initializes_parentage_and_fast_symlinks_once() -> R
     Ok(())
 }
 
-/// # Errors
-/// Propagates independent cyclic operands or production recovery admission errors.
-/// # Panics
-/// Fails if a directory birth cycle reaches any persistent write or flush.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify acyclic creation parentage before effects"
-)]
 fn cyclic_directory_births_are_rejected_before_allocation_publication() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = birth_binding(65, 64, b"a");
@@ -956,15 +860,7 @@ fn inode_allocated(disk: &Disk, inode: u32) -> Result<bool> {
     Ok(*disk.filesystem.get(byte).ok_or(Error::DeviceRange)? & (1_u8 << (bit % 8)) != 0)
 }
 
-/// # Errors
-/// Propagates independent unlink operands and production recovery failures.
-/// # Panics
-/// Fails if terminal replay leaks allocation, frees another file or repeats a counter transition.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe terminal ownership and repeatable counter postconditions"
-)]
 fn terminal_unlink_without_inode_metadata_retires_allocation_once() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let id = NodeId::File(fixture.a).inode().as_u32();
@@ -1007,15 +903,7 @@ fn terminal_unlink_without_inode_metadata_retires_allocation_once() -> Result<()
     Ok(())
 }
 
-/// # Errors
-/// Propagates ordinary cross-directory hard-link creation and production delta recovery.
-/// # Panics
-/// Fails if missing inode metadata implies deletion despite a remaining binding in another directory.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe the complete final namespace rather than procedural link arithmetic"
-)]
 fn unlink_census_preserves_a_hard_link_in_an_unchanged_parent() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
@@ -1058,15 +946,7 @@ fn unlink_census_preserves_a_hard_link_in_an_unchanged_parent() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Propagates ordinary nested-directory creation and independent unlink record construction.
-/// # Panics
-/// Fails if nested terminal replay needs live table bodies after their bitmap slots are free.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe directory retirement and stable repeated namespace absence"
-)]
 fn nested_directory_unlinks_release_bodies_and_parent_counts_once() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let (outer, inner, file) = fixture.mutate(|pass| {
@@ -1130,15 +1010,7 @@ fn nested_directory_unlinks_release_bodies_and_parent_counts_once() -> Result<()
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture namespace creation and independent deletion operands.
-/// # Panics
-/// Fails if unlinking a nonempty directory publishes partial namespace or storage reclamation.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe rejection before journal or home effects"
-)]
 fn terminal_directory_replay_requires_final_namespace_emptiness() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let directory = fixture.mutate(|pass| {
@@ -1170,15 +1042,7 @@ fn terminal_directory_replay_requires_final_namespace_emptiness() -> Result<()> 
     Ok(())
 }
 
-/// # Errors
-/// Propagates an independently recorded earlier inode image and terminal namespace operand.
-/// # Panics
-/// Fails if an earlier positive count resurrects storage after a later unlink or on repeated replay.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare final namespace ownership with an earlier metadata image"
-)]
 fn later_unlink_supersedes_an_earlier_positive_inode_count() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = NodeId::File(fixture.a);
@@ -1197,15 +1061,7 @@ fn later_unlink_supersedes_an_earlier_positive_inode_count() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Propagates attribute-inode construction, namespace recovery and surviving attribute reads.
-/// # Panics
-/// Fails if terminal unlink leaks attribute storage or retires another inode's value ownership.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe complete terminal data and attribute reclamation"
-)]
 fn terminal_replay_releases_attributes_and_preserves_another_value_owner() -> Result<()> {
     let mut fixture = fixture_with_incompatible_features(0x400)?;
     let retained = fixture.b;
@@ -1254,15 +1110,7 @@ fn terminal_replay_releases_attributes_and_preserves_another_value_owner() -> Re
     Ok(())
 }
 
-/// # Errors
-/// Propagates a sparse range assignment followed by a terminal unlink without an inode operand.
-/// # Panics
-/// Fails if superseded mappings survive retirement or unused ADD storage stays allocated.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe final ownership after ordered range and namespace operands"
-)]
 fn terminal_unlink_consumes_range_assignments_without_a_final_inode_image() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = NodeId::File(fixture.a);
@@ -1294,15 +1142,7 @@ fn terminal_unlink_consumes_range_assignments_without_a_final_inode_image() -> R
     Ok(())
 }
 
-/// # Errors
-/// Propagates terminal deletion, injected home-write interruption and production remount recovery.
-/// # Panics
-/// Fails if a partially checkpointed deletion loses the full transaction's retirement postcondition.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe roll-forward of namespace, inode and allocation together"
-)]
 fn interrupted_terminal_checkpoint_recovers_one_complete_retirement() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = NodeId::File(fixture.a);
@@ -1355,15 +1195,7 @@ fn interrupted_terminal_checkpoint_recovers_one_complete_retirement() -> Result<
     Ok(())
 }
 
-/// # Errors
-/// Propagates delta installation and production read-only recovery.
-/// # Panics
-/// Fails if virtual terminal reclamation touches backing storage or leaves the deleted binding visible.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare the recovered namespace with unchanged backing images"
-)]
 fn read_only_terminal_replay_has_zero_backing_effects() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let unlink = namespace_operand(
@@ -1489,15 +1321,7 @@ fn inline_file_operand(
     Ok(value)
 }
 
-/// # Errors
-/// Propagates independent inline record construction, recovery, payload and attribute reads.
-/// # Panics
-/// Fails if full resident bytes, semantic attributes, repeated replay or read-only isolation differ.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare independent complete inline vectors with recovered data and ownership"
-)]
 fn inline_records_restore_full_payload_and_preserve_attribute_bindings() -> Result<()> {
     for access in [
         MountAccess::ReadWrite,
@@ -1565,15 +1389,7 @@ fn inline_records_restore_full_payload_and_preserve_attribute_bindings() -> Resu
     Ok(())
 }
 
-/// # Errors
-/// Propagates fixture attributes and independent malformed inline operands.
-/// # Panics
-/// Fails if inline payload replay can rebind other attributes or admit an omitted body before effects.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe complete resident admission before persistent writes"
-)]
 fn inline_records_reject_changed_attributes_and_missing_bodies_before_effects() -> Result<()> {
     for variant in 0..3 {
         let mut fixture = inline_fixture()?;
@@ -1630,15 +1446,7 @@ fn inline_directory_operand(
     Ok(image)
 }
 
-/// # Errors
-/// Propagates complete inline file/directory operands, production creation and namespace reads.
-/// # Panics
-/// Fails if full inline creation loses payload, dot parentage, or consumes ordinary data blocks.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe complete resident births and stable allocation"
-)]
 fn inline_creation_recovers_complete_bodies_without_data_allocation() -> Result<()> {
     let mut fixture = inline_fixture()?;
     let file = inline_file_operand(&fixture, 64, &[0x51; 80], None)?;
@@ -1691,15 +1499,7 @@ fn inline_creation_recovers_complete_bodies_without_data_allocation() -> Result<
     Ok(())
 }
 
-/// # Errors
-/// Propagates ordinary inline setup, independent comparison records and production recovery.
-/// # Panics
-/// Fails if a second-region alias duplicates into a vacant first region or conditional unlink loses identity.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe namespace identity across both resident regions under casefold"
-)]
 fn inline_namespace_searches_both_regions_before_alias_replacement() -> Result<()> {
     let mut fixture = casefold_fixture(0x8000, 1)?;
     let (parent, file) = fixture.mutate(|pass| {
@@ -1764,15 +1564,7 @@ fn inline_namespace_searches_both_regions_before_alias_replacement() -> Result<(
     Ok(())
 }
 
-/// # Errors
-/// Propagates inline setup, independently selected source layouts and production growth/replay.
-/// # Panics
-/// Fails if replay requires the source directory representation or allocates again on repeated input.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe directory layout derived from final namespace rather than a source inode image"
-)]
 fn inline_namespace_growth_preserves_replay_across_recorded_storage_layouts() -> Result<()> {
     for mapped_source in [false, true] {
         let mut fixture = inline_fixture()?;
@@ -1831,15 +1623,7 @@ fn inline_namespace_growth_preserves_replay_across_recorded_storage_layouts() ->
     Ok(())
 }
 
-/// # Errors
-/// Propagates independent nested resident births, namespace recovery and payload reads.
-/// # Panics
-/// Fails if a resident parent needs a block mapping or source counts override final child structure.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe complete nested resident namespace and derived directory counts"
-)]
 fn nested_inline_births_initialize_regions_before_child_bindings() -> Result<()> {
     let mut fixture = inline_fixture()?;
     let a = inline_directory_operand(&fixture, 64, 2, 2)?;
@@ -1907,15 +1691,7 @@ fn nested_inline_births_initialize_regions_before_child_bindings() -> Result<()>
     Ok(())
 }
 
-/// # Errors
-/// Propagates attribute-inode ownership setup, independent inline operands and recovered reads.
-/// # Panics
-/// Fails if payload replay drops an external value binding or accepts a different value owner's body.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe external attribute ownership independently of resident payload bytes"
-)]
 fn inline_payload_replay_preserves_external_attribute_ownership() -> Result<()> {
     let mut fixture = fixture_with_incompatible_features(0x8400)?;
     let a = fixture.a;

@@ -75,15 +75,7 @@ fn encrypted_namespace_fixture_from(mut fixture: Fixture) -> Result<(Fixture, Di
     Ok((fixture, parent))
 }
 
-/// # Errors
-/// Propagates filesystem, encrypted namespace, journal, key transition or remount failure.
-/// # Panics
-/// Fails if folded ciphertext routes, source spelling, keyless identity or empty index transitions diverge.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe keyed and keyless namespace behavior through production transactions and reads"
-)]
 fn encrypted_casefold_namespace_survives_key_removal_and_index_transitions() -> Result<()> {
     for features in [0, 0x8000] {
         let (mut fixture, parent) =
@@ -314,15 +306,7 @@ fn encrypted_casefold_namespace_survives_key_removal_and_index_transitions() -> 
     Ok(())
 }
 
-/// # Errors
-/// Returns encoded fixture, encrypted namespace, key or committed read failure.
-/// # Panics
-/// Fails if strict rejection or whole-name opaque fallback depends on encryption.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "invalid UTF-8 has independently specified strict and opaque observable outcomes"
-)]
 fn encrypted_casefold_preserves_filesystem_invalid_encoding_policy() -> Result<()> {
     for flags in [0, 1] {
         let (mut fixture, parent) = encrypted_namespace_fixture_from(casefold_fixture(0, flags)?)?;
@@ -362,15 +346,7 @@ fn encrypted_casefold_preserves_filesystem_invalid_encoding_policy() -> Result<(
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, namespace, allocation, encryption, commit, or read failure.
-/// # Panics
-/// Fails if staged contexts cannot support child creation, external-xattr movement, or data reads.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare committed names and plaintext after staged-context mutations"
-)]
 fn encrypted_creation_uses_staged_contexts_for_names_links_and_contents() -> Result<()> {
     let (mut fixture, parent) = encrypted_namespace_fixture()?;
     let (directory, file) = fixture.mutate(|pass| {
@@ -442,15 +418,7 @@ fn encrypted_creation_uses_staged_contexts_for_names_links_and_contents() -> Res
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, context selection, verity preparation, commit or verified-read failure.
-/// # Panics
-/// Fails if new encrypted inode contexts cannot cover staged data and post-EOF verity metadata.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare verified plaintext after same-transaction creation and verity enablement"
-)]
 fn new_encrypted_inode_can_enable_verity_in_its_creation_transaction() -> Result<()> {
     let (mut fixture, parent) = encrypted_namespace_fixture()?;
     let enable = FsverityEnable::new(
@@ -479,15 +447,7 @@ fn new_encrypted_inode_can_enable_verity_in_its_creation_transaction() -> Result
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, derivation, or pre-publication failure.
-/// # Panics
-/// Fails if key-only publication touches storage or abandoned preparation changes presence.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare publication and persistence boundaries"
-)]
 fn mount_keys_publish_without_storage_and_disappear_on_remount() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let before = (
@@ -568,15 +528,7 @@ fn mount_keys_publish_without_storage_and_disappear_on_remount() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, derivation, or publication failure.
-/// # Panics
-/// Fails if a stale key snapshot overwrites a newer one or key publication reverts file metadata.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions distinguish key-resource conflicts from independent file progress"
-)]
 fn key_publication_revalidates_keys_and_retains_independent_file_commits() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let first = FscryptMasterKey::from_raw(&[1; 32], &mut PlainCrypto)?;
@@ -642,15 +594,7 @@ fn key_publication_revalidates_keys_and_retains_independent_file_commits() -> Re
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, independent inode encoding, read admission, or key publication failures.
-/// # Panics
-/// Fails if a read consumes encrypted bytes after its master key is removed.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions observe revocation before cipher execution and output copy"
-)]
 fn key_removal_revokes_encrypted_reads_and_resolved_mutations() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;
@@ -782,15 +726,7 @@ fn key_removal_revokes_encrypted_reads_and_resolved_mutations() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, independent encryption-context encoding, or read failures.
-/// # Panics
-/// Fails if rename inserts a plaintext or foreign-policy child into an encrypted directory.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "encryption policy assertions follow fallible fixture setup"
-)]
 fn rename_requires_the_encrypted_destination_policy() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let destination = fixture.mutate(|pass| {
@@ -841,15 +777,7 @@ fn rename_requires_the_encrypted_destination_policy() -> Result<()> {
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture, enumeration, exact lookup, unlink or recovery failures.
-/// # Panics
-/// Fails if any supported ciphertext length loses its keyless namespace identity.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare enumeration and lookup against independently encoded ciphertext names"
-)]
 fn locked_long_names_support_lookup_and_unlink() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let (directory, files) = fixture.mutate(|pass| {

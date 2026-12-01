@@ -1,3 +1,16 @@
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
+
 use alloc::boxed::Box;
 use core::cell::{Cell, UnsafeCell};
 use core::mem::MaybeUninit;
@@ -28,18 +41,10 @@ use super::{
     shutdown_registration_status,
 };
 
-/// # Errors
-/// Returns a null fixture identity before any context decoding.
-/// # Panics
-/// Panics if an unmounted or different-volume FILE_OBJECT gains namespace-target admission.
 #[test]
 #[expect(
     unsafe_code,
     reason = "stack-owned file objects and VPBs remain live through each scalar observation"
-)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture construction propagates; assertions check native volume identity"
 )]
 fn namespace_file_objects_require_the_same_mounted_vpb() -> Result<(), DriverError> {
     let mut first_vpb = wdk_sys::VPB::default();
@@ -74,21 +79,10 @@ fn namespace_file_objects_require_the_same_mounted_vpb() -> Result<(), DriverErr
     Ok(())
 }
 
-/// # Errors
-///
-/// Returns fixture-construction failure rather than pretending retirement was exercised.
-/// # Panics
-///
-/// Panics if retirement invalidates the persistent tag, loses rejected input ownership, or
-/// permits a later request to borrow the destroyed actor.
 #[test]
 #[expect(
     unsafe_code,
     reason = "the fixture owns final-address device and extension storage"
-)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture setup returns errors; assertions report lifecycle contract failures"
 )]
 fn retired_device_header_rejects_actor_access_and_retains_its_tag() -> Result<(), DriverError> {
     let mut raw_device = wdk_sys::DEVICE_OBJECT::default();
@@ -159,10 +153,6 @@ fn retired_device_header_rejects_actor_access_and_retains_its_tag() -> Result<()
     Ok(())
 }
 
-/// # Panics
-///
-/// Panics when registration can be consumed before publication, concurrently consumed without
-/// a busy result, or consumed more than once after its idempotent commit point.
 #[test]
 fn control_retirement_has_one_recoverable_transition() {
     let registration = ControlDeviceLifecycle::unpublished();
@@ -229,8 +219,6 @@ fn directory_handle(
     })
 }
 
-/// # Panics
-/// Fails if reparse mutation rejects either sufficient right or admits append-only authority.
 #[test]
 fn reparse_mutation_accepts_either_retained_write_right() {
     for (data, attributes, expected) in [
@@ -307,9 +295,6 @@ fn file_object_with_contexts(
     file_object
 }
 
-/// # Panics
-///
-/// Panics when the FSD-owned volume flag permits a node stream to decode as a direct-volume open.
 #[test]
 fn volume_open_flag_rejects_node_stream_context() {
     let volume = NonNull::<VolumeControlBlock>::dangling();
@@ -336,9 +321,6 @@ fn volume_open_flag_rejects_node_stream_context() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when the mounted/locked policy permits a competing handle or create.
 #[test]
 #[expect(
     unsafe_code,
@@ -424,19 +406,10 @@ fn mounted_volume_lock_policy_is_owned_by_one_file_object() {
     assert_eq!(locked.unlock(owner), Ok(MountedVolumeState::Mounted));
 }
 
-/// # Errors
-/// Returns invalid fixture identity or a missing required lifecycle transition.
-/// # Panics
-///
-/// Panics when logical dismount can be reversed or loses its retained lock owner.
 #[test]
 #[expect(
     unsafe_code,
     reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
-)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fallible lifecycle setup surrounds policy assertions"
 )]
 fn mounted_volume_dismount_is_terminal_and_cleanup_can_release_lock() -> Result<(), DriverError> {
     let mut owner_file = wdk_sys::FILE_OBJECT::default();
@@ -562,8 +535,6 @@ fn mounted_volume_dismount_is_terminal_and_cleanup_can_release_lock() -> Result<
     Ok(())
 }
 
-/// # Panics
-/// Panics if failed close resurrects admission or prevents unreferenced physical retirement.
 #[test]
 fn failed_volume_close_remains_terminal_and_retires_after_last_reference() {
     let target = VolumeCloseTarget::Shutdown;
@@ -600,9 +571,6 @@ fn failed_volume_close_remains_terminal_and_retires_after_last_reference() {
     );
 }
 
-/// # Panics
-///
-/// Panics when physical retirement starts before every FILE_OBJECT is gone.
 #[test]
 fn dismounted_volume_retires_only_after_all_file_objects_close() {
     let dismounted = MountedVolumeState::Dismounted {
@@ -626,18 +594,10 @@ fn dismounted_volume_retires_only_after_all_file_objects_close() {
     );
 }
 
-/// # Panics
-/// Panics if removed storage admits new namespace work or retires referenced streams.
-/// # Errors
-/// Returns an invalid-parameter error if the FILE_OBJECT fixture cannot be bound.
 #[test]
 #[expect(
     unsafe_code,
     reason = "the local FILE_OBJECT remains live through the lifecycle assertions"
-)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture construction is fallible; assertions verify release and retirement"
 )]
 fn removed_volume_retains_cleanup_and_reference_retirement() -> Result<(), DriverError> {
     let mut file = wdk_sys::FILE_OBJECT::default();
@@ -677,9 +637,6 @@ fn removed_volume_retains_cleanup_and_reference_retirement() -> Result<(), Drive
     Ok(())
 }
 
-/// # Panics
-///
-/// Panics if an extended extent changes access rights or uncertain write progress is lost.
 #[test]
 fn raw_handle_bounds_do_not_grant_access_or_restore_consumed_write_authority() {
     let mut handle = OpenedVolumeHandle::new(RawVolumeAccess::Read);
@@ -729,9 +686,6 @@ fn raw_handle_bounds_do_not_grant_access_or_restore_consumed_write_authority() {
     );
 }
 
-/// # Panics
-///
-/// Panics if raw I/O can cross its selected extent, ignore sector alignment, or overflow.
 #[test]
 fn raw_transfer_checks_sector_geometry_selected_extent_and_checked_offsets() {
     let filesystem = RawVolumeIoPermit {
@@ -861,9 +815,6 @@ fn test_file_control_block(
     (fcb, volume_stream)
 }
 
-/// # Panics
-///
-/// Panics when a device extension discriminant decodes to the wrong teardown owner.
 #[test]
 fn driver_device_kinds_select_exact_teardown_owners() {
     assert_eq!(
@@ -880,9 +831,6 @@ fn driver_device_kinds_select_exact_teardown_owners() {
     );
 }
 
-/// # Panics
-///
-/// Panics when shutdown-registration failure stops surfacing as an allocation failure.
 #[test]
 fn shutdown_registration_status_maps_success_and_failure() {
     assert_eq!(
@@ -895,9 +843,6 @@ fn shutdown_registration_status_maps_success_and_failure() {
     );
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,
@@ -924,9 +869,6 @@ fn kernel_device_decodes_transfer_alignment_requirement() {
     }
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,
@@ -995,18 +937,10 @@ fn no_intermediate_transfer_validates_range_and_buffer_alignment() {
     );
 }
 
-/// # Errors
-/// Returns invalid device or cluster fixture geometry.
-/// # Panics
-/// Panics if 4Kn transfers accept a 512-byte range or allocation clusters lose sector divisibility.
 #[test]
 #[expect(
     unsafe_code,
     reason = "a stack-owned device fixture remains live throughout transfer constraint capture"
-)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions deliberately fail native transfer geometry contracts after fixture validation"
 )]
 fn native_sector_geometry_controls_direct_ranges_and_allocation_units() -> Result<(), DriverError> {
     let mut device = wdk_sys::DEVICE_OBJECT {
@@ -1059,9 +993,6 @@ fn native_sector_geometry_controls_direct_ranges_and_allocation_units() -> Resul
     Ok(())
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 #[expect(
     unsafe_code,
@@ -1077,9 +1008,6 @@ fn kernel_file_object_rejects_null_raw_pointer() {
     );
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn unopened_object_without_contexts_is_invalid_parameter() {
     let mut file = file_object_with_contexts(core::ptr::null_mut(), core::ptr::null_mut());
@@ -1093,9 +1021,6 @@ fn unopened_object_without_contexts_is_invalid_parameter() {
     );
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn decoded_directory_views_share_publication_without_exclusive_references() {
     let volume = NonNull::<VolumeControlBlock>::dangling();
@@ -1141,8 +1066,6 @@ fn decoded_directory_views_share_publication_without_exclusive_references() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if a policy update changes another open of the same inode or loses its atomic successor.
 #[test]
 fn timestamp_policy_publication_targets_the_borrowed_file_object() {
     use super::{AutomaticTimeUpdate, HandleTimestampPolicy};
@@ -1186,8 +1109,6 @@ fn timestamp_policy_publication_targets_the_borrowed_file_object() {
     );
 }
 
-/// # Panics
-/// Fails if create publication loses OS flags or observations borrow mutable native fields.
 #[test]
 #[expect(
     unsafe_code,
@@ -1239,8 +1160,6 @@ fn file_object_publication_preserves_flags_and_observations_are_values() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-/// Fails if the owner-bound create-name boundary accepts an inconsistent UTF-16 descriptor.
 #[test]
 fn create_name_borrows_validate_descriptor_length_and_alignment() {
     let mut units = [u16::from(b'a'), u16::from(b'b')];
@@ -1297,9 +1216,6 @@ fn create_name_borrows_validate_descriptor_length_and_alignment() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when a standard oplock FSCTL rejects a live directory stream or selects another FCB.
 #[test]
 #[expect(
     unsafe_code,
@@ -1353,9 +1269,6 @@ fn oplock_control_accepts_the_exact_directory_stream() {
     }
 }
 
-/// # Panics
-///
-/// Panics when FsRtl directory-name storage is recreated or relocated between registrations.
 #[test]
 #[expect(
     unsafe_code,
@@ -1390,9 +1303,6 @@ fn opened_directory_reuses_a_stable_notification_name_descriptor() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn typed_opened_decoders_reject_wrong_node_kind() {
     let volume = NonNull::<VolumeControlBlock>::dangling();
@@ -1415,9 +1325,6 @@ fn typed_opened_decoders_reject_wrong_node_kind() {
     );
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn reparse_point_directory_handle_rejects_directory_operations() {
     let volume = NonNull::<VolumeControlBlock>::dangling();
@@ -1440,9 +1347,6 @@ fn reparse_point_directory_handle_rejects_directory_operations() {
     );
 }
 
-/// # Panics
-///
-/// Panics when cleanup retries repeat cleanup-owned side effects.
 #[test]
 fn handle_lifecycle_makes_completed_cleanup_idempotent() {
     let Some(handle) = directory_handle(OpenedNodeMode::Direct, DataTransferMode::Cached) else {
@@ -1471,9 +1375,6 @@ fn handle_lifecycle_makes_completed_cleanup_idempotent() {
     assert_eq!(handle.admission_state(), HandleAdmissionState::ClosedHandle);
 }
 
-/// # Panics
-///
-/// Panics when a filter-cancelled open cannot select its one atomic release path.
 #[test]
 fn active_cancelled_open_selects_combined_share_and_reference_release() {
     let Some(handle) = directory_handle(OpenedNodeMode::Direct, DataTransferMode::Cached) else {
@@ -1486,9 +1387,6 @@ fn active_cancelled_open_selects_combined_share_and_reference_release() {
     );
 }
 
-/// # Panics
-///
-/// Panics when ordinary close before cleanup is accidentally accepted.
 #[test]
 fn ordinary_close_before_cleanup_has_no_release_plan() {
     assert_eq!(
@@ -1501,9 +1399,6 @@ fn ordinary_close_before_cleanup_has_no_release_plan() {
     );
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn opened_object_preserves_data_transfer_mode() {
     let buffer_alignment =
@@ -1546,9 +1441,6 @@ fn opened_object_preserves_data_transfer_mode() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when synchronous FILE_OBJECT position transitions are inconsistent.
 #[test]
 fn synchronous_opened_object_reads_sets_and_advances_position() {
     let volume = NonNull::<VolumeControlBlock>::dangling();
@@ -1600,9 +1492,6 @@ fn synchronous_opened_object_reads_sets_and_advances_position() {
     assert_eq!(result, Ok(()));
 }
 
-/// # Panics
-///
-/// Panics when the regular-file CCB variant loses its create-time write authority.
 #[test]
 fn regular_file_handle_retains_write_authority() {
     for write_access in [
@@ -1630,9 +1519,6 @@ fn regular_file_handle_retains_write_authority() {
     }
 }
 
-/// # Panics
-///
-/// Panics when asynchronous I/O changes an explicitly set position or paging advances it.
 #[test]
 #[expect(
     unsafe_code,
@@ -1693,9 +1579,6 @@ fn asynchronous_and_paging_io_do_not_advance_position() {
     assert_eq!(position, 9);
 }
 
-/// # Panics
-///
-/// Panics when invalid current positions or lock ranges enter the signed Windows domain.
 #[test]
 fn file_position_and_native_lock_range_reject_signed_overflow() {
     let volume = NonNull::<VolumeControlBlock>::dangling();
@@ -1731,9 +1614,6 @@ fn file_position_and_native_lock_range_reject_signed_overflow() {
     assert!(NativeFileByteRange::new(FileOffset::from_bytes(4096), 512).is_ok());
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn uninitialized_file_object_rejects_existing_contexts() {
     let mut file = file_object_with_contexts(core::ptr::null_mut(), core::ptr::null_mut());
@@ -1767,9 +1647,6 @@ fn uninitialized_file_object_rejects_existing_contexts() {
     );
 }
 
-/// # Panics
-///
-/// Panics when assertions or fixed test fixture assumptions fail.
 #[test]
 fn file_control_block_reference_count_overflow_is_typed() {
     let mut state = FileControlBlockOpenState::new();
@@ -1791,9 +1668,6 @@ fn file_control_block_reference_count_overflow_is_typed() {
     );
 }
 
-/// # Panics
-///
-/// Panics when the last handle can reclaim a still-cached stream or a drained stream leaks.
 #[test]
 fn stream_lifetime_separates_handles_native_residency_and_deferred_leases() {
     let open = StreamLifetimeState::OpenHandles {
@@ -1859,18 +1733,7 @@ fn stream_lifetime_separates_handles_native_residency_and_deferred_leases() {
     }
 }
 
-/// # Errors
-///
-/// Returns a fixture allocation or native stream-header failure.
-/// # Panics
-///
-/// Panics if volume-lock cache preparation omits the stream or publishes completion before the
-/// selected native drain returns successfully.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture construction returns errors while assertions verify the cache-drain contract"
-)]
 fn volume_lock_cache_drain_retains_every_stream_until_worker_completion() -> Result<(), DriverError>
 {
     let volume_stream = crate::kernel::stream::VolumeStream::try_new_volume(
@@ -1920,17 +1783,7 @@ fn volume_lock_cache_drain_retains_every_stream_until_worker_completion() -> Res
     Ok(())
 }
 
-/// # Errors
-///
-/// Returns a fixture allocation or native stream-header error.
-/// # Panics
-///
-/// Panics if paging admission consults a CCB or accepts a non-file stream.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture failures use Result; assertions verify the paging stream boundary"
-)]
 fn paging_stream_admission_uses_shared_fcb_identity_without_a_ccb() -> Result<(), DriverError> {
     let volume_stream = crate::kernel::stream::VolumeStream::try_new_volume(
         crate::kernel::stream::StreamSizes::EMPTY,
@@ -1970,15 +1823,7 @@ fn paging_stream_admission_uses_shared_fcb_identity_without_a_ccb() -> Result<()
     Ok(())
 }
 
-/// # Errors
-/// Returns fixture allocation or stream-lease acquisition failure.
-/// # Panics
-/// Fails if private cache-map teardown accepts another live FILE_OBJECT for the same stream.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture failures return Result while assertions check exact FILE_OBJECT authority"
-)]
 fn private_cache_teardown_requires_the_retained_file_object() -> Result<(), DriverError> {
     let volume_stream = crate::kernel::stream::VolumeStream::try_new_volume(
         crate::kernel::stream::StreamSizes::EMPTY,
@@ -2025,17 +1870,7 @@ fn private_cache_teardown_requires_the_retained_file_object() -> Result<(), Driv
     Ok(())
 }
 
-/// # Errors
-///
-/// Returns a fixture allocation or native stream-header error.
-/// # Panics
-///
-/// Panics if an oplock continuation fails to retain its FCB after the last handle closes.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture failures use Result; assertions verify deferred oplock stream residency"
-)]
 fn oplock_stream_lease_retains_fcb_until_continuation_releases() -> Result<(), DriverError> {
     let volume_stream = crate::kernel::stream::VolumeStream::try_new_volume(
         crate::kernel::stream::StreamSizes::EMPTY,
@@ -2078,17 +1913,7 @@ fn oplock_stream_lease_retains_fcb_until_continuation_releases() -> Result<(), D
     Ok(())
 }
 
-/// # Errors
-///
-/// Returns a fixture allocation, stream-header, or finite lease failure.
-/// # Panics
-///
-/// Panics if FsRtl check completion releases the separate mutation grant barrier.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture failures use Result; assertions verify atomic oplock mutation admission"
-)]
 fn oplock_mutation_pair_blocks_grants_until_mutation_release() -> Result<(), DriverError> {
     let volume_stream = crate::kernel::stream::VolumeStream::try_new_volume(
         crate::kernel::stream::StreamSizes::EMPTY,
@@ -2150,17 +1975,7 @@ fn oplock_mutation_pair_blocks_grants_until_mutation_release() -> Result<(), Dri
     Ok(())
 }
 
-/// # Errors
-///
-/// Returns a fixture allocation, native stream-header, or finite lease failure.
-/// # Panics
-///
-/// Panics if parent reservation depends on FCB residency or retains the wrong resident stream.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture failures use Result; assertions verify node-scoped parent oplock authority"
-)]
 fn parent_oplock_mutation_spans_zero_fcb_residency() -> Result<(), DriverError> {
     let volume_stream = crate::kernel::stream::VolumeStream::try_new_volume(
         crate::kernel::stream::StreamSizes::EMPTY,
@@ -2206,15 +2021,7 @@ fn parent_oplock_mutation_spans_zero_fcb_residency() -> Result<(), DriverError> 
     Ok(())
 }
 
-/// # Errors
-/// Returns ledger or exclusion allocation failure.
-/// # Panics
-/// Fails if a completed break outlives its exclusion or atomic establishment bypasses another owner.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "construction propagates errors; assertions verify grant ownership"
-)]
 fn checked_create_break_retains_its_exact_grant_exclusion() -> Result<(), DriverError> {
     use crate::irp::{CreateSharingCheck, OplockCreatePolicy};
     use crate::request::create::CreateOplockPlan;
@@ -2239,15 +2046,7 @@ fn checked_create_break_retains_its_exact_grant_exclusion() -> Result<(), Driver
     Ok(())
 }
 
-/// # Errors
-/// Returns ledger or exclusion allocation failure.
-/// # Panics
-/// Fails if cancellation or an invalid completion leaves a preflight exclusion active.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "construction propagates errors; assertions verify failure consumption"
-)]
 fn rejected_create_break_releases_preflight_authority() -> Result<(), DriverError> {
     use crate::irp::{CreateSharingCheck, OplockCreatePolicy};
     use crate::request::create::CreateOplockPlan;
@@ -2279,9 +2078,6 @@ fn rejected_create_break_releases_preflight_authority() -> Result<(), DriverErro
     Ok(())
 }
 
-/// # Panics
-///
-/// Panics when the CCB deletion domain can represent unauthorized delete-on-close.
 #[test]
 fn handle_deletion_requires_delete_authority_for_delete_on_close() {
     assert_eq!(
@@ -2315,9 +2111,6 @@ fn handle_deletion_requires_delete_authority_for_delete_on_close() {
     );
 }
 
-/// # Panics
-///
-/// Panics when root or file-id handles acquire namespace deletion authority.
 #[test]
 fn pending_file_deletion_requires_a_namespace_link() {
     assert_eq!(

@@ -1,4 +1,17 @@
 //! Independent ownership, permission and boundary vectors for the shared security contract.
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
+)]
+
 #[cfg(windows)]
 use ext4_core::Ext4Access;
 use ext4_core::{Ext4Gid, Ext4Owner, Ext4Permissions, Ext4Security, Ext4Uid, FilesystemUuid};
@@ -40,14 +53,6 @@ fn alloc_groups() -> Result<Vec<GroupMapping>, Error> {
     }])
 }
 /// Projection is reversible for every mode and component selection, including special bits.
-/// # Errors
-/// Returns a codec failure.
-/// # Panics
-/// Panics if an observable ownership/mode contract is violated.
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "test assertions report contract failures while fixture setup propagates validation errors"
-)]
 #[test]
 #[cfg(windows)]
 fn variable_descriptor_roundtrip() -> Result<(), Error> {
@@ -87,14 +92,6 @@ fn variable_descriptor_roundtrip() -> Result<(), Error> {
 }
 
 /// Maximum-length owner/group SIDs occupy the complete descriptor budget.
-/// # Errors
-/// Returns fixture SID, identity or descriptor construction failure.
-/// # Panics
-/// Panics if a valid maximum-size descriptor cannot be encoded within its declared bound.
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "fixture failures propagate while the observable descriptor bound uses assertions"
-)]
 #[test]
 #[cfg(windows)]
 fn maximum_sid_descriptor_fits_the_reserved_budget() -> Result<(), Error> {
@@ -125,14 +122,6 @@ fn maximum_sid_descriptor_fits_the_reserved_budget() -> Result<(), Error> {
 }
 
 /// Table records retain identity and generation and reject duplicate authority/truncation.
-/// # Errors
-/// Returns a fixture construction failure.
-/// # Panics
-/// Panics if control or identity validation is violated.
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "test assertions report contract failures while fixture setup propagates validation errors"
-)]
 #[test]
 fn bounded_identity_codec() -> Result<(), Error> {
     let snapshot = MappingSnapshot {
@@ -179,14 +168,6 @@ fn bounded_identity_codec() -> Result<(), Error> {
     Ok(())
 }
 /// Creation uses effective UID and primary GID; setgid changes only inherited GID and directory bit.
-/// # Errors
-/// Returns a fixture construction failure.
-/// # Panics
-/// Panics if metadata inheritance differs from the POSIX contract.
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "test assertions report contract failures while fixture setup propagates validation errors"
-)]
 #[test]
 fn creation_metadata() -> Result<(), Error> {
     let creator = Ext4Owner::new(Ext4Uid::from_u32(2000), Ext4Gid::from_u32(200));
@@ -206,8 +187,6 @@ fn creation_metadata() -> Result<(), Error> {
     Ok(())
 }
 /// Incomplete permission bundles are not representable as rwx.
-/// # Panics
-/// Panics if shared rights enter a POSIX bundle or partial bundles are accepted.
 #[test]
 fn specific_right_contract() {
     assert_eq!(BASE_RIGHTS & CONTROLLED_RIGHTS, 0);
@@ -218,14 +197,6 @@ fn specific_right_contract() {
 }
 
 /// Text vectors preserve the on-disk UUID byte order and full SID authority width.
-/// # Errors
-/// Returns codec failure.
-/// # Panics
-/// Panics if the independent text vectors are changed.
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions report contract failures after fallible setup"
-)]
 #[test]
 fn identity_text_vectors() -> Result<(), Error> {
     let uuid = parse_uuid("00112233-4455-6677-8899-aabbccddeeff")?;
@@ -250,14 +221,6 @@ fn identity_text_vectors() -> Result<(), Error> {
     Ok(())
 }
 
-/// # Errors
-/// Returns SID construction failure.
-/// # Panics
-/// Panics if a mapping aliases a synthetic presentation identity.
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify bijection while fallible SID setup propagates"
-)]
 #[test]
 fn synthetic_identity_remains_bijective() -> Result<(), Error> {
     assert_eq!(
@@ -294,15 +257,7 @@ fn synthetic_identity_remains_bijective() -> Result<(), Error> {
     Ok(())
 }
 
-/// # Errors
-/// Returns ACL or descriptor fixture failure.
-/// # Panics
-/// Panics if descriptor roundtrip erases a named entry or a changed ACL is accepted as mode.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions compare the validated ACL with independent descriptor mutations"
-)]
 #[cfg(windows)]
 fn extended_acl_descriptor_preserves_policy() -> Result<(), Error> {
     let acl = ext4_core::PosixAcl::parse(&[
@@ -337,15 +292,7 @@ fn extended_acl_descriptor_preserves_policy() -> Result<(), Error> {
     Ok(())
 }
 
-/// # Errors
-/// Returns ACL construction or identity failure.
-/// # Panics
-/// Panics if the native ACL length budget silently truncates a valid POSIX policy.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions verify the native ACL's independent sixteen-bit size limit"
-)]
 #[cfg(windows)]
 fn descriptor_reports_native_acl_size_exhaustion() -> Result<(), Error> {
     let mut bytes = vec![1, 0, 0, 0, 1, 0, 6, 0];
