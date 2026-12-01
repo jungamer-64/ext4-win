@@ -129,7 +129,7 @@ impl IrpCompletion {
         }
     }
 
-    /// Returns the required security descriptor size with native insufficient-buffer status.
+    /// Returns the required output size with native insufficient-buffer status.
     /// # Errors
     /// Returns an information-field conversion failure before publication.
     pub(crate) fn buffer_too_small(required: usize) -> DriverResult<Self> {

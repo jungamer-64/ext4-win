@@ -71,11 +71,19 @@ pub(crate) fn query(
         Components::new(request.selection.required_information())?,
     )?;
     let required = descriptor.bytes().len();
-    if required > request.output.capacity() {
-        return IrpCompletion::buffer_too_small(required);
+    if let Some(shortfall) = short_output_completion(required, request.output.capacity()) {
+        return shortfall;
     }
     request.output.copy_from_owned(descriptor.bytes())?;
     IrpCompletion::from_usize(required)
+}
+
+/// Selects the size-probe completion for an output that cannot hold the whole descriptor.
+///
+/// Nothing is copied, and the warning status carries the required length. Windows converts this
+/// to `STATUS_BUFFER_TOO_SMALL` for the caller.
+fn short_output_completion(required: usize, capacity: usize) -> Option<DriverResult<IrpCompletion>> {
+    (required > capacity).then(|| IrpCompletion::buffer_overflow(required))
 }
 /// Whether setting a representable descriptor produced metadata requiring commit.
 #[derive(Debug)]
@@ -168,5 +176,27 @@ impl<'a> SetSecurityRequest<'a> {
             descriptor,
             node,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_output_completion;
+    use crate::irp::IrpCompletion;
+
+    /// # Panics
+    ///
+    /// Panics when a short descriptor output is not reported as an overflow with its required size.
+    #[test]
+    fn short_descriptor_output_reports_overflow_with_required_length() {
+        assert_eq!(
+            short_output_completion(32, 31),
+            Some(IrpCompletion::buffer_overflow(32))
+        );
+        assert_eq!(
+            short_output_completion(32, 0),
+            Some(IrpCompletion::buffer_overflow(32))
+        );
+        assert_eq!(short_output_completion(32, 32), None);
     }
 }
