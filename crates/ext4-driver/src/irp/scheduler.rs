@@ -1155,6 +1155,21 @@ mod tests {
         }};
     }
 
+    /// Initializes one scheduler in place and takes ordinary ownership of it.
+    #[expect(
+        unsafe_code,
+        reason = "production initializes the scheduler in place, so the fixture asserts initialization before taking ownership"
+    )]
+    fn initialized_scheduler() -> Scheduler {
+        let mut storage = core::mem::MaybeUninit::uninit();
+        Scheduler::initialize(&mut storage);
+        unsafe {
+            // SAFETY: Initialization completed; moving this pointer-free model gives the fixture
+            // ordinary drop ownership, including any resource sets retained when an assertion fails.
+            storage.assume_init()
+        }
+    }
+
     /// Builds one bounded resource set, returning `None` on fixture allocation failure.
     fn resources(values: &[MutationResource]) -> Option<DriverVec<MutationResource>> {
         let mut resources = DriverVec::new();
@@ -1169,17 +1184,7 @@ mod tests {
     /// Verifies bounded admission and generation-safe slot reuse.
     #[test]
     fn slot_bound_and_generation_reuse_are_exact() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "the host fixture takes ownership of the fully initialized scheduler"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization completed; moving this pointer-free model gives the fixture
-            // ordinary drop ownership, including any resource sets retained when an assertion fails.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
         let mut slots = [None; MAX_OPERATIONS];
         for class in [
             ExecutionClass::Ordinary,
@@ -1232,17 +1237,7 @@ mod tests {
     /// Verifies conflict-aware FIFO intent admission without head-of-line blocking.
     #[test]
     fn conflicting_intents_are_fifo_while_disjoint_intents_progress() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "the host fixture takes ownership of the fully initialized scheduler"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization completed; moving this pointer-free model gives the fixture
-            // ordinary drop ownership, including any resource sets retained when an assertion fails.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
         let first = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         let second = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         let disjoint = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
@@ -1268,16 +1263,7 @@ mod tests {
 
     #[test]
     fn observation_timer_requires_released_mutation_authority() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "the fixture owns the fully initialized pointer-free scheduler"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization filled every field; this fixture now owns all scheduler state.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
         let slot = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         assert!(scheduler.begin_observation_timer(slot));
         assert!(scheduler.enter_retry(slot));
@@ -1308,17 +1294,7 @@ mod tests {
     /// Verifies native suspension lets conflicting paging finish before intent reacquisition.
     #[test]
     fn passive_work_releases_intent_until_conflicting_paging_completes() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "the host fixture takes ownership of the fully initialized scheduler"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization completed; moving this pointer-free model gives the fixture
-            // ordinary drop ownership, including any resource sets retained when an assertion fails.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
         let preparation = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         let paging = require_some!(scheduler.reserve(ExecutionClass::Paging));
         let preparation_resources = require_some!(resources(&[MutationResource::VOLUME_METADATA]));
@@ -1353,17 +1329,7 @@ mod tests {
     /// Verifies serialized commit selection by mutation ticket.
     #[test]
     fn commit_queue_is_serialized_by_ticket() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "the host fixture takes ownership of the fully initialized scheduler"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization completed; moving this pointer-free model gives the fixture
-            // ordinary drop ownership, including any resource sets retained when an assertion fails.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
         let later = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         let earlier = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         assert!(scheduler.request_commit(later, 20));
@@ -1392,16 +1358,7 @@ mod tests {
 
     #[test]
     fn oplock_return_restores_actor_ownership_before_ready_delivery() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "the host fixture takes ownership of the fully initialized scheduler"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization completed and the pointer-free scheduler can be moved.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
         let mut previous = None;
         for cancelled in [false, true] {
             let identity = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
@@ -1433,20 +1390,10 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "the test takes ownership of the in-place-initialized scheduler and constructs an opaque epoch sequence from its documented zero value"
+        reason = "the core crate exposes no epoch constructor, so the test builds an opaque epoch sequence from its documented zero value"
     )]
     fn cancellation_covers_wait_retry_registering_and_lower_phases() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "the host fixture takes ownership of the fully initialized scheduler"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization completed; moving this pointer-free model gives the fixture
-            // ordinary drop ownership, including any resource sets retained when an assertion fails.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
         for (phase, expected) in [
             (Phase::Ready, CancelDisposition::ResumeOperation),
             (Phase::HandleTurn, CancelDisposition::ResumeOperation),
@@ -1520,17 +1467,7 @@ mod tests {
 
     #[test]
     fn oplock_wait_retains_future_cancellation_after_empty_poll() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "the host fixture takes ownership of the fully initialized scheduler"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization completed; moving this pointer-free model gives the fixture
-            // ordinary drop ownership, including any resource sets retained when an assertion fails.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
         let slot = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         assert!(!scheduler.cancellation_is_pending(slot.index(), false));
         assert!(scheduler.set_phase(slot, Phase::Oplock));
@@ -1542,17 +1479,7 @@ mod tests {
 
     #[test]
     fn closing_wait_revokes_cancellation_before_durability_drain() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "the host fixture takes ownership of the fully initialized scheduler"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization completed; moving this pointer-free model gives the fixture
-            // ordinary drop ownership, including any resource sets retained when an assertion fails.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
         let slot = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         assert_eq!(
             scheduler.install(slot, Admission::Device, false),
@@ -1576,17 +1503,7 @@ mod tests {
     /// Verifies pre-commit cancellation resumes without entering lower I/O and leaves no grant.
     #[test]
     fn precommit_cancellation_releases_scheduler_authority() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "the host fixture takes ownership of the fully initialized scheduler"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization completed; moving this pointer-free model gives the fixture
-            // ordinary drop ownership, including any resource sets retained when an assertion fails.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
 
         let intent_waiter = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         let intent_resources = require_some!(resources(&[MutationResource::VOLUME_METADATA]));
@@ -1628,17 +1545,7 @@ mod tests {
     /// Verifies drain cancellation selects interruptible work and preserves terminal work.
     #[test]
     fn drain_rejects_admission_and_selects_interruptible_work() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "the host fixture takes ownership of the fully initialized scheduler"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization completed; moving this pointer-free model gives the fixture
-            // ordinary drop ownership, including any resource sets retained when an assertion fails.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
         let slot = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         let lower = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         assert!(scheduler.set_phase(lower, Phase::Lower));
@@ -1706,17 +1613,7 @@ mod tests {
     /// Verifies per-handle FIFO lanes, terminal barriers, and cleanup cancellation selection.
     #[test]
     fn handle_fifo_barrier_and_ordinary_cancel_mask_are_model_owned() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "the host fixture takes ownership of the fully initialized scheduler"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization completed; moving this pointer-free model gives the fixture
-            // ordinary drop ownership, including any resource sets retained when an assertion fails.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
         let handle = HandleId::from_address(17);
         let other = HandleId::from_address(23);
         let first = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
@@ -1784,16 +1681,7 @@ mod tests {
 
     #[test]
     fn releases_progress_while_an_oplock_wait_holds_the_handle() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "initialization filled every field of the exclusively owned scheduler fixture"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization completed; the fixture takes sole drop ownership.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
         let first_handle = HandleId::from_address(1);
         let oplock_owner = HandleId::from_address(2);
         let rename = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
@@ -1854,16 +1742,7 @@ mod tests {
                 super::CLOSE_HANDLE_BARRIER,
             ),
         ] {
-            let mut storage = core::mem::MaybeUninit::uninit();
-            Scheduler::initialize(&mut storage);
-            #[expect(
-                unsafe_code,
-                reason = "initialization filled every field of the exclusively owned scheduler fixture"
-            )]
-            let mut scheduler = unsafe {
-                // SAFETY: Initialization completed; the fixture takes sole drop ownership.
-                storage.assume_init()
-            };
+            let mut scheduler = initialized_scheduler();
             let handle = HandleId::from_address(1);
             let release = require_some!(scheduler.reserve(ExecutionClass::Release));
             assert_eq!(
@@ -1938,16 +1817,7 @@ mod tests {
 
     #[test]
     fn cancelled_handle_wait_preserves_other_dependencies() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "initialization filled every field of the exclusively owned scheduler fixture"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization completed; the fixture takes sole drop ownership.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
         let admission = Admission::Handle {
             handle: HandleId::from_address(1),
             lane: HandleOperationLane::Ordinary,
@@ -1992,17 +1862,7 @@ mod tests {
     /// Verifies retry events cannot target a recycled slot generation.
     #[test]
     fn retry_generation_and_effect_cancellation_are_stale_safe() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "the host fixture takes ownership of the fully initialized scheduler"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization completed; moving this pointer-free model gives the fixture
-            // ordinary drop ownership, including any resource sets retained when an assertion fails.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
         let first = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         assert!(!scheduler.consume_cancel_before_effect(first.index(), false));
         assert!(scheduler.set_phase(first, Phase::Retry));
@@ -2022,17 +1882,7 @@ mod tests {
     /// Verifies lower completion and cancellation converge in either arrival order.
     #[test]
     fn cancel_and_lower_completion_orders_converge_without_stale_reuse() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "the host fixture takes ownership of the fully initialized scheduler"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization completed; moving this pointer-free model gives the fixture
-            // ordinary drop ownership, including any resource sets retained when an assertion fails.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
         let cancel_first = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         assert!(scheduler.set_phase(cancel_first, Phase::Lower));
         assert_eq!(
@@ -2059,17 +1909,7 @@ mod tests {
     /// Verifies mutation publication consumes exact mutation grants and no device-operation grants.
     #[test]
     fn mutation_publication_consumes_exact_intent_and_commit_authority() {
-        let mut storage = core::mem::MaybeUninit::uninit();
-        Scheduler::initialize(&mut storage);
-        #[expect(
-            unsafe_code,
-            reason = "the host fixture takes ownership of the fully initialized scheduler"
-        )]
-        let mut scheduler = unsafe {
-            // SAFETY: Initialization completed; moving this pointer-free model gives the fixture
-            // ordinary drop ownership, including any resource sets retained when an assertion fails.
-            storage.assume_init()
-        };
+        let mut scheduler = initialized_scheduler();
         let cancelled = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         assert!(scheduler.consume_cancel_before_effect(cancelled.index(), true));
         assert!(scheduler.complete(cancelled));
