@@ -74,11 +74,11 @@ struct ReferencedProcess(NonNull<c_void>);
 // SAFETY: The pointer is used only by thread-independent native accounting and dereference DDIs.
 unsafe impl Send for ReferencedProcess {}
 
-#[expect(
-    unsafe_code,
-    reason = "this unique owner releases the reference returned by native capture"
-)]
 impl Drop for ReferencedProcess {
+    #[expect(
+        unsafe_code,
+        reason = "the captured process reference is released through the native Object Manager dereference"
+    )]
     fn drop(&mut self) {
         unsafe {
             // SAFETY: Capture transferred one live Object Manager reference to this owner.

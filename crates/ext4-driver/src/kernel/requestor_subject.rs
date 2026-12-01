@@ -169,15 +169,15 @@ impl RequestorSubject {
 }
 
 #[cfg(not(test))]
-#[expect(
-    unsafe_code,
-    reason = "the retained original subject and immutable descriptors span the synchronous replacement check"
-)]
 impl RequestorSubject {
     /// Requires deletion authority for the different inode selected for namespace replacement.
     /// Same-inode link operations do not consume this authority.
     /// # Errors
     /// Returns descriptor preparation failure or the captured subject's native denial.
+    #[expect(
+        unsafe_code,
+        reason = "the replacement check passes the retained native subject and raw security descriptors to the native access-check boundary"
+    )]
     pub(crate) fn require_replacement(
         &self,
         target: SecurityDescriptorRef<'_>,
@@ -217,11 +217,11 @@ impl RequestorSubject {
 }
 
 #[cfg(not(test))]
-#[expect(
-    unsafe_code,
-    reason = "the unique native owner transfers cleanup exactly once; its work item pins the device through release"
-)]
 impl Drop for RequestorSubject {
+    #[expect(
+        unsafe_code,
+        reason = "the native subject context is released through the native boundary, which defers token retirement to its work item"
+    )]
     fn drop(&mut self) {
         unsafe {
             // SAFETY: This sole owner consumes its token context. Native code owns PASSIVE_LEVEL retirement.

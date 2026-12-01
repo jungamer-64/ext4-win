@@ -55,15 +55,15 @@ impl CapturedFileReference {
 }
 
 #[cfg(not(test))]
-#[expect(
-    unsafe_code,
-    reason = "this unique value owns exactly the Object Manager reference captured before deferral"
-)]
 impl Drop for CapturedFileReference {
     /// The request completes on the reactor, and user mode may already have closed the handle,
     /// leaving this as the last reference. Deleting the object here would send a synchronous
     /// IRP_MJ_CLOSE to the same volume from the thread that must process it, so the deletion
     /// runs on a system worker.
+    #[expect(
+        unsafe_code,
+        reason = "the captured FILE_OBJECT reference is released through the native Object Manager dereference"
+    )]
     fn drop(&mut self) {
         unsafe {
             // SAFETY: Native capture transferred one successful FILE_OBJECT reference to this value.

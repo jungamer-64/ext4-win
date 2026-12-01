@@ -671,10 +671,6 @@ impl fmt::Debug for OplockEnvelope {
 }
 
 #[cfg(not(test))]
-#[expect(
-    unsafe_code,
-    reason = "the stable envelope is the audited IRP ownership bridge into the FsRtl oplock package"
-)]
 impl OplockEnvelope {
     /// Allocates every continuation value before an oplock break can be initiated.
     /// # Errors
@@ -759,6 +755,10 @@ impl OplockEnvelope {
     }
 
     /// Removes driver cancel authority, transfers the stable allocation, and calls FsRtl once.
+    #[expect(
+        unsafe_code,
+        reason = "submission hands the raw stable envelope to the FsRtl oplock package, which retains it until native return or callback publication"
+    )]
     pub(super) fn submit(mut envelope: Box<Self>) -> OplockSubmission {
         let owned = envelope.owned.take().unwrap_or_else(|| {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
@@ -829,6 +829,10 @@ impl OplockEnvelope {
     ///
     /// `node` must have been removed exactly once from the oplock-completion inbox and retain
     /// complete-allocation provenance established by [`Self::node_ptr`].
+    #[expect(
+        unsafe_code,
+        reason = "the oplock completion inbox is intrusive, so the envelope is recovered from its embedded list node by pointer conversion"
+    )]
     pub(super) unsafe fn from_node(node: NonNull<LIST_ENTRY>) -> NonNull<Self> {
         node.cast()
     }

@@ -306,11 +306,11 @@ unsafe extern "C" fn worker(_device: wdk_sys::PDEVICE_OBJECT, context: *mut c_vo
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "the stream owner drops the inbox only after all cycle references have retired"
-)]
 impl Drop for MdlCompletionQueue {
+    #[expect(
+        unsafe_code,
+        reason = "the preallocated native work item is freed through the I/O Manager once every callback has retired"
+    )]
     fn drop(&mut self) {
         let inbox = self.inbox.get_mut();
         if !inbox.requests.is_empty() || !matches!(inbox.cycle, WorkerCycle::Idle) {

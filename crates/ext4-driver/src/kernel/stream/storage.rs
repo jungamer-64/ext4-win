@@ -417,16 +417,16 @@ impl Drop for StorageSubmissionLease {
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "capabilities borrow pinned volume storage and its native submission resource"
-)]
 impl VolumeStream {
     /// Captures storage authority from a pinned mounted volume. Every copy must be used only
     /// while an actor/dispatch lease retains this native stream, and withdrawn before it drops.
     /// # Safety
     ///
     /// The caller must retain this volume at its current address through every capability use.
+    #[expect(
+        unsafe_code,
+        reason = "storage access borrows the pinned volume's native submission resource, which only the caller can keep live"
+    )]
     pub(crate) unsafe fn storage_access(&self) -> VolumeStorageAccess {
         VolumeStorageAccess {
             state: self.storage.address(),
@@ -440,6 +440,10 @@ impl VolumeStream {
     /// The pinned mounted VCB must outlive the returned preparation and all uses of its header.
     /// # Errors
     /// Returns device removed for lost storage, or device busy for another removal preparation.
+    #[expect(
+        unsafe_code,
+        reason = "query-removal preparation reaches the pinned volume's native admission state, which only the caller's PnP boundary keeps live"
+    )]
     pub(crate) unsafe fn prepare_query_removal(&self) -> DriverResult<QueryRemovalPreparation> {
         let storage = unsafe {
             // SAFETY: The caller retains this pinned volume through the returned preparation.
@@ -458,6 +462,10 @@ impl VolumeStream {
     /// # Safety
     /// The caller must own the mounted device's PnP dispatch boundary and retain this volume
     /// at its current address through every publication under dispatch rundown.
+    #[expect(
+        unsafe_code,
+        reason = "the removal publisher borrows the pinned volume's native admission state for the caller's mounted-device lifetime"
+    )]
     pub(crate) unsafe fn storage_removal_publisher(&self) -> StorageRemovalPublisher {
         let access = unsafe {
             // SAFETY: The caller establishes the enclosing mounted-device lifetime above.
@@ -472,6 +480,10 @@ impl VolumeStream {
     /// The caller must be the mounted actor and retain this volume at its current address.
     /// # Errors
     /// Returns a storage revocation or the failure to commit the verified association.
+    #[expect(
+        unsafe_code,
+        reason = "media replacement takes the native submission resource exclusively inside a critical region on the pinned volume"
+    )]
     pub(crate) unsafe fn with_media_replacement(
         &self,
         publish: impl FnOnce(MediaReplacement<'_>) -> DriverResult<()>,

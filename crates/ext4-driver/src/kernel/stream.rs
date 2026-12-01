@@ -393,18 +393,18 @@ impl core::fmt::Debug for StreamContext {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        unsafe_code,
-        reason = "the audited wrapper is the sole Rust boundary for the opaque native advanced FCB header"
-    )
-)]
 impl StreamContext {
     /// Allocates the opaque native stream with its owner-domain-specific metadata state.
     /// # Errors
     ///
     /// Returns an allocation or invariant error when the native stream cannot be constructed.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the advanced FCB header is allocated and initialized by the native stream boundary, which returns it as an opaque pointer"
+        )
+    )]
     fn try_new(
         kind: StreamOwnerKind,
         #[cfg(not(test))] runtime: *mut c_void,
@@ -501,10 +501,6 @@ impl StreamContext {
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "the node owns the header and runtime allocations across native calls"
-)]
 impl NodeStream {
     /// Observes the archive bit from the sole coherent committed metadata projection.
     #[cfg_attr(
@@ -641,6 +637,10 @@ impl NodeStream {
     /// # Errors
     ///
     /// Returns an invariant error if the native node stream is malformed or already bound.
+    #[expect(
+        unsafe_code,
+        reason = "binding publishes the pinned node owner into the opaque native header, which only the caller's FILE_OBJECT or lease keeps live"
+    )]
     pub(crate) unsafe fn bind_node_owner(
         &self,
         owner: NonNull<crate::state::FileControlBlock>,
@@ -680,6 +680,10 @@ impl NodeStream {
     /// The attached FILE_OBJECT or stream lease must retain the header and FCB.
     /// # Errors
     /// Rejects an unbound header or another native owner kind.
+    #[expect(
+        unsafe_code,
+        reason = "the owner is decoded from an opaque native header pointer that only the caller can attest is live"
+    )]
     pub(crate) unsafe fn decode_owner(
         header: NonNull<c_void>,
     ) -> DriverResult<NonNull<crate::state::FileControlBlock>> {
@@ -691,10 +695,6 @@ impl NodeStream {
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "only the mounted volume owns storage admission and the lower route"
-)]
 impl VolumeStream {
     /// Allocates the direct-volume header and its storage admission.
     /// # Errors
@@ -730,6 +730,10 @@ impl VolumeStream {
     /// # Errors
     ///
     /// Returns an invariant error if the native volume stream is malformed or already bound.
+    #[expect(
+        unsafe_code,
+        reason = "binding publishes the pinned volume owner into the opaque native header, which only the caller's volume FILE_OBJECT keeps live"
+    )]
     pub(crate) unsafe fn bind_volume_owner(
         &self,
         owner: NonNull<crate::state::VolumeControlBlock>,
@@ -771,6 +775,10 @@ impl VolumeStream {
     /// # Errors
     ///
     /// Returns an invariant failure for an unbound or non-volume header.
+    #[expect(
+        unsafe_code,
+        reason = "the control device is decoded from an opaque native header pointer that only the caller can attest is live"
+    )]
     pub(crate) unsafe fn decode_volume_control_device(
         header: NonNull<c_void>,
     ) -> DriverResult<crate::state::KernelDevice> {
@@ -802,6 +810,10 @@ impl VolumeStream {
     /// A live FILE_OBJECT or volume lease must retain the header and VCB.
     /// # Errors
     /// Rejects an unbound header or another native owner kind.
+    #[expect(
+        unsafe_code,
+        reason = "the owner is decoded from an opaque native header pointer that only the caller can attest is live"
+    )]
     pub(crate) unsafe fn decode_owner(
         header: NonNull<c_void>,
     ) -> DriverResult<NonNull<crate::state::VolumeControlBlock>> {
@@ -813,15 +825,18 @@ impl VolumeStream {
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "common operations require the retained advanced stream header"
-)]
 impl StreamContext {
     /// Admits a short actor control call while preserving its input on resource contention.
     /// Native callbacks may reacquire this same-thread exclusive resource recursively.
     /// # Errors
     /// Returns the unconsumed input when native resource admission is busy.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the control resource is the native ERESOURCE in the retained stream header, acquired through the native boundary"
+        )
+    )]
     pub(crate) fn with_control_resource<T, R>(
         &self,
         input: T,
@@ -848,6 +863,10 @@ impl StreamContext {
     /// `irp` must identify the active `IRP_MJ_FILE_SYSTEM_CONTROL` request whose FILE_OBJECT owns
     /// this stream. The caller transfers terminal completion authority to FsRtl exactly once.
     #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "oplock FSCTLs consume the raw IRP through FsRtl oplock processing on the stream's native oplock"
+    )]
     pub(crate) unsafe fn process_oplock_fsctrl(
         &self,
         irp: NonNull<wdk_sys::IRP>,
@@ -893,6 +912,10 @@ impl StreamContext {
     /// nonpaged address until either this call returns a non-pending status or the registered
     /// wait-completion callback publishes it exactly once.
     #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "oplock checks pass the raw IRP and stable continuation to FsRtl, which may retain them until callback"
+    )]
     pub(crate) unsafe fn check_oplock(
         &self,
         irp: NonNull<wdk_sys::IRP>,
@@ -918,6 +941,10 @@ impl StreamContext {
     /// # Safety
     /// The passive worker must retain the live cleanup IRP and FILE_OBJECT until synchronous return.
     #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "cleanup releases the handle's oplock state through FsRtl with the raw cleanup IRP"
+    )]
     pub(crate) unsafe fn cleanup_oplock(&self, irp: NonNull<wdk_sys::IRP>, flags: u32) -> NTSTATUS {
         unsafe {
             // SAFETY: The caller owns the cleanup IRP and stream; native SEH contains synchronous FsRtl faults.
@@ -953,6 +980,10 @@ impl StreamContext {
     /// must transfer terminal completion authority exactly once. `completion` must be the
     /// worker reserved for that same IRP before any lock effect or conflict wait begins.
     #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "lock requests transfer the raw IRP to FsRtl's file-lock package, which completes it through the registered routine"
+    )]
     pub(crate) unsafe fn process_file_lock(
         &self,
         irp: NonNull<wdk_sys::IRP>,
@@ -975,6 +1006,13 @@ impl StreamContext {
     /// Returns an invariant error if the native stream, FILE_OBJECT, or requestor identity is
     /// malformed. No remaining byte locks already satisfies cleanup, including a handle that
     /// never acquired a lock or whose locks were explicitly released before cleanup.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "cleanup releases every byte-range lock through FsRtl with the raw FILE_OBJECT and requestor process"
+        )
+    )]
     pub(crate) fn unlock_all(
         &self,
         file_object: NonNull<wdk_sys::FILE_OBJECT>,
@@ -1014,6 +1052,10 @@ impl StreamContext {
     /// # Errors
     ///
     /// Returns an invariant error if the native stream no longer has a valid section identity.
+    #[expect(
+        unsafe_code,
+        reason = "the section-object pointers live in the opaque native header and are reached through the stream boundary"
+    )]
     pub(crate) fn section_objects(
         &self,
     ) -> DriverResult<NonNull<wdk_sys::SECTION_OBJECT_POINTERS>> {
@@ -1027,6 +1069,13 @@ impl StreamContext {
     /// # Errors
     ///
     /// Returns an invariant error when the native stream header is malformed.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the Cache Manager size tuple is read from the opaque native header through the stream boundary"
+        )
+    )]
     pub(crate) fn sizes(&self) -> DriverResult<StreamSizes> {
         #[cfg(not(test))]
         {
@@ -1054,13 +1103,6 @@ impl StreamContext {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        unsafe_code,
-        reason = "node publication and cache transfer own their retained stream and system buffers"
-    )
-)]
 impl NodeStream {
     /// Commits one epoch-tagged node projection and reports Cache Manager separately.
     ///
@@ -1073,6 +1115,13 @@ impl NodeStream {
     ///
     /// Returns an invariant error only when no native header commit occurred, such as a malformed
     /// stream, a non-monotonic epoch or an uncovered change of the native cache dimensions.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "metadata publication writes sizes into the native header and notifies the Cache Manager through the SEH-protected boundary"
+        )
+    )]
     pub(crate) fn publish_node_metadata(
         &self,
         sizes: StreamSizes,
@@ -1139,6 +1188,13 @@ impl NodeStream {
     /// # Errors
     ///
     /// Returns an invariant error when this is not a live node stream.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the fast-query fallback flag is published into the opaque native header through the stream boundary"
+        )
+    )]
     pub(crate) fn set_namespace_query_fallback(&self, pending: bool) -> DriverResult<()> {
         #[cfg(not(test))]
         {
@@ -1160,6 +1216,13 @@ impl NodeStream {
     /// # Errors
     ///
     /// Returns the exact Cache Manager status or an input representation failure.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "cached reads copy through the Cache Manager into the raw requestor mapping inside the SEH-protected boundary"
+        )
+    )]
     pub(crate) fn cached_read(
         &self,
         _offset: i64,
@@ -1219,6 +1282,13 @@ impl NodeStream {
     /// # Errors
     ///
     /// Returns the exact Cache Manager status or an input representation failure.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "cached writes check Cache Manager admission and copy from the raw requestor mapping inside the SEH-protected boundary"
+        )
+    )]
     pub(crate) fn cached_write(
         &self,
         _offset: i64,
@@ -1295,6 +1365,13 @@ impl NodeStream {
     /// # Errors
     /// Returns the exact native initialization or admission failure.
     #[cfg(not(test))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "cache initialization calls the Cache Manager with the raw FILE_OBJECT and native section pointers"
+        )
+    )]
     fn initialize_cache(&self, file: NonNull<wdk_sys::FILE_OBJECT>) -> DriverResult<()> {
         let mut verify_before_entry = 0;
         let status = unsafe {
@@ -1314,6 +1391,13 @@ impl NodeStream {
     /// Returns the exact native status; writes extending the committed EOF are rejected.
     /// On success the IRP carries the Cache Manager-owned output chain. Failure releases
     /// any partially acquired chain before returning.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "MDL transfers obtain and release Cache Manager page chains for the raw IRP through the SEH-protected boundary"
+        )
+    )]
     pub(crate) fn cached_mdl(
         &self,
         _transfer: crate::irp::CacheMdlTransfer<'_>,
@@ -1418,6 +1502,13 @@ impl NodeStream {
     /// Returns a pre-transfer media-verification requirement, removal, terminal filesystem close,
     /// or a missing bound volume invariant. Cache-map and MDL-completion preparation may exist.
     #[cfg(not(test))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "ordinary I/O admission observes the native volume admission state and section metadata through raw stream pointers"
+        )
+    )]
     fn ensure_ordinary_io(&self, write: bool) -> DriverResult<()> {
         self.ensure_storage()?;
         let address = unsafe {
@@ -1482,6 +1573,13 @@ impl NodeStream {
     /// Claims one section preparation and releases it on any failed attempt, before scan waiting.
     /// # Errors
     /// Returns execution-context, resource admission, storage, mapped-view or Cc/MM failures.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "section preparation reads the IRQL, acquires native resources and purges Cache Manager sections through the SEH-protected boundary"
+        )
+    )]
     fn prepare_section_attempt(
         &self,
         operation: SectionMutationOperation,
@@ -1598,15 +1696,18 @@ impl NodeStream {
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "native stream resources stay live through synchronous common operations"
-)]
 impl StreamContext {
     /// Flushes all dirty cached pages for this stream and observes the Cache Manager result.
     /// # Errors
     ///
     /// Returns the exact Cache Manager flush status.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "flushing calls the Cache Manager on the stream's native section-object pointers"
+        )
+    )]
     pub(crate) fn flush_cache(&self) -> DriverResult<()> {
         #[cfg(not(test))]
         {
@@ -1637,6 +1738,13 @@ impl StreamContext {
     /// Releases every native resource before a mapped-section conflict may wait for scan release.
     /// # Errors
     /// Returns the exact native writeback or purge status.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "closing writeback calls the Cache Manager on the stream's native section-object pointers"
+        )
+    )]
     fn close_cache_attempt(&self) -> DriverResult<()> {
         #[cfg(not(test))]
         {
@@ -1668,6 +1776,13 @@ impl StreamContext {
     /// Performs one coherency attempt, releasing every native resource before returning.
     /// # Errors
     /// Returns the exact Cc/MM failure or the internal plan-revalidation status.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the coherency flush and purge call the Cache Manager on the stream's native section-object pointers"
+        )
+    )]
     fn coherency_attempt(&self) -> DriverResult<()> {
         #[cfg(not(test))]
         {
@@ -1699,6 +1814,13 @@ impl StreamContext {
     /// Drains one retained native section set without retaining resources after failure.
     /// # Errors
     /// Returns the exact native flush or mapping conflict.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "volume-lock draining calls the Cache Manager on the stream's native section-object pointers"
+        )
+    )]
     fn drain_cache_attempt(&self) -> DriverResult<()> {
         #[cfg(not(test))]
         {
@@ -1718,6 +1840,10 @@ impl StreamContext {
     /// # Errors
     /// Returns an invariant violation for a malformed stream.
     #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "MainResource is a native ERESOURCE inside the opaque header, borrowed for the stream's lifetime through its raw pointer"
+    )]
     fn main_resource(&self) -> DriverResult<ResourceRef<'_>> {
         let pointer = unsafe {
             // SAFETY: The owning stream borrow retains native resource storage.
@@ -1733,6 +1859,10 @@ impl StreamContext {
     /// # Errors
     /// Returns an invariant violation for a malformed stream.
     #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "PagingIoResource is a native ERESOURCE inside the opaque header, borrowed for the stream's lifetime through its raw pointer"
+    )]
     fn paging_resource(&self) -> DriverResult<ResourceRef<'_>> {
         let pointer = unsafe {
             // SAFETY: This stream borrow retains the native paging resource.
@@ -1748,6 +1878,10 @@ impl StreamContext {
     /// # Errors
     /// Returns removal or a missing bound volume invariant.
     #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "storage admission is observed through the bound volume's raw admission allocation"
+    )]
     fn ensure_storage(&self) -> DriverResult<()> {
         let state = NonNull::new(unsafe {
             // SAFETY: Bound node/volume lifetime retains the sole volume admission allocation.
@@ -1765,6 +1899,10 @@ impl StreamContext {
 
     /// Copies native residency observations only while MainResource is retained.
     #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "section residency is queried from the Memory Manager on native section pointers through the SEH-protected boundary"
+    )]
     fn section_residency(&self) -> u32 {
         unsafe {
             // SAFETY: Preparation holds MainResource and retains all native section storage.
@@ -1776,6 +1914,10 @@ impl StreamContext {
     /// # Errors
     /// Returns the native exception status before the operation is sealed.
     #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "image-section flushing calls the Memory Manager on native section pointers through the SEH-protected boundary"
+    )]
     fn flush_image(&self, operation: wdk_sys::MMFLUSH_TYPE) -> DriverResult<bool> {
         let mut flushed = 0;
         let status = unsafe {
@@ -1790,6 +1932,10 @@ impl StreamContext {
     /// # Errors
     /// Returns the selected mapped-page conflict or the native failure status.
     #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "section purging calls the Cache Manager on native section pointers through the SEH-protected boundary"
+    )]
     fn purge_preparing_sections(&self, conflict: DriverError) -> DriverResult<()> {
         if self.section_residency() & 3 == 0 {
             return Ok(());
@@ -1809,6 +1955,13 @@ impl StreamContext {
     /// # Errors
     ///
     /// Returns the exact Cache Manager exception status.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "cache-map teardown calls the Cache Manager with the raw FILE_OBJECT and native section pointers"
+        )
+    )]
     pub(crate) fn uninitialize_cache_map(
         &self,
         _file_object: crate::irp::ActiveFileObject<'_>,
@@ -1833,6 +1986,10 @@ impl StreamContext {
     /// # Errors
     ///
     /// Returns an invariant error if the native stream header is malformed.
+    #[expect(
+        unsafe_code,
+        reason = "native residency is observed from section-object pointers in the opaque header or test allocation"
+    )]
     pub(crate) fn may_have_native_residency(&self) -> DriverResult<bool> {
         #[cfg(not(test))]
         {
@@ -1868,6 +2025,10 @@ impl StreamContext {
     ///
     /// `header` must come from a live `StreamContext`. Its owner or FILE_OBJECT/stream lease must
     /// retain the allocation for this call and for every use of the returned pointer.
+    #[expect(
+        unsafe_code,
+        reason = "section objects are decoded from an opaque native header pointer that only the caller can attest is live"
+    )]
     pub(crate) unsafe fn decode_section_objects(
         header: NonNull<c_void>,
     ) -> DriverResult<NonNull<wdk_sys::SECTION_OBJECT_POINTERS>> {
@@ -1901,6 +2062,10 @@ impl StreamContext {
     ///
     /// `header` must come from a live `StreamContext`. The corresponding FILE_OBJECT/stream
     /// lease must retain both that context and its bound owner while the returned pointer is used.
+    #[expect(
+        unsafe_code,
+        reason = "the owner is decoded from an opaque native header pointer that only the caller can attest is live"
+    )]
     unsafe fn decode_owner(
         header: NonNull<c_void>,
         expected_kind: StreamOwnerKind,
@@ -1977,11 +2142,11 @@ unsafe impl Send for StreamContext {}
 unsafe impl Sync for StreamContext {}
 
 #[cfg(not(test))]
-#[expect(
-    unsafe_code,
-    reason = "unique ownership permits terminal native stream destruction after all leases drain"
-)]
 impl Drop for StreamContext {
+    #[expect(
+        unsafe_code,
+        reason = "the native stream header and its resources are destroyed through the stream boundary after every lease drains"
+    )]
     fn drop(&mut self) {
         if !self.sections.get().idle() {
             KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();

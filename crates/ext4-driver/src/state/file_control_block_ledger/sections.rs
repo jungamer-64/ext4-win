@@ -22,16 +22,16 @@ struct StreamPublicationLease {
     retained: DeferredStreamLease,
 }
 
-#[expect(
-    unsafe_code,
-    reason = "the explicit lease retains the exact FCB pointer while publishing outside the ledger"
-)]
 impl StreamPublicationLease {
     /// Publishes one complete epoch-tagged stream projection through the native Cc/MM boundary.
     /// # Errors
     ///
     /// Returns a pre-commit native-header failure separately from a committed native-header
     /// publication whose Cache Manager projection failed.
+    #[expect(
+        unsafe_code,
+        reason = "section publication reaches the native stream through the raw FCB pointer that the lease keeps live"
+    )]
     fn publish(
         &self,
         metadata: NodeStreamMetadata,

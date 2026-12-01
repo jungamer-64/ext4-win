@@ -724,14 +724,14 @@ impl fmt::Debug for PassiveWorkEnvelope {
 }
 
 #[cfg(not(test))]
-#[expect(
-    unsafe_code,
-    reason = "this boundary owns native worker allocation, queueing and intrusive lifetime transfer"
-)]
 impl PassiveWorkEnvelope {
     /// Allocates storage before publication while the supplied lease pins its destination.
     /// # Errors
     /// Returns allocation failure before any callback or native effect has been submitted.
+    #[expect(
+        unsafe_code,
+        reason = "the work envelope binds a native IO_WORKITEM allocated for the raw device the caller retains"
+    )]
     fn allocate(
         device: KernelDevice,
         lease: CompletionRundownLease,
@@ -811,6 +811,10 @@ impl PassiveWorkEnvelope {
     }
 
     /// Native queue publication is infallible once storage and lifetime ownership exist.
+    #[expect(
+        unsafe_code,
+        reason = "queueing transfers the raw envelope to a native work item whose callback reclaims it"
+    )]
     pub(super) fn queue(envelope: Box<Self>) {
         let (PassiveLifetime::Reserve(work_item, _) | PassiveLifetime::Request(work_item, _)) =
             &envelope.lifetime
@@ -857,6 +861,10 @@ impl PassiveWorkEnvelope {
     }
 
     /// Transfers the verification job to its own thread, or publishes a zero-effect failure.
+    #[expect(
+        unsafe_code,
+        reason = "verification starts a native system thread that takes ownership of the raw boxed envelope"
+    )]
     pub(super) fn start_verification(envelope: Box<Self>) {
         let device = envelope.device;
         let address = Box::into_raw(envelope);
@@ -888,6 +896,10 @@ impl PassiveWorkEnvelope {
     /// # Safety
     /// The node must have been removed exactly once from this reactor's native-work inbox and
     /// retain complete-allocation provenance established by [`Self::node_ptr`].
+    #[expect(
+        unsafe_code,
+        reason = "the passive completion inbox is intrusive, so the envelope is recovered from its embedded list node by pointer conversion"
+    )]
     pub(super) unsafe fn from_node(node: NonNull<LIST_ENTRY>) -> NonNull<Self> {
         node.cast()
     }

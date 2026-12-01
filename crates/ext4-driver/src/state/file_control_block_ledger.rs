@@ -145,11 +145,11 @@ impl OplockStreamLease {
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "the mounted operation keeps the exact ledger alive through node reservation release"
-)]
 impl Drop for OplockMutationLease {
+    #[expect(
+        unsafe_code,
+        reason = "the node reservation is released in the ledger reached through the raw owner pointer the mounted operation keeps live"
+    )]
     fn drop(&mut self) {
         let owner = unsafe {
             // SAFETY: The mounted operation retains the VCB and its ledger through lease release.
@@ -334,11 +334,11 @@ struct ClusterMoveLease {
     fcb: NonNull<FileControlBlock>,
 }
 
-#[expect(
-    unsafe_code,
-    reason = "the enclosing deferred stream retention keeps the ledger and exact FCB alive"
-)]
 impl Drop for ClusterMoveLease {
+    #[expect(
+        unsafe_code,
+        reason = "the cluster-move permit is returned to UnsafeCell FCB state through the raw FCB pointer under the ledger's executive resource"
+    )]
     fn drop(&mut self) {
         let owner = unsafe {
             // SAFETY: The enclosing stream lease drops after this admission permit.
@@ -451,11 +451,11 @@ impl PreparedStreamVerity {
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "the lease releases the exact ledger/Fcb identity retained at acquisition"
-)]
 impl Drop for DeferredStreamLease {
+    #[expect(
+        unsafe_code,
+        reason = "the deferred lease releases its FCB entry in the ledger reached through the raw owner pointer"
+    )]
     fn drop(&mut self) {
         let owner = unsafe {
             // SAFETY: An FCB cannot outlive its VCB-owned ledger; this lease retains an FCB entry.
@@ -496,12 +496,12 @@ impl PagingStreamLease {
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "the deferred ledger lease retains the exact FCB pointer for every worker call"
-)]
 impl StreamCacheLease {
     /// Returns the retained stream after the ledger has released its lifetime resource.
+    #[expect(
+        unsafe_code,
+        reason = "the worker reaches the native stream through the raw FCB pointer that the retained table entry keeps live"
+    )]
     fn stream(&self) -> &FileControlBlock {
         unsafe {
             // SAFETY: `retained` keeps this exact table entry alive through the worker call.
