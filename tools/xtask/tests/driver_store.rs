@@ -1,4 +1,6 @@
 //! Exercises the actual read-only SetupAPI worker process without installing a driver.
+
+#![cfg(windows)]
 #![expect(
     clippy::missing_errors_doc,
     reason = "test functions return `Result` only so the harness reports propagated fixture failures; no caller branches on them"
@@ -12,11 +14,9 @@
     reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
 )]
 
-#[cfg(windows)]
 use std::{io, process::Command};
 
 /// Worker failures carry native diagnostics rather than a successful path observation.
-#[cfg(windows)]
 #[test]
 fn driver_store_worker_rejects_unresolved_identity() -> io::Result<()> {
     for (oem, diagnostic) in [
