@@ -7,7 +7,7 @@ use super::{
 use core::ptr;
 use std::{io, path::Path, sync::mpsc, thread};
 use windows_sys::Win32::{
-    Foundation::{ERROR_ACCESS_DENIED, ERROR_IO_PENDING, WAIT_TIMEOUT},
+    Foundation::{ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, WAIT_TIMEOUT},
     Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES},
     System::{
         IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED},
@@ -180,9 +180,9 @@ fn rename_after_batch_break(
     thread::scope(|scope| {
         let (granted_sender, granted) = mpsc::channel();
         let holder = scope.spawn(move || hold_batch_oplock(held, &granted_sender));
+        // A holder that fails before its grant drops the sender; its own error is joined below.
         let rename_result = match granted.recv() {
-            Ok(Ok(())) => rename(),
-            Ok(Err(error)) => Err(error),
+            Ok(()) => rename(),
             Err(_) => Err(io::Error::other(
                 "oplock holder exited before reporting a grant",
             )),
@@ -205,19 +205,12 @@ fn rename_after_batch_break(
 }
 
 /// Opens `path`, requests a batch oplock, reports the grant, and closes after the break.
+///
+/// Only a granted oplock is reported through `granted`; any earlier failure is returned.
 /// # Errors
 /// Returns open, oplock request, wait or close failure.
-fn hold_batch_oplock(
-    path: &Path,
-    granted: &mpsc::Sender<io::Result<()>>,
-) -> io::Result<HolderRelease> {
-    let file = match FileHandle::open(path, OPLOCK_HOLDER_ACCESS, FILE_FLAG_OVERLAPPED) {
-        Ok(file) => file,
-        Err(error) => {
-            let _ = granted.send(Err(io::Error::new(error.kind(), error.to_string())));
-            return Err(error);
-        }
-    };
+fn hold_batch_oplock(path: &Path, granted: &mpsc::Sender<()>) -> io::Result<HolderRelease> {
+    let file = FileHandle::open(path, OPLOCK_HOLDER_ACCESS, FILE_FLAG_OVERLAPPED)?;
     let result = (|| {
         let raw = file.raw()?;
         let mut overlapped: OVERLAPPED = unsafe {
@@ -242,15 +235,13 @@ fn hold_batch_oplock(
         let pending = requested == 0
             && io::Error::last_os_error().raw_os_error() == i32::try_from(ERROR_IO_PENDING).ok();
         if !pending {
-            let error = if requested == 0 {
+            return Err(if requested == 0 {
                 io::Error::last_os_error()
             } else {
                 io::Error::other("batch oplock request completed without a grant")
-            };
-            let _ = granted.send(Err(io::Error::new(error.kind(), error.to_string())));
-            return Err(error);
+            });
         }
-        if granted.send(Ok(())).is_err() {
+        if granted.send(()).is_err() {
             return Err(io::Error::other(
                 "rename side abandoned the oplock scenario",
             ));
@@ -270,11 +261,20 @@ fn hold_batch_oplock(
             // SAFETY: The cancelled request's overlapped record is drained before this frame ends.
             CancelIoEx(raw, &overlapped);
         }
-        let _ = unsafe {
+        let drained = unsafe {
             // SAFETY: Waits for the cancelled request to release the overlapped record.
             GetOverlappedResult(raw, &overlapped, &mut returned, 1)
         };
-        Ok(HolderRelease::TimedOut)
+        if drained != 0 {
+            // The break arrived between the timeout and the cancellation.
+            return Ok(HolderRelease::Broken);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == i32::try_from(ERROR_OPERATION_ABORTED).ok() {
+            Ok(HolderRelease::TimedOut)
+        } else {
+            Err(error)
+        }
     })();
     completed(result, file.close())
 }
