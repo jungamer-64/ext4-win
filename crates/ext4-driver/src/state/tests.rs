@@ -1754,8 +1754,8 @@ fn volume_lock_cache_drain_retains_every_stream_until_worker_completion() -> Res
     )?;
     let fcb_pointer = NonNull::from(fcb.as_ref().get_ref());
     ledger
+        .tables_mut()
         .table
-        .get_mut()
         .try_push_owned(fcb)
         .map_err(|failure| failure.into_parts().0)?;
 
@@ -1805,8 +1805,8 @@ fn paging_stream_admission_uses_shared_fcb_identity_without_a_ccb() -> Result<()
     let fcb_pointer = NonNull::from(fcb.as_ref().get_ref());
     let header = fcb.stream_header().as_ptr();
     ledger
+        .tables_mut()
         .table
-        .get_mut()
         .try_push_owned(fcb)
         .map_err(|failure| failure.into_parts().0)?;
     let mut file_object = file_object_with_contexts(header, core::ptr::null_mut());
@@ -1845,8 +1845,8 @@ fn private_cache_teardown_requires_the_retained_file_object() -> Result<(), Driv
     let header = fcb.stream_header().as_ptr();
     let sections = fcb.stream_section_objects()?.as_ptr();
     ledger
+        .tables_mut()
         .table
-        .get_mut()
         .try_push_owned(fcb)
         .map_err(|failure| failure.into_parts().0)?;
     let mut retained = file_object_with_contexts(header, core::ptr::null_mut());
@@ -1892,12 +1892,12 @@ fn oplock_stream_lease_retains_fcb_until_continuation_releases() -> Result<(), D
     let fcb_pointer = NonNull::from(fcb.as_ref().get_ref());
     let header = fcb.stream_header().as_ptr();
     ledger
+        .tables_mut()
         .table
-        .get_mut()
         .try_push_owned(fcb)
         .map_err(|failure| failure.into_parts().0)?;
     let mut file_object = file_object_with_contexts(header, core::ptr::null_mut());
-    let Some(retained_fcb) = ledger.table.get_mut().iter().next() else {
+    let Some(retained_fcb) = ledger.tables_mut().table.iter().next() else {
         return Err(DriverError::InternalInvariantViolation);
     };
     file_object.SectionObjectPointer = retained_fcb.stream_section_objects()?.as_ptr();
@@ -1935,12 +1935,12 @@ fn oplock_mutation_pair_blocks_grants_until_mutation_release() -> Result<(), Dri
     let fcb_pointer = NonNull::from(fcb.as_ref().get_ref());
     let header = fcb.stream_header().as_ptr();
     ledger
+        .tables_mut()
         .table
-        .get_mut()
         .try_push_owned(fcb)
         .map_err(|failure| failure.into_parts().0)?;
     let mut file_object = file_object_with_contexts(header, core::ptr::null_mut());
-    let Some(retained_fcb) = ledger.table.get_mut().iter().next() else {
+    let Some(retained_fcb) = ledger.tables_mut().table.iter().next() else {
         return Err(DriverError::InternalInvariantViolation);
     };
     file_object.SectionObjectPointer = retained_fcb.stream_section_objects()?.as_ptr();
@@ -1952,7 +1952,7 @@ fn oplock_mutation_pair_blocks_grants_until_mutation_release() -> Result<(), Dri
     drop(check);
     assert!(!ledger.oplock_grant_available(fcb_pointer));
     ledger.close(fcb_pointer);
-    assert!(ledger.table.get_mut().is_empty());
+    assert!(ledger.tables_mut().table.is_empty());
     assert!(!ledger.is_empty());
 
     let reopened = ledger.staged_file_control_block(
@@ -1963,8 +1963,8 @@ fn oplock_mutation_pair_blocks_grants_until_mutation_release() -> Result<(), Dri
     )?;
     let reopened_pointer = NonNull::from(reopened.as_ref().get_ref());
     ledger
+        .tables_mut()
         .table
-        .get_mut()
         .try_push_owned(reopened)
         .map_err(|failure| failure.into_parts().0)?;
     assert!(!ledger.oplock_grant_available(reopened_pointer));
@@ -1999,8 +1999,8 @@ fn parent_oplock_mutation_spans_zero_fcb_residency() -> Result<(), DriverError> 
     )?;
     let fcb_pointer = NonNull::from(fcb.as_ref().get_ref());
     ledger
+        .tables_mut()
         .table
-        .get_mut()
         .try_push_owned(fcb)
         .map_err(|failure| failure.into_parts().0)?;
     assert!(!ledger.oplock_grant_available(fcb_pointer));

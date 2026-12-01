@@ -1,7 +1,12 @@
 //! Stable-address executive resource for the stream ledger.
 
 use crate::kernel::status::DriverResult;
-use core::{fmt, marker::PhantomData};
+use core::{
+    cell::UnsafeCell,
+    fmt,
+    marker::PhantomData,
+    ops::{Deref, DerefMut},
+};
 #[cfg(test)]
 use std::sync::{Mutex, MutexGuard};
 #[cfg(not(test))]
@@ -10,40 +15,48 @@ use {
         kernel::{fatal::KernelWideInconsistency, ffi, status::DriverError},
         memory,
     },
-    core::{cell::UnsafeCell, mem::MaybeUninit},
+    core::mem::MaybeUninit,
     wdk_sys::STATUS_SUCCESS,
 };
 
-/// WDK executive resource whose allocation remains shared with the native resource registry.
-pub(super) struct FileControlBlockLedgerLock {
+/// WDK executive resource that owns the ledger state it serializes.
+///
+/// The state is reachable only through a guard, so holding the resource is the only way to borrow
+/// it. The executive resource itself permits recursive exclusive acquisition, but a nested guard
+/// on the same thread would alias the exclusive state borrow; the ledger therefore never
+/// reacquires while a guard is live, and the host backend's non-reentrant mutex turns any such
+/// nesting into a test deadlock.
+pub(super) struct FileControlBlockLedgerLock<T> {
     /// Native registration starts after Box ownership ends and retires before allocation release.
     #[cfg(not(test))]
     native: memory::NativeAllocation<UnsafeCell<MaybeUninit<wdk_sys::ERESOURCE>>>,
     /// Host mutex with the same exclusive RAII ownership model as the native resource.
     #[cfg(test)]
     native: Mutex<()>,
+    /// State borrowed only through a guard of this resource.
+    state: UnsafeCell<T>,
 }
 
 #[expect(
     unsafe_code,
-    reason = "the executive resource is shared through a raw address and serialized by native resource routines rather than a Rust lock"
+    reason = "the owned state is shared through an UnsafeCell that the executive resource serializes instead of a Rust lock"
 )]
 // SAFETY: Production access uses executive-resource routines against initialized storage whose
 // owner moves without invalidating native pointers. The host backend is a `Mutex`. Both provide
-// exclusive guard ownership.
-unsafe impl Sync for FileControlBlockLedgerLock {}
+// exclusive guard ownership, and the state is reachable only through such a guard, so sharing the
+// lock moves at most one exclusive borrow of `T` between threads.
+unsafe impl<T: Send> Sync for FileControlBlockLedgerLock<T> {}
 
-impl fmt::Debug for FileControlBlockLedgerLock {
+impl<T> fmt::Debug for FileControlBlockLedgerLock<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("FileControlBlockLedgerLock(..)")
     }
 }
 
-/// Exclusive requester-thread ownership of the FCB ledger resource.
-pub(super) struct FileControlBlockLedgerGuard<'a> {
-    /// Native resource released on the same thread when this guard drops.
-    #[cfg(not(test))]
-    lock: &'a FileControlBlockLedgerLock,
+/// Exclusive requester-thread ownership of the FCB ledger resource and its state.
+pub(super) struct FileControlBlockLedgerGuard<'a, T> {
+    /// Resource released on the same thread when this guard drops, and the state it owns.
+    lock: &'a FileControlBlockLedgerLock<T>,
     /// Host guard used only where WDK executive-resource routines are unavailable.
     #[cfg(test)]
     _native: MutexGuard<'a, ()>,
@@ -51,8 +64,8 @@ pub(super) struct FileControlBlockLedgerGuard<'a> {
     _not_send: PhantomData<*mut ()>,
 }
 
-impl FileControlBlockLedgerLock {
-    /// Allocates and initializes an executive resource at its permanent address.
+impl<T> FileControlBlockLedgerLock<T> {
+    /// Allocates and initializes an executive resource at its permanent address that owns `state`.
     /// # Errors
     ///
     /// Returns an error when stable resource storage cannot be allocated or initialized.
@@ -63,7 +76,7 @@ impl FileControlBlockLedgerLock {
             reason = "the ERESOURCE must be initialized in place in nonpaged storage whose address the executive retains"
         )
     )]
-    pub(super) fn try_new() -> DriverResult<Self> {
+    pub(super) fn try_new(state: T) -> DriverResult<Self> {
         #[cfg(not(test))]
         {
             let native = memory::NativeAllocation::from_box(memory::boxed_try_with(|| {
@@ -78,12 +91,16 @@ impl FileControlBlockLedgerLock {
             if status < STATUS_SUCCESS {
                 return Err(DriverError::InsufficientResources);
             }
-            Ok(Self { native })
+            Ok(Self {
+                native,
+                state: UnsafeCell::new(state),
+            })
         }
         #[cfg(test)]
         {
             Ok(Self {
                 native: Mutex::new(()),
+                state: UnsafeCell::new(state),
             })
         }
     }
@@ -96,7 +113,7 @@ impl FileControlBlockLedgerLock {
             reason = "acquisition enters a critical region and takes the native executive resource exclusively"
         )
     )]
-    pub(super) fn acquire(&self) -> FileControlBlockLedgerGuard<'_> {
+    pub(super) fn acquire(&self) -> FileControlBlockLedgerGuard<'_, T> {
         #[cfg(not(test))]
         unsafe {
             // SAFETY: The resource was initialized in its retained allocation. This combined routine
@@ -110,7 +127,6 @@ impl FileControlBlockLedgerLock {
             Err(poisoned) => poisoned.into_inner(),
         };
         FileControlBlockLedgerGuard {
-            #[cfg(not(test))]
             lock: self,
             #[cfg(test)]
             _native: native,
@@ -118,14 +134,49 @@ impl FileControlBlockLedgerLock {
         }
     }
 
+    /// Borrows the state through exclusive ownership of the lock, without acquiring it.
+    pub(super) fn get_mut(&mut self) -> &mut T {
+        self.state.get_mut()
+    }
+
     /// Returns the initialized native resource pointer.
     #[cfg(not(test))]
-    pub(super) fn native_ptr(&self) -> *mut wdk_sys::ERESOURCE {
+    fn native_ptr(&self) -> *mut wdk_sys::ERESOURCE {
         self.native.get().get().cast()
     }
 }
 
-impl Drop for FileControlBlockLedgerGuard<'_> {
+impl<T> Deref for FileControlBlockLedgerGuard<'_, T> {
+    type Target = T;
+
+    #[expect(
+        unsafe_code,
+        reason = "the guarded state lives in an UnsafeCell whose exclusive access the held resource grants"
+    )]
+    fn deref(&self) -> &T {
+        unsafe {
+            // SAFETY: This guard holds the resource exclusively and no nested guard exists on this
+            // thread, so no mutable borrow of the state can coexist with this one.
+            &*self.lock.state.get()
+        }
+    }
+}
+
+impl<T> DerefMut for FileControlBlockLedgerGuard<'_, T> {
+    #[expect(
+        unsafe_code,
+        reason = "the guarded state lives in an UnsafeCell whose exclusive access the held resource grants"
+    )]
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe {
+            // SAFETY: This guard holds the resource exclusively, no nested guard exists on this
+            // thread, and `&mut self` excludes every other borrow through this guard.
+            &mut *self.lock.state.get()
+        }
+    }
+}
+
+impl<T> Drop for FileControlBlockLedgerGuard<'_, T> {
     #[cfg_attr(
         not(test),
         expect(
@@ -144,7 +195,7 @@ impl Drop for FileControlBlockLedgerGuard<'_> {
 }
 
 #[cfg(not(test))]
-impl Drop for FileControlBlockLedgerLock {
+impl<T> Drop for FileControlBlockLedgerLock<T> {
     #[expect(
         unsafe_code,
         reason = "the ERESOURCE is deleted through its native routine before its nonpaged storage is freed"

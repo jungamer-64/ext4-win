@@ -193,8 +193,8 @@ mod tests {
             (*fcb.open_state.get()).shares.active_handles = 1;
         }
         ledger
+            .tables_mut()
             .table
-            .get_mut()
             .try_push_owned(fcb)
             .map_err(|failure| failure.into_parts().0)?;
         assert!(matches!(
@@ -245,8 +245,8 @@ mod tests {
         )?;
         let pointer = NonNull::from(fcb.as_ref().get_ref());
         ledger
+            .tables_mut()
             .table
-            .get_mut()
             .try_push_owned(fcb)
             .map_err(|failure| failure.into_parts().0)?;
         let mut file = FILE_OBJECT::default();

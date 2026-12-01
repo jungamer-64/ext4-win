@@ -464,11 +464,8 @@ impl FileControlBlockLedger {
         let mut failed_lease = None;
         let mut failed_change = None;
         let acquisition = {
-            let _guard = self.lock.acquire();
-            let table = unsafe {
-                // SAFETY: The executive resource serializes table lookup and lifetime mutation.
-                &*self.table.get()
-            };
+            let tables = self.lock.acquire();
+            let table = &tables.table;
             let mut result = Ok(());
             for (index, update) in updates.nodes.iter().enumerate() {
                 if !matches!(update.node(), NodeId::File(_)) || deletion == Some(update.node()) {
@@ -643,11 +640,8 @@ impl FileControlBlockLedger {
         {
             return Err(DriverError::InternalInvariantViolation);
         }
-        let _guard = self.lock.acquire();
-        let table = unsafe {
-            // SAFETY: The executive resource serializes table traversal and FCB size snapshots.
-            &*self.table.get()
-        };
+        let tables = self.lock.acquire();
+        let table = &tables.table;
         let mut expected = 0_usize;
         for update in updates.nodes.iter() {
             if !matches!(update.node(), NodeId::File(_)) || deletion == Some(update.node()) {
@@ -699,11 +693,8 @@ impl FileControlBlockLedger {
         if !matches!(node, NodeId::File(_)) {
             return Ok(None);
         }
-        let _guard = self.lock.acquire();
-        let table = unsafe {
-            // SAFETY: The executive resource serializes table lookup and lifetime mutation.
-            &*self.table.get()
-        };
+        let tables = self.lock.acquire();
+        let table = &tables.table;
         if find_file_control_block_in_table(table, node) != Some(fcb) {
             return Err(DriverError::InternalInvariantViolation);
         }
@@ -747,10 +738,6 @@ impl FileControlBlockLedger {
     /// # Errors
     ///
     /// Returns the exact stream-lease or Cc/MM publication failure.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource exclusively owns the post-commit allocation binding transition"
-    )]
     pub(in crate::state) fn publish_stream_metadata(
         &self,
         prepared: &PreparedStreamPublication,
@@ -758,11 +745,8 @@ impl FileControlBlockLedger {
     ) -> StreamProjectionOutcome {
         let updates = &prepared.updates;
         {
-            let _guard = self.lock.acquire();
-            let table = unsafe {
-                // SAFETY: The ledger resource exclusively owns allocation binding transitions.
-                &mut *self.table.get()
-            };
+            let mut tables = self.lock.acquire();
+            let table = &mut tables.table;
             for inode in updates.retired.iter() {
                 table.retire_inode(*inode);
             }
@@ -834,11 +818,8 @@ impl FileControlBlockLedger {
         &self,
         node: NodeId,
     ) -> DriverResult<Option<StreamPublicationLease>> {
-        let _guard = self.lock.acquire();
-        let table = unsafe {
-            // SAFETY: The executive resource serializes table lookup and lifetime mutation.
-            &*self.table.get()
-        };
+        let tables = self.lock.acquire();
+        let table = &tables.table;
         let Some(fcb) = find_file_control_block_in_table(table, node) else {
             return Ok(None);
         };
