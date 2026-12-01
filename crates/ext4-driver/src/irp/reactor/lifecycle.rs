@@ -45,7 +45,7 @@ enum StartOutcome {
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "PsCreateSystemThread starts this routine with the raw reactor address, and it calls the native expanded-stack callout and thread termination"
 )]
 unsafe extern "C" fn completion_reactor_thread(context: PVOID) {
     let Some(reactor) = NonNull::new(context.cast::<CompletionReactor>()) else {
@@ -92,7 +92,7 @@ unsafe extern "C" fn completion_reactor_thread(context: PVOID) {
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "KeExpandKernelStackAndCalloutEx invokes this callout with the raw reactor address passed at thread creation"
 )]
 unsafe extern "C" fn completion_reactor_on_expanded_stack(parameter: PVOID) {
     let Some(reactor) = NonNull::new(parameter.cast::<CompletionReactor>()) else {
@@ -118,7 +118,7 @@ impl CompletionReactor {
     /// cannot be completed.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the reactor is initialized in place at its final device-extension address because native queues, timers and callbacks retain raw pointers into it"
     )]
     pub(crate) unsafe fn initialize_at(
         reactor: *mut Self,
@@ -621,7 +621,7 @@ impl CompletionReactor {
     /// until [`Self::release_quiesced_at`] consumes the stopped reactor.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "teardown drains native queues, joins the system thread and flushes DPCs on the raw reactor storage that callbacks may still reach"
     )]
     pub(super) unsafe fn quiesce_at(reactor: *mut Self) {
         let reactor_address = NonNull::new(reactor).unwrap_or_else(|| {
@@ -755,7 +755,7 @@ impl CompletionReactor {
     /// may still access the containing device extension.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "after quiescence, Rust-owned fields are dropped in place from the raw extension storage before the device is deleted"
     )]
     pub(super) unsafe fn release_quiesced_at(reactor: *mut Self) -> ReactorTarget {
         let mut reactor_address = NonNull::new(reactor).unwrap_or_else(|| {
@@ -801,7 +801,7 @@ impl CompletionReactor {
     /// destination must remain live until this method joins the reactor and drains rundown.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "single-phase teardown chains the raw-storage quiesce and release steps, so it inherits their caller contract"
     )]
     pub(crate) unsafe fn release_at(reactor: *mut Self) -> ReactorTarget {
         unsafe {

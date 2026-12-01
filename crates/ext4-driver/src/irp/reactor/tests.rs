@@ -488,7 +488,7 @@ fn consuming_operation_boundaries_remain_linked() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test wraps a stack-local FILE_OBJECT fixture as the raw kernel handle that handle admission consumes"
 )]
 fn handle_admission_and_terminal_barriers_are_typed() {
     let mut raw_file = wdk_sys::FILE_OBJECT::default();
@@ -525,7 +525,7 @@ fn handle_admission_and_terminal_barriers_are_typed() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test initializes, quiesces and releases a reactor in place in stable stack storage, as the device extension does"
 )]
 fn active_cancel_is_consumed_by_one_exact_slot() {
     let mut raw_device = wdk_sys::DEVICE_OBJECT::default();
@@ -609,7 +609,7 @@ fn active_cancel_is_consumed_by_one_exact_slot() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test drives the intrusive LIST_ENTRY inbox primitives on stack-local nodes"
 )]
 fn intrusive_inbox_and_error_mapping_are_exact() {
     let mut head = wdk_sys::LIST_ENTRY::default();

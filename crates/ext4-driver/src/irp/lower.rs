@@ -258,7 +258,7 @@ impl AlignedTransferBuffer {
     /// Returns an error when layout validation or allocation fails.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "lower transfers need nonpaged storage with the target device's alignment, which only a raw layout allocation from the driver allocator provides"
     )]
     pub fn try_zeroed(len: usize, alignment: usize) -> DriverResult<Self> {
         let layout =
@@ -299,7 +299,7 @@ impl AlignedTransferBuffer {
     /// Immutable initialized bytes after lower-buffer release.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the aligned transfer is a raw allocation, so its initialized bytes are borrowed by rebuilding a slice from the owned pointer and length"
     )]
     pub fn as_slice(&self) -> &[u8] {
         unsafe {
@@ -311,7 +311,7 @@ impl AlignedTransferBuffer {
     /// Mutable initialized bytes before submission or after lower-buffer release.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the exclusive borrow of the raw aligned allocation is the only path that rebuilds a mutable slice over its bytes"
     )]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe {
@@ -334,7 +334,7 @@ impl fmt::Debug for AlignedTransferBuffer {
 impl Drop for AlignedTransferBuffer {
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the raw aligned allocation must be returned with its original layout, which Box ownership cannot express for a caller-chosen alignment"
     )]
     fn drop(&mut self) {
         if self.is_empty() {
@@ -349,7 +349,7 @@ impl Drop for AlignedTransferBuffer {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the transfer owns its allocation through a raw pointer, so moving it between the reactor and the lower stack needs an explicit Send assertion"
 )]
 // SAFETY: Ownership moves the allocation; it never grants concurrent Rust access.
 unsafe impl Send for AlignedTransferBuffer {}
@@ -373,7 +373,7 @@ impl CompletionRundownState {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "the native rundown slot must be initialized in place at its final shared address before any lease can observe it"
         )
     )]
     fn try_new() -> DriverResult<Shared<Self>> {
@@ -401,7 +401,7 @@ impl CompletionRundownState {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "lease acquisition calls executive rundown protection on the address-stable native slot owned by the shared state"
         )
     )]
     fn acquire(owner: &Shared<Self>) -> DriverResult<Option<CompletionRundownLease>> {
@@ -445,7 +445,7 @@ impl CompletionRundownState {
     /// its reactor so retained leases can drain.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "closing waits on native rundown protection, which needs PASSIVE_LEVEL and a live completion destination that only the caller can guarantee"
     )]
     pub unsafe fn close_and_wait(&self) {
         #[cfg(not(test))]
@@ -470,7 +470,7 @@ impl CompletionRundownState {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "each lease releases the executive rundown protection it acquired exactly once"
         )
     )]
     fn release(&self) {
@@ -521,7 +521,7 @@ impl CompletionRundown {
     /// its reactor so retained leases can drain.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the shared wrapper forwards the caller's drain guarantee to the native rundown wait, so it keeps the same unsafe contract"
     )]
     pub unsafe fn close_and_wait(&self) {
         unsafe {
@@ -557,14 +557,14 @@ impl Drop for CompletionRundownLease {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the state embeds a native rundown slot without Rust auto traits; executive rundown routines synchronize every transfer of it"
 )]
 // SAFETY: Executive rundown functions or the test atomic synchronize all interior state, and the
 // native slot never moves after its driver-shared allocation.
 unsafe impl Send for CompletionRundownState {}
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "concurrent completions share the native rundown slot, which executive rundown routines serialize instead of a Rust lock"
 )]
 // SAFETY: The same native/atomic protocol serializes every shared access to interior state.
 unsafe impl Sync for CompletionRundownState {}
@@ -579,7 +579,7 @@ unsafe impl Sync for CompletionRundownState {}
 /// envelope cannot invalidate the publisher's receiver.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "routes receive a raw completed envelope from the native completion routine, and the one-publication contract cannot be checked by the type system"
 )]
 pub(crate) unsafe trait LowerCompletionRoute<O>:
     Copy + Send + Sync + Sized + 'static
@@ -590,7 +590,7 @@ pub(crate) unsafe trait LowerCompletionRoute<O>:
     /// `envelope` must belong to this route and must not have been published before.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "publication takes ownership of the raw envelope pointer that the completion routine hands over exactly once"
     )]
     unsafe fn publish(self, envelope: NonNull<LowerCompletionEnvelope<O, Self>>);
 }
@@ -619,7 +619,7 @@ impl LowerIrpReleaseAuthority {
 impl Drop for LowerIrpReleaseAuthority {
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the unique release authority frees the private IRP through the native release path once lower ownership has ended"
     )]
     fn drop(&mut self) {
         unsafe {
@@ -693,7 +693,7 @@ impl<O, R: LowerCompletionRoute<O>> LowerCompletionEnvelope<O, R> {
     /// and retain access to its complete allocation, as established by [`Self::node_ptr`].
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the completion inbox is intrusive, so the envelope is recovered from its embedded LIST_ENTRY head by pointer conversion"
     )]
     pub unsafe fn from_node(node: NonNull<wdk_sys::LIST_ENTRY>) -> NonNull<Self> {
         node.cast()
@@ -707,7 +707,7 @@ impl<O, R: LowerCompletionRoute<O>> LowerCompletionEnvelope<O, R> {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the release-authority slot is written before IoCallDriver and read by the native completion routine, so it lives outside Rust borrowing"
     )]
     unsafe fn install_release_authority(&self, authority: LowerIrpReleaseAuthority) {
         unsafe {
@@ -726,7 +726,7 @@ impl<O, R: LowerCompletionRoute<O>> LowerCompletionEnvelope<O, R> {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "cancellation reads the private IRP from an envelope shared with the native completion routine, coordinated only by its lifecycle bits"
     )]
     unsafe fn irp_for_cancel(&self) -> PIRP {
         if !self.release_authority_ready.load(Ordering::Acquire) {
@@ -751,7 +751,7 @@ impl<O, R: LowerCompletionRoute<O>> LowerCompletionEnvelope<O, R> {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "completion extracts the release authority from an envelope shared with cancellation, and only the ready-bit swap grants that access"
     )]
     unsafe fn release_private_irp(&self, completed_irp: PIRP) {
         if !self.release_authority_ready.swap(false, Ordering::AcqRel) {
@@ -779,7 +779,7 @@ impl<O, R: LowerCompletionRoute<O>> LowerCompletionEnvelope<O, R> {
     /// exclude every cancellation caller.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "reclaim takes back slots that the completion routine published through MaybeUninit fields and releases the native IRP and lease they own"
     )]
     pub unsafe fn reclaim(mut envelope: Box<Self>) -> CompletedLowerIrp<O> {
         let lifecycle = envelope.lifecycle.load(Ordering::Acquire);
@@ -825,7 +825,7 @@ impl<O, R: LowerCompletionRoute<O>> LowerCompletionEnvelope<O, R> {
     /// Reclaims only the suspended operation after completion registration failed.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "failed registration returns the native allocation and its uninitialized slots to local ownership without any callback involvement"
     )]
     fn reclaim_unsubmitted(envelope: NativeAllocation<Self>) -> O {
         let mut envelope = unsafe {
@@ -865,7 +865,7 @@ impl<O, R: LowerCompletionRoute<O>> fmt::Debug for LowerCompletionEnvelope<O, R>
 impl<O, R: LowerCompletionRoute<O>> Drop for LowerCompletionEnvelope<O, R> {
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "dropping an unpublished envelope destroys MaybeUninit slots whose initialization is recorded only by the ready bit"
     )]
     fn drop(&mut self) {
         #[cfg(not(test))]
@@ -899,13 +899,13 @@ impl<O, R: LowerCompletionRoute<O>> Drop for LowerCompletionEnvelope<O, R> {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the envelope is reached by the native completion routine through raw pointers, so moving its payload between reactor threads needs an explicit Send assertion"
 )]
 // SAFETY: `O` moves only between the reactor and envelope; callbacks never access it.
 unsafe impl<O: Send, R: LowerCompletionRoute<O>> Send for LowerCompletionEnvelope<O, R> {}
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the completion routine and the reactor share the envelope through raw pointers; atomics and inbox ownership serialize its fields"
 )]
 // SAFETY: Callback-visible fields are atomic or callback-exclusive; payload fields are not read
 // until completion inbox ownership is acquired.
@@ -947,7 +947,7 @@ impl<O, R: LowerCompletionRoute<O>> PublishedLowerRequest<O, R> {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "cancellation calls IoCancelIrp on a private IRP whose lifetime the envelope atomics coordinate with the native completion routine"
     )]
     pub unsafe fn cancel(&self) {
         let envelope = unsafe {
@@ -1007,7 +1007,7 @@ impl<O, R: LowerCompletionRoute<O>> fmt::Debug for PublishedLowerRequest<O, R> {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the published request holds the raw envelope pointer that the reactor lock and lifecycle atomics serialize across threads"
 )]
 // SAFETY: The reactor lock and envelope lifecycle atomics serialize use of the stable pointer.
 unsafe impl<O: Send, R: LowerCompletionRoute<O>> Send for PublishedLowerRequest<O, R> {}
@@ -1226,7 +1226,7 @@ impl<O: Send + 'static, R: LowerCompletionRoute<O>> PreparedLowerIrp<O, R> {
     /// still-owned operation. No request has reached a lower driver on either failure.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "registers the native completion routine with the stable envelope as context and submits the private IRP to the lower driver"
     )]
     pub(crate) fn register_and_submit<P>(
         self,
@@ -1291,7 +1291,7 @@ impl<O: Send + 'static, R: LowerCompletionRoute<O>> PreparedLowerIrp<O, R> {
     /// the returned request immediately and exactly once.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "consuming the registration hands lifetime authority to the native completion routine, so the caller must submit with no intervening work"
     )]
     unsafe fn into_registered(self) -> RegisteredLowerRequest {
         let Self {
@@ -1329,7 +1329,7 @@ impl RegisteredLowerRequest {
     /// Calls the lower driver exactly once and never touches IRP/envelope state afterward.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "IofCallDriver hands the registered private IRP to the lower stack, which may complete and free it before the call returns"
     )]
     fn call_driver(self) {
         unsafe {
@@ -1353,7 +1353,7 @@ impl RegisteredLowerRequest {
 /// IRP or MDL cannot be allocated, or an ABI field cannot represent the request.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "a private IRP and its stack location, buffers and MDL are kernel structures that only raw field writes can initialize before submission"
 )]
 fn prepare_private_irp(
     target: KernelDevice,
@@ -1520,7 +1520,7 @@ fn prepare_private_irp(
 /// `irp` must be uniquely release-owned and no lower stack may still use it.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "frees the private IRP, its MDLs and associated buffer through native routines once lower and cancel use have ended"
 )]
 unsafe fn release_private_irp(irp: PIRP) {
     let mut mdl = unsafe {
@@ -1569,7 +1569,7 @@ unsafe fn release_private_irp(irp: PIRP) {
 /// `PreparedLowerIrp`.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager invokes this completion routine with a raw IRP and the envelope context registered for it"
 )]
 unsafe extern "C" fn lower_request_completed<O: Send + 'static, R: LowerCompletionRoute<O>>(
     _device: wdk_sys::PDEVICE_OBJECT,
@@ -1664,26 +1664,26 @@ mod tests {
 
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the test route holds a raw pointer to a stack-local inbox, which the synchronous test never shares across threads"
     )]
     // SAFETY: Tests publish synchronously while the stack-local inbox remains live.
     unsafe impl Send for TestCompletionRoute {}
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the test route's raw inbox pointer is never accessed concurrently by the synchronous test"
     )]
     // SAFETY: Tests never access the inbox concurrently.
     unsafe impl Sync for TestCompletionRoute {}
 
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the test route implements the unsafe publication contract by writing into a live stack-local inbox"
     )]
     // SAFETY: Publication writes exactly one matching envelope into a live synchronous inbox.
     unsafe impl LowerCompletionRoute<u64> for TestCompletionRoute {
         #[expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "publication receives the raw envelope pointer handed over by the completion contract"
         )]
         unsafe fn publish(self, envelope: NonNull<TestEnvelope>) {
             let inbox = unsafe {
@@ -1808,7 +1808,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the test closes native rundown protection directly to observe acquisition after teardown"
     )]
     fn completion_rundown_rejects_post_teardown_acquisition() {
         let Ok(rundown) = CompletionRundown::try_new() else {
@@ -1867,7 +1867,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the test reproduces the completion routine's raw envelope publication and reclaim against a local inbox"
     )]
     fn stable_envelope_head_round_trips_owned_payload_once() {
         let Ok(rundown) = CompletionRundown::try_new() else {
@@ -1949,7 +1949,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the test reclaims unsubmitted envelopes through the raw lease path to observe ownership preservation"
     )]
     fn unsubmitted_failures_preserve_operation_ownership() -> Result<(), DriverError> {
         let rundown = CompletionRundown::try_new()?;

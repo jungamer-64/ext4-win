@@ -74,7 +74,7 @@ impl DeviceDispatchRundown {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "the native rundown slot is initialized in place inside the address-stable device extension"
         )
     )]
     fn initialize(&self) {
@@ -90,7 +90,7 @@ impl DeviceDispatchRundown {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "dispatch leases are acquired through executive rundown protection on the device extension's native slot"
         )
     )]
     fn acquire(&self) -> Option<DeviceDispatchLease<'_>> {
@@ -126,7 +126,7 @@ impl DeviceDispatchRundown {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "device retirement waits on executive rundown protection, which requires PASSIVE_LEVEL and a live extension"
         )
     )]
     fn close_and_wait(&self) {
@@ -152,7 +152,7 @@ impl DeviceDispatchRundown {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "each dispatch lease releases the executive rundown protection it acquired exactly once"
         )
     )]
     fn release(&self) {
@@ -173,7 +173,7 @@ impl DeviceDispatchRundown {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "dispatch threads share the native rundown slot, which executive rundown routines serialize instead of a Rust lock"
 )]
 // SAFETY: Native rundown or the test atomic serializes every interior access.
 unsafe impl Sync for DeviceDispatchRundown {}
@@ -500,7 +500,7 @@ impl ControlDeviceExtension {
     /// Returns the native failure when extension, reactor or dormant discovery initialization fails.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the device extension is raw I/O Manager storage whose fields are initialized in place by raw projection before publication"
     )]
     fn initialize(
         device: KernelDevice,
@@ -581,7 +581,7 @@ impl ControlDeviceExtension {
     /// `device` must remain a live control device for the returned borrow.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the extension is reinterpreted from the device's raw extension pointer, which only the decoded control kind identifies"
     )]
     unsafe fn from_device<'device>(device: KernelDevice) -> DriverResult<&'device Self> {
         if driver_device_kind(device)? != DriverDeviceKind::Control {
@@ -601,7 +601,7 @@ impl ControlDeviceExtension {
     /// The device must still be unpublished and no dispatch callback may access it.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "rollback tears down the extension of an unpublished raw device that only the caller owns exclusively"
     )]
     unsafe fn release_unpublished(device: KernelDevice) {
         let extension = unsafe {
@@ -645,7 +645,7 @@ impl ControlDevice {
     /// fails, or the mapped driver failure when extension initialization fails.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "control-device creation calls the native device, symbolic-link and filesystem-registration routines and initializes the raw extension"
     )]
     pub(crate) fn create(
         driver: PDRIVER_OBJECT,
@@ -779,7 +779,7 @@ impl ControlDevice {
     /// or retiring volume, or a concurrent prepare request that still owns the transition.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "unload retirement unregisters the filesystem, removes the symbolic link and tears down the raw extension through native routines"
     )]
     pub(crate) fn prepare_unload(device: KernelDevice) -> DriverResult<()> {
         let extension = unsafe {
@@ -845,7 +845,7 @@ impl ControlDevice {
     /// The caller must exclusively own retirement of the published control device.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the symbolic link is deleted through the native I/O Manager routine for the alias that creation published"
     )]
     unsafe fn delete_symbolic_link() {
         let mut dos_name = lifecycle_unicode_string(

@@ -45,7 +45,7 @@ impl OperationTimerEnvelope {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the native KTIMER and KDPC are initialized in place at the envelope's final address with a raw reactor context"
     )]
     pub(super) unsafe fn initialize(&self, reactor: NonNull<CompletionReactor>) {
         unsafe {
@@ -67,7 +67,7 @@ impl OperationTimerEnvelope {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "arming calls KeSetTimer on the address-stable native timer and DPC"
     )]
     pub(super) fn arm(&self, generation: u64, delay: TimerDelay) {
         self.generation.store(generation, Ordering::Release);
@@ -108,7 +108,7 @@ impl OperationTimerEnvelope {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the DPC reads the envelope from arbitrary processors; native timer state is immutable after initialization and callbacks publish only atomics"
 )]
 // SAFETY: Native timer/DPC state is initialized once at a stable address; callbacks publish only
 // atomics and the reactor thread exclusively owns operation payloads.
@@ -298,7 +298,7 @@ unsafe extern "C" fn actor_timer_dpc(
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the kernel invokes this DPC with the raw envelope context bound at initialization"
 )]
 unsafe extern "C" fn operation_timer_dpc(
     _dpc: *mut wdk_sys::KDPC,

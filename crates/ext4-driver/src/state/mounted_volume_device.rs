@@ -734,7 +734,7 @@ impl MountedVolumeDevice {
     /// Returns the mount-preallocated retirement work item from a live mounted extension.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the retirement work item lives in the mounted device's raw extension, reached from the device pointer"
     )]
     fn retirement_work_item(device: KernelDevice) -> NonNull<wdk_sys::_IO_WORKITEM> {
         let extension = device.extension_address();
@@ -911,7 +911,7 @@ impl MountedVolumeDevice {
     /// Stops the system if the mounted device has lost its VPB/real-device association.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "dismount completion notifies FsRtl about the lower storage device reached through the locked VPB"
     )]
     pub(crate) fn complete_dismount(device: KernelDevice, status: wdk_sys::NTSTATUS) {
         let real_device = VpbSpinLock::with_mounted(device, |vpb| unsafe {
@@ -1696,7 +1696,7 @@ unsafe extern "C" fn begin_volume_retirement(context: wdk_sys::PVOID) {
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager runs this work-item callback with the raw device and context, and it deletes the extension and device natively"
 )]
 unsafe extern "C" fn mounted_volume_retirement(device: PDEVICE_OBJECT, context: wdk_sys::PVOID) {
     let Some(device) = (unsafe {
@@ -2014,7 +2014,7 @@ fn consume_shutdown_registration(device: KernelDevice, registered: &AtomicU8) {
     not(test),
     expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "shutdown notification is registered through the native I/O Manager routine for the raw mounted device"
     )
 )]
 fn register_shutdown_notification(device: KernelDevice) -> DriverResult<()> {

@@ -29,7 +29,7 @@ impl ActiveCancelDestination {
     /// `context` must remain live until every cancellation token using this destination is dropped.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the destination stores a type-erased raw context for the cancel routine, and only the caller can guarantee it outlives every token"
     )]
     pub(crate) const unsafe fn new(
         context: NonNull<c_void>,
@@ -62,7 +62,7 @@ impl ActiveCancelEnvelope {
     /// This must run exactly once before the containing device is published.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the envelope is initialized in place inside the device extension before the native cancel routine can observe it"
     )]
     pub(crate) unsafe fn initialize(&self, destination: ActiveCancelDestination) {
         let slot = unsafe {
@@ -78,7 +78,7 @@ impl ActiveCancelEnvelope {
     /// Publishes this envelope's sole concrete cancel event without allocation or blocking.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "publication calls the type-erased destination callback with its raw reactor context"
     )]
     fn publish(&self) {
         let destination = unsafe {
@@ -97,7 +97,7 @@ impl ActiveCancelEnvelope {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the native cancel routine reads the envelope from arbitrary threads, and its destination is immutable after initialization"
 )]
 // SAFETY: Initialization happens-before device publication; the destination is immutable later.
 unsafe impl Sync for ActiveCancelEnvelope {}
@@ -121,7 +121,7 @@ impl ActiveCancellation {
     /// stable until this returned token is dropped.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "installing a cancel routine writes the IRP's native cancel fields and driver-context slot under the global cancel spin lock"
     )]
     pub(crate) unsafe fn install(irp: PIRP, envelope: NonNull<ActiveCancelEnvelope>) -> Self {
         let Some(irp_address) = NonNull::new(irp) else {
@@ -179,7 +179,7 @@ impl ActiveCancellation {
 impl Drop for ActiveCancellation {
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "withdrawing cancel authority clears the IRP's native cancel routine and driver-context slot under the global cancel spin lock"
     )]
     fn drop(&mut self) {
         let mut old_irql = 0;
@@ -216,7 +216,7 @@ impl Drop for ActiveCancellation {
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the token holds a raw IRP pointer and moves only with its uniquely owned IRP, which needs an explicit Send assertion"
 )]
 // SAFETY: The token is moved only with its uniquely owned top-level IRP.
 unsafe impl Send for ActiveCancellation {}
@@ -227,7 +227,7 @@ unsafe impl Send for ActiveCancellation {}
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "projects the IRP's driver-context slot by raw address so cancellation, completion and queue fields stay unborrowed"
 )]
 unsafe fn active_cancel_context(irp: NonNull<wdk_sys::IRP>) -> *mut *mut c_void {
     let slots = KernelIrp { irp }
@@ -247,7 +247,7 @@ unsafe fn active_cancel_context(irp: NonNull<wdk_sys::IRP>) -> *mut *mut c_void 
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this cancel routine with a raw IRP while holding the cancel spin lock that the routine must release"
 )]
 unsafe extern "C" fn active_irp_cancelled(_device: PDEVICE_OBJECT, irp: PIRP) {
     let Some(irp_address) = NonNull::new(irp) else {
@@ -297,7 +297,7 @@ mod tests {
     /// `context` must point to a live, uniquely writable `AtomicUsize` for this call.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the test destination callback receives the type-erased raw context the cancellation contract supplies"
     )]
     unsafe fn record_cancel(context: NonNull<c_void>, index: usize) {
         let counter = unsafe {
@@ -311,7 +311,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the test binds a destination to a stack-local raw context to observe slot publication"
     )]
     fn stable_envelope_publishes_exact_slot_without_allocation() {
         let observed = AtomicUsize::new(0);

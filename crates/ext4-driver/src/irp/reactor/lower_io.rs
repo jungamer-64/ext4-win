@@ -57,28 +57,28 @@ pub(super) struct DeviceControlCompletionRoute {
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the route copies a raw reactor address, so sending it to completion threads needs an explicit Send assertion backed by the rundown lease"
 )]
 // SAFETY: The completion rundown lease keeps the immutable reactor address live across threads.
 unsafe impl Send for StorageCompletionRoute {}
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "completion routines share the raw reactor address, and the reactor spin lock serializes every inbox mutation it reaches"
 )]
 // SAFETY: Callback publication serializes reactor inbox mutation with its spin lock.
 unsafe impl Sync for StorageCompletionRoute {}
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the route copies a raw reactor address, so sending it to completion threads needs an explicit Send assertion backed by the rundown lease"
 )]
 // SAFETY: The completion rundown lease keeps the immutable reactor address live across threads.
 unsafe impl Send for DeviceControlCompletionRoute {}
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "completion routines share the raw reactor address, and the reactor spin lock serializes every inbox mutation it reaches"
 )]
 // SAFETY: Callback publication serializes reactor inbox mutation with its spin lock.
 unsafe impl Sync for DeviceControlCompletionRoute {}
@@ -86,14 +86,14 @@ unsafe impl Sync for DeviceControlCompletionRoute {}
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "storage completion publishes raw envelopes into the reactor inbox, implementing the unsafe one-publication route contract"
 )]
 // SAFETY: Publication retains a separate rundown lease through the final wakeup and locks
 // every inbox mutation; copying this identity does not confer envelope ownership.
 unsafe impl LowerCompletionRoute<ReactorStorageCommand> for StorageCompletionRoute {
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "publication receives the raw storage envelope the completion routine hands over exactly once"
     )]
     unsafe fn publish(self, envelope: NonNull<ReactorStorageEnvelope>) {
         unsafe {
@@ -107,14 +107,14 @@ unsafe impl LowerCompletionRoute<ReactorStorageCommand> for StorageCompletionRou
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "device-control completion publishes raw envelopes into the reactor inbox, implementing the unsafe one-publication route contract"
 )]
 // SAFETY: Publication retains a separate rundown lease through the final wakeup and locks
 // every inbox mutation; copying this identity does not confer envelope ownership.
 unsafe impl LowerCompletionRoute<ReactorDeviceControlCommand> for DeviceControlCompletionRoute {
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "publication receives the raw device-control envelope the completion routine hands over exactly once"
     )]
     unsafe fn publish(self, envelope: NonNull<ReactorDeviceControlEnvelope>) {
         unsafe {
@@ -170,7 +170,7 @@ impl PublishedReactorLower {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "cancels the in-flight private IRP through its raw envelope, which only the caller's active slot keeps live"
     )]
     pub(super) unsafe fn cancel(&self) {
         match self {
@@ -646,7 +646,7 @@ impl CompletionReactor {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "links a raw storage envelope into the reactor's intrusive inbox under its spin lock from completion context"
     )]
     unsafe fn enqueue_storage(reactor: NonNull<Self>, envelope: NonNull<ReactorStorageEnvelope>) {
         let reactor = unsafe {
@@ -689,7 +689,7 @@ impl CompletionReactor {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "unlinks a raw storage envelope from the reactor's intrusive inbox under its spin lock"
     )]
     fn pop_storage_completion(&self) -> Option<NonNull<ReactorStorageEnvelope>> {
         let old_irql = unsafe {
@@ -714,7 +714,7 @@ impl CompletionReactor {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "draining reclaims raw storage envelopes that completion published, restoring their unique ownership"
     )]
     pub(super) fn drain_storage_completions(&self) -> bool {
         let mut progressed = false;
@@ -795,7 +795,7 @@ impl CompletionReactor {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "links a raw device-control envelope into the reactor's intrusive inbox under its spin lock from completion context"
     )]
     unsafe fn enqueue_device_control(
         reactor: NonNull<Self>,
@@ -841,7 +841,7 @@ impl CompletionReactor {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "unlinks a raw device-control envelope from the reactor's intrusive inbox under its spin lock"
     )]
     fn pop_device_control_completion(&self) -> Option<NonNull<ReactorDeviceControlEnvelope>> {
         let old_irql = unsafe {
@@ -866,7 +866,7 @@ impl CompletionReactor {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "draining reclaims raw device-control envelopes that completion published, restoring their unique ownership"
     )]
     pub(super) fn drain_device_control_completions(&self) -> bool {
         let mut progressed = false;

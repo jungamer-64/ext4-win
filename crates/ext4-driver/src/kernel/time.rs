@@ -34,7 +34,7 @@ pub(crate) fn ext4_timestamp(ticks: i64) -> Result<Ext4Timestamp, DriverError> {
 /// Returns an error when the system time cannot be represented as an ext4 timestamp.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the system time is obtained from KeQuerySystemTimePrecise, which writes a LARGE_INTEGER union through a raw pointer"
 )]
 pub(crate) fn current_ext4_timestamp() -> Result<Ext4Timestamp, DriverError> {
     let mut time = wdk_sys::LARGE_INTEGER { QuadPart: 0 };

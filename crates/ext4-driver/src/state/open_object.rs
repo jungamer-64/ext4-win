@@ -1009,7 +1009,7 @@ impl OpenedHandleState {
     /// Returns an error when allocation of the CCB-owned descriptor fails.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the notification name lives in a CCB cell whose address FsRtl retains, so it is written in place outside Rust borrowing under the device lane"
     )]
     fn ensure_directory_notification_name(
         &self,
@@ -1315,7 +1315,7 @@ impl PreparedFilePositionPublication {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the publication holds a raw FILE_OBJECT pointer, so moving it through reactor operation state needs an explicit Send assertion"
 )]
 // SAFETY: The FILE_OBJECT is kept live through the per-handle active-operation lane and the token
 // is moved only through reactor-owned operation state.
@@ -1441,7 +1441,7 @@ impl<'owner> OpenedObject<'owner> {
     /// Cancels delete-pending for the selected namespace link.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "delete-pending state is cleared through the FCB ledger reached from the FILE_OBJECT's raw context pointer"
     )]
     pub(crate) fn clear_delete_pending(&self) {
         let owner = file_control_block_owner(self.fcb);
@@ -1673,7 +1673,7 @@ impl<'owner> OpenedObject<'owner> {
     /// Returns the decoded file control block.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the FCB is reached through the FILE_OBJECT's raw FsContext header that decode validated"
     )]
     pub(crate) fn file_control_block(&self) -> &FileControlBlock {
         unsafe {
@@ -1702,7 +1702,7 @@ impl<'owner> OpenedObject<'owner> {
     /// Returns the decoded per-handle state.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the opened handle is reached through the FILE_OBJECT's raw FsContext2 pointer written by successful create"
     )]
     fn handle(&self) -> &OpenedHandle {
         unsafe {
@@ -1803,7 +1803,7 @@ impl PreparedHandleAdmission {
     /// Returns the current admission-visible lifecycle.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "admission state is read through the FILE_OBJECT context pointer that the caller's IRP retains"
     )]
     pub(crate) fn state(&self) -> HandleAdmissionState {
         match self.target {
@@ -1823,7 +1823,7 @@ impl PreparedHandleAdmission {
     /// Closes ordinary admission after the cleanup operation allocation succeeded.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "cleanup transfers the raw FILE_OBJECT and CCB into an allocated operation that retains them"
     )]
     pub(crate) fn begin_cleanup(self) {
         let state = match self.target {
@@ -1846,7 +1846,7 @@ impl PreparedHandleAdmission {
     /// Closes every remaining admission after the close operation allocation succeeded.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "close transfers the raw FILE_OBJECT and CCB into an allocated operation that retains them"
     )]
     pub(crate) fn begin_close(self) {
         match self.target {
@@ -2014,7 +2014,7 @@ impl<'owner> OpenedVolume<'owner> {
     /// Begins this handle's idempotent cleanup transition.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the volume handle is reached through the FILE_OBJECT's raw context pointer that decode validated"
     )]
     pub(crate) fn begin_cleanup(&self) -> CleanupStart {
         unsafe {
@@ -2027,7 +2027,7 @@ impl<'owner> OpenedVolume<'owner> {
     /// Publishes completion after its share claim has been removed.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the volume handle is reached through the FILE_OBJECT's raw context pointer that decode validated"
     )]
     pub(crate) fn finish_cleanup(&self) {
         unsafe {
@@ -2040,7 +2040,7 @@ impl<'owner> OpenedVolume<'owner> {
     /// Selects the only legal terminal close release.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the volume handle is reached through the FILE_OBJECT's raw context pointer that decode validated"
     )]
     pub(crate) fn close_release_plan(&self, close_kind: FileObjectCloseKind) -> CloseReleasePlan {
         unsafe {
@@ -2284,7 +2284,7 @@ impl<'owner> OpenedDirectory<'owner> {
 /// Releases one FILE_OBJECT reference to a VCB-owned FCB.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "releases an FCB reference through its owning ledger, reached from the raw FCB pointer"
 )]
 pub(crate) fn release_file_control_block(fcb: NonNull<FileControlBlock>) {
     let owner = file_control_block_owner(fcb);
@@ -2298,7 +2298,7 @@ pub(crate) fn release_file_control_block(fcb: NonNull<FileControlBlock>) {
 /// Releases one FILE_OBJECT's share claim while retaining its FCB reference until close.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "removes native share access through the ledger reached from the retained raw FCB pointer"
 )]
 pub(crate) fn release_file_share_access(
     fcb: NonNull<FileControlBlock>,
@@ -2333,7 +2333,7 @@ pub(crate) fn abort_cleanup_file_delete(
 /// Rolls back a pre-attachment FCB reference and its recorded share claim.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "rolls back an unpublished FCB through its owning ledger, reached from the raw FCB pointer"
 )]
 pub(crate) fn abandon_file_control_block(
     fcb: NonNull<FileControlBlock>,
@@ -2350,7 +2350,7 @@ pub(crate) fn abandon_file_control_block(
 /// Atomically releases a cancelled open's active share claim and final FCB reference.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "releases a cancelled create's FCB through its owning ledger, reached from the raw FCB pointer"
 )]
 pub(crate) fn release_cancelled_file_control_block(
     fcb: NonNull<FileControlBlock>,
@@ -2367,7 +2367,7 @@ pub(crate) fn release_cancelled_file_control_block(
 /// Returns the ledger pointer stored immutably in one live FCB.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the owning ledger is recovered from the raw FCB pointer that every caller's live reference keeps valid"
 )]
 fn file_control_block_owner(fcb: NonNull<FileControlBlock>) -> NonNull<FileControlBlockLedger> {
     unsafe {

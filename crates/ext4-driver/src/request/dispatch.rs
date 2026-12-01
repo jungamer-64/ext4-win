@@ -117,7 +117,7 @@ pub(crate) fn install(driver: &mut DRIVER_OBJECT) -> Result<(), DispatchInstallE
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active create/open dispatch call.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this create dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn create(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -132,7 +132,7 @@ unsafe extern "C" fn create(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active close dispatch call.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this close dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn close(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -147,7 +147,7 @@ unsafe extern "C" fn close(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active cleanup dispatch call.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this cleanup dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn cleanup(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -162,7 +162,7 @@ unsafe extern "C" fn cleanup(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active read dispatch call.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this read dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn read(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -177,7 +177,7 @@ unsafe extern "C" fn read(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active write dispatch call.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this write dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn write(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -192,7 +192,7 @@ unsafe extern "C" fn write(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active file-information query.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this query-information dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn query_information(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -207,7 +207,7 @@ unsafe extern "C" fn query_information(device: PDEVICE_OBJECT, irp: PIRP) -> NTS
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active file-information mutation.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this set-information dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn set_information(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -222,7 +222,7 @@ unsafe extern "C" fn set_information(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTA
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active volume-information query.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this volume-query dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn query_volume_information(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -237,7 +237,7 @@ unsafe extern "C" fn query_volume_information(device: PDEVICE_OBJECT, irp: PIRP)
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active volume-information mutation.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this volume-set dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn set_volume_information(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -252,7 +252,7 @@ unsafe extern "C" fn set_volume_information(device: PDEVICE_OBJECT, irp: PIRP) -
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active directory-control dispatch.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this directory-control dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn directory_control(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -267,7 +267,7 @@ unsafe extern "C" fn directory_control(device: PDEVICE_OBJECT, irp: PIRP) -> NTS
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active filesystem-control dispatch.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this filesystem-control dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn file_system_control(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -282,7 +282,7 @@ unsafe extern "C" fn file_system_control(device: PDEVICE_OBJECT, irp: PIRP) -> N
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active device-control dispatch.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this device-control dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn device_control(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -297,7 +297,7 @@ unsafe extern "C" fn device_control(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTAT
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active security query.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this security-query dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn query_security(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -312,7 +312,7 @@ unsafe extern "C" fn query_security(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTAT
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active security mutation.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this security-set dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn set_security(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -327,7 +327,7 @@ unsafe extern "C" fn set_security(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active flush dispatch call.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this flush dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn flush_buffers(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -342,7 +342,7 @@ unsafe extern "C" fn flush_buffers(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATU
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active EA query.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this EA-query dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn query_ea(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -357,7 +357,7 @@ unsafe extern "C" fn query_ea(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active EA mutation.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this EA-set dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn set_ea(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -372,7 +372,7 @@ unsafe extern "C" fn set_ea(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active lock-control dispatch.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this lock-control dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn lock_control(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -387,7 +387,7 @@ unsafe extern "C" fn lock_control(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active shutdown dispatch.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the I/O Manager calls this shutdown dispatch routine with raw device and IRP pointers"
 )]
 unsafe extern "C" fn shutdown(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -417,7 +417,7 @@ unsafe extern "C" fn plug_and_play(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATU
 /// `device` and `irp` must be the live objects supplied to the active callback for `major`.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "every dispatch routine funnels its raw device and IRP pair here, and the caller must keep both live for decoding and error completion"
 )]
 unsafe fn dispatch(device: PDEVICE_OBJECT, irp: PIRP, major: DispatchMajor) -> NTSTATUS {
     let received = match unsafe {

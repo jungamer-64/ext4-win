@@ -9,7 +9,7 @@ use super::*;
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the cancel destination callback receives the type-erased raw reactor context bound at initialization"
 )]
 pub(super) unsafe fn publish_active_cancel(context: NonNull<c_void>, index: usize) {
     let reactor = unsafe {
@@ -137,7 +137,7 @@ impl CompletionReactor {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "active cancellation calls IoCancelIrp or FsRtl oplock cancellation on raw identities that the active phase retains"
     )]
     pub(super) fn request_active_cancel(&self, index: usize) {
         let disposition = self.with_slots(|slots| {

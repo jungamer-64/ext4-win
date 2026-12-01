@@ -324,7 +324,7 @@ fn volume_open_flag_rejects_node_stream_context() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test wraps stack-local FILE_OBJECT fixtures as the raw kernel handles that volume locking consumes"
 )]
 fn mounted_volume_lock_policy_is_owned_by_one_file_object() {
     let mut owner_file = wdk_sys::FILE_OBJECT::default();
@@ -409,7 +409,7 @@ fn mounted_volume_lock_policy_is_owned_by_one_file_object() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test wraps stack-local FILE_OBJECT fixtures as the raw kernel handles that dismount and cleanup consume"
 )]
 fn mounted_volume_dismount_is_terminal_and_cleanup_can_release_lock() -> Result<(), DriverError> {
     let mut owner_file = wdk_sys::FILE_OBJECT::default();
@@ -747,7 +747,7 @@ fn raw_transfer_checks_sector_geometry_selected_extent_and_checked_offsets() {
 /// Returns an error when the test IRP boundary or `operation` rejects the FILE_OBJECT.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the helper wraps stack-local device and FILE_OBJECT fixtures as the raw kernel handles an active operation consumes"
 )]
 fn with_active_file_object<R>(
     file: &mut wdk_sys::FILE_OBJECT,
@@ -846,7 +846,7 @@ fn shutdown_registration_status_maps_success_and_failure() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test wraps a stack-local DEVICE_OBJECT as the raw kernel device whose alignment is decoded"
 )]
 fn kernel_device_decodes_transfer_alignment_requirement() {
     let mut device = wdk_sys::DEVICE_OBJECT {
@@ -872,7 +872,7 @@ fn kernel_device_decodes_transfer_alignment_requirement() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test offsets raw pointers into a local buffer to produce misaligned transfer addresses"
 )]
 fn no_intermediate_transfer_validates_range_and_buffer_alignment() {
     let buffer_alignment =
@@ -996,7 +996,7 @@ fn native_sector_geometry_controls_direct_ranges_and_allocation_units() -> Resul
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test passes a null raw pointer to the FILE_OBJECT constructor to observe its rejection"
 )]
 fn kernel_file_object_rejects_null_raw_pointer() {
     assert_eq!(
@@ -1272,7 +1272,7 @@ fn oplock_control_accepts_the_exact_directory_stream() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test reads the notification name descriptor through the raw pointer the live CCB publishes to FsRtl"
 )]
 fn opened_directory_reuses_a_stable_notification_name_descriptor() {
     let volume = NonNull::<VolumeControlBlock>::dangling();
@@ -1522,7 +1522,7 @@ fn regular_file_handle_retains_write_authority() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test reads the QuadPart arm of the FILE_OBJECT's LARGE_INTEGER position union"
 )]
 fn asynchronous_and_paging_io_do_not_advance_position() {
     let volume = NonNull::<VolumeControlBlock>::dangling();

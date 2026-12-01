@@ -89,7 +89,7 @@ impl KernelWideInconsistency {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "unrecoverable kernel inconsistency terminates through KeBugCheckEx, which is reachable only through the native ABI"
     )]
     pub(crate) fn bugcheck(self) -> ! {
         unsafe {
@@ -164,7 +164,7 @@ impl FatalReason {
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "KeBugCheckEx is a kernel export without a wdk-sys binding, so it is declared here for the terminal bugcheck path"
 )]
 unsafe extern "system" {
     /// Kernel terminal bugcheck routine.

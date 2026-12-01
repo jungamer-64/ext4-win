@@ -26,7 +26,7 @@ pub(super) struct FileControlBlockLedgerLock {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the executive resource is shared through a raw address and serialized by native resource routines rather than a Rust lock"
 )]
 // SAFETY: Production access uses executive-resource routines against initialized storage whose
 // owner moves without invalidating native pointers. The host backend is a `Mutex`. Both provide
@@ -60,7 +60,7 @@ impl FileControlBlockLedgerLock {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "the ERESOURCE must be initialized in place in nonpaged storage whose address the executive retains"
         )
     )]
     pub(super) fn try_new() -> DriverResult<Self> {
@@ -93,7 +93,7 @@ impl FileControlBlockLedgerLock {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "acquisition enters a critical region and takes the native executive resource exclusively"
         )
     )]
     pub(super) fn acquire(&self) -> FileControlBlockLedgerGuard<'_> {
@@ -130,7 +130,7 @@ impl Drop for FileControlBlockLedgerGuard<'_> {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "the guard releases the native executive resource and leaves the critical region on the acquiring thread"
         )
     )]
     fn drop(&mut self) {
@@ -147,7 +147,7 @@ impl Drop for FileControlBlockLedgerGuard<'_> {
 impl Drop for FileControlBlockLedgerLock {
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the ERESOURCE is deleted through its native routine before its nonpaged storage is freed"
     )]
     fn drop(&mut self) {
         let status = unsafe {

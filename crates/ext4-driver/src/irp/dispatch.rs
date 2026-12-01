@@ -104,7 +104,7 @@ impl DispatchTarget {
     /// Returns an error when either the device object or IRP pointer is null.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "dispatch decoding receives raw device and IRP pointers from the I/O Manager, and only the caller can attest their liveness"
     )]
     pub(crate) unsafe fn decode(device: PDEVICE_OBJECT, irp: PIRP) -> Result<Self, DriverError> {
         // SAFETY: The caller guarantees that every non-null callback device remains live.

@@ -653,7 +653,7 @@ unsafe impl Send for FileObjectCacheLease {}
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the FCB table and mutation registry are UnsafeCell state serialized by the ledger's executive resource rather than a Rust lock"
 )]
 // SAFETY: Every production and test access to `table`, `oplock_mutations`, and an FCB's
 // ledger-owned mutable fields is serialized by `lock`; no collection reference escapes the guard.
@@ -952,7 +952,7 @@ impl FileControlBlockLedger {
     /// Returns an error when allocation, reference growth, or share validation fails.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "opening mutates the UnsafeCell FCB table under the ledger's executive resource and borrows the VCB's pinned stream field"
     )]
     fn open(
         &self,
@@ -1078,7 +1078,7 @@ impl FileControlBlockLedger {
     /// Attempts to reuse an existing entry without allocating a candidate FCB.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "lookup mutates the UnsafeCell FCB table and open state under the ledger's executive resource"
     )]
     fn try_open_present(
         &self,
@@ -1114,7 +1114,7 @@ impl FileControlBlockLedger {
     /// Releases a share claim and selects ready link deletions while retaining the FCB.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "share release mutates UnsafeCell open state reached through a table-validated FCB pointer under the executive resource"
     )]
     pub(super) fn release_share_access(
         &self,
@@ -1232,7 +1232,7 @@ impl FileControlBlockLedger {
     /// Atomically releases a share claim and the same FILE_OBJECT's final FCB reference.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "share and reference release mutate UnsafeCell table state through a raw FCB pointer under the executive resource"
     )]
     pub(super) fn release_share_access_and_reference(
         &self,
@@ -1268,7 +1268,7 @@ impl FileControlBlockLedger {
     /// Releases one FILE_OBJECT's final FCB reference at close.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "close releases the FILE_OBJECT lease from the UnsafeCell table through a raw FCB pointer under the executive resource"
     )]
     pub(super) fn close(&self, fcb: NonNull<FileControlBlock>) {
         let native_resident = unsafe {
@@ -2171,7 +2171,7 @@ impl FileControlBlockLedger {
     /// Returns whether every namespace FILE_OBJECT has released its FCB reference.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "emptiness is observed from the UnsafeCell table and mutation registry under the executive resource"
     )]
     pub(super) fn is_empty(&self) -> bool {
         let _guard = self.lock.acquire();
@@ -2251,7 +2251,7 @@ impl FileControlBlockLedger {
     /// Returns access-denied while active inode handles reject replacement.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "replaceability is observed from UnsafeCell table and FCB open state under the executive resource"
     )]
     pub(super) fn ensure_node_replaceable(&self, node: NodeId) -> DriverResult<()> {
         let _guard = self.lock.acquire();
@@ -2281,7 +2281,7 @@ impl VolumeControlBlock {
     /// Returns an error when FCB allocation/reference growth or Windows share validation fails.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "reopening reaches the mounted stream owner through the actor-retained raw pointer and mutates the ledger under its own resource"
     )]
     pub(crate) fn open_existing_file_control_block(
         volume: NonNull<Self>,
@@ -2315,7 +2315,7 @@ impl VolumeControlBlock {
 /// Returns an error without changing either count when reference growth or share validation fails.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "reuse accounting mutates UnsafeCell open state and native share maps through a table-validated FCB pointer"
 )]
 fn record_reused_file_control_block_open(
     table: &FcbRegistry,
@@ -2356,7 +2356,7 @@ fn record_reused_file_control_block_open(
 /// Returns an error when Windows rejects the requested share claim.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "share accounting mutates UnsafeCell open state through a table-validated FCB pointer under the executive resource"
 )]
 fn record_file_control_block_share(
     table: &FcbRegistry,

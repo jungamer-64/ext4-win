@@ -58,7 +58,7 @@ fn scan_lifetime_rejects_user_origin_before_file_object_access() -> Result<(), D
 /// Binds one live stack-local device fixture to the raw WDK boundary.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the fixture wraps a test-owned DEVICE_OBJECT as the raw kernel device handle that production code consumes"
 )]
 fn kernel_device_fixture(device: &mut wdk_sys::DEVICE_OBJECT) -> Option<KernelDevice> {
     unsafe {
@@ -70,7 +70,7 @@ fn kernel_device_fixture(device: &mut wdk_sys::DEVICE_OBJECT) -> Option<KernelDe
 /// Binds one live stack-local IRP fixture to the private completion boundary.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the fixture wraps a test-owned IRP as the raw kernel IRP handle that production code consumes"
 )]
 fn kernel_irp_fixture(irp: &mut wdk_sys::IRP) -> Option<KernelIrp> {
     unsafe {
@@ -85,7 +85,7 @@ fn kernel_irp_fixture(irp: &mut wdk_sys::IRP) -> Option<KernelIrp> {
 /// Returns invalid parameter when either fixture cannot cross the raw dispatch boundary.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the fixture builds the raw dispatch pair that production dispatch receives from the I/O Manager"
 )]
 fn received_irp_fixture(
     device: &mut wdk_sys::DEVICE_OBJECT,
@@ -100,7 +100,7 @@ fn received_irp_fixture(
 /// Creates test completion ownership from live stack-local fixtures.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the fixture grants completion ownership of a test-owned IRP, which production code accepts only from raw dispatch"
 )]
 fn owned_irp_fixture(device: KernelDevice, irp: &mut wdk_sys::IRP) -> Option<OwnedIrp> {
     unsafe {
@@ -114,7 +114,7 @@ use core::ptr::NonNull;
 /// Reads the active IRP status union arm.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the IRP status is the Status arm of the IoStatus C union, which tests read after completion wrote it"
 )]
 fn irp_status(irp: &wdk_sys::IRP) -> wdk_sys::NTSTATUS {
     unsafe {
@@ -699,7 +699,7 @@ fn all_information_publication_preserves_upstream_fields() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test passes null raw device and IRP pointers to dispatch admission to observe their rejection"
 )]
 fn null_dispatch_target_is_invalid_parameter() {
     let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -739,7 +739,7 @@ fn decoded_dispatch_target_preserves_pointers() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test reads the IoStatus union arm that completion just wrote"
 )]
 fn irp_completion_writes_status_and_information_together() {
     let mut irp = wdk_sys::IRP::default();
@@ -764,7 +764,7 @@ fn irp_completion_writes_status_and_information_together() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test reads the IoStatus union arm that failed completion just wrote"
 )]
 fn failed_irp_completion_writes_zero_information() {
     let mut irp = wdk_sys::IRP::default();
@@ -851,7 +851,7 @@ fn create_symlink_reparse_buffer_seals_only_exact_matching_wire_data() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test reads the IRP tail overlay and reclaims the auxiliary buffer that create completion published as a raw pointer"
 )]
 fn create_reparse_completion_transfers_exact_auxiliary_buffer() {
     const EXPECTED: [u8; 22] = [
@@ -915,7 +915,7 @@ fn create_reparse_completion_transfers_exact_auxiliary_buffer() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test reads the IRP tail overlay union that create completion initialized"
 )]
 fn create_handle_completion_publishes_exact_action() {
     for (action, expected) in [
@@ -960,7 +960,7 @@ fn create_handle_completion_publishes_exact_action() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test reads the IRP tail overlay union that create completion initialized"
 )]
 fn create_oplock_break_completion_preserves_status_and_action() {
     let mut device_object = wdk_sys::DEVICE_OBJECT::default();
@@ -999,7 +999,7 @@ fn create_oplock_break_completion_preserves_status_and_action() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test reads the IRP tail overlay union after failed create completion"
 )]
 fn failed_create_completion_never_publishes_auxiliary_buffer() {
     let mut device_object = wdk_sys::DEVICE_OBJECT::default();
@@ -1146,7 +1146,7 @@ fn mount_volume_stack_preserves_vpb_and_target() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
 )]
 fn file_system_control_stack_decodes_supported_user_control() {
     let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
@@ -1367,7 +1367,7 @@ fn oplock_control_action_is_conservative_at_the_buffered_boundary() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
 )]
 fn create_stack_preserves_access_share_options_and_ea_length() {
     let mut file_object_storage = wdk_sys::FILE_OBJECT::default();
@@ -1926,7 +1926,7 @@ fn create_stack_rejects_unsupported_options_before_handler() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
 )]
 fn query_ea_stack_decodes_name_selection_length_and_emission() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -2036,7 +2036,7 @@ fn query_ea_stack_distinguishes_restart_from_current_cursor() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
 )]
 fn set_ea_stack_preserves_file_object_and_length() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -2067,7 +2067,7 @@ fn set_ea_stack_preserves_file_object_and_length() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
 )]
 fn query_security_stack_preserves_file_object_information_and_length() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -2232,7 +2232,7 @@ fn volume_information_stack_rejects_unsupported_class_before_handler() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
 )]
 fn set_security_stack_preserves_file_object_information_and_descriptor() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -2630,7 +2630,7 @@ fn set_file_stack_decodes_position_information() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
 )]
 fn query_file_stack_preserves_file_object_length_and_class() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -2730,7 +2730,7 @@ fn query_file_stack_decodes_name_attribute_tag_and_link_classes() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
 )]
 fn set_file_stack_preserves_file_object_length_and_class() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -2880,7 +2880,7 @@ fn file_information_stack_rejects_unsupported_class_before_handler() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
 )]
 fn query_directory_stack_decodes_restart_pattern_length_class_and_emission() {
     let mut stack = wdk_sys::IO_STACK_LOCATION::default();
@@ -3076,7 +3076,7 @@ fn query_directory_stack_decodes_index_cursor() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the test rebuilds the kernel FILE_OBJECT handle from its own fixture pointer to compare it with the decoded stack"
 )]
 fn notify_directory_stack_decodes_filter_and_scope() {
     let mut file_object_storage = wdk_sys::FILE_OBJECT::default();

@@ -239,7 +239,7 @@ pub(crate) use wdk_sys::ntddk::{
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the native requestor-subject helpers and the wdmsec secure device-creation routine have no wdk-sys binding, so their C ABI is declared here"
 )]
 #[cfg(not(test))]
 #[link(name = "wdmsec", kind = "static")]
@@ -361,7 +361,7 @@ pub(crate) use wdk_sys::ntddk::{
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the native C boundary for FsRtl notification, SEH-protected capture, stream headers and configuration registry access is declared here for the safe wrappers"
 )]
 unsafe extern "system" {
     /// Initializes unowned FsRtl synchronization storage at PASSIVE_LEVEL.

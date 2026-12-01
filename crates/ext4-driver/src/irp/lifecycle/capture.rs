@@ -176,7 +176,7 @@ struct CapturedDataMapping {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the mapping is an opaque raw system-buffer or MDL address, so moving it with its owning IRP across threads needs an explicit Send assertion"
 )]
 // SAFETY: The I/O Manager keeps the system buffer or locked MDL mapping valid until the owning IRP
 // completes. The mapping remains opaque and is consumed only through checked native copies.
@@ -423,7 +423,7 @@ struct CapturedAuxiliaryInput {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the captured input owns a raw nonpaged allocation, so moving it inside the device-mailbox payload needs an explicit Send assertion"
 )]
 // SAFETY: The immutable nonpaged allocation is uniquely owned and crosses threads only inside the
 // typed device-mailbox payload whose publication requires `Send`.
@@ -438,7 +438,7 @@ impl CapturedAuxiliaryInput {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "the EA name list is copied by the native SEH-protected capture boundary into a raw allocation whose ownership the constructor takes over"
         )
     )]
     fn capture_ea_name_list(
@@ -510,7 +510,7 @@ impl CapturedAuxiliaryInput {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "the search pattern is copied by the native SEH-protected capture boundary into a raw allocation whose ownership the constructor takes over"
         )
     )]
     fn capture_directory_pattern(
@@ -573,7 +573,7 @@ impl CapturedAuxiliaryInput {
     /// Borrows the exact captured bytes.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the snapshot is a raw native allocation, so its initialized bytes are borrowed by rebuilding a slice from the owned pointer and length"
     )]
     fn as_slice(&self) -> &[u8] {
         unsafe {
@@ -588,7 +588,7 @@ impl Drop for CapturedAuxiliaryInput {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "the snapshot's raw native allocation is released through the native free routine that matches its capture"
         )
     )]
     fn drop(&mut self) {
@@ -1987,7 +1987,7 @@ pub(crate) struct CapturedSetSecurityDescriptor {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the captured descriptor owns a raw nonpaged allocation, so moving it inside the device-mailbox payload needs an explicit Send assertion"
 )]
 // SAFETY: Capture returns an immutable nonpaged allocation without requestor aliases. Unique
 // ownership crosses threads only inside the typed device-mailbox payload and Drop frees it once.
@@ -2003,7 +2003,7 @@ impl CapturedSetSecurityDescriptor {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "the security descriptor is copied and validated by the native capture boundary into a raw aligned allocation owned by the result"
         )
     )]
     fn capture(
@@ -2057,7 +2057,7 @@ impl CapturedSetSecurityDescriptor {
     /// Borrows the immutable descriptor snapshot.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the descriptor snapshot is a raw native allocation, so its bytes are borrowed by rebuilding a slice from the owned pointer and length"
     )]
     fn as_slice(&self) -> &[u8] {
         unsafe {
@@ -2073,7 +2073,7 @@ impl Drop for CapturedSetSecurityDescriptor {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "the descriptor snapshot's raw native allocation is released through the native free routine that matches its capture"
         )
     )]
     fn drop(&mut self) {
@@ -2204,7 +2204,7 @@ mod tests {
     /// request borrows or invalidate the published pointers with exclusive reborrows.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the test target publishes a fixture IRP stack location through raw pointers, as the I/O Manager would before dispatch"
     )]
     unsafe fn build_target(
         device: *mut wdk_sys::DEVICE_OBJECT,
@@ -2717,7 +2717,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the test drives capture against fixture IRP buffers and reads the sealed Read union arm through raw pointers"
     )]
     fn prepared_read_seals_stack_and_borrows_the_original_output_mapping() {
         let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -2794,7 +2794,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the test mutates the retained requestor input through its raw pointer to model foreign writes and reads the sealed Write union arm"
     )]
     fn prepared_write_seals_stack_and_borrows_the_original_input_mapping() {
         let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -3350,7 +3350,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the test reads the IRP tail overlay and driver-context union arm that queue publication selected"
     )]
     fn queue_context_publish_peek_take_clears_slot_zero() {
         let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -3396,7 +3396,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the test reads the IRP tail overlay and driver-context union arm that queue publication selected"
     )]
     fn lifecycle_queue_context_markers_remain_distinct() {
         let mut irp = wdk_sys::IRP::default();

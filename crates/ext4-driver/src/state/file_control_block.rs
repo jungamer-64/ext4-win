@@ -25,7 +25,7 @@ pub(crate) struct FileControlBlock {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "FsRtl and the owner ledger share the FCB through raw pointers; its native lock package and resource-guarded state serialize every interior field"
 )]
 // SAFETY: `volume`, `owner`, and `node` are immutable after construction. FsRtl synchronizes its
 // opaque byte-range lock package, while `open_state` is accessed only under the owner ledger's
@@ -1010,7 +1010,7 @@ impl FileByteRangeLocks {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "the FsRtl FILE_LOCK is initialized in place in storage the new FCB owns"
         )
     )]
     fn new() -> Self {
@@ -1059,7 +1059,7 @@ impl FileByteRangeLocks {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "read admission calls FsRtl byte-range checks with the native lock state and the raw FILE_OBJECT and requestor"
         )
     )]
     fn permits_read(
@@ -1105,7 +1105,7 @@ impl FileByteRangeLocks {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "write admission calls FsRtl byte-range checks with the native lock state and the raw FILE_OBJECT and requestor"
         )
     )]
     fn permits_write(
@@ -1149,7 +1149,7 @@ impl Drop for FileByteRangeLocks {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "the FsRtl FILE_LOCK is uninitialized through its native routine when the FCB is destroyed"
         )
     )]
     fn drop(&mut self) {

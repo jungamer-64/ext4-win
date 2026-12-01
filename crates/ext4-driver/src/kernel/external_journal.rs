@@ -28,7 +28,7 @@ impl Drop for SharedExternalJournalCandidate {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "the candidate releases the FILE_OBJECT reference that IoGetDeviceObjectPointer transferred to it"
         )
     )]
     fn drop(&mut self) {
@@ -44,7 +44,7 @@ impl Drop for SharedExternalJournalCandidate {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the candidate holds raw referenced kernel objects, so moving it with the mount operation needs an explicit Send assertion"
 )]
 // SAFETY: The referenced kernel objects are immutable identities; discovery and final release are
 // serialized by the mount operation on the reactor thread.
@@ -164,7 +164,7 @@ pub(crate) struct SelectedExternalJournal {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the selection keeps the device identity as a raw pointer value, so moving it needs an explicit Send assertion"
 )]
 // SAFETY: The path is owned data and the identity is compared only as an opaque pointer value.
 unsafe impl Send for SelectedExternalJournal {}
@@ -186,7 +186,7 @@ impl ExclusiveExternalJournal {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "opening the journal device calls ZwCreateFile and ObReferenceObjectByHandle with stack-built native structures and takes the returned references"
     )]
     pub(crate) fn open(
         selected: SelectedExternalJournal,
@@ -328,7 +328,7 @@ impl ExclusiveExternalJournal {
 /// inaccessible interface is not a structural error and produces `None`.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "candidate discovery calls IoGetDeviceObjectPointer, which returns referenced kernel objects through raw output pointers"
 )]
 fn open_shared_candidate(path: &[u16]) -> DriverResult<Option<SharedExternalJournalCandidate>> {
     let owned_path = DriverVec::try_copied_from_slice(path)?;
@@ -387,7 +387,7 @@ fn open_shared_candidate(path: &[u16]) -> DriverResult<Option<SharedExternalJour
 /// Returns discovery failure if WDK does not produce a base device.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the base-device identity comes from IoGetDeviceAttachmentBaseRef, whose temporary reference must be dropped natively"
 )]
 fn base_device_identity(device: KernelDevice) -> DriverResult<NonNull<c_void>> {
     let base = unsafe {
@@ -407,7 +407,7 @@ fn base_device_identity(device: KernelDevice) -> DriverResult<NonNull<c_void>> {
 /// Releases a successful pre-lease `ZwCreateFile` handle.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "a pre-lease kernel file handle is closed through ZwClose"
 )]
 fn close_handle(handle: wdk_sys::HANDLE) {
     unsafe {
@@ -421,7 +421,7 @@ fn close_handle(handle: wdk_sys::HANDLE) {
 /// Releases both pre-lease ownerships after exclusive-open validation fails.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "pre-lease object and handle references are released through the native Ob and Zw routines"
 )]
 fn release_file_and_handle(file_object: NonNull<wdk_sys::FILE_OBJECT>, handle: wdk_sys::HANDLE) {
     unsafe {
@@ -446,7 +446,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the test passes a boxed DEVICE_OBJECT as a raw kernel device to the host discovery guard"
     )]
     fn live_discovery_is_not_forged_by_host_tests() {
         let Ok(mut device_fixture) =

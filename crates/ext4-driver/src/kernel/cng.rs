@@ -90,7 +90,7 @@ struct BCryptBufferDesc {
 #[cfg_attr(test, link(name = "Bcrypt"))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "kernel-mode hashing and key derivation are provided only by the CNG C ABI, declared here for the safe wrappers below"
 )]
 unsafe extern "system" {
     fn BCryptOpenAlgorithmProvider(
@@ -200,7 +200,7 @@ impl OwnedAlgorithmHandle {
     /// Returns an error when CNG cannot open the provider or returns a null handle.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "opening a CNG algorithm provider writes its handle through a raw output pointer"
     )]
     fn open(identifier: &[u16]) -> DriverResult<Self> {
         let mut raw = core::ptr::null_mut();
@@ -223,7 +223,7 @@ impl OwnedAlgorithmHandle {
 impl Drop for OwnedAlgorithmHandle {
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the CNG provider handle is closed through the native ABI once every dependent object has ended"
     )]
     fn drop(&mut self) {
         let _status = unsafe {
@@ -422,7 +422,7 @@ impl ReusableHash {
     /// returned handle validation fails.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "CNG constructs the reusable hash inside a caller-supplied raw object allocation that must stay address-stable"
     )]
     fn try_new(provider: Shared<HashProvider>) -> DriverResult<Self> {
         let mut object = DriverVec::try_repeated_copy(0_u8, provider.get().object_bytes)?;
@@ -459,7 +459,7 @@ impl ReusableHash {
     /// length overflows, or CNG hashing/finalization fails.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "hashing passes raw input and output buffers to the CNG hash handle owned by this operation"
     )]
     fn digest<const N: usize>(&mut self, input: &[u8]) -> Ext4Result<[u8; N]> {
         if self.provider.get().digest_bytes != N {
@@ -492,7 +492,7 @@ impl ReusableHash {
 impl Drop for ReusableHash {
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the CNG hash handle is destroyed through the native ABI before its backing object allocation is freed"
     )]
     fn drop(&mut self) {
         let _status = unsafe {
@@ -516,7 +516,7 @@ impl core::fmt::Debug for ReusableHash {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the hash holds raw CNG handles and object storage, so moving them together across threads needs an explicit Send assertion"
 )]
 // SAFETY: The object, handle and provider lease move together. Native buffers remain at their
 // allocation addresses, mutable hash access requires &mut self, and the provider stays retained
@@ -544,7 +544,7 @@ impl GeneratedKey<'_> {
 impl Drop for GeneratedKey<'_> {
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the CNG key handle is destroyed through the native ABI and its secret-bearing object bytes are then cleared"
     )]
     fn drop(&mut self) {
         let _status = unsafe {
@@ -587,7 +587,7 @@ impl CryptographicOperation for CngOperation {
 
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "HKDF derivation passes raw key, info and output buffers to the CNG key-derivation ABI"
     )]
     fn hkdf_sha512(&mut self, key: &[u8], info: &[u8], output: &mut [u8]) -> Ext4Result<()> {
         let generated = generate_key(self.hkdf.get(), self.key_object.as_mut_slice(), key)?;
@@ -709,7 +709,7 @@ enum CipherDirection {
 /// non-null key handle.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "CNG generates the key inside a caller-supplied raw object allocation that must outlive the returned key handle"
 )]
 fn generate_key<'object>(
     provider: &'object SymmetricProvider,
@@ -796,7 +796,7 @@ fn crypt_xts(
 /// reports a short result.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "CNG encrypts or decrypts in place through raw buffer and IV pointers under the generated key"
 )]
 fn crypt_in_place(
     key: &GeneratedKey<'_>,
@@ -1059,7 +1059,7 @@ fn copy_equal(destination: &mut [u8], source: &[u8]) -> Ext4Result<()> {
 /// an unexpected byte length.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "property queries write into raw output storage through the CNG ABI"
 )]
 fn query_usize_property(algorithm: &OwnedAlgorithmHandle, property: &[u16]) -> DriverResult<usize> {
     let mut value = 0_u32;
@@ -1091,7 +1091,7 @@ fn query_usize_property(algorithm: &OwnedAlgorithmHandle, property: &[u16]) -> D
 /// Returns an error when the property byte length is not representable or CNG rejects the value.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "property updates pass raw NUL-terminated UTF-16 strings to the CNG ABI"
 )]
 fn set_wide_property(
     algorithm: &mut OwnedAlgorithmHandle,
@@ -1122,7 +1122,7 @@ fn set_wide_property(
 /// Returns an error when the property byte length is not representable or CNG rejects the value.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "property updates pass raw NUL-terminated UTF-16 strings to the CNG ABI for a generated key object"
 )]
 fn set_wide_property_core(object: *mut c_void, property: &[u16], value: &[u16]) -> Ext4Result<()> {
     let value_bytes = value
@@ -1150,7 +1150,7 @@ fn set_wide_property_core(object: *mut c_void, property: &[u16], value: &[u16]) 
 /// Returns an error when the ABI length is not representable or CNG rejects the value.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "property updates pass raw ULONG storage to the CNG ABI for a generated key object"
 )]
 fn set_u32_property_core(object: *mut c_void, property: &[u16], mut value: u32) -> Ext4Result<()> {
     let value_bytes =

@@ -66,7 +66,7 @@ pub(super) fn release_operation_reservation(admitted: &AtomicUsize) {
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the cancel-safe queue invokes this insertion callback with raw CSQ and IRP pointers under its lock"
 )]
 pub(super) unsafe extern "C" fn csq_insert_irp(csq: PIO_CSQ, irp: PIRP) {
     let Some(reactor) = (unsafe {
@@ -88,7 +88,7 @@ pub(super) unsafe extern "C" fn csq_insert_irp(csq: PIO_CSQ, irp: PIRP) {
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the cancel-safe queue invokes this removal callback with raw CSQ and IRP pointers under its lock"
 )]
 pub(super) unsafe extern "C" fn csq_remove_irp(csq: PIO_CSQ, irp: PIRP) {
     let Some(reactor) = (unsafe {
@@ -110,7 +110,7 @@ pub(super) unsafe extern "C" fn csq_remove_irp(csq: PIO_CSQ, irp: PIRP) {
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the cancel-safe queue invokes this peek callback with raw CSQ, IRP and context pointers under its lock"
 )]
 pub(super) unsafe extern "C" fn csq_peek_next_irp(csq: PIO_CSQ, irp: PIRP, context: PVOID) -> PIRP {
     let Some(reactor) = (unsafe {
@@ -132,7 +132,7 @@ pub(super) unsafe extern "C" fn csq_peek_next_irp(csq: PIO_CSQ, irp: PIRP, conte
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the cancel-safe queue invokes this lock callback with raw CSQ and IRQL storage pointers"
 )]
 pub(super) unsafe extern "C" fn csq_acquire_lock(csq: PIO_CSQ, irql: wdk_sys::PKIRQL) {
     let Some(reactor) = (unsafe {
@@ -160,7 +160,7 @@ pub(super) unsafe extern "C" fn csq_acquire_lock(csq: PIO_CSQ, irql: wdk_sys::PK
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the cancel-safe queue invokes this unlock callback with the raw CSQ pointer and saved IRQL"
 )]
 pub(super) unsafe extern "C" fn csq_release_lock(csq: PIO_CSQ, irql: wdk_sys::KIRQL) {
     let Some(reactor) = (unsafe {
@@ -182,7 +182,7 @@ pub(super) unsafe extern "C" fn csq_release_lock(csq: PIO_CSQ, irql: wdk_sys::KI
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the cancel-safe queue hands an exclusively removed canceled IRP to this callback as a raw pointer"
 )]
 pub(super) unsafe extern "C" fn csq_complete_canceled_irp(csq: PIO_CSQ, irp: PIRP) {
     let Some(reactor) = (unsafe {
@@ -211,7 +211,7 @@ pub(super) unsafe extern "C" fn csq_complete_canceled_irp(csq: PIO_CSQ, irp: PIR
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "CSQ callbacks receive only the embedded IO_CSQ address, so the reactor is recovered from its repr(C) first field"
 )]
 unsafe fn reactor_from_csq<'reactor>(csq: PIO_CSQ) -> Option<&'reactor CompletionReactor> {
     let reactor = NonNull::new(csq.cast::<CompletionReactor>())?;
@@ -227,7 +227,7 @@ unsafe fn reactor_from_csq<'reactor>(csq: PIO_CSQ) -> Option<&'reactor Completio
 /// `head` must point to exclusive writable storage that remains live for the list lifetime.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the pending list is an intrusive LIST_ENTRY chain whose head self-links are written through raw pointers"
 )]
 pub(super) unsafe fn initialize_list_head(head: PLIST_ENTRY) {
     unsafe {
@@ -247,7 +247,7 @@ pub(super) unsafe fn initialize_list_head(head: PLIST_ENTRY) {
 /// `head` must identify a live initialized list protected against concurrent mutation.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "observes an intrusive LIST_ENTRY head through its raw link pointer"
 )]
 pub(super) unsafe fn list_is_empty(head: PLIST_ENTRY) -> bool {
     unsafe {
@@ -262,7 +262,7 @@ pub(super) unsafe fn list_is_empty(head: PLIST_ENTRY) -> bool {
 /// `head` must identify a live initialized list whose owning lock is held by the caller.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "unlinks the first node of an intrusive LIST_ENTRY chain under a lock that only the caller holds"
 )]
 pub(super) unsafe fn remove_head_list(head: PLIST_ENTRY) -> Option<NonNull<LIST_ENTRY>> {
     let entry = unsafe {
@@ -285,7 +285,7 @@ pub(super) unsafe fn remove_head_list(head: PLIST_ENTRY) -> Option<NonNull<LIST_
 /// The caller must hold the list lock; both pointers must be live and `entry` must be unlinked.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "links a node into an intrusive LIST_ENTRY chain whose tail may alias the head, under a lock the caller holds"
 )]
 pub(super) unsafe fn insert_tail_list(head: PLIST_ENTRY, entry: PLIST_ENTRY) {
     let previous = unsafe {
@@ -316,7 +316,7 @@ pub(super) unsafe fn insert_tail_list(head: PLIST_ENTRY, entry: PLIST_ENTRY) {
 /// The caller must hold the list lock and `entry` must be a live linked member.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "unlinks a node from an intrusive LIST_ENTRY chain by rewriting both neighbors' raw links under the caller's lock"
 )]
 unsafe fn remove_entry_list(entry: PLIST_ENTRY) {
     let previous = unsafe {
@@ -347,7 +347,7 @@ unsafe fn remove_entry_list(entry: PLIST_ENTRY) {
 /// A non-null `irp` must be live and exclusively retained by the CSQ operation.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "projects the IRP's embedded list entry by raw field address so cancellation-owned fields stay unborrowed"
 )]
 pub(super) unsafe fn irp_list_entry(irp: PIRP) -> Option<PLIST_ENTRY> {
     let irp = NonNull::new(irp)?;
@@ -373,7 +373,7 @@ const IRP_LIST_ENTRY_OFFSET: usize = core::mem::offset_of!(wdk_sys::IRP, Tail)
 /// `entry` must be the embedded list node of a live WDK IRP.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "recovers the IRP from its embedded list entry by containing-record pointer conversion"
 )]
 pub(super) unsafe fn irp_from_list_entry(entry: PLIST_ENTRY) -> PIRP {
     entry
@@ -388,7 +388,7 @@ pub(super) unsafe fn irp_from_list_entry(entry: PLIST_ENTRY) -> PIRP {
 /// `irp` must be a live queued IRP whose context cannot change while the queue lock is held.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "selection compares the context published in a queued IRP's raw driver slot while the queue lock retains it"
 )]
 unsafe fn queued_irp_matches_context(irp: PIRP, context: PVOID) -> bool {
     let Some(irp) = (unsafe {
@@ -452,7 +452,7 @@ impl CompletionReactor {
     /// Removes and completes every queued ordinary request for one FILE_OBJECT.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "removes pending IRPs for a closing FILE_OBJECT through the native cancel-safe queue"
     )]
     pub(super) fn cancel_pending_ordinary(&self, file_object: KernelFileObject) {
         let selection = PendingIrpSelection::cleanup(file_object);
@@ -478,7 +478,7 @@ impl CompletionReactor {
     /// Publishes a pending IRP to the CSQ, then wakes the reactor for its admission event.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "enqueueing moves a raw IRP into the native cancel-safe queue or the lock-protected terminal FIFO"
     )]
     fn enqueue(
         &self,
@@ -537,7 +537,7 @@ impl CompletionReactor {
     /// Removes the next queued IRP matching an optional synchronous selection.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "removal takes the next raw IRP from the native cancel-safe queue, or from the test list under the test reactor"
     )]
     pub(super) fn remove_next_irp(&self, selection: Option<&PendingIrpSelection>) -> PIRP {
         let context = selection.map_or(core::ptr::null_mut(), |selection| {
@@ -570,7 +570,7 @@ impl CompletionReactor {
     /// The caller must hold the queue lock and `irp` must be live and currently unlinked.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "inserts a raw IRP's intrusive list entry into the locked pending list on behalf of the CSQ callback"
     )]
     unsafe fn insert_irp(&self, irp: PIRP) {
         let Some(entry) = (unsafe {
@@ -591,7 +591,7 @@ impl CompletionReactor {
     /// The caller must hold the queue lock and `irp` must be live and linked in this queue.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "removes a raw IRP's intrusive list entry from the locked pending list on behalf of the CSQ callback"
     )]
     unsafe fn remove_irp(&self, irp: PIRP) {
         let Some(entry) = (unsafe {
@@ -612,7 +612,7 @@ impl CompletionReactor {
     /// The caller must hold the queue lock; a non-null `irp` must be live and linked in this queue.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "walks the locked intrusive pending list through raw IRP list entries on behalf of the CSQ peek callback"
     )]
     unsafe fn peek_next_irp(&self, irp: PIRP, context: PVOID) -> PIRP {
         let head = self.pending_head.get();
@@ -693,7 +693,7 @@ impl CompletionReactor {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "admission removes raw IRPs from the cancel-safe queue and converts each into a uniquely owned completion owner"
     )]
     pub(super) fn admit_pending_requests(&self) -> bool {
         if self.state() != ReactorState::Running {

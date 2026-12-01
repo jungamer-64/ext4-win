@@ -134,7 +134,7 @@ impl ActiveIrp<'_> {
     /// Returns whether this request is normal handle I/O or paging I/O.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the transfer flags live in the I/O Manager-owned IRP, which the active owner reads through a narrow raw projection that avoids cancellation fields"
     )]
     pub(crate) fn data_io_kind(&self) -> DataIoKind {
         let flags = unsafe {
@@ -172,7 +172,7 @@ impl ActiveIrp<'_> {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "IoGetRequestorProcess queries the live IRP held by this active view through the native boundary"
         )
     )]
     pub(crate) fn requestor_process(&self) -> DriverResult<RequestorProcess> {
@@ -377,7 +377,7 @@ impl ActiveIrp<'_> {
     /// Returns an error when the union holds a master IRP or there is no system buffer.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the system buffer is the AssociatedIrp arm of an IRP C union that only the buffered-I/O flags select, read without borrowing cancellation slots"
     )]
     fn associated_system_buffer(&self) -> Result<NonNull<u8>, DriverError> {
         let flags = unsafe {
@@ -411,7 +411,7 @@ impl ActiveIrp<'_> {
     /// Returns an error when the selected buffer is absent or the MDL is shorter than `length`.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the data buffer is selected from IRP transfer flags and C union fields that only raw projections of the live IRP can read"
     )]
     fn data_buffer_address(&self, length: IrpBufferLength) -> Result<NonNull<u8>, DriverError> {
         let mdl = unsafe {
@@ -548,7 +548,7 @@ impl RequestorOutput<'_> {
 /// Returns an error when the selected range is invalid or exceeds Rust's pointer-offset domain.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "requestor memory may change concurrently, so the window is copied with the WDK shared-memory routine from a raw mapping the caller keeps checked and live"
 )]
 pub(super) unsafe fn copy_requestor_input_window(
     address: Option<NonNull<u8>>,
@@ -594,7 +594,7 @@ pub(super) unsafe fn copy_requestor_input_window(
 /// Returns an error when the selected range is invalid or exceeds Rust's pointer-offset domain.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "requestor memory may be accessed concurrently, so the window is written with the WDK shared-memory routine through a raw mapping the caller keeps checked and live"
 )]
 pub(super) unsafe fn copy_requestor_output_window(
     address: Option<NonNull<u8>>,
@@ -694,7 +694,7 @@ impl ActiveFileObject<'_> {
     /// Returns the related FILE_OBJECT retained by this active create request, when present.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the related FILE_OBJECT is read from the create IRP's raw object field and wrapped for the duration of the owner borrow"
     )]
     pub(crate) fn related_file_object(self) -> Option<Self> {
         let related = unsafe {
@@ -880,7 +880,7 @@ impl ReceivedIrp {
     /// Returns an error when either the device object or IRP pointer is null.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "dispatch receives the raw device and IRP pair from the I/O Manager and the caller must keep it live for the decoded owner"
     )]
     pub(crate) unsafe fn decode(device: PDEVICE_OBJECT, irp: PIRP) -> DriverResult<Self> {
         // SAFETY: The caller retains the raw callback pair for this received completion owner.
@@ -921,7 +921,7 @@ impl ReceivedIrp {
     /// A non-null `irp` must be the live IRP supplied to the active dispatch callback.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "an IRP that cannot be decoded is completed directly from the raw callback pointer, which the caller must keep live"
     )]
     pub(crate) unsafe fn complete_decode_error(irp: PIRP, error: DriverError) -> NTSTATUS {
         let completion = IrpCompletion::from_error(error);
@@ -1395,7 +1395,7 @@ impl OwnedIrp {
     /// still published.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "an IRP removed from the cancel-safe queue arrives as a raw pointer whose exclusive ownership only the caller can attest"
     )]
     pub(super) unsafe fn from_queued_raw(
         device: KernelDevice,
@@ -1427,7 +1427,7 @@ impl OwnedIrp {
     #[cfg(test)]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "host tests construct completion owners from fixture IRPs that the caller keeps live"
     )]
     pub(super) unsafe fn from_test_raw(device: KernelDevice, irp: PIRP) -> Option<Self> {
         let irp = unsafe {
@@ -1449,7 +1449,7 @@ impl OwnedIrp {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "installing a cancel routine writes the IRP's native cancellation fields, which exclusive CSQ removal hands to this owner"
     )]
     pub(crate) fn install_active_cancellation(&mut self, envelope: NonNull<ActiveCancelEnvelope>) {
         if self.active_cancellation.is_some() {
@@ -1593,7 +1593,7 @@ impl OwnedIrp {
     /// Returns the retained terminal notification if registration preparation fails.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "directory notification is delegated to FsRtl with the raw IRP and the notifier decoded from the mounted VCB"
     )]
     pub(crate) fn delegate_directory_notification(
         self,
@@ -1722,7 +1722,7 @@ impl OwnedIrp {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the owner wraps a raw IRP pointer, so moving unique completion authority across reactor and worker threads needs an explicit Send assertion"
 )]
 // SAFETY: After CSQ removal, this unique completion authority moves between the reactor and
 // driver-owned completion or cache-worker envelopes. Capture converts requestor-context inputs
@@ -1899,7 +1899,7 @@ impl KernelIrp {
     /// completion owner.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "constructs a borrowed IRP view from a raw pointer whose liveness only the caller can attest"
     )]
     pub(super) unsafe fn from_raw(irp: PIRP) -> Option<Self> {
         NonNull::new(irp).map(|irp| Self { irp })
@@ -1925,7 +1925,7 @@ impl KernelIrp {
     /// Publishes one queue context into the sole driver-owned IRP context slot.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "queue context is published into the IRP's driver-context slots, which are raw fields shared with the cancel-safe queue"
     )]
     fn publish_queue_context(self, context: QueueContextOwnership) {
         let mut slots = self.driver_context_slots();
@@ -1950,7 +1950,7 @@ impl KernelIrp {
     /// Takes the context after CSQ removal or cancellation transferred exclusive IRP ownership.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "queue context is taken back from the IRP's driver-context slots, rebuilding the Box that publication converted to a raw pointer"
     )]
     fn take_queue_context(self) -> QueueContextOwnership {
         let mut slots = self.driver_context_slots();
@@ -1991,7 +1991,7 @@ impl KernelIrp {
     /// context until this method returns.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the queued context is compared through the IRP's raw driver-context slot while the caller holds the CSQ lock"
     )]
     pub(super) unsafe fn published_queue_context_matches(
         self,
@@ -2064,7 +2064,7 @@ impl KernelIrp {
     /// Writes the raw WDK completion pair after a typed completion path selected its semantics.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "terminal status is written into the IRP's IoStatus block through a narrow raw projection that leaves cancellation fields unborrowed"
     )]
     fn write_status_and_information(self, status: NTSTATUS, information: wdk_sys::ULONG_PTR) {
         let status_block = unsafe {
@@ -2079,7 +2079,7 @@ impl KernelIrp {
     /// Installs a Rust-owned create reparse allocation into the IRP tail overlay.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the create auxiliary buffer is published through a raw slot in the IRP tail overlay that the I/O Manager frees after completion"
     )]
     fn install_create_symlink_reparse_buffer(self, buffer: CreateSymlinkReparseBuffer) {
         let slot = unsafe {
@@ -2102,7 +2102,7 @@ impl KernelIrp {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "completion hands the IRP back to the I/O Manager through the native completion boundary"
         )
     )]
     pub(super) fn finish_completion(self, status: NTSTATUS) -> NTSTATUS {

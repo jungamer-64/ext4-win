@@ -1041,7 +1041,7 @@ impl CompletionReactor {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "waking signals the reactor's native KEVENT through the address-stable device extension shared with completion callbacks"
         )
     )]
     fn wake(&self) {
@@ -1208,7 +1208,7 @@ impl CompletionReactor {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "device authority lives in an UnsafeCell that only the dedicated reactor thread mutates, so access is asserted rather than locked"
     )]
     fn with_target<R>(&self, transition: impl FnOnce(&mut ReactorTarget) -> R) -> R {
         let target = unsafe {
@@ -1223,7 +1223,7 @@ impl CompletionReactor {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the reactor loop drains native intrusive inboxes that only this actor thread owns"
     )]
     fn run(&self, _stack: &ExpandedReactorStack) {
         loop {
@@ -1325,7 +1325,7 @@ impl CompletionReactor {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the actor waits on its native auto-reset KEVENT through the address-stable reactor storage"
     )]
     fn wait_for_event(&self) {
         let status = unsafe {
@@ -2033,7 +2033,7 @@ impl CompletionReactor {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "native callbacks and the reactor thread share the reactor through raw pointers; spin locks and thread confinement serialize its interior fields"
 )]
 // SAFETY: Stable device placement and documented spin-lock/reactor-thread disciplines serialize
 // every interior field.

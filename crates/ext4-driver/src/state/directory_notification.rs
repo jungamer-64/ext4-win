@@ -239,7 +239,7 @@ impl DirectoryChangeNotifier {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "FsRtl notification needs an address-stable LIST_ENTRY and synchronization pointer that are initialized in place inside the VCB"
         )
     )]
     pub(super) fn initialize(&mut self) -> DriverResult<()> {
@@ -303,7 +303,7 @@ impl DirectoryChangeNotifier {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "registration transfers the raw IRP and CCB context to FsRtl together with the VCB's native list and synchronization pointer"
         )
     )]
     pub(crate) fn register(
@@ -367,7 +367,7 @@ impl DirectoryChangeNotifier {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "change reports pass the VCB's native list and synchronization pointer to FsRtl"
         )
     )]
     pub(super) fn report(&self, change: DirectoryChange) {
@@ -425,7 +425,7 @@ impl DirectoryChangeNotifier {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "cleanup passes the raw CCB context with the VCB's native list and synchronization pointer to FsRtl"
         )
     )]
     pub(crate) fn cleanup(&self, context: NonNull<c_void>) {
@@ -493,7 +493,7 @@ impl Drop for DirectoryChangeNotifier {
         not(test),
         expect(
             unsafe_code,
-            reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+            reason = "the VCB's FsRtl notification synchronization is uninitialized through its native routine exactly once"
         )
     )]
     fn drop(&mut self) {

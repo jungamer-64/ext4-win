@@ -11,7 +11,7 @@ pub(crate) struct KernelDevice {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the device wrapper holds a raw I/O Manager-owned DEVICE_OBJECT pointer, so dispatch on other processors needs an explicit Send assertion"
 )]
 // SAFETY: WDM device objects are I/O Manager-owned, nonpaged objects that may be dispatched on any
 // processor. This boundary exposes stable identity, immutable properties and native atomic flag
@@ -19,7 +19,7 @@ pub(crate) struct KernelDevice {
 unsafe impl Send for KernelDevice {}
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "shared copies of the raw DEVICE_OBJECT pointer expose only identity and native atomic observations"
 )]
 // SAFETY: Shared copies do not grant Rust mutation of the DEVICE_OBJECT.
 unsafe impl Sync for KernelDevice {}
@@ -32,7 +32,7 @@ impl KernelDevice {
     /// the returned value.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "wraps a raw DEVICE_OBJECT pointer whose liveness only the caller can attest"
     )]
     pub(crate) unsafe fn from_raw(device: PDEVICE_OBJECT) -> Option<Self> {
         NonNull::new(device.cast()).map(|device| Self { device })
@@ -72,7 +72,7 @@ impl KernelDevice {
     /// Returns the owning driver object for creating sibling device objects.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "reads the DriverObject field of the I/O Manager-owned DEVICE_OBJECT through its raw pointer"
     )]
     pub(crate) fn driver_object(self) -> Option<PDRIVER_OBJECT> {
         let driver = unsafe {
@@ -86,7 +86,7 @@ impl KernelDevice {
     /// Returns the lower-device stack size advertised by the I/O Manager.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "reads the stack depth of the I/O Manager-owned DEVICE_OBJECT through its raw pointer"
     )]
     pub(crate) fn stack_size(self) -> Option<i8> {
         let size = unsafe {
@@ -103,7 +103,7 @@ impl KernelDevice {
     /// Returns an error when the device object is invalid or its alignment mask is malformed.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "reads the alignment requirement of the I/O Manager-owned DEVICE_OBJECT through its raw pointer"
     )]
     pub(crate) fn transfer_buffer_alignment(self) -> DriverResult<TransferBufferAlignment> {
         let alignment = unsafe {
@@ -362,7 +362,7 @@ impl KernelFileObject {
     /// operation that uses the returned value.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "wraps a raw FILE_OBJECT pointer whose liveness only the caller can attest"
     )]
     pub(crate) unsafe fn from_raw(file_object: *mut FILE_OBJECT) -> Option<Self> {
         NonNull::new(file_object).map(|file_object| Self { file_object })
@@ -454,7 +454,7 @@ impl KernelFileObject {
     /// Publishes one already range-checked current-byte offset.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "publishes the file position into the I/O Manager-owned FILE_OBJECT through its raw pointer"
     )]
     pub(super) fn write_current_byte_offset(self, position: i64) {
         unsafe {
@@ -559,7 +559,7 @@ impl ActiveFileObject<'_> {
     /// Writes the synchronized current position while the owning operation is serialized.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "publishes the file position into the I/O Manager-owned FILE_OBJECT through its raw pointer"
     )]
     pub(super) fn write_current_byte_offset(self, position: i64) {
         unsafe {
@@ -670,7 +670,7 @@ impl KernelVpb {
     /// A non-null pointer must identify a live I/O Manager-owned `VPB` for the mount or verify operation.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "wraps a raw VPB pointer whose liveness only the caller can attest"
     )]
     pub(crate) unsafe fn from_raw(vpb: *mut wdk_sys::VPB) -> Option<Self> {
         NonNull::new(vpb).map(|vpb| Self { vpb })

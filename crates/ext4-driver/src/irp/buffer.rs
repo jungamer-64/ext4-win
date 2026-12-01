@@ -181,7 +181,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// Returns the raw minor-function byte for local enum decoding only.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the minor function lives in the I/O Manager-owned IO_STACK_LOCATION, which this view reaches only through its raw stack pointer"
     )]
     fn raw_minor_function(self) -> wdk_sys::UCHAR {
         let stack = unsafe {
@@ -209,7 +209,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// Returns an error when the raw `FileObject` pointer in the current stack location is null.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the FILE_OBJECT is read from the I/O Manager-owned stack location and wrapped as a kernel handle from its raw pointer"
     )]
     fn kernel_file_object(self) -> Result<KernelFileObject, DriverError> {
         let stack = unsafe {
@@ -231,7 +231,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// representable.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "mount parameters are the MountVolume arm of the stack-location C union, valid only for IRP_MN_MOUNT_VOLUME and read through the raw stack pointer"
     )]
     pub(crate) fn mount_volume(self) -> Result<MountVolumeStack, DriverError> {
         let stack = unsafe {
@@ -293,7 +293,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// code is unsupported.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "FSCTL parameters are the FileSystemControl arm of the stack-location C union, valid only for IRP_MN_USER_FS_REQUEST"
     )]
     pub(crate) fn file_system_control(self) -> Result<FileSystemControlStack, DriverError> {
         let stack = unsafe {
@@ -321,7 +321,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// representable by the driver boundary.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "IOCTL parameters are the DeviceControl arm of the stack-location C union, valid only for IRP_MJ_DEVICE_CONTROL"
     )]
     pub(crate) fn device_control(self) -> Result<DeviceControlStack, DriverError> {
         let stack = unsafe {
@@ -347,7 +347,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// create parameters are unsupported.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "create parameters and the security context are the Create arm of the stack-location C union, valid only for IRP_MJ_CREATE"
     )]
     pub(crate) fn create(self) -> Result<CreateStack, DriverError> {
         let stack = unsafe {
@@ -438,7 +438,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// is unsupported.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "volume query parameters are the QueryVolume arm of the stack-location C union, valid only for IRP_MJ_QUERY_VOLUME_INFORMATION"
     )]
     pub(crate) fn query_volume(self) -> Result<QueryVolumeStack, DriverError> {
         let stack = unsafe {
@@ -464,7 +464,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// is unsupported.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "volume set parameters are the SetVolume arm of the stack-location C union, valid only for IRP_MJ_SET_VOLUME_INFORMATION"
     )]
     pub(crate) fn set_volume(self) -> Result<SetVolumeStack, DriverError> {
         let stack = unsafe {
@@ -490,7 +490,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// information class is unsupported.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "file query parameters are the QueryFile arm of the stack-location C union, valid only for IRP_MJ_QUERY_INFORMATION"
     )]
     pub(crate) fn query_file(self) -> Result<QueryFileStack, DriverError> {
         let stack = unsafe {
@@ -517,7 +517,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// information class is unsupported.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "set-information parameters, including the nested AdvanceOnly arm and target FILE_OBJECT, are C union fields valid only for IRP_MJ_SET_INFORMATION"
     )]
     pub(crate) fn set_file(self) -> Result<SetFileStack<'owner>, DriverError> {
         let stack = unsafe {
@@ -601,7 +601,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// directory information class is unsupported.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "directory query parameters are the QueryDirectory arm of the stack-location C union, valid only for IRP_MN_QUERY_DIRECTORY"
     )]
     pub(crate) fn query_directory(self) -> Result<QueryDirectoryStack, DriverError> {
         let stack = unsafe {
@@ -641,7 +641,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// Returns an error when the current stack location cannot be decoded.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the search pattern is a UNICODE_STRING pointer in the QueryDirectory union arm, read through the raw stack pointer during capture"
     )]
     pub(crate) fn query_directory_file_name(
         self,
@@ -664,7 +664,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// contains unsupported bits.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "notification parameters are the NotifyDirectory arm of the stack-location C union, valid only for IRP_MN_NOTIFY_CHANGE_DIRECTORY"
     )]
     pub(crate) fn notify_directory(self) -> Result<NotifyDirectoryStack, DriverError> {
         let stack = unsafe {
@@ -691,7 +691,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// extended information class is not defined by the current WDK contract.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "extended notification parameters are the NotifyDirectoryEx arm of the stack-location C union, valid only for IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX"
     )]
     pub(crate) fn notify_directory_ex(
         self,
@@ -717,7 +717,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// buffer lengths are invalid.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "EA query parameters are the QueryEa arm of the stack-location C union, valid only for IRP_MJ_QUERY_EA"
     )]
     pub(crate) fn query_ea(self) -> Result<QueryEaStack, DriverError> {
         let stack = unsafe {
@@ -756,7 +756,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// Returns an error when the list length is invalid or a non-empty list has no address.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the EA name list is a raw pointer in the QueryEa union arm, read through the stack pointer during capture"
     )]
     pub(crate) fn query_ea_name_list(
         self,
@@ -783,7 +783,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// Returns an error when the FILE_OBJECT is absent or the set-EA input length is invalid.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "EA set parameters are the SetEa arm of the stack-location C union, valid only for IRP_MJ_SET_EA"
     )]
     pub(crate) fn set_ea(self) -> Result<SetEaStack, DriverError> {
         let stack = unsafe {
@@ -809,7 +809,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// the output length is invalid.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "security query parameters are the QuerySecurity arm of the stack-location C union, valid only for IRP_MJ_QUERY_SECURITY"
     )]
     pub(crate) fn query_security(self) -> Result<QuerySecurityStack, DriverError> {
         let stack = unsafe {
@@ -836,7 +836,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// bits are unsupported.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "security set parameters and the descriptor pointer are the SetSecurity arm of the stack-location C union, valid only for IRP_MJ_SET_SECURITY"
     )]
     pub(crate) fn set_security(self) -> Result<SetSecurityStack, DriverError> {
         let stack = unsafe {
@@ -865,7 +865,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// Returns an error when the read stack has no FILE_OBJECT or an invalid byte count.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "read parameters and the QuadPart byte offset are C union fields of the stack location, valid only for IRP_MJ_READ"
     )]
     pub(crate) fn read(self) -> Result<ReadStack, DriverError> {
         let stack = unsafe {
@@ -896,7 +896,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
     /// Returns an error when the write stack has no FILE_OBJECT or an invalid byte count.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "write parameters and the QuadPart byte offset are C union fields of the stack location, valid only for IRP_MJ_WRITE"
     )]
     pub(crate) fn write(self) -> Result<WriteStack, DriverError> {
         let stack = unsafe {
@@ -938,7 +938,7 @@ pub(super) struct BufferedSystemBufferLengths {
 /// address space.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "direct I/O exposes data only through the IRP's I/O Manager-owned MDL, which must be read and mapped through raw pointers"
 )]
 pub(super) fn mdl_data_buffer_address(
     mdl: NonNull<wdk_sys::MDL>,
@@ -965,7 +965,7 @@ pub(super) fn mdl_data_buffer_address(
 /// Returns an error when an already-mapped MDL has no mapped address or mapping locked pages fails.
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "mapping an MDL reads its flags and calls MmMapLockedPagesSpecifyCache, which mutates the descriptor outside any Rust reference"
 )]
 fn mapped_mdl_address(mdl: NonNull<wdk_sys::MDL>) -> Result<NonNull<c_void>, DriverError> {
     let flags = unsafe {

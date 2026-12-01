@@ -642,7 +642,7 @@ impl MountedVolumeBinding {
 
 #[expect(
     unsafe_code,
-    reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+    reason = "the binding holds raw runtime pointers, so moving it once into the device reactor needs an explicit Send assertion"
 )]
 // SAFETY: The binding moves once into the device reactor. Only that reactor's sole actor thread
 // calls `with_access`, and teardown releases shared resources before runtime storage after all
@@ -2446,7 +2446,7 @@ impl PendingChildCreation {
     /// Returns an error when FCB allocation/reference growth or Windows share validation fails.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "opening reaches the mounted VCB and its FCB ledger through raw pointers that admitted operations keep live"
     )]
     pub(crate) fn open_file_control_block(
         &self,

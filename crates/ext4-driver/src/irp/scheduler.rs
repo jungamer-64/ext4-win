@@ -1433,7 +1433,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the test takes ownership of the in-place-initialized scheduler and constructs an opaque epoch sequence from its documented zero value"
     )]
     fn cancellation_covers_wait_retry_registering_and_lower_phases() {
         let mut storage = core::mem::MaybeUninit::uninit();

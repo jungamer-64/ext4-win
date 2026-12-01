@@ -205,7 +205,7 @@ impl LowerStorageDevice {
     /// Returns an error when device flags, sector size, alignment, or length are invalid.
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the transfer constraint is read from the I/O Manager-owned lower DEVICE_OBJECT through its raw pointer"
     )]
     pub fn from_device(device: KernelDevice, length: DeviceLength) -> DriverResult<Self> {
         let alignment_requirement = unsafe {
@@ -1734,7 +1734,7 @@ mod tests {
 
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the fixture wraps boxed DEVICE_OBJECT fixtures as the raw kernel devices that storage construction consumes"
     )]
     fn storage_fixture() -> Option<StorageFixture> {
         let Ok(mut owner) = memory::boxed_try_with(|| Ok(wdk_sys::DEVICE_OBJECT::default())) else {
@@ -1815,7 +1815,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"
+        reason = "the test wraps a stack-local DEVICE_OBJECT as the raw kernel device whose sector coverage is checked"
     )]
     fn sector_coverage_is_checked_and_exact() {
         let mut raw = wdk_sys::DEVICE_OBJECT {
