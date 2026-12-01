@@ -1096,6 +1096,8 @@ fn exercise_io(session: &mut Session<LiveState>, mount: &Path) -> TaskResult<Vec
     windows_host::verify_timestamp_suppression(&reset_path)?;
     println!("live filesystem I/O: verify native file positions");
     windows_host::verify_file_positions(&reset_path)?;
+    println!("live filesystem I/O: verify mapped-section growth, coherency and truncation");
+    windows_host::verify_mapped_file_lifecycle(&root.join("mapped.bin"))?;
     println!("live filesystem I/O: verify hard-link deletion and coalescing rename");
     windows_host::verify_hard_link_lifecycle(
         &root,

@@ -1171,6 +1171,10 @@ fn verify_allocation_lifetime(path: &Path) -> io::Result<()> {
 mod file_reset;
 pub use file_reset::verify_existing_file_reset;
 
+/// User-mapped data sections and their file-system size and paging requests.
+mod mapped_file;
+pub use mapped_file::verify_mapped_file_lifecycle;
+
 /// Checks synchronous transfer cursors and explicit positioning of an overlapped handle.
 /// The caller owns the disposable regular file and its overwritten contents.
 /// # Errors
@@ -2525,6 +2529,30 @@ mod tests {
                 result,
                 completed(std::fs::remove_file(&path), std::fs::remove_dir(&directory)),
             )
+        })();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// # Panics
+    /// Panics if the host file system disagrees with the mapped-section contracts.
+    #[test]
+    fn native_mapped_section_contract() {
+        let result = (|| {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(io::Error::other)?
+                .as_nanos();
+            let directory =
+                std::env::temp_dir().join(format!("ext4win-mapped-{}-{nonce}", std::process::id()));
+            std::fs::create_dir(&directory)?;
+            let path = directory.join("mapped.bin");
+            let result = verify_mapped_file_lifecycle(&path);
+            let removed = if path.exists() {
+                std::fs::remove_file(&path)
+            } else {
+                Ok(())
+            };
+            completed(result, completed(removed, std::fs::remove_dir(&directory)))
         })();
         assert!(result.is_ok(), "{result:?}");
     }
