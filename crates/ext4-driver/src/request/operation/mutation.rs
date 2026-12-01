@@ -337,12 +337,10 @@ enum OplockResume {
         /// Exact parent authorized by the completed removal check.
         parent: ext4_core::DirectoryNodeId,
     },
-    /// A parent-directory check completed and the remaining namespace plan must advance.
+    /// A namespace requirement check completed and the remaining plan must advance.
     ContinueNamespaceOplocks {
         /// Mutation reservations acquired before any corresponding FsRtl call.
         pending: PendingNamespaceOplocks,
-        /// Optional second parent requirement of a cross-directory rename.
-        next: Option<NamespaceParentOplock>,
     },
 }
 
@@ -360,30 +358,63 @@ struct CleanupParentOplockAuthority {
 struct PendingNamespaceOplocks {
     /// Exact preflight plan these node reservations cover.
     plan: NamespaceOplockPlan,
-    /// First parent reservation acquired before its optional stream check.
-    first: crate::state::OplockMutationLease,
-    /// Second parent reservation acquired before its optional stream check.
-    second: Option<crate::state::OplockMutationLease>,
+    /// Grant exclusions for the plan's leading requirements, each acquired before its check.
+    reservations: NamespaceOplockReservations,
 }
 
-/// Parent-directory oplock authority retained until durable namespace publication.
+/// Plan-ordered node reservations; a `None` slot follows every reserved slot.
+type NamespaceOplockReservations =
+    [Option<crate::state::OplockMutationLease>; NamespaceOplockPlan::MAX_REQUIREMENTS];
+
+/// Namespace oplock authority retained until durable namespace publication.
 #[derive(Debug)]
 struct NamespaceOplockAuthority {
     /// Exact preflight plan revalidated immediately before staging ext4 writes.
     plan: NamespaceOplockPlan,
-    /// First parent node reservation.
-    _first: crate::state::OplockMutationLease,
-    /// Optional second parent node reservation.
-    _second: Option<crate::state::OplockMutationLease>,
+    /// Grant exclusions for every requirement of `plan`.
+    _reservations: NamespaceOplockReservations,
 }
 
 impl PendingNamespaceOplocks {
+    /// Starts a plan with no reservation.
+    const fn new(plan: NamespaceOplockPlan) -> Self {
+        Self {
+            plan,
+            reservations: [const { None }; NamespaceOplockPlan::MAX_REQUIREMENTS],
+        }
+    }
+
+    /// Number of leading requirements already reserved.
+    fn reserved(&self) -> usize {
+        self.reservations
+            .iter()
+            .take_while(|reservation| reservation.is_some())
+            .count()
+    }
+
+    /// First requirement that has no reservation yet.
+    fn next_requirement(&self) -> Option<crate::irp::NamespaceOplockRequirement> {
+        self.plan.requirement(self.reserved())
+    }
+
+    /// Records the reservation for the requirement returned by `next_requirement`.
+    /// # Errors
+    /// Returns an invariant violation when every plan slot is already reserved.
+    fn reserve(&mut self, reservation: crate::state::OplockMutationLease) -> DriverResult<()> {
+        let position = self.reserved();
+        let slot = self
+            .reservations
+            .get_mut(position)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        *slot = Some(reservation);
+        Ok(())
+    }
+
     /// Converts fully checked reservations into durable-publication authority.
     fn authorize(self) -> NamespaceOplockAuthority {
         NamespaceOplockAuthority {
             plan: self.plan,
-            _first: self.first,
-            _second: self.second,
+            _reservations: self.reservations,
         }
     }
 }
@@ -1609,7 +1640,7 @@ impl MutationRequestOperation {
                 }
                 self.restart_resolution(owned, None, None, access)
             }
-            OplockResume::ContinueNamespaceOplocks { pending, next } => {
+            OplockResume::ContinueNamespaceOplocks { pending } => {
                 if let Some(error) = oplock_error {
                     return MutationStep::Transition(self.complete_error(owned, error));
                 }
@@ -1622,7 +1653,7 @@ impl MutationRequestOperation {
                         self.complete_error(owned, DriverError::InternalInvariantViolation),
                     );
                 }
-                self.continue_namespace_oplocks(owned, pending, next, access)
+                self.continue_namespace_oplocks(owned, pending, access)
             }
         }
     }

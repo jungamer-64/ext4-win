@@ -20,9 +20,8 @@ use crate::irp::reactor::{
     PreparedPublication, PublicationAuthority, PublicationOutcome, ReactorTarget, WaitCondition,
 };
 use crate::irp::{
-    AtomicOplockReservation, CreateCompletion, IrpCompletion, NamespaceOplockPlan,
-    NamespaceParentOplock, NamespaceParentOplockEffect, OplockCheck, OplockContinuation, OwnedIrp,
-    PassiveWorkCompletion, PendingIrpLease,
+    AtomicOplockReservation, CreateCompletion, IrpCompletion, NamespaceOplockPlan, OplockCheck,
+    OplockContinuation, OwnedIrp, PassiveWorkCompletion, PendingIrpLease,
 };
 use crate::irp::{MountAdmission, PreparedOplockControl};
 use crate::kernel::cng::CngOperation;

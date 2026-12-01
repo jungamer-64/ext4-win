@@ -1785,8 +1785,8 @@ impl MountedVolumeAccess<'_> {
     /// Requires an existing replacement target to have no active handles.
     /// # Errors
     ///
-    /// Returns delete-pending for a terminal target or sharing-violation while any active handle
-    /// could still reference an inode that replacement would unlink.
+    /// Returns access-denied while any active handle could still reference an inode that
+    /// replacement would unlink.
     pub(crate) fn ensure_node_replaceable(&self, node: NodeId) -> DriverResult<()> {
         let ledger = &self.volume.file_control_blocks;
         ledger.ensure_node_replaceable(node)

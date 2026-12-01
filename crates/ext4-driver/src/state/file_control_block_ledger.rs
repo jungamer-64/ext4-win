@@ -2209,7 +2209,7 @@ impl FileControlBlockLedger {
     /// Requires a currently open inode to permit ordinary namespace replacement.
     /// # Errors
     ///
-    /// Returns sharing-violation while active inode handles reject replacement.
+    /// Returns access-denied while active inode handles reject replacement.
     #[expect(
         unsafe_code,
         reason = "this audited kernel or raw-memory item documents each unsafe operation with a local SAFETY invariant"

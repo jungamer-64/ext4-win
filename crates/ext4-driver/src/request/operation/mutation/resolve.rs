@@ -498,40 +498,31 @@ impl MutationRequestOperation {
         )
     }
 
-    /// Advances the second parent check or seals a fully checked namespace oplock authority.
+    /// Reserves and checks the next namespace requirement, or seals the fully checked plan.
+    ///
+    /// Each grant exclusion is published before its FsRtl check, so no new oplock can be granted
+    /// on a checked node before durable namespace publication releases the authority.
     pub(super) fn continue_namespace_oplocks(
         mut self: Box<Self>,
         owned: OwnedIrp,
         mut pending: PendingNamespaceOplocks,
-        next: Option<NamespaceParentOplock>,
         access: &mut MountedVolumeAccess<'_>,
     ) -> MutationStep {
-        if let Some(requirement) = next {
-            if pending.second.is_some() {
-                return MutationStep::Transition(
-                    self.complete_error(owned, DriverError::InternalInvariantViolation),
-                );
-            }
-            let (mutation, stream) = match access
-                .acquire_node_oplock_mutation(ext4_core::NodeId::Directory(requirement.parent()))
+        while let Some(requirement) = pending.next_requirement() {
+            let (mutation, stream) = match access.acquire_node_oplock_mutation(requirement.node())
             {
                 Ok(pair) => pair,
                 Err(error) => return MutationStep::Transition(self.complete_error(owned, error)),
             };
-            pending.second = Some(mutation);
+            if let Err(error) = pending.reserve(mutation) {
+                return MutationStep::Transition(self.complete_error(owned, error));
+            }
             if let Some(stream) = stream {
-                let check = match requirement.effect() {
-                    NamespaceParentOplockEffect::Change => OplockCheck::parent_change(stream),
-                    NamespaceParentOplockEffect::Removal => OplockCheck::parent_removal(stream),
-                };
                 self.state = MutationOperationState::OplockDelegated {
-                    resume: OplockResume::ContinueNamespaceOplocks {
-                        pending,
-                        next: None,
-                    },
+                    resume: OplockResume::ContinueNamespaceOplocks { pending },
                 };
                 return MutationStep::Transition(OperationTransition::CheckOplock {
-                    check,
+                    check: requirement.check(stream),
                     owned,
                     suspended: self,
                 });
@@ -946,7 +937,7 @@ impl MutationRequestOperation {
         })
     }
 
-    /// Starts a parent oplock plan while holding both exclusion obligations in sequence.
+    /// Starts a namespace oplock plan, replacing authority for any stale plan.
     fn acquire_namespace_oplocks(
         mut self: Box<Self>,
         owned: OwnedIrp,
@@ -954,38 +945,7 @@ impl MutationRequestOperation {
         operations: &mut MountedVolumeAccess<'_>,
     ) -> MutationStep {
         drop(self.namespace_oplocks.take());
-        let first = plan.first();
-        let (mutation, stream) = match operations
-            .acquire_node_oplock_mutation(ext4_core::NodeId::Directory(first.parent()))
-        {
-            Ok(pair) => pair,
-            Err(error) => {
-                return MutationStep::Transition(self.complete_error(owned, error));
-            }
-        };
-        let pending = PendingNamespaceOplocks {
-            plan,
-            first: mutation,
-            second: None,
-        };
-        let Some(stream) = stream else {
-            return self.continue_namespace_oplocks(owned, pending, plan.second(), operations);
-        };
-        let check = match first.effect() {
-            NamespaceParentOplockEffect::Change => OplockCheck::parent_change(stream),
-            NamespaceParentOplockEffect::Removal => OplockCheck::parent_removal(stream),
-        };
-        self.state = MutationOperationState::OplockDelegated {
-            resume: OplockResume::ContinueNamespaceOplocks {
-                pending,
-                next: plan.second(),
-            },
-        };
-        MutationStep::Transition(OperationTransition::CheckOplock {
-            check,
-            owned,
-            suspended: self,
-        })
+        self.continue_namespace_oplocks(owned, PendingNamespaceOplocks::new(plan), operations)
     }
 
     /// Starts the pre-share oplock check for an existing-node create.

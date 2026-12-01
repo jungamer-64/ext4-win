@@ -7,7 +7,7 @@ use core::fmt;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
-use ext4_core::DirectoryNodeId;
+use ext4_core::{DirectoryNodeId, HardLinkNodeId, NodeId};
 #[cfg(not(test))]
 use wdk_sys::LIST_ENTRY;
 use wdk_sys::{NTSTATUS, STATUS_PENDING};
@@ -51,28 +51,59 @@ pub(crate) struct NamespaceParentOplock {
     effect: NamespaceParentOplockEffect,
 }
 
-impl NamespaceParentOplock {
-    /// Parent node covered by this requirement.
-    pub(crate) const fn parent(self) -> DirectoryNodeId {
-        self.parent
+/// One FsRtl check that must complete before a namespace mutation stages ext4 writes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NamespaceOplockRequirement {
+    /// Parent directory whose child namespace changes.
+    Parent(NamespaceParentOplock),
+    /// Another inode whose destination link the mutation removes.
+    ///
+    /// The check runs with the namespace IRP itself, whose FILE_OBJECT carries a different oplock
+    /// key. FsRtl therefore withdraws handle caching and breaks batch or filter oplocks, letting
+    /// their holders close before the replacement checks for remaining handles.
+    Superseded(HardLinkNodeId),
+}
+
+impl NamespaceOplockRequirement {
+    /// Node whose oplock grants are excluded and whose stream, if resident, is checked.
+    pub(crate) fn node(self) -> NodeId {
+        match self {
+            Self::Parent(parent) => NodeId::Directory(parent.parent),
+            Self::Superseded(target) => NodeId::from(target),
+        }
     }
 
-    /// Child-namespace effect used to select the FsRtl check flags.
-    pub(crate) const fn effect(self) -> NamespaceParentOplockEffect {
-        self.effect
+    /// FsRtl check for the stream retained for this requirement.
+    pub(crate) const fn check(self, stream: OplockStreamLease) -> OplockCheck {
+        match self {
+            Self::Parent(NamespaceParentOplock {
+                effect: NamespaceParentOplockEffect::Change,
+                ..
+            }) => OplockCheck::parent_change(stream),
+            Self::Parent(NamespaceParentOplock {
+                effect: NamespaceParentOplockEffect::Removal,
+                ..
+            }) => OplockCheck::parent_removal(stream),
+            Self::Superseded(_) => OplockCheck::ordinary(stream),
+        }
     }
 }
 
-/// Allocation-free, exact parent oplock requirements for one namespace mutation.
+/// Allocation-free, exact oplock requirements for one namespace mutation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct NamespaceOplockPlan {
     /// First and always-present parent requirement.
     first: NamespaceParentOplock,
     /// Second parent requirement for a cross-directory rename.
     second: Option<NamespaceParentOplock>,
+    /// Different inode whose destination link is replaced.
+    superseded: Option<HardLinkNodeId>,
 }
 
 impl NamespaceOplockPlan {
+    /// Upper bound on the requirements of one plan.
+    pub(crate) const MAX_REQUIREMENTS: usize = 3;
+
     /// Creates one exact parent requirement for child creation, replacement, or removal.
     pub(crate) const fn single(
         parent: DirectoryNodeId,
@@ -81,6 +112,7 @@ impl NamespaceOplockPlan {
         Self {
             first: NamespaceParentOplock { parent, effect },
             second: None,
+            superseded: None,
         }
     }
 
@@ -95,10 +127,7 @@ impl NamespaceOplockPlan {
             effect: NamespaceParentOplockEffect::Removal,
         };
         if source_parent == target_parent {
-            return Self {
-                first: source,
-                second: None,
-            };
+            return Self::single(source_parent, NamespaceParentOplockEffect::Removal);
         }
         Self {
             first: source,
@@ -106,17 +135,32 @@ impl NamespaceOplockPlan {
                 parent: target_parent,
                 effect: target_effect,
             }),
+            superseded: None,
         }
     }
 
-    /// First parent requirement in deterministic source-before-target order.
-    pub(crate) const fn first(self) -> NamespaceParentOplock {
-        self.first
+    /// Adds the stream check for another inode whose destination link this mutation replaces.
+    pub(crate) const fn superseding(self, target: HardLinkNodeId) -> Self {
+        Self {
+            superseded: Some(target),
+            ..self
+        }
     }
 
-    /// Optional target-parent requirement for a cross-directory rename.
-    pub(crate) const fn second(self) -> Option<NamespaceParentOplock> {
-        self.second
+    /// Requirement at `position` in deterministic parents-then-superseded order.
+    pub(crate) fn requirement(self, position: usize) -> Option<NamespaceOplockRequirement> {
+        let parents = match self.second {
+            Some(_) => 2,
+            None => 1,
+        };
+        match position {
+            0 => Some(NamespaceOplockRequirement::Parent(self.first)),
+            1 if parents == 2 => self.second.map(NamespaceOplockRequirement::Parent),
+            position if position == parents => {
+                self.superseded.map(NamespaceOplockRequirement::Superseded)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -924,7 +968,8 @@ pub unsafe extern "system" fn ext4win_oplock_wait_complete(
 #[cfg(test)]
 mod tests {
     use super::{
-        NamespaceOplockPlan, NamespaceParentOplockEffect, OplockCallbackProtocol,
+        NamespaceOplockPlan, NamespaceOplockRequirement, NamespaceParentOplock,
+        NamespaceParentOplockEffect, OplockCallbackProtocol,
         classify_atomic_oplock_status, cleanup_oplock_flags, parent_change_oplock_flags,
         parent_removal_oplock_flags,
     };
@@ -1021,21 +1066,28 @@ mod tests {
     fn namespace_oplock_plans_are_effect_and_order_exact() {
         let one =
             NamespaceOplockPlan::single(DirectoryNodeId::ROOT, NamespaceParentOplockEffect::Change);
-        assert_eq!(one.first().parent(), DirectoryNodeId::ROOT);
-        assert_eq!(one.first().effect(), NamespaceParentOplockEffect::Change);
-        assert!(one.second().is_none());
+        assert_eq!(
+            one.requirement(0),
+            Some(NamespaceOplockRequirement::Parent(NamespaceParentOplock {
+                parent: DirectoryNodeId::ROOT,
+                effect: NamespaceParentOplockEffect::Change,
+            }))
+        );
+        assert_eq!(one.requirement(1), None);
 
         let same_parent = NamespaceOplockPlan::rename(
             DirectoryNodeId::ROOT,
             DirectoryNodeId::ROOT,
             NamespaceParentOplockEffect::Change,
         );
-        assert_eq!(same_parent.first().parent(), DirectoryNodeId::ROOT);
         assert_eq!(
-            same_parent.first().effect(),
-            NamespaceParentOplockEffect::Removal
+            same_parent.requirement(0),
+            Some(NamespaceOplockRequirement::Parent(NamespaceParentOplock {
+                parent: DirectoryNodeId::ROOT,
+                effect: NamespaceParentOplockEffect::Removal,
+            }))
         );
-        assert!(same_parent.second().is_none());
+        assert_eq!(same_parent.requirement(1), None);
     }
 
     /// # Panics

@@ -51,7 +51,7 @@ pub(crate) use dispatch::*;
 pub(crate) use lifecycle::*;
 use lifecycle::{KernelIrp, PendingIrp};
 pub(crate) use oplock::{
-    AtomicOplockReservation, CleanupOplock, NamespaceOplockPlan, NamespaceParentOplock,
+    AtomicOplockReservation, CleanupOplock, NamespaceOplockPlan, NamespaceOplockRequirement,
     NamespaceParentOplockEffect, OplockCheck, OplockContinuation,
 };
 pub(crate) use passive::{PassiveWork, PassiveWorkCompletion};

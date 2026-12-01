@@ -203,15 +203,26 @@ fn hard_link_count_and_archive_boundaries_are_explicit() {
 fn hard_link_destinations_preserve_parent_oplock_effects() {
     let vacant = super::PreparedNamespaceDestination::Vacant;
     assert_eq!(vacant.oplock_effect(), NamespaceParentOplockEffect::Change);
+    assert_eq!(vacant.superseded(), None);
+    assert_eq!(
+        vacant.hard_link_count_effect(),
+        super::HardLinkCountEffect::Increase
+    );
     let name = Ext4Name::new(b"target");
     assert!(name.is_ok());
     if let Ok(name) = name {
         let replaced = super::PreparedNamespaceDestination::Replace {
             existing_name: name,
+            replaced: super::ReplacedInode::Source,
         };
         assert_eq!(
             replaced.oplock_effect(),
             NamespaceParentOplockEffect::Removal
+        );
+        assert_eq!(replaced.superseded(), None);
+        assert_eq!(
+            replaced.hard_link_count_effect(),
+            super::HardLinkCountEffect::Preserve
         );
     }
 }

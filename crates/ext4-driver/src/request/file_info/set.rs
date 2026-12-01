@@ -551,6 +551,9 @@ pub(super) fn set_file_information(
             if namespace_oplocks != Some(prepared.oplocks) {
                 return Ok(SetFileResolution::CheckNamespaceOplocks(prepared.oplocks));
             }
+            if let RenameNamespaceAction::Move(destination) = &prepared.destination {
+                destination.ensure_replaceable(operations)?;
+            }
             Ok(SetFileResolution::Mutation(prepared.apply(
                 mutation,
                 &mut request,
@@ -653,6 +656,7 @@ fn apply_set_file_plan(
             if namespace_oplocks != Some(oplocks) {
                 SetFileResolution::CheckNamespaceOplocks(oplocks)
             } else {
+                prepared.destination.ensure_replaceable(operations)?;
                 let (location, changes) = prepared.apply(mutation)?;
                 SetFileResolution::Mutation(SetFilePublication::HardLink {
                     location,
@@ -1313,9 +1317,7 @@ impl HardLinkMutation {
         format: HardLinkInformationFormat,
         parent: NamespaceParent<'_>,
     ) -> DriverResult<Self> {
-        if opened_file.delete_pending() {
-            return Err(DriverError::AccessDenied);
-        }
+        require_live_source_link(opened_file)?;
         let source = HardLinkNodeId::try_from(opened_file.node())
             .map_err(|_| DriverError::FileIsDirectory)?;
         let source_parent = match &*opened_file.location() {
@@ -1338,6 +1340,26 @@ impl HardLinkMutation {
     }
 }
 
+/// Rejects rename or hard-link creation through a link whose deletion is already pending.
+/// # Errors
+/// Returns access-denied, the Windows status for a namespace operation on a deleted link.
+fn require_live_source_link(opened_file: &OpenedObject<'_>) -> DriverResult<()> {
+    if opened_file.delete_pending() {
+        Err(DriverError::AccessDenied)
+    } else {
+        Ok(())
+    }
+}
+
+/// Inode named by an existing destination entry selected for replacement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplacedInode {
+    /// The destination already names the source inode.
+    Source,
+    /// The destination names another inode, which loses this link.
+    Other(HardLinkNodeId),
+}
+
 /// Prepared namespace destination with the exact ext4 name selected for replacement.
 #[derive(Debug)]
 enum PreparedNamespaceDestination {
@@ -1347,6 +1369,8 @@ enum PreparedNamespaceDestination {
     Replace {
         /// Existing case-preserving ext4 name.
         existing_name: Ext4Name,
+        /// Inode that currently owns the replaced entry.
+        replaced: ReplacedInode,
     },
 }
 
@@ -1356,6 +1380,54 @@ impl PreparedNamespaceDestination {
         match self {
             Self::Vacant => NamespaceParentOplockEffect::Change,
             Self::Replace { .. } => NamespaceParentOplockEffect::Removal,
+        }
+    }
+
+    /// Another inode whose stream oplocks must break before its link is replaced.
+    const fn superseded(&self) -> Option<HardLinkNodeId> {
+        match self {
+            Self::Replace {
+                replaced: ReplacedInode::Other(node),
+                ..
+            } => Some(*node),
+            Self::Vacant
+            | Self::Replace {
+                replaced: ReplacedInode::Source,
+                ..
+            } => None,
+        }
+    }
+
+    /// Requires the superseded inode to have no handle left after its oplock break.
+    /// # Errors
+    /// Returns access-denied while any handle still references the superseded inode.
+    fn ensure_replaceable(&self, operations: &MountedVolumeAccess<'_>) -> DriverResult<()> {
+        match self.superseded() {
+            Some(node) => operations.ensure_node_replaceable(NodeId::from(node)),
+            None => Ok(()),
+        }
+    }
+
+    /// Adds the superseded-inode requirement, if any, to a parent-only plan.
+    fn complete_oplock_plan(&self, parents: NamespaceOplockPlan) -> NamespaceOplockPlan {
+        match self.superseded() {
+            Some(node) => parents.superseding(node),
+            None => parents,
+        }
+    }
+
+    /// Source link-count transition when this destination receives a hard link.
+    const fn hard_link_count_effect(&self) -> HardLinkCountEffect {
+        match self {
+            Self::Replace {
+                replaced: ReplacedInode::Source,
+                ..
+            } => HardLinkCountEffect::Preserve,
+            Self::Vacant
+            | Self::Replace {
+                replaced: ReplacedInode::Other(_),
+                ..
+            } => HardLinkCountEffect::Increase,
         }
     }
 }
@@ -1451,7 +1523,7 @@ impl PreparedHardLinkMutation {
         let (target_parent, target_name) = resolve_namespace_target(read, &target)?;
         operations.ensure_directory_openable(target_parent)?;
         let source_metadata = metadata_from_node(read, source_node)?;
-        let (destination, count_effect, changes) = prepare_hard_link_destination(
+        let (destination, changes) = prepare_hard_link_destination(
             operations,
             read,
             source_node,
@@ -1462,12 +1534,14 @@ impl PreparedHardLinkMutation {
             owned,
             mapping,
         )?;
-        count_effect.validate(source_metadata.links_count)?;
-        let location = match (&destination, count_effect) {
-            (
-                PreparedNamespaceDestination::Replace { existing_name },
-                HardLinkCountEffect::Preserve,
-            ) if existing_name != &target_name => operations.prepare_link_rename(
+        destination
+            .hard_link_count_effect()
+            .validate(source_metadata.links_count)?;
+        let location = match &destination {
+            PreparedNamespaceDestination::Replace {
+                existing_name,
+                replaced: ReplacedInode::Source,
+            } if existing_name != &target_name => operations.prepare_link_rename(
                 source_node,
                 &OpenedLocation::try_directory_entry(target_parent, existing_name)?,
                 OpenedLocation::try_directory_entry(target_parent, &target_name)?,
@@ -1487,9 +1561,12 @@ impl PreparedHardLinkMutation {
         })
     }
 
-    /// Exact parent-directory authority required before this prepared write can be staged.
+    /// Exact oplock authority required before this prepared write can be staged.
     fn oplock_plan(&self) -> NamespaceOplockPlan {
-        NamespaceOplockPlan::single(self.target_parent, self.destination.oplock_effect())
+        self.destination.complete_oplock_plan(NamespaceOplockPlan::single(
+            self.target_parent,
+            self.destination.oplock_effect(),
+        ))
     }
 
     /// Stages the already authorized hard-link mutation.
@@ -1515,7 +1592,7 @@ impl PreparedHardLinkMutation {
                 &self.target_name,
                 NamespaceDestination::Vacant,
             )?,
-            PreparedNamespaceDestination::Replace { existing_name } => mutation.create_hard_link(
+            PreparedNamespaceDestination::Replace { existing_name, .. } => mutation.create_hard_link(
                 source,
                 target_parent,
                 &self.target_name,
@@ -1536,8 +1613,9 @@ impl PreparedHardLinkMutation {
 /// Resolves collision policy into one exact hard-link destination and notification plan.
 /// # Errors
 ///
-/// Returns an error when a rejected collision exists, the target is a directory, read-only,
-/// delete-pending, or still has an active handle.
+/// Returns an error when a rejected collision exists or the target is a directory, read-only,
+/// delete-pending, or not deletable by the requestor. Remaining handles are checked only after
+/// the superseded inode's oplock break.
 #[expect(
     clippy::too_many_arguments,
     reason = "namespace collision policy needs both Windows lookup spelling and ext4 destination plus the operation-pinned identity projection"
@@ -1552,11 +1630,7 @@ fn prepare_hard_link_destination(
     target_collision: HardLinkTargetCollision,
     owned: &PendingIrpLease<'_>,
     mapping: &ext4_security::IdentityMap,
-) -> DriverResult<(
-    PreparedNamespaceDestination,
-    HardLinkCountEffect,
-    HardLinkDirectoryChanges,
-)> {
+) -> DriverResult<(PreparedNamespaceDestination, HardLinkDirectoryChanges)> {
     let parent = read.load_directory(target_parent)?;
     let target = crate::namespace::lookup_child(
         read,
@@ -1566,7 +1640,6 @@ fn prepare_hard_link_destination(
     let ChildLookup::Found(target) = target else {
         return Ok((
             PreparedNamespaceDestination::Vacant,
-            HardLinkCountEffect::Increase,
             HardLinkDirectoryChanges {
                 first: DirectoryChange::new(
                     read,
@@ -1591,10 +1664,14 @@ fn prepare_hard_link_destination(
         target_node,
         &OpenedLocation::try_directory_entry(target_parent, target.name())?,
     )?;
-    if target_node != source_node {
+    let replaced = if target_node == source_node {
+        ReplacedInode::Source
+    } else {
         require_namespace_replacement(read, owned, target_node, target_parent, mapping)?;
-        operations.ensure_node_replaceable(target_node)?;
-    }
+        ReplacedInode::Other(
+            HardLinkNodeId::try_from(target_node).map_err(|_| DriverError::CannotDelete)?,
+        )
+    };
     let target_metadata = metadata_from_node(read, target_node)?;
     if target_metadata.file_attributes & wdk_sys::FILE_ATTRIBUTE_READONLY != 0 {
         return Err(DriverError::CannotDelete);
@@ -1628,14 +1705,11 @@ fn prepare_hard_link_destination(
             )?),
         }
     };
-    let count_effect = if target_node == source_node {
-        HardLinkCountEffect::Preserve
-    } else {
-        HardLinkCountEffect::Increase
-    };
     Ok((
-        PreparedNamespaceDestination::Replace { existing_name },
-        count_effect,
+        PreparedNamespaceDestination::Replace {
+            existing_name,
+            replaced,
+        },
         changes,
     ))
 }
@@ -1754,9 +1828,7 @@ impl RenameMutation {
         parent: NamespaceParent<'_>,
     ) -> DriverResult<Self> {
         opened_file.require_delete_access()?;
-        if opened_file.delete_pending() {
-            return Err(DriverError::DeletePending);
-        }
+        require_live_source_link(opened_file)?;
         let (source_parent, source_name) = match &*opened_file.location() {
             OpenedLocation::DirectoryEntry { parent, name } => (*parent, name.try_to_owned_name()?),
             OpenedLocation::Root => {
@@ -1927,10 +1999,12 @@ impl PreparedRenameMutation {
                     *child.node(),
                     &OpenedLocation::try_directory_entry(target_parent, child.name())?,
                 )?;
-                operations.ensure_node_replaceable(*child.node())?;
+                let replaced = HardLinkNodeId::try_from(*child.node())
+                    .map_err(|_| DriverError::AccessDenied)?;
                 (
                     RenameNamespaceAction::Move(PreparedNamespaceDestination::Replace {
                         existing_name: child.name().try_to_owned_name()?,
+                        replaced: ReplacedInode::Other(replaced),
                     }),
                     Some(
                         DirectoryChange::new(
@@ -1995,7 +2069,11 @@ impl PreparedRenameMutation {
         } else {
             NamespaceParentOplockEffect::Change
         };
-        let oplocks = NamespaceOplockPlan::rename(source_parent, target_parent, target_effect);
+        let parents = NamespaceOplockPlan::rename(source_parent, target_parent, target_effect);
+        let oplocks = match &destination {
+            RenameNamespaceAction::Move(destination) => destination.complete_oplock_plan(parents),
+            RenameNamespaceAction::Coalesce { .. } => parents,
+        };
         let parent_metadata = read.load_node_metadata(NodeId::Directory(target_parent))?;
         let tunneled = if matches!(source_node, NodeId::File(_)) && !parent_metadata.is_encrypted()
         {
@@ -2065,7 +2143,7 @@ impl PreparedRenameMutation {
                     &target_name,
                     match &destination {
                         PreparedNamespaceDestination::Vacant => NamespaceDestination::Vacant,
-                        PreparedNamespaceDestination::Replace { existing_name } => {
+                        PreparedNamespaceDestination::Replace { existing_name, .. } => {
                             NamespaceDestination::Replace { existing_name }
                         }
                     },

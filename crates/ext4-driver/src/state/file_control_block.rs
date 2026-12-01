@@ -635,15 +635,16 @@ impl FileControlBlockOpenState {
         self.shares.cleanup(file_object);
     }
 
-    /// Requires ordinary replacement to respect deletion state and open-inode lifetime.
+    /// Requires a replaced inode to have no handle that its link removal could orphan.
     /// # Errors
     ///
-    /// Returns delete-pending or sharing-violation when the current open state rejects replacement.
+    /// Returns access-denied, the Windows status for replacing an open target, while any handle
+    /// remains active.
     pub(super) fn ensure_namespace_replaceable(&self) -> DriverResult<()> {
         if self.shares.active_handle_count() == 0 {
             Ok(())
         } else {
-            Err(DriverError::ShareAccessConflict)
+            Err(DriverError::AccessDenied)
         }
     }
 

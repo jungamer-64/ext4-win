@@ -320,7 +320,7 @@ mod tests {
         assert_eq!(state.shares.native.OpenCount, 0);
         assert_eq!(
             state.ensure_namespace_replaceable(),
-            Err(DriverError::ShareAccessConflict)
+            Err(DriverError::AccessDenied)
         );
         state.shares.active_handles = 0;
         assert_eq!(state.ensure_namespace_replaceable(), Ok(()));
