@@ -509,12 +509,15 @@ pub(super) fn set_file_information(
     mut request: PendingIrpLease<'_>,
     operations: &mut MountedVolumeAccess<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
-    pending_disposition: &mut Option<PendingDispositionDeletion>,
-    prepared_deletion: Option<&PreparedStreamDeletion>,
-    namespace_oplocks: Option<NamespaceOplockPlan>,
-    descendant_oplocks: DescendantOplockProgress,
+    continuation: SetFileContinuation<'_>,
     mapping: &ext4_security::IdentityMap,
 ) -> DriverResult<SetFileResolution> {
+    let SetFileContinuation {
+        pending_disposition,
+        prepared_deletion,
+        namespace_oplocks,
+        descendant_oplocks,
+    } = continuation;
     if let Some(pending) = pending_disposition.as_ref() {
         pending.validate_request(&mut request)?;
         let (fcb, node) = pending.stream_target();
@@ -576,6 +579,18 @@ pub(super) fn set_file_information(
             )?))
         }
     }
+}
+
+/// Request state that one set-information operation carries across its resolve restarts.
+pub(crate) struct SetFileContinuation<'state> {
+    /// Disposition deletion retained across its native preflight.
+    pub(crate) pending_disposition: &'state mut Option<PendingDispositionDeletion>,
+    /// Exact successful deletion gate, when the preflight completed.
+    pub(crate) prepared_deletion: Option<&'state PreparedStreamDeletion>,
+    /// Namespace oplock plan whose checks completed.
+    pub(crate) namespace_oplocks: Option<NamespaceOplockPlan>,
+    /// Oplock-break progress for a directory rename with open descendants.
+    pub(crate) descendant_oplocks: DescendantOplockProgress,
 }
 
 /// Progress of the oplock breaks that precede a directory rename with open descendants.

@@ -214,10 +214,12 @@ impl MutationRequestOperation {
                     owned.request(),
                     operations,
                     mutation,
-                    state.disposition_deletion,
-                    state.prepared_deletion,
-                    state.namespace_oplocks,
-                    state.descendant_oplocks,
+                    crate::request::file_info::SetFileContinuation {
+                        pending_disposition: state.disposition_deletion,
+                        prepared_deletion: state.prepared_deletion,
+                        namespace_oplocks: state.namespace_oplocks,
+                        descendant_oplocks: state.descendant_oplocks,
+                    },
                     &mapping.get().map,
                 )? {
                     crate::request::file_info::SetFileResolution::Complete(completion) => Ok(

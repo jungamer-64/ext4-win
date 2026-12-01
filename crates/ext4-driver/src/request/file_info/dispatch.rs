@@ -49,22 +49,10 @@ pub(crate) fn set(
     request: PendingIrpLease<'_>,
     operations: &mut MountedVolumeAccess<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
-    pending_disposition: &mut Option<PendingDispositionDeletion>,
-    prepared_deletion: Option<&PreparedStreamDeletion>,
-    namespace_oplocks: Option<NamespaceOplockPlan>,
-    descendant_oplocks: DescendantOplockProgress,
+    continuation: SetFileContinuation<'_>,
     mapping: &ext4_security::IdentityMap,
 ) -> DriverResult<SetFileResolution> {
-    set_file_information(
-        request,
-        operations,
-        mutation,
-        pending_disposition,
-        prepared_deletion,
-        namespace_oplocks,
-        descendant_oplocks,
-        mapping,
-    )
+    set_file_information(request, operations, mutation, continuation, mapping)
 }
 
 /// Transfers one queued directory-change IRP to the VCB's FsRtl notification list.
