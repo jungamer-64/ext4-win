@@ -267,19 +267,13 @@ impl CompletionReactor {
             .unwrap_or_else(|| {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
             });
-        let old_irql = unsafe {
-            // SAFETY: Stable reactor lock serializes work callbacks and inbox removal.
-            ffi::KeAcquireSpinLockRaiseToDpc(reactor.lock.get())
-        };
+        let queue_lock = reactor.lock_queues();
         let node = PassiveWorkEnvelope::node_ptr(envelope);
         unsafe {
             // SAFETY: The reactor lock is held and `node` is live and unlinked.
             insert_tail_list(reactor.passive_completion_head.get(), node);
         }
-        unsafe {
-            // SAFETY: Releases the exact acquisition above.
-            ffi::KeReleaseSpinLock(reactor.lock.get(), old_irql);
-        }
+        drop(queue_lock);
         reactor.wake();
         // The actor may already have reclaimed the envelope. Release only after the last
         // destination access; teardown waits for this independent publication lease.
@@ -293,18 +287,12 @@ impl CompletionReactor {
         reason = "the reactor lock protects the typed passive-completion intrusive list"
     )]
     fn pop_passive_completion(&self) -> Option<NonNull<PassiveWorkEnvelope>> {
-        let old_irql = unsafe {
-            // SAFETY: Stable reactor lock serializes passive-completion list access.
-            ffi::KeAcquireSpinLockRaiseToDpc(self.lock.get())
-        };
+        let queue_lock = self.lock_queues();
         let node = unsafe {
             // SAFETY: The reactor lock is held for this initialized completion list.
             remove_head_list(self.passive_completion_head.get())
         };
-        unsafe {
-            // SAFETY: Releases the exact acquisition above.
-            ffi::KeReleaseSpinLock(self.lock.get(), old_irql);
-        }
+        drop(queue_lock);
         node.map(|node| unsafe {
             // SAFETY: The passive envelope's node is its first field.
             PassiveWorkEnvelope::from_node(node)
@@ -419,19 +407,13 @@ impl CompletionReactor {
             .unwrap_or_else(|| {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
             });
-        let old_irql = unsafe {
-            // SAFETY: Stable reactor lock serializes callbacks and typed inbox removal.
-            ffi::KeAcquireSpinLockRaiseToDpc(reactor.lock.get())
-        };
+        let queue_lock = reactor.lock_queues();
         let node = OplockEnvelope::node_ptr(envelope);
         unsafe {
             // SAFETY: The reactor lock is held and `node` is live and unlinked.
             insert_tail_list(reactor.oplock_completion_head.get(), node);
         }
-        unsafe {
-            // SAFETY: Releases the exact acquisition above.
-            ffi::KeReleaseSpinLock(reactor.lock.get(), old_irql);
-        }
+        drop(queue_lock);
         reactor.wake();
         // The actor may already have reclaimed the envelope. Release only after the last
         // destination access; teardown waits for this independent publication lease.
@@ -445,18 +427,12 @@ impl CompletionReactor {
         reason = "the reactor lock protects the typed oplock-completion intrusive list"
     )]
     fn pop_oplock_completion(&self) -> Option<NonNull<OplockEnvelope>> {
-        let old_irql = unsafe {
-            // SAFETY: Stable reactor lock serializes oplock-completion list access.
-            ffi::KeAcquireSpinLockRaiseToDpc(self.lock.get())
-        };
+        let queue_lock = self.lock_queues();
         let node = unsafe {
             // SAFETY: The reactor lock is held for this initialized completion list.
             remove_head_list(self.oplock_completion_head.get())
         };
-        unsafe {
-            // SAFETY: Releases the exact acquisition above.
-            ffi::KeReleaseSpinLock(self.lock.get(), old_irql);
-        }
+        drop(queue_lock);
         node.map(|node| unsafe {
             // SAFETY: The oplock envelope's node is its first field.
             OplockEnvelope::from_node(node)

@@ -938,7 +938,55 @@ pub(crate) struct CompletionReactor {
     target: UnsafeCell<ReactorTarget>,
 }
 
+/// Holds the reactor spin lock for one critical section over its intrusive queues.
+///
+/// The cancel-safe queue acquires and releases the same lock from separate callbacks, so those
+/// callbacks use the native routines directly; every other critical section goes through this
+/// guard so its release is tied to scope.
+#[cfg(not(test))]
+pub(super) struct ReactorQueueLock<'reactor> {
+    /// Reactor whose spin lock this guard holds.
+    reactor: &'reactor CompletionReactor,
+    /// IRQL restored when the lock is released.
+    old_irql: wdk_sys::KIRQL,
+    /// A spin lock must be released on the processor that acquired it.
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+#[cfg(not(test))]
+impl Drop for ReactorQueueLock<'_> {
+    #[expect(
+        unsafe_code,
+        reason = "the native spin-lock release restores the IRQL saved by the matching acquisition"
+    )]
+    fn drop(&mut self) {
+        unsafe {
+            // SAFETY: This guard acquired the lock on the current processor and saved its IRQL.
+            ffi::KeReleaseSpinLock(self.reactor.lock.get(), self.old_irql);
+        }
+    }
+}
+
 impl CompletionReactor {
+    /// Acquires the reactor spin lock until the returned guard drops.
+    #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "the reactor spin lock is a native KSPIN_LOCK in address-stable reactor storage"
+    )]
+    pub(super) fn lock_queues(&self) -> ReactorQueueLock<'_> {
+        let old_irql = unsafe {
+            // SAFETY: Initialization zeroed this lock at its final address, and the live reactor
+            // retains it for the guard's borrow.
+            ffi::KeAcquireSpinLockRaiseToDpc(self.lock.get())
+        };
+        ReactorQueueLock {
+            reactor: self,
+            old_irql,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+
     /// Defers a never-started queue cancellation so no upper callback runs inside the actor.
     #[cfg(not(test))]
     #[expect(
@@ -1294,10 +1342,7 @@ impl CompletionReactor {
         reason = "callback inbox links are read only while holding their native spin lock"
     )]
     fn completion_inboxes_empty(&self) -> bool {
-        let old_irql = unsafe {
-            // SAFETY: The live reactor retains its initialized inbox lock.
-            ffi::KeAcquireSpinLockRaiseToDpc(self.lock.get())
-        };
+        let queue_lock = self.lock_queues();
         let storage_empty = unsafe {
             // SAFETY: This acquisition excludes every writer of these initialized list links.
             list_is_empty(self.completion_head.get())
@@ -1314,10 +1359,7 @@ impl CompletionReactor {
             // SAFETY: The same lock excludes oplock completion insertion and removal.
             list_is_empty(self.oplock_completion_head.get())
         };
-        unsafe {
-            // SAFETY: Releases this exact acquisition after the complete snapshot.
-            ffi::KeReleaseSpinLock(self.lock.get(), old_irql);
-        }
+        drop(queue_lock);
         storage_empty && length_empty && passive_empty && oplock_empty
     }
 

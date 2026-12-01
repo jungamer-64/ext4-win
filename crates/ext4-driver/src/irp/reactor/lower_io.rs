@@ -666,19 +666,13 @@ impl CompletionReactor {
             .unwrap_or_else(|| {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
             });
-        let old_irql = unsafe {
-            // SAFETY: Stable reactor lock serializes completion callbacks and inbox removal.
-            ffi::KeAcquireSpinLockRaiseToDpc(reactor.lock.get())
-        };
+        let queue_lock = reactor.lock_queues();
         let node = ReactorStorageEnvelope::node_ptr(envelope);
         unsafe {
             // SAFETY: The reactor lock is held and `node` is live and unlinked.
             insert_tail_list(reactor.completion_head.get(), node);
         }
-        unsafe {
-            // SAFETY: Releases the exact acquisition above.
-            ffi::KeReleaseSpinLock(reactor.lock.get(), old_irql);
-        }
+        drop(queue_lock);
         reactor.wake();
         // The actor may already have reclaimed the envelope. Release only after the last
         // destination access; teardown waits for this independent publication lease.
@@ -692,18 +686,12 @@ impl CompletionReactor {
         reason = "unlinks a raw storage envelope from the reactor's intrusive inbox under its spin lock"
     )]
     fn pop_storage_completion(&self) -> Option<NonNull<ReactorStorageEnvelope>> {
-        let old_irql = unsafe {
-            // SAFETY: Stable reactor lock serializes completion list access.
-            ffi::KeAcquireSpinLockRaiseToDpc(self.lock.get())
-        };
+        let queue_lock = self.lock_queues();
         let node = unsafe {
             // SAFETY: The reactor lock is held for this initialized completion list.
             remove_head_list(self.completion_head.get())
         };
-        unsafe {
-            // SAFETY: Releases the exact acquisition above.
-            ffi::KeReleaseSpinLock(self.lock.get(), old_irql);
-        }
+        drop(queue_lock);
         node.map(|node| unsafe {
             // SAFETY: The envelope's node is its first field.
             LowerCompletionEnvelope::from_node(node)
@@ -818,19 +806,13 @@ impl CompletionReactor {
             .unwrap_or_else(|| {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
             });
-        let old_irql = unsafe {
-            // SAFETY: Stable reactor lock serializes completion callbacks and inbox removal.
-            ffi::KeAcquireSpinLockRaiseToDpc(reactor.lock.get())
-        };
+        let queue_lock = reactor.lock_queues();
         let node = ReactorDeviceControlEnvelope::node_ptr(envelope);
         unsafe {
             // SAFETY: The reactor lock is held and `node` is live and unlinked.
             insert_tail_list(reactor.control_completion_head.get(), node);
         }
-        unsafe {
-            // SAFETY: Releases the exact acquisition above.
-            ffi::KeReleaseSpinLock(reactor.lock.get(), old_irql);
-        }
+        drop(queue_lock);
         reactor.wake();
         // The actor may already have reclaimed the envelope. Release only after the last
         // destination access; teardown waits for this independent publication lease.
@@ -844,18 +826,12 @@ impl CompletionReactor {
         reason = "unlinks a raw device-control envelope from the reactor's intrusive inbox under its spin lock"
     )]
     fn pop_device_control_completion(&self) -> Option<NonNull<ReactorDeviceControlEnvelope>> {
-        let old_irql = unsafe {
-            // SAFETY: Stable reactor lock serializes completion list access.
-            ffi::KeAcquireSpinLockRaiseToDpc(self.lock.get())
-        };
+        let queue_lock = self.lock_queues();
         let node = unsafe {
             // SAFETY: The reactor lock is held for this initialized completion list.
             remove_head_list(self.control_completion_head.get())
         };
-        unsafe {
-            // SAFETY: Releases the exact acquisition above.
-            ffi::KeReleaseSpinLock(self.lock.get(), old_irql);
-        }
+        drop(queue_lock);
         node.map(|node| unsafe {
             // SAFETY: The envelope's node is its first field.
             LowerCompletionEnvelope::from_node(node)

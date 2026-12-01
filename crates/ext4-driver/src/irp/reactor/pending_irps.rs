@@ -493,10 +493,7 @@ impl CompletionReactor {
         if class == ExecutionClass::Finalization {
             self.terminal_pending.fetch_add(1, Ordering::AcqRel);
             #[cfg(not(test))]
-            let old_irql = unsafe {
-                // SAFETY: The initialized reactor lock protects the terminal FIFO.
-                ffi::KeAcquireSpinLockRaiseToDpc(self.lock.get())
-            };
+            let queue_lock = self.lock_queues();
             let entry = unsafe {
                 // SAFETY: Pending ownership retains this live IRP and its unlinked node.
                 irp_list_entry(irp)
@@ -509,10 +506,7 @@ impl CompletionReactor {
                 insert_tail_list(self.terminal_head.get(), entry);
             }
             #[cfg(not(test))]
-            unsafe {
-                // SAFETY: Releases the exact acquisition above.
-                ffi::KeReleaseSpinLock(self.lock.get(), old_irql);
-            }
+            drop(queue_lock);
             self.wake();
             return;
         }
@@ -670,19 +664,13 @@ impl CompletionReactor {
     )]
     pub(super) fn remove_terminal_irp(&self) -> PIRP {
         #[cfg(not(test))]
-        let old_irql = unsafe {
-            // SAFETY: Stable reactor lifetime retains its initialized queue lock.
-            ffi::KeAcquireSpinLockRaiseToDpc(self.lock.get())
-        };
+        let queue_lock = self.lock_queues();
         let node = unsafe {
             // SAFETY: Native lock or isolated single-threaded fixture owns this terminal FIFO.
             remove_head_list(self.terminal_head.get())
         };
         #[cfg(not(test))]
-        unsafe {
-            // SAFETY: Releases the exact acquisition above.
-            ffi::KeReleaseSpinLock(self.lock.get(), old_irql);
-        }
+        drop(queue_lock);
         node.map_or(core::ptr::null_mut(), |node| unsafe {
             // SAFETY: This removed node belongs to one uniquely owned pending IRP.
             irp_from_list_entry(node.as_ptr())
