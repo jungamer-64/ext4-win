@@ -3,7 +3,7 @@
 use super::{
     DeferredStreamLease, FileControlBlock, FileControlBlockLedger, NodeStreamMetadata,
     StreamCacheLease, StreamMetadataUpdates, StreamProjectionFailure, StreamProjectionOutcome,
-    find_file_control_block_in_table, ledger_file_control_block_open_state,
+    find_file_control_block_in_table,
 };
 use crate::kernel::{
     fatal::KernelWideInconsistency,
@@ -464,8 +464,8 @@ impl FileControlBlockLedger {
         let mut failed_lease = None;
         let mut failed_change = None;
         let acquisition = {
-            let tables = self.lock.acquire();
-            let table = &tables.table;
+            let mut tables = self.lock.acquire();
+            let table = &mut tables.table;
             let mut result = Ok(());
             for (index, update) in updates.nodes.iter().enumerate() {
                 if !matches!(update.node(), NodeId::File(_)) || deletion == Some(update.node()) {
@@ -508,13 +508,7 @@ impl FileControlBlockLedger {
                         break;
                     }
                 };
-                let mut state = ledger_file_control_block_open_state(table, fcb);
-                if let Err(error) = unsafe {
-                    // SAFETY: The ledger resource uniquely serializes this open-state transition.
-                    state.as_mut()
-                }
-                .acquire_deferred_lease()
-                {
+                if let Err(error) = table.open_state_mut(fcb).acquire_deferred_lease() {
                     result = Err(error);
                     break;
                 }
@@ -681,10 +675,6 @@ impl FileControlBlockLedger {
     /// # Errors
     ///
     /// Returns an ownership invariant or finite deferred-lease failure before any Cc/MM call.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes exact FCB lookup and deferred-lease acquisition"
-    )]
     pub(in crate::state) fn prepare_stream_deletion(
         &self,
         fcb: NonNull<FileControlBlock>,
@@ -693,17 +683,12 @@ impl FileControlBlockLedger {
         if !matches!(node, NodeId::File(_)) {
             return Ok(None);
         }
-        let tables = self.lock.acquire();
-        let table = &tables.table;
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
         if find_file_control_block_in_table(table, node) != Some(fcb) {
             return Err(DriverError::InternalInvariantViolation);
         }
-        let mut state = ledger_file_control_block_open_state(table, fcb);
-        unsafe {
-            // SAFETY: The ledger resource uniquely serializes this open-state transition.
-            state.as_mut()
-        }
-        .acquire_deferred_lease()?;
+        table.open_state_mut(fcb).acquire_deferred_lease()?;
         Ok(Some(StreamDeletionLease {
             stream: StreamCacheLease {
                 retained: DeferredStreamLease {
@@ -810,25 +795,16 @@ impl FileControlBlockLedger {
     /// # Errors
     ///
     /// Returns insufficient resources when the finite deferred-lease count is exhausted.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes the table and deferred-lease transition"
-    )]
     fn acquire_stream_publication_lease(
         &self,
         node: NodeId,
     ) -> DriverResult<Option<StreamPublicationLease>> {
-        let tables = self.lock.acquire();
-        let table = &tables.table;
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
         let Some(fcb) = find_file_control_block_in_table(table, node) else {
             return Ok(None);
         };
-        let mut state = ledger_file_control_block_open_state(table, fcb);
-        unsafe {
-            // SAFETY: The resource remains held and the FCB was found in this owning table.
-            state.as_mut()
-        }
-        .acquire_deferred_lease()?;
+        table.open_state_mut(fcb).acquire_deferred_lease()?;
         Ok(Some(StreamPublicationLease {
             retained: DeferredStreamLease {
                 owner: NonNull::from(self),

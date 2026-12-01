@@ -17,7 +17,7 @@ pub(crate) struct FileControlBlock {
     pub(super) stream_context: NodeStream,
     /// FsRtl-owned byte-range lock state for this opened inode identity.
     byte_range_locks: FileByteRangeLocks,
-    /// Ledger-owned mutable state; accessed only under `owner`'s exclusive resource.
+    /// Ledger-owned mutable state, borrowed only through the guarded registry that holds this FCB.
     pub(super) open_state: UnsafeCell<FileControlBlockOpenState>,
     /// Prevents the native owner and FILE_LOCK addresses from being invalidated by a safe move.
     _pin: PhantomPinned,

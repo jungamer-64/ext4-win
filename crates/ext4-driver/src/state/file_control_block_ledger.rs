@@ -338,22 +338,19 @@ struct ClusterMoveLease {
 impl Drop for ClusterMoveLease {
     #[expect(
         unsafe_code,
-        reason = "the cluster-move permit is returned to UnsafeCell FCB state through the raw FCB pointer under the ledger's executive resource"
+        reason = "the permit reaches its owning ledger through the raw owner pointer that the enclosing stream lease keeps live"
     )]
     fn drop(&mut self) {
         let owner = unsafe {
             // SAFETY: The enclosing stream lease drops after this admission permit.
             self.owner.as_ref()
         };
-        let tables = owner.lock.acquire();
-        let table = &tables.table;
-        let mut state = ledger_file_control_block_open_state(table, self.fcb);
-        unsafe {
-            // SAFETY: Exact FCB retention and the ledger resource grant this state mutation.
-            state.as_mut()
-        }
-        .cluster_mobility
-        .finish_move();
+        let mut tables = owner.lock.acquire();
+        let table = &mut tables.table;
+        table
+            .open_state_mut(self.fcb)
+            .cluster_mobility
+            .finish_move();
     }
 }
 
@@ -789,32 +786,20 @@ impl FileControlBlockLedger {
     /// Interns one exact link while a create claim retains its FCB in this ledger.
     /// # Errors
     /// Returns allocation or reference exhaustion before handle publication.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes membership and location interning"
-    )]
     pub(super) fn acquire_opened_location(
         &self,
         fcb: NonNull<FileControlBlock>,
         location: OpenedLocation,
     ) -> DriverResult<OpenedLocationLease> {
-        let tables = self.lock.acquire();
-        let table = &tables.table;
-        let mut state = ledger_file_control_block_open_state(table, fcb);
-        let state = unsafe {
-            // SAFETY: Table membership is established and this resource exclusively owns the state.
-            state.as_mut()
-        };
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
+        let state = table.open_state_mut(fcb);
         state.locations.acquire(location)
     }
 
     /// Prepares a current destination link's spelling change without changing its identity.
     /// # Errors
     /// Returns finite reference exhaustion; an inode without a selected link needs no publication.
-    #[expect(
-        unsafe_code,
-        reason = "the actor and ledger resource serialize selected-link lookup"
-    )]
     pub(super) fn prepare_link_rename(
         &self,
         node: NodeId,
@@ -826,11 +811,7 @@ impl FileControlBlockLedger {
         let Some(fcb) = find_file_control_block_in_table(table, node) else {
             return Ok(None);
         };
-        let state = ledger_file_control_block_open_state(table, fcb);
-        let state = unsafe {
-            // SAFETY: The owning table validated this address and the resource excludes mutation.
-            state.as_ref()
-        };
+        let state = table.open_state(fcb);
         state.locations.prepare_rename(source, destination)
     }
 
@@ -1074,8 +1055,8 @@ impl FileControlBlockLedger {
         share_access: ShareAccess,
         share_check: FileControlBlockShareCheck,
     ) -> Option<DriverResult<ExistingFileControlBlockAdmission>> {
-        let tables = self.lock.acquire();
-        let table = &tables.table;
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
         let fcb = find_file_control_block_in_table(table, node)?;
         Some(
             record_reused_file_control_block_open(
@@ -1095,24 +1076,15 @@ impl FileControlBlockLedger {
     }
 
     /// Releases a share claim and selects ready link deletions while retaining the FCB.
-    #[expect(
-        unsafe_code,
-        reason = "share release mutates UnsafeCell open state reached through a table-validated FCB pointer under the executive resource"
-    )]
     pub(super) fn release_share_access(
         &self,
         fcb: NonNull<FileControlBlock>,
         file_object: KernelFileObject,
         location: &OpenedLocationLease,
     ) -> FileCleanupDisposition {
-        let tables = self.lock.acquire();
-        let table = &tables.table;
-        let mut state = ledger_file_control_block_open_state(table, fcb);
-        let state = unsafe {
-            // SAFETY: The ledger resource remains exclusively held and the helper validated this
-            // state pointer against the owning table.
-            state.as_mut()
-        };
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
+        let state = table.open_state_mut(fcb);
         state.remove_share_access(file_object);
         location.cleanup();
         state.locations.claim_deletion()
@@ -1128,13 +1100,9 @@ impl FileControlBlockLedger {
         fcb: NonNull<FileControlBlock>,
         operation: impl FnOnce(&mut OpenedLocations) -> R,
     ) -> R {
-        let tables = self.lock.acquire();
-        let table = &tables.table;
-        let mut state = ledger_file_control_block_open_state(table, fcb);
-        let state = unsafe {
-            // SAFETY: Membership was checked under this exclusive resource.
-            state.as_mut()
-        };
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
+        let state = table.open_state_mut(fcb);
         let result = operation(&mut state.locations);
         let stream = unsafe {
             // SAFETY: The owning table retains this FCB throughout publication.
@@ -1209,7 +1177,7 @@ impl FileControlBlockLedger {
     /// Atomically releases a share claim and the same FILE_OBJECT's final FCB reference.
     #[expect(
         unsafe_code,
-        reason = "share and reference release reach FCB open state through a raw FCB pointer under the executive resource"
+        reason = "native residency is observed through the closing FILE_OBJECT's raw FCB pointer before the ledger resource is taken"
     )]
     pub(super) fn release_share_access_and_reference(
         &self,
@@ -1227,13 +1195,7 @@ impl FileControlBlockLedger {
         let removed = {
             let mut tables = self.lock.acquire();
             let table = &mut tables.table;
-            let mut state = ledger_file_control_block_open_state(table, fcb);
-            unsafe {
-                // SAFETY: The ledger resource remains exclusively held and the helper validated
-                // this state pointer against the owning table.
-                state.as_mut()
-            }
-            .remove_share_access(file_object);
+            table.open_state_mut(fcb).remove_share_access(file_object);
             release_file_object_lease_in_table(table, fcb, native_resident)
         };
         drop(removed);
@@ -1291,10 +1253,6 @@ impl FileControlBlockLedger {
             .map(|snapshot| snapshot.remaining)
     }
 
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes snapshot observation and stream retention"
-    )]
     /// Allocates before taking the ledger resource, then revalidates and retains every stream.
     /// Native cache operations run only after this resource has been released.
     /// # Errors
@@ -1306,11 +1264,7 @@ impl FileControlBlockLedger {
         let stream_count = {
             let tables = self.lock.acquire();
             let table = &tables.table;
-            for fcb in table.iter() {
-                let state = unsafe {
-                    // SAFETY: The table owns each FCB and the resource remains held.
-                    &*fcb.open_state.get()
-                };
+            for (_, state) in table.open_states() {
                 if purpose == StreamCacheSnapshotPurpose::VolumeLock && state.has_active_handle() {
                     return Err(DriverError::AccessDenied);
                 }
@@ -1321,17 +1275,13 @@ impl FileControlBlockLedger {
         let mut remaining = DriverVec::try_with_capacity(stream_count)?;
         let mut failed_lease = None;
         let acquisition = {
-            let tables = self.lock.acquire();
-            let table = &tables.table;
+            let mut tables = self.lock.acquire();
+            let table = &mut tables.table;
             if table.len() != stream_count {
                 Err(DriverError::InternalInvariantViolation)
             } else {
                 let mut result = Ok(());
-                for fcb in table.iter() {
-                    let state = unsafe {
-                        // SAFETY: This table owns the FCB while the resource is held.
-                        &mut *fcb.open_state.get()
-                    };
+                for (fcb, state) in table.open_states_mut() {
                     if purpose == StreamCacheSnapshotPurpose::VolumeLock
                         && state.has_active_handle()
                     {
@@ -1345,7 +1295,7 @@ impl FileControlBlockLedger {
                     let lease = StreamCacheLease {
                         retained: DeferredStreamLease {
                             owner: NonNull::from(self),
-                            fcb: NonNull::from(fcb.as_ref().get_ref()),
+                            fcb: NonNull::from(fcb),
                         },
                     };
                     if let Err(error) = remaining.push_reserved_owned(lease) {
@@ -1374,10 +1324,6 @@ impl FileControlBlockLedger {
     ///
     /// Returns access denied while a competing handle or deferred operation remains, and the
     /// native mapped-file status while a cache map or section still retains a stream.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes final volume-lock readiness observation"
-    )]
     pub(super) fn finish_volume_lock_cache_drain(
         &self,
         completed: CompletedStreamCacheDrain,
@@ -1387,11 +1333,7 @@ impl FileControlBlockLedger {
         }
         let tables = self.lock.acquire();
         let table = &tables.table;
-        for fcb in table.iter() {
-            let state = unsafe {
-                // SAFETY: The table owns each FCB and the resource remains held.
-                &*fcb.open_state.get()
-            };
+        for (_, state) in table.open_states() {
             if state.has_active_handle() {
                 return Err(DriverError::AccessDenied);
             }
@@ -1412,19 +1354,10 @@ impl FileControlBlockLedger {
     /// This mutates only ledger-owned progress. The later Cc/MM observation is deliberately made
     /// after releasing the executive resource.
     #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes table traversal and lifetime mutation"
-    )]
     pub(super) fn mark_native_residency_rechecks_due(&self) -> bool {
-        let tables = self.lock.acquire();
-        let table = &tables.table;
+        let mut tables = self.lock.acquire();
         let mut changed = false;
-        for fcb in table.iter() {
-            let state = unsafe {
-                // SAFETY: The table owns every FCB and the resource remains held for this pass.
-                &mut *fcb.open_state.get()
-            };
+        for (_, state) in tables.table.open_states_mut() {
             changed |= state.mark_native_residency_recheck_due();
         }
         changed
@@ -1444,37 +1377,20 @@ impl FileControlBlockLedger {
 
     /// Returns whether the driver-owned delayed-close set is nonempty.
     #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes table traversal and lifetime observation"
-    )]
     pub(super) fn native_residency_recheck_pending(&self) -> bool {
         let tables = self.lock.acquire();
         let table = &tables.table;
-        table.iter().any(|fcb| {
-            let state = unsafe {
-                // SAFETY: The table owns this FCB and the resource remains held for observation.
-                &*fcb.open_state.get()
-            };
-            state.native_residency_recheck_pending()
-        })
+        table
+            .open_states()
+            .any(|(_, state)| state.native_residency_recheck_pending())
     }
 
     /// Retains one due FCB before its native section pointers are inspected without the resource.
     #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes table traversal and lease acquisition"
-    )]
     fn try_acquire_native_residency_recheck(&self) -> Option<DeferredStreamLease> {
-        let tables = self.lock.acquire();
-        let table = &tables.table;
-        for candidate in table.iter() {
-            let fcb = NonNull::from(candidate.as_ref().get_ref());
-            let state = unsafe {
-                // SAFETY: The table owns this FCB and the resource remains held for mutation.
-                &mut *candidate.open_state.get()
-            };
+        let mut tables = self.lock.acquire();
+        for (candidate, state) in tables.table.open_states_mut() {
+            let fcb = NonNull::from(candidate);
             if state.try_acquire_native_residency_recheck() {
                 return Some(DeferredStreamLease {
                     owner: NonNull::from(self),
@@ -1502,48 +1418,30 @@ impl FileControlBlockLedger {
     /// Protects one active FILE_OBJECT until its cleanup consumes the share obligation.
     /// # Errors
     /// Returns an active relocation conflict or allocation failure without changing protection.
-    #[expect(
-        unsafe_code,
-        reason = "the retained FILE_OBJECT and ledger resource bind this exact FCB state"
-    )]
     pub(super) fn protect_file_clusters(
         &self,
         fcb: NonNull<FileControlBlock>,
         file: KernelFileObject,
     ) -> DriverResult<()> {
-        let tables = self.lock.acquire();
-        let table = &tables.table;
-        let mut state = ledger_file_control_block_open_state(table, fcb);
-        unsafe {
-            // SAFETY: The validated pointer remains retained by the requesting FILE_OBJECT.
-            state.as_mut()
-        }
-        .cluster_mobility
-        .protect(file)
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
+        table.open_state_mut(fcb).cluster_mobility.protect(file)
     }
 
     /// Atomically excludes protection and retains the exact regular stream for relocation.
     /// # Errors
     /// Returns stale identity, protection conflict or deferred-reference exhaustion.
-    #[expect(
-        unsafe_code,
-        reason = "ledger exclusion owns identity validation and both admission/lifetime transitions"
-    )]
     pub(super) fn prepare_stream_relocation(
         &self,
         fcb: NonNull<FileControlBlock>,
         file: ext4_core::FileNodeId,
     ) -> DriverResult<StreamRelocationLease> {
-        let tables = self.lock.acquire();
-        let table = &tables.table;
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
         if find_file_control_block_in_table(table, NodeId::File(file)) != Some(fcb) {
             return Err(DriverError::FileClosed);
         }
-        let mut state = ledger_file_control_block_open_state(table, fcb);
-        let state = unsafe {
-            // SAFETY: Registry validation established this retained state under its sole owner lock.
-            state.as_mut()
-        };
+        let state = table.open_state_mut(fcb);
         let lifetime = state.lifetime.with_additional_deferred_lease()?;
         state.cluster_mobility.begin_move()?;
         state.lifetime = lifetime;
@@ -1565,10 +1463,6 @@ impl FileControlBlockLedger {
     /// Establishes shared allocation retention for a regular stream under ledger exclusion.
     /// # Errors
     /// Returns malformed identity or finite deferred-lease exhaustion.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes exact FCB lookup and lifetime mutation"
-    )]
     fn retain_regular_stream(
         &self,
         fcb: NonNull<FileControlBlock>,
@@ -1577,17 +1471,12 @@ impl FileControlBlockLedger {
         if !matches!(node, NodeId::File(_)) {
             return Err(DriverError::InternalInvariantViolation);
         }
-        let tables = self.lock.acquire();
-        let table = &tables.table;
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
         if find_file_control_block_in_table(table, node) != Some(fcb) {
             return Err(DriverError::InternalInvariantViolation);
         }
-        let mut state = ledger_file_control_block_open_state(table, fcb);
-        unsafe {
-            // SAFETY: The ledger resource uniquely serializes this open-state transition.
-            state.as_mut()
-        }
-        .acquire_deferred_lease()?;
+        table.open_state_mut(fcb).acquire_deferred_lease()?;
         Ok(StreamCacheLease {
             retained: DeferredStreamLease {
                 owner: NonNull::from(self),
@@ -1626,38 +1515,22 @@ impl FileControlBlockLedger {
     }
 
     /// Returns only the core-issued initialization observation under this ledger's mutation lock.
-    #[expect(
-        unsafe_code,
-        reason = "the retaining FCB and exclusive ledger resource protect its initialization field"
-    )]
     pub(super) fn paging_storage(
         &self,
         fcb: NonNull<FileControlBlock>,
     ) -> Option<ext4_core::ContiguousFileStorage> {
-        let _guard = self.lock.acquire();
-        // SAFETY: The caller retains this exact ledger-owned FCB through the locked observation.
-        let stream = unsafe { fcb.as_ref() };
-        // SAFETY: This field is accessed only under the same exclusive ledger resource.
-        unsafe { (*stream.open_state.get()).paging_storage }
+        let tables = self.lock.acquire();
+        tables.table.open_state(fcb).paging_storage
     }
 
     /// Publishes the completed physical observation while native mapping exclusion remains active.
-    #[expect(
-        unsafe_code,
-        reason = "the retaining setup lease and exclusive ledger resource own this publication"
-    )]
     pub(super) fn publish_paging_storage(
         &self,
         fcb: NonNull<FileControlBlock>,
         storage: ext4_core::ContiguousFileStorage,
     ) {
-        let _guard = self.lock.acquire();
-        // SAFETY: Setup/deferred lifetime retains this table entry through publication.
-        let stream = unsafe { fcb.as_ref() };
-        // SAFETY: The same resource excludes every initialization observer and publisher.
-        unsafe {
-            (*stream.open_state.get()).paging_storage = Some(storage);
-        }
+        let mut tables = self.lock.acquire();
+        tables.table.open_state_mut(fcb).paging_storage = Some(storage);
     }
 
     /// Acquires one regular-file paging lease from the shared stream identity on a FILE_OBJECT.
@@ -1703,33 +1576,26 @@ impl FileControlBlockLedger {
     /// # Errors
     ///
     /// Returns an identity, finite-counter, or retention failure without leaving a barrier active.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes exact FILE_OBJECT lookup and pair acquisition"
-    )]
     pub(super) fn acquire_oplock_mutation(
         &self,
         file_object: ActiveFileObject<'_>,
         volume: NonNull<VolumeControlBlock>,
     ) -> DriverResult<(OplockMutationLease, OplockStreamLease)> {
-        let mut tables = self.lock.acquire();
-        let table = &tables.table;
-        let (fcb, node) =
-            self.validate_deferred_stream(table, file_object, volume, DeferredStreamTarget::Node)?;
-        let mut state = ledger_file_control_block_open_state(table, fcb);
-        let lifetime = unsafe {
-            // SAFETY: Exact table membership is established while the ledger resource is held.
-            state.as_ref()
-        }
-        .lifetime
-        .with_additional_deferred_lease()?;
-        let mutations = &mut tables.oplock_mutations;
-        begin_oplock_mutation(mutations, node)?;
-        unsafe {
-            // SAFETY: No fallible work remains after the reservation is published.
-            state.as_mut()
-        }
-        .lifetime = lifetime;
+        let mut guard = self.lock.acquire();
+        let tables = &mut *guard;
+        let (fcb, node) = self.validate_deferred_stream(
+            &tables.table,
+            file_object,
+            volume,
+            DeferredStreamTarget::Node,
+        )?;
+        let lifetime = tables
+            .table
+            .open_state(fcb)
+            .lifetime
+            .with_additional_deferred_lease()?;
+        begin_oplock_mutation(&mut tables.oplock_mutations, node)?;
+        tables.table.open_state_mut(fcb).lifetime = lifetime;
         let owner = NonNull::from(self);
         Ok((
             OplockMutationLease { owner, node },
@@ -1744,44 +1610,31 @@ impl FileControlBlockLedger {
     ///
     /// Returns a finite reservation or deferred-lease failure without leaving a reservation active.
     /// The reservation also covers an absent stream that can become resident before publication.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes node lookup and deferred-lease acquisition"
-    )]
     pub(super) fn acquire_node_oplock_mutation(
         &self,
         node: NodeId,
     ) -> DriverResult<(OplockMutationLease, Option<OplockStreamLease>)> {
         let mut guard = self.lock.acquire();
         let tables = &mut *guard;
-        let table = &tables.table;
-        let resident = find_file_control_block_in_table(table, node);
+        let resident = find_file_control_block_in_table(&tables.table, node);
         let prepared_lifetime = if let Some(fcb) = resident {
-            let state = ledger_file_control_block_open_state(table, fcb);
             Some(
-                unsafe {
-                    // SAFETY: The exact table member remains protected by the ledger resource.
-                    state.as_ref()
-                }
-                .lifetime
-                .with_additional_deferred_lease()?,
+                tables
+                    .table
+                    .open_state(fcb)
+                    .lifetime
+                    .with_additional_deferred_lease()?,
             )
         } else {
             None
         };
-        let mutations = &mut tables.oplock_mutations;
-        begin_oplock_mutation(mutations, node)?;
+        begin_oplock_mutation(&mut tables.oplock_mutations, node)?;
         let owner = NonNull::from(self);
         let stream = resident.map(|fcb| {
-            let mut state = ledger_file_control_block_open_state(table, fcb);
             let lifetime = prepared_lifetime.unwrap_or_else(|| {
                 KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
             });
-            unsafe {
-                // SAFETY: No fallible work remains after the node reservation was published.
-                state.as_mut()
-            }
-            .lifetime = lifetime;
+            tables.table.open_state_mut(fcb).lifetime = lifetime;
             OplockStreamLease {
                 retained: DeferredStreamLease { owner, fcb },
             }
@@ -1792,10 +1645,6 @@ impl FileControlBlockLedger {
     /// Observes sharing without recording a claim or treating conflict as terminal admission.
     /// # Errors
     /// Returns the current native sharing conflict, leaving both accounting domains unchanged.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource encloses retained-node lookup and native share observation"
-    )]
     pub(super) fn check_existing_create_sharing(
         &self,
         node: NodeId,
@@ -1803,16 +1652,12 @@ impl FileControlBlockLedger {
         access: ExistingOperationAccess,
         sharing: ShareAccess,
     ) -> DriverResult<()> {
-        let tables = self.lock.acquire();
-        let table = &tables.table;
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
         let Some(fcb) = find_file_control_block_in_table(table, node) else {
             return Ok(());
         };
-        let mut state = ledger_file_control_block_open_state(table, fcb);
-        let state = unsafe {
-            // SAFETY: Exact membership and exclusive resource ownership retain this mutable state.
-            state.as_mut()
-        };
+        let state = table.open_state_mut(fcb);
         state.shares.check_operation(file, access, sharing)
     }
 
@@ -1821,25 +1666,16 @@ impl FileControlBlockLedger {
     ///
     /// Returns an ownership invariant or finite deferred-lease failure before FsRtl can observe
     /// the create IRP.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes exact FCB lookup and deferred-lease acquisition"
-    )]
     pub(super) fn acquire_claimed_oplock_stream_lease(
         &self,
         fcb: NonNull<FileControlBlock>,
     ) -> DriverResult<OplockStreamLease> {
-        let tables = self.lock.acquire();
-        let table = &tables.table;
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
         if !table.pointer_index(fcb).is_some() {
             return Err(DriverError::InternalInvariantViolation);
         }
-        let mut state = ledger_file_control_block_open_state(table, fcb);
-        unsafe {
-            // SAFETY: The resource remains held and exact table membership was established above.
-            state.as_mut()
-        }
-        .acquire_deferred_lease()?;
+        table.open_state_mut(fcb).acquire_deferred_lease()?;
         Ok(OplockStreamLease {
             retained: DeferredStreamLease {
                 owner: NonNull::from(self),
@@ -1849,22 +1685,10 @@ impl FileControlBlockLedger {
     }
 
     /// Reports whether the exact table-owned stream currently permits a new oplock grant.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes exact FCB membership and open-state observation"
-    )]
     pub(super) fn oplock_grant_available(&self, fcb: NonNull<FileControlBlock>) -> bool {
         let tables = self.lock.acquire();
-        let table = &tables.table;
-        if !table.pointer_index(fcb).is_some() {
-            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
-        }
-        let node = unsafe {
-            // SAFETY: Exact table membership is established while the ledger resource is held.
-            fcb.as_ref().node()
-        };
-        let mutations = &tables.oplock_mutations;
-        oplock_grant_available(mutations, node)
+        let node = tables.table.resident(fcb).node();
+        oplock_grant_available(&tables.oplock_mutations, node)
     }
 
     /// Acquires one stream lease for a PASSIVE_LEVEL cache worker without retaining ledger locks.
@@ -1888,25 +1712,16 @@ impl FileControlBlockLedger {
     /// # Errors
     ///
     /// Returns an object, ownership, section-identity, or finite lease-budget failure.
-    #[expect(
-        unsafe_code,
-        reason = "the active FILE_OBJECT and ledger resource retain every decoded native identity"
-    )]
     fn acquire_deferred_stream_lease(
         &self,
         file_object: ActiveFileObject<'_>,
         volume: NonNull<VolumeControlBlock>,
         target: DeferredStreamTarget,
     ) -> DriverResult<(DeferredStreamLease, NodeId)> {
-        let tables = self.lock.acquire();
-        let table = &tables.table;
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
         let (fcb, node) = self.validate_deferred_stream(table, file_object, volume, target)?;
-        let mut state = ledger_file_control_block_open_state(table, fcb);
-        unsafe {
-            // SAFETY: The resource remains held and exact table membership was validated above.
-            state.as_mut()
-        }
-        .acquire_deferred_lease()?;
+        table.open_state_mut(fcb).acquire_deferred_lease()?;
         Ok((
             DeferredStreamLease {
                 owner: NonNull::from(self),
@@ -1987,12 +1802,9 @@ impl FileControlBlockLedger {
             let Some(index) = table.pointer_index(fcb) else {
                 KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
             };
-            let mut state = ledger_file_control_block_open_state(table, fcb);
-            let reclaimable = unsafe {
-                // SAFETY: The ledger resource and exact lease grant this lifetime transition.
-                state.as_mut()
-            }
-            .release_deferred_lease(native_resident);
+            let reclaimable = table
+                .open_state_mut(fcb)
+                .release_deferred_lease(native_resident);
             if reclaimable {
                 table.swap_remove(index)
             } else {
@@ -2010,54 +1822,28 @@ impl FileControlBlockLedger {
     }
 
     /// Publishes only the reservation obligation; ext4 remains authoritative for allocation ranges.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger guard serializes the retained FCB reservation fact"
-    )]
     pub(super) fn set_allocation_reservation(
         &self,
         fcb: NonNull<FileControlBlock>,
         reserved: bool,
     ) {
-        let tables = self.lock.acquire();
-        let table = &tables.table;
-        let mut state = ledger_file_control_block_open_state(table, fcb);
-        unsafe {
-            // SAFETY: Membership and exclusive state access were established under the guard.
-            state.as_mut()
-        }
-        .allocation_reserved = reserved;
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
+        table.open_state_mut(fcb).allocation_reserved = reserved;
     }
 
     /// Checks last-handle and reservation state together under their single owning resource.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger guard serializes reservation and active-handle observations"
-    )]
     pub(super) fn allocation_release_needed(&self, fcb: NonNull<FileControlBlock>) -> bool {
         let tables = self.lock.acquire();
         let table = &tables.table;
-        let state = ledger_file_control_block_open_state(table, fcb);
-        unsafe {
-            // SAFETY: The registry owns this state throughout the guarded observation.
-            state.as_ref()
-        }
-        .allocation_release_needed()
+        table.open_state(fcb).allocation_release_needed()
     }
 
     /// Returns the current user-handle count for one table-owned FCB.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes the exact FCB open-count observation"
-    )]
     pub(super) fn stream_open_count(&self, fcb: NonNull<FileControlBlock>) -> u32 {
         let tables = self.lock.acquire();
         let table = &tables.table;
-        let state = ledger_file_control_block_open_state(table, fcb);
-        unsafe {
-            // SAFETY: The FCB is table-owned for this retained FILE_OBJECT and the guard is held.
-            state.as_ref().shares.active_handle_count()
-        }
+        table.open_state(fcb).shares.active_handle_count()
     }
 
     /// Returns whether every namespace FILE_OBJECT has released its FCB reference.
@@ -2071,10 +1857,6 @@ impl FileControlBlockLedger {
     /// Checks a selected namespace link; omitted locations are only used for directories.
     /// # Errors
     /// Returns delete-pending when that exact link rejects namespace admission.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource owns namespace-link observation"
-    )]
     pub(super) fn ensure_location_openable(
         &self,
         node: NodeId,
@@ -2085,13 +1867,7 @@ impl FileControlBlockLedger {
         let Some(fcb) = find_file_control_block_in_table(table, node) else {
             return Ok(());
         };
-        let state = ledger_file_control_block_open_state(table, fcb);
-        unsafe {
-            // SAFETY: Membership was checked while the exclusive guard is held.
-            state.as_ref()
-        }
-        .locations
-        .ensure_openable(location)
+        table.open_state(fcb).locations.ensure_openable(location)
     }
 
     /// Snapshots every namespace link through which a handle is still active.
@@ -2100,19 +1876,11 @@ impl FileControlBlockLedger {
     /// takes a fresh snapshot before acting on it.
     /// # Errors
     /// Returns allocation failure.
-    #[expect(
-        unsafe_code,
-        reason = "the ledger resource serializes table traversal and open-state observation"
-    )]
     pub(super) fn open_namespace_links(&self) -> DriverResult<DriverVec<OpenNamespaceLink>> {
         let tables = self.lock.acquire();
         let table = &tables.table;
         let mut links = DriverVec::new();
-        for fcb in table.iter() {
-            let state = unsafe {
-                // SAFETY: The table owns this FCB and the resource remains held for observation.
-                &*fcb.open_state.get()
-            };
+        for (fcb, state) in table.open_states() {
             let node = fcb.node();
             state.locations.report_active_link_parents(|parent| {
                 links.try_push(OpenNamespaceLink { node, parent })
@@ -2125,25 +1893,13 @@ impl FileControlBlockLedger {
     /// # Errors
     ///
     /// Returns access-denied while active inode handles reject replacement.
-    #[expect(
-        unsafe_code,
-        reason = "replaceability is observed from FCB open state through table-validated raw FCB pointers under the executive resource"
-    )]
     pub(super) fn ensure_node_replaceable(&self, node: NodeId) -> DriverResult<()> {
         let tables = self.lock.acquire();
         let table = &tables.table;
         let Some(fcb) = find_file_control_block_in_table(table, node) else {
             return Ok(());
         };
-        let fcb = unsafe {
-            // SAFETY: The table owns this FCB and the resource remains held for the observation.
-            fcb.as_ref()
-        };
-        let state = unsafe {
-            // SAFETY: The ledger resource serializes this FCB open-state observation.
-            &*fcb.open_state.get()
-        };
-        state.ensure_namespace_replaceable()
+        table.open_state(fcb).ensure_namespace_replaceable()
     }
 }
 
@@ -2186,36 +1942,23 @@ impl VolumeControlBlock {
 /// # Errors
 ///
 /// Returns an error without changing either count when reference growth or share validation fails.
-#[expect(
-    unsafe_code,
-    reason = "reuse accounting mutates UnsafeCell open state and native share maps through a table-validated FCB pointer"
-)]
 fn record_reused_file_control_block_open(
-    table: &FcbRegistry,
+    table: &mut FcbRegistry,
     fcb: NonNull<FileControlBlock>,
     file_object: KernelFileObject,
     desired_access: GrantedAccess,
     share_access: ShareAccess,
     share_check: FileControlBlockShareCheck,
 ) -> DriverResult<NonZeroU32> {
-    let mut state = ledger_file_control_block_open_state(table, fcb);
-    if unsafe {
-        // SAFETY: The ledger lookup above established this pinned FCB's current table membership.
-        fcb.as_ref().is_paging_file()
-    } && (!matches!(share_check, FileControlBlockShareCheck::ExistingNode(policy)
+    let resident = table.resident(fcb);
+    if resident.is_paging_file()
+        && (!matches!(share_check, FileControlBlockShareCheck::ExistingNode(policy)
             if policy.file_mode == crate::irp::CreateFileMode::PagingFile)
-        || unsafe {
-            // SAFETY: The same retained table member provides a locked native map observation.
-            fcb.as_ref().paging_file_length() == 0
-        })
+            || resident.paging_file_length() == 0)
     {
         return Err(DriverError::ShareAccessConflict);
     }
-    let state = unsafe {
-        // SAFETY: The caller holds the ledger resource exclusively and the helper validated this
-        // state pointer against the owning table.
-        state.as_mut()
-    };
+    let state = table.open_state_mut(fcb);
     let references = state.next_file_object_reference()?;
     let open_count =
         state.record_share_access(file_object, desired_access, share_access, share_check)?;
@@ -2227,32 +1970,19 @@ fn record_reused_file_control_block_open(
 /// # Errors
 ///
 /// Returns an error when Windows rejects the requested share claim.
-#[expect(
-    unsafe_code,
-    reason = "share accounting mutates UnsafeCell open state through a table-validated FCB pointer under the executive resource"
-)]
 fn record_file_control_block_share(
-    table: &FcbRegistry,
+    table: &mut FcbRegistry,
     fcb: NonNull<FileControlBlock>,
     file_object: KernelFileObject,
     desired_access: GrantedAccess,
     share_access: ShareAccess,
     share_check: FileControlBlockShareCheck,
 ) -> DriverResult<NonZeroU32> {
-    let mut state = ledger_file_control_block_open_state(table, fcb);
-    let state = unsafe {
-        // SAFETY: The caller holds the ledger resource exclusively and the helper validated this
-        // state pointer against the owning table.
-        state.as_mut()
-    };
+    let state = table.open_state_mut(fcb);
     state.record_share_access(file_object, desired_access, share_access, share_check)
 }
 
 /// Consumes one handle lease and removes the FCB only after the stream becomes reclaimable.
-#[expect(
-    unsafe_code,
-    reason = "the ledger resource uniquely owns stream-lifetime mutation and table removal"
-)]
 fn release_file_object_lease_in_table(
     table: &mut FcbRegistry,
     fcb: NonNull<FileControlBlock>,
@@ -2261,12 +1991,9 @@ fn release_file_object_lease_in_table(
     let Some(index) = table.pointer_index(fcb) else {
         KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
     };
-    let mut state = ledger_file_control_block_open_state(table, fcb);
-    let reclaimable = unsafe {
-        // SAFETY: The caller holds the ledger resource and table ownership was validated above.
-        state.as_mut()
-    }
-    .release_file_object_reference(native_resident);
+    let reclaimable = table
+        .open_state_mut(fcb)
+        .release_file_object_reference(native_resident);
     if !reclaimable {
         return None;
     }
@@ -2338,19 +2065,82 @@ fn find_file_control_block_in_table(
         .map(|fcb| NonNull::from(fcb.as_ref().get_ref()))
 }
 
-/// Returns one ledger-owned FCB's open-state address after validating table ownership.
-fn ledger_file_control_block_open_state(
-    table: &FcbRegistry,
-    fcb: NonNull<FileControlBlock>,
-) -> NonNull<FileControlBlockOpenState> {
-    let fcb = table
-        .pointer_index(fcb)
-        .and_then(|index| table.get(index))
-        .map(|candidate| candidate.as_ref().get_ref())
-        .unwrap_or_else(|| {
-            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
-        });
-    NonNull::new(fcb.open_state.get()).unwrap_or_else(|| {
-        KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
-    })
+/// Ledger-owned FCB open state is borrowed only through the registry that holds the FCB.
+///
+/// The registry is reachable only through a ledger guard, so `&FcbRegistry` and
+/// `&mut FcbRegistry` carry the resource's shared and exclusive authority over every resident
+/// FCB's open state.
+impl FcbRegistry {
+    /// Returns a resident FCB after validating its membership in this registry.
+    fn resident(&self, fcb: NonNull<FileControlBlock>) -> &FileControlBlock {
+        self.pointer_index(fcb)
+            .and_then(|index| self.get(index))
+            .map(|candidate| candidate.as_ref().get_ref())
+            .unwrap_or_else(|| {
+                KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
+            })
+    }
+
+    /// Borrows one resident FCB's open state for observation.
+    #[expect(
+        unsafe_code,
+        reason = "a resident FCB's open state lives in an UnsafeCell that only its guarded registry borrows"
+    )]
+    fn open_state(&self, fcb: NonNull<FileControlBlock>) -> &FileControlBlockOpenState {
+        unsafe {
+            // SAFETY: Resident open state is borrowed only through this registry, and `&self`
+            // excludes every mutable borrow made through it.
+            &*self.resident(fcb).open_state.get()
+        }
+    }
+
+    /// Borrows one resident FCB's open state for mutation.
+    #[expect(
+        unsafe_code,
+        reason = "a resident FCB's open state lives in an UnsafeCell that only its guarded registry borrows"
+    )]
+    fn open_state_mut(&mut self, fcb: NonNull<FileControlBlock>) -> &mut FileControlBlockOpenState {
+        unsafe {
+            // SAFETY: Resident open state is borrowed only through this registry, and `&mut self`
+            // excludes every other borrow made through it.
+            &mut *self.resident(fcb).open_state.get()
+        }
+    }
+
+    /// Visits every resident FCB with its open state for observation.
+    #[expect(
+        unsafe_code,
+        reason = "a resident FCB's open state lives in an UnsafeCell that only its guarded registry borrows"
+    )]
+    fn open_states(&self) -> impl Iterator<Item = (&FileControlBlock, &FileControlBlockOpenState)> {
+        self.iter().map(|entry| {
+            let fcb = entry.as_ref().get_ref();
+            let state = unsafe {
+                // SAFETY: Resident open state is borrowed only through this registry, and `&self`
+                // excludes every mutable borrow made through it.
+                &*fcb.open_state.get()
+            };
+            (fcb, state)
+        })
+    }
+
+    /// Visits every resident FCB with its open state for mutation.
+    #[expect(
+        unsafe_code,
+        reason = "a resident FCB's open state lives in an UnsafeCell that only its guarded registry borrows"
+    )]
+    fn open_states_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (&FileControlBlock, &mut FileControlBlockOpenState)> {
+        let registry: &Self = self;
+        registry.iter().map(|entry| {
+            let fcb = entry.as_ref().get_ref();
+            let state = unsafe {
+                // SAFETY: `&mut self` excludes every other registry borrow, and each resident FCB
+                // owns a distinct open state, so the yielded borrows never alias.
+                &mut *fcb.open_state.get()
+            };
+            (fcb, state)
+        })
+    }
 }
