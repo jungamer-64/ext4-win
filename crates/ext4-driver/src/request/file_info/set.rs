@@ -805,21 +805,34 @@ fn set_position_information(
     opened_file.set_current_file_position(position)
 }
 
-/// Applies Windows creation attributes to the exact staged child.
+/// Source of the attributes stored by a create request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CreationAttributeOrigin {
+    /// A new link takes its content-indexing exclusion from the parent directory, whatever the
+    /// caller requested (MS-FSA 2.1.5.1.1).
+    NewChild {
+        /// Overlay attributes of the parent directory observed in the creating mutation.
+        parent: WindowsAttributes,
+    },
+    /// An overwritten or superseded stream receives the caller's merged attributes only.
+    ExistingReset,
+}
+
+/// Applies Windows creation attributes to the exact staged node. Bits an application cannot
+/// assign directly are ignored; node-kind preconditions are checked before staging.
 /// # Errors
-/// Returns unsupported attributes, contradictory node flags, or ext4 metadata mutation failure.
+/// Returns ext4 metadata mutation failure.
 pub(crate) fn set_creation_attributes(
     mutation: &mut DriverMutationPass<'_, '_, '_>,
     node: NodeId,
     attributes: u32,
+    origin: CreationAttributeOrigin,
 ) -> DriverResult<()> {
     let metadata = FileMetadata::from(crate::metadata::staged_node_metadata(mutation, node)?);
-    let attributes = if matches!(node, NodeId::File(_)) {
-        attributes | WindowsAttributes::ARCHIVE
-    } else {
-        attributes
-    };
-    let update = set_basic_attributes(metadata, attributes)?;
+    let update = assigned_attributes(
+        metadata,
+        creation_attribute_bits(metadata.kind, attributes, origin),
+    )?;
     let node = mutation.node(node)?;
     if let Some(security) = update.security() {
         mutation.set_posix_security(node, security)?;
@@ -991,7 +1004,7 @@ fn apply_basic_information(
     transaction: &mut DriverMutationPass<'_, '_, '_>,
 ) -> DriverResult<BasicMetadataEffect> {
     let metadata = metadata_from_node(transaction, node_id)?;
-    let attributes = set_basic_attributes(metadata, attributes)?;
+    let attributes = set_basic_attributes(metadata, BasicAttributeTarget::of(node_id), attributes)?;
     let node = transaction.node(node_id)?;
     if let Some(security) = attributes.security() {
         transaction.set_posix_security(node, security)?;
@@ -3077,30 +3090,86 @@ impl BasicAttributeUpdate {
     }
 }
 
-/// Builds overlay metadata from FILE_BASIC_INFORMATION attributes.
+/// Attributes an application may assign directly (MS-FSA ValidSetAttributes): the mode-derived
+/// read-only bit and every overlay bit. The object store owns all other bits, such as directory,
+/// reparse-point, sparse or compression state, so a request carrying them leaves them unchanged.
+const ASSIGNABLE_ATTRIBUTES: u32 =
+    wdk_sys::FILE_ATTRIBUTE_READONLY | WindowsAttributes::SUPPORTED_MASK;
+
+/// The root directory keeps its hidden and system state against basic-information requests.
+const ROOT_PROTECTED_ATTRIBUTES: u32 = WindowsAttributes::HIDDEN | WindowsAttributes::SYSTEM;
+
+/// Basic-information attribute scope: the volume root has a narrower assignable set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BasicAttributeTarget {
+    /// The volume root directory.
+    Root,
+    /// Any other node.
+    NonRoot,
+}
+
+impl BasicAttributeTarget {
+    /// Classifies the opened node.
+    fn of(node: NodeId) -> Self {
+        if node == NodeId::Directory(DirectoryNodeId::ROOT) {
+            Self::Root
+        } else {
+            Self::NonRoot
+        }
+    }
+}
+
+/// Builds overlay metadata from FILE_BASIC_INFORMATION attributes. Zero leaves attributes
+/// unchanged; any other value replaces every assignable bit, ignoring the rest.
 /// # Errors
 ///
-/// Returns an error when requested attributes contradict the node kind or include unsupported bits.
+/// Returns invalid parameter when the request contradicts the opened node kind.
 fn set_basic_attributes(
     metadata: FileMetadata,
+    target: BasicAttributeTarget,
     attributes: wdk_sys::ULONG,
 ) -> DriverResult<BasicAttributeUpdate> {
     if attributes == 0 {
         return Ok(BasicAttributeUpdate::empty());
     }
     validate_kind_attribute(metadata, attributes)?;
-
-    let accepted = WindowsAttributes::SUPPORTED_MASK
-        | wdk_sys::FILE_ATTRIBUTE_READONLY
-        | wdk_sys::FILE_ATTRIBUTE_NORMAL
-        | wdk_sys::FILE_ATTRIBUTE_DIRECTORY
-        | wdk_sys::FILE_ATTRIBUTE_REPARSE_POINT;
-    if attributes & !accepted != 0 {
-        return Err(DriverError::NotSupported);
+    let mut assigned = attributes & ASSIGNABLE_ATTRIBUTES;
+    if target == BasicAttributeTarget::Root {
+        assigned = (assigned & !ROOT_PROTECTED_ATTRIBUTES)
+            | (metadata.overlay_attributes & ROOT_PROTECTED_ATTRIBUTES);
     }
+    assigned_attributes(metadata, assigned)
+}
 
-    let security = readonly_security_update(metadata.security, attributes)?;
-    let overlay_bits = attributes & WindowsAttributes::SUPPORTED_MASK;
+/// Selects the attribute word stored by a create request: assignable request bits, the parent's
+/// content-indexing exclusion for a new link, and the archive bit every data file receives.
+fn creation_attribute_bits(
+    kind: FileMetadataKind,
+    requested: u32,
+    origin: CreationAttributeOrigin,
+) -> u32 {
+    let mut assigned = requested & ASSIGNABLE_ATTRIBUTES;
+    if let CreationAttributeOrigin::NewChild { parent } = origin {
+        assigned = (assigned & !WindowsAttributes::NOT_CONTENT_INDEXED)
+            | (parent.bits() & WindowsAttributes::NOT_CONTENT_INDEXED);
+    }
+    if kind == FileMetadataKind::File {
+        assigned |= WindowsAttributes::ARCHIVE;
+    }
+    assigned
+}
+
+/// Builds the POSIX-mode and overlay updates that make `assigned` the node's complete set of
+/// assignable attributes.
+/// # Errors
+///
+/// Returns an error when the adjusted permissions or overlay cannot be represented.
+fn assigned_attributes(
+    metadata: FileMetadata,
+    assigned: u32,
+) -> DriverResult<BasicAttributeUpdate> {
+    let security = readonly_security_update(metadata.security, assigned)?;
+    let overlay_bits = assigned & WindowsAttributes::SUPPORTED_MASK;
     let overlay = if overlay_bits == metadata.overlay_attributes {
         None
     } else {
@@ -3132,19 +3201,18 @@ fn readonly_security_update(
     )))
 }
 
-/// Rejects node-kind attributes that contradict the opened ext4 node or reparse state.
+/// Rejects basic-information attributes that contradict the opened node kind
+/// (MS-FSA 2.1.5.15.2 steps 2.5 and 2.6).
 /// # Errors
 ///
-/// Returns an error when directory or reparse-point attributes do not match opened metadata.
+/// Returns invalid parameter for a directory bit on a non-directory or a temporary bit on a
+/// directory.
 fn validate_kind_attribute(metadata: FileMetadata, attributes: wdk_sys::ULONG) -> DriverResult<()> {
-    if attributes & wdk_sys::FILE_ATTRIBUTE_DIRECTORY != 0
-        && metadata.kind != FileMetadataKind::Directory
-    {
+    let is_directory = metadata.kind == FileMetadataKind::Directory;
+    if attributes & wdk_sys::FILE_ATTRIBUTE_DIRECTORY != 0 && !is_directory {
         return Err(DriverError::InvalidParameter);
     }
-    if attributes & wdk_sys::FILE_ATTRIBUTE_REPARSE_POINT != 0
-        && metadata.reparse_point == FileMetadataReparsePoint::None
-    {
+    if attributes & WindowsAttributes::TEMPORARY != 0 && is_directory {
         return Err(DriverError::InvalidParameter);
     }
     Ok(())

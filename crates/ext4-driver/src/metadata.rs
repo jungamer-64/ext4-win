@@ -225,11 +225,20 @@ impl WindowsAttributes {
     pub(crate) const SYSTEM: u32 = 0x0000_0004;
     /// Windows archive attribute.
     pub(crate) const ARCHIVE: u32 = 0x0000_0020;
+    /// Windows temporary-storage attribute.
+    pub(crate) const TEMPORARY: u32 = 0x0000_0100;
+    /// Windows offline-storage attribute.
+    pub(crate) const OFFLINE: u32 = 0x0000_1000;
     /// Windows not-content-indexed attribute.
     pub(crate) const NOT_CONTENT_INDEXED: u32 = 0x0000_2000;
-    /// Attribute mask stored in the ext4win overlay xattr.
-    pub(crate) const SUPPORTED_MASK: u32 =
-        Self::HIDDEN | Self::SYSTEM | Self::ARCHIVE | Self::NOT_CONTENT_INDEXED;
+    /// Attribute mask stored in the ext4win overlay xattr. Together with the mode-derived
+    /// read-only bit it is exactly the set applications may assign directly.
+    pub(crate) const SUPPORTED_MASK: u32 = Self::HIDDEN
+        | Self::SYSTEM
+        | Self::ARCHIVE
+        | Self::TEMPORARY
+        | Self::OFFLINE
+        | Self::NOT_CONTENT_INDEXED;
 
     /// Creates a validated attribute set.
     ///

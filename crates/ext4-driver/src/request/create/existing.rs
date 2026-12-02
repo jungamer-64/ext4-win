@@ -680,7 +680,12 @@ fn finish_existing_create(
         let file = mutation.file(id)?;
         mutation.truncate_file(file, ext4_core::FileSize::from_bytes(0))?;
         ea.replace_existing(open.target.node, mutation)?;
-        metadata.apply(open.target.node, mutation, open.policy.file_mode())?;
+        metadata.apply(
+            open.target.node,
+            mutation,
+            open.policy.file_mode(),
+            crate::request::file_info::CreationAttributeOrigin::ExistingReset,
+        )?;
         if *reset == ExistingFileReset::Supersede {
             let node = mutation.node(open.target.node)?;
             let times = crate::metadata::staged_node_metadata(mutation, open.target.node)?.times();

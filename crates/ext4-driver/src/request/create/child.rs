@@ -59,6 +59,7 @@ impl<'a> AuthorizedChildCreation<'a> {
             CreateTargetRequirement::Directory => ChildKind::Directory,
             CreateTargetRequirement::Any | CreateTargetRequirement::NonDirectory => ChildKind::File,
         };
+        owner.metadata.validate_new_child(kind)?;
         let identity = owner.identity;
         let creator = owner.creator.require()?;
         let security = ext4_security::child_security(creator, parent_security, kind)?;
@@ -147,6 +148,9 @@ impl<'a> AuthorizedChildCreation<'a> {
             }
         };
         let parent_metadata = mutation.load_node_metadata(NodeId::Directory(parent))?;
+        let parent_attributes =
+            crate::metadata::staged_node_metadata(mutation, NodeId::Directory(parent))?
+                .windows_attributes();
         let parent_comparison = crate::metadata::DirectoryNameComparison::load(mutation, parent)?;
         let tunneled = if parent_comparison.select(parameters.name_case()) == NameCase::Insensitive
             && !parent_metadata.is_encrypted()
@@ -175,9 +179,14 @@ impl<'a> AuthorizedChildCreation<'a> {
             DirectoryChangeAction::Added,
         )?;
         create_ea.apply_to_pending_child(&mut creation, mutation)?;
-        owner
-            .metadata
-            .apply(node, mutation, parameters.file_mode())?;
+        owner.metadata.apply(
+            node,
+            mutation,
+            parameters.file_mode(),
+            crate::request::file_info::CreationAttributeOrigin::NewChild {
+                parent: parent_attributes,
+            },
+        )?;
         crate::short_name::store(mutation, parent, name, node, alias)?;
         if matches!(node, NodeId::Directory(_))
             && parent_comparison == crate::metadata::DirectoryNameComparison::CaseSensitive
@@ -482,6 +491,26 @@ mod tests {
             matches!(child_creation_target(ChildKind::File, file_security), ChildCreationTarget::File(metadata) if metadata.owner() == owner && metadata.permissions().as_u16() == 0o640)
         );
         Ok(())
+    }
+
+    #[test]
+    fn new_directory_rejects_temporary_attribute() {
+        let metadata = |attributes| super::super::RequestedCreationMetadata {
+            attributes,
+            allocation: 0,
+        };
+        assert_eq!(
+            metadata(wdk_sys::FILE_ATTRIBUTE_TEMPORARY).validate_new_child(ChildKind::Directory),
+            Err(DriverError::InvalidParameter)
+        );
+        assert_eq!(
+            metadata(wdk_sys::FILE_ATTRIBUTE_TEMPORARY).validate_new_child(ChildKind::File),
+            Ok(())
+        );
+        assert_eq!(
+            metadata(wdk_sys::FILE_ATTRIBUTE_HIDDEN).validate_new_child(ChildKind::Directory),
+            Ok(())
+        );
     }
 
     #[test]

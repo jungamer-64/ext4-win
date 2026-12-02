@@ -131,14 +131,28 @@ struct RequestedCreationMetadata {
 }
 
 impl RequestedCreationMetadata {
+    /// Rejects requested attributes that cannot describe a new link of `kind`
+    /// (MS-FSA 2.1.5.1.1 step 1), before any namespace authorization or staging.
+    /// # Errors
+    /// Returns invalid parameter for a temporary directory.
+    fn validate_new_child(self, kind: ext4_security::ChildKind) -> DriverResult<()> {
+        if matches!(kind, ext4_security::ChildKind::Directory)
+            && self.attributes & crate::metadata::WindowsAttributes::TEMPORARY != 0
+        {
+            return Err(DriverError::InvalidParameter);
+        }
+        Ok(())
+    }
+
     /// Validates and applies metadata only after a target has been selected for creation.
     /// # Errors
-    /// Returns invalid allocation, unsupported attributes, or ext4 mutation failures.
+    /// Returns invalid allocation or ext4 mutation failures.
     fn apply(
         self,
         node: NodeId,
         mutation: &mut DriverMutationPass<'_, '_, '_>,
         mode: crate::irp::CreateFileMode,
+        origin: crate::request::file_info::CreationAttributeOrigin,
     ) -> DriverResult<()> {
         let allocation =
             u64::try_from(self.allocation).map_err(|_| DriverError::InvalidParameter)?;
@@ -151,7 +165,7 @@ impl RequestedCreationMetadata {
                 ext4_core::FileAllocationSize::from_bytes(allocation),
             )?;
         }
-        crate::request::file_info::set_creation_attributes(mutation, node, self.attributes)
+        crate::request::file_info::set_creation_attributes(mutation, node, self.attributes, origin)
     }
 }
 
