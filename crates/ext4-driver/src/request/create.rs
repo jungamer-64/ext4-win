@@ -131,15 +131,24 @@ struct RequestedCreationMetadata {
 }
 
 impl RequestedCreationMetadata {
-    /// Rejects requested attributes that cannot describe a new link of `kind`
-    /// (MS-FSA 2.1.5.1.1 step 1), before any namespace authorization or staging.
+    /// Rejects requested attributes that cannot describe a new link of `kind` with the requested
+    /// deletion lifecycle (MS-FSA 2.1.5.1.1 steps 1 and 2), before any namespace authorization or
+    /// staging.
     /// # Errors
-    /// Returns invalid parameter for a temporary directory.
-    fn validate_new_child(self, kind: ext4_security::ChildKind) -> DriverResult<()> {
+    /// Returns invalid parameter for a temporary directory, or cannot-delete for a read-only link
+    /// that would be deleted on close.
+    fn validate_new_child(
+        self,
+        kind: ext4_security::ChildKind,
+        deletion: crate::irp::CreateDeletion,
+    ) -> DriverResult<()> {
         if matches!(kind, ext4_security::ChildKind::Directory)
             && self.attributes & crate::metadata::WindowsAttributes::TEMPORARY != 0
         {
             return Err(DriverError::InvalidParameter);
+        }
+        if deletion.deletes_on_close() && self.attributes & wdk_sys::FILE_ATTRIBUTE_READONLY != 0 {
+            return Err(DriverError::CannotDelete);
         }
         Ok(())
     }

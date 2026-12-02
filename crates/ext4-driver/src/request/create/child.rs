@@ -59,7 +59,9 @@ impl<'a> AuthorizedChildCreation<'a> {
             CreateTargetRequirement::Directory => ChildKind::Directory,
             CreateTargetRequirement::Any | CreateTargetRequirement::NonDirectory => ChildKind::File,
         };
-        owner.metadata.validate_new_child(kind)?;
+        owner
+            .metadata
+            .validate_new_child(kind, owner.parameters().deletion())?;
         let identity = owner.identity;
         let creator = owner.creator.require()?;
         let security = ext4_security::child_security(creator, parent_security, kind)?;
@@ -499,18 +501,49 @@ mod tests {
             attributes,
             allocation: 0,
         };
+        let retain = crate::irp::CreateDeletion::Retain;
         assert_eq!(
-            metadata(wdk_sys::FILE_ATTRIBUTE_TEMPORARY).validate_new_child(ChildKind::Directory),
+            metadata(wdk_sys::FILE_ATTRIBUTE_TEMPORARY)
+                .validate_new_child(ChildKind::Directory, retain),
             Err(DriverError::InvalidParameter)
         );
         assert_eq!(
-            metadata(wdk_sys::FILE_ATTRIBUTE_TEMPORARY).validate_new_child(ChildKind::File),
+            metadata(wdk_sys::FILE_ATTRIBUTE_TEMPORARY).validate_new_child(ChildKind::File, retain),
             Ok(())
         );
         assert_eq!(
-            metadata(wdk_sys::FILE_ATTRIBUTE_HIDDEN).validate_new_child(ChildKind::Directory),
+            metadata(wdk_sys::FILE_ATTRIBUTE_HIDDEN)
+                .validate_new_child(ChildKind::Directory, retain),
             Ok(())
         );
+    }
+
+    #[test]
+    fn new_read_only_link_cannot_be_deleted_on_close() {
+        let metadata = |attributes| super::super::RequestedCreationMetadata {
+            attributes,
+            allocation: 0,
+        };
+        for kind in [ChildKind::File, ChildKind::Directory] {
+            for deletion in [
+                crate::irp::CreateDeletion::DeleteOnClose,
+                crate::irp::CreateDeletion::KernelPagingDeleteOnClose,
+            ] {
+                assert_eq!(
+                    metadata(wdk_sys::FILE_ATTRIBUTE_READONLY).validate_new_child(kind, deletion),
+                    Err(DriverError::CannotDelete)
+                );
+                assert_eq!(
+                    metadata(wdk_sys::FILE_ATTRIBUTE_HIDDEN).validate_new_child(kind, deletion),
+                    Ok(())
+                );
+            }
+            assert_eq!(
+                metadata(wdk_sys::FILE_ATTRIBUTE_READONLY)
+                    .validate_new_child(kind, crate::irp::CreateDeletion::Retain),
+                Ok(())
+            );
+        }
     }
 
     #[test]
