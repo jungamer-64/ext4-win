@@ -25,13 +25,52 @@ pub(crate) enum PreparedClusterControl {
         /// Granted rights are relevant for encrypted-file handle admission.
         granted: u32,
     },
-    /// Cluster protection lasts until this FILE_OBJECT consumes cleanup.
-    Mark {
+    /// FILE_OBJECT marking whose effect selects the VolumeHandle authority it requires.
+    Mark(MarkHandleEffect),
+}
+
+/// Supported `MARK_HANDLE_INFO.HandleInfo` effect and its VolumeHandle requirement.
+#[derive(Debug)]
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "both effects are built only after native capture references the VolumeHandle"
+    )
+)]
+pub(crate) enum MarkHandleEffect {
+    /// Zero HandleInfo; a supplied VolumeHandle must still name the same mounted volume.
+    Unchanged {
         /// Optional same-volume DASD handle reference.
         volume: Option<CapturedFileReference>,
-        /// Zero is a valid no-op; one enables protection idempotently.
-        protect: bool,
     },
+    /// Idempotent protection lasting until this FILE_OBJECT consumes cleanup. Learn requires
+    /// the VolumeHandle and `SeManageVolumePrivilege` for this effect.
+    ProtectClusters {
+        /// Required same-volume DASD handle reference.
+        volume: CapturedFileReference,
+    },
+}
+
+impl MarkHandleEffect {
+    /// Returns the captured VolumeHandle reference that must name the target's volume.
+    pub(crate) const fn volume(&self) -> Option<&CapturedFileReference> {
+        match self {
+            Self::Unchanged { volume } => volume.as_ref(),
+            Self::ProtectClusters { volume } => Some(volume),
+        }
+    }
+}
+
+impl PreparedClusterControl {
+    /// Movement and cluster protection change physical-map authority, so both require the
+    /// requestor's volume-management privilege; a zero marking does not.
+    pub(crate) const fn requires_volume_management(&self) -> bool {
+        matches!(
+            self,
+            Self::Move { .. } | Self::Mark(MarkHandleEffect::ProtectClusters { .. })
+        )
+    }
 }
 
 /// Object Manager reference whose handle was resolved in its original process.
@@ -117,7 +156,11 @@ impl PreparedClusterControl {
             }
             let protect = match code {
                 super::super::super::FsControlCode::MarkHandle => {
-                    mark_protection(source_info, flags)?
+                    let protect = mark_protection(source_info, flags)?;
+                    if protect && handle.is_null() {
+                        return Err(DriverError::InvalidParameter);
+                    }
+                    protect
                 }
                 super::super::super::FsControlCode::MoveFile => false,
                 _ => return Err(DriverError::InvalidDeviceRequest),
@@ -151,10 +194,13 @@ impl PreparedClusterControl {
                     count: ext4_core::ClusterCount::new(u64::from(count))?,
                     granted,
                 }),
-                super::super::super::FsControlCode::MarkHandle => Ok(Self::Mark {
-                    volume: file,
-                    protect,
-                }),
+                super::super::super::FsControlCode::MarkHandle => Ok(Self::Mark(if protect {
+                    MarkHandleEffect::ProtectClusters {
+                        volume: file.ok_or(DriverError::InternalInvariantViolation)?,
+                    }
+                } else {
+                    MarkHandleEffect::Unchanged { volume: file }
+                })),
                 _ => Err(DriverError::InvalidDeviceRequest),
             }
         }
@@ -168,10 +214,15 @@ impl PreparedClusterControl {
 
 /// Selects supported marking semantics independently from ABI capture and handle retention.
 /// # Errors
-/// Returns unsupported for source annotations or flags without an implemented filesystem effect.
+/// Returns not-supported for USN source annotations, which have no change journal to record
+/// them, and invalid-parameter for any HandleInfo flag other than cluster protection: MS-FSA
+/// 2.1.5.10.19 assigns that status to a store that does not support the read-copy flags.
 fn mark_protection(source_info: u32, flags: u32) -> DriverResult<bool> {
-    if source_info != 0 || flags & !wdk_sys::MARK_HANDLE_PROTECT_CLUSTERS != 0 {
+    if source_info != 0 {
         return Err(DriverError::NotSupported);
+    }
+    if flags & !wdk_sys::MARK_HANDLE_PROTECT_CLUSTERS != 0 {
+        return Err(DriverError::InvalidParameter);
     }
     Ok(flags & wdk_sys::MARK_HANDLE_PROTECT_CLUSTERS != 0)
 }
@@ -192,7 +243,16 @@ mod tests {
             Ok(true)
         );
         assert_eq!(mark_protection(1, 0), Err(DriverError::NotSupported));
-        assert_eq!(mark_protection(0, 2), Err(DriverError::NotSupported));
-        assert_eq!(mark_protection(0, u32::MAX), Err(DriverError::NotSupported));
+        for flags in [
+            wdk_sys::MARK_HANDLE_READ_COPY,
+            wdk_sys::MARK_HANDLE_NOT_READ_COPY,
+            wdk_sys::MARK_HANDLE_PROTECT_CLUSTERS | wdk_sys::MARK_HANDLE_READ_COPY,
+            u32::MAX,
+        ] {
+            assert_eq!(
+                mark_protection(0, flags),
+                Err(DriverError::InvalidParameter)
+            );
+        }
     }
 }

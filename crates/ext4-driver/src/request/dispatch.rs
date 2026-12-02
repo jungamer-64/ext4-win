@@ -1011,7 +1011,7 @@ fn classify_captured(owned: &OwnedIrp, target: &ReactorTarget) -> DriverResult<A
             crate::irp::PreparedClusterControl::Move { .. } => {
                 Admission::Mutation(MutationRequestKind::MoveFile)
             }
-            crate::irp::PreparedClusterControl::Mark { .. } => {
+            crate::irp::PreparedClusterControl::Mark(_) => {
                 Admission::Immediate(ImmediateRequestKind::MarkHandle)
             }
         },

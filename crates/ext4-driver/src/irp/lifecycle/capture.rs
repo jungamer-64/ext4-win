@@ -22,7 +22,7 @@ use super::{
 };
 
 mod cluster_control;
-pub(crate) use cluster_control::PreparedClusterControl;
+pub(crate) use cluster_control::{MarkHandleEffect, PreparedClusterControl};
 #[cfg(not(test))]
 mod accounting;
 #[cfg(not(test))]
@@ -1270,6 +1270,9 @@ impl PreparedRequest {
                 }
                 let captured = PreparedClusterControl::capture(target, code)
                     .map_err(IrpCompletion::from_error)?;
+                if captured.requires_volume_management() {
+                    authorize_volume_management(target)?;
+                }
                 return Ok((Self::ClusterControl(captured), key));
             }
             FsControlCode::GetRetrievalPointers | FsControlCode::GetVolumeBitmap => {

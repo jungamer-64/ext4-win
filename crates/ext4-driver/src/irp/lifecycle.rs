@@ -8,10 +8,11 @@ mod capture;
 #[cfg(not(test))]
 pub(crate) use capture::DiskAccounting;
 pub(crate) use capture::{
-    AllocationStart, CapturedRequestorOutput, MountAdmission, PreparedClusterControl,
-    PreparedDirectoryControl, PreparedDirectoryPattern, PreparedEaSelection, PreparedFsControl,
-    PreparedKeyControl, PreparedOplockControl, PreparedQueryDirectory, PreparedQueryEa,
-    PreparedRead, PreparedRequest, PreparedSetInformation, PreparedWrite,
+    AllocationStart, CapturedRequestorOutput, MarkHandleEffect, MountAdmission,
+    PreparedClusterControl, PreparedDirectoryControl, PreparedDirectoryPattern,
+    PreparedEaSelection, PreparedFsControl, PreparedKeyControl, PreparedOplockControl,
+    PreparedQueryDirectory, PreparedQueryEa, PreparedRead, PreparedRequest, PreparedSetInformation,
+    PreparedWrite,
 };
 use capture::{QueueContext, QueueContextOwnership};
 

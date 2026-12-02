@@ -1,6 +1,6 @@
 //! Physical-map controls retain requestor identities and stream exclusion through publication.
 
-use crate::irp::{IrpCompletion, PendingIrpLease, PreparedClusterControl};
+use crate::irp::{IrpCompletion, MarkHandleEffect, PendingIrpLease, PreparedClusterControl};
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::state::{
     MountedVolumeAccess, OpenedFileObject, OpenedObject, OpenedRegularFile, OpenedVolume,
@@ -168,7 +168,8 @@ impl RelocationRequest {
     }
 }
 
-/// Installs idempotent movement protection for one exact active FILE_OBJECT.
+/// Installs idempotent movement protection for one exact active FILE_OBJECT. Capture has
+/// already required the VolumeHandle and requestor privilege for protection.
 /// # Errors
 /// Returns malformed/foreign volume references, lifecycle or active movement conflicts.
 pub(super) fn mark_handle(
@@ -183,10 +184,10 @@ pub(super) fn mark_handle(
         operations.authorize_handle(opened.file_object())?;
         Ok::<_, DriverError>((opened.file_control_block_address(), opened.file_object()))
     })?;
-    let PreparedClusterControl::Mark { volume, protect } = request.cluster_control()? else {
+    let PreparedClusterControl::Mark(effect) = request.cluster_control()? else {
         return Err(DriverError::InvalidDeviceRequest);
     };
-    if let Some(volume) = volume {
+    if let Some(volume) = effect.volume() {
         volume.with_file(|file| {
             let volume = OpenedVolume::decode(file)?;
             if !operations.owns_volume(volume.volume())
@@ -197,7 +198,7 @@ pub(super) fn mark_handle(
             operations.authorize_handle(volume.file_object())
         })?;
     }
-    if *protect {
+    if let MarkHandleEffect::ProtectClusters { .. } = effect {
         operations.protect_file_clusters(fcb, source)?;
     }
     Ok(IrpCompletion::EMPTY)
