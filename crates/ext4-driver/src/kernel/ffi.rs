@@ -398,10 +398,12 @@ unsafe extern "system" {
         group_length: *mut u32,
     ) -> wdk_sys::NTSTATUS;
 
-    /// Snapshots the fixed signed VCN or LCN from a supported allocation FSCTL under SEH.
+    /// Snapshots the fixed signed VCN or LCN from a supported allocation FSCTL under SEH, with
+    /// the flags of an extended volume-bitmap record or zero for every other input.
     pub(crate) fn ext4win_capture_allocation_start(
         irp: wdk_sys::PIRP,
         value: *mut i64,
+        flags: *mut u32,
     ) -> wdk_sys::NTSTATUS;
 
     /// Returns the non-null output address after checking the dispatch process.

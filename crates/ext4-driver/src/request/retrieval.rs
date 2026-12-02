@@ -6,7 +6,7 @@ use crate::{
     irp::{IrpCompletion, PendingIrpLease},
     kernel::status::{DriverError, DriverResult},
     memory::DriverVec,
-    state::OpenedObject,
+    state::OpenedFileObject,
     wire::{LittleEndianOutput, WireOffset},
 };
 
@@ -340,7 +340,11 @@ pub(crate) fn query(
     geometry: VolumeGeometry,
 ) -> DriverResult<IrpCompletion> {
     let node: NodeId = request.with_active(|active| {
-        Ok::<_, DriverError>(OpenedObject::decode(active.current_stack()?.file_object()?)?.node())
+        match OpenedFileObject::decode(active.current_stack()?.file_object()?)? {
+            OpenedFileObject::Node(opened) => Ok(opened.node()),
+            // MS-FSCC 2.3.32: a handle to neither a file nor a directory is an invalid parameter.
+            OpenedFileObject::Volume(_) => Err(DriverError::InvalidParameter),
+        }
     })?;
     let (start, target) = request.allocation_parts()?;
     let crate::irp::AllocationStart::FileVcn(starting_vcn) = start else {

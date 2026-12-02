@@ -42,6 +42,9 @@ typedef unsigned char BOOLEAN;
 typedef char KPROCESSOR_MODE;
 typedef void *PVOID;
 typedef long long LONGLONG, *PLONGLONG;
+typedef unsigned long *PULONG;
+typedef union { LONGLONG QuadPart; } LARGE_INTEGER;
+typedef struct { LARGE_INTEGER StartingLcn; ULONG Flags; } STARTING_LCN_INPUT_BUFFER_EX;
 typedef struct { unsigned identity; } EPROCESS, *PEPROCESS;
 typedef struct { PEPROCESS owner; } ETHREAD, *PETHREAD;
 typedef struct {
@@ -134,6 +137,7 @@ static BOOLEAN instruction_fault_propagates(void)
 static void irp_buffers_require_the_issuing_process(void)
 {
     LONGLONG input = 17, value = 0;
+    ULONG flags = 9;
     unsigned char buffer[16];
     PVOID output = NULL;
     IRP irp = {
@@ -146,23 +150,23 @@ static void irp_buffers_require_the_issuing_process(void)
     unsigned before = probes;
 
     current_process = &unrelated;
-    assert(ext4win_capture_allocation_start(&irp, &value) == STATUS_INVALID_DEVICE_STATE);
+    assert(ext4win_capture_allocation_start(&irp, &value, &flags) == STATUS_INVALID_DEVICE_STATE);
     assert(ext4win_requestor_output_address(&irp, &output) == STATUS_INVALID_DEVICE_STATE);
     assert(probes == before && value == 0 && output == NULL);
 
     /* The issuing thread may now be attached to the worker's process. */
     irp.requestor_process = &unrelated;
-    assert(ext4win_capture_allocation_start(&irp, &value) == STATUS_INVALID_DEVICE_STATE);
+    assert(ext4win_capture_allocation_start(&irp, &value, &flags) == STATUS_INVALID_DEVICE_STATE);
     assert(ext4win_requestor_output_address(&irp, &output) == STATUS_INVALID_DEVICE_STATE);
     assert(probes == before && value == 0 && output == NULL);
 
     current_process = &issuer;
     irp.requestor_process = &issuer;
-    assert(ext4win_capture_allocation_start(&irp, &value) == STATUS_SUCCESS);
-    assert(value == input && probes == before + 1);
+    assert(ext4win_capture_allocation_start(&irp, &value, &flags) == STATUS_SUCCESS);
+    assert(value == input && flags == 0 && probes == before + 1);
     assert(ext4win_requestor_output_address(&irp, &output) == STATUS_SUCCESS && output == buffer);
     irql = DISPATCH_LEVEL;
-    assert(ext4win_capture_allocation_start(&irp, &value) == STATUS_INVALID_DEVICE_STATE);
+    assert(ext4win_capture_allocation_start(&irp, &value, &flags) == STATUS_INVALID_DEVICE_STATE);
     assert(ext4win_requestor_output_address(&irp, &output) == STATUS_INVALID_DEVICE_STATE);
     assert(probes == before + 1 && output == NULL);
     irql = 0;
@@ -170,6 +174,41 @@ static void irp_buffers_require_the_issuing_process(void)
     irp.UserBuffer = NULL;
     assert(ext4win_requestor_output_address(&irp, &output) == STATUS_INVALID_USER_BUFFER);
     assert(output == NULL);
+}
+
+static void volume_bitmap_flags_require_the_extended_record(void)
+{
+    STARTING_LCN_INPUT_BUFFER_EX input = { { 24 }, 1 };
+    LONGLONG value = 0;
+    ULONG flags = 0;
+    IRP irp = {
+        .stack = { IRP_MJ_FILE_SYSTEM_CONTROL,
+            { { FSCTL_GET_VOLUME_BITMAP, sizeof(input), &input } } },
+        .Tail = { { &issuing_thread } },
+        .requestor_process = &issuer,
+        .RequestorMode = UserMode,
+    };
+    unsigned before = probes;
+
+    assert(ext4win_capture_allocation_start(&irp, &value, &flags) == STATUS_SUCCESS);
+    assert(value == 24 && flags == 1 && probes == before + 1);
+    assert(probed_address == &input && probed_length == sizeof(input));
+
+    /* A shorter record is the base STARTING_LCN_INPUT_BUFFER and has no flags. */
+    irp.stack.Parameters.FileSystemControl.InputBufferLength = sizeof(input) - 1;
+    assert(ext4win_capture_allocation_start(&irp, &value, &flags) == STATUS_SUCCESS);
+    assert(value == 24 && flags == 0 && probed_length == sizeof(LONGLONG));
+
+    /* Retrieval-pointer input has no flags even when the buffer is longer. */
+    irp.stack.Parameters.FileSystemControl.FsControlCode = FSCTL_GET_RETRIEVAL_POINTERS;
+    irp.stack.Parameters.FileSystemControl.InputBufferLength = sizeof(input);
+    flags = 5;
+    assert(ext4win_capture_allocation_start(&irp, &value, &flags) == STATUS_SUCCESS);
+    assert(value == 24 && flags == 0 && probed_length == sizeof(LONGLONG));
+
+    input.StartingLcn.QuadPart = -1;
+    irp.stack.Parameters.FileSystemControl.FsControlCode = FSCTL_GET_VOLUME_BITMAP;
+    assert(ext4win_capture_allocation_start(&irp, &value, &flags) == STATUS_INVALID_PARAMETER);
 }
 
 int main(void)
@@ -204,5 +243,6 @@ int main(void)
 
     assert(instruction_fault_propagates());
     irp_buffers_require_the_issuing_process();
+    volume_bitmap_flags_require_the_extended_record();
     ExitProcess(0);
 }

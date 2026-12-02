@@ -1793,6 +1793,8 @@ impl QueueFileObjectAddress {
 
 /// Seals the signed input and a bounded output prefix before leaving requestor context.
 /// The limit bounds pinned pages per IRP; larger declared buffers use continuation semantics.
+/// A volume-bitmap request may use `STARTING_LCN_INPUT_BUFFER_EX`; this filesystem reports
+/// every allocated cluster and implements none of its flags, so any nonzero flag is invalid.
 /// # Errors
 /// Returns malformed input, short output, or native capture failure before queue publication.
 #[cfg_attr(
@@ -1812,54 +1814,49 @@ fn capture_allocation_query(
     }
     let minimum = match stack.fs_control_code() {
         super::FsControlCode::GetRetrievalPointers => 32,
-        super::FsControlCode::GetVolumeBitmap => {
-            if stack.input_buffer_length().as_usize() != 8 {
-                return Err(IrpCompletion::from_error(DriverError::InvalidParameter));
-            }
-            17
-        }
+        super::FsControlCode::GetVolumeBitmap => 17,
         _ => return Err(IrpCompletion::from_error(DriverError::InvalidDeviceRequest)),
     };
     if stack.output_buffer_length().as_usize() < minimum {
         return Err(IrpCompletion::from_error(DriverError::BufferTooSmall));
     }
     #[cfg(not(test))]
-    let starting_vcn = {
-        let mut value = 0_i64;
+    let (starting, flags) = {
+        let (mut value, mut flags) = (0_i64, 0_u32);
         let status = unsafe {
             // SAFETY: Dispatch owns the live FSCTL IRP. Native code checks the process and
             // probes and copies only the fixed prefix without forming a Rust reference.
             ffi::ext4win_capture_allocation_start(
                 target.irp.as_ptr(),
                 core::ptr::addr_of_mut!(value),
+                core::ptr::addr_of_mut!(flags),
             )
         };
         ensure_native_success(status)?;
-        u64::try_from(value)
-            .map_err(|_| IrpCompletion::from_error(DriverError::InvalidParameter))?
+        (
+            u64::try_from(value)
+                .map_err(|_| IrpCompletion::from_error(DriverError::InvalidParameter))?,
+            flags,
+        )
     };
     #[cfg(test)]
-    let starting_vcn = 0;
+    let (starting, flags) = (0_u64, 0_u32);
+    let start = match stack.fs_control_code() {
+        super::FsControlCode::GetRetrievalPointers => AllocationStart::FileVcn(starting),
+        super::FsControlCode::GetVolumeBitmap if flags == 0 => {
+            AllocationStart::VolumeCluster(ext4_core::ClusterAddress::new(starting))
+        }
+        super::FsControlCode::GetVolumeBitmap => {
+            return Err(IrpCompletion::from_error(DriverError::InvalidParameter));
+        }
+        _ => return Err(IrpCompletion::from_error(DriverError::InvalidDeviceRequest)),
+    };
     let capacity = stack
         .output_buffer_length()
         .as_usize()
         .min(ALLOCATION_OUTPUT_MAXIMUM);
     let output = CapturedRequestorOutput::capture(target, capacity)?;
-    Ok((
-        PreparedRequest::AllocationQuery {
-            start: match stack.fs_control_code() {
-                super::FsControlCode::GetRetrievalPointers => {
-                    AllocationStart::FileVcn(starting_vcn)
-                }
-                super::FsControlCode::GetVolumeBitmap => {
-                    AllocationStart::VolumeCluster(ext4_core::ClusterAddress::new(starting_vcn))
-                }
-                _ => return Err(IrpCompletion::from_error(DriverError::InvalidDeviceRequest)),
-            },
-            output,
-        },
-        key,
-    ))
+    Ok((PreparedRequest::AllocationQuery { start, output }, key))
 }
 
 /// Locked requestor pages retained across actor suspension without a Rust memory view.
