@@ -909,6 +909,8 @@ impl BasicTimeUpdates {
 
     /// Explicit assignments override metadata side effects; only the selected handle's
     /// change-time suppression can discard the change caused by an attribute mutation.
+    /// An explicit creation, access or write assignment is itself a status change; that
+    /// transaction-time record is selected by [`Self::touches_change_time`].
     fn times(
         self,
         before: Ext4Times,
@@ -916,9 +918,7 @@ impl BasicTimeUpdates {
         policy: HandleTimestampPolicy,
     ) -> Ext4Times {
         let changed = match self.changed {
-            BasicTimeUpdate::Keep | BasicTimeUpdate::Resume
-                if self.changed.automatic(policy.changed) == AutomaticTimeUpdate::Enabled =>
-            {
+            BasicTimeUpdate::Keep | BasicTimeUpdate::Resume if self.records_change_time(policy) => {
                 after.changed()
             }
             _ => self.changed.value(before.changed()),
@@ -929,6 +929,21 @@ impl BasicTimeUpdates {
             changed,
             self.created.or(before.created()),
         )
+    }
+
+    /// Whether this request leaves the handle's change time automatic: an explicit or -1
+    /// change time, or a retained suppression, keeps the request from recording status changes.
+    fn records_change_time(self, policy: HandleTimestampPolicy) -> bool {
+        self.changed.automatic(policy.changed) == AutomaticTimeUpdate::Enabled
+    }
+
+    /// Whether an explicit creation, access or write assignment must also stamp the change time
+    /// with the transaction time (MS-FSA 2.1.5.15.2 steps 8.5, 10.1.2.5 and 12.1.2.5).
+    fn touches_change_time(self, policy: HandleTimestampPolicy) -> bool {
+        let assigns_other_time = self.created.is_some()
+            || matches!(self.accessed, BasicTimeUpdate::Set(_))
+            || matches!(self.modified, BasicTimeUpdate::Set(_));
+        assigns_other_time && self.records_change_time(policy)
     }
 
     /// Explicit assignments and -1 suppress updates; -2 resumes them and zero retains policy.
@@ -986,11 +1001,16 @@ fn apply_basic_information(
     }
     let staged_times = crate::metadata::staged_node_metadata(transaction, node_id)?.times();
     let times = update.times(metadata.times, staged_times, policy);
+    let touches_change_time = update.touches_change_time(policy);
     if times != staged_times {
         transaction.set_times(node, times)?;
-        return Ok(BasicMetadataEffect::Staged);
     }
-    Ok(if attributes == BasicAttributeUpdate::empty() {
+    if touches_change_time {
+        transaction.touch_change_time(node)?;
+    }
+    Ok(if times != staged_times || touches_change_time {
+        BasicMetadataEffect::Staged
+    } else if attributes == BasicAttributeUpdate::empty() {
         BasicMetadataEffect::Unchanged
     } else {
         BasicMetadataEffect::Staged

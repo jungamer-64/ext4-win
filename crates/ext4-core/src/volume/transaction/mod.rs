@@ -1164,6 +1164,26 @@ impl MutationResolvePass<'_, '_, '_> {
         })
     }
 
+    /// Records an inode status change at this transaction's time, leaving every other
+    /// timestamp as staged. Callers that assign times exactly with [`Self::set_times`] and also
+    /// require a status-change record apply this afterwards.
+    ///
+    /// # Errors
+    /// Returns an error when the inode leaves the mutable write domain or the
+    /// inode record cannot be rewritten.
+    pub fn touch_change_time(&mut self, node: TransactionNode) -> Result<()> {
+        self.edit(|pass| {
+            let (edit, mut raw_inode) = pass.mutation.edit_live_inode(node.inode())?;
+            let inode = raw_inode.parse()?;
+            let _metadata = inode.metadata_mutation()?;
+            raw_inode.touch_metadata(pass.now)?;
+            pass.mutation
+                .inode_updates
+                .finish_edit(edit, raw_inode.into())?;
+            Ok(())
+        })
+    }
+
     /// Replaces the ext4 volume label stored in the primary superblock.
     /// # Errors
     /// Returns the first failure when this pass has already rejected a staging operation.

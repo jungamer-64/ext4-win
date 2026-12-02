@@ -89,6 +89,39 @@ fn inode_timestamps_distinguish_metadata_contents_and_access() -> Result<()> {
 }
 
 #[test]
+fn status_change_touch_follows_exact_time_assignment() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let a = fixture.a;
+    let accessed = Ext4Timestamp::new(100, 10)?;
+    let modified = Ext4Timestamp::new(200, 20)?;
+    let created = Ext4Timestamp::new(50, 5)?;
+    fixture.mutate(|pass| {
+        let node = pass.node(NodeId::File(a))?;
+        pass.set_times(
+            node,
+            Ext4Times::new(
+                accessed,
+                modified,
+                Ext4Timestamp::from_seconds(300),
+                Some(created),
+            ),
+        )?;
+        pass.touch_change_time(node)
+    })?;
+    let times = fixture.read(|pass| Ok(pass.load_file(a)?.times()))?;
+    assert_eq!(
+        times,
+        Ext4Times::new(
+            accessed,
+            modified,
+            Ext4Timestamp::from_seconds(2),
+            Some(created)
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn directory_entry_changes_preserve_access_and_initialize_child_times() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let accessed = Ext4Timestamp::new(100, 10)?;

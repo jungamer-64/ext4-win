@@ -43,6 +43,66 @@ fn attribute_changes_preserve_only_explicit_or_suppressed_change_time() {
 }
 
 #[test]
+fn explicit_time_assignment_records_change_time_unless_suppressed() {
+    use crate::state::{AutomaticTimeUpdate, HandleTimestampPolicy};
+    let time = Ext4Timestamp::from_seconds(10);
+    let keep = super::BasicTimeUpdates {
+        created: None,
+        accessed: super::BasicTimeUpdate::Keep,
+        modified: super::BasicTimeUpdate::Keep,
+        changed: super::BasicTimeUpdate::Keep,
+    };
+    assert!(!keep.touches_change_time(HandleTimestampPolicy::AUTOMATIC));
+    let suppressing = super::BasicTimeUpdates {
+        accessed: super::BasicTimeUpdate::Suppress,
+        ..keep
+    };
+    assert!(!suppressing.touches_change_time(HandleTimestampPolicy::AUTOMATIC));
+    for assigned in [
+        super::BasicTimeUpdates {
+            created: Some(time),
+            ..keep
+        },
+        super::BasicTimeUpdates {
+            accessed: super::BasicTimeUpdate::Set(time),
+            ..keep
+        },
+        super::BasicTimeUpdates {
+            modified: super::BasicTimeUpdate::Set(time),
+            ..keep
+        },
+    ] {
+        assert!(assigned.touches_change_time(HandleTimestampPolicy::AUTOMATIC));
+        let suppressed = HandleTimestampPolicy {
+            changed: AutomaticTimeUpdate::Suppressed,
+            ..HandleTimestampPolicy::AUTOMATIC
+        };
+        assert!(!assigned.touches_change_time(suppressed));
+        assert!(
+            super::BasicTimeUpdates {
+                changed: super::BasicTimeUpdate::Resume,
+                ..assigned
+            }
+            .touches_change_time(suppressed)
+        );
+        assert!(
+            !super::BasicTimeUpdates {
+                changed: super::BasicTimeUpdate::Suppress,
+                ..assigned
+            }
+            .touches_change_time(HandleTimestampPolicy::AUTOMATIC)
+        );
+        assert!(
+            !super::BasicTimeUpdates {
+                changed: super::BasicTimeUpdate::Set(time),
+                ..assigned
+            }
+            .touches_change_time(HandleTimestampPolicy::AUTOMATIC)
+        );
+    }
+}
+
+#[test]
 fn basic_attributes_set_readonly_updates_posix_permissions() {
     let metadata = test_metadata_with_permissions(super::FileMetadataKind::File, 0o664, 0);
     assert!(metadata.is_some());
