@@ -460,8 +460,8 @@ fn set_fixture_dacl(path: &Path, caller: Sid, access: u32) -> io::Result<()> {
     completed(update, release)
 }
 
-/// Observes whether NTFS lets SeRestorePrivilege replace a file whose descriptors grant the
-/// caller neither DELETE on the target nor FILE_DELETE_CHILD on its parent.
+/// Requires a restore open to authorize replacement without DELETE on the target or
+/// FILE_DELETE_CHILD on its parent, even after the token's restore privilege is disabled.
 ///
 /// Every case runs on a private token whose backup and restore privileges are set explicitly,
 /// so privileges already enabled in the process token cannot bypass the descriptor case.
@@ -474,14 +474,21 @@ fn native_restore_privilege_replacement_authority() -> io::Result<()> {
         .map_err(io::Error::other)?
         .as_nanos();
     let mut outcomes = Vec::new();
-    for (case, privileged, flags) in [
-        ("descriptor", false, FILE_FLAG_BACKUP_SEMANTICS),
+    for (case, restore_at_open, restore_at_rename, flags) in [
+        ("descriptor", false, false, FILE_FLAG_BACKUP_SEMANTICS),
         (
             "restore with backup intent",
             true,
+            false,
             FILE_FLAG_BACKUP_SEMANTICS,
         ),
-        ("restore without backup intent", true, 0),
+        (
+            "restore enabled after open",
+            false,
+            true,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        ),
+        ("restore without backup intent", true, true, 0),
     ] {
         let root = std::env::temp_dir().join(format!(
             "ext4win-replace-authority-{}-{nonce}-{case}",
@@ -504,12 +511,32 @@ fn native_restore_privilege_replacement_authority() -> io::Result<()> {
             with_thread_privileges(
                 &[
                     ("SeBackupPrivilege", false),
-                    ("SeRestorePrivilege", privileged),
+                    ("SeRestorePrivilege", restore_at_open),
                 ],
                 || {
                     let file = FileHandle::open(&source, DELETE | FILE_READ_ATTRIBUTES, flags)?;
-                    let rename = rename_file_link(&file, &target, true);
-                    completed(Ok(rename), file.close())
+                    let rename = (|| {
+                        let mut token = ptr::null_mut();
+                        let thread = unsafe {
+                            // SAFETY: The current-thread pseudo handle is borrowed synchronously.
+                            GetCurrentThread()
+                        };
+                        let opened = unsafe {
+                            // SAFETY: The borrowed thread is impersonating a private duplicate.
+                            // The output slot is writable and remains live for the call.
+                            OpenThreadToken(thread, TOKEN_ADJUST_PRIVILEGES, 1, &mut token)
+                        };
+                        if opened == 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        let token = unsafe {
+                            // SAFETY: A successful open transfers ownership of the token handle.
+                            OwnedHandle::from_raw_handle(token)
+                        };
+                        set_privilege(&token, "SeRestorePrivilege", restore_at_rename)?;
+                        Ok(rename_file_link(&file, &target, true))
+                    })();
+                    completed(rename, file.close())
                 },
             )
         })();
@@ -520,9 +547,13 @@ fn native_restore_privilege_replacement_authority() -> io::Result<()> {
         outcomes.push((case, rename.map_err(|error| error.raw_os_error())));
     }
     assert_eq!(
-        outcomes.first(),
-        Some(&("descriptor", Err(Some(5)))),
-        "the fixture must deny ordinary replacement: {outcomes:?}"
+        outcomes,
+        [
+            ("descriptor", Err(Some(5))),
+            ("restore with backup intent", Ok(())),
+            ("restore enabled after open", Err(Some(5))),
+            ("restore without backup intent", Err(Some(5))),
+        ],
     );
     Ok(())
 }

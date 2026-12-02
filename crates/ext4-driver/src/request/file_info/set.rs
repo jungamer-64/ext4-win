@@ -1363,6 +1363,8 @@ struct HardLinkMutation {
     target: NamespaceTargetPath,
     /// Existing-target behavior decoded from the link information class.
     target_collision: HardLinkTargetCollision,
+    /// Whether the source open established destination deletion authority.
+    namespace_replacement: NamespaceReplacementAccess,
 }
 
 impl HardLinkMutation {
@@ -1397,6 +1399,7 @@ impl HardLinkMutation {
             source,
             target,
             target_collision,
+            namespace_replacement: opened_file.namespace_replacement(),
         })
     }
 }
@@ -1579,6 +1582,7 @@ impl PreparedHardLinkMutation {
             source,
             target,
             target_collision,
+            namespace_replacement,
         } = request;
         let source_node = NodeId::from(source);
         let (target_parent, target_name) = resolve_namespace_target(read, &target)?;
@@ -1592,6 +1596,7 @@ impl PreparedHardLinkMutation {
             &target_name,
             target.target_name(),
             target_collision,
+            namespace_replacement,
             owned,
             mapping,
         )?;
@@ -1681,7 +1686,7 @@ impl PreparedHardLinkMutation {
 /// the superseded inode's oplock break.
 #[expect(
     clippy::too_many_arguments,
-    reason = "namespace collision policy needs both Windows lookup spelling and ext4 destination plus the operation-pinned identity projection"
+    reason = "collision resolution needs both lookup spellings and combines source-open authority with the requestor and identity projection for the resolved target"
 )]
 fn prepare_hard_link_destination(
     operations: &mut MountedVolumeAccess<'_>,
@@ -1691,6 +1696,7 @@ fn prepare_hard_link_destination(
     target_name: &Ext4Name,
     target_windows_name: &WindowsName,
     target_collision: HardLinkTargetCollision,
+    namespace_replacement: NamespaceReplacementAccess,
     owned: &PendingIrpLease<'_>,
     mapping: &ext4_security::IdentityMap,
 ) -> DriverResult<(PreparedNamespaceDestination, HardLinkDirectoryChanges)> {
@@ -1730,7 +1736,14 @@ fn prepare_hard_link_destination(
     let replaced = if target_node == source_node {
         ReplacedInode::Source
     } else {
-        require_namespace_replacement(read, owned, target_node, target_parent, mapping)?;
+        require_namespace_replacement(
+            namespace_replacement,
+            read,
+            owned,
+            target_node,
+            target_parent,
+            mapping,
+        )?;
         ReplacedInode::Other(
             HardLinkNodeId::try_from(target_node).map_err(|_| DriverError::CannotDelete)?,
         )
@@ -1778,16 +1791,21 @@ fn prepare_hard_link_destination(
 }
 
 /// Authorizes replacement against the exact target and parent resolved in this epoch.
-/// The original requestor, rather than an actor worker token, supplies deletion authority.
+/// A restore open retains destination deletion authority. Other opens use the original
+/// set-information requestor's access to the resolved target or parent.
 /// # Errors
 /// Returns descriptor, captured-subject or native access-check failures before any write is staged.
 fn require_namespace_replacement(
+    access: NamespaceReplacementAccess,
     read: &mut impl CommittedReadPass,
     owned: &PendingIrpLease<'_>,
     target: NodeId,
     parent: DirectoryNodeId,
     mapping: &ext4_security::IdentityMap,
 ) -> DriverResult<()> {
+    if access == NamespaceReplacementAccess::Restore {
+        return Ok(());
+    }
     let target =
         crate::request::security::CreateSecurityDescriptor::for_node(read, target, mapping)?;
     let parent = crate::request::security::CreateSecurityDescriptor::for_node(
@@ -1876,6 +1894,8 @@ struct RenameMutation {
     target: NamespaceTargetPath,
     /// Existing-target behavior decoded from the rename information class.
     target_collision: RenameTargetPolicy,
+    /// Whether the source open established destination deletion authority.
+    namespace_replacement: NamespaceReplacementAccess,
 }
 
 impl RenameMutation {
@@ -1912,6 +1932,7 @@ impl RenameMutation {
             source_node: opened_file.node(),
             target,
             target_collision,
+            namespace_replacement: opened_file.namespace_replacement(),
         })
     }
 }
@@ -1983,6 +2004,7 @@ impl PreparedRenameMutation {
             source_node,
             target,
             target_collision,
+            namespace_replacement,
         } = request;
         validate_rename_source(read, source_parent, &source_name, source_node)?;
         let (target_parent, target_name) = resolve_namespace_target(read, &target)?;
@@ -2042,7 +2064,14 @@ impl PreparedRenameMutation {
                 if target_collision == RenameTargetPolicy::Reject {
                     return Err(DriverError::ObjectNameCollision);
                 }
-                require_namespace_replacement(read, owned, *child.node(), target_parent, mapping)?;
+                require_namespace_replacement(
+                    namespace_replacement,
+                    read,
+                    owned,
+                    *child.node(),
+                    target_parent,
+                    mapping,
+                )?;
                 let metadata = metadata_from_node(read, *child.node())?;
                 if rename_target_requires_attribute_access(
                     metadata.kind,

@@ -2436,8 +2436,12 @@ fn granted_access_projects_regular_file_write_authority() {
         ),
     ] {
         assert_eq!(
-            super::GrantedAccess::from_authorized(raw, super::ValidDataLengthAccess::Denied)
-                .regular_file_write_access(),
+            super::GrantedAccess::from_authorized(
+                raw,
+                super::ValidDataLengthAccess::Denied,
+                super::NamespaceReplacementAccess::CheckDescriptor,
+            )
+            .regular_file_write_access(),
             expected
         );
     }
@@ -2510,14 +2514,19 @@ fn generic_mapping_preserves_maximum_for_security_evaluation() {
 #[test]
 fn granted_access_projects_delete_authority() {
     assert_eq!(
-        super::GrantedAccess::from_authorized(0, super::ValidDataLengthAccess::Denied)
-            .delete_access(),
+        super::GrantedAccess::from_authorized(
+            0,
+            super::ValidDataLengthAccess::Denied,
+            super::NamespaceReplacementAccess::CheckDescriptor,
+        )
+        .delete_access(),
         super::DeleteAccess::Denied
     );
     assert_eq!(
         super::GrantedAccess::from_authorized(
             wdk_sys::DELETE,
-            super::ValidDataLengthAccess::Denied
+            super::ValidDataLengthAccess::Denied,
+            super::NamespaceReplacementAccess::CheckDescriptor,
         )
         .delete_access(),
         super::DeleteAccess::Granted
@@ -2530,16 +2539,52 @@ fn granted_access_projects_delete_authority() {
 }
 
 #[test]
+fn restore_grants_for_replacement_are_narrower_than_restore_open_rights() {
+    use super::NamespaceReplacementAccess::{self, CheckDescriptor, Restore};
+    for (granted, expected) in [
+        (0, CheckDescriptor),
+        (wdk_sys::FILE_READ_ATTRIBUTES, CheckDescriptor),
+        (wdk_sys::FILE_APPEND_DATA, CheckDescriptor),
+        (wdk_sys::FILE_WRITE_EA, CheckDescriptor),
+        (wdk_sys::WRITE_DAC, CheckDescriptor),
+        (wdk_sys::WRITE_OWNER, CheckDescriptor),
+        (wdk_sys::FILE_WRITE_DATA, Restore),
+        (wdk_sys::FILE_WRITE_ATTRIBUTES, Restore),
+        (wdk_sys::DELETE, Restore),
+    ] {
+        assert_eq!(
+            NamespaceReplacementAccess::from_restore_grant(granted),
+            expected
+        );
+    }
+    let ordinary_delete = super::GrantedAccess::from_authorized(
+        wdk_sys::DELETE,
+        super::ValidDataLengthAccess::Denied,
+        CheckDescriptor,
+    );
+    assert_eq!(
+        ordinary_delete.delete_access(),
+        super::DeleteAccess::Granted
+    );
+    assert_eq!(ordinary_delete.namespace_replacement(), CheckDescriptor);
+}
+
+#[test]
 fn granted_access_projects_file_attributes_write_authority() {
     assert_eq!(
-        super::GrantedAccess::from_authorized(0, super::ValidDataLengthAccess::Denied)
-            .file_attributes_write_access(),
+        super::GrantedAccess::from_authorized(
+            0,
+            super::ValidDataLengthAccess::Denied,
+            super::NamespaceReplacementAccess::CheckDescriptor,
+        )
+        .file_attributes_write_access(),
         super::FileAttributesWriteAccess::Denied
     );
     assert_eq!(
         super::GrantedAccess::from_authorized(
             wdk_sys::FILE_WRITE_ATTRIBUTES,
-            super::ValidDataLengthAccess::Denied
+            super::ValidDataLengthAccess::Denied,
+            super::NamespaceReplacementAccess::CheckDescriptor,
         )
         .file_attributes_write_access(),
         super::FileAttributesWriteAccess::Granted
@@ -3260,6 +3305,7 @@ fn normalized_names_retain_create_time_traversal_authority() {
     let metadata_only = super::GrantedAccess::from_authorized(
         wdk_sys::FILE_READ_ATTRIBUTES,
         super::ValidDataLengthAccess::Denied,
+        super::NamespaceReplacementAccess::CheckDescriptor,
     );
     assert_eq!(
         NormalizedNameAccess::for_open(&OpenedLocation::Root, metadata_only).require(),
@@ -3273,6 +3319,7 @@ fn normalized_names_retain_create_time_traversal_authority() {
     let traverse = super::GrantedAccess::from_authorized(
         wdk_sys::FILE_TRAVERSE,
         super::ValidDataLengthAccess::Denied,
+        super::NamespaceReplacementAccess::CheckDescriptor,
     );
     assert_eq!(
         NormalizedNameAccess::for_open(&OpenedLocation::FileReference(file_id), traverse).require(),

@@ -876,6 +876,8 @@ pub(super) struct OpenedHandleState {
     lifecycle: HandleLifecycle,
     /// Delete authority and namespace lifecycle fixed when this handle was opened.
     deletion: HandleDeletion,
+    /// Replacement authority captured from the source open, scoped to this handle.
+    namespace_replacement: NamespaceReplacementAccess,
     /// Data transfer buffering policy requested for this handle.
     data_transfer_mode: DataTransferMode,
     /// Normalized-name disclosure authority retained from create.
@@ -894,6 +896,7 @@ impl OpenedHandleState {
         node_mode: OpenedNodeMode,
         location: OpenedLocationLease,
         deletion: HandleDeletion,
+        namespace_replacement: NamespaceReplacementAccess,
         data_transfer_mode: DataTransferMode,
         normalized_name_access: NormalizedNameAccess,
     ) -> Self {
@@ -902,6 +905,7 @@ impl OpenedHandleState {
             location,
             lifecycle: HandleLifecycle::active(),
             deletion,
+            namespace_replacement,
             data_transfer_mode,
             normalized_name_access,
             directory_notification_name: UnsafeCell::new(DirectoryNotificationName::Unregistered),
@@ -1112,6 +1116,7 @@ impl OpenedHandle {
             node_mode,
             location,
             deletion,
+            access.namespace_replacement(),
             data_transfer_mode,
             normalized_name_access,
         );
@@ -1404,6 +1409,11 @@ impl<'owner> OpenedObject<'owner> {
     /// Returns access denied when the create/open did not request `DELETE`.
     pub(crate) fn require_delete_access(&self) -> DriverResult<()> {
         self.handle().require_delete_access()
+    }
+
+    /// Returns the destination deletion authority of the source handle.
+    pub(crate) fn namespace_replacement(&self) -> NamespaceReplacementAccess {
+        self.handle().state.namespace_replacement
     }
 
     /// Returns the namespace deletion lifecycle selected when this handle was created.

@@ -36,8 +36,8 @@ use crate::irp::reactor::ReactorTarget;
 use crate::irp::{
     ActiveFileObject, ByteRangeLockKey, CompletionReactor, CreateDeletion, DataIoKind,
     DeleteAccess, DispatchMajor, DispatchTarget, ExistingOperationAccess,
-    FileAttributesWriteAccess, GrantedAccess, OplockCreatePolicy, ReceivedIrp,
-    RegularFileWriteAccess, RequestorProcess, ShareAccess, ValidDataLengthAccess,
+    FileAttributesWriteAccess, GrantedAccess, NamespaceReplacementAccess, OplockCreatePolicy,
+    ReceivedIrp, RegularFileWriteAccess, RequestorProcess, ShareAccess, ValidDataLengthAccess,
 };
 use crate::kernel::cng::CngOperation;
 use crate::kernel::fatal::KernelWideInconsistency;

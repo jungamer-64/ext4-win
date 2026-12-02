@@ -327,6 +327,34 @@ pub(crate) struct GrantedAccess {
     raw: wdk_sys::ACCESS_MASK,
     /// Volume-management privilege and positional write access captured at initial open.
     valid_data_length: ValidDataLengthAccess,
+    /// Destination deletion authority fixed at the successful source open.
+    namespace_replacement: NamespaceReplacementAccess,
+}
+
+/// How a source handle can authorize deletion of a destination during rename or hard linking.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NamespaceReplacementAccess {
+    /// Check target DELETE or parent FILE_DELETE_CHILD using the replacement requestor.
+    CheckDescriptor,
+    /// The source was opened for backup intent with an enabled restore privilege and a
+    /// replacement-capable access right. This authority follows the handle through token changes.
+    Restore,
+}
+
+impl NamespaceReplacementAccess {
+    /// NTFS retains replacement authority when restore access covers data writes, attribute writes
+    /// or deletion. Other rights granted by the privilege authorize the source open only.
+    const RESTORE_OPEN_RIGHTS: u32 =
+        wdk_sys::FILE_WRITE_DATA | wdk_sys::FILE_WRITE_ATTRIBUTES | wdk_sys::DELETE;
+
+    /// Projects the privileged portion of a successful source open.
+    pub(super) const fn from_restore_grant(granted: u32) -> Self {
+        if granted & Self::RESTORE_OPEN_RIGHTS != 0 {
+            Self::Restore
+        } else {
+            Self::CheckDescriptor
+        }
+    }
 }
 
 /// Initial-open authority required by explicit valid-data-length assignment.
@@ -446,10 +474,12 @@ impl GrantedAccess {
     pub(super) const fn from_authorized(
         raw: wdk_sys::ACCESS_MASK,
         valid_data_length: ValidDataLengthAccess,
+        namespace_replacement: NamespaceReplacementAccess,
     ) -> Self {
         Self {
             raw,
             valid_data_length,
+            namespace_replacement,
         }
     }
 
@@ -461,6 +491,11 @@ impl GrantedAccess {
     /// Returns the initial-open privilege captured for explicit VDL assignment.
     pub(crate) const fn valid_data_length_access(self) -> ValidDataLengthAccess {
         self.valid_data_length
+    }
+
+    /// Returns the replacement policy carried by this source handle.
+    pub(crate) const fn namespace_replacement(self) -> NamespaceReplacementAccess {
+        self.namespace_replacement
     }
 
     /// Adds rights needed only while preflighting an existing-object operation.
@@ -609,6 +644,7 @@ impl CreateAccessState<'_> {
             return Ok(GrantedAccess::from_authorized(
                 state.PreviouslyGrantedAccess,
                 self.valid_data_length_access(state.PreviouslyGrantedAccess),
+                NamespaceReplacementAccess::CheckDescriptor,
             ));
         }
 
@@ -627,8 +663,14 @@ impl CreateAccessState<'_> {
                 ),
             }
         };
-        let granted = if desired == 0 {
-            previously_granted
+        let (granted, namespace_replacement) = if desired == 0
+            && (self.intent == CreateIntent::Ordinary
+                || previously_granted & NamespaceReplacementAccess::RESTORE_OPEN_RIGHTS == 0)
+        {
+            (
+                previously_granted,
+                NamespaceReplacementAccess::CheckDescriptor,
+            )
         } else {
             self.check(descriptor, desired, previously_granted)?
         };
@@ -641,6 +683,7 @@ impl CreateAccessState<'_> {
         Ok(GrantedAccess::from_authorized(
             state.PreviouslyGrantedAccess,
             self.valid_data_length_access(state.PreviouslyGrantedAccess),
+            namespace_replacement,
         ))
     }
 
@@ -727,7 +770,7 @@ impl CreateAccessState<'_> {
         descriptor: SecurityDescriptorRef<'_>,
         desired: wdk_sys::ACCESS_MASK,
         previously_granted: wdk_sys::ACCESS_MASK,
-    ) -> DriverResult<wdk_sys::ACCESS_MASK> {
+    ) -> DriverResult<(wdk_sys::ACCESS_MASK, NamespaceReplacementAccess)> {
         let mapping = unsafe {
             // SAFETY: The I/O Manager owns the immutable file-object generic mapping for the
             // running kernel; this actor calls the security monitor at PASSIVE_LEVEL.
@@ -761,7 +804,14 @@ impl CreateAccessState<'_> {
                 check_create_privileges(
                     context,
                     self.access_mode,
-                    CreatePrivilegeAccess::for_request(self.disposition, desired),
+                    // The I/O Manager can grant a restore right before handing off the create.
+                    // Include those rights in the locked check that establishes handle authority.
+                    CreatePrivilegeAccess::for_request(
+                        self.disposition,
+                        desired
+                            | (previously_granted
+                                & NamespaceReplacementAccess::RESTORE_OPEN_RIGHTS),
+                    ),
                     &mut backup_privileges,
                 )
             }
@@ -869,7 +919,10 @@ impl CreateAccessState<'_> {
             return Err(error);
         }
         match result? {
-            ext4_security::AccessDecision::Granted(mask) => Ok(mask),
+            ext4_security::AccessDecision::Granted(mask) => Ok((
+                mask,
+                NamespaceReplacementAccess::from_restore_grant(backup_granted & mask),
+            )),
             ext4_security::AccessDecision::Denied(status) => {
                 Err(DriverError::SecurityCheckFailed(status))
             }
@@ -886,7 +939,7 @@ impl CreateAccessState<'_> {
         _descriptor: SecurityDescriptorRef<'_>,
         _desired: wdk_sys::ACCESS_MASK,
         _previously_granted: wdk_sys::ACCESS_MASK,
-    ) -> DriverResult<wdk_sys::ACCESS_MASK> {
+    ) -> DriverResult<(wdk_sys::ACCESS_MASK, NamespaceReplacementAccess)> {
         Err(DriverError::NotSupported)
     }
 }

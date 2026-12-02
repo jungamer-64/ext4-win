@@ -22,7 +22,7 @@ use ext4_core::{ByteOffset, DeviceLength, DirectoryNodeId, FileOffset, NodeId};
 
 use crate::irp::{
     ActiveFileObject, CreateDeletion, DataIoKind, DeleteAccess, FileAttributesWriteAccess,
-    ReceivedIrp, RegularFileWriteAccess,
+    NamespaceReplacementAccess, ReceivedIrp, RegularFileWriteAccess,
 };
 use crate::kernel::fatal::KernelWideInconsistency;
 use crate::kernel::status::DriverError;
@@ -205,6 +205,7 @@ fn directory_handle(
             .acquire(OpenedLocation::Root)
             .ok()?,
         retained_handle_deletion(),
+        NamespaceReplacementAccess::CheckDescriptor,
         data_transfer_mode,
         super::NormalizedNameAccess::Granted,
     );
@@ -257,6 +258,7 @@ fn reparse_mutation_accepts_either_retained_write_right() {
                 delete_access: DeleteAccess::Denied,
                 file_attributes_write_access: attributes,
             },
+            NamespaceReplacementAccess::CheckDescriptor,
             DataTransferMode::Cached,
             super::NormalizedNameAccess::Granted,
         );
@@ -1507,6 +1509,7 @@ fn regular_file_handle_retains_write_authority() {
                 OpenedNodeMode::Direct,
                 location,
                 retained_handle_deletion(),
+                NamespaceReplacementAccess::CheckDescriptor,
                 DataTransferMode::Cached,
                 super::NormalizedNameAccess::Granted,
             ),
