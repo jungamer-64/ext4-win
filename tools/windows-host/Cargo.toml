@@ -13,5 +13,8 @@ ext4-security = { path = "../../crates/ext4-security" }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Wdk_System_SystemServices", "Win32_Security_Cryptography", "Win32_System_ProcessStatus", "Win32_System_Ioctl", "Win32_System_Memory", "Win32_System_SystemServices"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security_Authorization"] }
+
 [lints]
 workspace = true

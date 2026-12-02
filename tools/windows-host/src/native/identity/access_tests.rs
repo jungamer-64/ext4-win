@@ -19,7 +19,16 @@ use ext4_security::{
     AccessDecision, Components, Descriptor, GroupMapping, IdentityMap, MAXIMUM_ALLOWED,
     UserMapping, WRITE_RIGHTS, evaluate_access,
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+use windows_sys::Win32::{
+    Foundation::LocalFree,
+    Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    },
+    Storage::FileSystem::{
+        DELETE, FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, WRITE_DAC,
+    },
+};
 
 /// Copies an independently encoded descriptor into naturally aligned native storage.
 /// # Errors
@@ -409,22 +418,46 @@ fn native_posix_acl_precedence_mask_and_group_requests() -> io::Result<()> {
     Ok(())
 }
 
-/// Replaces `path`'s DACL through the Windows ACL editor, leaving its owner unchanged.
+/// Installs a protected DACL with a single grant to the fixture's caller.
+/// Replacing the entire list excludes explicit group grants supplied by the host.
 /// # Errors
-/// Returns process launch failure or a nonzero editor status.
-fn edit_acl(path: &Path, arguments: &[&str]) -> io::Result<()> {
-    let status = std::process::Command::new("icacls.exe")
-        .arg(path)
-        .args(arguments)
-        .stdout(std::process::Stdio::null())
-        .status()?;
-    if status.success() {
+/// Returns path encoding, native descriptor conversion, DACL update or release failure.
+fn set_fixture_dacl(path: &Path, caller: Sid, access: u32) -> io::Result<()> {
+    let path = wide(path.as_os_str())?;
+    let sddl = format!("D:P(A;;{access:#x};;;{caller})");
+    let sddl = wide(OsStr::new(&sddl))?;
+    let mut descriptor = ptr::null_mut();
+    let converted = unsafe {
+        // SAFETY: SDDL is terminated and descriptor is exclusive writable output storage.
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            ptr::null_mut(),
+        )
+    };
+    if converted == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let applied = unsafe {
+        // SAFETY: The terminated path and native-allocated self-relative descriptor outlive the call.
+        SetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION, descriptor)
+    };
+    let update = if applied != 0 {
         Ok(())
     } else {
-        Err(io::Error::other(format!(
-            "icacls {arguments:?} failed with {status}"
-        )))
-    }
+        Err(io::Error::last_os_error())
+    };
+    let released = unsafe {
+        // SAFETY: Successful conversion transferred this LocalFree allocation to this function.
+        LocalFree(descriptor)
+    };
+    let release = if released.is_null() {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    };
+    completed(update, release)
 }
 
 /// Observes whether NTFS lets SeRestorePrivilege replace a file whose descriptors grant the
@@ -435,79 +468,61 @@ fn edit_acl(path: &Path, arguments: &[&str]) -> io::Result<()> {
 #[test]
 #[ignore = "requires an elevated Windows token with backup and restore privileges"]
 fn native_restore_privilege_replacement_authority() -> io::Result<()> {
-    let caller = format!("*{}:", effective_identity()?.user);
+    let caller = effective_identity()?.user;
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "ext4win-replace-authority-{}-{nonce}",
-        std::process::id()
-    ));
-    std::fs::create_dir(&root)?;
-    let source = root.join("source.bin");
-    let target = root.join("target.bin");
-    let operation = (|| {
-        let mut outcomes = Vec::new();
-        for (case, privileged, flags) in [
-            ("descriptor", false, FILE_FLAG_BACKUP_SEMANTICS),
-            (
-                "restore with backup intent",
-                true,
-                FILE_FLAG_BACKUP_SEMANTICS,
-            ),
-            ("restore without backup intent", true, 0),
-        ] {
+    let mut outcomes = Vec::new();
+    for (case, privileged, flags) in [
+        ("descriptor", false, FILE_FLAG_BACKUP_SEMANTICS),
+        (
+            "restore with backup intent",
+            true,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        ),
+        ("restore without backup intent", true, 0),
+    ] {
+        let root = std::env::temp_dir().join(format!(
+            "ext4win-replace-authority-{}-{nonce}-{case}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root)?;
+        let source = root.join("source.bin");
+        let target = root.join("target.bin");
+        let operation = (|| {
             std::fs::write(&source, b"source")?;
             std::fs::write(&target, b"target")?;
-            edit_acl(
-                &source,
-                &["/inheritance:r", "/grant:r", &format!("{caller}(F)")],
-            )?;
-            edit_acl(
-                &target,
-                &["/inheritance:r", "/grant:r", &format!("{caller}(R)")],
-            )?;
-            edit_acl(
+            set_fixture_dacl(&source, caller, FILE_ALL_ACCESS)?;
+            set_fixture_dacl(&target, caller, FILE_GENERIC_READ)?;
+            // WRITE_DAC permits cleanup even when the fixture directory's owner is a group.
+            set_fixture_dacl(
                 &root,
-                &["/inheritance:r", "/grant:r", &format!("{caller}(RX,W)")],
+                caller,
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | WRITE_DAC,
             )?;
-            let attempt = || {
-                let file = FileHandle::open(&source, 0x0001_0080, flags)?;
-                completed(rename_file_link(&file, &target, true), file.close())
-            };
-            let result = with_thread_privileges(
+            with_thread_privileges(
                 &[
                     ("SeBackupPrivilege", false),
                     ("SeRestorePrivilege", privileged),
                 ],
-                attempt,
-            );
-            println!("restore replacement authority: {case}: {result:?}");
-            outcomes.push((case, result.map_err(|error| error.raw_os_error())));
-            edit_acl(&root, &["/reset", "/T", "/C"])?;
-            for path in [&source, &target] {
-                match std::fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        assert_eq!(
-            outcomes.first(),
-            Some(&("descriptor", Err(Some(5)))),
-            "the fixture must deny ordinary replacement: {outcomes:?}"
-        );
-        assert!(
-            outcomes
-                .iter()
-                .all(|(_, outcome)| *outcome != Err(Some(1300))),
-            "restore privilege was not available: {outcomes:?}"
-        );
-        Ok(())
-    })();
-    let cleanup =
-        edit_acl(&root, &["/reset", "/T", "/C"]).and_then(|()| std::fs::remove_dir_all(&root));
-    completed(operation, cleanup)
+                || {
+                    let file = FileHandle::open(&source, DELETE | FILE_READ_ATTRIBUTES, flags)?;
+                    let rename = rename_file_link(&file, &target, true);
+                    completed(Ok(rename), file.close())
+                },
+            )
+        })();
+        let cleanup = set_fixture_dacl(&root, caller, FILE_ALL_ACCESS)
+            .and_then(|()| std::fs::remove_dir_all(&root));
+        let rename = completed(operation, cleanup)?;
+        println!("restore replacement authority: {case}: {rename:?}");
+        outcomes.push((case, rename.map_err(|error| error.raw_os_error())));
+    }
+    assert_eq!(
+        outcomes.first(),
+        Some(&("descriptor", Err(Some(5)))),
+        "the fixture must deny ordinary replacement: {outcomes:?}"
+    );
+    Ok(())
 }
