@@ -4,10 +4,13 @@ use super::{
     FileHandle, NamespaceAccess, completed, delete_file_link, identity, remove_namespace_link,
     rename_file_link,
 };
-use core::ptr;
+use core::{cell::UnsafeCell, marker::PhantomData, ptr};
 use std::{io, path::Path, sync::mpsc, thread};
 use windows_sys::Win32::{
-    Foundation::{ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, WAIT_TIMEOUT},
+    Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, HANDLE, STATUS_PENDING,
+        WAIT_TIMEOUT,
+    },
     Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES},
     System::{
         IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED},
@@ -218,69 +221,185 @@ fn rename_after_batch_break(
 fn hold_batch_oplock(path: &Path, granted: &mpsc::Sender<()>) -> io::Result<HolderRelease> {
     let file = FileHandle::open(path, OPLOCK_HOLDER_ACCESS, FILE_FLAG_OVERLAPPED)?;
     let result = (|| {
-        let raw = file.raw()?;
-        let mut overlapped: OVERLAPPED = unsafe {
-            // SAFETY: OVERLAPPED is a plain-data Win32 record whose all-zero value is valid.
-            core::mem::zeroed()
-        };
+        let pending = PendingOplock::request(&file)?;
+        if granted.send(()).is_err() {
+            return completed(
+                Err(io::Error::other(
+                    "rename side abandoned the oplock scenario",
+                )),
+                pending.abandon(),
+            );
+        }
+        pending.await_break(BREAK_TIMEOUT_MS)
+    })();
+    completed(result, file.close())
+}
+
+/// One granted batch-oplock request that the I/O Manager may still complete into its record.
+///
+/// The record is heap-owned and freed only after its status shows completion. Every exit drains
+/// an outstanding request first, and an owner that is leaked or cannot prove completion leaks the
+/// record instead, so the kernel never writes into released storage.
+#[derive(Debug)]
+struct PendingOplock<'file> {
+    /// Overlapped handle that keeps the request outstanding until close.
+    handle: HANDLE,
+    /// Completion record, present while the request may still be outstanding.
+    record: Option<Box<UnsafeCell<OVERLAPPED>>>,
+    /// The borrowed handle cannot be closed while the request may still complete.
+    file: PhantomData<&'file FileHandle>,
+}
+
+impl<'file> PendingOplock<'file> {
+    /// Requests a batch oplock and retains it only when the request stays pending as a grant.
+    /// # Errors
+    /// Returns the handle or immediate request failure, or an immediate completion, which is not
+    /// a grant; in both cases no request remains outstanding.
+    fn request(file: &'file FileHandle) -> io::Result<Self> {
+        let handle = file.raw()?;
+        let record =
+            Box::try_new(UnsafeCell::new(OVERLAPPED::default())).map_err(io::Error::other)?;
         let mut returned = 0;
         let requested = unsafe {
-            // SAFETY: The overlapped record stays on this frame until the request completes or
-            // is cancelled and drained below; no input or output buffer is supplied.
+            // SAFETY: The handle is live and the heap record is owned by the returned value until
+            // completion is observed. No input or output buffer is supplied.
             DeviceIoControl(
-                raw,
+                handle,
                 FSCTL_REQUEST_BATCH_OPLOCK,
                 ptr::null(),
                 0,
                 ptr::null_mut(),
                 0,
                 &mut returned,
-                &mut overlapped,
+                record.get(),
             )
         };
-        let pending = requested == 0
-            && io::Error::last_os_error().raw_os_error() == i32::try_from(ERROR_IO_PENDING).ok();
-        if !pending {
-            return Err(if requested == 0 {
-                io::Error::last_os_error()
-            } else {
-                io::Error::other("batch oplock request completed without a grant")
-            });
-        }
-        if granted.send(()).is_err() {
+        if requested != 0 {
             return Err(io::Error::other(
-                "rename side abandoned the oplock scenario",
+                "batch oplock request completed without a grant",
             ));
         }
-        let broke = unsafe {
-            // SAFETY: The handle and pending overlapped record remain live for the bounded wait.
-            GetOverlappedResultEx(raw, &overlapped, &mut returned, BREAK_TIMEOUT_MS, 0)
-        };
-        if broke != 0 {
-            return Ok(HolderRelease::Broken);
-        }
         let error = io::Error::last_os_error();
-        if error.raw_os_error() != i32::try_from(WAIT_TIMEOUT).ok() {
+        if error.raw_os_error() != i32::try_from(ERROR_IO_PENDING).ok() {
             return Err(error);
         }
-        unsafe {
-            // SAFETY: The cancelled request's overlapped record is drained before this frame ends.
-            CancelIoEx(raw, &overlapped);
-        }
-        let drained = unsafe {
-            // SAFETY: Waits for the cancelled request to release the overlapped record.
-            GetOverlappedResult(raw, &overlapped, &mut returned, 1)
+        Ok(Self {
+            handle,
+            record: Some(record),
+            file: PhantomData,
+        })
+    }
+
+    /// Waits a bounded time for the break, then cancels and drains an unbroken request.
+    /// # Errors
+    /// Returns an oplock completion failure or a wait failure.
+    fn await_break(mut self, timeout_ms: u32) -> io::Result<HolderRelease> {
+        let record = self.outstanding()?;
+        let mut returned = 0;
+        let broke = unsafe {
+            // SAFETY: The handle and the outstanding heap record remain live for the wait.
+            GetOverlappedResultEx(self.handle, record, &mut returned, timeout_ms, 0)
         };
-        if drained != 0 {
-            // The break arrived between the timeout and the cancellation.
+        if broke != 0 {
+            self.settle();
             return Ok(HolderRelease::Broken);
         }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == i32::try_from(ERROR_OPERATION_ABORTED).ok() {
-            Ok(HolderRelease::TimedOut)
-        } else {
+        let timed_out =
+            io::Error::last_os_error().raw_os_error() == i32::try_from(WAIT_TIMEOUT).ok();
+        match self.cancel_and_drain() {
+            // The break arrived before cancellation took effect.
+            Ok(()) => Ok(HolderRelease::Broken),
             Err(error)
+                if timed_out
+                    && error.raw_os_error() == i32::try_from(ERROR_OPERATION_ABORTED).ok() =>
+            {
+                Ok(HolderRelease::TimedOut)
+            }
+            Err(error) => Err(error),
         }
-    })();
-    completed(result, file.close())
+    }
+
+    /// Withdraws the grant because no rename will break it.
+    /// # Errors
+    /// Returns a completion failure other than the requested cancellation.
+    fn abandon(mut self) -> io::Result<()> {
+        match self.cancel_and_drain() {
+            Err(error) if error.raw_os_error() != i32::try_from(ERROR_OPERATION_ABORTED).ok() => {
+                Err(error)
+            }
+            // Either cancellation withdrew the grant or a break completed it first.
+            _ => Ok(()),
+        }
+    }
+
+    /// Returns the record of a request that has not yet been observed complete.
+    /// # Errors
+    /// Returns an error when completion was already observed.
+    fn outstanding(&self) -> io::Result<*mut OVERLAPPED> {
+        self.record
+            .as_ref()
+            .map(|record| record.get())
+            .ok_or_else(|| io::Error::other("oplock request already completed"))
+    }
+
+    /// Cancels the request if it is still outstanding and blocks until its completion.
+    /// # Errors
+    /// Returns the request's completion status, including cancellation.
+    fn cancel_and_drain(&mut self) -> io::Result<()> {
+        let record = self.outstanding()?;
+        let _cancelled = unsafe {
+            // SAFETY: The handle and the outstanding heap record remain live. A request that has
+            // already completed is not found, which the blocking wait below then reports.
+            CancelIoEx(self.handle, record)
+        };
+        let mut returned = 0;
+        let drained = unsafe {
+            // SAFETY: The handle and heap record remain live through this blocking wait.
+            GetOverlappedResult(self.handle, record, &mut returned, 1)
+        };
+        let result = if drained != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        };
+        self.settle();
+        result
+    }
+
+    /// Releases the record once its status no longer reports a pending request.
+    ///
+    /// A record whose request still appears outstanding is leaked rather than freed, because the
+    /// I/O Manager may yet write its completion status into it.
+    fn settle(&mut self) {
+        let Some(record) = self.record.take() else {
+            return;
+        };
+        let internal = unsafe {
+            // SAFETY: The record is live, initialized heap storage owned here; the projection
+            // forms no reference that the I/O Manager's completion write could alias.
+            &raw const (*record.get()).Internal
+        };
+        let status = unsafe {
+            // SAFETY: The projected status word is live and aligned. The I/O Manager publishes
+            // completion into it from this thread's completion APC, so a volatile read observes
+            // either the pending or the completed state.
+            ptr::read_volatile(internal)
+        };
+        if usize::try_from(STATUS_PENDING).ok() == Some(status) {
+            eprintln!("oplock request still pending after drain; leaking its record");
+            core::mem::forget(record);
+        }
+    }
+}
+
+impl Drop for PendingOplock<'_> {
+    /// Drains a request abandoned by an unwinding or early-returning owner.
+    fn drop(&mut self) {
+        if self.record.is_some()
+            && let Err(error) = self.cancel_and_drain()
+            && error.raw_os_error() != i32::try_from(ERROR_OPERATION_ABORTED).ok()
+        {
+            eprintln!("fallback oplock drain failed: {error}");
+        }
+    }
 }
