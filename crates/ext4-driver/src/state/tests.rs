@@ -274,6 +274,62 @@ fn reparse_mutation_accepts_either_retained_write_right() {
     }
 }
 
+#[test]
+fn data_stream_write_accepts_either_data_right_on_a_direct_file() {
+    for (node_mode, write_access, expected) in [
+        (
+            OpenedNodeMode::Direct,
+            RegularFileWriteAccess::Positional,
+            Ok(()),
+        ),
+        (
+            OpenedNodeMode::Direct,
+            RegularFileWriteAccess::AppendOnly,
+            Ok(()),
+        ),
+        (
+            OpenedNodeMode::Direct,
+            RegularFileWriteAccess::Denied,
+            Err(DriverError::AccessDenied),
+        ),
+        (
+            OpenedNodeMode::ReparsePoint,
+            RegularFileWriteAccess::Positional,
+            Err(DriverError::AccessDenied),
+        ),
+    ] {
+        let location = super::OpenedLocations::new().acquire(OpenedLocation::Root);
+        assert!(location.is_ok());
+        let Ok(location) = location else { return };
+        let handle = OpenedHandle {
+            state: super::OpenedHandleState::new(
+                node_mode,
+                location,
+                retained_handle_deletion(),
+                NamespaceReplacementAccess::CheckDescriptor,
+                DataTransferMode::Cached,
+                super::NormalizedNameAccess::Granted,
+            ),
+            kind: super::OpenedHandleKind::File {
+                write_access,
+                valid_data_length: crate::irp::ValidDataLengthAccess::Denied,
+            },
+        };
+        assert_eq!(handle.require_data_stream_write_access(), expected);
+    }
+    let Some(mut directory) = directory_handle(OpenedNodeMode::Direct, DataTransferMode::Cached)
+    else {
+        return;
+    };
+    if let super::OpenedHandleKind::Directory { write_data, .. } = &mut directory.kind {
+        *write_data = true;
+    }
+    assert_eq!(
+        directory.require_data_stream_write_access(),
+        Err(DriverError::AccessDenied)
+    );
+}
+
 #[expect(
     unsafe_code,
     reason = "the fixture callers supply live native header storage whenever both contexts are nonnull"

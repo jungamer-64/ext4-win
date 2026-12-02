@@ -1,8 +1,10 @@
 //! Physical-map controls retain requestor identities and stream exclusion through publication.
 
-use crate::irp::{IrpCompletion, PendingIrpLease, PreparedClusterControl, RegularFileWriteAccess};
+use crate::irp::{IrpCompletion, PendingIrpLease, PreparedClusterControl};
 use crate::kernel::status::{DriverError, DriverResult};
-use crate::state::{MountedVolumeAccess, OpenedObject, OpenedRegularFile, OpenedVolume};
+use crate::state::{
+    MountedVolumeAccess, OpenedFileObject, OpenedObject, OpenedRegularFile, OpenedVolume,
+};
 use core::ptr::NonNull;
 
 /// Exact immutable relocation range and its consuming native preparation state.
@@ -201,27 +203,24 @@ pub(super) fn mark_handle(
     Ok(IrpCompletion::EMPTY)
 }
 
-/// Enables persistent zero retirement under the target file's retained write grant.
+/// Enables persistent zero retirement for a data stream opened with either data-write right.
+/// The request carries no buffers; any supplied buffers are ignored.
 /// # Errors
-/// Returns nonempty buffers, handle authority, inode policy, storage or allocation failure.
+/// Returns access denied for a volume, non-data-stream or non-writing handle, or handle
+/// lifecycle, inode policy, storage or allocation failure.
 pub(super) fn set_zero_on_deallocation(
     mut request: PendingIrpLease<'_>,
     operations: &MountedVolumeAccess<'_>,
     mutation: &mut super::DriverMutationPass<'_, '_, '_>,
 ) -> DriverResult<IrpCompletion> {
     super::file_system_control::authorize_path_handle(&mut request, operations)?;
-    request.with_active(|active| {
-        let stack = active.current_stack()?;
-        let control = stack.file_system_control()?;
-        if !control.input_buffer_length().is_empty() || !control.output_buffer_length().is_empty() {
-            return Err(DriverError::InvalidParameter);
+    let file = request.with_active(|active| {
+        match OpenedFileObject::decode(active.current_stack()?.file_object()?)? {
+            OpenedFileObject::Node(opened) => opened.data_stream_writer(),
+            OpenedFileObject::Volume(_) => Err(DriverError::AccessDenied),
         }
-        let regular = OpenedRegularFile::decode(stack.file_object()?)?;
-        if regular.write_access() != RegularFileWriteAccess::Positional {
-            return Err(DriverError::AccessDenied);
-        }
-        let file = mutation.file(regular.id())?;
-        mutation.set_zero_on_deallocation(file)?;
-        Ok(IrpCompletion::EMPTY)
-    })
+    })?;
+    let file = mutation.file(file)?;
+    mutation.set_zero_on_deallocation(file)?;
+    Ok(IrpCompletion::EMPTY)
 }

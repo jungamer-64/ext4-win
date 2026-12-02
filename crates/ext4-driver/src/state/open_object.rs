@@ -1230,6 +1230,25 @@ impl OpenedHandle {
         }
     }
 
+    /// Requires a direct regular-file data stream opened with `FILE_WRITE_DATA` or
+    /// `FILE_APPEND_DATA`; either right is stream-write authority for MS-FSA stream controls.
+    /// # Errors
+    /// Returns access denied for directory, symlink and reparse-point handles, and for a
+    /// regular-file handle that holds neither data-write right.
+    pub(super) fn require_data_stream_write_access(&self) -> DriverResult<()> {
+        match (self.node_mode(), &self.kind) {
+            (
+                OpenedNodeMode::Direct,
+                OpenedHandleKind::File {
+                    write_access:
+                        RegularFileWriteAccess::AppendOnly | RegularFileWriteAccess::Positional,
+                    ..
+                },
+            ) => Ok(()),
+            _ => Err(DriverError::AccessDenied),
+        }
+    }
+
     /// Requires either data or attribute write authority for this handle's reparse metadata.
     /// # Errors
     /// Returns access denied if neither right was granted.
@@ -1424,6 +1443,20 @@ impl<'owner> OpenedObject<'owner> {
     /// Returns `FILE_WRITE_ATTRIBUTES` authority retained when this handle was created.
     pub(crate) fn file_attributes_write_access(&self) -> FileAttributesWriteAccess {
         self.handle().file_attributes_write_access()
+    }
+
+    /// Selects the regular file whose data stream this handle may write by either data right.
+    /// # Errors
+    /// Returns access denied unless this is a direct regular-file handle opened with
+    /// `FILE_WRITE_DATA` or `FILE_APPEND_DATA`.
+    pub(crate) fn data_stream_writer(&self) -> DriverResult<FileNodeId> {
+        self.handle().require_data_stream_write_access()?;
+        match self.node() {
+            NodeId::File(id) => Ok(id),
+            NodeId::Directory(_) | NodeId::Symlink(_) => {
+                KernelWideInconsistency::file_object_context_corruption().bugcheck()
+            }
+        }
     }
 
     /// Requires either data or attribute write rights retained by this exact opened handle.
