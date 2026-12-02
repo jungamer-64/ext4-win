@@ -257,7 +257,8 @@ impl FsControlCode {
     /// Decodes the raw WDK control code at the IRP boundary.
     /// # Errors
     ///
-    /// Returns an error when `value` is not one of the supported Windows or ext4win FSCTL codes.
+    /// Returns invalid device request when `value` is not one of the supported Windows or ext4win
+    /// FSCTL codes, the status MS-FSCC 2.2 assigns to a request this filesystem does not support.
     pub(super) fn from_raw(value: wdk_sys::ULONG) -> Result<Self, DriverError> {
         match value {
             ext4_security::QUERY_VOLUME_IDENTITY_FSCTL => Ok(Self::QueryVolumeIdentity),
@@ -296,7 +297,7 @@ impl FsControlCode {
             FSCTL_EXT4WIN_REMOVE_ENCRYPTION_KEY => Ok(Self::RemoveEncryptionKey),
             FSCTL_EXT4WIN_GET_ENCRYPTION_KEY_STATUS => Ok(Self::GetEncryptionKeyStatus),
             FSCTL_EXT4WIN_ENABLE_VERITY => Ok(Self::EnableVerity),
-            _ => Err(DriverError::NotSupported),
+            _ => Err(DriverError::InvalidDeviceRequest),
         }
     }
 
@@ -697,7 +698,7 @@ mod mdl_tests {
         }
         assert_eq!(
             FsControlCode::from_raw(0x0009_007b),
-            Err(DriverError::NotSupported)
+            Err(DriverError::InvalidDeviceRequest)
         );
     }
 

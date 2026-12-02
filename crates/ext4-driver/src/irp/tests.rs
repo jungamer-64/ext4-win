@@ -1202,7 +1202,7 @@ fn file_system_control_stack_rejects_unsupported_control_before_handler() {
                 .file_system_control()
                 .err()
                 .map(crate::kernel::status::DriverError::ntstatus),
-            Some(STATUS_NOT_SUPPORTED)
+            Some(wdk_sys::STATUS_INVALID_DEVICE_REQUEST)
         );
     }
 }
