@@ -5,7 +5,8 @@ use super::{
     rename_file_link,
 };
 use core::ptr;
-use std::{io, path::Path, sync::mpsc, thread};
+use core::time::Duration;
+use std::{io, path::Path, sync::mpsc, thread, time::Instant};
 use windows_sys::Win32::{
     Foundation::{ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, WAIT_TIMEOUT},
     Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES},
@@ -58,7 +59,7 @@ fn scenario(directory: &Path) -> io::Result<()> {
             require_access_denied(denied, "open replacement target"),
             holder.close(),
         )?;
-        rename_with_handle(&source, &target, true)?;
+        rename_after_target_close(&source, &target)?;
         require_content(&target, b"source")?;
 
         println!("open namespace: rename through a delete-pending link");
@@ -130,6 +131,28 @@ fn scenario(directory: &Path) -> io::Result<()> {
 fn rename_with_handle(source: &Path, target: &Path, replace: bool) -> io::Result<()> {
     let file = FileHandle::open(source, RENAME_ACCESS, FILE_FLAG_BACKUP_SEMANTICS)?;
     completed(rename_file_link(&file, target, replace), file.close())
+}
+
+/// Repeats the replacement after an earlier target handle has closed.
+///
+/// Filesystem cleanup can complete on a later reactor turn than the user-mode close. Only the
+/// post-close replacement retries `ERROR_ACCESS_DENIED`; every other result remains immediate.
+/// # Errors
+/// Returns the first non-denial failure or the final denial after the bounded wait.
+fn rename_after_target_close(source: &Path, target: &Path) -> io::Result<()> {
+    let started = Instant::now();
+    loop {
+        match rename_with_handle(source, target, true) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error.raw_os_error() == i32::try_from(ERROR_ACCESS_DENIED).ok()
+                    && started.elapsed() < Duration::from_secs(5) =>
+            {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Requires a namespace operation to fail with the Windows access-denied error.
