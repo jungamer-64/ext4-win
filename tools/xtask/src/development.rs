@@ -152,8 +152,7 @@ pub(crate) fn verify_driver(repository_root: &Path) -> TaskResult<()> {
     let cargo = RepositoryCargo::admit(repository_root)?;
     #[cfg(windows)]
     {
-        verify_native_synchronization(repository_root)?;
-        verify_cache_manager(repository_root)?;
+        verify_native_oracles(repository_root)?;
     }
     run_checked(
         cargo.command(&["check", "-p", "ext4win", "--locked"]),
@@ -175,181 +174,166 @@ pub(crate) fn verify_driver(repository_root: &Path) -> TaskResult<()> {
     Ok(())
 }
 
-/// Executes native input, APC, and filesystem callback oracles without WDK imports.
-/// # Errors
-/// Returns compiler, execution or mandatory generated-directory cleanup failures.
-#[cfg(windows)]
-fn verify_native_synchronization(root: &Path) -> TaskResult<()> {
-    for (name, source, contract) in [
-        (
-            "device-object-flags",
-            "device_object_flags.tests.c",
-            "native atomic device flag observation without lifecycle mutation",
-        ),
-        (
-            "disk-accounting",
-            "disk_accounting.tests.c",
-            "issued physical bytes and original-requestor direct I/O accounting",
-        ),
-        (
-            "input-validation",
-            "input_validation.tests.c",
-            "native EA and reparse validation delegation and failure propagation",
-        ),
-        (
-            "configuration-persistence",
-            "configuration_persistence.tests.c",
-            "native configuration persistence failure contract",
-        ),
-        (
-            "requestor-subject",
-            "requestor_subject.tests.c",
-            "native requestor token retention and cancellation contract",
-        ),
-        (
-            "io-manager-input",
-            "io_manager_input.tests.c",
-            "native captured-input bounds, descriptor validity, and SEH ownership contract",
-        ),
-        (
-            "cluster-control-capture",
-            "cluster_control_capture.tests.c",
-            "native cluster-control WOW64 ABI and requestor handle-reference ownership contract",
-        ),
-        (
-            "discovery-io",
-            "discovery_io.tests.c",
-            "native bounded discovery completion and cancellation ownership contract",
-        ),
-        (
-            "volume-publication",
-            "volume_publication.tests.c",
-            "native PnP volume interface publication and ownership contract",
-        ),
-        (
-            "volume-event",
-            "volume_event.tests.c",
-            "native mount event failure and temporary stream ownership contract",
-        ),
-        (
-            "volume-verify",
-            "volume_verify.tests.c",
-            "native verify delegation, exact status and isolated atomic flag acknowledgment",
-        ),
-        (
-            "tunnel-cache",
-            "tunnel_cache.tests.c",
-            "native tunnel lifetime, counted-name, opaque creation-time and miss contracts",
-        ),
-        (
-            "requestor-access",
-            "requestor_access.tests.c",
-            "native requestor-memory fault containment and status contract",
-        ),
-        (
-            "fast-io-transfer",
-            "fast_io_transfer.tests.c",
-            "native Fast I/O transfer admission contract",
-        ),
-        (
-            "fast-io-query",
-            "fast_io_query.tests.c",
-            "native Fast I/O query resource release before requestor publication",
-        ),
-        (
-            "fast-io-lock",
-            "fast_io_lock.tests.c",
-            "native Fast I/O lock oplock admission and resource ownership contract",
-        ),
-        (
-            "file-lock-completion",
-            "file_lock_completion.tests.c",
-            "native FsRtl file-lock completion delegation contract",
-        ),
-        (
-            "oplock-control",
-            "oplock_control.tests.c",
-            "native shared oplock byte-lock observation and exclusive open-count contract",
-        ),
-        (
-            "paging-file",
-            "paging_file.tests.c",
-            "native fixed paging map, allocation-free original IRP delegation, and kernel mapping ownership contract",
-        ),
-        (
-            "fs-filter-callbacks",
-            "fs_filter_callbacks.tests.c",
-            "native filesystem callback completion-context contract",
-        ),
-        (
-            "directory-notification",
-            "directory_notification.tests.c",
-            "native directory notification allocation exception contract",
-        ),
-        (
-            "notification-access",
-            "notification_access.tests.c",
-            "native requestor subject locking and traversal authorization contract",
-        ),
-    ] {
-        let directory = crate::process::create_task_directory(root, name)?;
-        let executable = directory.join("synchronization-tests.exe");
-        let operation = (|| {
-            let mut compiler = Command::new("clang.exe");
-            compiler
-                .args([
-                    "--target=x86_64-pc-windows-msvc",
-                    "-std=c11",
-                    "-fasync-exceptions",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-nostdlib",
-                    "-fuse-ld=lld",
-                    "-Xlinker",
-                    "/entry:main",
-                    "-Xlinker",
-                    "/subsystem:console",
-                ])
-                .arg(root.join("crates/ext4-driver/native").join(source))
-                // SDK imports exercise real SEH without CRT initialization.
-                .args(["-lkernel32", "-lntdllp"])
-                .arg("-o")
-                .arg(&executable);
-            run_checked(compiler, "native synchronization oracle compilation")?;
-            run_checked(Command::new(&executable), contract)
-        })();
-        let cleanup = crate::process::remove_task_directory(root, &directory, name);
-        crate::process::combine_verification_and_cleanup(operation, cleanup)?;
-    }
-    Ok(())
-}
+/// Repository directory holding native driver sources and their host-executable oracles.
+const NATIVE_DIRECTORY: &str = "crates/ext4-driver/native";
 
-/// Executes production Cc ownership, metadata progress and post-commit failure oracles.
+/// File-name suffix that marks a native source as a host-executable oracle.
+const NATIVE_ORACLE_SUFFIX: &str = ".tests.c";
+
+/// Contract established by each native oracle, keyed by its source below [`NATIVE_DIRECTORY`].
+const NATIVE_ORACLES: &[(&str, &str)] = &[
+    (
+        "cache_close.tests.c",
+        "native cache flush mapping retention and residency observation contract",
+    ),
+    (
+        "cache_initialization.tests.c",
+        "native pending size projection before Cache Manager entry and post-entry status",
+    ),
+    (
+        "cluster_control_capture.tests.c",
+        "native cluster-control WOW64 ABI and requestor handle-reference ownership contract",
+    ),
+    (
+        "configuration_persistence.tests.c",
+        "native configuration persistence failure contract",
+    ),
+    (
+        "device_object_flags.tests.c",
+        "native atomic device flag observation without lifecycle mutation",
+    ),
+    (
+        "directory_notification.tests.c",
+        "native directory notification allocation exception contract",
+    ),
+    (
+        "discovery_io.tests.c",
+        "native bounded discovery completion and cancellation ownership contract",
+    ),
+    (
+        "disk_accounting.tests.c",
+        "issued physical bytes and original-requestor direct I/O accounting",
+    ),
+    (
+        "fast_io_lock.tests.c",
+        "native Fast I/O lock oplock admission and resource ownership contract",
+    ),
+    (
+        "fast_io_query.tests.c",
+        "native Fast I/O query resource release before requestor publication",
+    ),
+    (
+        "fast_io_transfer.tests.c",
+        "native Fast I/O transfer admission contract",
+    ),
+    (
+        "file_lock_completion.tests.c",
+        "native FsRtl file-lock completion delegation contract",
+    ),
+    (
+        "fs_filter_callbacks.tests.c",
+        "native filesystem callback completion-context contract",
+    ),
+    (
+        "input_validation.tests.c",
+        "native EA and reparse validation delegation and failure propagation",
+    ),
+    (
+        "io_manager_input.tests.c",
+        "native captured-input bounds, descriptor validity, and SEH ownership contract",
+    ),
+    (
+        "notification_access.tests.c",
+        "native requestor subject locking and traversal authorization contract",
+    ),
+    (
+        "oplock_control.tests.c",
+        "native shared oplock byte-lock observation and exclusive open-count contract",
+    ),
+    (
+        "paging_file.tests.c",
+        "native fixed paging map, allocation-free original IRP delegation, and kernel mapping ownership contract",
+    ),
+    (
+        "requestor_access.tests.c",
+        "native requestor-memory fault containment and status contract",
+    ),
+    (
+        "requestor_subject.tests.c",
+        "native requestor token retention and cancellation contract",
+    ),
+    (
+        "stream_metadata.tests.c",
+        "native conditional header publication and pending Cc size projection contract",
+    ),
+    (
+        "tunnel_cache.tests.c",
+        "native tunnel lifetime, counted-name, opaque creation-time and miss contracts",
+    ),
+    (
+        "volume_event.tests.c",
+        "native mount event failure and temporary stream ownership contract",
+    ),
+    (
+        "volume_publication.tests.c",
+        "native PnP volume interface publication and ownership contract",
+    ),
+    (
+        "volume_verify.tests.c",
+        "native verify delegation, exact status and isolated atomic flag acknowledgment",
+    ),
+];
+
+/// Returns every declared native oracle after requiring the declarations to name exactly the
+/// oracle sources present in the repository, so a new oracle cannot be silently omitted.
+///
 /// # Errors
 ///
-/// Returns compiler, execution, or task-directory cleanup failures.
+/// Returns directory-read failures, a duplicate declaration, or the oracle sources that are
+/// undeclared or declared without a file.
+fn native_oracles(root: &Path) -> TaskResult<&'static [(&'static str, &'static str)]> {
+    let mut present = BTreeSet::new();
+    for entry in fs::read_dir(root.join(NATIVE_DIRECTORY))? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str()
+            && name.ends_with(NATIVE_ORACLE_SUFFIX)
+            && entry.file_type()?.is_file()
+        {
+            present.insert(name.to_owned());
+        }
+    }
+    let mut declared = BTreeSet::new();
+    for (source, _contract) in NATIVE_ORACLES {
+        if !declared.insert((*source).to_owned()) {
+            return Err(io::Error::other(format!("native oracle declared twice: {source}")).into());
+        }
+    }
+    if present != declared {
+        return Err(io::Error::other(format!(
+            "native oracle declarations differ from sources; undeclared={:?} missing={:?}",
+            present.difference(&declared).collect::<Vec<_>>(),
+            declared.difference(&present).collect::<Vec<_>>()
+        ))
+        .into());
+    }
+    Ok(NATIVE_ORACLES)
+}
+
+/// Compiles and executes every native oracle against SDK imports, without WDK or CRT
+/// initialization, so real SEH and the repository-owned native contracts run on the host.
+///
+/// # Errors
+///
+/// Returns declaration mismatches, compiler or execution failures, or mandatory task-directory
+/// cleanup failures.
 #[cfg(windows)]
-fn verify_cache_manager(root: &Path) -> TaskResult<()> {
-    for (name, source, contract) in [
-        (
-            "cache-close",
-            "cache_close.tests.c",
-            "native cache flush mapping retention and residency observation contract",
-        ),
-        (
-            "cache-initialization",
-            "cache_initialization.tests.c",
-            "native pending size projection before Cache Manager entry and post-entry status",
-        ),
-        (
-            "stream-metadata",
-            "stream_metadata.tests.c",
-            "native conditional header publication and pending Cc size projection contract",
-        ),
-    ] {
-        let directory = crate::process::create_task_directory(root, name)?;
-        let executable = directory.join("cache-tests.exe");
+fn verify_native_oracles(root: &Path) -> TaskResult<()> {
+    for (source, contract) in native_oracles(root)? {
+        let task = source
+            .strip_suffix(NATIVE_ORACLE_SUFFIX)
+            .ok_or_else(|| io::Error::other(format!("native oracle lacks its suffix: {source}")))?;
+        let directory = crate::process::create_task_directory(root, task)?;
+        let executable = directory.join("native-oracle.exe");
         let operation = (|| {
             let mut compiler = Command::new("clang.exe");
             compiler
@@ -367,15 +351,14 @@ fn verify_cache_manager(root: &Path) -> TaskResult<()> {
                     "-Xlinker",
                     "/subsystem:console",
                 ])
-                .arg(root.join("crates/ext4-driver/native").join(source))
-                // SDK imports keep the oracle free of CRT initialization while exercising real SEH.
+                .arg(root.join(NATIVE_DIRECTORY).join(source))
                 .args(["-lkernel32", "-lntdllp"])
                 .arg("-o")
                 .arg(&executable);
-            run_checked(compiler, "Cache Manager oracle compilation")?;
+            run_checked(compiler, &format!("{source} native oracle compilation"))?;
             run_checked(Command::new(&executable), contract)
         })();
-        let cleanup = crate::process::remove_task_directory(root, &directory, name);
+        let cleanup = crate::process::remove_task_directory(root, &directory, task);
         crate::process::combine_verification_and_cleanup(operation, cleanup)?;
     }
     Ok(())
@@ -681,9 +664,17 @@ fn parse_fuzz_targets(report: &str) -> TaskResult<Vec<String>> {
 )]
 mod tests {
     use super::{
-        TaskResult, fs, fuzz_limits, io, parse_fuzz_targets, prepare_fuzz_corpus,
+        TaskResult, fs, fuzz_limits, io, native_oracles, parse_fuzz_targets, prepare_fuzz_corpus,
         require_cargo_fuzz_version, require_fuzz_seed_length,
     };
+
+    /// Every native oracle source in the repository has exactly one declared contract.
+    /// # Errors
+    /// Returns repository read failures or the undeclared and missing oracle sources.
+    #[test]
+    fn native_oracles_are_declared() -> TaskResult<()> {
+        native_oracles(&crate::process::repository_root()?).map(|_oracles| ())
+    }
 
     #[test]
     fn elevated_test_gate_requires_observed_tests() {
