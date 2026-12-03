@@ -1,11 +1,13 @@
-/* Execute durable publication against a cache-map lifetime and paging-progress oracle.
- * A read-ahead owner can release MainResource only after the reactor services paging I/O.
- * Kernel Cc/MM behavior and actual IRP scheduling remain the live-test contract. */
+/* Execute header publication and Cc size projection against a cache-map lifetime oracle.
+ * Rust selects each transition; this oracle checks that the native commit is conditional on
+ * the observed publication identity and never waits for MainResource. Kernel Cc/MM behavior
+ * and actual IRP scheduling remain the live-test contract. */
 #define assert(condition) do { if (!(condition)) { __builtin_trap(); } } while (0)
 #define _IRQL_requires_max_(level)
 #define _Must_inspect_result_
 #define _In_
 #define _Out_
+#define PBOOLEAN BOOLEAN *
 #define NTAPI
 #define NULL ((void *)0)
 #define FALSE 0
@@ -87,20 +89,6 @@ static void ExReleaseFastMutex(FAST_MUTEX *mutex)
     assert(mutex == &stream.HeaderMutex && mutex->held == 1);
     mutex->held = 0;
 }
-static BOOLEAN wdk_sys_acquire_resource_exclusive(ERESOURCE *resource, BOOLEAN wait)
-{
-    /* Waiting with a read-ahead owner would stop the reactor that must unblock it. */
-    assert(resource == &stream.MainResource && wait == TRUE);
-    assert(stream.HeaderMutex.held == 0 && resource->readers == 0 && resource->writer == 0);
-    resource->writer = 1;
-    return TRUE;
-}
-static void wdk_sys_release_resource(ERESOURCE *resource)
-{
-    assert(resource == &stream.MainResource && resource->writer == 1);
-    assert(stream.HeaderMutex.held == 0);
-    resource->writer = 0;
-}
 static PFILE_OBJECT CcGetFileObjectFromSectionPtrsRef(SECTION_OBJECT_POINTERS *sections)
 {
     assert(sections == &stream.SectionObjects && sections->SharedCacheMap == &cache_file);
@@ -136,135 +124,100 @@ static void ObDereferenceObjectDeferDelete(PFILE_OBJECT file)
 
 #include "stream_metadata.h"
 
-static void publish_with(ULONG exclusion, ULONGLONG epoch, LONGLONG allocation, LONGLONG eof,
-    LONGLONG charge, NTSTATUS expected_cache_status)
+static void observe(BOOLEAN published, ULONGLONG epoch, LONGLONG allocation, LONGLONG eof,
+    LONGLONG charge)
+{
+    BOOLEAN observed_published = 99;
+    ULONGLONG observed_epoch = 99;
+    LONGLONG observed_allocation = -1, observed_eof = -1, observed_vdl = -1, observed_charge = -1;
+    assert(ext4win_stream_observe_publication(&stream.Header, &observed_published, &observed_epoch,
+        &observed_allocation, &observed_eof, &observed_vdl, &observed_charge) == STATUS_SUCCESS);
+    assert(observed_published == published && (!published || observed_epoch == epoch));
+    assert(observed_allocation == allocation && observed_eof == eof && observed_vdl == eof);
+    assert(observed_charge == charge && stream.HeaderMutex.held == 0);
+}
+
+static NTSTATUS commit(BOOLEAN observed_published, ULONGLONG observed_epoch, BOOLEAN resize,
+    ULONGLONG epoch, LONGLONG allocation, LONGLONG eof, LONGLONG charge)
 {
     const EXT4WIN_PUBLISHED_STREAM_METADATA metadata = { epoch, 2, epoch == 1 };
     const unsigned owner = stream.MainResource.writer;
-    NTSTATUS cache_status = 99;
-    assert(ext4win_stream_publish_metadata(&stream.Header, allocation, eof, eof,
-        charge, &metadata, exclusion, &cache_status) == STATUS_SUCCESS);
-    assert(cache_status == expected_cache_status);
-    assert(stream.MetadataValid && stream.PublishedMetadata.Epoch == epoch);
-    assert(stream.PublishedMetadata.NumberOfLinks == 2 && stream.AllocationCharge == charge);
-    assert(stream.PublishedMetadata.WritableData == (epoch == 1));
-    assert(stream.Header.AllocationSize.QuadPart == allocation);
-    assert(stream.Header.FileSize.QuadPart == eof && stream.Header.ValidDataLength.QuadPart == eof);
+    const unsigned readers = stream.MainResource.readers;
+    const NTSTATUS status = ext4win_stream_commit_publication(&stream.Header, observed_published,
+        observed_epoch, resize, allocation, eof, eof, charge, &metadata);
+    /* Publication never acquires MainResource: its owners may be awaiting the reactor. */
     assert(stream.HeaderMutex.held == 0 && stream.MainResource.writer == owner);
-    assert(cache_file.references == 0);
-}
-static void publish(ULONGLONG epoch, LONGLONG allocation, LONGLONG eof,
-    LONGLONG charge, NTSTATUS expected_cache_status)
-{
-    assert(stream.MainResource.writer == 0);
-    publish_with(EXT4WIN_SIZE_PROJECTION_REACTOR, epoch, allocation, eof, charge,
-        expected_cache_status);
+    assert(stream.MainResource.readers == readers && cache_file.references == 0);
+    return status;
 }
 
 int main(void)
 {
-    EXT4WIN_PUBLISHED_STREAM_METADATA metadata;
-    NTSTATUS cache_status;
     stream.Kind = 1;
     stream.Header.AllocationSize.QuadPart = 8192;
     stream.Header.FileSize.QuadPart = 8192;
     stream.Header.ValidDataLength.QuadPart = 8192;
     stream.SectionObjects.SharedCacheMap = &cache_file;
+    observe(FALSE, 0, 8192, 8192, 0);
 
-    /* Rename/link/timestamps and physical charge commit without a size gate while read-ahead
-     * awaits paging. Even an unavailable Cc projection has no work when dimensions agree. */
+    /* Rename/link/timestamps and physical charge commit while read-ahead awaits paging. */
     stream.MainResource.readers = 1;
-    cache_result = STATUS_UNSUCCESSFUL;
-    publish_with(EXT4WIN_SIZE_PROJECTION_UNCHANGED, 1, 8192, 8192, 4096, STATUS_SUCCESS);
-    publish_with(EXT4WIN_SIZE_PROJECTION_UNCHANGED, 2, 8192, 8192, 12288, STATUS_SUCCESS);
-    assert(reference_calls == 0 && cache_calls == 0 && stream.MainResource.readers == 1);
+    assert(commit(FALSE, 0, FALSE, 1, 16384, 4096, 4096) == STATUS_SUCCESS);
+    observe(TRUE, 1, 8192, 8192, 4096);
+    assert(stream.PublishedMetadata.NumberOfLinks == 2 && stream.PublishedMetadata.WritableData);
+    assert(commit(TRUE, 1, FALSE, 2, 8192, 8192, 12288) == STATUS_SUCCESS);
+    observe(TRUE, 2, 8192, 8192, 12288);
+    assert(!stream.CacheProjectionPending && reference_calls == 0 && cache_calls == 0);
 
-    /* A size change that no gate covers is refused before the header commits, without waiting
-     * for the main resource that the read-ahead owner retains. */
-    metadata.Epoch = 3;
-    metadata.NumberOfLinks = 1;
-    metadata.WritableData = FALSE;
-    cache_status = 99;
-    assert(ext4win_stream_publish_metadata(&stream.Header, 16384, 12288, 12288,
-        8192, &metadata, EXT4WIN_SIZE_PROJECTION_UNCHANGED, &cache_status) == STATUS_INVALID_PARAMETER);
-    assert(stream.PublishedMetadata.Epoch == 2 && stream.Header.FileSize.QuadPart == 8192);
-    assert(stream.Header.AllocationSize.QuadPart == 8192 && stream.AllocationCharge == 12288);
-    assert(stream.MainResource.readers == 1 && stream.MainResource.writer == 0);
-    assert(reference_calls == 0 && cache_calls == 0 && stream.HeaderMutex.held == 0);
-
-    /* Malformed input and stale epochs have no native commit or cache effect. */
-    metadata.Epoch = 2;
-    metadata.NumberOfLinks = 1;
-    metadata.WritableData = FALSE;
-    cache_status = 99;
-    assert(ext4win_stream_publish_metadata(&stream.Header, 16384, 16384, 16384,
-        8192, &metadata, EXT4WIN_SIZE_PROJECTION_REACTOR, &cache_status) == STATUS_INVALID_PARAMETER);
-    metadata.Epoch = 3;
-    assert(ext4win_stream_publish_metadata(&stream.Header, 4096, 8192, 8192,
-        4096, &metadata, EXT4WIN_SIZE_PROJECTION_REACTOR, &cache_status) == STATUS_INVALID_PARAMETER);
-    assert(ext4win_stream_publish_metadata(&stream.Header, 8192, 8192, 4096,
-        4096, &metadata, EXT4WIN_SIZE_PROJECTION_REACTOR, &cache_status) == STATUS_INVALID_PARAMETER);
-    assert(ext4win_stream_publish_metadata(&stream.Header, 16384, 16384, 16384,
-        8192, &metadata, 3, &cache_status) == STATUS_INVALID_PARAMETER);
-    assert(stream.PublishedMetadata.Epoch == 2 && stream.Header.FileSize.QuadPart == 8192);
-    assert(reference_calls == 0 && cache_calls == 0 && stream.HeaderMutex.held == 0);
-
-    /* Completing paging lets passive section preparation drain the read-ahead owner. */
+    /* A publication that did not observe the current identity commits nothing. */
+    assert(commit(FALSE, 0, FALSE, 3, 8192, 8192, 1) == STATUS_INVALID_PARAMETER);
+    assert(commit(TRUE, 1, TRUE, 3, 16384, 12288, 1) == STATUS_INVALID_PARAMETER);
+    observe(TRUE, 2, 8192, 8192, 12288);
+    assert(stream.PublishedMetadata.Epoch == 2 && !stream.CacheProjectionPending);
     stream.MainResource.readers = 0;
-    cache_result = STATUS_SUCCESS;
-    publish(3, 16384, 12288, 8192, STATUS_SUCCESS);
-    assert(cache_calls == 1 && cache_sizes.AllocationSize.QuadPart == 16384);
-    assert(cache_sizes.FileSize.QuadPart == 12288 && cache_sizes.ValidDataLength.QuadPart == 12288);
-    publish(4, 16384, 4096, 4096, STATUS_SUCCESS);
-    assert(cache_calls == 2 && cache_sizes.FileSize.QuadPart == 4096);
 
-    /* Returned and raised Cc failures preserve the native commit and release every reference. */
+    /* An exclusive owner commits a new size tuple and brings Cc to that committed tuple. */
+    stream.MainResource.writer = 1;
+    cache_result = STATUS_SUCCESS;
+    assert(commit(TRUE, 2, TRUE, 3, 16384, 12288, 8192) == STATUS_SUCCESS);
+    observe(TRUE, 3, 16384, 12288, 8192);
+    assert(stream.CacheProjectionPending && cache_calls == 0);
+    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_SUCCESS);
+    assert(!stream.CacheProjectionPending && cache_calls == 1 && cache_file.references == 0);
+    assert(cache_sizes.AllocationSize.QuadPart == 16384 && cache_sizes.FileSize.QuadPart == 12288);
+    assert(cache_sizes.ValidDataLength.QuadPart == 12288);
+    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_SUCCESS && cache_calls == 1);
+
+    /* Returned and raised Cc failures preserve the commit, release every reference and leave
+     * the projection pending for the next exclusive owner. */
+    assert(commit(TRUE, 3, TRUE, 4, 16384, 4096, 4096) == STATUS_SUCCESS);
     cache_result = STATUS_UNSUCCESSFUL;
-    publish(5, 16384, 8192, 8192, STATUS_UNSUCCESSFUL);
+    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_UNSUCCESSFUL);
+    assert(stream.CacheProjectionPending && cache_calls == 2 && cache_file.references == 0);
     cache_raises = TRUE;
-    publish(6, 16384, 12288, 8192, STATUS_UNSUCCESSFUL);
+    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_UNSUCCESSFUL);
+    assert(stream.CacheProjectionPending && cache_calls == 3 && cache_file.references == 0);
     cache_raises = FALSE;
     reference_missing = TRUE;
-    publish(7, 16384, 4096, 4096, STATUS_INTERNAL_ERROR);
+    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_INTERNAL_ERROR);
     reference_missing = FALSE;
     reference_raises = TRUE;
-    publish(8, 16384, 8192, 8192, STATUS_UNSUCCESSFUL);
+    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_UNSUCCESSFUL);
     reference_raises = FALSE;
-    assert(cache_calls == 4 && reference_calls == 6);
-
-    stream.SectionObjects.SharedCacheMap = NULL;
-    publish(9, 32768, 24576, 8192, STATUS_SUCCESS);
-    assert(cache_calls == 4 && reference_calls == 6);
-
-    /* A paging end-of-file requester owns MainResource and awaits this publication: waiting
-     * for main here would stop the reactor. The header commits; Cc is left to that owner. */
-    stream.SectionObjects.SharedCacheMap = &cache_file;
-    stream.MainResource.writer = 1;
-    publish_with(EXT4WIN_SIZE_PROJECTION_REQUESTER, 10, 65536, 40960, 8192, STATUS_SUCCESS);
-    assert(stream.CacheProjectionPending && cache_calls == 4 && reference_calls == 6);
-    publish_with(EXT4WIN_SIZE_PROJECTION_REQUESTER, 11, 65536, 40960, 12288, STATUS_SUCCESS);
-    assert(stream.CacheProjectionPending && cache_calls == 4);
-
-    /* The owner projects the latest header tuple; a failure stays pending for the next owner. */
-    cache_result = STATUS_UNSUCCESSFUL;
-    assert(ext4win_stream_project_cache_sizes(&stream) == STATUS_UNSUCCESSFUL);
-    assert(stream.CacheProjectionPending && cache_calls == 5 && cache_file.references == 0);
+    assert(stream.CacheProjectionPending && cache_calls == 3 && reference_calls == 5);
     cache_result = STATUS_SUCCESS;
-    assert(ext4win_stream_project_cache_sizes(&stream) == STATUS_SUCCESS);
-    assert(!stream.CacheProjectionPending && cache_calls == 6 && cache_file.references == 0);
-    assert(cache_sizes.AllocationSize.QuadPart == 65536 && cache_sizes.FileSize.QuadPart == 40960);
-    assert(ext4win_stream_project_cache_sizes(&stream) == STATUS_SUCCESS && cache_calls == 6);
+    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_SUCCESS);
+    assert(!stream.CacheProjectionPending && cache_sizes.FileSize.QuadPart == 4096);
 
     /* Without a cache map there is no Cc observer to bring forward. */
     stream.SectionObjects.SharedCacheMap = NULL;
-    publish_with(EXT4WIN_SIZE_PROJECTION_REQUESTER, 12, 81920, 73728, 12288, STATUS_SUCCESS);
-    assert(!stream.CacheProjectionPending && cache_calls == 6 && reference_calls == 8);
-    stream.MainResource.writer = 0;
+    assert(commit(TRUE, 4, TRUE, 5, 32768, 24576, 8192) == STATUS_SUCCESS);
+    assert(!stream.CacheProjectionPending);
+    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_SUCCESS);
+    assert(cache_calls == 4 && reference_calls == 6);
+    observe(TRUE, 5, 32768, 24576, 8192);
 
-    /* A sealed reactor projection supersedes a still-pending requester projection. */
-    stream.SectionObjects.SharedCacheMap = &cache_file;
-    stream.CacheProjectionPending = TRUE;
-    publish(13, 81920, 65536, 12288, STATUS_SUCCESS);
-    assert(!stream.CacheProjectionPending && cache_calls == 7);
+    assert(ext4win_stream_cc_project_sizes(NULL) == STATUS_INVALID_PARAMETER);
+    stream.MainResource.writer = 0;
     return 0;
 }

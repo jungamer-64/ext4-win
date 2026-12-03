@@ -217,15 +217,54 @@ pub(crate) enum SizeProjection {
     Unchanged,
 }
 
-impl SizeProjection {
-    /// Native selector consumed by the metadata publication boundary.
-    #[cfg(not(test))]
-    const fn native_tag(self) -> u32 {
-        match self {
-            Self::Reactor => 0,
-            Self::Requester => 1,
-            Self::Unchanged => 2,
+/// Header publication currently carried by a node stream.
+#[derive(Clone, Copy, Debug)]
+struct PublishedProjection {
+    /// Committed epoch, absent until the first publication of a staged node.
+    epoch: Option<u64>,
+    /// Header sizes and allocation charge committed with that epoch.
+    sizes: StreamSizes,
+}
+
+/// Native header transition selected for one accepted publication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HeaderCommit {
+    /// Cache dimensions are unchanged; no thread brings Cc to new sizes.
+    Metadata,
+    /// New sizes commit under the reactor's own exclusive MainResource, which then projects them.
+    ResizeByReactor,
+    /// New sizes commit without MainResource; the requester retaining it projects them.
+    ResizeByRequester,
+}
+
+impl HeaderCommit {
+    /// Selects the header transition for a publication of `target` at `epoch`.
+    /// # Errors
+    /// Returns an invariant violation for a non-monotonic epoch or for a change of native cache
+    /// dimensions that no gate covers.
+    fn select(
+        current: PublishedProjection,
+        epoch: u64,
+        target: StreamSizes,
+        projection: SizeProjection,
+    ) -> DriverResult<Self> {
+        if current.epoch.is_some_and(|current| epoch <= current) {
+            return Err(DriverError::InternalInvariantViolation);
         }
+        if current.sizes.same_cache_dimensions(target) {
+            return Ok(Self::Metadata);
+        }
+        match projection {
+            SizeProjection::Reactor => Ok(Self::ResizeByReactor),
+            SizeProjection::Requester => Ok(Self::ResizeByRequester),
+            SizeProjection::Unchanged => Err(DriverError::InternalInvariantViolation),
+        }
+    }
+
+    /// Whether this transition commits a new size tuple.
+    #[cfg(not(test))]
+    const fn resizes(self) -> bool {
+        !matches!(self, Self::Metadata)
     }
 }
 
@@ -272,7 +311,8 @@ impl RequesterSectionExclusion {
 pub(crate) enum StreamMetadataPublication {
     /// Native header and any present Cache Manager map accepted the projection.
     Complete,
-    /// Native header committed, but Cache Manager failed or raised after that commit point.
+    /// Native header committed, but Cache Manager failed or raised after that commit point. The
+    /// projection remains pending for the next exclusive owner of the main resource.
     #[cfg_attr(
         test,
         expect(
@@ -1110,11 +1150,14 @@ impl NodeStream {
     /// is therefore returned as [`StreamMetadataPublication::CacheProjectionFailed`], not `Err`.
     /// Callers may invoke this only after ext4 durability and visibility publication for `epoch`.
     /// `projection` must come from the gate that covers a size change of this stream, or be
-    /// [`SizeProjection::Unchanged`] when no gate covers it.
+    /// [`SizeProjection::Unchanged`] when no gate covers it. The volume reactor serializes
+    /// publications; the native commit applies only while the header still carries the observed
+    /// publication, so a concurrent publisher cannot interleave with this selection.
     /// # Errors
     ///
     /// Returns an invariant error only when no native header commit occurred, such as a malformed
-    /// stream, a non-monotonic epoch or an uncovered change of the native cache dimensions.
+    /// stream, a non-monotonic epoch, an uncovered change of the native cache dimensions or a
+    /// concurrent publication.
     #[cfg_attr(
         not(test),
         expect(
@@ -1130,24 +1173,49 @@ impl NodeStream {
         projection: SizeProjection,
     ) -> DriverResult<StreamMetadataPublication> {
         let metadata = StreamMetadata::from_snapshot(snapshot, epoch);
+        let current = self.published_projection()?;
+        let commit = HeaderCommit::select(current, metadata.epoch, sizes, projection)?;
         #[cfg(not(test))]
         {
-            let mut cache_status = STATUS_SUCCESS;
-            let publication_status = unsafe {
-                // SAFETY: `self` owns the live node header; native code borrows the complete fixed
-                // projection and writes one status describing only the post-commit Cc outcome.
-                ext4win_stream_publish_metadata(
+            // Header-only and requester-projected publications never wait for MainResource:
+            // read-ahead or the paging end-of-file requester may retain it while awaiting this
+            // reactor. A reactor projection is covered by a sealed section permit instead.
+            let main = if commit == HeaderCommit::ResizeByReactor {
+                Some(
+                    unsafe {
+                        // SAFETY: The sealed permit excludes every other owner that could be
+                        // waiting for this reactor; this stream retains the resource storage.
+                        self.main_resource()?.acquire_exclusive()
+                    }
+                    .map_err(|_| DriverError::InternalInvariantViolation)?,
+                )
+            } else {
+                None
+            };
+            let status = unsafe {
+                // SAFETY: `self` owns the live node header; native code borrows the complete
+                // fixed projection and commits only while the observed identity is current.
+                ext4win_stream_commit_publication(
                     self.header.as_ptr(),
+                    u8::from(current.epoch.is_some()),
+                    current.epoch.unwrap_or(0),
+                    u8::from(commit.resizes()),
                     sizes.allocation_size,
                     sizes.file_size,
                     sizes.valid_data_length,
                     sizes.allocation_charge,
                     core::ptr::from_ref(&metadata),
-                    projection.native_tag(),
-                    core::ptr::addr_of_mut!(cache_status),
                 )
             };
-            native_status(publication_status)?;
+            native_status(status)?;
+            let Some(main) = main else {
+                return Ok(StreamMetadataPublication::Complete);
+            };
+            let cache_status = unsafe {
+                // SAFETY: This thread owns MainResource exclusively; the stream retains the header.
+                ext4win_stream_cc_project_sizes(self.header.as_ptr())
+            };
+            drop(main);
             if cache_status >= STATUS_SUCCESS {
                 Ok(StreamMetadataPublication::Complete)
             } else {
@@ -1159,28 +1227,64 @@ impl NodeStream {
         #[cfg(test)]
         {
             // Host streams have no Cache Manager observer for either projection owner.
-            let mut current_metadata = self
-                .metadata
-                .lock()
-                .map_err(|_| DriverError::InternalInvariantViolation)?;
-            if current_metadata
-                .as_ref()
-                .is_some_and(|current| metadata.epoch <= current.epoch)
-            {
-                return Err(DriverError::InternalInvariantViolation);
-            }
-            let mut current_sizes = self
+            let _commit = commit;
+            *self
                 .sizes
                 .lock()
-                .map_err(|_| DriverError::InternalInvariantViolation)?;
-            if projection == SizeProjection::Unchanged
-                && !current_sizes.same_cache_dimensions(sizes)
-            {
-                return Err(DriverError::InternalInvariantViolation);
-            }
-            *current_sizes = sizes;
-            *current_metadata = Some(metadata);
+                .map_err(|_| DriverError::InternalInvariantViolation)? = sizes;
+            *self
+                .metadata
+                .lock()
+                .map_err(|_| DriverError::InternalInvariantViolation)? = Some(metadata);
             Ok(StreamMetadataPublication::Complete)
+        }
+    }
+
+    /// Observes the committed publication identity together with its header sizes.
+    /// # Errors
+    /// Returns an invariant violation when this is not a live node stream.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the publication identity and sizes are copied from the native header under its mutex"
+        )
+    )]
+    fn published_projection(&self) -> DriverResult<PublishedProjection> {
+        #[cfg(not(test))]
+        {
+            let mut published = 0;
+            let mut epoch = 0;
+            let mut sizes = StreamSizes::EMPTY;
+            let status = unsafe {
+                // SAFETY: `self` owns the live node header and native code writes every output.
+                ext4win_stream_observe_publication(
+                    self.header.as_ptr(),
+                    &mut published,
+                    &mut epoch,
+                    core::ptr::addr_of_mut!(sizes.allocation_size),
+                    core::ptr::addr_of_mut!(sizes.file_size),
+                    core::ptr::addr_of_mut!(sizes.valid_data_length),
+                    core::ptr::addr_of_mut!(sizes.allocation_charge),
+                )
+            };
+            native_status(status)?;
+            Ok(PublishedProjection {
+                epoch: (published != 0).then_some(epoch),
+                sizes,
+            })
+        }
+        #[cfg(test)]
+        {
+            let epoch = self
+                .metadata
+                .lock()
+                .map_err(|_| DriverError::InternalInvariantViolation)?
+                .map(|metadata| metadata.epoch);
+            Ok(PublishedProjection {
+                epoch,
+                sizes: self.sizes()?,
+            })
         }
     }
 
@@ -2399,16 +2503,27 @@ unsafe extern "system" {
     /// Observes the committed archive attribute under the native header mutex.
     fn ext4win_stream_archive_is_set(header: *mut c_void) -> u8;
 
-    fn ext4win_stream_publish_metadata(
-        stream_header: wdk_sys::PVOID,
+    fn ext4win_stream_observe_publication(
+        stream_header: *mut c_void,
+        published: *mut u8,
+        epoch: *mut u64,
+        allocation_size: *mut i64,
+        file_size: *mut i64,
+        valid_data_length: *mut i64,
+        allocation_charge: *mut i64,
+    ) -> NTSTATUS;
+    fn ext4win_stream_commit_publication(
+        stream_header: *mut c_void,
+        observed_published: u8,
+        observed_epoch: u64,
+        resize: u8,
         allocation_size: i64,
         file_size: i64,
         valid_data_length: i64,
         allocation_charge: i64,
         metadata: *const StreamMetadata,
-        size_projection: u32,
-        cache_status_out: *mut NTSTATUS,
     ) -> NTSTATUS;
+    fn ext4win_stream_cc_project_sizes(stream_header: *mut c_void) -> NTSTATUS;
 
     fn ext4win_stream_set_namespace_query_fallback(
         stream_header: wdk_sys::PVOID,
@@ -2596,7 +2711,8 @@ mod tests {
     use ext4_core::{ClusterSize, FileAllocationSize, FileSize};
 
     use super::{
-        NodeStream, OperationalTrace, Ordering, StreamMetadata, StreamSizes, VolumeStream,
+        NodeStream, OperationalTrace, Ordering, SizeProjection, StreamMetadata, StreamSizes,
+        VolumeStream,
     };
     use crate::kernel::status::{DriverError, DriverResult};
 
@@ -2885,6 +3001,66 @@ mod tests {
         assert!(baseline.same_cache_dimensions(charge_only));
         assert!(baseline.same_cache_dimensions(larger_charge));
         assert!(!baseline.same_cache_dimensions(larger_section));
+        Ok(())
+    }
+
+    #[test]
+    fn header_commit_requires_monotonic_epochs_and_a_covering_projection() -> DriverResult<()> {
+        use super::{HeaderCommit, PublishedProjection};
+        let cluster = ClusterSize::new(4_096)?;
+        let baseline = StreamSizes::try_from_ext4(
+            FileSize::from_bytes(4_096),
+            FileAllocationSize::from_bytes(4_096),
+            cluster,
+        )?;
+        let charge_only = StreamSizes::try_from_ext4(
+            FileSize::from_bytes(4_096),
+            FileAllocationSize::from_bytes(8_192),
+            cluster,
+        )?;
+        let grown = StreamSizes::try_from_ext4(
+            FileSize::from_bytes(8_192),
+            FileAllocationSize::from_bytes(8_192),
+            cluster,
+        )?;
+        let staged = PublishedProjection {
+            epoch: None,
+            sizes: baseline,
+        };
+        let published = PublishedProjection {
+            epoch: Some(4),
+            sizes: baseline,
+        };
+        let stale = Err(DriverError::InternalInvariantViolation);
+
+        assert_eq!(
+            HeaderCommit::select(staged, 0, baseline, SizeProjection::Unchanged),
+            Ok(HeaderCommit::Metadata)
+        );
+        assert_eq!(
+            HeaderCommit::select(published, 4, baseline, SizeProjection::Reactor),
+            stale
+        );
+        assert_eq!(
+            HeaderCommit::select(published, 3, grown, SizeProjection::Reactor),
+            stale
+        );
+        assert_eq!(
+            HeaderCommit::select(published, 5, charge_only, SizeProjection::Unchanged),
+            Ok(HeaderCommit::Metadata)
+        );
+        assert_eq!(
+            HeaderCommit::select(published, 5, grown, SizeProjection::Unchanged),
+            stale
+        );
+        assert_eq!(
+            HeaderCommit::select(published, 5, grown, SizeProjection::Reactor),
+            Ok(HeaderCommit::ResizeByReactor)
+        );
+        assert_eq!(
+            HeaderCommit::select(published, 5, grown, SizeProjection::Requester),
+            Ok(HeaderCommit::ResizeByRequester)
+        );
         Ok(())
     }
 

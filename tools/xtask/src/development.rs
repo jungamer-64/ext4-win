@@ -356,7 +356,7 @@ fn verify_cache_manager(root: &Path) -> TaskResult<()> {
         (
             "stream-metadata",
             "stream_metadata.tests.c",
-            "native metadata publication progress contract",
+            "native conditional header publication and pending Cc size projection contract",
         ),
     ] {
         let directory = crate::process::create_task_directory(root, name)?;

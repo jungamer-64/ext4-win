@@ -411,11 +411,7 @@ ext4win_stream_create(
         return STATUS_INVALID_PARAMETER;
     }
     metadata_valid = metadata != NULL;
-    if ((trace_registration_handle == (REGHANDLE)0) ||
-        (allocation_size < 0) || (file_size < 0) ||
-        (allocation_charge < 0) ||
-        (valid_data_length != file_size) ||
-        (file_size > allocation_size)) {
+    if (trace_registration_handle == (REGHANDLE)0) {
         return STATUS_INVALID_PARAMETER;
     }
 

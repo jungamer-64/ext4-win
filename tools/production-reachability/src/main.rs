@@ -166,7 +166,7 @@ const REQUIRED_LINKED_SYMBOLS: &[(&str, &str)] = &[
     ("native stream size observation", "ext4win_stream_get_sizes"),
     (
         "native stream metadata publication",
-        "ext4win_stream_publish_metadata",
+        "ext4win_stream_commit_publication",
     ),
     (
         "native namespace metadata query fallback gate",
@@ -2829,7 +2829,7 @@ mod tests {
              ext4win_stream_decode_owner\n\
              ext4win_stream_section_objects\n\
              ext4win_stream_get_sizes\n\
-             ext4win_stream_publish_metadata\n\
+             ext4win_stream_commit_publication\n\
              ext4win_stream_set_namespace_query_fallback\n\
              ext4win_stream_destroy\n\
              ext4win_paging_begin\n\
