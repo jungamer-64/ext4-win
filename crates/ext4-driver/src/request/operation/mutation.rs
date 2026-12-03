@@ -628,6 +628,12 @@ enum MutationOperationState {
         /// Sole terminal request authority while a passive worker owns stream preparation.
         owned: OwnedIrp,
     },
+    /// A namespace change waits for a releasing handle to remove its share claim, retaining
+    /// every oplock exclusion it established, and then resolves against a fresh epoch.
+    AwaitingHandleRelease {
+        /// Unique top-level completion authority.
+        owned: OwnedIrp,
+    },
     /// Read-only resolution against one immutable epoch.
     Resolving {
         /// Unique top-level completion authority.
@@ -1437,6 +1443,26 @@ impl MutationRequestOperation {
         MutationStep::Transition(transition)
     }
 
+    /// Repeats namespace resolution once the awaited handle release has been observed.
+    fn advance_handle_release(
+        mut self: Box<Self>,
+        permit: crate::irp::reactor::BarrierPermit,
+        access: &mut MountedVolumeAccess<'_>,
+    ) -> MutationStep {
+        let state = core::mem::replace(&mut self.state, MutationOperationState::Terminal);
+        match state {
+            MutationOperationState::AwaitingHandleRelease { owned }
+                if permit.into_identity() == crate::irp::reactor::HANDLE_RELEASE_BARRIER =>
+            {
+                self.restart_resolution(owned, None, None, access)
+            }
+            _ => {
+                crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
+                    .bugcheck()
+            }
+        }
+    }
+
     /// Integrates one event, returning resolution work only after this phase's temporaries die.
     ///
     /// The independent frame is required by the bounded kernel stack. Commit and checkpoint
@@ -1448,9 +1474,8 @@ impl MutationRequestOperation {
         access: &mut MountedVolumeAccess<'_>,
     ) -> MutationStep {
         let event = match event {
-            CompletionEvent::BarrierReleased(_) => {
-                crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
-                    .bugcheck()
+            CompletionEvent::BarrierReleased(permit) => {
+                return self.advance_handle_release(permit, access);
             }
             CompletionEvent::Core(event) => event,
             CompletionEvent::PassiveCompleted(completion) => {
@@ -1549,6 +1574,7 @@ impl MutationRequestOperation {
                     .bugcheck()
             }
             MutationOperationState::PreparingSizeChange { owned, .. }
+            | MutationOperationState::AwaitingHandleRelease { owned }
             | MutationOperationState::VerifyingCreateAdmission { owned, .. }
             | MutationOperationState::PreparingDeletion { owned, .. }
             | MutationOperationState::PreparingWriteOpen { owned }
@@ -1816,6 +1842,7 @@ impl MountedVolumeOperation for MutationRequestOperation {
                 | MutationOperationState::PreparingWriteOpen { .. }
                 | MutationOperationState::PreparingRelocation { .. }
                 | MutationOperationState::PreparingVerity { .. }
+                | MutationOperationState::AwaitingHandleRelease { .. }
                 | MutationOperationState::CacheWriting { .. }
                 | MutationOperationState::CachePurging { .. }
                 | MutationOperationState::MetadataFlushing { .. }

@@ -258,6 +258,11 @@ pub(crate) enum WaitCondition {
     MmpRelease,
     /// A checkpointed current epoch and no existing discard owner can admit a bounded batch.
     TrimAvailable,
+    /// A namespace change waits for a releasing handle to remove its share claim.
+    HandleRelease {
+        /// Release generation observed while the handle was still counted.
+        observed: crate::state::HandleReleaseGeneration,
+    },
     /// Per-handle terminal or durability barrier.
     Barrier {
         /// Typed barrier identity expected by the suspended operation.

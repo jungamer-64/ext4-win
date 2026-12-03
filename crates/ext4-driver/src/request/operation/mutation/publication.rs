@@ -218,6 +218,7 @@ impl PreparedPublication for MutationRequestOperation {
             | MutationOperationState::PreparingWriteOpen { .. }
             | MutationOperationState::PreparingRelocation { .. }
             | MutationOperationState::PreparingVerity { .. }
+            | MutationOperationState::AwaitingHandleRelease { .. }
             | MutationOperationState::Resolving { .. }
             | MutationOperationState::AwaitingIntent { .. }
             | MutationOperationState::AwaitingCommit { .. }
@@ -446,6 +447,7 @@ impl PreparedPublication for MutationRequestOperation {
             | MutationOperationState::PreparingWriteOpen { .. }
             | MutationOperationState::PreparingRelocation { .. }
             | MutationOperationState::PreparingVerity { .. }
+            | MutationOperationState::AwaitingHandleRelease { .. }
             | MutationOperationState::Resolving { .. }
             | MutationOperationState::AwaitingIntent { .. }
             | MutationOperationState::AwaitingCommit { .. }

@@ -2,6 +2,48 @@
 
 use super::*;
 
+/// Whether a handle's cleanup has passed its handle barrier and owes its share removal.
+///
+/// Cleanup releases the handle's FsRtl oplock state before its share claim. An oplock waiter can
+/// therefore resume while the claim is still counted; it must wait for this release instead of
+/// treating the handle as one that remains open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HandleRelease {
+    /// No cleanup has begun releasing this handle.
+    Retained,
+    /// Cleanup irrevocably owns this handle's share removal.
+    Releasing,
+}
+
+/// Volume-wide count of completed releasing-handle share removals.
+///
+/// Only inequality is meaningful: a decision deferred at one value is repeated once any releasing
+/// handle on the volume has removed its share claim.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HandleReleaseGeneration(u64);
+
+impl HandleReleaseGeneration {
+    /// Generation of a ledger before any releasing handle has completed.
+    pub(super) const INITIAL: Self = Self(0);
+
+    /// Records one completed releasing-handle share removal.
+    pub(super) const fn advanced(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
+
+/// Admitted handles on one inode, as seen by a namespace change that would orphan or move it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NodeHandleOccupancy {
+    /// No admitted handle remains.
+    Vacant,
+    /// At least one handle's cleanup is releasing it; the decision is repeated after the
+    /// generation advances past the observed value.
+    Releasing(HandleReleaseGeneration),
+    /// Every remaining handle is open.
+    Open,
+}
+
 /// Serially owned accounting from successful create admission through cleanup.
 ///
 /// The native record excludes metadata-only opens. `active_handles` includes every admitted
@@ -12,6 +54,8 @@ pub(super) struct FileObjectShares {
     native: SHARE_ACCESS,
     /// Admitted FILE_OBJECTs that have not consumed cleanup or canceled-create rollback.
     active_handles: u32,
+    /// Subset of `active_handles` whose cleanup owns the pending share removal.
+    releasing_handles: u32,
 }
 
 impl FileObjectShares {
@@ -28,6 +72,7 @@ impl FileObjectShares {
                 SharedDelete: 0,
             },
             active_handles: 0,
+            releasing_handles: 0,
         }
     }
 
@@ -103,26 +148,61 @@ impl FileObjectShares {
             .ok_or(DriverError::InsufficientResources)
     }
 
+    /// Records that one admitted handle's cleanup now owns its share removal.
+    pub(super) fn begin_release(&mut self) {
+        self.releasing_handles = self
+            .releasing_handles
+            .checked_add(1)
+            .filter(|releasing| *releasing <= self.active_handles)
+            .unwrap_or_else(|| {
+                KernelWideInconsistency::file_object_lifecycle_corruption().bugcheck()
+            });
+    }
+
     /// Consumes the unique cleanup/rollback obligation for one successfully admitted FILE_OBJECT.
     #[expect(
         unsafe_code,
         reason = "the handle lifecycle grants one serialized native share removal"
     )]
-    pub(super) fn cleanup(&mut self, file_object: KernelFileObject) {
-        let remaining = self.active_handles.checked_sub(1).unwrap_or_else(|| {
-            KernelWideInconsistency::file_object_lifecycle_corruption().bugcheck()
-        });
+    pub(super) fn cleanup(&mut self, file_object: KernelFileObject, release: HandleRelease) {
+        let (active, releasing) = self.counts_after_cleanup(release);
         unsafe {
             // SAFETY: Successful admission established this exact FILE_OBJECT's native claim.
             // Its lifecycle transfers cleanup once, including metadata-only native no-op claims.
             ffi::IoRemoveShareAccess(file_object.as_ptr(), core::ptr::addr_of_mut!(self.native));
         }
-        self.active_handles = remaining;
+        self.active_handles = active;
+        self.releasing_handles = releasing;
+    }
+
+    /// Computes both counts after one handle of the given release state is removed.
+    fn counts_after_cleanup(&self, release: HandleRelease) -> (u32, u32) {
+        let active = self.active_handles.checked_sub(1);
+        let releasing = match release {
+            HandleRelease::Retained => Some(self.releasing_handles),
+            HandleRelease::Releasing => self.releasing_handles.checked_sub(1),
+        };
+        match (active, releasing) {
+            (Some(active), Some(releasing)) if releasing <= active => (active, releasing),
+            _ => KernelWideInconsistency::file_object_lifecycle_corruption().bugcheck(),
+        }
     }
 
     /// Counts all admitted, uncleaned FILE_OBJECTs, including metadata-only opens.
     pub(super) const fn active_handle_count(&self) -> u32 {
         self.active_handles
+    }
+
+    /// Classifies the admitted handles for a namespace change that would orphan or move them,
+    /// against the ledger's current release generation.
+    pub(super) const fn occupancy(&self, releases: HandleReleaseGeneration) -> NodeHandleOccupancy {
+        if self.active_handles == 0 {
+            NodeHandleOccupancy::Vacant
+        } else if self.releasing_handles != 0 {
+            NodeHandleOccupancy::Releasing(releases)
+        } else {
+            NodeHandleOccupancy::Open
+        }
     }
 }
 
@@ -222,6 +302,71 @@ mod tests {
         Ok(())
     }
 
+    /// Cleanup's release mark is what a namespace waiter observes on the inode until the share
+    /// removal advances the volume's release generation.
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "the fixture exclusively owns unpublished stream share state"
+    )]
+    fn ledger_reports_releasing_handles_against_the_current_generation() -> DriverResult<()> {
+        let volume_stream = VolumeStream::try_new_volume(
+            StreamSizes::EMPTY,
+            OperationalTrace::host_test(),
+            crate::kernel::io_reliability::IoReliabilityOwner::try_new()?.observe()?,
+        )?;
+        let mut ledger = FileControlBlockLedger::try_new()?;
+        let node = NodeId::Directory(DirectoryNodeId::ROOT);
+        assert_eq!(
+            ledger.node_handle_occupancy(node),
+            NodeHandleOccupancy::Vacant
+        );
+        let fcb = ledger.staged_file_control_block(
+            NonNull::dangling(),
+            &volume_stream,
+            StagedNodeStreamMetadata {
+                node,
+                sizes: StreamSizes::EMPTY,
+            },
+            OperationalTrace::host_test(),
+        )?;
+        let pointer = NonNull::from(fcb.as_ref().get_ref());
+        unsafe {
+            // SAFETY: No request or ledger entry observes this exclusively owned fixture yet.
+            (*fcb.open_state.get()).shares.active_handles = 2;
+        }
+        ledger
+            .tables_mut()
+            .table
+            .try_push_owned(fcb)
+            .map_err(|failure| failure.into_parts().0)?;
+        assert_eq!(
+            ledger.node_handle_occupancy(node),
+            NodeHandleOccupancy::Open
+        );
+        ledger.begin_handle_release(pointer);
+        let releases = ledger.handle_release_generation();
+        assert_eq!(releases, HandleReleaseGeneration::INITIAL);
+        assert_eq!(
+            ledger.node_handle_occupancy(node),
+            NodeHandleOccupancy::Releasing(releases)
+        );
+        let retained_fcb = unsafe {
+            // SAFETY: The ledger retains this live FCB at its original address.
+            pointer.as_ref()
+        };
+        unsafe {
+            // SAFETY: This single-threaded fixture exclusively owns share state while emulating
+            // both handles' cleanup, which the host cannot perform through the I/O Manager.
+            let shares = &mut (*retained_fcb.open_state.get()).shares;
+            shares.active_handles = 0;
+            shares.releasing_handles = 0;
+        }
+        ledger.close(pointer);
+        assert!(ledger.is_empty());
+        Ok(())
+    }
+
     #[test]
     #[expect(
         unsafe_code,
@@ -298,17 +443,30 @@ mod tests {
         assert_eq!(state.shares.native.SharedWrite, 0);
         assert_eq!(state.shares.native.SharedDelete, 0);
     }
+    /// A releasing handle defers the namespace decision until its share claim is removed; only a
+    /// handle whose cleanup has not begun denies it.
     #[test]
-    fn namespace_replacement_requires_no_active_handles() {
-        let mut state = FileControlBlockOpenState::new();
-        assert_eq!(state.ensure_namespace_replaceable(), Ok(()));
-        state.shares.active_handles = 2;
-        assert_eq!(state.shares.native.OpenCount, 0);
+    fn releasing_handles_defer_namespace_decisions_until_share_removal() {
+        let releases = HandleReleaseGeneration::INITIAL;
+        let mut shares = FileObjectShares::new();
+        assert_eq!(shares.occupancy(releases), NodeHandleOccupancy::Vacant);
+        shares.active_handles = 2;
+        assert_eq!(shares.occupancy(releases), NodeHandleOccupancy::Open);
+        shares.begin_release();
         assert_eq!(
-            state.ensure_namespace_replaceable(),
-            Err(DriverError::AccessDenied)
+            shares.occupancy(releases),
+            NodeHandleOccupancy::Releasing(releases)
         );
-        state.shares.active_handles = 0;
-        assert_eq!(state.ensure_namespace_replaceable(), Ok(()));
+        let (active, releasing) = shares.counts_after_cleanup(HandleRelease::Releasing);
+        assert_eq!((active, releasing), (1, 0));
+        (shares.active_handles, shares.releasing_handles) = (active, releasing);
+        assert_eq!(shares.occupancy(releases), NodeHandleOccupancy::Open);
+        shares.begin_release();
+        assert_eq!(
+            shares.counts_after_cleanup(HandleRelease::Releasing),
+            (0, 0)
+        );
+        shares.releasing_handles = 0;
+        assert_eq!(shares.counts_after_cleanup(HandleRelease::Retained), (0, 0));
     }
 }

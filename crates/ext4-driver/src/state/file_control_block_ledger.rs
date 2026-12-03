@@ -39,6 +39,8 @@ pub(super) struct LedgerTables {
     pub(super) table: FcbRegistry,
     /// Node-keyed mutation reservations that remain authoritative without a resident FCB.
     oplock_mutations: DriverVec<OplockMutationEntry>,
+    /// Advanced by each share removal of a handle that cleanup was already releasing.
+    handle_releases: HandleReleaseGeneration,
 }
 
 /// One node-keyed oplock mutation reservation entry owned by the ledger resource.
@@ -829,6 +831,7 @@ impl FileControlBlockLedger {
             lock: FileControlBlockLedgerLock::try_new(LedgerTables {
                 table: FcbRegistry::new(),
                 oplock_mutations: DriverVec::new(),
+                handle_releases: HandleReleaseGeneration::INITIAL,
             })?,
         })
     }
@@ -1075,19 +1078,30 @@ impl FileControlBlockLedger {
         )
     }
 
+    /// Records that cleanup now owns one handle's share removal.
+    pub(super) fn begin_handle_release(&self, fcb: NonNull<FileControlBlock>) {
+        let mut tables = self.lock.acquire();
+        tables.table.open_state_mut(fcb).shares.begin_release();
+    }
+
     /// Releases a share claim and selects ready link deletions while retaining the FCB.
     pub(super) fn release_share_access(
         &self,
         fcb: NonNull<FileControlBlock>,
         file_object: KernelFileObject,
         location: &OpenedLocationLease,
+        release: HandleRelease,
     ) -> FileCleanupDisposition {
-        let mut tables = self.lock.acquire();
-        let table = &mut tables.table;
-        let state = table.open_state_mut(fcb);
-        state.remove_share_access(file_object);
+        let mut guard = self.lock.acquire();
+        let tables = &mut *guard;
+        let state = tables.table.open_state_mut(fcb);
+        state.remove_share_access(file_object, release);
         location.cleanup();
-        state.locations.claim_deletion()
+        let disposition = state.locations.claim_deletion();
+        if release == HandleRelease::Releasing {
+            tables.handle_releases = tables.handle_releases.advanced();
+        }
+        disposition
     }
 
     /// Mutates link authority under ledger exclusion and updates only the native query gate.
@@ -1195,7 +1209,9 @@ impl FileControlBlockLedger {
         let removed = {
             let mut tables = self.lock.acquire();
             let table = &mut tables.table;
-            table.open_state_mut(fcb).remove_share_access(file_object);
+            table
+                .open_state_mut(fcb)
+                .remove_share_access(file_object, HandleRelease::Retained);
             release_file_object_lease_in_table(table, fcb, native_resident)
         };
         drop(removed);
@@ -1889,17 +1905,21 @@ impl FileControlBlockLedger {
         Ok(links)
     }
 
-    /// Requires a currently open inode to permit ordinary namespace replacement.
-    /// # Errors
-    ///
-    /// Returns access-denied while active inode handles reject replacement.
-    pub(super) fn ensure_node_replaceable(&self, node: NodeId) -> DriverResult<()> {
+    /// Classifies the admitted handles of an inode that a namespace change would orphan or move.
+    pub(super) fn node_handle_occupancy(&self, node: NodeId) -> NodeHandleOccupancy {
         let tables = self.lock.acquire();
         let table = &tables.table;
-        let Some(fcb) = find_file_control_block_in_table(table, node) else {
-            return Ok(());
-        };
-        table.open_state(fcb).ensure_namespace_replaceable()
+        find_file_control_block_in_table(table, node).map_or(NodeHandleOccupancy::Vacant, |fcb| {
+            table
+                .open_state(fcb)
+                .shares
+                .occupancy(tables.handle_releases)
+        })
+    }
+
+    /// Returns the current releasing-handle share-removal generation.
+    pub(super) fn handle_release_generation(&self) -> HandleReleaseGeneration {
+        self.lock.acquire().handle_releases
     }
 }
 

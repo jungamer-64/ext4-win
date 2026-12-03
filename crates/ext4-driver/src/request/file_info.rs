@@ -27,12 +27,13 @@ use crate::memory::{self, DriverVec};
 use crate::state::{
     AutomaticTimeUpdate, CleanupStart, CloseReleasePlan, DirectoryChange, DirectoryChangeAction,
     DirectoryCursor, DirectoryNotificationRegistration, DirectoryPattern, FileCleanupDisposition,
-    FileControlBlock, FileDeleteTarget, HandleTimestampPolicy, LinkDeletionInformation,
-    MountedVolumeAccess, MountedVolumeDevice, OpenedDirectory, OpenedFileObject, OpenedLocation,
-    OpenedObject, OpenedRegularFile, PagingStreamLease, PendingFileDeletion,
-    PreparedFilePositionPublication, PreparedHandleAdmission, PreparedLinkRename,
-    PreparedStreamDeletion, RawVolumeOperationKind, RawVolumeTarget, VolumeHandleCleanup,
-    VolumeRetirement, release_cancelled_file_control_block, release_file_control_block,
+    FileControlBlock, FileDeleteTarget, HandleReleaseGeneration, HandleTimestampPolicy,
+    LinkDeletionInformation, MountedVolumeAccess, MountedVolumeDevice, NodeHandleOccupancy,
+    OpenedDirectory, OpenedFileObject, OpenedLocation, OpenedObject, OpenedRegularFile,
+    PagingStreamLease, PendingFileDeletion, PreparedFilePositionPublication,
+    PreparedHandleAdmission, PreparedLinkRename, PreparedStreamDeletion, RawVolumeOperationKind,
+    RawVolumeTarget, VolumeHandleCleanup, VolumeRetirement, release_cancelled_file_control_block,
+    release_file_control_block,
 };
 use crate::wire::{LittleEndianInput, LittleEndianOutput, WireByteLen, WireOffset, WireRange};
 

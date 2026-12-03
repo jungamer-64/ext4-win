@@ -95,6 +95,8 @@ use crate::kernel::storage::{MountedStorageRoute, StorageFailureClass};
 pub(crate) const MMP_RELEASE_BARRIER: u64 = 4;
 /// Discard admission is independent of handle barriers and filesystem finalization.
 pub(crate) const TRIM_ADMISSION_BARRIER: u64 = 5;
+/// A releasing handle on the volume has removed its share claim since the wait began.
+pub(crate) const HANDLE_RELEASE_BARRIER: u64 = 6;
 
 /// Operation representation moved through storage-command envelopes.
 type SuspendedOperation = Box<dyn CompletionOperation>;
@@ -1758,6 +1760,8 @@ impl CompletionReactor {
                         next,
                         CompletionEvent::Core(OperationEvent::Admitted),
                     );
+                    // Cleanup released its handle before handing off its namespace mutation.
+                    self.grant_all_available_waits();
                 }
                 OperationTransition::Complete(completion) => {
                     self.retire_operation(index);
@@ -2048,6 +2052,12 @@ impl CompletionReactor {
             WaitCondition::MmpRelease => {
                 let readiness = self.with_mounted_access(|access| access.mmp_close_ready());
                 CompletionEvent::durability_wait(MMP_RELEASE_BARRIER, readiness)
+            }
+            WaitCondition::HandleRelease { observed } => {
+                let released = self
+                    .with_mounted_access(|access| access.handle_release_generation())
+                    != observed;
+                CompletionEvent::durability_wait(HANDLE_RELEASE_BARRIER, Ok(released))
             }
             WaitCondition::Barrier { identity } => {
                 if !self.with_scheduler(|scheduler| {

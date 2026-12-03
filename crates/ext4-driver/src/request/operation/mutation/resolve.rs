@@ -56,6 +56,11 @@ enum DriverResolveDisposition {
         /// Descendant inodes observed in the current epoch.
         nodes: crate::memory::DriverVec<ext4_core::NodeId>,
     },
+    /// A namespace change must wait for a handle that cleanup is releasing.
+    AwaitHandleRelease {
+        /// Release generation observed with the releasing handle.
+        releases: crate::state::HandleReleaseGeneration,
+    },
     /// A resident regular-file create must flush its executable image outside the actor.
     PrepareWriteOpen {
         /// Stable FCB retained by the provisional existing-node share claim.
@@ -233,6 +238,9 @@ impl MutationRequestOperation {
                     }
                     crate::request::file_info::SetFileResolution::CheckDescendantOplocks(nodes) => {
                         Ok(DriverResolveDisposition::CheckDescendantOplocks { nodes })
+                    }
+                    crate::request::file_info::SetFileResolution::AwaitHandleRelease(releases) => {
+                        Ok(DriverResolveDisposition::AwaitHandleRelease { releases })
                     }
                     crate::request::file_info::SetFileResolution::Mutation(publication) => Ok(
                         DriverResolveDisposition::Mutation(PendingDriverPublication::new(
@@ -739,6 +747,22 @@ impl MutationRequestOperation {
                         }
                     };
                     return self.continue_descendant_oplocks(owned, pending, operations);
+                }
+                Ok(DriverResolveDisposition::AwaitHandleRelease { releases }) => {
+                    drop(pass);
+                    if self.request.kind() != MutationRequestKind::SetInformation
+                        || size_changes.is_some()
+                        || deletion.is_some()
+                    {
+                        return MutationStep::Transition(
+                            self.complete_error(owned, DriverError::InternalInvariantViolation),
+                        );
+                    }
+                    self.state = MutationOperationState::AwaitingHandleRelease { owned };
+                    return MutationStep::Transition(OperationTransition::Wait {
+                        condition: WaitCondition::HandleRelease { observed: releases },
+                        suspended: self,
+                    });
                 }
                 Ok(DriverResolveDisposition::PrepareDispositionDeletion { fcb, node }) => {
                     drop(pass);

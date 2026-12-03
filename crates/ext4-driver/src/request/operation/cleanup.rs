@@ -84,6 +84,9 @@ impl CleanupOperation {
 
     /// Captures the cleanup notification while its FILE_OBJECT retains the stream, even when
     /// storage has gone. FsRtl must still release its own handle-specific oplock state.
+    ///
+    /// The handle is recorded as releasing first: the native release can resume an oplock waiter
+    /// before this cleanup removes the share claim.
     /// # Errors
     ///
     /// Returns stream-identity or reservation failure without suppressing later handle release.
@@ -95,6 +98,9 @@ impl CleanupOperation {
             let file_object = active.current_stack()?.file_object()?;
             match crate::state::OpenedFileObject::decode(file_object)? {
                 crate::state::OpenedFileObject::Node(opened) => {
+                    if !file_object.cleanup_complete() {
+                        opened.begin_cleanup_release();
+                    }
                     let deletion = opened.create_deletion();
                     let requestor = active.requestor_process()?;
                     let (stream, exclusion) = match access.acquire_oplock_mutation(file_object) {

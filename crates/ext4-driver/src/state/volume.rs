@@ -1005,7 +1005,9 @@ impl MountedVolumeAccess<'_> {
         file_object: KernelFileObject,
     ) -> VolumeHandleCleanup {
         let control = &mut self.volume_control;
-        control.handles.cleanup(file_object);
+        control
+            .handles
+            .cleanup(file_object, HandleRelease::Retained);
         let (state, effect) = control.state.cleanup(file_object);
         control.state = state;
         effect
@@ -1022,7 +1024,9 @@ impl MountedVolumeAccess<'_> {
             let cleanup = match release_plan {
                 CloseReleasePlan::CleanedHandle => VolumeHandleCleanup::Released,
                 CloseReleasePlan::CancelledOpen => {
-                    control.handles.cleanup(file_object);
+                    control
+                        .handles
+                        .cleanup(file_object, HandleRelease::Retained);
                     let (state, cleanup) = control.state.cleanup(file_object);
                     control.state = state;
                     cleanup
@@ -1789,14 +1793,15 @@ impl MountedVolumeAccess<'_> {
         self.volume.file_control_blocks.open_namespace_links()
     }
 
-    /// Requires an existing replacement target to have no active handles.
-    /// # Errors
-    ///
-    /// Returns access-denied while any active handle could still reference an inode that
-    /// replacement would unlink.
-    pub(crate) fn ensure_node_replaceable(&self, node: NodeId) -> DriverResult<()> {
-        let ledger = &self.volume.file_control_blocks;
-        ledger.ensure_node_replaceable(node)
+    /// Classifies the admitted handles of an inode that a namespace change would orphan or move.
+    pub(crate) fn node_handle_occupancy(&self, node: NodeId) -> NodeHandleOccupancy {
+        self.volume.file_control_blocks.node_handle_occupancy(node)
+    }
+
+    /// Returns the generation that advances whenever a releasing handle removes its share claim.
+    #[cfg(not(test))]
+    pub(crate) fn handle_release_generation(&self) -> HandleReleaseGeneration {
+        self.volume.file_control_blocks.handle_release_generation()
     }
 
     /// Prepares an opened destination link's spelling change during hard-link replacement.

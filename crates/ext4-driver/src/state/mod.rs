@@ -11,7 +11,7 @@ use core::pin::Pin;
 use core::ptr::NonNull;
 #[cfg(test)]
 use core::sync::atomic::AtomicUsize;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(test)]
 use std::sync::{Mutex, MutexGuard};
 
@@ -89,7 +89,8 @@ pub(crate) use file_control_block_ledger::{
     StreamSizeChangePlan, StreamVerityLease, StreamWriteOpenLease, VolumeLockStreamDrainLease,
 };
 use file_control_block_ledger::{FileControlBlockLedger, FileControlBlockShareCheck};
-use file_object_shares::FileObjectShares;
+use file_object_shares::{FileObjectShares, HandleRelease};
+pub(crate) use file_object_shares::{HandleReleaseGeneration, NodeHandleOccupancy};
 pub(crate) use kernel_object::*;
 #[cfg(test)]
 use mounted_volume_device::shutdown_registration_status;

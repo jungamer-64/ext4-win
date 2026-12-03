@@ -179,6 +179,9 @@ pub(crate) enum SetFileResolution {
     /// A directory rename must break oplocks of these inodes, each opened through a link inside
     /// the renamed subtree, before it can decide whether any handle still blocks the rename.
     CheckDescendantOplocks(DriverVec<NodeId>),
+    /// An affected inode's handle is being released by its cleanup; the namespace decision is
+    /// repeated once a releasing handle removes its share claim after this generation.
+    AwaitHandleRelease(HandleReleaseGeneration),
     /// Ext4 mutation requires commit and the driver publication is fully prepared.
     Mutation(SetFilePublication),
 }
@@ -557,7 +560,10 @@ pub(super) fn set_file_information(
                         DescendantOplockProgress::Unchecked => {
                             Ok(SetFileResolution::CheckDescendantOplocks(open))
                         }
-                        DescendantOplockProgress::Broken => Err(DriverError::AccessDenied),
+                        DescendantOplockProgress::Broken => {
+                            releasing_descendant(operations, open.as_slice())
+                                .map(SetFileResolution::AwaitHandleRelease)
+                        }
                     };
                 }
             }
@@ -569,8 +575,10 @@ pub(super) fn set_file_information(
             if namespace_oplocks != Some(prepared.oplocks) {
                 return Ok(SetFileResolution::CheckNamespaceOplocks(prepared.oplocks));
             }
-            if let RenameNamespaceAction::Move(destination) = &prepared.destination {
-                destination.ensure_replaceable(operations)?;
+            if let RenameNamespaceAction::Move(destination) = &prepared.destination
+                && let HandleGate::Await(releases) = destination.replacement_gate(operations)?
+            {
+                return Ok(SetFileResolution::AwaitHandleRelease(releases));
             }
             Ok(SetFileResolution::Mutation(prepared.apply(
                 mutation,
@@ -600,6 +608,48 @@ pub(crate) enum DescendantOplockProgress {
     Unchecked,
     /// Every descendant observed before the breaks was checked, and new grants stay excluded.
     Broken,
+}
+
+/// Whether the handles of inodes a namespace change would orphan or move permit it now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HandleGate {
+    /// No admitted handle remains on any affected inode.
+    Proceed,
+    /// A handle's cleanup is releasing it, possibly after resuming this request through the
+    /// handle's oplock release; the decision is repeated after a release removes a share claim.
+    Await(HandleReleaseGeneration),
+}
+
+impl HandleGate {
+    /// Gates a change on one inode's handles.
+    /// # Errors
+    /// Returns access-denied while only open handles remain on the inode.
+    fn for_node(operations: &MountedVolumeAccess<'_>, node: NodeId) -> DriverResult<Self> {
+        match operations.node_handle_occupancy(node) {
+            NodeHandleOccupancy::Vacant => Ok(Self::Proceed),
+            NodeHandleOccupancy::Releasing(releases) => Ok(Self::Await(releases)),
+            NodeHandleOccupancy::Open => Err(DriverError::AccessDenied),
+        }
+    }
+}
+
+/// Selects the release a directory rename must await after its descendants' oplock breaks.
+///
+/// Every node was observed with a handle through a link inside the renamed subtree. Waiting for
+/// any releasing handle is followed by a fresh observation of the subtree.
+/// # Errors
+/// Returns access-denied when no observed descendant is releasing a handle.
+fn releasing_descendant(
+    operations: &MountedVolumeAccess<'_>,
+    nodes: &[NodeId],
+) -> DriverResult<HandleReleaseGeneration> {
+    nodes
+        .iter()
+        .find_map(|node| match operations.node_handle_occupancy(*node) {
+            NodeHandleOccupancy::Releasing(releases) => Some(releases),
+            NodeHandleOccupancy::Vacant | NodeHandleOccupancy::Open => None,
+        })
+        .ok_or(DriverError::AccessDenied)
 }
 
 /// Collects inodes opened through a link inside `directory`'s subtree.
@@ -716,8 +766,11 @@ fn apply_set_file_plan(
             let oplocks = prepared.oplock_plan();
             if namespace_oplocks != Some(oplocks) {
                 SetFileResolution::CheckNamespaceOplocks(oplocks)
+            } else if let HandleGate::Await(releases) =
+                prepared.destination.replacement_gate(operations)?
+            {
+                SetFileResolution::AwaitHandleRelease(releases)
             } else {
-                prepared.destination.ensure_replaceable(operations)?;
                 let (location, changes) = prepared.apply(mutation)?;
                 SetFileResolution::Mutation(SetFilePublication::HardLink {
                     location,
@@ -1495,13 +1548,14 @@ impl PreparedNamespaceDestination {
         }
     }
 
-    /// Requires the superseded inode to have no handle left after its oplock break.
+    /// Requires the superseded inode to have no handle left after its oplock break, deferring the
+    /// decision while cleanup is releasing one of its handles.
     /// # Errors
-    /// Returns access-denied while any handle still references the superseded inode.
-    fn ensure_replaceable(&self, operations: &MountedVolumeAccess<'_>) -> DriverResult<()> {
+    /// Returns access-denied while an open handle still references the superseded inode.
+    fn replacement_gate(&self, operations: &MountedVolumeAccess<'_>) -> DriverResult<HandleGate> {
         match self.superseded() {
-            Some(node) => operations.ensure_node_replaceable(NodeId::from(node)),
-            None => Ok(()),
+            Some(node) => HandleGate::for_node(operations, NodeId::from(node)),
+            None => Ok(HandleGate::Proceed),
         }
     }
 

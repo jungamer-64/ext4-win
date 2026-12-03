@@ -865,6 +865,38 @@ enum DirectoryNotificationName {
     Registered(Pin<Box<DirectoryNotificationDirectoryName>>),
 }
 
+/// One-way record that cleanup owns this handle's pending share removal.
+#[derive(Debug)]
+struct HandleReleaseMark {
+    /// Set once, by the handle's cleanup, before FsRtl can resume a waiter that observes it.
+    releasing: AtomicBool,
+}
+
+impl HandleReleaseMark {
+    /// Creates the mark of a handle whose cleanup has not begun releasing it.
+    const fn retained() -> Self {
+        Self {
+            releasing: AtomicBool::new(false),
+        }
+    }
+
+    /// Consumes the unique transition into cleanup-owned release.
+    fn begin(&self) {
+        if self.releasing.swap(true, Ordering::AcqRel) {
+            KernelWideInconsistency::file_object_lifecycle_corruption().bugcheck();
+        }
+    }
+
+    /// Returns the release state recorded for this handle.
+    fn state(&self) -> HandleRelease {
+        if self.releasing.load(Ordering::Acquire) {
+            HandleRelease::Releasing
+        } else {
+            HandleRelease::Retained
+        }
+    }
+}
+
 #[derive(Debug)]
 /// Common per-handle state shared by every opened node kind.
 pub(super) struct OpenedHandleState {
@@ -874,6 +906,8 @@ pub(super) struct OpenedHandleState {
     location: OpenedLocationLease,
     /// One-way cleanup lifecycle shared with the synchronous control plane.
     lifecycle: HandleLifecycle,
+    /// Whether cleanup already owns this handle's pending share removal.
+    release: HandleReleaseMark,
     /// Delete authority and namespace lifecycle fixed when this handle was opened.
     deletion: HandleDeletion,
     /// Replacement authority captured from the source open, scoped to this handle.
@@ -904,6 +938,7 @@ impl OpenedHandleState {
             node_mode,
             location,
             lifecycle: HandleLifecycle::active(),
+            release: HandleReleaseMark::retained(),
             deletion,
             namespace_replacement,
             data_transfer_mode,
@@ -1642,12 +1677,24 @@ impl<'owner> OpenedObject<'owner> {
         self.handle().begin_cleanup()
     }
 
+    /// Records that this handle's cleanup now owns its share removal.
+    ///
+    /// Cleanup calls this before returning the handle's oplock state to FsRtl, which can resume
+    /// an oplock waiter while the share claim is still counted. Such a waiter defers its
+    /// namespace decision until the removal instead of treating this handle as open.
+    pub(crate) fn begin_cleanup_release(&self) {
+        self.handle().state.release.begin();
+        begin_file_handle_release(self.fcb);
+    }
+
     /// Removes this handle's share claim and selects ready link deletions.
     pub(crate) fn release_share_access_for_cleanup(&self) -> FileCleanupDisposition {
+        let state = &self.handle().state;
         release_file_share_access(
             self.fcb,
             self.file_object.address(),
-            &self.handle().state.location,
+            &state.location,
+            state.release.state(),
         )
     }
 
@@ -2343,17 +2390,32 @@ pub(crate) fn release_file_control_block(fcb: NonNull<FileControlBlock>) {
     unsafe_code,
     reason = "removes native share access through the ledger reached from the retained raw FCB pointer"
 )]
-pub(crate) fn release_file_share_access(
+fn release_file_share_access(
     fcb: NonNull<FileControlBlock>,
     file_object: KernelFileObject,
     location: &OpenedLocationLease,
+    release: HandleRelease,
 ) -> FileCleanupDisposition {
     let owner = file_control_block_owner(fcb);
     let owner = unsafe {
         // SAFETY: The retained FCB reference keeps its owner ledger live for cleanup.
         owner.as_ref()
     };
-    owner.release_share_access(fcb, file_object, location)
+    owner.release_share_access(fcb, file_object, location, release)
+}
+
+/// Records one handle's cleanup-owned share removal on its retained FCB.
+#[expect(
+    unsafe_code,
+    reason = "updates share accounting through the ledger reached from the retained raw FCB pointer"
+)]
+fn begin_file_handle_release(fcb: NonNull<FileControlBlock>) {
+    let owner = file_control_block_owner(fcb);
+    let owner = unsafe {
+        // SAFETY: The cleanup FILE_OBJECT retains its FCB and therefore its owner ledger.
+        owner.as_ref()
+    };
+    owner.begin_handle_release(fcb);
 }
 
 /// Aborts one exact final-cleanup deletion before any lower effect became uncertain.

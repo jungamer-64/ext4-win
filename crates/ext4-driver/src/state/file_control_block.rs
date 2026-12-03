@@ -630,22 +630,13 @@ impl FileControlBlockOpenState {
     }
 
     /// Consumes one FILE_OBJECT's unique active-open cleanup obligation.
-    pub(super) fn remove_share_access(&mut self, file_object: KernelFileObject) {
+    pub(super) fn remove_share_access(
+        &mut self,
+        file_object: KernelFileObject,
+        release: HandleRelease,
+    ) {
         self.cluster_mobility.cleanup(file_object);
-        self.shares.cleanup(file_object);
-    }
-
-    /// Requires a replaced inode to have no handle that its link removal could orphan.
-    /// # Errors
-    ///
-    /// Returns access-denied, the Windows status for replacing an open target, while any handle
-    /// remains active.
-    pub(super) fn ensure_namespace_replaceable(&self) -> DriverResult<()> {
-        if self.shares.active_handle_count() == 0 {
-            Ok(())
-        } else {
-            Err(DriverError::AccessDenied)
-        }
+        self.shares.cleanup(file_object, release);
     }
 
     /// Returns whether one active handle still owns share-access authority for this stream.
