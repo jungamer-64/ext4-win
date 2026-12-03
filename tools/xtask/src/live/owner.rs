@@ -16,7 +16,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -1067,7 +1067,11 @@ fn remove_namespace(session: &mut Session<LiveState>) -> TaskResult<()> {
 /// Executes file I/O and exact native cursor tests, recording durable content before clean dismount.
 /// # Errors
 /// Returns observable filesystem, native protocol, timing-evidence or finalization failures.
-fn exercise_io(session: &mut Session<LiveState>, mount: &Path) -> TaskResult<Vec<u8>> {
+fn exercise_io(
+    repository_root: &Path,
+    session: &mut Session<LiveState>,
+    mount: &Path,
+) -> TaskResult<Vec<u8>> {
     let root = mount.join("live-ci");
     let alpha = root.join("alpha.bin");
     let beta = root.join("beta.bin");
@@ -1075,6 +1079,9 @@ fn exercise_io(session: &mut Session<LiveState>, mount: &Path) -> TaskResult<Vec
         .map(|index| u8::try_from(index % 251).map_err(io::Error::other))
         .collect::<io::Result<_>>()?;
     session.publish(Phase::Intent(Operation::FilesystemIo))?;
+    if matches!(session.state().workload, LiveWorkload::Assurance) {
+        verify_fast_io(repository_root, &root.join("fast-io.bin"))?;
+    }
     println!("live filesystem I/O: create payload file");
     let mut file = OpenOptions::new()
         .create_new(true)
@@ -1220,6 +1227,51 @@ fn exercise_io(session: &mut Session<LiveState>, mount: &Path) -> TaskResult<Vec
     session.publish(Phase::Observed(Operation::FilesystemIo))?;
     println!("live filesystem I/O: PASS");
     Ok(payload)
+}
+
+/// Requires the signed driver's cached read and overwrite callbacks to complete a warm transfer.
+/// # Errors
+/// Returns fixture I/O, readback mismatch, missing Fast I/O events, or finalization failures.
+fn verify_fast_io(repository_root: &Path, path: &Path) -> TaskResult<()> {
+    const OFFSET: u64 = 512;
+    const INITIAL: [u8; 4096] = [0x31; 4096];
+    const REPLACEMENT: [u8; 512] = [0x72; 512];
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let operation = (|| -> TaskResult<()> {
+        // Establish EOF and archive metadata, then warm the same handle's cache map.
+        file.write_all(&INITIAL)?;
+        file.sync_all()?;
+        let mut readback = [0; REPLACEMENT.len()];
+        file.seek(SeekFrom::Start(OFFSET))?;
+        file.read_exact(&mut readback)?;
+
+        let trace = windows_host::TraceSession::start_for_current_thread(
+            &repository_root.join("crates/ext4-driver/operational-trace-v1.txt"),
+            &repository_root.join("target/live-driver-trace"),
+        )?;
+        let transfer = (|| {
+            file.seek(SeekFrom::Start(OFFSET))?;
+            file.write_all(&REPLACEMENT)?;
+            file.seek(SeekFrom::Start(OFFSET))?;
+            file.read_exact(&mut readback)?;
+            if readback != REPLACEMENT {
+                return Err(io::Error::other(
+                    "Fast I/O probe readback differs from the overwrite",
+                ));
+            }
+            trace.wait_for_completions(&["fast_io_write", "fast_io_read"], Duration::from_secs(10))
+        })();
+        let completion = trace.finish().map(|_events| ()).map_err(Into::into);
+        combine_verification_and_cleanup(transfer.map_err(Into::into), completion)
+    })();
+    let close = windows_host::close_file(file).map_err(Into::into);
+    combine_verification_and_cleanup(operation, close)?;
+    println!("live Fast I/O read and write: PASS");
+    Ok(())
 }
 
 /// Replaces once after authoritative generation observation; acknowledgement failure is never retried.
@@ -1525,7 +1577,7 @@ fn exercise_driver(
         println!("live internal journal recovery: PASS");
     }
     configure_identity(session)?;
-    let payload = exercise_io(session, &mount)?;
+    let payload = exercise_io(root, session, &mount)?;
     if matches!(session.state().workload, LiveWorkload::RandomIo) {
         session.publish(Phase::Intent(Operation::FilesystemIo))?;
         benchmark::run(

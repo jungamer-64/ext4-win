@@ -5,6 +5,7 @@ use alloc::{
     sync::Arc,
 };
 use core::ptr;
+use core::time::Duration;
 use std::{
     ffi::OsStr,
     fs,
@@ -12,9 +13,12 @@ use std::{
     path::Path,
     sync::Mutex,
     thread::{self, JoinHandle},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use windows_sys::{Win32::System::Diagnostics::Etw::*, core::GUID};
+use windows_sys::{
+    Win32::{System::Diagnostics::Etw::*, System::Threading::GetCurrentThreadId},
+    core::GUID,
+};
 
 /// One fixed-scalar event projected from the checked-in provider schema.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -86,6 +90,31 @@ struct Records {
     /// First malformed record or output error.
     failure: Option<String>,
 }
+
+impl Records {
+    /// Observes a successful terminal event of the requested operation.
+    fn completed(&self, name: &str) -> bool {
+        self.recent
+            .iter()
+            .any(|event| event.event == name && event.status == 0 && event.outcome == "completed")
+    }
+}
+
+/// ETW header identity for a synchronous requester.
+struct TraceThread {
+    /// Process containing the requester.
+    process_id: u32,
+    /// Thread issuing the measured operations.
+    thread_id: u32,
+}
+
+impl TraceThread {
+    /// Matches the emitting thread, independently of any provider payload.
+    fn matches(&self, header: &EVENT_HEADER) -> bool {
+        header.ProcessId == self.process_id && header.ThreadId == self.thread_id
+    }
+}
+
 /// Stable callback storage retained by the owner and by the native consumer worker.
 struct Context {
     /// Selected provider identity.
@@ -94,6 +123,8 @@ struct Context {
     events: BTreeMap<u16, TraceKind>,
     /// Schema outcome names keyed by native value.
     outcomes: BTreeMap<u32, String>,
+    /// When present, only the synchronous requester's events enter the recent-event projection.
+    thread: Option<TraceThread>,
     /// Consumer-owned output projection.
     records: Mutex<Records>,
 }
@@ -196,6 +227,31 @@ impl TraceSession {
     /// # Errors
     /// Returns schema, native session, output path, or consumer initialization errors.
     pub fn start(contract: &Path, directory: &Path) -> io::Result<Self> {
+        Self::start_capture(contract, directory, None)
+    }
+
+    /// Starts a capture whose live event projection observes the calling thread.
+    ///
+    /// Issue the synchronous operations being measured after this call and on this same thread.
+    /// # Errors
+    /// Returns schema, native session, output path, or consumer initialization errors.
+    pub fn start_for_current_thread(contract: &Path, directory: &Path) -> io::Result<Self> {
+        let thread = TraceThread {
+            process_id: std::process::id(),
+            // SAFETY: This native query has no parameters and reads the calling thread's ID.
+            thread_id: unsafe { GetCurrentThreadId() },
+        };
+        Self::start_capture(contract, directory, Some(thread))
+    }
+
+    /// Starts the provider session and retains the observation scope in the callback context.
+    /// # Errors
+    /// Returns schema, native session, output path, or consumer initialization errors.
+    fn start_capture(
+        contract: &Path,
+        directory: &Path,
+        thread: Option<TraceThread>,
+    ) -> io::Result<Self> {
         let mut records = BTreeMap::new();
         for line in fs::read_to_string(contract)?.lines() {
             let (key, value) = line
@@ -247,6 +303,7 @@ impl TraceSession {
             provider,
             events,
             outcomes,
+            thread,
             records: Mutex::new(Records::default()),
         });
         let instant = SystemTime::now()
@@ -328,6 +385,46 @@ impl TraceSession {
         )?);
         eprintln!("operational ETW capture: {}", filename.display());
         Ok(owner)
+    }
+
+    /// Waits for successful completions in the bounded recent-event projection of a short capture.
+    ///
+    /// Waiting before finalization allows the real-time consumer to receive buffered events.
+    /// # Errors
+    /// Returns a capture failure or the names of operations still unobserved at the deadline.
+    pub fn wait_for_completions(&self, expected: &[&str], timeout: Duration) -> io::Result<()> {
+        let start = Instant::now();
+        loop {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            {
+                let records = self
+                    .context
+                    .records
+                    .lock()
+                    .map_err(|_| io::Error::other("ETW output lock poisoned"))?;
+                if let Some(failure) = &records.failure {
+                    return Err(io::Error::other(failure.clone()));
+                }
+                if expected.iter().all(|name| records.completed(name)) {
+                    return Ok(());
+                }
+                if remaining.is_zero() {
+                    let missing: Vec<_> = expected
+                        .iter()
+                        .copied()
+                        .filter(|name| !records.completed(name))
+                        .collect();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "ETW did not observe successful completions for {}",
+                            missing.join(", ")
+                        ),
+                    ));
+                }
+            }
+            thread::sleep(remaining.min(Duration::from_millis(25)));
+        }
     }
 
     /// Stops capture, closes the native consumer, joins its worker and rejects record/buffer loss.
@@ -433,6 +530,10 @@ unsafe extern "system" fn event(record: *mut EVENT_RECORD) {
         || provider.data2 != context.provider.data2
         || provider.data3 != context.provider.data3
         || provider.data4 != context.provider.data4
+        || context
+            .thread
+            .as_ref()
+            .is_some_and(|thread| !thread.matches(&record.EventHeader))
     {
         return;
     }
@@ -501,8 +602,49 @@ unsafe extern "system" fn event(record: *mut EVENT_RECORD) {
 )]
 mod tests {
     use super::*;
-    use core::time::Duration;
-    use std::time::Instant;
+
+    #[test]
+    fn trace_thread_requires_both_native_identifiers() {
+        let thread = TraceThread {
+            process_id: 17,
+            thread_id: 42,
+        };
+        let mut header = EVENT_HEADER {
+            ProcessId: 17,
+            ThreadId: 42,
+            ..Default::default()
+        };
+        assert!(thread.matches(&header));
+        header.ThreadId = 41;
+        assert!(!thread.matches(&header));
+        header.ThreadId = 42;
+        header.ProcessId = 18;
+        assert!(!thread.matches(&header));
+    }
+
+    #[test]
+    fn only_a_successful_terminal_event_counts_as_completion() {
+        let event = |name: &str, outcome: &str, status| TraceEvent {
+            event: name.to_owned(),
+            outcome: outcome.to_owned(),
+            status,
+        };
+        let mut records = Records {
+            recent: VecDeque::from([
+                event("fast_io_read", "selected", 0),
+                event("fast_io_read", "completed", 0xc000_000d),
+                event("fast_io_read", "fallback", 0xc000_00bb),
+                event("fast_io_write", "completed", 0),
+            ]),
+            failure: None,
+        };
+        assert!(!records.completed("fast_io_read"));
+        assert!(records.completed("fast_io_write"));
+        records
+            .recent
+            .push_back(event("fast_io_read", "completed", 0));
+        assert!(records.completed("fast_io_read"));
+    }
 
     #[test]
     fn reference_samples_are_distinct_from_operation_statuses() {
@@ -579,7 +721,30 @@ mod tests {
         Ok(())
     }
 
-    /// Exercises the real ETW ABI, enable-before-registration, scalar delivery and joined shutdown.
+    /// Writes one fixture record while its provider registration remains alive.
+    /// # Errors
+    /// Returns a scalar layout conversion or native ETW write failure.
+    fn write_fixture_event(registration: REGHANDLE, id: u16, payload: &[u32]) -> io::Result<()> {
+        let data = EVENT_DATA_DESCRIPTOR {
+            Ptr: u64::try_from(payload.as_ptr().addr()).map_err(io::Error::other)?,
+            Size: u32::try_from(core::mem::size_of_val(payload)).map_err(io::Error::other)?,
+            ..Default::default()
+        };
+        let descriptor = EVENT_DESCRIPTOR {
+            Id: id,
+            Level: 4,
+            Keyword: 1,
+            ..Default::default()
+        };
+        let status = unsafe {
+            // SAFETY: The test retains the registered provider and the scalar payload
+            // throughout this synchronous call.
+            EventWrite(registration, &descriptor, 1, &data)
+        };
+        win32(status)
+    }
+
+    /// Exercises live scalar delivery, requester isolation and joined shutdown.
     #[test]
     #[ignore = "requires an elevated Windows ETW host; cargo xtask verify-windows-host runs this required platform gate"]
     fn native_etw_contract() -> io::Result<()> {
@@ -626,24 +791,7 @@ mod tests {
                     (18, &[0xc000_000d, 4][..]),
                     (18, &[0, 2][..]),
                 ] {
-                    let data = EVENT_DATA_DESCRIPTOR {
-                        Ptr: u64::try_from(payload.as_ptr().addr()).map_err(io::Error::other)?,
-                        Size: u32::try_from(core::mem::size_of_val(payload))
-                            .map_err(io::Error::other)?,
-                        ..Default::default()
-                    };
-                    let descriptor = EVENT_DESCRIPTOR {
-                        Id: id,
-                        Level: 4,
-                        Keyword: 1,
-                        ..Default::default()
-                    };
-                    let status = unsafe {
-                        // SAFETY: registration is live and the descriptor references exactly
-                        // the initialized scalar payload retained through synchronous EventWrite.
-                        EventWrite(registration, &descriptor, 1, &data)
-                    };
-                    win32(status)?;
+                    write_fixture_event(registration, id, payload)?;
                 }
                 let start = Instant::now();
                 loop {
@@ -665,6 +813,27 @@ mod tests {
                     }
                     thread::sleep(Duration::from_millis(25));
                 }
+
+                // Attach a narrow capture while the registered provider also feeds the full one.
+                let requester = TraceSession::start_for_current_thread(&contract, &directory)?;
+                thread::Builder::new()
+                    .spawn(move || write_fixture_event(registration, 10, &[0, 2]))?
+                    .join()
+                    .map_err(|_| io::Error::other("independent ETW writer panicked"))??;
+                write_fixture_event(registration, 11, &[0, 2])?;
+                capture.wait_for_completions(
+                    &["fast_io_read", "fast_io_write"],
+                    Duration::from_secs(10),
+                )?;
+                requester.wait_for_completions(&["fast_io_write"], Duration::from_secs(10))?;
+                let scoped = requester.finish()?;
+                assert_eq!(
+                    scoped
+                        .iter()
+                        .map(|event| event.event.as_str())
+                        .collect::<Vec<_>>(),
+                    ["fast_io_write"]
+                );
                 Ok(())
             })();
             let unregister = if registration != 0 {
@@ -683,6 +852,7 @@ mod tests {
             assert_eq!(
                 records
                     .iter()
+                    .filter(|event| event.event == "driver_initialization")
                     .map(|event| (event.event.as_str(), event.status, event.outcome.as_str()))
                     .collect::<Vec<_>>(),
                 [
@@ -697,7 +867,7 @@ mod tests {
                     .into_iter()
                     .filter(|entry| entry.path().extension() == Some(OsStr::new("etl")))
                     .count(),
-                1
+                2
             );
             Ok(())
         })();
