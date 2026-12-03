@@ -133,6 +133,7 @@ fn commit_flush_crashes_require_the_durable_successor() -> TaskResult<()> {
             assert_eq!(commit, MutationCommit::Durable);
             assert!(commit.require_endpoint(MutationEndpoint::Old).is_err());
             commit.require_endpoint(MutationEndpoint::New)?;
+            verify_primary_recovery_marker(&filesystem, true)?;
             drive_external_core_mount_and_clean_close(&filesystem, &journal)?;
             verify_volume_label(&filesystem, b"durable-cut")?;
         }

@@ -216,6 +216,7 @@ pub(super) fn verify_external_journal_fault_matrix(
     let mutation_cuts = enumerate_effect_cuts(&mutation_effects)?;
     remove_fault_pair(&probe_filesystem, &probe_journal)?;
 
+    let mut independent_replay_cut = None;
     for cut in mutation_cuts.iter().copied() {
         let stem = format!("mutation-{}", effect_cut_stem(cut));
         let (filesystem, journal) =
@@ -229,20 +230,47 @@ pub(super) fn verify_external_journal_fault_matrix(
             Some(cut),
         )?;
         let commit = require_stopped_effect("commit/checkpoint", cut, run)?;
+        let verify_recovered_pair =
+            |filesystem: &Path, journal: &Path, label: &str| -> TaskResult<()> {
+                verify_external_mutation_endpoint(
+                    linux,
+                    &matrix_root,
+                    filesystem,
+                    &old_content,
+                    &new_content,
+                    commit,
+                    label,
+                )?;
+                verify_primary_recovery_marker(filesystem, false)?;
+                verify_external_e2fsck_clean(linux, filesystem, journal, label)
+            };
+
+        // Cuts are ordered by effect. The first durable-only cut with a durable
+        // commit retains the completed journal flush before any checkpoint effect.
+        if independent_replay_cut.is_none()
+            && commit == MutationCommit::Durable
+            && cut.persistence == CrashPersistence::DurableOnly
+        {
+            verify_primary_recovery_marker(&filesystem, true)?;
+            let reference = format!("{stem}-e2fsck");
+            let (reference_filesystem, reference_journal) =
+                copy_fault_pair(&matrix_root, &reference, &filesystem, &journal)?;
+            let verification = (|| {
+                replay_external_journal(linux, &reference_filesystem, &reference_journal)?;
+                verify_recovered_pair(&reference_filesystem, &reference_journal, &reference)
+            })();
+            let cleanup = remove_fault_pair(&reference_filesystem, &reference_journal);
+            combine_verification_and_cleanup(verification, cleanup)?;
+            independent_replay_cut = Some(cut);
+        }
+
         drive_external_core_mount_and_clean_close(&filesystem, &journal)?;
-        verify_external_mutation_endpoint(
-            linux,
-            &matrix_root,
-            &filesystem,
-            &old_content,
-            &new_content,
-            commit,
-            &stem,
-        )?;
-        verify_primary_recovery_marker(&filesystem, false)?;
-        verify_external_e2fsck_clean(linux, &filesystem, &journal, &stem)?;
+        verify_recovered_pair(&filesystem, &journal, &stem)?;
         remove_fault_pair(&filesystem, &journal)?;
     }
+    let independent_replay_cut = independent_replay_cut.ok_or_else(|| {
+        io::Error::other("fault matrix did not observe a durable commit to replay")
+    })?;
 
     remove_fault_pair(&clean_filesystem, &clean_journal)?;
     fs::remove_dir(&matrix_root)?;
@@ -253,11 +281,12 @@ pub(super) fn verify_external_journal_fault_matrix(
         .ok_or_else(|| io::Error::other("fault-matrix effect count overflow"))?;
     println!(
         "JBD2 production fault matrix: PASS ({} recovery, {} commit/checkpoint, \
-         {} clean-close sector/flush cuts across {} effects)",
+         {} clean-close sector/flush cuts across {} effects; e2fsck replay at {})",
         recovery_cuts.len(),
         mutation_cuts.len(),
         close_cuts.len(),
         total_effects,
+        effect_cut_stem(independent_replay_cut),
     );
     Ok(())
 }
@@ -465,6 +494,31 @@ fn require_old_new_or_sector_prefix_bytes(
         "{label} is not an ordered sector-prefix transition"
     ))
     .into())
+}
+
+/// Recovers a disposable crash pair through e2fsck's journal replay stage.
+/// # Errors
+/// Returns path conversion, process launch, or journal replay failure.
+fn replay_external_journal(
+    linux: LinuxEnvironment,
+    filesystem: &Path,
+    journal: &Path,
+) -> TaskResult<()> {
+    let filesystem_path = linux.tool_path(filesystem)?;
+    let journal_path = linux.tool_path(journal)?;
+    let mut e2fsck = linux.command("e2fsck");
+    e2fsck.args([
+        "-E",
+        "journal_only",
+        "-y",
+        "-j",
+        &journal_path,
+        &filesystem_path,
+    ]);
+    run_checked(
+        e2fsck,
+        "independent external-journal replay at the commit flush",
+    )
 }
 
 /// Uses e2fsck as an independent oracle for one external-journal crash outcome.
