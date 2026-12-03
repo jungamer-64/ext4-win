@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+artifact-identity = { package = "ext4win-artifact-identity", path = "../artifact-identity" }
 ext4-core = { path = "../../crates/ext4-core" }
 ext4-unicode-gen = { path = "../unicode-gen" }
 sha2.workspace = true

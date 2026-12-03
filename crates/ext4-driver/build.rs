@@ -3,20 +3,15 @@
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
+use artifact_identity::{ArtifactIdentity, BuildIdentity};
 use core::error::Error;
-use std::{ffi::OsString, fs, io, path::PathBuf};
-
-/// Environment variable carrying the one-build production artifact identity.
-const ARTIFACT_ID_ENVIRONMENT: &str = "EXT4WIN_ARTIFACT_ID";
-
-/// Sentinel used by ordinary developer builds that cannot pass the production artifact gate.
-const UNVERIFIED_ARTIFACT_ID: &str = "00000000000000000000000000000000";
-
-/// Linker-visible symbol that keeps the artifact marker in the final PE image.
-const ARTIFACT_ID_SYMBOL: &str = "EXT4WIN_PRODUCTION_ARTIFACT_ID";
+use std::{fs, io, path::PathBuf};
 
 /// File generated into Cargo's build output and embedded verbatim in the driver image.
 const ARTIFACT_ID_RECORD_FILE: &str = "artifact-identity.bin";
+
+/// Compile-time environment variable naming the generated identity record for `lib.rs`.
+const ARTIFACT_ID_RECORD_ENVIRONMENT: &str = "EXT4WIN_ARTIFACT_RECORD";
 
 /// Repository-owned source for the named control-device lifecycle boundary.
 const LIFECYCLE_CONTROL_CONTRACT: &str = "lifecycle-control-v1.txt";
@@ -32,9 +27,6 @@ const OPERATIONAL_TRACE_RUST: &str = "operational-trace-v1.rs";
 
 /// Generated native projection of the operational ETW schema.
 const OPERATIONAL_TRACE_HEADER: &str = "operational-trace-v1.h";
-
-/// Prefix shared with the production reachability verifier.
-const ARTIFACT_ID_MARKER: &str = "EXT4WIN_ARTIFACT_ID=";
 
 /// Native translation units compiled into the driver and tracked by Cargo.
 const NATIVE_SOURCES: &[&str] = &[
@@ -91,11 +83,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     println!("cargo:rerun-if-changed={LIFECYCLE_CONTROL_CONTRACT}");
     println!("cargo:rerun-if-changed={OPERATIONAL_TRACE_CONTRACT}");
-    println!("cargo:rerun-if-env-changed={ARTIFACT_ID_ENVIRONMENT}");
+    println!(
+        "cargo:rerun-if-env-changed={}",
+        artifact_identity::ENVIRONMENT
+    );
 
-    let artifact_id = production_artifact_id()?;
-    println!("cargo:rustc-env={ARTIFACT_ID_ENVIRONMENT}={artifact_id}");
-    write_artifact_identity_record(&artifact_id)?;
+    let record = write_artifact_identity_record(production_artifact_identity()?)?;
+    println!(
+        "cargo:rustc-env={ARTIFACT_ID_RECORD_ENVIRONMENT}={}",
+        record.display()
+    );
     write_lifecycle_control_contract()?;
     write_operational_trace_contract()?;
 
@@ -164,7 +161,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             .ok_or_else(|| io::Error::other("the ext4win link-map path has no parent directory"))?;
         fs::create_dir_all(map_parent)?;
         println!("cargo:rustc-link-arg=/MAP:{}", map_path.display());
-        println!("cargo:rustc-link-arg=/INCLUDE:{ARTIFACT_ID_SYMBOL}");
+        println!(
+            "cargo:rustc-link-arg=/INCLUDE:{}",
+            artifact_identity::SYMBOL
+        );
     }
 
     native.compile("ext4win_security_capture");
@@ -599,47 +599,33 @@ fn invalid_contract(message: &str) -> io::Error {
 /// # Errors
 ///
 /// Returns an environment or I/O error when Cargo's output directory cannot be resolved or
-/// written.
-fn write_artifact_identity_record(artifact_id: &str) -> Result<(), io::Error> {
+/// written. Returns the record path embedded by `lib.rs`.
+fn write_artifact_identity_record(identity: BuildIdentity) -> Result<PathBuf, io::Error> {
     let out_directory =
         PathBuf::from(std::env::var_os("OUT_DIR").ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "Cargo did not provide OUT_DIR")
         })?);
-    let mut record = String::from(ARTIFACT_ID_MARKER);
-    record.push_str(artifact_id);
-    fs::write(
-        out_directory.join(ARTIFACT_ID_RECORD_FILE),
-        record.as_bytes(),
-    )
+    let path = out_directory.join(ARTIFACT_ID_RECORD_FILE);
+    fs::write(&path, identity.record())?;
+    Ok(path)
 }
 
 /// Validates the externally supplied artifact identity or selects the fail-closed sentinel.
 ///
 /// # Errors
 ///
-/// Returns an input error when a supplied identity is not exactly 32 nonzero hexadecimal digits.
-fn production_artifact_id() -> Result<String, io::Error> {
-    let Some(value) = std::env::var_os(ARTIFACT_ID_ENVIRONMENT) else {
-        return Ok(UNVERIFIED_ARTIFACT_ID.to_owned());
+/// Returns an input error when a supplied identity is not a production identity.
+fn production_artifact_identity() -> Result<BuildIdentity, io::Error> {
+    let Some(value) = std::env::var_os(artifact_identity::ENVIRONMENT) else {
+        return Ok(BuildIdentity::Unverified);
     };
-    let value = value.into_string().map_err(|_: OsString| {
+    let identity = ArtifactIdentity::parse(value.as_encoded_bytes()).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{ARTIFACT_ID_ENVIRONMENT} is not valid Unicode"),
+            format!("{}: {error}", artifact_identity::ENVIRONMENT),
         )
     })?;
-    if value.len() != UNVERIFIED_ARTIFACT_ID.len()
-        || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
-        || value == UNVERIFIED_ARTIFACT_ID
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "{ARTIFACT_ID_ENVIRONMENT} must be 32 hexadecimal digits and cannot be all zero"
-            ),
-        ));
-    }
-    Ok(value)
+    Ok(BuildIdentity::Production(identity))
 }
 
 /// Resolves the fixed linker output consumed by the production artifact gate.

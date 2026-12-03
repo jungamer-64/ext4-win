@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+artifact-identity = { package = "ext4win-artifact-identity", path = "../artifact-identity" }
 pe-unwind = { path = "../pe-unwind" }
 
 [lints]

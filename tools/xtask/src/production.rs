@@ -12,6 +12,7 @@ use crate::{
     },
 };
 use alloc::collections::{BTreeMap, BTreeSet};
+use artifact_identity::{ArtifactIdentity, BuildIdentity};
 use core::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,12 +26,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// Fixed marker prefix embedded in all identity-bound production artifacts.
-const ARTIFACT_ID_MARKER: &str = "EXT4WIN_ARTIFACT_ID=";
-
-/// Sentinel reserved for ordinary builds that did not pass the production workflow.
-pub(crate) const UNVERIFIED_ARTIFACT_ID: &str = "00000000000000000000000000000000";
-
 /// Cargo encoded-rustflags field separator.
 const ENCODED_RUSTFLAGS_SEPARATOR: &str = "\u{1f}";
 
@@ -39,10 +34,6 @@ const ENCODED_RUSTFLAGS_SEPARATOR: &str = "\u{1f}";
 /// `CARGO_ENCODED_RUSTFLAGS` replaces every configured rustflags source, so this list also
 /// carries the static CRT selection of the repository's MSVC target configuration.
 const PRODUCTION_RUSTFLAGS: [&str; 3] = ["-C", "target-feature=+crt-static", "--emit=llvm-ir,link"];
-
-/// Non-sentinel identity shared by one production build's IR, link map, and image.
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) struct ArtifactIdentity(String);
 
 /// Four-component Windows SDK/WDK directory version used to order installed toolsets.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -63,39 +54,32 @@ impl WindowsKitVersion {
     }
 }
 
-impl ArtifactIdentity {
-    /// Creates a process- and instant-bound 128-bit identity.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the system clock predates the Unix epoch, string formatting fails,
-    /// or the generated value equals the reserved all-zero sentinel.
-    pub(crate) fn create(repository_root: &Path) -> TaskResult<Self> {
-        let elapsed = SystemTime::now().duration_since(UNIX_EPOCH)?;
-        let mut hasher = Sha256::new();
-        hasher.update(elapsed.as_nanos().to_le_bytes());
-        hasher.update(host_process::id().to_le_bytes());
-        hasher.update(repository_root.as_os_str().to_string_lossy().as_bytes());
+/// Creates a process- and instant-bound identity for one production build.
+///
+/// # Errors
+///
+/// Returns an error when the system clock predates the Unix epoch or the digest encodes the
+/// developer-build sentinel.
+fn create_artifact_identity(repository_root: &Path) -> TaskResult<ArtifactIdentity> {
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let mut hasher = Sha256::new();
+    hasher.update(elapsed.as_nanos().to_le_bytes());
+    hasher.update(host_process::id().to_le_bytes());
+    hasher.update(repository_root.as_os_str().to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    let bits = digest
+        .get(..16)
+        .ok_or_else(|| io::Error::other("SHA-256 digest is shorter than an artifact identity"))?;
+    Ok(ArtifactIdentity::from_bits(<[u8; 16]>::try_from(bits)?)?)
+}
 
-        let mut value = String::with_capacity(UNVERIFIED_ARTIFACT_ID.len());
-        for byte in hasher.finalize().iter().take(16) {
-            write!(&mut value, "{byte:02x}")?;
-        }
-        if value == UNVERIFIED_ARTIFACT_ID {
-            return Err(io::Error::other("generated the reserved artifact identity").into());
-        }
-        Ok(Self(value))
-    }
-
-    /// Returns the raw 32-digit identity.
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Returns the complete marker embedded in generated artifacts.
-    fn marker(&self) -> String {
-        format!("{ARTIFACT_ID_MARKER}{}", self.0)
-    }
+/// Returns the exact record text that the production build embeds for `identity`.
+///
+/// # Errors
+///
+/// Returns an error only if the record is not UTF-8, which its ASCII encoding excludes.
+fn identity_record(identity: BuildIdentity) -> TaskResult<String> {
+    Ok(String::from_utf8(identity.record().to_vec())?)
 }
 
 /// Digest of all version-controlled and untracked source inputs to a production build.
@@ -366,7 +350,7 @@ pub(crate) fn build_verified_production_bundle(
         verify_ro_interop(repository_root)
     })?;
     let cargo = RepositoryCargo::admit(repository_root)?;
-    let identity = ArtifactIdentity::create(repository_root)?;
+    let identity = create_artifact_identity(repository_root)?;
     build_production_driver(&cargo, &identity)?;
     let artifacts = locate_production_artifacts(repository_root, &identity)?;
     let signed_driver_hash = verify_final_signed_artifact(&artifacts.driver, "production driver")?;
@@ -468,7 +452,7 @@ pub(crate) fn build_verified_production_bundle(
         #[cfg(windows)]
         source: source_before,
         directory: bundle_directory,
-        artifact_id: identity.as_str().to_owned(),
+        artifact_id: identity.to_string(),
         driver_hash: sealed.driver_hash,
         catalog_hash: sealed.catalog_hash,
         inf_hash: sealed.inf_hash,
@@ -503,7 +487,7 @@ fn build_production_driver(cargo: &RepositoryCargo, identity: &ArtifactIdentity)
         ],
     );
     command
-        .env("EXT4WIN_ARTIFACT_ID", identity.as_str())
+        .env(artifact_identity::ENVIRONMENT, identity.to_string())
         .env("CARGO_ENCODED_RUSTFLAGS", encoded_rustflags)
         .env_remove("RUSTFLAGS");
     run_checked(command, "signed production driver build")?;
@@ -531,13 +515,12 @@ fn locate_production_artifacts(
     require_file(&catalog, "cargo-wdk signed package catalog")?;
     require_file(&inf, "cargo-wdk package installation metadata")?;
 
-    let marker = identity.marker();
+    let marker = identity_record(BuildIdentity::Production(*identity))?;
     let mut matching_ir = Vec::new();
     collect_identity_ir(&release_root, &marker, &mut matching_ir)?;
     if matching_ir.len() != 1 {
         return Err(io::Error::other(format!(
-            "expected exactly one release ext4win.ll with identity {}; found {}",
-            identity.as_str(),
+            "expected exactly one release ext4win.ll with identity {identity}; found {}",
             matching_ir.len()
         ))
         .into());
@@ -1040,7 +1023,7 @@ fn write_production_manifest(
 
     let mut manifest = String::new();
     writeln!(&mut manifest, "manifest_version=1")?;
-    writeln!(&mut manifest, "artifact_id={}", identity.as_str())?;
+    writeln!(&mut manifest, "artifact_id={identity}")?;
     writeln!(&mut manifest, "source_snapshot_sha256={source_hash}")?;
     writeln!(&mut manifest, "target=x86_64-pc-windows-msvc")?;
     writeln!(&mut manifest, "profile=release")?;
@@ -1191,7 +1174,7 @@ fn publish_verified_bundle(
     }
     let verified_parent = repository_root.join("target").join("verified-production");
     fs::create_dir_all(&verified_parent)?;
-    let destination = verified_parent.join(identity.as_str());
+    let destination = verified_parent.join(identity.to_string());
     if destination.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -1407,7 +1390,8 @@ mod tests {
             .canonicalize()?;
         let directory = create_task_directory(&repository_root, "artifact-discovery-test")?;
         let verification = (|| -> TaskResult<()> {
-            let identity = ArtifactIdentity::create(&directory)?;
+            let identity = create_artifact_identity(&directory)?;
+            let record = identity_record(BuildIdentity::Production(identity))?;
             let release_root = directory.join("target").join("release");
             let dependencies = release_root.join("deps");
             let package = release_root.join("ext4win_package");
@@ -1418,10 +1402,10 @@ mod tests {
             let link_map = dependencies.join("ext4win.map");
             let ir = dependencies.join("ext4win.ll");
             fs::write(&link_map, b"linker map")?;
-            fs::write(&ir, identity.marker())?;
+            fs::write(&ir, &record)?;
             fs::write(
                 stale.join("ext4win.ll"),
-                format!("{ARTIFACT_ID_MARKER}{UNVERIFIED_ARTIFACT_ID}"),
+                identity_record(BuildIdentity::Unverified)?,
             )?;
             for name in ["ext4win.sys", "ext4win.cat", "ext4win.inf"] {
                 fs::write(package.join(name), b"package artifact")?;
@@ -1442,7 +1426,7 @@ mod tests {
                 return Err(io::Error::other("missing linker map was accepted").into());
             }
             fs::write(&link_map, b"linker map")?;
-            fs::write(stale.join("ext4win.ll"), identity.marker())?;
+            fs::write(stale.join("ext4win.ll"), &record)?;
             if locate_production_artifacts(&directory, &identity).is_ok() {
                 return Err(io::Error::other("ambiguous current-identity IR was accepted").into());
             }
@@ -1586,26 +1570,6 @@ mod tests {
         assert_eq!(identity.source, bundle.source);
     }
 
-    /// Artifact identities satisfy the build-script boundary without using the sentinel.
-    #[test]
-    fn artifact_identity_has_exact_boundary_shape() {
-        let generated = ArtifactIdentity::create(Path::new("repository"));
-        assert!(
-            generated.is_ok(),
-            "artifact identity generation must succeed"
-        );
-        let Some(identity) = generated.ok() else {
-            return;
-        };
-        assert_eq!(identity.as_str().len(), UNVERIFIED_ARTIFACT_ID.len());
-        assert_ne!(identity.as_str(), UNVERIFIED_ARTIFACT_ID);
-        assert!(
-            identity
-                .as_str()
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-        );
-    }
     /// Windows Kit ordering is numeric and rejects noncanonical or partial directory names.
     #[test]
     fn windows_kit_version_parsing_preserves_numeric_tool_order() {

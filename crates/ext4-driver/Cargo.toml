@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [build-dependencies]
+artifact-identity = { package = "ext4win-artifact-identity", path = "../../tools/artifact-identity" }
 cc.workspace = true
 wdk-build.workspace = true
 

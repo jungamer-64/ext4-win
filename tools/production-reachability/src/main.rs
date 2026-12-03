@@ -9,6 +9,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use artifact_identity::{ArtifactIdentity, BuildIdentity};
 use core::fmt;
 use std::{env, fs, io, path::PathBuf, process::ExitCode};
 
@@ -116,18 +117,6 @@ const OPERATION_TIMER_CALLBACK: &str = "ext4win::irp::reactor::timers::operation
 
 /// Required delayed-close and ownership timer callback.
 const ACTOR_TIMER_CALLBACK: &str = "ext4win::irp::reactor::timers::actor_timer_dpc";
-
-/// Prefix retained in both the audited LLVM IR and linked PE image.
-const ARTIFACT_ID_MARKER: &str = "EXT4WIN_ARTIFACT_ID=";
-
-/// Entire marker record length: the fixed prefix followed by 32 hexadecimal digits.
-const ARTIFACT_ID_RECORD_LENGTH: usize = 52;
-
-/// Sentinel emitted for developer builds that are not production artifact bundles.
-const UNVERIFIED_ARTIFACT_ID: &str = "00000000000000000000000000000000";
-
-/// Linker symbol forcing the artifact marker into the final image.
-const ARTIFACT_ID_SYMBOL: &str = "EXT4WIN_PRODUCTION_ARTIFACT_ID";
 
 /// Linked production roots and protocol boundaries required in the final image map.
 /// Discovery ownership is observed at its native channel lifecycle boundary; internal
@@ -517,10 +506,6 @@ struct ArtifactPaths {
     driver: PathBuf,
 }
 
-/// Validated one-build identifier retained in compilation and link outputs.
-#[derive(Debug, Eq, PartialEq)]
-struct ArtifactIdentity(String);
-
 /// Identity-bearing release inputs loaded from disk.
 #[derive(Debug)]
 struct ArtifactBundle {
@@ -635,7 +620,7 @@ fn run() -> GateResult<bool> {
     let mut report = module.analyze_release()?;
     report.violations.extend(stack_violations);
 
-    println!("production artifact identity: {}", bundle.identity.0);
+    println!("production artifact identity: {}", bundle.identity);
     println!("release LLVM IR: {}", bundle.paths.ir.display());
     println!("release link map: {}", bundle.paths.link_map.display());
     println!("signed driver: {}", bundle.paths.driver.display());
@@ -712,12 +697,11 @@ impl ArtifactBundle {
             source,
         })?;
 
-        let ir_identity = ArtifactIdentity::parse(ir.as_bytes(), "LLVM IR")?;
-        let driver_identity = ArtifactIdentity::parse(&driver, "signed driver")?;
+        let ir_identity = sole_artifact_identity(ir.as_bytes(), "LLVM IR")?;
+        let driver_identity = sole_artifact_identity(&driver, "signed driver")?;
         if ir_identity != driver_identity {
             return Err(GateError::InvalidArtifact(format!(
-                "LLVM IR identity {} does not match signed-driver identity {}",
-                ir_identity.0, driver_identity.0
+                "LLVM IR identity {ir_identity} does not match signed-driver identity {driver_identity}"
             )));
         }
 
@@ -736,49 +720,34 @@ impl ArtifactBundle {
     }
 }
 
-impl ArtifactIdentity {
-    /// Extracts the sole valid non-sentinel build identity from artifact bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an artifact error when the marker is absent, malformed, ambiguous, or unverified.
-    fn parse(bytes: &[u8], artifact: &'static str) -> GateResult<Self> {
-        let mut identities = BTreeSet::new();
-        let mut offset = 0_usize;
-        while let Some(remaining) = bytes.get(offset..) {
-            let Some(record) = remaining.get(..ARTIFACT_ID_RECORD_LENGTH) else {
-                break;
-            };
-            let Some(candidate) = record.strip_prefix(ARTIFACT_ID_MARKER.as_bytes()) else {
-                offset = checked_offset(offset, 1, "artifact identity scan")?;
-                continue;
-            };
-            if candidate.iter().all(u8::is_ascii_hexdigit) {
-                let identity = core::str::from_utf8(candidate).map_err(|error| {
-                    GateError::InvalidArtifact(format!(
-                        "{artifact} artifact identity is not UTF-8: {error}"
-                    ))
-                })?;
-                identities.insert(identity.to_ascii_lowercase());
-            }
-            offset = checked_offset(offset, 1, "artifact identity scan")?;
+/// Extracts the sole production build identity from artifact bytes.
+///
+/// # Errors
+///
+/// Returns an artifact error when no record or more than one distinct record is present, or the
+/// only record is the unverified developer-build identity.
+fn sole_artifact_identity(bytes: &[u8], artifact: &'static str) -> GateResult<ArtifactIdentity> {
+    let mut identities = BTreeSet::new();
+    let mut offset = 0_usize;
+    while let Some(remaining) = bytes.get(offset..) {
+        let Some(record) = remaining.get(..artifact_identity::RECORD_LENGTH) else {
+            break;
+        };
+        if let Some(identity) = BuildIdentity::from_record(record) {
+            identities.insert(identity);
         }
+        offset = checked_offset(offset, 1, "artifact identity scan")?;
+    }
 
-        if identities.len() != 1 {
-            return Err(GateError::InvalidArtifact(format!(
-                "{artifact} must contain exactly one 32-digit artifact identity; found {}",
-                identities.len()
-            )));
-        }
-        let identity = identities.into_iter().next().ok_or_else(|| {
-            GateError::InvalidArtifact(format!("{artifact} artifact identity disappeared"))
-        })?;
-        if identity == UNVERIFIED_ARTIFACT_ID {
-            return Err(GateError::InvalidArtifact(format!(
-                "{artifact} carries the unverified developer-build identity"
-            )));
-        }
-        Ok(Self(identity))
+    let mut identities = identities.into_iter();
+    match (identities.next(), identities.next()) {
+        (Some(BuildIdentity::Production(identity)), None) => Ok(identity),
+        (Some(BuildIdentity::Unverified), None) => Err(GateError::InvalidArtifact(format!(
+            "{artifact} carries the unverified developer-build identity"
+        ))),
+        (None, _) | (Some(_), Some(_)) => Err(GateError::InvalidArtifact(format!(
+            "{artifact} must contain exactly one artifact identity record"
+        ))),
     }
 }
 
@@ -820,7 +789,7 @@ impl LinkMap {
 
         let driver_entry = linked_symbol_address(map, DRIVER_ENTRY, "DriverEntry")?;
         let artifact_identity =
-            linked_symbol_address(map, ARTIFACT_ID_SYMBOL, "artifact identity")?;
+            linked_symbol_address(map, artifact_identity::SYMBOL, "artifact identity")?;
 
         Ok(Self {
             timestamp,
@@ -868,8 +837,8 @@ impl LinkMap {
         let linked_identity = image.artifact_identity(image_bytes, self.artifact_identity)?;
         if &linked_identity != identity {
             return Err(GateError::InvalidArtifact(format!(
-                "link-map artifact identity {} resolves to PE identity {}, not LLVM identity {}",
-                self.artifact_identity, linked_identity.0, identity.0
+                "link-map artifact identity {} resolves to PE identity {linked_identity}, not LLVM identity {identity}",
+                self.artifact_identity
             )));
         }
         Ok(())
@@ -1157,11 +1126,13 @@ impl PeImage {
             ))
         })?;
         let marker_end = u64::from(rva)
-            .checked_add(u64::try_from(ARTIFACT_ID_RECORD_LENGTH).map_err(|error| {
-                GateError::InvalidArtifact(format!(
-                    "artifact marker length does not fit u64: {error}"
-                ))
-            })?)
+            .checked_add(
+                u64::try_from(artifact_identity::RECORD_LENGTH).map_err(|error| {
+                    GateError::InvalidArtifact(format!(
+                        "artifact marker length does not fit u64: {error}"
+                    ))
+                })?,
+            )
             .ok_or_else(|| {
                 GateError::InvalidArtifact("artifact marker RVA overflows".to_owned())
             })?;
@@ -1193,7 +1164,7 @@ impl PeImage {
             )?;
             let marker_end = checked_offset(
                 marker_offset,
-                ARTIFACT_ID_RECORD_LENGTH,
+                artifact_identity::RECORD_LENGTH,
                 "artifact marker file range",
             )?;
             let marker = image.get(marker_offset..marker_end).ok_or_else(|| {
@@ -1201,7 +1172,7 @@ impl PeImage {
                     "artifact marker lies outside the driver image".to_owned(),
                 )
             })?;
-            return ArtifactIdentity::parse(marker, "link-map-addressed signed-driver marker");
+            return sole_artifact_identity(marker, "link-map-addressed signed-driver marker");
         }
         Err(GateError::InvalidArtifact(format!(
             "link-map artifact symbol address {linked_address:016x} does not resolve to initialized PE bytes"
@@ -2707,9 +2678,17 @@ fn display_path(
 )]
 mod tests {
     use super::{
-        ACTIVE_CANCEL_CALLBACK, ARTIFACT_ID_MARKER, AnalysisReport, ArtifactIdentity,
-        DURABLE_PUBLISH_ROOT, GateError, IrModule, LinkMap, PeImage, Sink, classify_sink,
+        ACTIVE_CANCEL_CALLBACK, AnalysisReport, DURABLE_PUBLISH_ROOT, GateError, IrModule, LinkMap,
+        PeImage, Sink, classify_sink, sole_artifact_identity,
     };
+    use artifact_identity::{ArtifactIdentity, BuildIdentity, RECORD_LENGTH};
+
+    /// Encodes one fixture production identity as its embedded record.
+    fn identity_record(digits: &[u8]) -> Result<[u8; RECORD_LENGTH], GateError> {
+        let identity = ArtifactIdentity::parse(digits)
+            .map_err(|error| GateError::InvalidArtifact(error.to_string()))?;
+        Ok(BuildIdentity::Production(identity).record())
+    }
 
     /// Builds a minimal driver-shaped LLVM fixture that activates every release contract audit.
     fn release_contract_fixture(
@@ -2945,7 +2924,7 @@ mod tests {
         write_bytes(
             &mut image,
             0x200,
-            format!("{ARTIFACT_ID_MARKER}0123456789abcdef0123456789abcdef").as_bytes(),
+            &identity_record(b"0123456789abcdef0123456789abcdef")?,
         )?;
         if has_certificate {
             write_bytes(&mut image, 0x128, &0x300_u32.to_le_bytes())?;
@@ -2961,25 +2940,26 @@ mod tests {
     /// The build identity must be unique, hexadecimal, and non-sentinel in every artifact.
     #[test]
     fn artifact_identity_is_fail_closed() -> Result<(), GateError> {
-        let valid = format!("{ARTIFACT_ID_MARKER}0123456789abcdef0123456789ABCDEF");
-        let parsed = ArtifactIdentity::parse(valid.as_bytes(), "fixture")?;
+        let valid = identity_record(b"0123456789abcdef0123456789abcdef")?;
+        let parsed = sole_artifact_identity(&valid, "fixture")?;
         require(
-            parsed.0 == "0123456789abcdef0123456789abcdef",
-            "valid artifact identity was not normalized",
+            parsed.to_string() == "0123456789abcdef0123456789abcdef",
+            "valid artifact identity was not recovered",
         )?;
 
-        let sentinel = format!("{ARTIFACT_ID_MARKER}00000000000000000000000000000000");
         require(
-            ArtifactIdentity::parse(sentinel.as_bytes(), "fixture").is_err(),
+            sole_artifact_identity(&BuildIdentity::Unverified.record(), "fixture").is_err(),
             "unverified artifact identity was accepted",
         )?;
 
-        let ambiguous = format!(
-            "{ARTIFACT_ID_MARKER}0123456789abcdef0123456789abcdef\n\
-             {ARTIFACT_ID_MARKER}fedcba9876543210fedcba9876543210"
-        );
+        let ambiguous = [
+            valid.as_slice(),
+            b"\n",
+            &identity_record(b"fedcba9876543210fedcba9876543210")?,
+        ]
+        .concat();
         require(
-            ArtifactIdentity::parse(ambiguous.as_bytes(), "fixture").is_err(),
+            sole_artifact_identity(&ambiguous, "fixture").is_err(),
             "ambiguous artifact identities were accepted",
         )
     }
@@ -2989,8 +2969,8 @@ mod tests {
     fn link_map_is_bound_to_signed_pe() -> Result<(), GateError> {
         let image_bytes = pe_fixture(true)?;
         let image = PeImage::parse(&image_bytes)?;
-        let identity = ArtifactIdentity::parse(
-            format!("{ARTIFACT_ID_MARKER}0123456789abcdef0123456789abcdef").as_bytes(),
+        let identity = sole_artifact_identity(
+            &identity_record(b"0123456789abcdef0123456789abcdef")?,
             "fixture",
         )?;
         let matching = LinkMap::parse(&link_map_fixture(
@@ -3031,7 +3011,7 @@ mod tests {
         write_bytes(
             &mut mismatched_marker_bytes,
             0x200,
-            format!("{ARTIFACT_ID_MARKER}fedcba9876543210fedcba9876543210").as_bytes(),
+            &identity_record(b"fedcba9876543210fedcba9876543210")?,
         )?;
         let mismatched_marker_image = PeImage::parse(&mismatched_marker_bytes)?;
         require(

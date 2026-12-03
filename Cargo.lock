@@ -356,12 +356,17 @@ dependencies = [
  "ext4-core",
  "ext4-security",
  "ext4-shared",
+ "ext4win-artifact-identity",
  "wdk",
  "wdk-alloc",
  "wdk-build",
  "wdk-sys",
  "zeroize",
 ]
+
+[[package]]
+name = "ext4win-artifact-identity"
+version = "0.1.0"
 
 [[package]]
 name = "find-msvc-tools"
@@ -564,6 +569,7 @@ dependencies = [
 name = "production-reachability"
 version = "0.1.0"
 dependencies = [
+ "ext4win-artifact-identity",
  "pe-unwind",
 ]
 
@@ -1096,6 +1102,7 @@ dependencies = [
  "ext4-core",
  "ext4-security",
  "ext4-unicode-gen",
+ "ext4win-artifact-identity",
  "quick-xml",
  "serde",
  "serde_json",

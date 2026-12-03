@@ -39,7 +39,7 @@ use crate::kernel::operational_trace::{
 
 /// Length of the fixed build identity record emitted by the build script.
 const EXT4WIN_PRODUCTION_ARTIFACT_RECORD_LENGTH: usize =
-    concat!("EXT4WIN_ARTIFACT_ID=", env!("EXT4WIN_ARTIFACT_ID")).len();
+    include_bytes!(env!("EXT4WIN_ARTIFACT_RECORD")).len();
 
 /// Build identity shared by the audited LLVM IR, link map, and signed PE image.
 ///
@@ -54,7 +54,7 @@ const EXT4WIN_PRODUCTION_ARTIFACT_RECORD_LENGTH: usize =
 )]
 #[unsafe(no_mangle)]
 static EXT4WIN_PRODUCTION_ARTIFACT_ID: [u8; EXT4WIN_PRODUCTION_ARTIFACT_RECORD_LENGTH] =
-    *include_bytes!(concat!(env!("OUT_DIR"), "/artifact-identity.bin"));
+    *include_bytes!(env!("EXT4WIN_ARTIFACT_RECORD"));
 
 #[cfg(not(test))]
 #[global_allocator]
