@@ -529,18 +529,12 @@ pub struct DirectoryEntry {
     name: Ext4Name,
     /// Typed child identity.
     node: NodeId,
-    /// File type recorded in the directory entry.
-    entry_kind: DirectoryEntryKind,
 }
 
 impl DirectoryEntry {
     /// Creates a listed entry after validating the referenced inode.
-    pub(super) const fn new(name: Ext4Name, node: NodeId, entry_kind: DirectoryEntryKind) -> Self {
-        Self {
-            name,
-            node,
-            entry_kind,
-        }
+    pub(super) const fn new(name: Ext4Name, node: NodeId) -> Self {
+        Self { name, node }
     }
 
     /// Child name visible at the listing boundary.
@@ -549,11 +543,6 @@ impl DirectoryEntry {
         &self.name
     }
 
-    /// Typed child identity.
-    #[must_use]
-    pub const fn node(&self) -> &NodeId {
-        &self.node
-    }
 }
 
 /// One namespace name that links a parent directory to a non-directory inode.

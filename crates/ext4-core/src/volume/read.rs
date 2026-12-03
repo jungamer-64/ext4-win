@@ -1170,7 +1170,6 @@ impl EpochReadView<'_, '_> {
         Ok(DirectoryEntry::new(
             visible_name.try_to_owned_name()?,
             node,
-            entry.kind(),
         ))
     }
 
