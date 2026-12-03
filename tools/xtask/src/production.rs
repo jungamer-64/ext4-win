@@ -372,6 +372,24 @@ pub(crate) fn build_verified_production_bundle(
     let signed_driver_hash = verify_final_signed_artifact(&artifacts.driver, "production driver")?;
     let signed_catalog_hash =
         verify_final_signed_artifact(&artifacts.catalog, "production catalog")?;
+    let cataloged_driver_hash = verify_catalog_member(
+        &artifacts.catalog,
+        &signed_catalog_hash,
+        &artifacts.driver,
+        "production driver",
+    )?;
+    if cataloged_driver_hash != signed_driver_hash {
+        return Err(io::Error::other(
+            "signed driver changed between Authenticode and catalog membership verification",
+        )
+        .into());
+    }
+    let cataloged_inf_hash = verify_catalog_member(
+        &artifacts.catalog,
+        &signed_catalog_hash,
+        &artifacts.inf,
+        "installation metadata",
+    )?;
     let snapshot_directory =
         create_task_directory(repository_root, "production-artifact-snapshot")?;
     let verification = (|| -> TaskResult<SealedProductionArtifacts> {
@@ -384,6 +402,12 @@ pub(crate) fn build_verified_production_bundle(
         if sealed.catalog_hash != signed_catalog_hash {
             return Err(io::Error::other(
                 "signed catalog changed after final Authenticode verification and before analyzer sealing",
+            )
+            .into());
+        }
+        if sealed.inf_hash != cataloged_inf_hash {
+            return Err(io::Error::other(
+                "installation metadata changed after catalog membership verification and before analyzer sealing",
             )
             .into());
         }
@@ -578,6 +602,44 @@ fn verify_final_signed_artifact(path: &Path, description: &str) -> TaskResult<St
         path,
         &before,
         &format!("{description} during final Authenticode verification"),
+    )?;
+    Ok(before)
+}
+
+/// Requires the signed package catalog to list one member's exact bytes.
+///
+/// Embedded and catalog signatures are verified independently; only this lookup binds the driver
+/// and installation metadata to the catalog that PnP installation will trust for the package.
+///
+/// # Errors
+///
+/// Returns an error when `signtool` finds no matching catalog entry under Authenticode policy, or
+/// when the member or catalog bytes change around the lookup. Returns the member's SHA-256.
+fn verify_catalog_member(
+    catalog: &Path,
+    catalog_hash: &str,
+    member: &Path,
+    description: &str,
+) -> TaskResult<String> {
+    let before = sha256_file(member)?;
+    let mut command = Command::new(locate_signtool()?);
+    command
+        .args(["verify", "/pa", "/v", "/c"])
+        .arg(catalog)
+        .arg(member);
+    run_checked(
+        command,
+        &format!("{description} production catalog membership verification"),
+    )?;
+    verify_sha256(
+        member,
+        &before,
+        &format!("{description} during catalog membership verification"),
+    )?;
+    verify_sha256(
+        catalog,
+        catalog_hash,
+        "production catalog during membership verification",
     )?;
     Ok(before)
 }
