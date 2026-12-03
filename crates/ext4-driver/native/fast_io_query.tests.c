@@ -122,11 +122,13 @@ static ULONG ext4win_file_flags(PFILE_OBJECT observed) { assert(observed == &fil
 static UCHAR ext4win_storage_media_state(const void *state) { assert(state == volume.RustState); return 0; }
 static UCHAR ext4win_storage_io_policy(const void *state) { assert(state == volume.RustState); return 0; }
 static ULONG ext4win_section_phase(const void *state) { assert(state == stream.SectionState); return 0; }
+/* Rust owns the decision; this fixture models it from the observations it receives. */
 static BOOLEAN ext4win_fast_io_query_admit(ULONG flags, UCHAR read_access, UCHAR possible,
-    UCHAR media, UCHAR section, UCHAR policy)
+    UCHAR media, UCHAR verify_required, UCHAR section, UCHAR policy)
 {
     assert(stream.MainResource.held && flags == 0 && media == 0 && section == 0 && policy == 0);
-    return read_access && possible;
+    assert(verify_required == verifying);
+    return read_access && possible && !verify_required;
 }
 static BOOLEAN ExTryToAcquireFastMutex(FAST_MUTEX *mutex)
 {

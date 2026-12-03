@@ -1,6 +1,26 @@
 #ifndef EXT4WIN_FAST_IO_TRANSFER_H
 #define EXT4WIN_FAST_IO_TRANSFER_H
 
+/* Rust's cached-transfer decision is evaluated here only to avoid acquiring MainResource,
+ * preparing MDL completion or tracing a request it would refuse; the same decision is
+ * repeated under the resource before any Cc call. */
+_Success_(return != FALSE)
+_Must_inspect_result_
+static BOOLEAN
+ext4win_stream_fast_io_transfer_candidate(
+    _In_ PFILE_OBJECT file,
+    _In_ PLARGE_INTEGER offset,
+    _In_ ULONG length,
+    _In_ ULONG key,
+    _In_ BOOLEAN read,
+    _Out_ PIO_STATUS_BLOCK status,
+    _In_ PDEVICE_OBJECT device,
+    _Outptr_ PEXT4WIN_STREAM_CONTEXT *stream_out)
+{
+    return ext4win_stream_fast_io_stream(file, stream_out) &&
+        ext4win_fast_io_check_if_possible(file, offset, length, TRUE, key, read, status, device);
+}
+
 /* The transfer decision must observe EOF, byte-range locks and oplocks after
  * MainResource acquisition. Success retains the resource and its APC scope
  * through the Cc call; rejection releases both before returning to IRP fallback. */
@@ -18,15 +38,12 @@ ext4win_stream_acquire_fast_io_main(
     _Out_ PIO_STATUS_BLOCK status,
     _In_ PDEVICE_OBJECT device)
 {
-    PEXT4WIN_STREAM_CONTEXT observed;
-
     if (!wait) { return FALSE; }
     /* A throttled write falls back before acquiring MainResource. The queued
      * passive IRP owns deferred admission and its callback lifetime. */
     if (!read && !CcCanIWrite(file, length, FALSE, FALSE)) { return FALSE; }
     wdk_sys_acquire_resource_shared(&stream->MainResource, TRUE);
-    if (!ext4win_stream_fast_io_candidate(file, &observed) || (observed != stream) ||
-        !ext4win_fast_io_check_if_possible(file, offset, length, wait, key, read, status, device) ||
+    if (!ext4win_fast_io_check_if_possible(file, offset, length, wait, key, read, status, device) ||
         (!read && !CcCanIWrite(file, length, FALSE, TRUE))) {
         wdk_sys_release_resource(&stream->MainResource);
         return FALSE;
@@ -54,7 +71,8 @@ ext4win_fast_io_read(
 
     if ((buffer == NULL) || (io_status == NULL) || (file_offset == NULL) ||
         !wait ||
-        !ext4win_stream_fast_io_candidate(file_object, &stream)) {
+        !ext4win_stream_fast_io_transfer_candidate(file_object, file_offset, length,
+            lock_key, TRUE, io_status, device_object, &stream)) {
         return FALSE;
     }
     ext4win_trace_selected(stream, EXT4WIN_TRACE_EVENT_FAST_IO_READ);
@@ -104,9 +122,8 @@ ext4win_fast_io_write(
 
     if ((buffer == NULL) || (io_status == NULL) || (file_offset == NULL) ||
         !wait ||
-        ((ext4win_file_flags(file_object) & FO_WRITE_THROUGH) != 0) ||
-        !ext4win_stream_fast_io_candidate(file_object, &stream) ||
-        !ext4win_handle_allows_cached_write(file_object->FsContext2)) {
+        !ext4win_stream_fast_io_transfer_candidate(file_object, file_offset, length,
+            lock_key, FALSE, io_status, device_object, &stream)) {
         return FALSE;
     }
     ext4win_trace_selected(stream, EXT4WIN_TRACE_EVENT_FAST_IO_WRITE);

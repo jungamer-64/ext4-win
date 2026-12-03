@@ -57,9 +57,8 @@ typedef struct _EXT4WIN_FAST_IO_TRANSFER_OBSERVATION {
     UCHAR Cached, Media, Close, Mutation, ReadAccess, WriteAccess, Policy, WritableData, Archive;
 } EXT4WIN_FAST_IO_TRANSFER_OBSERVATION;
 
-extern UCHAR NTAPI ext4win_handle_allows_cached_write(_In_opt_ const VOID *context);
-extern BOOLEAN NTAPI ext4win_fast_io_admit(ULONG flags, UCHAR cached, UCHAR media, UCHAR close, UCHAR mutation, UCHAR policy);
-extern BOOLEAN NTAPI ext4win_fast_io_query_admit(ULONG flags, UCHAR read_access, UCHAR possible, UCHAR media, UCHAR mutation, UCHAR policy);
+extern BOOLEAN NTAPI ext4win_fast_io_query_admit(ULONG flags, UCHAR read_access, UCHAR possible,
+    UCHAR media, UCHAR verify_required, UCHAR mutation, UCHAR policy);
 extern BOOLEAN NTAPI ext4win_fast_io_check_if_possible(PFILE_OBJECT file, PLARGE_INTEGER offset,
     ULONG length, BOOLEAN wait, ULONG key, BOOLEAN read, PIO_STATUS_BLOCK status, PDEVICE_OBJECT device);
 extern VOID NTAPI ext4win_fast_io_basic_record(const EXT4WIN_FAST_IO_QUERY_SNAPSHOT *snapshot, PFILE_BASIC_INFORMATION output);
@@ -305,27 +304,6 @@ ext4win_stream_fast_io_stream(
     }
     *stream_out = stream;
     return TRUE;
-}
-
-_Success_(return != FALSE)
-static BOOLEAN
-ext4win_stream_fast_io_candidate(
-    _In_ PFILE_OBJECT file_object,
-    _Outptr_ PEXT4WIN_STREAM_CONTEXT *stream_out)
-{
-    PEXT4WIN_STREAM_CONTEXT stream;
-    PEXT4WIN_STREAM_CONTEXT volume;
-    if (!ext4win_stream_fast_io_stream(file_object, &stream)) { return FALSE; }
-    volume = stream->VolumeStream;
-    if (volume == NULL) { return FALSE; }
-    *stream_out = stream;
-    /* Cc copies must not run against sizes it has not observed; the IRP path projects them. */
-    if (InterlockedCompareExchange(&stream->CacheProjectionPending, FALSE, FALSE) != FALSE) {
-        return FALSE;
-    }
-    return ext4win_fast_io_admit(ext4win_file_flags(file_object), file_object->PrivateCacheMap != NULL,
-        ext4win_storage_media_state(volume->RustState), ext4win_storage_close_phase(volume->RustState),
-        (UCHAR)ext4win_section_phase(stream->SectionState), ext4win_storage_io_policy(volume->RustState));
 }
 
 _Success_(return != FALSE)
@@ -953,7 +931,8 @@ ext4win_mdl_read(
     BOOLEAN handled;
 
     if ((mdl_chain == NULL) || (io_status == NULL) || (file_offset == NULL) ||
-        !ext4win_stream_fast_io_candidate(file_object, &stream)) {
+        !ext4win_stream_fast_io_transfer_candidate(file_object, file_offset, length,
+            lock_key, TRUE, io_status, device_object, &stream)) {
         return FALSE;
     }
     ext4win_trace_selected(stream, EXT4WIN_TRACE_EVENT_FAST_IO_MDL_READ);
@@ -1036,9 +1015,8 @@ ext4win_prepare_mdl_write(
     BOOLEAN handled;
 
     if ((mdl_chain == NULL) || (io_status == NULL) || (file_offset == NULL) ||
-        ((ext4win_file_flags(file_object) & FO_WRITE_THROUGH) != 0) ||
-        !ext4win_stream_fast_io_candidate(file_object, &stream) ||
-        !ext4win_handle_allows_cached_write(file_object->FsContext2)) {
+        !ext4win_stream_fast_io_transfer_candidate(file_object, file_offset, length,
+            lock_key, FALSE, io_status, device_object, &stream)) {
         return FALSE;
     }
     ext4win_trace_selected(stream, EXT4WIN_TRACE_EVENT_FAST_IO_MDL_WRITE);

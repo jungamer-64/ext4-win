@@ -56,6 +56,8 @@ const _: () = {
 };
 
 /// Cached transfer admission requires independent media, close and section gates to be open.
+/// A write-through handle needs the IRP path, which completes only after the data is durable;
+/// a Cache Manager copy would complete before writeback.
 fn cached_transfer_admitted(
     flags: u32,
     cached: u8,
@@ -63,6 +65,7 @@ fn cached_transfer_admitted(
     close: u8,
     mutation: u8,
     policy: u8,
+    read: bool,
 ) -> bool {
     media == 0
         && NativeIoPolicy::from_raw(policy).permits(false)
@@ -71,26 +74,7 @@ fn cached_transfer_admitted(
         && cached != 0
         && flags & wdk_sys::FO_NO_INTERMEDIATE_BUFFERING == 0
         && flags & wdk_sys::FO_CACHE_SUPPORTED != 0
-}
-
-/// Native adapters provide observations without owning the admission policy.
-#[cfg(not(test))]
-#[expect(
-    unsafe_code,
-    reason = "the internal scalar ABI exposes only a pure admission decision"
-)]
-#[unsafe(no_mangle)]
-extern "system" fn ext4win_fast_io_admit(
-    flags: u32,
-    cached: u8,
-    media: u8,
-    close: u8,
-    mutation: u8,
-    policy: u8,
-) -> u8 {
-    u8::from(cached_transfer_admitted(
-        flags, cached, media, close, mutation, policy,
-    ))
+        && (read || flags & wdk_sys::FO_WRITE_THROUGH == 0)
 }
 
 /// Query admission does not require cache residency or ordinary transfer admission.
@@ -99,10 +83,12 @@ fn metadata_query_admitted(
     read_access: u8,
     fast_possible: u8,
     media: u8,
+    verify_required: u8,
     mutation: u8,
     policy: u8,
 ) -> bool {
     media == 0
+        && verify_required == 0
         && NativeIoPolicy::from_raw(policy).permits(false)
         && mutation == 0
         && read_access != 0
@@ -122,6 +108,7 @@ extern "system" fn ext4win_fast_io_query_admit(
     read_access: u8,
     fast_possible: u8,
     media: u8,
+    verify_required: u8,
     mutation: u8,
     policy: u8,
 ) -> u8 {
@@ -130,6 +117,7 @@ extern "system" fn ext4win_fast_io_query_admit(
         read_access,
         fast_possible,
         media,
+        verify_required,
         mutation,
         policy,
     ))
@@ -151,8 +139,9 @@ fn admitted_range(offset: i64, length: u32, eof: i64) -> Option<i64> {
 }
 
 /// Observes current Fast I/O admission without reserving it.
-/// Native transfers evaluate this decision under the retained main resource, serializing EOF
-/// changes and conflicting lock grants with the Cache Manager call.
+/// This is the sole cached-transfer decision. Native transfers evaluate it before acquiring the
+/// main resource only to avoid needless acquisition, and again under the retained resource,
+/// which serializes EOF changes and conflicting lock grants with the Cache Manager call.
 /// # Safety
 /// The I/O Manager retains file, offset and status for this callback; no requestor buffer is borrowed.
 #[cfg(not(test))]
@@ -224,6 +213,7 @@ unsafe extern "system" fn ext4win_fast_io_check_if_possible(
         observation.close,
         observation.mutation,
         observation.policy,
+        read != 0,
     ) || !data_transfer_admitted(
         observation.policy,
         observation.writable_data,
@@ -241,9 +231,9 @@ unsafe extern "system" fn ext4win_fast_io_check_if_possible(
             context_address.read()
         };
         observation.write_access == 0
-            || unsafe {
+            || !unsafe {
                 // SAFETY: The retained node FILE_OBJECT keeps its driver-published CCB live.
-                crate::state::ext4win_handle_allows_cached_write(context) == 0
+                crate::state::handle_allows_cached_write(context)
             }
     } {
         return 0;
@@ -408,20 +398,23 @@ mod tests {
     #[test]
     fn transfer_requires_live_cached_in_eof_authority() {
         let flags = wdk_sys::FO_CACHE_SUPPORTED;
-        assert!(cached_transfer_admitted(flags, 1, 0, 0, 0, 0));
-        assert!(!cached_transfer_admitted(flags, 1, 1, 0, 0, 0));
-        assert!(!cached_transfer_admitted(flags, 1, 0, 1, 0, 0));
-        assert!(!cached_transfer_admitted(flags, 1, 0, 0, 1, 0));
-        assert!(cached_transfer_admitted(flags, 1, 0, 0, 0, 1));
-        assert!(!cached_transfer_admitted(flags, 1, 0, 0, 0, 2));
-        assert!(!cached_transfer_admitted(
-            flags | wdk_sys::FO_NO_INTERMEDIATE_BUFFERING,
-            1,
-            0,
-            0,
-            0,
-            0
-        ));
+        for read in [false, true] {
+            assert!(cached_transfer_admitted(flags, 1, 0, 0, 0, 0, read));
+            assert!(!cached_transfer_admitted(flags, 1, 1, 0, 0, 0, read));
+            assert!(!cached_transfer_admitted(flags, 1, 0, 1, 0, 0, read));
+            assert!(!cached_transfer_admitted(flags, 1, 0, 0, 1, 0, read));
+            assert!(cached_transfer_admitted(flags, 1, 0, 0, 0, 1, read));
+            assert!(!cached_transfer_admitted(flags, 1, 0, 0, 0, 2, read));
+            assert!(!cached_transfer_admitted(
+                flags | wdk_sys::FO_NO_INTERMEDIATE_BUFFERING,
+                1,
+                0,
+                0,
+                0,
+                0,
+                read
+            ));
+        }
         assert_eq!(admitted_range(8, 8, 16), Some(8));
         assert_eq!(admitted_range(8, 9, 16), None);
         assert_eq!(admitted_range(-1, 1, 16), None);
@@ -429,11 +422,19 @@ mod tests {
     }
 
     #[test]
+    fn write_through_handles_never_select_cached_writes() {
+        let flags = wdk_sys::FO_CACHE_SUPPORTED | wdk_sys::FO_WRITE_THROUGH;
+        assert!(cached_transfer_admitted(flags, 1, 0, 0, 0, 0, true));
+        assert!(!cached_transfer_admitted(flags, 1, 0, 0, 0, 0, false));
+    }
+
+    #[test]
     fn metadata_query_admission_is_independent_of_cache_residency() {
-        assert!(metadata_query_admitted(0, 1, 1, 0, 0, 0));
-        assert!(!cached_transfer_admitted(0, 0, 0, 0, 0, 0));
-        assert!(!metadata_query_admitted(0, 1, 1, 1, 0, 0));
-        assert!(!metadata_query_admitted(0, 1, 0, 0, 0, 0));
-        assert!(!metadata_query_admitted(0, 1, 1, 0, 0, 2));
+        assert!(metadata_query_admitted(0, 1, 1, 0, 0, 0, 0));
+        assert!(!cached_transfer_admitted(0, 0, 0, 0, 0, 0, true));
+        assert!(!metadata_query_admitted(0, 1, 1, 1, 0, 0, 0));
+        assert!(!metadata_query_admitted(0, 1, 1, 0, 1, 0, 0));
+        assert!(!metadata_query_admitted(0, 1, 0, 0, 0, 0, 0));
+        assert!(!metadata_query_admitted(0, 1, 1, 0, 0, 0, 2));
     }
 }

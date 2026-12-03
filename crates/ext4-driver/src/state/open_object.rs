@@ -1322,27 +1322,24 @@ pub(crate) struct OpenedObject<'owner> {
     handle: NonNull<OpenedHandle>,
 }
 
-/// Observes native cached-write admission from the exact FILE_OBJECT-local CCB.
+/// Observes Fast I/O cached-write admission from the exact FILE_OBJECT-local CCB.
 /// # Safety
 /// A non-null context must be the live driver-published FsContext2 of a node FILE_OBJECT,
-/// retained by the I/O Manager for the entire native callback. No mutable CCB fields are borrowed.
+/// retained by the I/O Manager for the entire Fast I/O callback. No mutable CCB fields are borrowed.
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "the native callback retains its CCB and reads only its atomic policy"
+    reason = "the Fast I/O callback retains its CCB and reads only its atomic policy"
 )]
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "system" fn ext4win_handle_allows_cached_write(
-    context: *const c_void,
-) -> u8 {
+pub(crate) unsafe fn handle_allows_cached_write(context: *const c_void) -> bool {
     let Some(handle) = NonNull::new(context.cast_mut().cast::<OpenedHandle>()) else {
-        return 0;
+        return false;
     };
     let policy = unsafe {
         // SAFETY: The callback retains this driver-created CCB; its policy is independently atomic.
         handle.as_ref().state.timestamps.policy()
     };
-    u8::from(!policy.requires_journaled_write())
+    !policy.requires_journaled_write()
 }
 
 /// Prevalidated FILE_OBJECT position update published after successful data I/O.

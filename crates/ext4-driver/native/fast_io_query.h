@@ -44,10 +44,10 @@ ext4win_fast_io_query_observe(
     if (volume == NULL || !wdk_sys_acquire_resource_shared(&stream->MainResource, wait)) {
         return FALSE;
     }
-    captured = !ext4win_storage_verify_required(volume->RustState) &&
-        ext4win_fast_io_query_admit(ext4win_file_flags(file_object), file_object->ReadAccess,
+    captured = ext4win_fast_io_query_admit(ext4win_file_flags(file_object), file_object->ReadAccess,
             stream->Header.IsFastIoPossible == FastIoIsPossible,
             ext4win_storage_media_state(volume->RustState),
+            ext4win_storage_verify_required(volume->RustState),
             (UCHAR)ext4win_section_phase(stream->SectionState),
             ext4win_storage_io_policy(volume->RustState)) &&
         ext4win_capture_fast_io_query_snapshot(stream, wait, snapshot);
