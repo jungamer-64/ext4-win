@@ -68,7 +68,7 @@ impl LinuxEnvironment {
             let mut command = environment.command(tool);
             command.arg("-V");
 
-            run_checked(command, &format!("required {tool} availability"))?;
+            environment.oracle_output(command, &format!("required {tool} availability"))?;
         }
 
         Ok(environment)
@@ -181,12 +181,13 @@ impl LinuxEnvironment {
     ///
     /// # Errors
     ///
-    /// Returns an error when mke2fs fails, emits non-UTF-8 diagnostics, or omits its version token.
+    /// Returns an error when mke2fs fails or its WSL completion is uncertain, emits non-UTF-8
+    /// diagnostics, or omits its version token.
     fn e2fsprogs_version(self) -> TaskResult<String> {
         let mut command = self.command("mke2fs");
         command.arg("-V");
 
-        let output = run_checked_output(command, "e2fsprogs version query")?;
+        let output = self.oracle_output(command, "e2fsprogs version query")?;
 
         let mut bytes = output.stdout;
         bytes.extend_from_slice(&output.stderr);

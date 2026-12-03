@@ -70,22 +70,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes e2fsprogs
 
-          manifest="tools/xtask/fixtures/journal/provenance.manifest"
-          mapfile -t release_records < <(
-            sed -n 's/^e2fsprogs \([^[:space:]]\+\)$/\1/p' "${manifest}"
-          )
-          if [ "${#release_records[@]}" -ne 1 ]; then
-            echo "${manifest} must contain exactly one e2fsprogs release record" >&2
-            exit 1
-          fi
-
-          expected_release="${release_records[0]}"
-          actual_release="$(mke2fs -V 2>&1 | sed -n 's/^mke2fs \([0-9.]*\).*/\1/p')"
-          if [ "$actual_release" != "$expected_release" ]; then
-            echo "e2fsprogs release must be $expected_release, found $actual_release" >&2
-            exit 1
-          fi
-
       - name: Verify journal interoperability
         run: cargo xtask verify-journal-interop
 
@@ -619,20 +603,6 @@ jobs:
           # live below /usr/sbin on Ubuntu.
           #
           $linuxPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-          $provenanceManifest = `
-            "tools/xtask/fixtures/journal/provenance.manifest"
-          $releaseRecords = @(Get-Content `
-            -LiteralPath $provenanceManifest | ForEach-Object {
-              if ($_ -match '^e2fsprogs ([^\s]+)$') {
-                $Matches[1]
-              }
-            })
-
-          if ($releaseRecords.Count -ne 1) {
-            throw "$provenanceManifest must contain exactly one e2fsprogs release record"
-          }
-
-          $e2fsprogsRelease = $releaseRecords[0]
 
           wsl.exe `
             --distribution Ubuntu-26.04 `
@@ -655,20 +625,6 @@ jobs:
 
           if ($LASTEXITCODE -ne 0) {
             throw "mke2fs is unavailable in WSL"
-          }
-
-          $mke2fsVersion = wsl.exe `
-            --distribution Ubuntu-26.04 `
-            --exec /usr/bin/env `
-            "PATH=$linuxPath" `
-            mke2fs -V 2>&1 | Out-String
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to query the WSL e2fsprogs release"
-          }
-
-          if ($mke2fsVersion -notmatch "(?m)^mke2fs $([regex]::Escape($e2fsprogsRelease))(?:\s|\()") {
-            throw "e2fsprogs release must be $e2fsprogsRelease; mke2fs reported: $mke2fsVersion"
           }
 
           wsl.exe `
