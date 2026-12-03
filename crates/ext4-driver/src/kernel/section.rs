@@ -377,6 +377,22 @@ pub(super) fn ordinary_shared<'a>(
         })
 }
 
+/// Retains exclusive ordinary stream access once no section mutation is in progress.
+///
+/// The returned flag reports whether admission had to wait for a mutation owner. Such an owner may
+/// have published state that a caller's earlier plan did not observe.
+#[cfg(not(test))]
+pub(super) fn ordinary_exclusive<'a>(
+    resource: ResourceRef<'a>,
+    state: &SectionSynchronization,
+) -> (ResourceGuard<'a>, bool) {
+    let (guard, waited) = acquire_callback(state, resource, true, true, SectionAdmission::Ordinary);
+    let guard = guard.unwrap_or_else(|| {
+        super::fatal::KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
+    });
+    (guard, waited)
+}
+
 /// Transfers a successful resource/APC scope to the native paired release callback.
 #[cfg(not(test))]
 fn transfer_callback_scope(guard: Option<ResourceGuard<'_>>) -> u8 {

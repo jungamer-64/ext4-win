@@ -73,8 +73,6 @@ const NATIVE_HEADERS: &[&str] = &[
     "native/notification_access.h",
     "native/stream_metadata.h",
     "native/cache_close.h",
-    "native/data_protection.h",
-    "native/section_deletion.h",
     "native/fs_filter_callbacks.h",
     "native/operational_trace.h",
     "native/volume_publication.h",
@@ -334,6 +332,9 @@ fn write_operational_trace_contract() -> Result<(), io::Error> {
                 symbol,
                 "CACHED_READ"
                     | "CACHED_WRITE"
+                    | "CACHE_FLUSH"
+                    | "CACHE_COHERENCY"
+                    | "CACHE_CLOSE_WRITEBACK"
                     | "MAPPED_SECTION"
                     | "PAGING_READ"
                     | "PAGING_WRITE"

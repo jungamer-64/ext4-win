@@ -26,18 +26,3 @@ ext4win_cache_may_have_residency(PSECTION_OBJECT_POINTERS sections, PERESOURCE r
     wdk_sys_release_resource(resource);
     return resident;
 }
-
-/* Ordinary cache/section admission is closed while paging remains available for flush.
- * Existing views retain their own lifetimes; failure to purge residency cannot veto
- * logical dismount. Sealing paging after this call prevents later media writes. */
-_Must_inspect_result_
-static NTSTATUS
-ext4win_cache_close_writeback(PSECTION_OBJECT_POINTERS sections)
-{
-    NTSTATUS status = ext4win_cache_flush(sections);
-    if (NT_SUCCESS(status)) {
-        /* A retained view may prevent purging; its reference still owns that residency. */
-        (VOID)CcPurgeCacheSection(sections, NULL, 0, FALSE);
-    }
-    return status;
-}

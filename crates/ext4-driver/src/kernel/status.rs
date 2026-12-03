@@ -107,6 +107,9 @@ pub(crate) enum DriverError {
     FileClosed,
     /// A native pre-effect resource or cache check denied immediate admission.
     NativeAdmissionDenied,
+    /// The operation's plan was selected from state that may have changed while it waited or
+    /// before its native effect; the owning operation restarts resolution instead of completing.
+    PlanRevalidationRequired,
     /// The finite native-admission retry policy ended before any native effect.
     NativeAdmissionExhausted,
     /// Another caller owns the non-repeatable device lifecycle transition.
@@ -237,6 +240,7 @@ impl DriverError {
             Self::DeletePending => ntstatus(0xC000_0056),
             Self::FileClosed => ntstatus(0xC000_0128),
             Self::NativeAdmissionDenied => wdk_sys::STATUS_CANT_WAIT,
+            Self::PlanRevalidationRequired => STATUS_RETRY,
             Self::NativeAdmissionExhausted => wdk_sys::STATUS_IO_TIMEOUT,
             Self::DeviceBusy => ntstatus(0xC000_009E),
             Self::RawOutcomeUncertain => STATUS_DEVICE_DATA_ERROR,

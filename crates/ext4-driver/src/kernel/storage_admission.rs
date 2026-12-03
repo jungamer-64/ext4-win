@@ -389,34 +389,6 @@ unsafe extern "system" fn ext4win_storage_media_state(state: *const StorageAdmis
     state.media() as u8
 }
 
-/// Observes media presence without exposing its representation to native policy code.
-/// # Safety
-/// The enclosing volume retains `state` throughout this callback.
-#[cfg(not(test))]
-#[expect(
-    unsafe_code,
-    reason = "native callbacks borrow the retained volume admission allocation"
-)]
-#[unsafe(no_mangle)]
-unsafe extern "system" fn ext4win_storage_present(state: *const StorageAdmission) -> u8 {
-    // SAFETY: The native volume retains this allocation through the call.
-    u8::from(unsafe { &*state }.media() == MediaState::Present)
-}
-
-/// Selects already-admitted cache worker execution from the sole Rust policy owner.
-/// # Safety
-/// The enclosing volume retains `state` throughout this callback.
-#[cfg(not(test))]
-#[expect(
-    unsafe_code,
-    reason = "native callbacks borrow the retained volume admission allocation"
-)]
-#[unsafe(no_mangle)]
-unsafe extern "system" fn ext4win_storage_cache_io(state: *const StorageAdmission) -> u8 {
-    // SAFETY: The native volume retains this allocation through the call.
-    u8::from(unsafe { &*state }.admitted_cache_io(false))
-}
-
 /// Selects backing-file section authority after native resource acquisition.
 /// # Safety
 /// The enclosing volume retains `state`; `writable_data` is its committed inode observation.

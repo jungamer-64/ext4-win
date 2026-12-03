@@ -928,7 +928,7 @@ impl MutationRequestOperation {
                     return MutationStep::Transition(self.verify_create_admission(owned));
                 }
                 Err(DriverError::Core(Error::OperationSuspended)) => Err(Error::OperationSuspended),
-                Err(DriverError::CacheManagerFailure(STATUS_RETRY))
+                Err(DriverError::PlanRevalidationRequired)
                     if self.request.kind() == MutationRequestKind::Create
                         && self.pending_existing_create.is_some() =>
                 {

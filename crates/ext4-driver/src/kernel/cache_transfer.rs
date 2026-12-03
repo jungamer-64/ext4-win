@@ -29,7 +29,8 @@ pub(super) fn bounded_length(request: MdlTransferRequest, eof: i64) -> DriverRes
 
 /// Validates a preplanned copy against the current committed EOF under MainResource.
 /// # Errors
-/// Returns invalid parameter for negative offsets and retry when the planned epoch's range no longer fits.
+/// Returns invalid parameter for negative offsets and plan revalidation when the planned epoch's
+/// range no longer fits.
 pub(super) fn validate_copy_range(offset: i64, length: u32, eof: i64) -> DriverResult<()> {
     if offset < 0 {
         return Err(DriverError::InvalidParameter);
@@ -40,9 +41,7 @@ pub(super) fn validate_copy_range(offset: i64, length: u32, eof: i64) -> DriverR
     {
         Ok(())
     } else {
-        Err(DriverError::CacheManagerFailure(
-            super::status::STATUS_RETRY,
-        ))
+        Err(DriverError::PlanRevalidationRequired)
     }
 }
 
@@ -129,15 +128,11 @@ mod tests {
         assert_eq!(validate_copy_range(80, 40, 120), Ok(()));
         assert_eq!(
             validate_copy_range(80, 40, 100),
-            Err(DriverError::CacheManagerFailure(
-                super::super::status::STATUS_RETRY
-            ))
+            Err(DriverError::PlanRevalidationRequired)
         );
         assert_eq!(
             validate_copy_range(i64::MAX, 1, i64::MAX),
-            Err(DriverError::CacheManagerFailure(
-                super::super::status::STATUS_RETRY
-            ))
+            Err(DriverError::PlanRevalidationRequired)
         );
         assert_eq!(
             validate_copy_range(-1, 1, 100),

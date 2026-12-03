@@ -10,8 +10,6 @@
          ? EXCEPTION_EXECUTE_HANDLER                                           \
          : EXCEPTION_CONTINUE_SEARCH)
 #include "cache_close.h"
-#include "data_protection.h"
-#include "section_deletion.h"
 #include "directory_notification.h"
 #include "notification_access.h"
 #include "paging_file.h"
@@ -30,8 +28,6 @@ extern UCHAR NTAPI ext4win_storage_media_state(_In_ const VOID *state);
 extern UCHAR NTAPI ext4win_storage_close_phase(_In_ const VOID *state);
 extern UCHAR NTAPI ext4win_storage_io_policy(_In_ const VOID *state);
 extern UCHAR NTAPI ext4win_storage_verify_required(_In_ const VOID *state);
-extern BOOLEAN NTAPI ext4win_storage_present(const VOID *state);
-extern BOOLEAN NTAPI ext4win_storage_cache_io(const VOID *state);
 extern BOOLEAN NTAPI ext4win_storage_section_io(const VOID *state, BOOLEAN writable, ULONG protection);
 extern BOOLEAN NTAPI ext4win_storage_paging_io(const VOID *state, BOOLEAN write);
 extern UCHAR NTAPI ext4win_storage_cached_policy(const VOID *state);
@@ -171,14 +167,6 @@ ext4win_stream_from_header(_In_ PVOID stream_header)
     return stream;
 }
 
-/* Node cache and Fast I/O admission consult the volume's sole removal authority. */
-static BOOLEAN
-ext4win_stream_storage_available(_In_ PEXT4WIN_STREAM_CONTEXT stream)
-{
-    PEXT4WIN_STREAM_CONTEXT volume = (stream->Kind == 2) ? stream : stream->VolumeStream;
-    return (volume != NULL) && ext4win_storage_present(volume->RustState);
-}
-
 BOOLEAN NTAPI
 ext4win_stream_paging_file_dispatch(PIRP irp, NTSTATUS *status_out)
 {
@@ -201,14 +189,6 @@ VOID NTAPI ext4win_stream_mark_paging_file(PVOID header)
     stream->Header.Flags2 &= (UCHAR)~FSRTL_FLAG2_SUPPORTS_FILTER_CONTEXTS;
     stream->Header.Flags2 |= FSRTL_FLAG2_IS_PAGING_FILE;
     stream->Header.IsFastIoPossible = FastIoIsNotPossible;
-}
-
-/* Cache/Fast I/O authority is independent from lower storage presence. */
-static BOOLEAN
-ext4win_stream_admitted_cache_io_available(_In_ PEXT4WIN_STREAM_CONTEXT stream)
-{
-    PEXT4WIN_STREAM_CONTEXT volume = (stream->Kind == 2) ? stream : stream->VolumeStream;
-    return volume != NULL && ext4win_storage_cache_io(volume->RustState);
 }
 
 /* Only the coherent committed inode projection determines data protection. */
@@ -798,179 +778,26 @@ ext4win_stream_set_namespace_query_fallback(
 
 #include "cache_initialization.h"
 
+/* Rust selects admission, owns MainResource and assigns each result its meaning. */
 _IRQL_requires_max_(APC_LEVEL)
 _Must_inspect_result_
-NTSTATUS
-NTAPI
-ext4win_stream_cache_flush(_In_ PVOID stream_header)
+NTSTATUS NTAPI ext4win_cc_flush(_In_ PVOID stream_header)
 {
     PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(stream_header);
-    NTSTATUS status;
-
-    if (stream == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (!ext4win_stream_storage_available(stream)) { return STATUS_DEVICE_REMOVED; }
-    ext4win_trace_selected(stream, EXT4WIN_TRACE_EVENT_CACHE_FLUSH);
-
-    status = STATUS_SUCCESS;
-    /* Drain cached transfers admitted before volume snapshot exclusion, then flush their data. */
-    (VOID)ext4win_section_acquire_main(stream->SectionState, &stream->MainResource, TRUE, TRUE, NULL);
-    if (!ext4win_stream_storage_available(stream)) {
-        wdk_sys_release_resource(&stream->MainResource);
-        return STATUS_DEVICE_REMOVED;
-    }
-    __try {
-        status = ext4win_cache_flush(&stream->SectionObjects);
-    }
-    __except (EXT4WIN_CATCH_EXPECTED_EXCEPTIONS) {
-        status = GetExceptionCode();
-    }
-    wdk_sys_release_resource(&stream->MainResource);
-    ext4win_trace_status(stream, EXT4WIN_TRACE_EVENT_CACHE_FLUSH, status);
-    return status;
+    __try { return ext4win_cache_flush(&stream->SectionObjects); }
+    __except (EXT4WIN_CATCH_EXPECTED_EXCEPTIONS) { return GetExceptionCode(); }
 }
 
-/* Native close flush preserves active FILE_OBJECT cache maps. Remaining views retain
- * their residency after logical dismount; subsequent paging admission is sealed. */
-_IRQL_requires_(PASSIVE_LEVEL)
+/* Reports only whether Cc released the cache section; a retained view keeps it. */
+_IRQL_requires_max_(APC_LEVEL)
 _Must_inspect_result_
-NTSTATUS NTAPI
-ext4win_stream_cache_close_writeback(_In_ PVOID stream_header)
+NTSTATUS NTAPI ext4win_cc_purge_cache_section(_In_ PVOID stream_header, _Out_ PBOOLEAN purged)
 {
     PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(stream_header);
-    NTSTATUS status = STATUS_SUCCESS;
-    if (stream == NULL) { return STATUS_INVALID_PARAMETER; }
-    ext4win_trace_selected(stream, EXT4WIN_TRACE_EVENT_CACHE_CLOSE_WRITEBACK);
-    if (!ext4win_stream_storage_available(stream)) {
-        ext4win_trace_status(stream, EXT4WIN_TRACE_EVENT_CACHE_CLOSE_WRITEBACK, STATUS_DEVICE_REMOVED);
-        return STATUS_DEVICE_REMOVED;
-    }
-    (VOID)ext4win_section_acquire_main(stream->SectionState, &stream->MainResource, TRUE, TRUE, NULL);
-    __try {
-        if (!ext4win_stream_storage_available(stream)) { status = STATUS_DEVICE_REMOVED; }
-        else {
-            status = ext4win_cache_close_writeback(&stream->SectionObjects);
-        }
-    }
-    __except (EXT4WIN_CATCH_EXPECTED_EXCEPTIONS) { status = GetExceptionCode(); }
-    wdk_sys_release_resource(&stream->MainResource);
-    ext4win_trace_status(stream, EXT4WIN_TRACE_EVENT_CACHE_CLOSE_WRITEBACK, status);
-    return status;
-}
-
-_IRQL_requires_(PASSIVE_LEVEL)
-_Must_inspect_result_
-NTSTATUS
-NTAPI
-ext4win_stream_cache_coherency_flush_and_purge(_In_ PVOID stream_header)
-{
-    PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(stream_header);
-    IO_STATUS_BLOCK io_status;
-    NTSTATUS status;
-    BOOLEAN waited;
-
-    if (stream == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return STATUS_INVALID_DEVICE_STATE;
-    }
-    io_status.Status = STATUS_SUCCESS;
-    io_status.Information = 0;
-    status = STATUS_SUCCESS;
-    (VOID)ext4win_section_acquire_main(stream->SectionState, &stream->MainResource, TRUE, TRUE, &waited);
-    if (!ext4win_stream_storage_available(stream)) {
-        wdk_sys_release_resource(&stream->MainResource);
-        return STATUS_DEVICE_REMOVED;
-    }
-    ext4win_trace_selected(stream, EXT4WIN_TRACE_EVENT_CACHE_COHERENCY);
-    __try {
-        if ((stream->SectionObjects.DataSectionObject != NULL) ||
-            (stream->SectionObjects.SharedCacheMap != NULL)) {
-            CcCoherencyFlushAndPurgeCache(
-                &stream->SectionObjects,
-                NULL,
-                0,
-                &io_status,
-                0);
-            status = io_status.Status;
-            /* This informational Cc status means invalidation failed, not coherent success. */
-            if (status == STATUS_CACHE_PAGE_LOCKED) {
-                status = STATUS_USER_MAPPED_FILE;
-            }
-        }
-        if (NT_SUCCESS(status) && waited) {
-            status = STATUS_RETRY;
-        }
-    }
-    __except (EXT4WIN_CATCH_EXPECTED_EXCEPTIONS) {
-        status = GetExceptionCode();
-    }
-    wdk_sys_release_resource(&stream->MainResource);
-    ext4win_trace_status(stream, EXT4WIN_TRACE_EVENT_CACHE_COHERENCY, status);
-    return status;
-}
-
-_IRQL_requires_(PASSIVE_LEVEL)
-_Must_inspect_result_
-NTSTATUS
-NTAPI
-ext4win_stream_cache_drain_for_volume_lock(_In_ PVOID stream_header)
-{
-    PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(stream_header);
-    IO_STATUS_BLOCK io_status;
-    NTSTATUS status;
-
-    if (stream == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return STATUS_INVALID_DEVICE_STATE;
-    }
-    if ((stream->SectionObjects.DataSectionObject == NULL) &&
-        (stream->SectionObjects.SharedCacheMap == NULL) &&
-        (stream->SectionObjects.ImageSectionObject == NULL)) {
-        return STATUS_SUCCESS;
-    }
-    ext4win_trace_selected(stream, EXT4WIN_TRACE_EVENT_CACHE_COHERENCY);
-
-    io_status.Status = STATUS_SUCCESS;
-    io_status.Information = 0;
-    status = STATUS_SUCCESS;
-    /* Cc flush acquires paging admission while this drain owns MainResource. Waiting for an
-     * idle section first keeps a sealed mutation's publication from needing this owner. */
-    (VOID)ext4win_section_acquire_main(stream->SectionState, &stream->MainResource, TRUE, TRUE, NULL);
-    __try {
-        if (!MmFlushImageSection(&stream->SectionObjects, MmFlushForWrite)) {
-            status = STATUS_USER_MAPPED_FILE;
-        }
-        else if ((stream->SectionObjects.DataSectionObject != NULL) ||
-                 (stream->SectionObjects.SharedCacheMap != NULL)) {
-            CcCoherencyFlushAndPurgeCache(
-                &stream->SectionObjects,
-                NULL,
-                0,
-                &io_status,
-                0);
-            status = io_status.Status;
-            if (status == STATUS_CACHE_PAGE_LOCKED) {
-                status = STATUS_USER_MAPPED_FILE;
-            }
-        }
-        if (NT_SUCCESS(status) &&
-            ((stream->SectionObjects.DataSectionObject != NULL) ||
-             (stream->SectionObjects.SharedCacheMap != NULL) ||
-             (stream->SectionObjects.ImageSectionObject != NULL))) {
-            status = STATUS_USER_MAPPED_FILE;
-        }
-    }
-    __except (EXT4WIN_CATCH_EXPECTED_EXCEPTIONS) {
-        status = GetExceptionCode();
-    }
-    wdk_sys_release_resource(&stream->MainResource);
-    ext4win_trace_status(stream, EXT4WIN_TRACE_EVENT_CACHE_COHERENCY, status);
-    return status;
+    *purged = FALSE;
+    __try { *purged = CcPurgeCacheSection(&stream->SectionObjects, NULL, 0, FALSE); }
+    __except (EXT4WIN_CATCH_EXPECTED_EXCEPTIONS) { return GetExceptionCode(); }
+    return STATUS_SUCCESS;
 }
 
 _IRQL_requires_max_(APC_LEVEL)
@@ -1497,22 +1324,6 @@ NTSTATUS NTAPI ext4win_mm_flush_image(PVOID header, MMFLUSH_TYPE operation, PBOO
     __except (EXT4WIN_CATCH_EXPECTED_EXCEPTIONS) { return GetExceptionCode(); }
     return STATUS_SUCCESS;
 }
-NTSTATUS NTAPI ext4win_stream_prepare_frozen_data(PVOID header)
-{
-    PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(header);
-    if (stream == NULL) { return STATUS_INVALID_PARAMETER; }
-    __try { return ext4win_prepare_frozen_data(&stream->SectionObjects); }
-    __except (EXT4WIN_CATCH_EXPECTED_EXCEPTIONS) { return GetExceptionCode(); }
-}
-
-NTSTATUS NTAPI ext4win_stream_prepare_deletion(PVOID header)
-{
-    PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(header);
-    if (stream == NULL) { return STATUS_INVALID_PARAMETER; }
-    __try { return ext4win_prepare_section_deletion(&stream->SectionObjects); }
-    __except (EXT4WIN_CATCH_EXPECTED_EXCEPTIONS) { return GetExceptionCode(); }
-}
-
 NTSTATUS NTAPI ext4win_cc_purge_sections(PVOID header)
 {
     PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(header);

@@ -1323,9 +1323,7 @@ impl NodeStream {
                     let main =
                         super::section::ordinary_shared(self.main_resource()?, self.sections.get());
                     if !self.archive_is_set() {
-                        return Err(DriverError::CacheManagerFailure(
-                            crate::kernel::status::STATUS_RETRY,
-                        ));
+                        return Err(DriverError::PlanRevalidationRequired);
                     }
                     if !unsafe {
                         // SAFETY: The same retained request rechecks Cc without waiting under MainResource.
@@ -1362,27 +1360,31 @@ impl NodeStream {
     }
 
     /// Establishes a private cache map before taking the ordinary transfer resource.
+    ///
+    /// Admission is checked before and again under exclusive MainResource, so a refusal never
+    /// enters the Cache Manager. A status raised after entry, including a verification status,
+    /// remains a Cache Manager result.
     /// # Errors
-    /// Returns the exact native initialization or admission failure.
+    /// Returns a paging-file refusal, a cache admission failure, or the exact Cc status.
     #[cfg(not(test))]
-    #[cfg_attr(
-        not(test),
-        expect(
-            unsafe_code,
-            reason = "cache initialization calls the Cache Manager with the raw FILE_OBJECT and native section pointers"
-        )
+    #[expect(
+        unsafe_code,
+        reason = "cache initialization calls the Cache Manager with the raw FILE_OBJECT and native section pointers"
     )]
     fn initialize_cache(&self, file: NonNull<wdk_sys::FILE_OBJECT>) -> DriverResult<()> {
-        let mut verify_before_entry = 0;
+        if self.is_paging_file() {
+            return Err(DriverError::InvalidDeviceRequest);
+        }
+        self.ensure_cache_admission(false)?;
+        let (_main, _waited) =
+            super::section::ordinary_exclusive(self.main_resource()?, self.sections.get());
+        self.ensure_cache_admission(false)?;
         let status = unsafe {
-            // SAFETY: The cache lease retains this exact stream and FILE_OBJECT through Cc initialization.
-            ext4win_stream_cache_initialize(
-                self.header.as_ptr(),
-                file.as_ptr(),
-                &mut verify_before_entry,
-            )
+            // SAFETY: The cache lease retains this exact stream and FILE_OBJECT, and this thread
+            // owns MainResource exclusively through the SEH-protected Cc entry.
+            ext4win_stream_cache_map_initialize(self.header.as_ptr(), file.as_ptr())
         };
-        decode_cache_initialization(status, verify_before_entry)
+        cache_status(status)
     }
 
     /// Executes an already captured MDL IRP without borrowing requestor byte memory.
@@ -1499,42 +1501,24 @@ impl NodeStream {
 
     /// Rejects ordinary cache acquisition independently of lower media presence.
     /// # Errors
-    /// Returns a pre-transfer media-verification requirement, removal, terminal filesystem close,
-    /// or a missing bound volume invariant. Cache-map and MDL-completion preparation may exist.
+    /// Returns a cache admission failure or inode write protection. Cache-map and MDL-completion
+    /// preparation may exist.
     #[cfg(not(test))]
-    #[cfg_attr(
-        not(test),
-        expect(
-            unsafe_code,
-            reason = "ordinary I/O admission observes the native volume admission state and section metadata through raw stream pointers"
-        )
+    #[expect(
+        unsafe_code,
+        reason = "ordinary write admission observes committed inode protection in the native header"
     )]
     fn ensure_ordinary_io(&self, write: bool) -> DriverResult<()> {
-        self.ensure_storage()?;
-        let address = unsafe {
-            // SAFETY: Bound stream lifetime retains the volume's sole admission allocation.
-            ext4win_stream_storage_admission(self.header.as_ptr())
-        };
-        let state = unsafe {
-            // SAFETY: Successful storage validation established this immutable, retained allocation identity.
-            &*address.cast::<StorageAdmission>()
-        };
-        if state.verification_required() {
-            return Err(DriverError::MediaAdmissionRequired);
+        self.ensure_cache_admission(write)?;
+        if write
+            && unsafe {
+                // SAFETY: This stream retains its coherent native metadata; caller holds MainResource.
+                ext4win_stream_data_writable(self.header.as_ptr())
+            } == 0
+        {
+            return Err(DriverError::AccessDenied);
         }
-        if state.admitted_cache_io(write) {
-            if write
-                && unsafe {
-                    // SAFETY: This stream retains its coherent native metadata; caller holds MainResource.
-                    ext4win_stream_data_writable(self.header.as_ptr())
-                } == 0
-            {
-                return Err(DriverError::AccessDenied);
-            }
-            Ok(())
-        } else {
-            Err(DriverError::VolumeDismounted)
-        }
+        Ok(())
     }
 
     /// Acquires one operation-specific, uniquely owned section gate through committed publication.
@@ -1591,15 +1575,7 @@ impl NodeStream {
         );
         let result = (|| {
             #[cfg(not(test))]
-            if unsafe {
-                // SAFETY: The current thread's scalar IRQL is observed before any blocking preparation.
-                wdk_sys::ntddk::KeGetCurrentIrql()
-            } != 0
-            {
-                return Err(DriverError::CacheManagerFailure(
-                    wdk_sys::STATUS_INVALID_DEVICE_STATE,
-                ));
-            }
+            ensure_passive()?;
             let preparation = SectionSynchronization::begin(&self.sections)?;
             #[cfg(not(test))]
             {
@@ -1616,37 +1592,23 @@ impl NodeStream {
                         if reset && !self.flush_image(wdk_sys::_MMFLUSH_TYPE::MmFlushForWrite)? {
                             return Err(DriverError::ShareAccessConflict);
                         }
-                        if reset || sizes.file_size() < self.sizes()?.file_size() {
-                            let mut allowed = 0;
-                            let status = unsafe {
-                                // SAFETY: MainResource and the owning stream retain section storage through SEH.
-                                ext4win_mm_check_truncation(
-                                    self.header.as_ptr(),
-                                    sizes.file_size(),
-                                    &mut allowed,
-                                )
-                            };
-                            cache_status(status)?;
-                            if allowed == 0 {
-                                return Err(DriverError::CacheManagerFailure(
-                                    wdk_sys::STATUS_USER_MAPPED_FILE,
-                                ));
-                            }
+                        if (reset || sizes.file_size() < self.sizes()?.file_size())
+                            && !self.truncation_allowed(sizes.file_size())?
+                        {
+                            return Err(MAPPED_SECTION_CONFLICT);
                         }
-                        self.purge_preparing_sections(DriverError::CacheManagerFailure(
-                            wdk_sys::STATUS_USER_MAPPED_FILE,
-                        ))?;
+                        self.purge_sections(MAPPED_SECTION_CONFLICT)?;
                     }
                     SectionMutationOperation::Delete => {
-                        let status = unsafe {
-                            // SAFETY: MainResource excludes new mappings; preparation admits paging
-                            // while the retained native section set is checked and invalidated.
-                            ext4win_stream_prepare_deletion(self.header.as_ptr())
-                        };
-                        if status == wdk_sys::STATUS_CANNOT_DELETE {
+                        // Preparation admits paging while MM decides whether user mappings or
+                        // write probes prevent deletion. A retained cache section is only
+                        // residency: Cc may keep its pointers after successful invalidation.
+                        if !self.flush_image(wdk_sys::_MMFLUSH_TYPE::MmFlushForDelete)?
+                            || !self.truncation_allowed(0)?
+                        {
                             return Err(DriverError::CannotDelete);
                         }
-                        cache_status(status)?;
+                        self.purge_sections(DriverError::CannotDelete)?;
                     }
                     SectionMutationOperation::WriteOpen => {
                         if !self.flush_image(wdk_sys::_MMFLUSH_TYPE::MmFlushForWrite)? {
@@ -1654,11 +1616,14 @@ impl NodeStream {
                         }
                     }
                     SectionMutationOperation::EnableVerity | SectionMutationOperation::Relocate => {
-                        let status = unsafe {
-                            // SAFETY: MainResource excludes mappings/transfers; preparation permits paging reentry.
-                            ext4win_stream_prepare_frozen_data(self.header.as_ptr())
-                        };
-                        cache_status(status)?;
+                        // Hashing or physical relocation may observe data only after writeback
+                        // and invalidation succeed; paging is sealed only after this flush.
+                        if !self.truncation_allowed(0)?
+                            || !self.flush_image(wdk_sys::_MMFLUSH_TYPE::MmFlushForWrite)?
+                        {
+                            return Err(MAPPED_SECTION_CONFLICT);
+                        }
+                        self.purge_sections(MAPPED_SECTION_CONFLICT)?;
                     }
                 }
                 let paging = unsafe {
@@ -1698,9 +1663,12 @@ impl NodeStream {
 
 impl StreamContext {
     /// Flushes all dirty cached pages for this stream and observes the Cache Manager result.
+    ///
+    /// Exclusive MainResource drains cached transfers admitted before volume snapshot exclusion,
+    /// so their data is part of this flush.
     /// # Errors
     ///
-    /// Returns the exact Cache Manager flush status.
+    /// Returns storage revocation or the exact Cache Manager flush status.
     #[cfg_attr(
         not(test),
         expect(
@@ -1711,11 +1679,25 @@ impl StreamContext {
     pub(crate) fn flush_cache(&self) -> DriverResult<()> {
         #[cfg(not(test))]
         {
-            let status = unsafe {
-                // SAFETY: `self` owns the live shared section-object set for this call.
-                ext4win_stream_cache_flush(self.header.as_ptr())
-            };
-            cache_status(status)
+            self.ensure_storage()?;
+            self.trace.record(
+                OperationalPath::CacheFlush,
+                STATUS_SUCCESS,
+                OperationalOutcome::Selected,
+            );
+            let result = (|| {
+                let (_main, _waited) =
+                    super::section::ordinary_exclusive(self.main_resource()?, self.sections.get());
+                self.ensure_storage()?;
+                cache_status(unsafe {
+                    // SAFETY: This stream and its exclusively owned MainResource retain the native
+                    // section-object set through the SEH-protected flush.
+                    ext4win_cc_flush(self.header.as_ptr())
+                })
+            })();
+            self.trace
+                .record_result(OperationalPath::CacheFlush, &result);
+            result
         }
         #[cfg(test)]
         {
@@ -1748,11 +1730,35 @@ impl StreamContext {
     fn close_cache_attempt(&self) -> DriverResult<()> {
         #[cfg(not(test))]
         {
-            let status = unsafe {
-                // SAFETY: The owning stream lease retains this shared native section set.
-                ext4win_stream_cache_close_writeback(self.header.as_ptr())
-            };
-            cache_status(status)
+            self.trace.record(
+                OperationalPath::CacheCloseWriteback,
+                STATUS_SUCCESS,
+                OperationalOutcome::Selected,
+            );
+            let result = (|| {
+                self.ensure_storage()?;
+                let (_main, _waited) =
+                    super::section::ordinary_exclusive(self.main_resource()?, self.sections.get());
+                self.ensure_storage()?;
+                cache_status(unsafe {
+                    // SAFETY: The owning stream lease and exclusive MainResource retain this native
+                    // section set through the SEH-protected flush.
+                    ext4win_cc_flush(self.header.as_ptr())
+                })?;
+                // Ordinary cache and section admission is closed while paging remains available
+                // for this flush; sealing paging afterwards prevents later media writes. A
+                // retained view may keep the cache section, and that reference owns its
+                // residency, so a purge that releases nothing cannot veto logical dismount.
+                let mut purged = 0;
+                cache_status(unsafe {
+                    // SAFETY: The same retained section set and exclusive MainResource cover this
+                    // SEH-protected purge; `purged` is exclusive local output storage.
+                    ext4win_cc_purge_cache_section(self.header.as_ptr(), &mut purged)
+                })
+            })();
+            self.trace
+                .record_result(OperationalPath::CacheCloseWriteback, &result);
+            result
         }
         #[cfg(test)]
         {
@@ -1774,23 +1780,35 @@ impl StreamContext {
     }
 
     /// Performs one coherency attempt, releasing every native resource before returning.
+    ///
+    /// Waiting for a section mutation owner means that owner may have published state the
+    /// caller's plan did not observe; a successful purge then still requires plan revalidation.
     /// # Errors
-    /// Returns the exact Cc/MM failure or the internal plan-revalidation status.
-    #[cfg_attr(
-        not(test),
-        expect(
-            unsafe_code,
-            reason = "the coherency flush and purge call the Cache Manager on the stream's native section-object pointers"
-        )
-    )]
+    /// Returns the exact Cc/MM failure, a mapped-section conflict, storage revocation, or
+    /// [`DriverError::PlanRevalidationRequired`].
     fn coherency_attempt(&self) -> DriverResult<()> {
         #[cfg(not(test))]
         {
-            let status = unsafe {
-                // SAFETY: `self` owns the live shared section-object set for this call.
-                ext4win_stream_cache_coherency_flush_and_purge(self.header.as_ptr())
-            };
-            cache_status(status)
+            ensure_passive()?;
+            let (main, waited) =
+                super::section::ordinary_exclusive(self.main_resource()?, self.sections.get());
+            self.ensure_storage()?;
+            self.trace.record(
+                OperationalPath::CacheCoherency,
+                STATUS_SUCCESS,
+                OperationalOutcome::Selected,
+            );
+            let result = self.purge_sections(MAPPED_SECTION_CONFLICT).and_then(|()| {
+                if waited {
+                    Err(DriverError::PlanRevalidationRequired)
+                } else {
+                    Ok(())
+                }
+            });
+            drop(main);
+            self.trace
+                .record_result(OperationalPath::CacheCoherency, &result);
+            result
         }
         #[cfg(test)]
         {
@@ -1813,22 +1831,37 @@ impl StreamContext {
 
     /// Drains one retained native section set without retaining resources after failure.
     /// # Errors
-    /// Returns the exact native flush or mapping conflict.
-    #[cfg_attr(
-        not(test),
-        expect(
-            unsafe_code,
-            reason = "volume-lock draining calls the Cache Manager on the stream's native section-object pointers"
-        )
-    )]
+    /// Returns the exact native flush failure or a mapped-section conflict.
     fn drain_cache_attempt(&self) -> DriverResult<()> {
         #[cfg(not(test))]
         {
-            let status = unsafe {
-                // SAFETY: `self` owns the live shared section-object set for this call.
-                ext4win_stream_cache_drain_for_volume_lock(self.header.as_ptr())
-            };
-            cache_status(status)
+            ensure_passive()?;
+            if self.section_residency() == 0 {
+                return Ok(());
+            }
+            self.trace.record(
+                OperationalPath::CacheCoherency,
+                STATUS_SUCCESS,
+                OperationalOutcome::Selected,
+            );
+            let result = (|| {
+                // Cc flush acquires paging admission while this drain owns MainResource. Waiting
+                // for an idle section first keeps a sealed mutation's publication from needing
+                // this owner.
+                let (_main, _waited) =
+                    super::section::ordinary_exclusive(self.main_resource()?, self.sections.get());
+                if !self.flush_image(wdk_sys::_MMFLUSH_TYPE::MmFlushForWrite)? {
+                    return Err(MAPPED_SECTION_CONFLICT);
+                }
+                self.purge_sections(MAPPED_SECTION_CONFLICT)?;
+                if self.section_residency() != 0 {
+                    return Err(MAPPED_SECTION_CONFLICT);
+                }
+                Ok(())
+            })();
+            self.trace
+                .record_result(OperationalPath::CacheCoherency, &result);
+            result
         }
         #[cfg(test)]
         {
@@ -1874,15 +1907,15 @@ impl StreamContext {
         }
     }
 
-    /// Revalidates lower storage under operation resource ownership.
+    /// Borrows the bound volume's sole storage admission authority.
     /// # Errors
-    /// Returns removal or a missing bound volume invariant.
+    /// Returns an invariant violation for a stream without a bound volume.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
         reason = "storage admission is observed through the bound volume's raw admission allocation"
     )]
-    fn ensure_storage(&self) -> DriverResult<()> {
+    fn storage_admission(&self) -> DriverResult<&StorageAdmission> {
         let state = NonNull::new(unsafe {
             // SAFETY: Bound node/volume lifetime retains the sole volume admission allocation.
             ext4win_stream_storage_admission(self.header.as_ptr())
@@ -1890,14 +1923,40 @@ impl StreamContext {
                 .cast_mut()
         })
         .ok_or(DriverError::InternalInvariantViolation)?;
-        let state = unsafe {
+        Ok(unsafe {
             // SAFETY: The enclosing stream outlives every borrowed volume observation.
             state.as_ref()
-        };
-        StorageRevocation::of(state.media()).map_or(Ok(()), |revocation| Err(revocation.error()))
+        })
     }
 
-    /// Copies native residency observations only while MainResource is retained.
+    /// Revalidates lower storage under operation resource ownership.
+    /// # Errors
+    /// Returns the revocation cause's failure or a missing bound volume invariant.
+    #[cfg(not(test))]
+    fn ensure_storage(&self) -> DriverResult<()> {
+        StorageRevocation::of(self.storage_admission()?.media())
+            .map_or(Ok(()), |revocation| Err(revocation.error()))
+    }
+
+    /// Admits a Cache Manager entry independently of section-specific write authority.
+    /// # Errors
+    /// Returns the revocation cause's failure, a pre-entry media-verification requirement,
+    /// terminal filesystem close or snapshot/reliability refusal, or a missing bound volume.
+    #[cfg(not(test))]
+    fn ensure_cache_admission(&self, write: bool) -> DriverResult<()> {
+        self.ensure_storage()?;
+        let state = self.storage_admission()?;
+        if state.verification_required() {
+            Err(DriverError::MediaAdmissionRequired)
+        } else if state.admitted_cache_io(write) {
+            Ok(())
+        } else {
+            Err(DriverError::VolumeDismounted)
+        }
+    }
+
+    /// Copies native section residency. Only an observation under MainResource is authoritative;
+    /// an unlocked observation may skip a stream that had no section at that instant.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
@@ -1928,20 +1987,43 @@ impl StreamContext {
         Ok(flushed != 0)
     }
 
-    /// Applies operation-specific rejection to Cc's exact purge result.
+    /// Asks MM whether mapped views admit truncation to `size` under MainResource.
     /// # Errors
-    /// Returns the selected mapped-page conflict or the native failure status.
+    /// Returns the native exception status.
+    #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "truncation admission is queried from the Memory Manager on native section pointers through the SEH-protected boundary"
+    )]
+    fn truncation_allowed(&self, size: i64) -> DriverResult<bool> {
+        let mut allowed = 0;
+        let status = unsafe {
+            // SAFETY: MainResource and the owning stream retain section storage through SEH.
+            ext4win_mm_check_truncation(self.header.as_ptr(), size, &mut allowed)
+        };
+        cache_status(status)?;
+        Ok(allowed != 0)
+    }
+
+    /// Flushes and invalidates resident data/cache sections under exclusive MainResource.
+    ///
+    /// Cc reports a page it could not invalidate with the informational
+    /// `STATUS_CACHE_PAGE_LOCKED`, which is a failed invalidation, not coherent success; the caller
+    /// selects the operation-specific conflict for it.
+    /// # Errors
+    /// Returns `conflict` for a locked page or the exact native failure status.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
         reason = "section purging calls the Cache Manager on native section pointers through the SEH-protected boundary"
     )]
-    fn purge_preparing_sections(&self, conflict: DriverError) -> DriverResult<()> {
+    fn purge_sections(&self, conflict: DriverError) -> DriverResult<()> {
         if self.section_residency() & 3 == 0 {
             return Ok(());
         }
         let status = unsafe {
-            // SAFETY: Preparation retains MainResource and permits paging reentry through this SEH call.
+            // SAFETY: The caller retains MainResource; preparation or ordinary exclusion permits
+            // paging reentry through this SEH call.
             ext4win_cc_purge_sections(self.header.as_ptr())
         };
         if status == wdk_sys::STATUS_CACHE_PAGE_LOCKED {
@@ -2201,15 +2283,30 @@ fn cache_status(status: NTSTATUS) -> DriverResult<()> {
     }
 }
 
-/// Decodes native admission separately from a status raised after entering Cache Manager.
+/// Conflict reported when a mapped view or locked cache page prevents section preparation.
+#[cfg(not(test))]
+const MAPPED_SECTION_CONFLICT: DriverError =
+    DriverError::CacheManagerFailure(wdk_sys::STATUS_USER_MAPPED_FILE);
+
+/// Rejects blocking Cc/MM preparation outside passive execution.
 /// # Errors
-/// A tagged pre-entry gate retains zero-transfer semantics. Untagged failures retain their
-/// original Cc classification; an inconsistent ABI result is an internal invariant failure.
-fn decode_cache_initialization(status: NTSTATUS, verify_before_entry: u8) -> DriverResult<()> {
-    match verify_before_entry {
-        0 => cache_status(status),
-        1 if status == wdk_sys::STATUS_VERIFY_REQUIRED => Err(DriverError::MediaAdmissionRequired),
-        _ => Err(DriverError::InternalInvariantViolation),
+/// Returns the invalid-device-state status before any resource is acquired.
+#[cfg(not(test))]
+#[expect(
+    unsafe_code,
+    reason = "the current thread's scalar IRQL is read from the kernel"
+)]
+fn ensure_passive() -> DriverResult<()> {
+    if unsafe {
+        // SAFETY: Reading the current thread's IRQL has no precondition.
+        wdk_sys::ntddk::KeGetCurrentIrql()
+    } == 0
+    {
+        Ok(())
+    } else {
+        Err(DriverError::CacheManagerFailure(
+            wdk_sys::STATUS_INVALID_DEVICE_STATE,
+        ))
     }
 }
 
@@ -2219,12 +2316,10 @@ fn decode_cache_initialization(status: NTSTATUS, verify_before_entry: u8) -> Dri
     reason = "these declarations expose the audited native advanced-FCB-header ownership boundary"
 )]
 unsafe extern "system" {
-    fn ext4win_stream_cache_initialize(
+    fn ext4win_stream_cache_map_initialize(
         header: *mut c_void,
         file: wdk_sys::PFILE_OBJECT,
-        verify_before_entry: *mut u8,
     ) -> NTSTATUS;
-    fn ext4win_stream_prepare_frozen_data(stream_header: *mut c_void) -> NTSTATUS;
     fn ext4win_stream_data_writable(stream_header: *mut c_void) -> u8;
     fn ext4win_prepare_mdl_completion(
         queue: *const c_void,
@@ -2255,7 +2350,6 @@ unsafe extern "system" {
         owner: wdk_sys::PVOID,
         control_device: wdk_sys::PDEVICE_OBJECT,
     ) -> NTSTATUS;
-    fn ext4win_stream_cache_close_writeback(stream_header: *mut c_void) -> NTSTATUS;
     fn ext4win_stream_volume_control_device(
         stream_header: wdk_sys::PVOID,
     ) -> wdk_sys::PDEVICE_OBJECT;
@@ -2336,12 +2430,8 @@ unsafe extern "system" {
         length: u32,
         buffer: *mut c_void,
     ) -> NTSTATUS;
-    fn ext4win_stream_cache_flush(stream_header: wdk_sys::PVOID) -> NTSTATUS;
-
-    fn ext4win_stream_cache_coherency_flush_and_purge(stream_header: wdk_sys::PVOID) -> NTSTATUS;
-
-    fn ext4win_stream_cache_drain_for_volume_lock(stream_header: wdk_sys::PVOID) -> NTSTATUS;
-
+    fn ext4win_cc_flush(stream_header: *mut c_void) -> NTSTATUS;
+    fn ext4win_cc_purge_cache_section(stream_header: *mut c_void, purged: *mut u8) -> NTSTATUS;
     fn ext4win_stream_main_resource(header: *mut c_void) -> *mut wdk_sys::ERESOURCE;
     fn ext4win_stream_main_owned_exclusive(header: *mut c_void) -> u8;
     fn ext4win_stream_paging_resource(header: *mut c_void) -> *mut wdk_sys::ERESOURCE;
@@ -2353,7 +2443,6 @@ unsafe extern "system" {
         operation: wdk_sys::MMFLUSH_TYPE,
         flushed: *mut u8,
     ) -> NTSTATUS;
-    fn ext4win_stream_prepare_deletion(header: *mut c_void) -> NTSTATUS;
     fn ext4win_cc_purge_sections(header: *mut c_void) -> NTSTATUS;
 
     fn ext4win_stream_cache_uninitialize(
@@ -2385,45 +2474,6 @@ unsafe extern "system" {
     reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
 )]
 mod tests {
-    #[test]
-    fn cache_initialization_verification_requires_native_pre_entry_provenance() {
-        use super::decode_cache_initialization;
-        for (status, marker, expected) in [
-            (
-                wdk_sys::STATUS_VERIFY_REQUIRED,
-                1,
-                Err(DriverError::MediaAdmissionRequired),
-            ),
-            (
-                wdk_sys::STATUS_VERIFY_REQUIRED,
-                0,
-                Err(DriverError::CacheManagerFailure(
-                    wdk_sys::STATUS_VERIFY_REQUIRED,
-                )),
-            ),
-            (
-                wdk_sys::STATUS_IO_DEVICE_ERROR,
-                0,
-                Err(DriverError::CacheManagerFailure(
-                    wdk_sys::STATUS_IO_DEVICE_ERROR,
-                )),
-            ),
-            (wdk_sys::STATUS_SUCCESS, 0, Ok(())),
-            (
-                wdk_sys::STATUS_SUCCESS,
-                1,
-                Err(DriverError::InternalInvariantViolation),
-            ),
-            (
-                wdk_sys::STATUS_VERIFY_REQUIRED,
-                2,
-                Err(DriverError::InternalInvariantViolation),
-            ),
-        ] {
-            assert_eq!(decode_cache_initialization(status, marker), expected);
-        }
-    }
-
     #[test]
     #[expect(
         unsafe_code,

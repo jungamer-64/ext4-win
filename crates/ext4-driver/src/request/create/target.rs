@@ -10,7 +10,7 @@ use crate::{
     },
     kernel::{
         name_expression::NameCase,
-        status::{DriverError, DriverResult, STATUS_RETRY},
+        status::{DriverError, DriverResult},
     },
     memory::DriverVec,
     metadata::WindowsFileId,
@@ -716,7 +716,7 @@ impl ResolvedNode {
             OpenedNodeMode::Direct
         };
         if !location_matches || current_mode != self.node_mode {
-            return Err(DriverError::CacheManagerFailure(STATUS_RETRY));
+            return Err(DriverError::PlanRevalidationRequired);
         }
         Ok(())
     }

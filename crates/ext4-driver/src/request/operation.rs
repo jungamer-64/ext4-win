@@ -27,7 +27,7 @@ use crate::irp::{MountAdmission, PreparedOplockControl};
 use crate::kernel::cng::CngOperation;
 use crate::kernel::external_journal::{ExclusiveExternalJournal, ExternalJournalCandidates};
 use crate::kernel::operational_trace::{OperationalOutcome, OperationalPath, OperationalTrace};
-use crate::kernel::status::{DriverError, DriverResult, STATUS_FILE_LOCK_CONFLICT, STATUS_RETRY};
+use crate::kernel::status::{DriverError, DriverResult, STATUS_FILE_LOCK_CONFLICT};
 use crate::kernel::storage::{
     ExternalJournalStorage, LowerStorageDevice, MountedStorage, MountedStorageRoute,
     StorageFailureClass,
@@ -39,14 +39,12 @@ use crate::state::{
     RawVolumeTarget, StreamProjectionOutcome, VolumeLockTransition,
 };
 
-/// Faults the mounted mutation authority only for real Cc/MM failures, not ordinary conflicts or
-/// the internal stale-plan restart signal.
+/// Faults the mounted mutation authority only for real Cc/MM failures, not ordinary conflicts.
 fn record_cache_coherency_failure(error: DriverError, access: &mut MountedVolumeAccess<'_>) {
     if let DriverError::CacheManagerFailure(status) = error
         && status != wdk_sys::STATUS_USER_MAPPED_FILE
         && status != wdk_sys::STATUS_PURGE_FAILED
         && status != STATUS_FILE_LOCK_CONFLICT
-        && status != STATUS_RETRY
     {
         access.record_cache_writeback_failure(status);
     }

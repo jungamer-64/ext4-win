@@ -374,7 +374,7 @@ impl MountedVolumeOperation for ReadRequestOperation {
                         result,
                     }),
                 ) => {
-                    if result == Err(DriverError::CacheManagerFailure(STATUS_RETRY)) {
+                    if result == Err(DriverError::PlanRevalidationRequired) {
                         event = self.restart_current_read(owned, access);
                         continue;
                     }
@@ -391,7 +391,7 @@ impl MountedVolumeOperation for ReadRequestOperation {
                     CompletionEvent::PassiveCompleted(PassiveWorkCompletion::Purge(result)),
                 ) => match result {
                     Ok(()) => (owned, read, OperationEvent::Admitted, true),
-                    Err(DriverError::CacheManagerFailure(STATUS_RETRY)) => {
+                    Err(DriverError::PlanRevalidationRequired) => {
                         event = self.restart_current_read(owned, access);
                         continue;
                     }

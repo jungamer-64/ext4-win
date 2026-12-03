@@ -1247,7 +1247,7 @@ impl MutationRequestOperation {
                 MutationOperationState::CacheWriting { publication },
                 crate::irp::PassiveWorkCompletion::Write { owned, result },
             ) => {
-                if result == Err(DriverError::CacheManagerFailure(STATUS_RETRY)) {
+                if result == Err(DriverError::PlanRevalidationRequired) {
                     return self.restart_resolution(owned, None, None, access);
                 }
                 match crate::request::file_info::finish_cached_write(publication, result) {
@@ -1287,7 +1287,7 @@ impl MutationRequestOperation {
                     },
                     event: OperationEvent::Admitted,
                 },
-                Err(DriverError::CacheManagerFailure(STATUS_RETRY)) => {
+                Err(DriverError::PlanRevalidationRequired) => {
                     self.restart_resolution(owned, None, None, access)
                 }
                 Err(error) => {

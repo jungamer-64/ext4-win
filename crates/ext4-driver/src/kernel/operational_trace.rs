@@ -35,6 +35,33 @@ pub(crate) enum OperationalPath {
     CachedWrite,
     /// Image/cache preparation through section-mutation sealing.
     MappedSection,
+    /// Durability flush of one stream's dirty cached pages under stream exclusion.
+    #[cfg_attr(
+        test,
+        expect(
+            dead_code,
+            reason = "host stream builds omit native Cache Manager flushes"
+        )
+    )]
+    CacheFlush,
+    /// Cache coherency flush and purge, including the volume-lock section drain.
+    #[cfg_attr(
+        test,
+        expect(
+            dead_code,
+            reason = "host stream builds omit native Cache Manager purges"
+        )
+    )]
+    CacheCoherency,
+    /// Terminal-close writeback that retains mapped views.
+    #[cfg_attr(
+        test,
+        expect(
+            dead_code,
+            reason = "host stream builds omit native Cache Manager writeback"
+        )
+    )]
+    CacheCloseWriteback,
     /// DriverEntry after provider registration through successful device publication.
     DriverInitialization,
     /// Secure control device allocation before extension initialization.
@@ -106,6 +133,9 @@ impl OperationalPath {
             Self::CachedRead => contract::TRACE_EVENT_CACHED_READ,
             Self::CachedWrite => contract::TRACE_EVENT_CACHED_WRITE,
             Self::MappedSection => contract::TRACE_EVENT_MAPPED_SECTION,
+            Self::CacheFlush => contract::TRACE_EVENT_CACHE_FLUSH,
+            Self::CacheCoherency => contract::TRACE_EVENT_CACHE_COHERENCY,
+            Self::CacheCloseWriteback => contract::TRACE_EVENT_CACHE_CLOSE_WRITEBACK,
             Self::DriverInitialization => contract::TRACE_EVENT_DRIVER_INITIALIZATION,
             Self::ControlDeviceCreation => contract::TRACE_EVENT_CONTROL_DEVICE_CREATION,
             Self::ReactorInitialization => contract::TRACE_EVENT_REACTOR_INITIALIZATION,

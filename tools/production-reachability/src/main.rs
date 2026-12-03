@@ -200,17 +200,14 @@ const REQUIRED_LINKED_SYMBOLS: &[(&str, &str)] = &[
     ),
     (
         "cache-map initialization",
-        "ext4win_stream_cache_initialize",
+        "ext4win_stream_cache_map_initialize",
     ),
     ("cached read boundary", "ext4win_cc_copy_read"),
     ("cached write boundary", "ext4win_cc_copy_write"),
     ("MDL worker preparation", "ext4win_prepare_mdl_completion"),
     ("native cache-page return", "wdk_sys_cc_complete_mdl_write"),
-    ("cache flush boundary", "ext4win_stream_cache_flush"),
-    (
-        "cache coherency boundary",
-        "ext4win_stream_cache_coherency_flush_and_purge",
-    ),
+    ("cache flush boundary", "ext4win_cc_flush"),
+    ("cache coherency boundary", "ext4win_cc_purge_sections"),
     (
         "cache-map finalization",
         "ext4win_stream_cache_uninitialize",
@@ -2842,13 +2839,13 @@ mod tests {
              ext4win_paging_query_prefix\n\
              ext4win_paging_retire_owner\n\
              ext4win_stream_paging_file_dispatch\n\
-             ext4win_stream_cache_initialize\n\
+             ext4win_stream_cache_map_initialize\n\
              ext4win_cc_copy_read\n\
              ext4win_cc_copy_write\n\
              ext4win_prepare_mdl_completion\n\
              wdk_sys_cc_complete_mdl_write\n\
-             ext4win_stream_cache_flush\n\
-             ext4win_stream_cache_coherency_flush_and_purge\n\
+             ext4win_cc_flush\n\
+             ext4win_cc_purge_sections\n\
              ext4win_stream_cache_uninitialize\n\
              ext4win_stream_oplock_fsctrl\n\
              FsRtlOplockFsctrlEx\n\

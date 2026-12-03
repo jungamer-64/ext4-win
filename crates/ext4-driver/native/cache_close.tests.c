@@ -1,4 +1,4 @@
-/* Exercise close-time cache flush, mapping and residency contracts. */
+/* Exercise cache flush, mapping retention and residency observation contracts. */
 #define assert(condition) do { if (!(condition)) { __builtin_trap(); } } while (0)
 #define _Must_inspect_result_
 #define NTAPI
@@ -24,8 +24,6 @@ typedef struct { unsigned identity; } FILE_OBJECT, *PFILE_OBJECT;
 typedef struct { PMDL MdlAddress; } IRP, *PIRP;
 typedef struct { NTSTATUS Status; ULONG_PTR Information; } IO_STATUS_BLOCK;
 
-#define STATUS_CACHE_PAGE_LOCKED 1
-#define STATUS_USER_MAPPED_FILE (-4)
 typedef struct {
     unsigned dirty; unsigned mapped;
     void *DataSectionObject, *SharedCacheMap, *ImageSectionObject;
@@ -45,7 +43,6 @@ static void wdk_sys_release_resource(PERESOURCE resource)
 }
 static NTSTATUS flush_status;
 static unsigned flush_calls;
-static unsigned purge_calls;
 static void CcFlushCache(PSECTION_OBJECT_POINTERS sections, LARGE_INTEGER *offset,
     ULONG length, IO_STATUS_BLOCK *status)
 {
@@ -54,45 +51,22 @@ static void CcFlushCache(PSECTION_OBJECT_POINTERS sections, LARGE_INTEGER *offse
     status->Status = flush_status;
     if (NT_SUCCESS(flush_status)) { sections->dirty = 0; }
 }
-static BOOLEAN CcPurgeCacheSection(PSECTION_OBJECT_POINTERS sections, LARGE_INTEGER *offset,
-    ULONG length, BOOLEAN uninitialize)
-{
-    assert(offset == NULL && length == 0 && uninitialize == FALSE);
-    purge_calls++;
-    return !sections->mapped;
-}
 #include "cache_close.h"
 
 int main(void)
 {
     FILE_OBJECT file;
     {
-        SECTION_OBJECT_POINTERS sections = { .dirty = 1, .mapped = 0 };
-        flush_status = STATUS_SUCCESS;
-        assert(ext4win_cache_close_writeback(&sections) == STATUS_SUCCESS);
-        assert(purge_calls == 1 && sections.dirty == 0);
-        sections.dirty = 1;
-        sections.mapped = 1;
-        assert(ext4win_cache_close_writeback(&sections) == STATUS_SUCCESS);
-        assert(sections.dirty == 0);
-        assert(sections.mapped == 1 && purge_calls == 2);
-        flush_status = STATUS_UNSUCCESSFUL;
-        sections.dirty = 1;
-        assert(ext4win_cache_close_writeback(&sections) == STATUS_UNSUCCESSFUL);
-        assert(sections.dirty == 1 && sections.mapped == 1 && purge_calls == 2);
-    }
-    {
         SECTION_OBJECT_POINTERS streams[] = {
             { .dirty = 1, .mapped = 1 },
             { .dirty = 1, .mapped = 0 }
         };
-        unsigned purges_before = purge_calls;
         flush_status = STATUS_SUCCESS;
         for (unsigned index = 0; index < 2; index++) {
             assert(ext4win_cache_flush(&streams[index]) == STATUS_SUCCESS);
             assert(streams[index].dirty == 0);
         }
-        assert(streams[0].mapped == 1 && flush_calls == 5 && purge_calls == purges_before);
+        assert(streams[0].mapped == 1 && flush_calls == 2);
         flush_status = STATUS_UNSUCCESSFUL;
         streams[0].dirty = 1;
         assert(ext4win_cache_flush(&streams[0]) == STATUS_UNSUCCESSFUL);

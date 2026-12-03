@@ -344,24 +344,14 @@ fn verify_native_synchronization(root: &Path) -> TaskResult<()> {
 fn verify_cache_manager(root: &Path) -> TaskResult<()> {
     for (name, source, contract) in [
         (
-            "data-protection",
-            "data_protection.tests.c",
-            "native verified-data coherence and mapping admission contract",
-        ),
-        (
-            "section-deletion",
-            "section_deletion.tests.c",
-            "native deletion mapping admission and retained cache residency contract",
-        ),
-        (
             "cache-close",
             "cache_close.tests.c",
-            "native cache close writeback and residency contract",
+            "native cache flush mapping retention and residency observation contract",
         ),
         (
             "cache-initialization",
             "cache_initialization.tests.c",
-            "native pre-Cc verification provenance, resource release, and cache-entry ownership",
+            "native pending size projection before Cache Manager entry and post-entry status",
         ),
         (
             "stream-metadata",
