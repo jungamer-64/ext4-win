@@ -335,11 +335,19 @@ impl EpochReadView<'_, '_> {
     /// Returns malformed inode/xattr/context, storage, allocation or missing-key failure.
     fn fscrypt_key_for_inode(&mut self, inode: &Inode) -> Result<FscryptInodeKey<'_>> {
         let raw = self.read_live_inode_record(inode.id())?;
-        let xattrs = self.read_inode_xattrs_from_live(&raw)?;
+        let context = self.read_fscrypt_context(&raw)?;
+        self.fscrypt_key(context)
+    }
+
+    /// Reads the on-disk context without requiring that its master key is installed.
+    /// # Errors
+    /// Rejects missing or malformed contexts and propagates xattr read failures.
+    fn read_fscrypt_context(&mut self, raw: &LiveInodeRecord) -> Result<FscryptContextV2> {
+        let xattrs = self.read_inode_xattrs_from_live(raw)?;
         let value = xattrs
             .encryption_context()
             .ok_or(Error::InvalidEncryptionContext)?;
-        self.fscrypt_key(FscryptContextV2::parse(value.bytes())?)
+        FscryptContextV2::parse(value.bytes())
     }
 
     /// Prepares a query from committed directory context and the observed key snapshot.
@@ -348,14 +356,15 @@ impl EpochReadView<'_, '_> {
     fn prepare_directory_lookup<'name>(
         &mut self,
         parent: &Inode,
+        context: Option<FscryptContextV2>,
         name: &'name Ext4Name,
         crypto: &mut dyn CryptographicOperation,
     ) -> Result<PreparedDirectoryLookup<'name>> {
         let names = self.superblock.name_semantics(parent)?;
-        if !parent.protection().is_encrypted() || matches!(name.bytes(), b"." | b"..") {
+        let Some(context) = context else {
             return Ok(PreparedDirectoryLookup::Plain(name));
-        }
-        match self.fscrypt_key_for_inode(parent) {
+        };
+        match self.fscrypt_key(context) {
             Ok(key) => PreparedDirectoryLookup::encrypted(name, names, key, crypto),
             Err(Error::MissingEncryptionKey) => Ok(PreparedDirectoryLookup::NoKey(
                 FscryptNoKeyName::from_display(name.bytes())?.ok_or(Error::MissingEncryptionKey)?,
@@ -1105,7 +1114,7 @@ impl EpochReadView<'_, '_> {
     /// Looks up an exact ext4 child name under a directory.
     ///
     /// # Errors
-    /// Returns an error when the parent cannot be enumerated.
+    /// Returns an error for unreadable directory entries or an incompatible child encryption policy.
     pub(super) fn lookup_child(
         &mut self,
         parent: &DirectoryNode,
@@ -1115,18 +1124,35 @@ impl EpochReadView<'_, '_> {
         if parent.protection().is_verity() {
             return Err(Error::UnsupportedVerity);
         }
-        let query = self.prepare_directory_lookup(parent.inode(), name, crypto)?;
+        let context = if parent.protection().is_encrypted() && !matches!(name.bytes(), b"." | b"..")
+        {
+            let record = self.read_live_inode_record(parent.inode().id())?;
+            Some(self.read_fscrypt_context(&record)?)
+        } else {
+            None
+        };
+        let query = self.prepare_directory_lookup(parent.inode(), context, name, crypto)?;
         let exact_entry = self.find_raw_directory_entry(parent.inode(), query.query(), crypto)?;
         if let Some(raw) = exact_entry {
+            self.superblock.require_namespace_inode(raw.inode())?;
+            let record = self.read_live_inode_record(raw.inode())?;
+            let inode = record.parse()?;
+            if let Some(context) = context
+                && (!inode.protection().is_encrypted()
+                    || self.read_fscrypt_context(&record)?.policy() != context.policy())
+            {
+                return Err(Error::InvalidEncryptionContext);
+            }
             let stored = if parent.inode().flags().has_casefold() {
-                Some(self.project_directory_name(parent, raw.try_clone()?, crypto)?)
+                self.project_directory_name(parent, raw, crypto)?
             } else {
-                None
+                name.try_to_owned_name()?
             };
-            return Ok(ChildLookup::Found(
-                self.validate_directory_entry(raw, stored.as_ref().unwrap_or(name))?
-                    .into_child(parent.id()),
-            ));
+            return Ok(ChildLookup::Found(super::DirectoryChild::new(
+                parent.id(),
+                stored,
+                LoadedNode::from_inode(inode).id(),
+            )));
         }
         Ok(ChildLookup::NotFound)
     }

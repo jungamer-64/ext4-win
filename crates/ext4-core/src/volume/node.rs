@@ -498,6 +498,11 @@ pub struct DirectoryChild {
 }
 
 impl DirectoryChild {
+    /// Records a child resolved through its parent's namespace policy.
+    pub(super) const fn new(parent: DirectoryNodeId, name: Ext4Name, node: NodeId) -> Self {
+        Self { parent, name, node }
+    }
+
     /// Parent directory containing the child.
     #[must_use]
     pub const fn parent(&self) -> DirectoryNodeId {
@@ -535,16 +540,6 @@ impl DirectoryEntry {
             name,
             node,
             entry_kind,
-        }
-    }
-
-    /// Consumes this validated entry into a typed child without copying its owned name.
-    #[must_use]
-    pub(super) fn into_child(self, parent: DirectoryNodeId) -> DirectoryChild {
-        DirectoryChild {
-            parent,
-            name: self.name,
-            node: self.node,
         }
     }
 

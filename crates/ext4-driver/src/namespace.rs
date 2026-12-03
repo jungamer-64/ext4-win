@@ -39,11 +39,11 @@ pub(crate) fn lookup_child(
             if found.is_some() {
                 return Err(DriverError::AmbiguousName);
             }
-            found = Some(scanned.into_child());
+            found = Some(scanned.into_entry());
         }
     }
     if let Some(found) = found {
-        return Ok(ChildLookup::Found(found));
+        return Ok(read.lookup_child(parent, found.name())?);
     }
     let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
     while let Some(scanned) = read.next_directory_entry(&mut reader)? {
@@ -57,10 +57,13 @@ pub(crate) fn lookup_child(
             if found.is_some() {
                 return Err(DriverError::AmbiguousName);
             }
-            found = Some(scanned.into_child());
+            found = Some(scanned.into_entry());
         }
     }
-    Ok(found.map_or(ChildLookup::NotFound, ChildLookup::Found))
+    match found {
+        Some(entry) => Ok(read.lookup_child(parent, entry.name())?),
+        None => Ok(ChildLookup::NotFound),
+    }
 }
 
 /// Name that can be losslessly exposed through the Windows UTF-16 namespace.

@@ -76,6 +76,71 @@ fn encrypted_namespace_fixture_from(mut fixture: Fixture) -> Result<(Fixture, Di
 }
 
 #[test]
+fn encrypted_lookup_checks_child_policy_even_without_a_key() -> Result<()> {
+    let (mut fixture, parent) = encrypted_namespace_fixture()?;
+    let name = Ext4Name::new(b"payload")?;
+    let file = fixture.mutate(|pass| {
+        let parent = pass.directory(parent)?;
+        pass.create_file(
+            parent,
+            &name,
+            NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+        )
+        .map(|file| file.id())
+    })?;
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(parent, &name))?,
+        ChildLookup::Found(child) if *child.node() == NodeId::File(file)
+    ));
+    let key = FscryptMasterKey::from_raw(&[7; 32], &mut PlainCrypto)?;
+    let offset = fixture_inode_offset(&fixture.disk, NodeId::File(file))?;
+    let context_start = offset.checked_add(160).ok_or(Error::ArithmeticOverflow)?;
+    let context_end = offset.checked_add(256).ok_or(Error::ArithmeticOverflow)?;
+    for (flags, context) in [(0x80000, None), (0x80800, Some(namespace_context(0x55)))] {
+        fixture
+            .disk
+            .filesystem
+            .get_mut(context_start..context_end)
+            .ok_or(Error::InvalidInode)?
+            .fill(0);
+        fixture
+            .disk
+            .encode_inode(NodeId::File(file), flags, context.as_ref())?;
+        fixture.remount()?;
+        let locked_name = fixture.read(|pass| {
+            let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
+            while let Some(entry) = pass.next_directory_entry(&mut reader)? {
+                if *entry.entry().node() == NodeId::File(file) {
+                    return Ext4Name::new(entry.entry().name().bytes());
+                }
+            }
+            Err(Error::DirectoryEntryNotFound)
+        })?;
+        assert_eq!(
+            fixture.read(|pass| pass.lookup_child(parent, &locked_name)),
+            Err(Error::InvalidEncryptionContext)
+        );
+        let ticket = fixture.coordinator.admit_mutation()?;
+        let change = ResolvedKeyChange::add(
+            &fixture.epoch,
+            &fixture.coordinator,
+            ticket,
+            FscryptMasterKey::from_raw(&[7; 32], &mut PlainCrypto)?,
+        )?;
+        fixture.publish_keys(change)?;
+        assert_eq!(
+            fixture.epoch.fscrypt_key_presence(key.identifier()),
+            FscryptKeyPresence::Present
+        );
+        assert_eq!(
+            fixture.read(|pass| pass.lookup_child(parent, &name)),
+            Err(Error::InvalidEncryptionContext)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn encrypted_casefold_namespace_survives_key_removal_and_index_transitions() -> Result<()> {
     for features in [0, 0x8000] {
         let (mut fixture, parent) =
