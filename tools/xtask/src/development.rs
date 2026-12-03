@@ -18,8 +18,9 @@ use std::{
 #[path = "../../../fuzz/limits.rs"]
 mod fuzz_limits;
 
-/// Fetches locked source inputs and runs formatting, checking, tests, and Clippy without
-/// compiling the WDK crate. Source-notice verification also reads the driver's dependencies.
+/// Fetches locked source inputs and runs formatting, checking, tests, Clippy, and rustdoc over
+/// every default workspace member without compiling the WDK crate. Source-notice verification
+/// also reads the driver's dependencies.
 ///
 /// # Errors
 ///
@@ -45,16 +46,8 @@ pub(crate) fn verify_portable(repository_root: &Path) -> TaskResult<()> {
         "portable Clippy gate",
     )?;
     run_checked(
-        cargo.command(&[
-            "doc",
-            "--locked",
-            "-p",
-            "windows-host",
-            "-p",
-            "ext4-shared",
-            "--no-deps",
-        ]),
-        "shared ownership and host boundary rustdoc gate",
+        cargo.command(&["doc", "--locked", "--no-deps"]),
+        "portable rustdoc gate",
     )?;
     #[cfg(windows)]
     run_checked(

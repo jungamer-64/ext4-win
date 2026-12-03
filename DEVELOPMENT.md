@@ -9,7 +9,7 @@ Cargo commands for a canonical gate.
 
 | Command | Host requirements | What it establishes |
 | --- | --- | --- |
-| `cargo xtask verify-portable` | Windows, Linux, or macOS; network access to fetch every locked dependency source (WDK not required) | Checks formatting and all portable targets, runs the portable tests and Clippy, and documents the shared ownership and host boundaries. |
+| `cargo xtask verify-portable` | Windows, Linux, or macOS; network access to fetch every locked dependency source (WDK not required) | Checks formatting and all portable targets, and runs the portable tests, Clippy, and rustdoc gates. |
 | `cargo xtask verify-windows-host` | Elevated Windows host | Exercises native Windows ETW and token/privilege contracts without installing a driver. |
 | `cargo xtask verify-driver` | Windows with MSVC, WDK, and Clang configured | Checks, tests, lints, and documents the kernel-driver crate and its native boundaries. |
 | `cargo xtask verify-fuzz-replay` | Pinned cargo-fuzz; Windows also requires MSVC AddressSanitizer libraries and Clang compiler-rt | Checks the locked fuzz dependencies and independent seed acceptance, then replays every target's tracked and generated corpus under the bounded harness. |
