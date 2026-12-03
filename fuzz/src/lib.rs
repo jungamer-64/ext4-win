@@ -4,8 +4,9 @@
 
 use ext4_core::{
     CompletedStorageTransfer, DeviceLength, Error, ExternalJournalProbeOperation,
-    ExternalJournalProbeOutcome, ExternalJournalProbeTransition, FscryptKeySet, MountTransition,
-    OperationEvent, StorageCompletion, StorageRequest, StorageTarget,
+    ExternalJournalProbeOutcome, ExternalJournalProbeTransition, FscryptKeySet, MountAccess,
+    MountTransition, OperationEvent, ReadOnlyRecovery, StorageCompletion, StorageRequest,
+    StorageTarget,
 };
 use std::boxed::Box;
 
@@ -19,15 +20,15 @@ const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// Maximum completion-driven transitions before the harness rejects one input.
 const MAX_STEPS: usize = 4096;
 
-/// Access modes exercised by both fuzz targets and the seed-acceptance tests.
-const MOUNT_ACCESS_MODES: [ext4_core::MountAccess; 2] = [
-    ext4_core::MountAccess::ReadWrite,
-    ext4_core::MountAccess::ReadOnly {
-        recovery: ext4_core::ReadOnlyRecovery::Memory {
-            limit: ext4_core::RecoveryMemoryLimit::DEFAULT,
-        },
+/// Recovers into private memory with no backing-media effects.
+const MEMORY_RECOVERY: MountAccess = MountAccess::ReadOnly {
+    recovery: ReadOnlyRecovery::Memory {
+        limit: ext4_core::RecoveryMemoryLimit::DEFAULT,
     },
-];
+};
+
+/// Access modes exercised by both fuzz targets and the seed-acceptance tests.
+const MOUNT_ACCESS_MODES: [MountAccess; 2] = [MountAccess::ReadWrite, MEMORY_RECOVERY];
 
 /// Stable terminal classification used to detect nondeterministic execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,6 +75,8 @@ enum ExternalValidation {
 /// Owns the mutable images seen by one completion-driven execution.
 #[derive(Debug)]
 struct Devices {
+    /// Selects whether recovery can issue writes or flushes to either backing image.
+    access: MountAccess,
     /// Primary ext4 image.
     filesystem: Vec<u8>,
     /// Optional external JBD2 image.
@@ -81,6 +84,15 @@ struct Devices {
 }
 
 impl Devices {
+    /// Creates one private execution copy of each backing image.
+    fn new(filesystem: &[u8], external_journal: Option<&[u8]>, access: MountAccess) -> Self {
+        Self {
+            access,
+            filesystem: filesystem.to_vec(),
+            external_journal: external_journal.map(<[u8]>::to_vec),
+        }
+    }
+
     /// Returns the selected immutable image.
     fn target(&self, target: StorageTarget) -> Option<&[u8]> {
         match target {
@@ -99,6 +111,18 @@ impl Devices {
 
     /// Completes one bounded lower request while retaining its exact owned transfer.
     fn complete(&mut self, request: StorageRequest) -> StorageCompletion {
+        if matches!(
+            self.access,
+            MountAccess::ReadOnly {
+                recovery: ReadOnlyRecovery::Memory { .. }
+            }
+        ) {
+            assert!(
+                matches!(request, StorageRequest::Read { .. }),
+                "memory recovery issued a backing write or flush to {:?}",
+                request.target()
+            );
+        }
         if request.byte_count() > MAX_REQUEST_BYTES {
             return StorageCompletion::failure(
                 CompletedStorageTransfer::from_request(request),
@@ -177,12 +201,9 @@ fn copy_exact(destination: &mut [u8], source: &[u8]) -> bool {
 fn run_mount(
     filesystem: &[u8],
     external_journal: Option<&[u8]>,
-    access: ext4_core::MountAccess,
+    access: MountAccess,
 ) -> MountOutcome {
-    let mut devices = Devices {
-        filesystem: filesystem.to_vec(),
-        external_journal: external_journal.map(<[u8]>::to_vec),
-    };
+    let mut devices = Devices::new(filesystem, external_journal, access);
     let Ok(probe) = Box::try_new(ext4_core::MountProbeOperation::new(
         DeviceLength::from_bytes(u64::try_from(filesystem.len()).unwrap_or(u64::MAX)),
     )) else {
@@ -315,6 +336,26 @@ fn validate_external_journal(
 mod tests {
     use super::*;
     use std::{fs, path::Path};
+
+    #[test]
+    #[should_panic(expected = "memory recovery issued a backing write or flush to Filesystem")]
+    fn memory_recovery_rejects_a_filesystem_write() {
+        let mut devices = Devices::new(&[], None, MEMORY_RECOVERY);
+        let _completion = devices.complete(StorageRequest::Write {
+            target: StorageTarget::Filesystem,
+            offset: ext4_core::ByteOffset::new(0),
+            buffer: vec![0; MAX_REQUEST_BYTES + 1],
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "memory recovery issued a backing write or flush to ExternalJournal")]
+    fn memory_recovery_rejects_an_external_journal_flush() {
+        let mut devices = Devices::new(&[], Some(&[]), MEMORY_RECOVERY);
+        let _completion = devices.complete(StorageRequest::Flush {
+            target: StorageTarget::ExternalJournal,
+        });
+    }
 
     #[test]
     fn internal_journal_corpus_seed_mounts_without_an_external_device() {
