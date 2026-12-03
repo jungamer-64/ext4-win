@@ -1206,6 +1206,119 @@ pub enum InodeKind {
     Symlink,
 }
 
+/// Ext4 namespace kinds without a regular file stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpecialInodeKind {
+    /// Named pipe.
+    Fifo,
+    /// UNIX domain socket.
+    Socket,
+    /// Character device.
+    CharacterDevice,
+    /// Block device.
+    BlockDevice,
+}
+
+/// Special inode metadata for directory enumeration.
+///
+/// The inode number and generation describe the observed allocation. They grant no access to a
+/// device, pipe or socket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpecialInode {
+    /// Observed inode allocation.
+    inode: InodeId,
+    /// Kind selected by the inode's mode field.
+    kind: SpecialInodeKind,
+    /// Inode generation for file reference encoding.
+    generation: InodeGeneration,
+    /// Allocation charge, which can include an external xattr block.
+    allocation_size: FileAllocationSize,
+    /// Permissions for metadata projection.
+    permissions: Ext4Permissions,
+    /// Persisted inode timestamps.
+    times: Ext4Times,
+}
+
+impl SpecialInode {
+    /// Interprets the mode of a live namespace record before any payload mapping is attempted.
+    /// # Errors
+    /// Returns invalid inode metadata for a recognized special kind with incompatible layout flags,
+    /// no namespace links or malformed allocation or time fields.
+    pub(crate) fn parse(
+        inode: InodeId,
+        raw: &[u8],
+        encoding: InodeDataEncoding,
+    ) -> Result<Option<Self>> {
+        let mode = le_u16(raw, disk_offset(0))?;
+        let kind = match mode & MODE_KIND_MASK {
+            0x1000 => SpecialInodeKind::Fifo,
+            0x2000 => SpecialInodeKind::CharacterDevice,
+            0x6000 => SpecialInodeKind::BlockDevice,
+            0xC000 => SpecialInodeKind::Socket,
+            _ => return Ok(None),
+        };
+        let flags = InodeFlags::from_u32(le_u32(raw, disk_offset(32))?);
+        if flags.has_extent_tree()
+            || flags.has_inline_data()
+            || flags.has_indexed_directory()
+            || flags.has_casefold()
+            || flags.is_attribute_value()
+            || flags.protection() != InodeProtection::Plain
+        {
+            return Err(Error::InvalidInode);
+        }
+        Ext4LinkCount::new(le_u16(raw, disk_offset(26))?)?;
+        Ok(Some(Self {
+            inode,
+            kind,
+            generation: InodeGeneration::from_u32(le_u32(raw, disk_offset(100))?),
+            allocation_size: encoding.decode_allocation_size(
+                le_u32(raw, disk_offset(28))?,
+                le_u16(raw, disk_offset(116))?,
+                flags,
+            )?,
+            permissions: Ext4Permissions::new(mode & PERMISSION_BITS)?,
+            times: parse_times(raw)?,
+        }))
+    }
+
+    /// Returns the inode number recorded in the observed directory binding.
+    #[must_use]
+    pub const fn inode(self) -> InodeId {
+        self.inode
+    }
+
+    /// Returns the special inode kind.
+    #[must_use]
+    pub const fn kind(self) -> SpecialInodeKind {
+        self.kind
+    }
+
+    /// Returns the generation of the observed inode allocation.
+    #[must_use]
+    pub const fn generation(self) -> InodeGeneration {
+        self.generation
+    }
+
+    /// Returns the ext4 allocation charge.
+    #[must_use]
+    pub const fn allocation_size(self) -> FileAllocationSize {
+        self.allocation_size
+    }
+
+    /// Returns the persisted POSIX permissions.
+    #[must_use]
+    pub const fn permissions(self) -> Ext4Permissions {
+        self.permissions
+    }
+
+    /// Returns the persisted inode timestamps.
+    #[must_use]
+    pub const fn times(self) -> Ext4Times {
+        self.times
+    }
+}
+
 /// Directory storage shape selected by a validated directory inode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DirectoryStorageKind {

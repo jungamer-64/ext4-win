@@ -3,7 +3,9 @@
 use core::num::NonZeroU64;
 
 use super::htree::HtreePath;
+use super::node::DirectoryEntryTarget;
 use super::scope::*;
+use crate::SpecialInode;
 
 /// Establishes the same initialized-map contract for committed and transaction-overlay readers.
 /// The caller independently excludes security.capability in its corresponding xattr view.
@@ -1038,17 +1040,17 @@ impl EpochReadView<'_, '_> {
                 if matches!(entry.name().bytes(), b"." | b"..") {
                     continue;
                 }
-                match *entry.node() {
-                    NodeId::Directory(child) => {
+                match entry.target() {
+                    DirectoryEntryTarget::Node(NodeId::Directory(child)) => {
                         if visited.contains(&child) || pending.contains(&child) {
                             return Err(Error::InvalidDirectoryEntry);
                         }
                         pending.try_push(child)?;
                     }
-                    node if node == target_node => {
+                    DirectoryEntryTarget::Node(node) if node == target_node => {
                         links.try_push(HardLinkEntry::try_new(directory_id, entry.name())?)?;
                     }
-                    NodeId::File(_) | NodeId::Symlink(_) => {}
+                    DirectoryEntryTarget::Node(_) | DirectoryEntryTarget::Special(_) => {}
                 }
             }
         }
@@ -1163,13 +1165,20 @@ impl EpochReadView<'_, '_> {
     /// Returns an error when `entry` references an inode that cannot be loaded and classified.
     pub(super) fn validate_directory_entry(
         &mut self,
-        entry: RawDirectoryEntry,
+        inode: InodeId,
         visible_name: &Ext4Name,
     ) -> Result<DirectoryEntry> {
-        let node = self.load_inode_node(entry.inode())?.id();
+        self.superblock.require_namespace_inode(inode)?;
+        let record = self.read_raw_inode_record(inode)?;
+        let target =
+            if let Some(special) = SpecialInode::parse(inode, &record.bytes, record.encoding)? {
+                DirectoryEntryTarget::Special(special)
+            } else {
+                DirectoryEntryTarget::Node(LoadedNode::from_inode(record.parse()?).id())
+            };
         Ok(DirectoryEntry::new(
             visible_name.try_to_owned_name()?,
-            node,
+            target,
         ))
     }
 

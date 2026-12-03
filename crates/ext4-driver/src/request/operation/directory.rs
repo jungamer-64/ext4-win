@@ -1,7 +1,7 @@
 //! QueryDirectory owns validated walk dependencies and unpublished output across completions.
 use super::*;
 use crate::request::file_info::{DirectoryQuery, DirectoryQueryStart, DirectorySelection};
-use ext4_core::{DirectoryReadOperation, DirectoryReadTransition};
+use ext4_core::{DirectoryEntryTarget, DirectoryReadOperation, DirectoryReadTransition};
 
 /// The next event belongs exclusively to the comparison read, traversal, or one record's metadata.
 #[derive(Debug)]
@@ -213,45 +213,48 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                         DirectoryReadTransition::Entry {
                             entry,
                             continuation,
-                        } if query.needs_metadata() => {
-                            let read = match continuation
-                                .entry_read(access.mounted_profile(), *entry.entry().node())
+                        } => {
+                            if let DirectoryEntryTarget::Node(node) = entry.entry().target()
+                                && query.needs_metadata()
                             {
-                                Ok(read) => read,
-                                Err(error) => return self.fail(error.into()),
-                            };
-                            self.phase = DirectoryPhase::Metadata {
-                                query,
-                                walk: continuation,
-                                record: entry,
-                                read,
-                            };
-                        }
-                        DirectoryReadTransition::Entry {
-                            entry,
-                            continuation,
-                        } => match query.select(entry, None) {
-                            Ok(DirectorySelection::Skip) => {
-                                self.phase = DirectoryPhase::Walking {
+                                let read =
+                                    match continuation.entry_read(access.mounted_profile(), node) {
+                                        Ok(read) => read,
+                                        Err(error) => return self.fail(error.into()),
+                                    };
+                                self.phase = DirectoryPhase::Metadata {
                                     query,
                                     walk: continuation,
-                                }
-                            }
-                            Ok(DirectorySelection::Full) => return self.finish(query, None),
-                            Ok(DirectorySelection::Record(record)) => {
-                                match query.append_name(record) {
-                                    Ok(true) => return self.finish(query, None),
-                                    Ok(false) => {
+                                    record: entry,
+                                    read,
+                                };
+                            } else {
+                                match query.select(entry, None) {
+                                    Ok(DirectorySelection::Skip) => {
                                         self.phase = DirectoryPhase::Walking {
                                             query,
                                             walk: continuation,
                                         }
                                     }
+                                    Ok(DirectorySelection::Full) => {
+                                        return self.finish(query, None);
+                                    }
+                                    Ok(DirectorySelection::Record(record)) => {
+                                        match query.append_observed(record) {
+                                            Ok(true) => return self.finish(query, None),
+                                            Ok(false) => {
+                                                self.phase = DirectoryPhase::Walking {
+                                                    query,
+                                                    walk: continuation,
+                                                }
+                                            }
+                                            Err(error) => return self.fail(error),
+                                        }
+                                    }
                                     Err(error) => return self.fail(error),
                                 }
                             }
-                            Err(error) => return self.fail(error),
-                        },
+                        }
                         DirectoryReadTransition::Complete(Ok(cursor)) => {
                             return self.finish(query, Some(cursor));
                         }
@@ -272,23 +275,21 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                     record,
                     read,
                 } => {
+                    let DirectoryEntryTarget::Node(node) = record.entry().target() else {
+                        return self.fail(DriverError::InternalInvariantViolation);
+                    };
                     let directory = query.directory();
                     let transition = access.with_metadata_cache(|cache, access| {
                         let context = access.committed_read(cache)?;
                         Ok::<_, DriverError>(read.run(event, context, &mut self.crypto, |pass| {
-                            let metadata = ext4_core::CommittedReadPass::load_node_metadata(
-                                pass,
-                                *record.entry().node(),
-                            )?;
-                            let xattrs = ext4_core::CommittedReadPass::read_xattrs(
-                                pass,
-                                *record.entry().node(),
-                            )?;
+                            let metadata =
+                                ext4_core::CommittedReadPass::load_node_metadata(pass, node)?;
+                            let xattrs = ext4_core::CommittedReadPass::read_xattrs(pass, node)?;
                             let alias = crate::short_name::visible_alias(
                                 pass,
                                 directory,
                                 record.entry().name(),
-                                *record.entry().node(),
+                                node,
                             );
                             if let Err(DriverError::Core(error)) = alias {
                                 return Err(error);

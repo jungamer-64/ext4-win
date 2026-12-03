@@ -110,7 +110,7 @@ fn encrypted_lookup_checks_child_policy_even_without_a_key() -> Result<()> {
         let locked_name = fixture.read(|pass| {
             let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
             while let Some(entry) = pass.next_directory_entry(&mut reader)? {
-                if *entry.entry().node() == NodeId::File(file) {
+                if entry.entry().target() == DirectoryEntryTarget::Node(NodeId::File(file)) {
                     return Ext4Name::new(entry.entry().name().bytes());
                 }
             }
@@ -304,12 +304,16 @@ fn encrypted_casefold_namespace_survives_key_removal_and_index_transitions() -> 
             }
             assert!(entry.name().bytes().len() <= 255);
             assert!(
-                matches!(fixture.read(|pass| pass.lookup_child(parent, entry.name()))?, ChildLookup::Found(found) if found.node() == entry.node())
+                matches!(fixture.read(|pass| pass.lookup_child(parent, entry.name()))?, ChildLookup::Found(found) if DirectoryEntryTarget::Node(*found.node()) == entry.target())
             );
-            match entry.node() {
-                NodeId::File(_) => files.push(entry.name().try_to_owned_name()?),
-                NodeId::Directory(_) => child_name = Some(entry.name().try_to_owned_name()?),
-                NodeId::Symlink(_) => return Err(Error::WrongInodeKind),
+            match entry.target() {
+                DirectoryEntryTarget::Node(NodeId::File(_)) => {
+                    files.push(entry.name().try_to_owned_name()?)
+                }
+                DirectoryEntryTarget::Node(NodeId::Directory(_)) => {
+                    child_name = Some(entry.name().try_to_owned_name()?)
+                }
+                _ => return Err(Error::WrongInodeKind),
             }
         }
         assert_eq!(files.len(), 25);
@@ -886,7 +890,9 @@ fn locked_long_names_support_lookup_and_unlink() -> Result<()> {
         assert!(entry.name().bytes().len() <= 255);
         let visible = entry.name();
         let found = fixture.read(|pass| pass.lookup_child(directory, visible))?;
-        assert!(matches!(found, ChildLookup::Found(child) if child.node() == entry.node()));
+        assert!(
+            matches!(found, ChildLookup::Found(child) if DirectoryEntryTarget::Node(*child.node()) == entry.target())
+        );
         names.push(entry.name().try_to_owned_name()?);
     }
     assert_eq!(names.len(), 3);

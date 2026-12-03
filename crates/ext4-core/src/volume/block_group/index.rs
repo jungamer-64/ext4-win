@@ -487,19 +487,20 @@ fn begin_inode_scan(
             })?;
         }
     }
-    if !attribute
-        && !orphans.contains(raw.id)
-        && let Err(error) = raw.parse()
-    {
-        // Unsupported namespace kinds carry no supported payload traversal. Validation failures
-        // for a recognized inode remain fatal rather than being interpreted as an absent inode.
-        if error == Error::WrongInodeKind
-            && !raw.flags()?.has_inline_data()
-            && !raw.has_extent_tree()?
+    if !attribute && !orphans.contains(raw.id) {
+        // Reserved slots can hold checksummed records with no namespace mode.
+        let flags = raw.flags()?;
+        if raw.id.as_u32() < superblock.first_inode().as_u32()
+            && raw.mode()? == 0
+            && !flags.has_inline_data()
+            && !flags.has_extent_tree()
         {
             return Ok(InodeAllocationScan::Next);
         }
-        return Err(error);
+        if crate::SpecialInode::parse(raw.id, raw.bytes, raw.encoding)?.is_some() {
+            return Ok(InodeAllocationScan::Next);
+        }
+        raw.parse()?;
     }
     let data = InodeData::parse(raw.id, raw.bytes, raw.encoding)?;
     match data.storage() {

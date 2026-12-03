@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::disk_format::dir::DirectoryEntryKind;
 use crate::disk_format::inode::{
     Ext4LinkCount, Ext4Security, Ext4Times, FileAllocationSize, FileSize, Inode, InodeId,
-    InodeKind, InodeProtection,
+    InodeKind, InodeProtection, SpecialInode,
 };
 use crate::disk_format::name::Ext4Name;
 use crate::error::{Error, Result};
@@ -527,14 +527,14 @@ impl DirectoryChild {
 pub struct DirectoryEntry {
     /// Child name visible at the listing boundary.
     name: Ext4Name,
-    /// Typed child identity.
-    node: NodeId,
+    /// Identity or metadata selected by the referenced inode's mode.
+    target: DirectoryEntryTarget,
 }
 
 impl DirectoryEntry {
     /// Creates a listed entry after validating the referenced inode.
-    pub(super) const fn new(name: Ext4Name, node: NodeId) -> Self {
-        Self { name, node }
+    pub(super) const fn new(name: Ext4Name, target: DirectoryEntryTarget) -> Self {
+        Self { name, target }
     }
 
     /// Child name visible at the listing boundary.
@@ -543,6 +543,20 @@ impl DirectoryEntry {
         &self.name
     }
 
+    /// Returns the validated target of this directory entry.
+    #[must_use]
+    pub const fn target(&self) -> DirectoryEntryTarget {
+        self.target
+    }
+}
+
+/// A directory scan can observe special inodes without admitting them to node operations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectoryEntryTarget {
+    /// Inode with a typed identity for filesystem node operations.
+    Node(NodeId),
+    /// Directory-visible metadata for a FIFO, socket, or device inode.
+    Special(SpecialInode),
 }
 
 /// One namespace name that links a parent directory to a non-directory inode.

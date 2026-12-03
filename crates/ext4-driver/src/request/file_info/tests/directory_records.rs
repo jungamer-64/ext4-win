@@ -32,7 +32,7 @@ fn both_directory_classes_serialize_the_bound_alias() {
                 1,
                 &name,
                 DirectoryMetadata {
-                    file,
+                    file: file.into(),
                     ea_size: 0,
                     short_name: Some(alias),
                 },
@@ -76,7 +76,7 @@ fn directory_metadata_preserves_large_eof_and_allocation_charge() {
             1,
             &name,
             DirectoryMetadata {
-                file,
+                file: file.into(),
                 ea_size: 0,
                 short_name: None,
             },
@@ -117,7 +117,7 @@ fn directory_metadata_returns_regular_file_ea_charge() {
                 1,
                 &name,
                 DirectoryMetadata {
-                    file,
+                    file: file.into(),
                     ea_size: 29,
                     short_name: None,
                 },
@@ -240,7 +240,7 @@ fn identity_directory_records_preserve_exact_windows_layouts() {
                 7,
                 &name,
                 super::DirectoryMetadata {
-                    file: metadata,
+                    file: metadata.into(),
                     ea_size: 44,
                     short_name: None,
                 },

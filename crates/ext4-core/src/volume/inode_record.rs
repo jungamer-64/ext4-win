@@ -1589,14 +1589,6 @@ impl<Bytes: AsRef<[u8]>> RawInodeRecord<Bytes> {
         le_u16(self.bytes.as_ref(), disk_offset(INODE_MODE_OFFSET))
     }
 
-    /// Returns whether the raw inode advertises an extent tree.
-    /// # Errors
-    ///
-    /// Returns an error when `i_flags` is truncated before the extent-tree bit can be read.
-    pub(super) fn has_extent_tree(&self) -> Result<bool> {
-        Ok(self.flags()?.has_extent_tree())
-    }
-
     /// Parses the fixed legacy block-map shape used by ext4's reserved resize inode.
     /// # Errors
     ///

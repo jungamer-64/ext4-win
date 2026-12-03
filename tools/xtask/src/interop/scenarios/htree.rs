@@ -965,7 +965,7 @@ fn verify_locked_directory_enumeration(
             let found = drive_internal_core_read(&image, |pass| {
                 pass.lookup_child(directory, entry.name())
             })?;
-            if !matches!(found, ext4_core::ChildLookup::Found(child) if child.node() == entry.node())
+            if !matches!(found, ext4_core::ChildLookup::Found(child) if ext4_core::DirectoryEntryTarget::Node(*child.node()) == entry.target())
             {
                 return Err(
                     io::Error::other("locked name reverse lookup changed its inode").into(),

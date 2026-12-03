@@ -26,10 +26,12 @@ pub(crate) struct WindowsFileId {
 impl WindowsFileId {
     /// Identifies the allocation observed by one coherent inode snapshot.
     pub(crate) const fn of(inode: ext4_core::NodeMetadataSnapshot) -> Self {
-        Self {
-            inode: inode.node().inode(),
-            generation: inode.generation(),
-        }
+        Self::from_inode(inode.node().inode(), inode.generation())
+    }
+
+    /// Encodes an inode allocation that has already been authenticated.
+    pub(crate) const fn from_inode(inode: InodeId, generation: InodeGeneration) -> Self {
+        Self { inode, generation }
     }
 
     /// Decodes an 8-byte Windows file reference.

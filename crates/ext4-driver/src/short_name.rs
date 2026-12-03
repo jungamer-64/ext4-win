@@ -433,7 +433,8 @@ pub(crate) fn prepare(
                 occupied = true;
                 break;
             }
-            if read_alias(read, parent, entry.entry().name(), *entry.entry().node())? == Some(alias)
+            if let ext4_core::DirectoryEntryTarget::Node(node) = entry.entry().target()
+                && read_alias(read, parent, entry.entry().name(), node)? == Some(alias)
             {
                 occupied = true;
                 break;

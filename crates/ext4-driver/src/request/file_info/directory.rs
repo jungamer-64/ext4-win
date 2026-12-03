@@ -281,11 +281,58 @@ fn directory_file_index(ordinal: u64) -> u32 {
 #[derive(Clone, Copy, Debug)]
 struct DirectoryMetadata {
     /// Coherent inode and Windows attribute projection.
-    file: FileMetadata,
+    file: DirectoryFileMetadata,
     /// Windows EA byte charge, without copying EA values into the wire record.
     ea_size: u32,
     /// Alias observed from the same current directory relation.
     short_name: Option<crate::short_name::ShortName>,
+}
+
+/// Windows fields shared by directory information records.
+#[derive(Clone, Copy, Debug)]
+struct DirectoryFileMetadata {
+    /// File reference encoded from the observed inode allocation.
+    file_id: crate::metadata::WindowsFileId,
+    /// Visible length of the file stream.
+    size: FileSize,
+    /// Ext4 allocation charged to the inode.
+    allocation_size: FileAllocationSize,
+    /// Persisted inode timestamps.
+    times: Ext4Times,
+    /// Windows attributes for this entry.
+    file_attributes: u32,
+    /// Whether the entry has a Windows reparse interpretation.
+    reparse_point: FileMetadataReparsePoint,
+}
+
+impl From<FileMetadata> for DirectoryFileMetadata {
+    fn from(file: FileMetadata) -> Self {
+        Self {
+            file_id: file.file_id,
+            size: file.size,
+            allocation_size: file.allocation_size,
+            times: file.times,
+            file_attributes: file.file_attributes,
+            reparse_point: file.reparse_point,
+        }
+    }
+}
+
+impl From<ext4_core::SpecialInode> for DirectoryFileMetadata {
+    fn from(inode: ext4_core::SpecialInode) -> Self {
+        let mut file_attributes = wdk_sys::FILE_ATTRIBUTE_SYSTEM;
+        if inode.permissions().as_u16() & 0o222 == 0 {
+            file_attributes |= wdk_sys::FILE_ATTRIBUTE_READONLY;
+        }
+        Self {
+            file_id: crate::metadata::WindowsFileId::from_inode(inode.inode(), inode.generation()),
+            size: FileSize::from_bytes(0),
+            allocation_size: inode.allocation_size(),
+            times: inode.times(),
+            file_attributes,
+            reparse_point: FileMetadataReparsePoint::None,
+        }
+    }
 }
 
 /// Packs one variable-length directory information record.
@@ -776,11 +823,22 @@ impl DirectoryQuery {
         }))
     }
 
-    /// Serializes a reserved name without reading Windows metadata.
+    /// Serializes a name-only record or a special inode already observed during traversal.
     /// # Errors
     /// Returns record layout or output range failures.
-    pub(crate) fn append_name(&mut self, record: DirectoryRecord) -> DriverResult<bool> {
-        self.append(record, None)
+    pub(crate) fn append_observed(&mut self, record: DirectoryRecord) -> DriverResult<bool> {
+        let metadata = match (self.class, record.entry.entry().target()) {
+            (DirectoryInformationClass::Names, _) => None,
+            (_, ext4_core::DirectoryEntryTarget::Special(inode)) => Some(DirectoryMetadata {
+                file: inode.into(),
+                ea_size: 0,
+                short_name: None,
+            }),
+            (_, ext4_core::DirectoryEntryTarget::Node(_)) => {
+                return Err(DriverError::InternalInvariantViolation);
+            }
+        };
+        self.append(record, metadata)
     }
     /// Serializes a reserved record whose traversal dependencies remain validated.
     /// # Errors
@@ -798,7 +856,7 @@ impl DirectoryQuery {
                 None
             } else {
                 Some(DirectoryMetadata {
-                    file: metadata.into(),
+                    file: FileMetadata::from(metadata).into(),
                     ea_size,
                     short_name,
                 })

@@ -3,6 +3,151 @@
 use super::{xattr::NAMED_ACL, *};
 
 #[test]
+fn directory_enumeration_preserves_special_inodes_and_following_entries() -> Result<()> {
+    const SPECIAL: [(&[u8], u16, u8, SpecialInodeKind); 4] = [
+        (b"pipe", 0o10644, 5, SpecialInodeKind::Fifo),
+        (b"socket", 0o140644, 6, SpecialInodeKind::Socket),
+        (b"character", 0o20644, 3, SpecialInodeKind::CharacterDevice),
+        (b"block", 0o60644, 4, SpecialInodeKind::BlockDevice),
+    ];
+    let mut fixture = Fixture::new()?;
+    let root = DirectoryNodeId::ROOT;
+    let trailing_name = Ext4Name::new(b"after-special")?;
+    let (nodes, trailing) = fixture.mutate(|pass| {
+        let directory = pass.directory(root)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        let mut nodes = Vec::new();
+        for (name, ..) in SPECIAL {
+            nodes.push(
+                pass.create_file(directory, &Ext4Name::new(name)?, metadata)?
+                    .id(),
+            );
+        }
+        let trailing = pass.create_file(directory, &trailing_name, metadata)?.id();
+        Ok((nodes, trailing))
+    })?;
+    for (file, (_, mode, _, kind)) in nodes.iter().copied().zip(SPECIAL) {
+        let node = NodeId::File(file);
+        let offset = fixture_inode_offset(&fixture.disk, node)?;
+        let record = fixture
+            .disk
+            .filesystem
+            .get_mut(offset..)
+            .ok_or(Error::InvalidInode)?;
+        for (byte, value) in record.iter_mut().zip(mode.to_le_bytes()) {
+            *byte = value;
+        }
+        let block = record.get_mut(40..100).ok_or(Error::InvalidInode)?;
+        block.fill(0);
+        if matches!(
+            kind,
+            SpecialInodeKind::BlockDevice | SpecialInodeKind::CharacterDevice
+        ) {
+            // The legacy rdev encoding of major 1, minor 3 occupies the first i_block word.
+            for (byte, value) in block.iter_mut().zip(0x0103_u32.to_le_bytes()) {
+                *byte = value;
+            }
+        }
+        fixture.disk.encode_inode(node, 0, None)?;
+    }
+    let root_record = fixture_inode_offset(&fixture.disk, NodeId::Directory(root))?;
+    let root_bytes = fixture
+        .disk
+        .filesystem
+        .get(root_record..)
+        .ok_or(Error::InvalidInode)?;
+    assert_eq!(fixture_u32(root_bytes, 32)? & 0x1000, 0);
+    let block = usize::try_from(fixture_u32(root_bytes, 60)?)
+        .ok()
+        .and_then(|address| address.checked_mul(4096))
+        .ok_or(Error::DeviceRange)?;
+    let uuid = fixture
+        .disk
+        .filesystem
+        .get(1128..1144)
+        .ok_or(Error::InvalidSuperblock)?;
+    let generation = root_bytes.get(100..104).ok_or(Error::InvalidInode)?;
+    let seed = fixture_crc32c(
+        fixture_crc32c(fixture_crc32c(u32::MAX, uuid), &2_u32.to_le_bytes()),
+        generation,
+    );
+    let directory_block = fixture
+        .disk
+        .filesystem
+        .get_mut(block..)
+        .and_then(|bytes| bytes.get_mut(..4096))
+        .ok_or(Error::InvalidDirectoryEntry)?;
+    let (entries, tail) = directory_block.split_at_mut(4096 - 12);
+    let mut remaining = &mut *entries;
+    while !remaining.is_empty() {
+        let header = remaining
+            .first_chunk::<8>()
+            .ok_or(Error::InvalidDirectoryEntry)?;
+        let [_, _, _, _, len_lo, len_hi, name_len, _] = *header;
+        let length = usize::from(u16::from_le_bytes([len_lo, len_hi]));
+        let (record, rest) = remaining
+            .split_at_mut_checked(length)
+            .ok_or(Error::InvalidDirectoryEntry)?;
+        let name = record
+            .get(8..8 + usize::from(name_len))
+            .ok_or(Error::InvalidDirectoryEntry)?;
+        if let Some((_, _, file_type, _)) =
+            SPECIAL.iter().find(|(entry_name, ..)| *entry_name == name)
+        {
+            *record.get_mut(7).ok_or(Error::InvalidDirectoryEntry)? = *file_type;
+        }
+        remaining = rest;
+    }
+    for (byte, value) in tail
+        .iter_mut()
+        .skip(8)
+        .zip(fixture_crc32c(seed, entries).to_le_bytes())
+    {
+        *byte = value;
+    }
+    fixture.remount()?;
+
+    let mut reader = DirectoryReader::new(root, DirectoryScanCursor::start());
+    let mut listed = Vec::new();
+    let mut trailing_seen = false;
+    while let Some(scanned) = fixture.read(|pass| pass.next_directory_entry(&mut reader))? {
+        let entry = scanned.into_entry();
+        match entry.target() {
+            DirectoryEntryTarget::Special(inode) => {
+                let expected = SPECIAL
+                    .iter()
+                    .zip(&nodes)
+                    .find(|((name, ..), _)| *name == entry.name().bytes())
+                    .ok_or(Error::InvalidDirectoryEntry)?;
+                let ((_, _, _, kind), file) = expected;
+                assert_eq!(inode.kind(), *kind);
+                assert_eq!(inode.inode(), NodeId::File(*file).inode());
+                listed.push(inode.kind());
+            }
+            DirectoryEntryTarget::Node(node) if node == NodeId::File(trailing) => {
+                assert_eq!(listed.len(), SPECIAL.len());
+                trailing_seen = true;
+            }
+            DirectoryEntryTarget::Node(_) => {}
+        }
+    }
+    assert_eq!(listed, SPECIAL.map(|(_, _, _, kind)| kind));
+    assert!(trailing_seen);
+    assert_eq!(
+        fixture.read(|pass| pass.lookup_child(root, &Ext4Name::new(b"pipe")?)),
+        Err(Error::WrongInodeKind)
+    );
+    assert_eq!(
+        fixture
+            .read(|pass| pass.read_hard_links(HardLinkNodeId::File(trailing)))?
+            .entries()
+            .len(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn exact_namespace_lookup_preserves_distinct_spellings() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let lower = Ext4Name::new("é".as_bytes())?;

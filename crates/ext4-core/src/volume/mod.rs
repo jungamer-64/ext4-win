@@ -57,8 +57,9 @@ pub use mount::{
 };
 pub use node::{
     ChildLookup, ContiguousFileStorage, DataAllocationRun, DirectoryChild, DirectoryEntry,
-    DirectoryNode, DirectoryNodeId, FileNode, FileNodeId, HardLinkEntry, HardLinkNodeId, HardLinks,
-    NodeDataPolicy, NodeId, NodeMetadataSnapshot, NodeMetadataUpdate, SymlinkNode, SymlinkNodeId,
+    DirectoryEntryTarget, DirectoryNode, DirectoryNodeId, FileNode, FileNodeId, HardLinkEntry,
+    HardLinkNodeId, HardLinks, NodeDataPolicy, NodeId, NodeMetadataSnapshot, NodeMetadataUpdate,
+    SymlinkNode, SymlinkNodeId,
 };
 pub use operation::{
     CommittedReadPass, EpochReadOperation, EpochReadPass, MutationResolveOperation,

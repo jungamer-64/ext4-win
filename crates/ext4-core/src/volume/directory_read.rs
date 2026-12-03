@@ -286,7 +286,7 @@ impl DirectoryReader {
                 )?);
                 return Ok(ReaderStep::Progress);
             };
-            let entry = view.validate_directory_entry(pending.raw.try_clone()?, visible)?;
+            let entry = view.validate_directory_entry(pending.raw.inode(), visible)?;
             let result = ScannedDirectoryEntry::new(entry, self.cursor.ordinal, next);
             self.cursor = next;
             walk.pending = None;

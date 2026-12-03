@@ -419,7 +419,7 @@ fn directory_entry_projection_retains_its_inode_dependency() -> Result<()> {
                 entry,
                 continuation,
             } => {
-                if *entry.entry().node() == node {
+                if entry.entry().target() == DirectoryEntryTarget::Node(node) {
                     break continuation.entry_read(&fixture.profile, node)?;
                 }
                 event = OperationEvent::Admitted;

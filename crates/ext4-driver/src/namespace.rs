@@ -5,7 +5,8 @@ use crate::kernel::status::{DriverError, DriverResult};
 use crate::memory::DriverVec;
 use core::{char, str};
 use ext4_core::{
-    ChildLookup, CommittedReadPass, DirectoryNodeId, DirectoryReader, DirectoryScanCursor, Ext4Name,
+    ChildLookup, CommittedReadPass, DirectoryEntryTarget, DirectoryNodeId, DirectoryReader,
+    DirectoryScanCursor, Ext4Name, NodeId,
 };
 
 /// Resolves exact ext4 spelling before applying the caller's Windows comparison policy. A
@@ -47,12 +48,10 @@ pub(crate) fn lookup_child(
     }
     let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
     while let Some(scanned) = read.next_directory_entry(&mut reader)? {
-        if let Some(alias) = crate::short_name::read_alias(
-            read,
-            parent,
-            scanned.entry().name(),
-            *scanned.entry().node(),
-        )? && lookup.matches(&alias.windows_name()?)
+        if let DirectoryEntryTarget::Node(node) = scanned.entry().target()
+            && let Some(alias) =
+                crate::short_name::read_alias(read, parent, scanned.entry().name(), node)?
+            && lookup.matches(&alias.windows_name()?)
         {
             if found.is_some() {
                 return Err(DriverError::AmbiguousName);
@@ -261,7 +260,7 @@ pub(crate) fn directory_parent(
         if entry.name().bytes() == b"." || entry.name().bytes() == b".." {
             continue;
         }
-        if *entry.node() == ext4_core::NodeId::Directory(directory) {
+        if entry.target() == DirectoryEntryTarget::Node(NodeId::Directory(directory)) {
             if name.is_some() {
                 return Err(ext4_core::Error::InvalidDirectoryEntry.into());
             }
