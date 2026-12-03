@@ -175,12 +175,15 @@ pub(crate) fn verify_driver(repository_root: &Path) -> TaskResult<()> {
 }
 
 /// Repository directory holding native driver sources and their host-executable oracles.
+#[cfg(any(windows, test))]
 const NATIVE_DIRECTORY: &str = "crates/ext4-driver/native";
 
 /// File-name suffix that marks a native source as a host-executable oracle.
+#[cfg(any(windows, test))]
 const NATIVE_ORACLE_SUFFIX: &str = ".tests.c";
 
 /// Contract established by each native oracle, keyed by its source below [`NATIVE_DIRECTORY`].
+#[cfg(any(windows, test))]
 const NATIVE_ORACLES: &[(&str, &str)] = &[
     (
         "cache_close.tests.c",
@@ -291,6 +294,7 @@ const NATIVE_ORACLES: &[(&str, &str)] = &[
 ///
 /// Returns directory-read failures, a duplicate declaration, or the oracle sources that are
 /// undeclared or declared without a file.
+#[cfg(any(windows, test))]
 fn native_oracles(root: &Path) -> TaskResult<&'static [(&'static str, &'static str)]> {
     let mut present = BTreeSet::new();
     for entry in fs::read_dir(root.join(NATIVE_DIRECTORY))? {
