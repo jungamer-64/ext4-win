@@ -426,7 +426,7 @@ fn run_fuzz(repository_root: &Path, mode: FuzzMode) -> TaskResult<()> {
     let list_output = run_checked_output(list_command, "fuzz target discovery")?;
     let targets = parse_fuzz_targets(&String::from_utf8(list_output.stdout)?)?;
     #[cfg(windows)]
-    let windows_runtime = WindowsFuzzRuntime::discover(repository_root)?;
+    let windows_runtime = WindowsFuzzRuntime::discover()?;
     // Corpus discoveries and crash inputs are evidence retained for CI artifact collection.
     let corpus_root = crate::process::create_task_directory(repository_root, "fuzz-corpus")?;
     for target in targets {
@@ -522,58 +522,106 @@ fn require_fuzz_seed_length(length: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// Host paths needed by the MSVC linker and loader for sanitizer-enabled fuzz binaries.
+/// MSVC AddressSanitizer runtime that sanitizer-enabled fuzz binaries load.
+///
+/// rustc links MSVC targets with `/INFERASANLIBS`, so the import libraries and `stl_asan.lib`
+/// come from the MSVC toolset selected for linking. The loader must resolve the DLL from that
+/// same toolset; another ASan runtime, such as LLVM compiler-rt, lacks exports the MSVC import
+/// libraries require and fails with `STATUS_ENTRYPOINT_NOT_FOUND`.
 #[cfg(windows)]
 struct WindowsFuzzRuntime {
-    /// Complete MSVC linker search path containing compiler-rt.
-    library_path: std::ffi::OsString,
-    /// Complete executable search path containing the sanitizer runtime DLL.
+    /// Child executable search path whose first entry holds the toolset's ASan DLL.
     executable_path: std::ffi::OsString,
 }
 
 #[cfg(windows)]
 impl WindowsFuzzRuntime {
-    /// Resolves compiler-rt from the active Clang installation instead of encoding its versioned
-    /// installation path in repository configuration.
+    /// Resolves the ASan runtime of the MSVC toolset that links the fuzz targets.
     ///
     /// # Errors
     ///
-    /// Returns an error when Clang cannot report a usable resource directory, the required
-    /// compiler-rt artifacts are absent, or a child search path cannot be constructed.
-    fn discover(repository_root: &Path) -> TaskResult<Self> {
-        let mut command = Command::new("clang");
-        command
-            .current_dir(repository_root)
-            .arg("--print-resource-dir");
-        let output = run_checked_output(command, "Clang resource-directory query")?;
-        let report = String::from_utf8(output.stdout)?;
-        let resource_directory = report.trim();
-        if resource_directory.is_empty() {
-            return Err(io::Error::other("Clang returned an empty resource directory").into());
-        }
-
-        let runtime_directory = Path::new(resource_directory).join("lib").join("windows");
+    /// Returns an error when no MSVC toolset can be identified, its AddressSanitizer component is
+    /// absent, or the child search path cannot be constructed.
+    fn discover() -> TaskResult<Self> {
+        let toolset = msvc_toolset_directory()?;
         require_file(
-            &runtime_directory.join("clang_rt.asan_dynamic_runtime_thunk-x86_64.lib"),
-            "MSVC AddressSanitizer linker runtime",
+            &toolset.join("lib").join("x64").join("stl_asan.lib"),
+            "MSVC AddressSanitizer STL library",
         )?;
+        let runtime_directory = toolset.join("bin").join("Hostx64").join("x64");
         require_file(
             &runtime_directory.join("clang_rt.asan_dynamic-x86_64.dll"),
             "MSVC AddressSanitizer loader runtime",
         )?;
-
         Ok(Self {
-            library_path: prepend_environment_path("LIB", &runtime_directory)?,
             executable_path: prepend_environment_path("PATH", &runtime_directory)?,
         })
     }
 
     /// Applies the discovered runtime only to the fuzz child process and its descendants.
     fn apply(&self, command: &mut Command) {
-        command
-            .env("LIB", &self.library_path)
-            .env("PATH", &self.executable_path);
+        command.env("PATH", &self.executable_path);
     }
+}
+
+/// Identifies the MSVC toolset that Rust's MSVC linker discovery selects.
+///
+/// A Visual Studio developer environment names its toolset in `VCToolsInstallDir`, and the
+/// linker then comes from that environment. Otherwise the linker uses the newest installation
+/// with the x64 C++ tools and that installation's default toolset version.
+///
+/// # Errors
+///
+/// Returns an error when the installer query fails, reports no installation, or the default
+/// toolset version cannot be read.
+#[cfg(windows)]
+fn msvc_toolset_directory() -> TaskResult<std::path::PathBuf> {
+    if let Some(directory) = env::var_os("VCToolsInstallDir") {
+        return Ok(directory.into());
+    }
+    let program_files = env::var_os("ProgramFiles(x86)").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "ProgramFiles(x86) is unavailable while locating the Visual Studio installer",
+        )
+    })?;
+    let mut query = Command::new(
+        Path::new(&program_files)
+            .join("Microsoft Visual Studio")
+            .join("Installer")
+            .join("vswhere.exe"),
+    );
+    query.args([
+        "-latest",
+        "-products",
+        "*",
+        "-requires",
+        "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+        "-property",
+        "installationPath",
+    ]);
+    let output = run_checked_output(query, "Visual Studio C++ toolset query")?;
+    let report = String::from_utf8(output.stdout)?;
+    let installation = Path::new(report.trim());
+    if installation.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no Visual Studio installation provides the x64 C++ toolset",
+        )
+        .into());
+    }
+    let version = fs::read_to_string(
+        installation
+            .join("VC")
+            .join("Auxiliary")
+            .join("Build")
+            .join("Microsoft.VCToolsVersion.default.txt"),
+    )?;
+    Ok(installation
+        .join("VC")
+        .join("Tools")
+        .join("MSVC")
+        .join(version.trim()))
 }
 
 /// Prepends one exact directory to a child process search path without mutating global state.
