@@ -20,7 +20,8 @@ Cargo commands for a canonical gate.
 | `cargo xtask verify-journal-fixture-provenance` | Native Linux or Windows with WSL; root loop-device authority and the manifest-pinned e2fsprogs release | Regenerates the tracked external-journal fixtures and requires byte-for-byte and digest equality. |
 | `cargo xtask verify-production-driver` | Windows with MSVC, WDK, `cargo-wdk`, WSL/e2fsprogs, and WSL root loop-mount authority | Runs the development and interoperability gates, builds and signs one identity-bound package, and verifies release reachability. |
 | `cargo xtask check-hosted-driver-host` | Elevated Windows host with `TESTSIGNING`, PnPUtil, SCM, and no existing ext4win package/service | Performs the read-only preflight for a kernel-load smoke session. |
-| `cargo xtask verify-hosted-driver-load` | A host that passes the hosted preflight and trusts the production signer in LocalMachine Root and Trusted Publishers | Builds one verified production bundle, installs that exact package, completes demand-start driver initialization, and requires service/package cleanup. |
+| `cargo xtask prepare-hosted-driver-load <session-id>` | A host that passes the hosted preflight and trusts the production signer in LocalMachine Root and Trusted Publishers; a fresh 32-digit lowercase hexadecimal session ID | Builds one verified production bundle and binds its installed service in the stopped state. |
+| `cargo xtask verify-hosted-driver-load <session-id>` | The same host with a prepared session and unchanged source inputs | Completes demand-start driver initialization and requires service/package cleanup. |
 | `cargo xtask cleanup-driver-load-session <session-id>` | Elevated Windows host | Reconciles an interrupted service/package session only after its durable bundle, signer, and package identities match. |
 | `cargo xtask check-live-driver-host` | Dedicated host that passes the hosted preflight and also provides Hyper-V PowerShell, WSL/e2fsprogs, and Driver Verifier | Performs the read-only preflight for disposable live VHDX validation. |
 | `cargo xtask prepare-live-vhdx <session-id>` | A host that passes the live preflight; a fresh 32-digit lowercase hexadecimal session ID | Builds one verified bundle, creates disposable ext4 storage and binds its installed service in the stopped state. |
@@ -275,10 +276,12 @@ are not published separately.
 
 ## Live-driver validation and recovery
 
-`verify-hosted-driver-load` establishes package and configured-image identity and
-successful demand-start initialization, not a hash of kernel memory or filesystem I/O
-behavior. The verification workflow's initialization-only scenario likewise does not
-establish volume discovery, mount or filesystem I/O behavior.
+`prepare-hosted-driver-load` leaves the installed service stopped so the package
+and session record can be collected before the first SCM start. The caller retains
+responsibility for verification or explicit session cleanup after installation
+intent is committed. `verify-hosted-driver-load` establishes package and
+configured-image identity, successful demand-start initialization, and cleanup.
+Use the live VHDX scenario to verify volume discovery, mount and filesystem I/O.
 
 Successful preparation retains the attached VHDX and stopped installation until
 verification or explicit session cleanup completes; it does not establish kernel

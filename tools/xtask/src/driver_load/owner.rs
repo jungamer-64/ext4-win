@@ -3,7 +3,7 @@ use super::{UnloadRequest, inventory::Package};
 use crate::{
     TaskResult,
     process::{combine_verification_and_cleanup, run_checked, run_checked_output, sha256_file},
-    production::VerifiedProductionBundle,
+    production::{VerifiedProductionBundle, build_verified_production_bundle},
     session::{BundleIdentity, Operation, Phase, Session, SessionId},
     windows::{self, CommandOutcome},
 };
@@ -970,6 +970,42 @@ pub(crate) fn cleanup_driver_load_session(root: &Path, id: &OsStr) -> TaskResult
     }
     println!("cleanup service/package absence: PASS");
     session.publish(Phase::Complete)?;
+    Ok(())
+}
+
+/// Publishes a verified bundle and its stopped installation for later activation.
+/// The caller owns finalization once installation intent is committed.
+/// # Errors
+/// Returns invalid identity, host, build or installation failures. A partially installed
+/// session remains available for identity-checked reconciliation.
+pub(crate) fn prepare_hosted_driver_load(root: &Path, id: &OsStr) -> TaskResult<()> {
+    let id = SessionId::parse(id)?;
+    check_hosted_driver_host(root)?;
+    let bundle = build_verified_production_bundle(root)?;
+    let mut shutdown = Command::new("wsl.exe");
+    shutdown.arg("--shutdown");
+    run_checked(shutdown, "production WSL oracle shutdown")?;
+    install_session(root, &bundle, id, None)
+}
+
+/// Consumes a prepared installation through demand-start, unload and ETW finalization.
+/// # Errors
+/// Returns invalid or stale preparation, load, cleanup or trace failure. An interrupted
+/// activation must be reconciled before any further driver session.
+pub(crate) fn verify_hosted_driver_load(root: &Path, id: &OsStr) -> TaskResult<()> {
+    let session_id = SessionId::parse(id)?;
+    let session = recovered(root, &session_id)?;
+    prepared_identity(&session)?;
+    let trace = windows_host::TraceSession::start(
+        &root.join("crates/ext4-driver/operational-trace-v1.txt"),
+        &root.join("target/live-driver-trace"),
+    )?;
+    let operation = start_session(root, &session_id, None, || Ok(())).map(|_artifact| ());
+    let cleanup = cleanup_driver_load_session(root, id);
+    let operation = combine_verification_and_cleanup(operation, cleanup);
+    let completion = trace.finish().map(|_events| ()).map_err(Into::into);
+    combine_verification_and_cleanup(operation, completion)?;
+    println!("hosted kernel-load smoke assurance: PASS");
     Ok(())
 }
 

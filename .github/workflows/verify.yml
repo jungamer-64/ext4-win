@@ -121,17 +121,20 @@ jobs:
   production-driver:
     name: ${{ inputs.driver_scenario == 'load' && 'kernel initialization (WDK 28000)' || 'live ext4 read-write (WDK 28000)' }}
     runs-on: windows-2025-vs2026
-    timeout-minutes: 180
+    # Bound every step so a preparation or activation timeout leaves time for recovery and upload.
+    timeout-minutes: 360
     env:
       EXT4WIN_DRIVER_SCENARIO: ${{ inputs.driver_scenario || 'live' }}
 
     steps:
       - name: Checkout
+        timeout-minutes: 5
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install pinned Rust toolchain
+        timeout-minutes: 5
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -141,6 +144,7 @@ jobs:
           rustup toolchain list
 
       - name: Configure LLVM
+        timeout-minutes: 2
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -160,6 +164,7 @@ jobs:
           clang --version
 
       - name: Install Windows SDK and WDK 28000
+        timeout-minutes: 20
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -289,6 +294,7 @@ jobs:
           }
 
       - name: Verify WDK 28000 installation
+        timeout-minutes: 2
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -329,6 +335,7 @@ jobs:
             Select-Object Name, FullName
 
       - name: Install cargo-wdk
+        timeout-minutes: 10
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -384,6 +391,7 @@ jobs:
           }
 
       - name: Set up Ubuntu 26.04 WSL oracle
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -559,6 +567,7 @@ jobs:
           }
 
       - name: Verify runner contract
+        timeout-minutes: 3
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -712,6 +721,7 @@ jobs:
       # GitHub-hosted VM.
       #
       - name: Bootstrap cargo-wdk test certificate
+        timeout-minutes: 10
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -791,6 +801,7 @@ jobs:
           }
 
       - name: Check driver environment
+        timeout-minutes: 3
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -805,88 +816,84 @@ jobs:
             throw "Driver preflight failed with exit code $LASTEXITCODE"
           }
 
-      - name: Verify kernel initialization without disposable storage
-        if: env.EXT4WIN_DRIVER_SCENARIO == 'load'
-        timeout-minutes: 150
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Path target -Force | Out-Null
-          ./.github/scripts/invoke-cargo-with-log.ps1 -LogPath target/driver-load-ci.log -CargoArguments @('xtask', 'verify-hosted-driver-load')
-          exit $LASTEXITCODE
-
-      - name: Prepare stopped driver and disposable ext4 storage
-        if: env.EXT4WIN_DRIVER_SCENARIO != 'load'
+      - name: Prepare stopped driver session
         timeout-minutes: 120
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $sessionId = [Guid]::NewGuid().ToString("N")
-          "LIVE_VHDX_SESSION=$sessionId" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "EXT4WIN_DRIVER_SESSION=$sessionId" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $task = switch ($env:EXT4WIN_DRIVER_SCENARIO) {
+            "load" { "prepare-hosted-driver-load" }
+            "live" { "prepare-live-vhdx" }
+            default { throw "Unsupported driver scenario: $env:EXT4WIN_DRIVER_SCENARIO" }
+          }
           New-Item -ItemType Directory -Path target -Force | Out-Null
-          ./.github/scripts/invoke-cargo-with-log.ps1 -LogPath target/live-preparation-ci.log -CargoArguments @('xtask', 'prepare-live-vhdx', $sessionId)
+          ./.github/scripts/invoke-cargo-with-log.ps1 -LogPath target/driver-preparation-ci.log -CargoArguments @('xtask', $task, $sessionId)
           exit $LASTEXITCODE
 
       - name: Upload evidence before kernel activation
-        if: always() && env.EXT4WIN_DRIVER_SCENARIO != 'load'
+        timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ext4-win-preactivation-evidence
           path: |
-            target/live-preparation-ci.log
+            target/driver-preparation-ci.log
             target/verified-production/**
             target/live-vhdx-sessions/**/*.json
             target/driver-load-sessions/**
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
 
-      - name: Verify loaded driver ext4 read-write and remount
-        if: env.EXT4WIN_DRIVER_SCENARIO != 'load'
-        timeout-minutes: 150
+      - name: Verify kernel initialization without disposable storage
+        if: env.EXT4WIN_DRIVER_SCENARIO == 'load'
+        timeout-minutes: 20
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
+          ./.github/scripts/invoke-cargo-with-log.ps1 -LogPath target/driver-load-ci.log -CargoArguments @('xtask', 'verify-hosted-driver-load', $env:EXT4WIN_DRIVER_SESSION)
+          exit $LASTEXITCODE
 
-          New-Item -ItemType Directory -Path target -Force | Out-Null
-          ./.github/scripts/invoke-cargo-with-log.ps1 -LogPath target/live-vhdx-ci.log -CargoArguments @('xtask', 'verify-live-vhdx', $env:LIVE_VHDX_SESSION)
+      - name: Verify loaded driver ext4 read-write and remount
+        if: env.EXT4WIN_DRIVER_SCENARIO == 'live'
+        timeout-minutes: 120
+        shell: pwsh
+        run: |
+          ./.github/scripts/invoke-cargo-with-log.ps1 -LogPath target/live-vhdx-ci.log -CargoArguments @('xtask', 'verify-live-vhdx', $env:EXT4WIN_DRIVER_SESSION)
           exit $LASTEXITCODE
 
       - name: Reconcile interrupted live sessions
-        if: always()
+        if: always() && env.EXT4WIN_DRIVER_SCENARIO == 'live' && env.EXT4WIN_DRIVER_SESSION != ''
         timeout-minutes: 10
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
-          $sessionRoot = "target/live-vhdx-sessions"
-          if (Test-Path -LiteralPath $sessionRoot) {
-            foreach ($session in Get-ChildItem -LiteralPath $sessionRoot -Directory) {
-              # The session owner validates every persisted identity before cleanup.
-              cargo xtask cleanup-live-vhdx-session $session.Name
-              if ($LASTEXITCODE -ne 0) { throw "Live session recovery failed: $($session.Name)" }
-            }
+          $sessionId = $env:EXT4WIN_DRIVER_SESSION
+          if (Test-Path -LiteralPath "target/live-vhdx-sessions/$sessionId" -PathType Container) {
+            cargo xtask cleanup-live-vhdx-session $sessionId
+            if ($LASTEXITCODE -ne 0) { throw "Live session recovery failed: $sessionId" }
           }
 
       - name: Reconcile interrupted initialization sessions
-        if: always() && env.EXT4WIN_DRIVER_SCENARIO == 'load'
+        if: always() && env.EXT4WIN_DRIVER_SCENARIO == 'load' && env.EXT4WIN_DRIVER_SESSION != ''
         timeout-minutes: 10
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
-          $sessionRoot = "target/driver-load-sessions"
-          if (Test-Path -LiteralPath $sessionRoot) {
-            foreach ($session in Get-ChildItem -LiteralPath $sessionRoot -Directory) {
-              cargo xtask cleanup-driver-load-session $session.Name
-              if ($LASTEXITCODE -ne 0) { throw "Driver initialization recovery failed: $($session.Name)" }
-            }
+          $sessionId = $env:EXT4WIN_DRIVER_SESSION
+          if (Test-Path -LiteralPath "target/driver-load-sessions/$sessionId" -PathType Container) {
+            cargo xtask cleanup-driver-load-session $sessionId
+            if ($LASTEXITCODE -ne 0) { throw "Driver initialization recovery failed: $sessionId" }
           }
 
       - name: Upload driver execution evidence
         if: always()
+        timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.driver_scenario == 'load' && 'ext4-win-kernel-load-evidence' || 'ext4-win-live-vhdx-evidence' }}
           path: |
             target/sdk*.log
+            target/driver-preparation-ci.log
             target/driver-load-ci.log
             target/live-vhdx-ci.log
             target/live-driver-trace/*.etl
@@ -897,6 +904,7 @@ jobs:
           retention-days: 14
 
       - name: List verified production bundle
+        timeout-minutes: 2
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -917,6 +925,7 @@ jobs:
 
       - name: Upload verified production bundle
         if: always() && (success() || hashFiles('target/verified-production/**') != '')
+        timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ext4-win-verified-production-wdk-${{ env.EXT4WIN_WDK_VERSION }}

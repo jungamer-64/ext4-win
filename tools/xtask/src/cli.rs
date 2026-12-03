@@ -5,7 +5,8 @@ use crate::{
     },
     driver_load::{
         UnloadRequest, check_hosted_driver_host, cleanup_driver_load_session,
-        resolve_driver_store_image, unload_requester, verify_hosted_driver_load,
+        prepare_hosted_driver_load, resolve_driver_store_image, unload_requester,
+        verify_hosted_driver_load,
     },
     interop::{
         verify_htree_interop, verify_journal_fixture_provenance, verify_journal_interop,
@@ -47,7 +48,9 @@ enum Task {
     ProductionDriver,
     /// Performs read-only validation of a hosted kernel-load smoke host.
     CheckHostedDriverHost,
-    /// Builds one production bundle and proves its demand-start kernel initialization.
+    /// Installs one verified bundle with the service stopped.
+    PrepareHostedDriverLoad,
+    /// Proves demand-start initialization for a prepared driver-load session.
     VerifyHostedDriverLoad,
     /// Reconciles one interrupted DriverStore/service lifecycle session.
     CleanupDriverLoadSession,
@@ -99,6 +102,8 @@ impl Task {
             Some(Self::ProductionDriver)
         } else if argument == "check-hosted-driver-host" {
             Some(Self::CheckHostedDriverHost)
+        } else if argument == "prepare-hosted-driver-load" {
+            Some(Self::PrepareHostedDriverLoad)
         } else if argument == "verify-hosted-driver-load" {
             Some(Self::VerifyHostedDriverLoad)
         } else if argument == "cleanup-driver-load-session" {
@@ -156,6 +161,14 @@ fn execute() -> TaskResult<()> {
 
     let repository_root = repository_root()?;
     match task {
+        Task::PrepareHostedDriverLoad => {
+            let session_id = task_argument.as_deref().ok_or_else(usage_error)?;
+            prepare_hosted_driver_load(&repository_root, session_id)
+        }
+        Task::VerifyHostedDriverLoad => {
+            let session_id = task_argument.as_deref().ok_or_else(usage_error)?;
+            verify_hosted_driver_load(&repository_root, session_id)
+        }
         Task::CleanupDriverLoadSession => {
             let session_id = task_argument.as_deref().ok_or_else(usage_error)?;
             cleanup_driver_load_session(&repository_root, session_id)
@@ -198,7 +211,6 @@ fn execute() -> TaskResult<()> {
         | Task::JournalFixtureProvenance
         | Task::ProductionDriver
         | Task::CheckHostedDriverHost
-        | Task::VerifyHostedDriverLoad
         | Task::CheckLiveDriverHost => {
             if task_argument.is_some() {
                 return Err(usage_error().into());
@@ -218,9 +230,10 @@ fn execute() -> TaskResult<()> {
                 }
                 Task::ProductionDriver => verify_production_driver(&repository_root),
                 Task::CheckHostedDriverHost => check_hosted_driver_host(&repository_root),
-                Task::VerifyHostedDriverLoad => verify_hosted_driver_load(&repository_root),
                 Task::CheckLiveDriverHost => check_live_driver_host(&repository_root),
-                Task::CleanupDriverLoadSession
+                Task::PrepareHostedDriverLoad
+                | Task::VerifyHostedDriverLoad
+                | Task::CleanupDriverLoadSession
                 | Task::CleanupLiveVhdxSession
                 | Task::PrepareLiveVhdx
                 | Task::VerifyLiveVhdx(_)
@@ -241,7 +254,7 @@ fn execute() -> TaskResult<()> {
 fn usage_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: cargo xtask <verify-portable|verify-windows-host|verify-driver|verify-fuzz-replay|fuzz|verify-journal-interop|verify-ro-interop|verify-htree-interop|verify-journal-fixture-provenance|verify-production-driver|check-hosted-driver-host|verify-hosted-driver-load|cleanup-driver-load-session SESSION_ID|quiesce-driver-mounts SESSION_ID|prepare-driver-unload SESSION_ID|resolve-driver-store-image OEM_INF|check-live-driver-host|prepare-live-vhdx SESSION_ID|verify-live-vhdx SESSION_ID|verify-live-vhdx-boot-verifier SESSION_ID|benchmark-multi-file|cleanup-live-vhdx-session SESSION_ID>",
+        "usage: cargo xtask <verify-portable|verify-windows-host|verify-driver|verify-fuzz-replay|fuzz|verify-journal-interop|verify-ro-interop|verify-htree-interop|verify-journal-fixture-provenance|verify-production-driver|check-hosted-driver-host|prepare-hosted-driver-load SESSION_ID|verify-hosted-driver-load SESSION_ID|cleanup-driver-load-session SESSION_ID|quiesce-driver-mounts SESSION_ID|prepare-driver-unload SESSION_ID|resolve-driver-store-image OEM_INF|check-live-driver-host|prepare-live-vhdx SESSION_ID|verify-live-vhdx SESSION_ID|verify-live-vhdx-boot-verifier SESSION_ID|benchmark-multi-file|cleanup-live-vhdx-session SESSION_ID>",
     )
 }
 
@@ -293,6 +306,10 @@ mod tests {
         assert_eq!(
             Task::parse(OsStr::new("check-hosted-driver-host")),
             Some(Task::CheckHostedDriverHost)
+        );
+        assert_eq!(
+            Task::parse(OsStr::new("prepare-hosted-driver-load")),
+            Some(Task::PrepareHostedDriverLoad)
         );
         assert_eq!(
             Task::parse(OsStr::new("verify-hosted-driver-load")),

@@ -5,8 +5,9 @@ mod inventory;
 mod owner;
 #[cfg(windows)]
 pub(crate) use owner::{
-    check_hosted_driver_host, cleanup_driver_load_session, install_session, quiesce_session,
-    resolve_driver_store_image, start_session, unload_requester, verify_hosted_driver_load,
+    check_hosted_driver_host, cleanup_driver_load_session, install_session,
+    prepare_hosted_driver_load, quiesce_session, resolve_driver_store_image, start_session,
+    unload_requester, verify_hosted_driver_load,
 };
 
 #[cfg(not(windows))]
@@ -48,7 +49,14 @@ pub(crate) fn check_hosted_driver_host(_root: &Path) -> TaskResult<()> {
 /// # Errors
 /// Always returns Unsupported on non-Windows hosts.
 #[cfg(not(windows))]
-pub(crate) fn verify_hosted_driver_load(root: &Path) -> TaskResult<()> {
+pub(crate) fn prepare_hosted_driver_load(root: &Path, _id: &OsStr) -> TaskResult<()> {
+    check_hosted_driver_host(root)
+}
+/// Rejects driver activation on a portable host.
+/// # Errors
+/// Always returns Unsupported on non-Windows hosts.
+#[cfg(not(windows))]
+pub(crate) fn verify_hosted_driver_load(root: &Path, _id: &OsStr) -> TaskResult<()> {
     check_hosted_driver_host(root)
 }
 /// Rejects Windows session reconciliation on a portable host.
