@@ -34,6 +34,12 @@ pub(crate) const UNVERIFIED_ARTIFACT_ID: &str = "0000000000000000000000000000000
 /// Cargo encoded-rustflags field separator.
 const ENCODED_RUSTFLAGS_SEPARATOR: &str = "\u{1f}";
 
+/// Complete compiler flags of the production build, recorded verbatim in its manifest.
+///
+/// `CARGO_ENCODED_RUSTFLAGS` replaces every configured rustflags source, so this list also
+/// carries the static CRT selection of the repository's MSVC target configuration.
+const PRODUCTION_RUSTFLAGS: [&str; 3] = ["-C", "target-feature=+crt-static", "--emit=llvm-ir,link"];
+
 /// Non-sentinel identity shared by one production build's IR, link map, and image.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct ArtifactIdentity(String);
@@ -460,8 +466,7 @@ pub(crate) fn build_verified_production_bundle(
 ///
 /// Returns an error when cargo-wdk cannot start or exits unsuccessfully.
 fn build_production_driver(cargo: &RepositoryCargo, identity: &ArtifactIdentity) -> TaskResult<()> {
-    let encoded_rustflags = ["-C", "target-feature=+crt-static", "--emit=llvm-ir,link"]
-        .join(ENCODED_RUSTFLAGS_SEPARATOR);
+    let encoded_rustflags = PRODUCTION_RUSTFLAGS.join(ENCODED_RUSTFLAGS_SEPARATOR);
     let mut command = cargo.package_command(
         &Path::new("crates").join("ext4-driver"),
         &[
@@ -969,8 +974,7 @@ fn write_production_manifest(
     let cargo_version = command_version(cargo.command(&["--version"]), "Cargo version query")?;
     let wdk = production_wdk_version()?;
     let source_hash = source_snapshot.hex_digest()?;
-    let rustflags = ["-C", "target-feature=+crt-static", "--emit=llvm-ir,link"]
-        .join(ENCODED_RUSTFLAGS_SEPARATOR);
+    let rustflags = PRODUCTION_RUSTFLAGS.join(ENCODED_RUSTFLAGS_SEPARATOR);
 
     let mut manifest = String::new();
     writeln!(&mut manifest, "manifest_version=1")?;
@@ -1233,6 +1237,9 @@ fn source_snapshot(repository_root: &Path) -> TaskResult<SourceSnapshot> {
         "Cargo.toml",
         "Cargo.lock",
         "rust-toolchain.toml",
+        "clippy.toml",
+        "LICENSE-MIT",
+        "LICENSE-APACHE",
     ]);
     let output = command.output()?;
     if !output.status.success() {
