@@ -7,7 +7,11 @@ use crate::{
 use alloc::collections::BTreeSet;
 #[cfg(windows)]
 use std::{env, process::Command};
-use std::{fs, io, io::Write as _, path::Path};
+use std::{
+    fs, io,
+    io::{Read as _, Write as _},
+    path::Path,
+};
 
 /// Input limits belong to the same source compiled into the fuzz harness.
 #[path = "../../../fuzz/limits.rs"]
@@ -402,7 +406,7 @@ fn verify_cache_manager(root: &Path) -> TaskResult<()> {
 ///
 /// Returns an error when the version pin is malformed, the installed cargo-fuzz version differs,
 /// target discovery fails, a target name is unsafe as one corpus path component, a corpus is
-/// missing or empty, or a replay exits unsuccessfully.
+/// missing, contains an input outside the shared byte policy, or a replay exits unsuccessfully.
 pub(crate) fn verify_fuzz_replay(repository_root: &Path) -> TaskResult<()> {
     run_fuzz(repository_root, FuzzMode::Replay)
 }
@@ -482,16 +486,28 @@ fn run_fuzz(repository_root: &Path, mode: FuzzMode) -> TaskResult<()> {
 
 /// Copies the tracked inputs and assembles the external-journal pair for its target.
 /// # Errors
-/// Returns missing inputs, an unknown encoding, oversized seeds or file I/O failures.
+/// Returns missing inputs, an unknown encoding, empty or oversized seeds, conflicting seed names
+/// or file I/O failures.
 fn prepare_fuzz_corpus(root: &Path, target: &str, destination: &Path) -> TaskResult<()> {
     let tracked = root.join("fuzz/corpus").join(target);
-    require_nonempty_corpus(&tracked, target)?;
     fs::create_dir(destination)?;
+    let limit = u64::try_from(fuzz_limits::MAX_INPUT_BYTES.saturating_add(1))?;
+    let mut has_tracked_seed = false;
     for entry in fs::read_dir(tracked)? {
         let entry = entry?;
         if entry.file_type()?.is_file() {
-            fs::copy(entry.path(), destination.join(entry.file_name()))?;
+            let path = entry.path();
+            let mut bytes = Vec::new();
+            fs::File::open(&path)?.take(limit).read_to_end(&mut bytes)?;
+            require_fuzz_seed_length(bytes.len()).map_err(|error| {
+                io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+            })?;
+            fs::write(destination.join(entry.file_name()), &bytes)?;
+            has_tracked_seed = true;
         }
+    }
+    if !has_tracked_seed {
+        return Err(io::Error::other(format!("tracked fuzz corpus is empty: {target}")).into());
     }
     match target {
         "mount_image" => {}
@@ -505,7 +521,7 @@ fn prepare_fuzz_corpus(root: &Path, target: &str, destination: &Path) -> TaskRes
                 .and_then(|length| length.checked_add(4))
                 .ok_or_else(|| io::Error::other("fuzz seed length overflow"))?;
             require_fuzz_seed_length(length)?;
-            let mut seed = fs::File::create(destination.join("external-journal-image"))?;
+            let mut seed = fs::File::create_new(destination.join("external-journal-image"))?;
             seed.write_all(&u32::try_from(filesystem.len())?.to_le_bytes())?;
             seed.write_all(&filesystem)?;
             seed.write_all(&journal)?;
@@ -522,9 +538,15 @@ fn prepare_fuzz_corpus(root: &Path, target: &str, destination: &Path) -> TaskRes
 /// Rejects a seed which the harness would discard before observing storage.
 /// # Errors
 /// Returns an error when a seed is empty or exceeds the shared encoded-input budget.
-fn require_fuzz_seed_length(length: usize) -> TaskResult<()> {
+fn require_fuzz_seed_length(length: usize) -> io::Result<()> {
     if length == 0 || length > fuzz_limits::MAX_INPUT_BYTES {
-        return Err(io::Error::other("fuzz seed exceeds the encoded-input policy").into());
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "fuzz seed length must be in 1..={} bytes",
+                fuzz_limits::MAX_INPUT_BYTES
+            ),
+        ));
     }
     Ok(())
 }
@@ -668,20 +690,6 @@ fn parse_fuzz_targets(report: &str) -> TaskResult<Vec<String>> {
     Ok(targets.into_iter().collect())
 }
 
-/// Requires one target's tracked corpus to exist and contain at least one regular file.
-///
-/// # Errors
-///
-/// Returns an error when the directory cannot be read or contains no regular corpus input.
-fn require_nonempty_corpus(corpus: &Path, target: &str) -> TaskResult<()> {
-    for entry in fs::read_dir(corpus)? {
-        if entry?.file_type()?.is_file() {
-            return Ok(());
-        }
-    }
-    Err(io::Error::other(format!("tracked fuzz corpus is empty: {target}")).into())
-}
-
 #[cfg(test)]
 #[expect(
     clippy::missing_panics_doc,
@@ -689,7 +697,8 @@ fn require_nonempty_corpus(corpus: &Path, target: &str) -> TaskResult<()> {
 )]
 mod tests {
     use super::{
-        fuzz_limits, parse_fuzz_targets, require_cargo_fuzz_version, require_fuzz_seed_length,
+        TaskResult, fs, fuzz_limits, io, parse_fuzz_targets, prepare_fuzz_corpus,
+        require_cargo_fuzz_version, require_fuzz_seed_length,
     };
 
     #[test]
@@ -710,6 +719,53 @@ mod tests {
         assert!(require_fuzz_seed_length(0).is_err());
         assert!(require_fuzz_seed_length(fuzz_limits::MAX_INPUT_BYTES).is_ok());
         assert!(require_fuzz_seed_length(fuzz_limits::MAX_INPUT_BYTES.saturating_add(1)).is_err());
+    }
+
+    /// Replay staging validates every tracked file before libFuzzer applies its own input limit.
+    /// # Errors
+    /// Returns fixture I/O failures or a mismatch between the input and its staged outcome.
+    #[test]
+    fn tracked_corpus_rejects_empty_and_oversized_inputs() -> TaskResult<()> {
+        let root = crate::process::repository_root()?;
+        let task = "fuzz-corpus-admission";
+        let directory = crate::process::create_task_directory(&root, task)?;
+        let operation = (|| -> TaskResult<()> {
+            let tracked = directory.join("fuzz/corpus/mount_image");
+            fs::create_dir_all(&tracked)?;
+            fs::write(tracked.join("valid"), b"fixture")?;
+            let candidate = tracked.join("candidate");
+            let oversized = u64::try_from(fuzz_limits::MAX_INPUT_BYTES.saturating_add(1))?;
+            for length in [0, oversized] {
+                fs::File::create(&candidate)?.set_len(length)?;
+                let result = prepare_fuzz_corpus(
+                    &directory,
+                    "mount_image",
+                    &directory.join(length.to_string()),
+                );
+                match result {
+                    Err(error)
+                        if error
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(|error| error.kind() == io::ErrorKind::InvalidData) => {}
+                    Err(error) => return Err(error),
+                    Ok(()) => {
+                        return Err(io::Error::other(format!(
+                            "tracked seed with {length} bytes was admitted"
+                        ))
+                        .into());
+                    }
+                }
+            }
+            fs::write(&candidate, b"full contents")?;
+            let staged = directory.join("accepted");
+            prepare_fuzz_corpus(&directory, "mount_image", &staged)?;
+            if fs::read(staged.join("candidate"))? != b"full contents" {
+                return Err(io::Error::other("staged seed differs from the tracked bytes").into());
+            }
+            Ok(())
+        })();
+        let cleanup = crate::process::remove_task_directory(&root, &directory, task);
+        crate::process::combine_verification_and_cleanup(operation, cleanup)
     }
 
     /// Version reports match only the exact pinned cargo-fuzz executable identity.
