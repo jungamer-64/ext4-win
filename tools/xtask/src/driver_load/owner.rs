@@ -3,7 +3,7 @@ use super::{UnloadRequest, inventory::Package};
 use crate::{
     TaskResult,
     process::{combine_verification_and_cleanup, run_checked, run_checked_output, sha256_file},
-    production::{VerifiedProductionBundle, build_verified_production_bundle},
+    production::VerifiedProductionBundle,
     session::{BundleIdentity, Operation, Phase, Session, SessionId},
     windows::{self, CommandOutcome},
 };
@@ -970,39 +970,6 @@ pub(crate) fn cleanup_driver_load_session(root: &Path, id: &OsStr) -> TaskResult
     }
     println!("cleanup service/package absence: PASS");
     session.publish(Phase::Complete)?;
-    Ok(())
-}
-
-/// Builds one bundle, loads exactly it and joins cleanup and real-time ETW observation.
-/// # Errors
-/// Returns host/build/load/trace failures while preserving mandatory completion failures.
-pub(crate) fn verify_hosted_driver_load(root: &Path) -> TaskResult<()> {
-    check_hosted_driver_host(root)?;
-    let bundle = build_verified_production_bundle(root)?;
-    let mut shutdown = Command::new("wsl.exe");
-    shutdown.arg("--shutdown");
-    run_checked(shutdown, "production WSL oracle shutdown")?;
-    let id = SessionId::create(root)?;
-    println!("driver-load session: {}", id.as_str());
-    let trace = windows_host::TraceSession::start(
-        &root.join("crates/ext4-driver/operational-trace-v1.txt"),
-        &root.join("target/live-driver-trace"),
-    )?;
-    let operation = install_session(root, &bundle, id.clone(), None)
-        .and_then(|()| start_session(root, &id, None, || Ok(())).map(|_artifact| ()));
-    let cleanup = if root
-        .join("target/driver-load-sessions")
-        .join(id.as_str())
-        .is_dir()
-    {
-        cleanup_driver_load_session(root, OsStr::new(id.as_str()))
-    } else {
-        Ok(())
-    };
-    let operation = combine_verification_and_cleanup(operation, cleanup);
-    let completion = trace.finish().map(|_events| ()).map_err(Into::into);
-    combine_verification_and_cleanup(operation, completion)?;
-    println!("hosted kernel-load smoke assurance: PASS");
     Ok(())
 }
 
