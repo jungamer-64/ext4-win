@@ -77,7 +77,9 @@ fn directory_enumeration_preserves_special_inodes_and_following_entries() -> Res
         .get_mut(block..)
         .and_then(|bytes| bytes.get_mut(..4096))
         .ok_or(Error::InvalidDirectoryEntry)?;
-    let (entries, tail) = directory_block.split_at_mut(4096 - 12);
+    let (entries, tail) = directory_block
+        .split_at_mut_checked(4096 - 12)
+        .ok_or(Error::InvalidDirectoryEntry)?;
     let mut remaining = &mut *entries;
     while !remaining.is_empty() {
         let header = remaining
