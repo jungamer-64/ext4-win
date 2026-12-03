@@ -35,9 +35,9 @@ use ext4_core::{ClusterSize, EpochSequence, FileAllocationSize, FileSize, NodeId
 #[cfg(test)]
 use std::sync::Mutex;
 
+use wdk_sys::NTSTATUS;
 #[cfg(not(test))]
-use wdk_sys::STATUS_INSUFFICIENT_RESOURCES;
-use wdk_sys::{NTSTATUS, STATUS_SUCCESS};
+use wdk_sys::{STATUS_INSUFFICIENT_RESOURCES, STATUS_SUCCESS};
 
 #[cfg(not(test))]
 use crate::kernel::fatal::KernelWideInconsistency;
@@ -1798,13 +1798,10 @@ impl StreamContext {
                 STATUS_SUCCESS,
                 OperationalOutcome::Selected,
             );
-            let result = self.purge_sections(MAPPED_SECTION_CONFLICT).and_then(|()| {
-                if waited {
-                    Err(DriverError::PlanRevalidationRequired)
-                } else {
-                    Ok(())
-                }
-            });
+            let mut result = self.purge_sections(MAPPED_SECTION_CONFLICT);
+            if waited && result.is_ok() {
+                result = Err(DriverError::PlanRevalidationRequired);
+            }
             drop(main);
             self.trace
                 .record_result(OperationalPath::CacheCoherency, &result);
@@ -2275,6 +2272,7 @@ fn native_status(status: NTSTATUS) -> DriverResult<()> {
 /// # Errors
 ///
 /// Returns the exact non-success native status without reclassifying it.
+#[cfg(not(test))]
 fn cache_status(status: NTSTATUS) -> DriverResult<()> {
     if status == STATUS_SUCCESS {
         Ok(())
