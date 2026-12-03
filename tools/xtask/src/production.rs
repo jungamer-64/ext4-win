@@ -1,14 +1,14 @@
 use crate::{
     TaskResult,
+    cargo::RepositoryCargo,
     development::{verify_driver, verify_portable},
     interop::{
         verify_htree_interop, verify_journal_fixture_provenance, verify_journal_interop,
         verify_ro_interop,
     },
     process::{
-        cargo_command, combine_verification_and_cleanup, create_task_directory,
-        remove_task_directory, require_file, run_checked, run_checked_output, sha256_bytes,
-        sha256_file,
+        combine_verification_and_cleanup, create_task_directory, remove_task_directory,
+        require_file, run_checked, run_checked_output, sha256_bytes, sha256_file,
     },
 };
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -338,8 +338,8 @@ pub(crate) fn verify_production_driver(repository_root: &Path) -> TaskResult<()>
 ///
 /// # Errors
 ///
-/// Returns an error on any portable, driver, interoperability, WDK, signing, reachability,
-/// identity, source-drift, or publication failure.
+/// Returns an error on any portable, driver, interoperability, external Cargo configuration, WDK,
+/// signing, reachability, identity, source-drift, or publication failure.
 pub(crate) fn build_verified_production_bundle(
     repository_root: &Path,
 ) -> TaskResult<VerifiedProductionBundle> {
@@ -359,8 +359,9 @@ pub(crate) fn build_verified_production_bundle(
         verify_htree_interop(repository_root)?;
         verify_ro_interop(repository_root)
     })?;
+    let cargo = RepositoryCargo::admit(repository_root)?;
     let identity = ArtifactIdentity::create(repository_root)?;
-    build_production_driver(repository_root, &identity)?;
+    build_production_driver(&cargo, &identity)?;
     let artifacts = locate_production_artifacts(repository_root, &identity)?;
     let signed_driver_hash = verify_final_signed_artifact(&artifacts.driver, "production driver")?;
     let signed_catalog_hash =
@@ -369,7 +370,7 @@ pub(crate) fn build_verified_production_bundle(
         create_task_directory(repository_root, "production-artifact-snapshot")?;
     let verification = (|| -> TaskResult<SealedProductionArtifacts> {
         let sealed = seal_production_artifacts(
-            repository_root,
+            &cargo,
             &artifacts,
             &snapshot_directory,
             &signed_driver_hash,
@@ -380,7 +381,7 @@ pub(crate) fn build_verified_production_bundle(
             )
             .into());
         }
-        run_production_reachability(repository_root, &sealed.artifacts)?;
+        run_production_reachability(&cargo, &sealed.artifacts)?;
         sealed.verify_unchanged()?;
         verify_sha256(
             &artifacts.driver,
@@ -413,7 +414,7 @@ pub(crate) fn build_verified_production_bundle(
     let publication = (|| -> TaskResult<PathBuf> {
         source_before.require_unchanged(repository_root)?;
         write_production_manifest(
-            repository_root,
+            &cargo,
             &snapshot_directory,
             &identity,
             &source_before,
@@ -458,12 +459,11 @@ pub(crate) fn build_verified_production_bundle(
 /// # Errors
 ///
 /// Returns an error when cargo-wdk cannot start or exits unsuccessfully.
-fn build_production_driver(repository_root: &Path, identity: &ArtifactIdentity) -> TaskResult<()> {
-    let driver_root = repository_root.join("crates").join("ext4-driver");
+fn build_production_driver(cargo: &RepositoryCargo, identity: &ArtifactIdentity) -> TaskResult<()> {
     let encoded_rustflags = ["-C", "target-feature=+crt-static", "--emit=llvm-ir,link"]
         .join(ENCODED_RUSTFLAGS_SEPARATOR);
-    let mut command = cargo_command(
-        &driver_root,
+    let mut command = cargo.package_command(
+        &Path::new("crates").join("ext4-driver"),
         &[
             "wdk",
             "build",
@@ -657,7 +657,7 @@ fn locate_signtool() -> TaskResult<PathBuf> {
 /// Returns an error for source mutation, I/O failure, a duplicate snapshot destination, or a
 /// signed-driver digest that differs from the cryptographically verified final SYS.
 fn seal_production_artifacts(
-    repository_root: &Path,
+    cargo: &RepositoryCargo,
     source: &ProductionArtifacts,
     directory: &Path,
     signed_driver_hash: &str,
@@ -691,7 +691,7 @@ fn seal_production_artifacts(
         driver_hash,
         catalog_hash,
         inf_hash,
-        licenses: seal_license_documents(repository_root, directory)?,
+        licenses: seal_license_documents(cargo, directory)?,
     })
 }
 
@@ -706,22 +706,19 @@ fn seal_production_artifacts(
 /// Returns an error on unresolved Cargo evidence, missing source notices, unavailable toolchain
 /// documents, source mutation, or snapshot I/O failure.
 fn seal_license_documents(
-    repository_root: &Path,
+    cargo: &RepositoryCargo,
     directory: &Path,
 ) -> TaskResult<Vec<SealedLicenseDocument>> {
     let metadata = run_checked_output(
-        cargo_command(
-            repository_root,
-            &[
-                "metadata",
-                "--locked",
-                "--offline",
-                "--format-version",
-                "1",
-                "--filter-platform",
-                "x86_64-pc-windows-msvc",
-            ],
-        ),
+        cargo.command(&[
+            "metadata",
+            "--locked",
+            "--offline",
+            "--format-version",
+            "1",
+            "--filter-platform",
+            "x86_64-pc-windows-msvc",
+        ]),
         "production dependency license metadata",
     )?;
     let metadata: LicenseMetadata = serde_json::from_slice(&metadata.stdout)?;
@@ -950,7 +947,7 @@ fn package_license_documents(package: &LicensePackage) -> TaskResult<BTreeSet<Pa
 /// Returns an error when tool identity cannot be captured or the manifest cannot be created and
 /// durably written.
 fn write_production_manifest(
-    repository_root: &Path,
+    cargo: &RepositoryCargo,
     directory: &Path,
     identity: &ArtifactIdentity,
     source_snapshot: &SourceSnapshot,
@@ -962,13 +959,14 @@ fn write_production_manifest(
     )?;
     let rustc = required_version_line(&rustc_verbose, "release:")?;
     let llvm = required_version_line(&rustc_verbose, "LLVM version:")?;
-    let cargo = command_version(
-        command_with_arguments("cargo", &["--version"]),
-        "Cargo version query",
+    let cargo_wdk = command_version(
+        cargo.package_command(
+            &Path::new("crates").join("ext4-driver"),
+            &["wdk", "--version"],
+        ),
+        "cargo-wdk version query",
     )?;
-    let mut cargo_wdk_command = command_with_arguments("cargo", &["wdk", "--version"]);
-    cargo_wdk_command.current_dir(repository_root.join("crates").join("ext4-driver"));
-    let cargo_wdk = command_version(cargo_wdk_command, "cargo-wdk version query")?;
+    let cargo_version = command_version(cargo.command(&["--version"]), "Cargo version query")?;
     let wdk = production_wdk_version()?;
     let source_hash = source_snapshot.hex_digest()?;
     let rustflags = ["-C", "target-feature=+crt-static", "--emit=llvm-ir,link"]
@@ -987,7 +985,11 @@ fn write_production_manifest(
     )?;
     writeln!(&mut manifest, "rustc={}", normalized_manifest_value(rustc))?;
     writeln!(&mut manifest, "llvm={}", normalized_manifest_value(llvm))?;
-    writeln!(&mut manifest, "cargo={}", normalized_manifest_value(&cargo))?;
+    writeln!(
+        &mut manifest,
+        "cargo={}",
+        normalized_manifest_value(&cargo_version)
+    )?;
     writeln!(
         &mut manifest,
         "cargo_wdk={}",
@@ -1192,20 +1194,17 @@ fn verify_sha256(path: &Path, expected: &str, description: &str) -> TaskResult<(
 ///
 /// Returns an error when the analyzer cannot start or exits unsuccessfully.
 fn run_production_reachability(
-    repository_root: &Path,
+    cargo: &RepositoryCargo,
     artifacts: &ProductionArtifacts,
 ) -> TaskResult<()> {
-    let mut command = cargo_command(
-        repository_root,
-        &[
-            "run",
-            "--locked",
-            "-p",
-            "production-reachability",
-            "--release",
-            "--",
-        ],
-    );
+    let mut command = cargo.command(&[
+        "run",
+        "--locked",
+        "-p",
+        "production-reachability",
+        "--release",
+        "--",
+    ]);
     command
         .arg(&artifacts.ir)
         .arg(&artifacts.link_map)
@@ -1428,7 +1427,8 @@ mod tests {
             .canonicalize()?;
         let directory = create_task_directory(&repository_root, "license-notice-test")?;
         let verification = (|| -> TaskResult<()> {
-            let documents = seal_license_documents(&repository_root, &directory)?;
+            let cargo = RepositoryCargo::admit(&repository_root)?;
+            let documents = seal_license_documents(&cargo, &directory)?;
             let own = documents
                 .iter()
                 .find(|document| document.name == "licenses/ext4-core-0.1.0/LICENSE-MIT")

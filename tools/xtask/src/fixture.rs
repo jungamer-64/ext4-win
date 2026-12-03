@@ -1,7 +1,8 @@
 //! A real Linux executable owns Linux-local mutations even when the orchestrator runs on Windows.
 use crate::{
     TaskResult,
-    process::{cargo_command, require_file, run_checked_output},
+    cargo::RepositoryCargo,
+    process::{require_file, run_checked_output},
 };
 use std::{
     io,
@@ -10,19 +11,17 @@ use std::{
 
 /// Builds a current-source fixture executable for the selected execution host.
 /// # Errors
-/// Returns toolchain, target, build or missing-executable errors. Windows requires the pinned
+/// Returns external Cargo build configuration, toolchain, target, build or missing-executable
+/// errors. Windows requires the pinned
 /// toolchain's x86_64-unknown-linux-musl target; the linked helper has no Linux runtime dependency.
 pub(crate) fn executable(root: &Path) -> TaskResult<PathBuf> {
-    let command = cargo_command(
-        root,
-        &[
-            "build",
-            "--locked",
-            "-p",
-            "ext4-fixture",
-            "--message-format=json",
-        ],
-    );
+    let command = RepositoryCargo::admit(root)?.command(&[
+        "build",
+        "--locked",
+        "-p",
+        "ext4-fixture",
+        "--message-format=json",
+    ]);
     #[cfg(windows)]
     let command = {
         let mut command = command;

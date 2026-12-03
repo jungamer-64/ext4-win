@@ -30,6 +30,12 @@ Cargo commands for a canonical gate.
 | `cargo xtask benchmark-multi-file` | A host that passes the live preflight | Measures native random reads and writes on independently populated disposable storage, retaining artifact-bound latency and flush evidence. |
 | `cargo xtask cleanup-live-vhdx-session <session-id>` | Dedicated elevated Windows host | Reconciles an interrupted session and removes only resources whose recorded identities still match. |
 
+Repository tasks run Cargo only under repository-owned build configuration. They
+remove compiler, target, and profile overrides from the child environment and reject
+Cargo configuration outside the repository that selects build, target, profile,
+environment, or dependency-source settings; the
+[Cargo invocation boundary](tools/xtask/src/cargo.rs) defines the classification.
+
 The [development tasks](tools/xtask/src/development.rs) define the format, lint,
 test, and rustdoc gates. CI hosts and triggers are defined in the
 [verification workflow](.github/workflows/verify.yml) and

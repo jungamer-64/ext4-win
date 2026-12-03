@@ -115,13 +115,6 @@ pub(crate) fn sha256_bytes(bytes: &[u8]) -> TaskResult<String> {
     Ok(output)
 }
 
-/// Creates one cargo child command rooted at an explicit package or workspace directory.
-pub(crate) fn cargo_command(working_directory: &Path, arguments: &[&str]) -> Command {
-    let mut command = Command::new("cargo");
-    command.current_dir(working_directory).args(arguments);
-    command
-}
-
 /// Executes one child process and reports a nonzero status as a workflow error.
 ///
 /// # Errors

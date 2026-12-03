@@ -2,7 +2,8 @@
 use crate::process::require_file;
 use crate::{
     TaskResult,
-    process::{cargo_command, run_checked, run_checked_output},
+    cargo::RepositoryCargo,
+    process::{run_checked, run_checked_output},
 };
 use alloc::collections::BTreeSet;
 #[cfg(windows)]
@@ -22,41 +23,37 @@ mod fuzz_limits;
 ///
 /// # Errors
 ///
-/// Returns an error when a portable Cargo gate cannot start or exits unsuccessfully.
+/// Returns an error when external Cargo configuration selects build behavior or a portable Cargo
+/// gate cannot start or exits unsuccessfully.
 pub(crate) fn verify_portable(repository_root: &Path) -> TaskResult<()> {
+    let cargo = RepositoryCargo::admit(repository_root)?;
     run_checked(
-        cargo_command(repository_root, &["fmt", "--all", "--", "--check"]),
+        cargo.command(&["fmt", "--all", "--", "--check"]),
         "portable formatting gate",
     )?;
     run_checked(
-        cargo_command(repository_root, &["fetch", "--locked"]),
+        cargo.command(&["fetch", "--locked"]),
         "locked dependency source fetch",
     )?;
     run_checked(
-        cargo_command(repository_root, &["check", "--locked", "--all-targets"]),
+        cargo.command(&["check", "--locked", "--all-targets"]),
         "portable check gate",
     )?;
+    run_checked(cargo.command(&["test", "--locked"]), "portable test gate")?;
     run_checked(
-        cargo_command(repository_root, &["test", "--locked"]),
-        "portable test gate",
-    )?;
-    run_checked(
-        cargo_command(repository_root, &["clippy", "--locked", "--all-targets"]),
+        cargo.command(&["clippy", "--locked", "--all-targets"]),
         "portable Clippy gate",
     )?;
     run_checked(
-        cargo_command(
-            repository_root,
-            &[
-                "doc",
-                "--locked",
-                "-p",
-                "windows-host",
-                "-p",
-                "ext4-shared",
-                "--no-deps",
-            ],
-        ),
+        cargo.command(&[
+            "doc",
+            "--locked",
+            "-p",
+            "windows-host",
+            "-p",
+            "ext4-shared",
+            "--no-deps",
+        ]),
         "shared ownership and host boundary rustdoc gate",
     )?;
     #[cfg(windows)]
@@ -70,11 +67,13 @@ pub(crate) fn verify_portable(repository_root: &Path) -> TaskResult<()> {
 
 /// Runs native host contracts that require an elevated Windows token.
 /// # Errors
-/// Returns unsupported hosts, missing elevation or native test failures.
+/// Returns unsupported hosts, missing elevation, external Cargo build configuration or native test
+/// failures.
 pub(crate) fn verify_windows_host(root: &Path) -> TaskResult<()> {
     #[cfg(windows)]
     {
         windows_host::require_administrator()?;
+        let cargo = RepositoryCargo::admit(root)?;
         let mut trim_schedule = trim_schedule_command(root);
         trim_schedule.arg("-Registration");
         run_checked(
@@ -82,22 +81,19 @@ pub(crate) fn verify_windows_host(root: &Path) -> TaskResult<()> {
             "native Windows TRIM task registration and cleanup",
         )?;
         let output = run_checked_output(
-            cargo_command(
-                root,
-                &[
-                    "test",
-                    "--locked",
-                    "-p",
-                    "windows-host",
-                    "--lib",
-                    "--",
-                    "--ignored",
-                    "-Z",
-                    "unstable-options",
-                    "--format",
-                    "json",
-                ],
-            ),
+            cargo.command(&[
+                "test",
+                "--locked",
+                "-p",
+                "windows-host",
+                "--lib",
+                "--",
+                "--ignored",
+                "-Z",
+                "unstable-options",
+                "--format",
+                "json",
+            ]),
             "elevated Windows test suite",
         )?;
         io::stdout().write_all(&output.stdout)?;
@@ -157,33 +153,29 @@ fn trim_schedule_command(root: &Path) -> Command {
 ///
 /// # Errors
 ///
-/// Returns an error when any driver Cargo gate cannot start or exits unsuccessfully.
+/// Returns an error when external Cargo configuration selects build behavior or any driver gate
+/// cannot start or exits unsuccessfully.
 pub(crate) fn verify_driver(repository_root: &Path) -> TaskResult<()> {
+    let cargo = RepositoryCargo::admit(repository_root)?;
     #[cfg(windows)]
     {
         verify_native_synchronization(repository_root)?;
         verify_cache_manager(repository_root)?;
     }
     run_checked(
-        cargo_command(repository_root, &["check", "-p", "ext4win", "--locked"]),
+        cargo.command(&["check", "-p", "ext4win", "--locked"]),
         "driver check gate",
     )?;
     run_checked(
-        cargo_command(repository_root, &["test", "-p", "ext4win", "--locked"]),
+        cargo.command(&["test", "-p", "ext4win", "--locked"]),
         "driver unit-test gate",
     )?;
     run_checked(
-        cargo_command(
-            repository_root,
-            &["clippy", "-p", "ext4win", "--all-targets", "--locked"],
-        ),
+        cargo.command(&["clippy", "-p", "ext4win", "--all-targets", "--locked"]),
         "driver Clippy gate",
     )?;
     run_checked(
-        cargo_command(
-            repository_root,
-            &["doc", "-p", "ext4win", "--no-deps", "--locked"],
-        ),
+        cargo.command(&["doc", "-p", "ext4win", "--no-deps", "--locked"]),
         "driver rustdoc gate",
     )?;
     println!("driver development gates: PASS");
@@ -429,29 +421,28 @@ enum FuzzMode {
 
 /// Checks the locked dependency graph before cargo-fuzz can invoke an unlocked child Cargo.
 /// # Errors
-/// Returns an inconsistent lockfile, unavailable dependency source or rejected seed/test result.
+/// Returns external Cargo build configuration, an inconsistent lockfile, an unavailable dependency
+/// source or a rejected seed/test result.
 fn run_fuzz(repository_root: &Path, mode: FuzzMode) -> TaskResult<()> {
-    let mut format = cargo_command(repository_root, &["fmt", "--manifest-path"]);
+    let cargo = RepositoryCargo::admit(repository_root)?;
+    let mut format = cargo.command(&["fmt", "--manifest-path"]);
     format
         .arg(repository_root.join("fuzz/Cargo.toml"))
         .args(["--", "--check"]);
     run_checked(format, "fuzz formatting gate")?;
-    let mut fetch = cargo_command(repository_root, &["fetch", "--locked", "--manifest-path"]);
+    let mut fetch = cargo.command(&["fetch", "--locked", "--manifest-path"]);
     fetch.arg(repository_root.join("fuzz/Cargo.toml"));
     run_checked(fetch, "locked fuzz dependency source fetch")?;
-    let mut tests = cargo_command(
-        repository_root,
-        &["test", "--locked", "--lib", "--manifest-path"],
-    );
+    let mut tests = cargo.command(&["test", "--locked", "--lib", "--manifest-path"]);
     tests.arg(repository_root.join("fuzz/Cargo.toml"));
     run_checked(tests, "independent fuzz seed acceptance")?;
     let required_version = required_cargo_fuzz_version(repository_root)?;
-    let version_command = cargo_command(repository_root, &["fuzz", "--version"]);
+    let version_command = cargo.command(&["fuzz", "--version"]);
     let version_output = run_checked_output(version_command, "cargo-fuzz version query")?;
     let installed_version = String::from_utf8(version_output.stdout)?;
     require_cargo_fuzz_version(&installed_version, &required_version)?;
 
-    let list_command = cargo_command(repository_root, &["fuzz", "list"]);
+    let list_command = cargo.command(&["fuzz", "list"]);
     let list_output = run_checked_output(list_command, "fuzz target discovery")?;
     let targets = parse_fuzz_targets(&String::from_utf8(list_output.stdout)?)?;
     #[cfg(windows)]
@@ -462,7 +453,7 @@ fn run_fuzz(repository_root: &Path, mode: FuzzMode) -> TaskResult<()> {
         let corpus = corpus_root.join(&target);
         prepare_fuzz_corpus(repository_root, &target, &corpus)?;
 
-        let mut command = cargo_command(repository_root, &["fuzz", "run"]);
+        let mut command = cargo.command(&["fuzz", "run"]);
         command
             .env("CARGO_NET_OFFLINE", "true")
             .arg(&target)

@@ -4,6 +4,8 @@
 
 extern crate alloc;
 
+/// Owns Cargo invocations whose build configuration belongs to the repository.
+mod cargo;
 /// Parses and dispatches repository workflow commands.
 mod cli;
 /// Owns portable, driver, and deterministic fuzz development gates.
