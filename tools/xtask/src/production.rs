@@ -237,11 +237,10 @@ struct LicenseDependencyKind {
     kind: Option<String>,
 }
 
-/// Atomically published production bundle whose manifest and artifacts passed the release gate.
+/// Atomically published production bundle whose signed artifacts passed the artifact gate.
 #[derive(Debug)]
 pub(crate) struct VerifiedProductionBundle {
-    /// Source identity retained across the native installation/activation boundary.
-    #[cfg(windows)]
+    /// Source identity the artifacts were built from, retained across installation/activation.
     pub(crate) source: SourceSnapshot,
     /// Exact atomically published bundle directory.
     directory: PathBuf,
@@ -313,26 +312,12 @@ impl SealedProductionArtifacts {
     }
 }
 
-/// Builds and verifies one exact signed production driver bundle.
+/// Rejects hosts that cannot build and sign the production driver package.
 ///
 /// # Errors
 ///
-/// Returns an error on non-Windows hosts, failed build or analysis commands, missing or invalid
-/// artifacts, source drift, or artifact hashing failure.
-pub(crate) fn verify_production_driver(repository_root: &Path) -> TaskResult<()> {
-    let _bundle = build_verified_production_bundle(repository_root)?;
-    Ok(())
-}
-
-/// Runs the release umbrella and returns the atomically published evidence bundle.
-///
-/// # Errors
-///
-/// Returns an error on any portable, driver, interoperability, external Cargo configuration, WDK,
-/// signing, reachability, identity, source-drift, or publication failure.
-pub(crate) fn build_verified_production_bundle(
-    repository_root: &Path,
-) -> TaskResult<VerifiedProductionBundle> {
+/// Returns `Unsupported` on non-Windows hosts.
+fn require_production_host() -> TaskResult<()> {
     if !cfg!(target_os = "windows") {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -340,8 +325,21 @@ pub(crate) fn build_verified_production_bundle(
         )
         .into());
     }
+    Ok(())
+}
 
-    let (source_before, ()) = SourceSnapshot::verify(repository_root, || {
+/// Runs the release umbrella: every source gate, then one bundle built from the gated source.
+///
+/// The bundle's own source snapshot must equal the snapshot that bracketed the gates, so the
+/// gate results and the signed artifacts describe the same source inputs.
+///
+/// # Errors
+///
+/// Returns an error on non-Windows hosts, any portable, driver or interoperability gate failure,
+/// any bundle failure, or a source change between the gates and the bundle build.
+pub(crate) fn verify_production_driver(repository_root: &Path) -> TaskResult<()> {
+    require_production_host()?;
+    let (gated_source, ()) = SourceSnapshot::verify(repository_root, || {
         verify_portable(repository_root)?;
         verify_driver(repository_root)?;
         verify_journal_fixture_provenance(repository_root)?;
@@ -349,6 +347,33 @@ pub(crate) fn build_verified_production_bundle(
         verify_htree_interop(repository_root)?;
         verify_ro_interop(repository_root)
     })?;
+    let bundle = build_verified_production_bundle(repository_root)?;
+    if bundle.source != gated_source {
+        return Err(io::Error::other(
+            "source inputs changed between the release gates and the production bundle build",
+        )
+        .into());
+    }
+    println!("production release gates: PASS");
+    Ok(())
+}
+
+/// Builds, signs and analyzes one production package and returns its published evidence bundle.
+///
+/// The bundle establishes artifact properties only: Authenticode and catalog membership,
+/// production-root reachability, and the source snapshot it was built from. Source gates are not
+/// run here; `verify_production_driver` binds them locally, and CI binds them through the
+/// aggregate verification job for the same commit.
+///
+/// # Errors
+///
+/// Returns an error on non-Windows hosts, external Cargo configuration, WDK, signing,
+/// reachability, identity, source-drift, or publication failure.
+pub(crate) fn build_verified_production_bundle(
+    repository_root: &Path,
+) -> TaskResult<VerifiedProductionBundle> {
+    require_production_host()?;
+    let source_before = source_snapshot(repository_root)?;
     let cargo = RepositoryCargo::admit(repository_root)?;
     let identity = create_artifact_identity(repository_root)?;
     build_production_driver(&cargo, &identity)?;
@@ -449,7 +474,6 @@ pub(crate) fn build_verified_production_bundle(
     };
 
     let bundle = VerifiedProductionBundle {
-        #[cfg(windows)]
         source: source_before,
         directory: bundle_directory,
         artifact_id: identity.to_string(),

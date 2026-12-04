@@ -684,6 +684,16 @@ jobs:
             }
           }
 
+      # The bundle build covers only artifact properties; the kernel crate's source gates
+      # run here because this is the only job with the WDK. Portable and interoperability
+      # gates belong to the other jobs and are joined by the aggregate verification job.
+      - name: Verify driver development gates
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          cargo xtask verify-driver
+          if ($LASTEXITCODE -ne 0) { throw "Driver development gates failed with exit code $LASTEXITCODE" }
+
       #
       # cargo-wdk automatically generates WDRLocalTestCert
       # for test signing.
@@ -791,7 +801,7 @@ jobs:
           }
 
       - name: Prepare stopped driver session
-        timeout-minutes: 120
+        timeout-minutes: 45
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"

@@ -20,11 +20,11 @@ Cargo commands for a canonical gate.
 | `cargo xtask verify-journal-fixture-provenance` | Native Linux or Windows with WSL; root loop-device authority and the manifest-pinned e2fsprogs release | Regenerates the tracked external-journal fixtures and requires byte-for-byte and digest equality. |
 | `cargo xtask verify-production-driver` | Windows with MSVC, WDK, `cargo-wdk`, WSL/e2fsprogs, and WSL root loop-mount authority | Runs the development and interoperability gates, builds and signs one identity-bound package, and verifies release reachability. |
 | `cargo xtask check-hosted-driver-host` | Elevated Windows host with `TESTSIGNING`, PnPUtil, SCM, and no existing ext4win package/service | Performs the read-only preflight for a kernel-load smoke session. |
-| `cargo xtask prepare-hosted-driver-load <session-id>` | A host that passes the hosted preflight and trusts the production signer in LocalMachine Root and Trusted Publishers; a fresh 32-digit lowercase hexadecimal session ID | Builds one verified production bundle and binds its installed service in the stopped state. |
+| `cargo xtask prepare-hosted-driver-load <session-id>` | A host that passes the hosted preflight and trusts the production signer in LocalMachine Root and Trusted Publishers; a fresh 32-digit lowercase hexadecimal session ID | Builds one signed production bundle without running the source gates and binds its installed service in the stopped state. |
 | `cargo xtask verify-hosted-driver-load <session-id>` | The same host with a prepared session and unchanged source inputs | Completes demand-start driver initialization and requires service/package cleanup. |
 | `cargo xtask cleanup-driver-load-session <session-id>` | Elevated Windows host | Reconciles an interrupted service/package session only after its durable bundle, signer, and package identities match. |
 | `cargo xtask check-live-driver-host` | Dedicated host that passes the hosted preflight and also provides Hyper-V PowerShell, WSL/e2fsprogs, and Driver Verifier | Performs the read-only preflight for disposable live VHDX validation. |
-| `cargo xtask prepare-live-vhdx <session-id>` | A host that passes the live preflight; a fresh 32-digit lowercase hexadecimal session ID | Builds one verified bundle, creates disposable ext4 storage and binds its installed service in the stopped state. |
+| `cargo xtask prepare-live-vhdx <session-id>` | A host that passes the live preflight; a fresh 32-digit lowercase hexadecimal session ID | Builds one signed production bundle without running the source gates, creates disposable ext4 storage and binds its installed service in the stopped state. |
 | `cargo xtask verify-live-vhdx <session-id>` | The same host with a prepared session, unchanged source inputs, an idle Driver Verifier, and English Windows runtime output | Exercises live I/O and remount with session-owned runtime verification. |
 | `cargo xtask verify-live-vhdx-boot-verifier <session-id>` | A dedicated guest booted with the required I/O and Deadlock Detection rules for the test driver, with the same preparation and evidence requirements | Exercises the same workload with all required rules active from driver initialization. |
 | `cargo xtask benchmark-multi-file` | A host that passes the live preflight | Measures native random reads and writes on independently populated disposable storage, retaining artifact-bound latency and flush evidence. |
@@ -44,9 +44,11 @@ test, and rustdoc gates. CI hosts and triggers are defined in the
 Protect `main` with a pull-request rule and require the `Required verification`
 check from GitHub Actions. It requires the portable matrix, Linux
 interoperability, Linux and Windows fuzz replay, and the Windows live-driver
-job. The verified production artifact is published from a successful live run
-on `main` after all four jobs pass. The preparation artifact is available before
-driver activation for failure investigation.
+job. The live-driver job runs the driver development gates and builds its bundle
+without repeating the portable and interoperability gates, which the other jobs
+establish for the same commit. The verified production artifact is published from
+a successful live run on `main` after all four jobs pass. The preparation artifact
+is available before driver activation for failure investigation.
 
 The core's [build script](crates/ext4-core/build.rs) generates its Unicode runtime
 table and the verbatim Unicode data notice in Cargo's `OUT_DIR` using the
@@ -272,8 +274,12 @@ Volume feature, geometry, and journal acceptance are determined by
 
 ## Production release evidence
 
-`verify-production-driver` builds and signs one bundle from a fixed source
-snapshot, rejects concurrent source changes, and verifies release reachability.
+`verify-production-driver` runs every source gate, then builds and signs one bundle
+whose source snapshot must equal the one the gates observed, and verifies release
+reachability. A bundle alone establishes only artifact properties: signatures,
+catalog membership, reachability and its source snapshot. The session preparation
+tasks build such a bundle without the source gates, so a bundle they publish is a
+release artifact only when the source gates passed for the same snapshot.
 The [production workflow](tools/xtask/src/production.rs) defines the composed gates,
 artifact checks and manifest bindings; the
 [reachability gate](tools/production-reachability/src/main.rs) defines the
