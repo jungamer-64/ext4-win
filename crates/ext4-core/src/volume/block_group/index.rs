@@ -86,6 +86,81 @@ struct InodeTableWindow {
 }
 
 impl InodeTableWindow {
+    /// Reads one bounded window, aligned to filesystem blocks. The validated bitmap selects the
+    /// occupied span within the current 1 MiB region, preserving batching for adjacent records.
+    /// # Errors
+    /// Returns invalid geometry, storage suspension or failure, or an allocation error.
+    fn read(
+        reader: &mut OperationDevice<'_>,
+        superblock: &Superblock,
+        inode_bitmap: &[u8],
+        first: InodeBitmapPosition,
+        record_offset: ByteOffset,
+    ) -> Result<Self> {
+        const WINDOW_BYTES: u32 = 1024 * 1024;
+        let inode_bytes = u32::from(superblock.inode_size().as_u16());
+        let inodes_per_window = WINDOW_BYTES
+            .checked_div(inode_bytes)
+            .ok_or(Error::InvalidInode)?;
+        let first = first.bit();
+        let limit = first
+            .checked_add(1)
+            .and_then(|end| end.checked_next_multiple_of(inodes_per_window))
+            .ok_or(Error::InvalidInode)?
+            .min(superblock.inodes_per_group().as_u32());
+        // Both the window capacity and the group inode count are multiples of eight.
+        let first_byte =
+            usize::try_from(first / u8::BITS).map_err(|_| Error::ArithmeticOverflow)?;
+        let limit_byte =
+            usize::try_from(limit / u8::BITS).map_err(|_| Error::ArithmeticOverflow)?;
+        let (last_byte, bits) = inode_bitmap
+            .get(first_byte..limit_byte)
+            .ok_or(Error::InvalidSuperblock)?
+            .iter()
+            .copied()
+            .enumerate()
+            .rfind(|&(_, bits)| bits != 0)
+            .ok_or(Error::InvalidInode)?;
+        let bit_in_byte = bits.checked_ilog2().ok_or(Error::InvalidInode)?;
+        let last = first_byte
+            .checked_add(last_byte)
+            .and_then(|byte| u32::try_from(byte).ok())
+            .and_then(|byte| byte.checked_mul(u8::BITS))
+            .and_then(|bit| bit.checked_add(bit_in_byte))
+            .ok_or(Error::ArithmeticOverflow)?;
+
+        let block_bytes = superblock.block_size().bytes();
+        let inodes_per_block = block_bytes
+            .checked_div(inode_bytes)
+            .ok_or(Error::InvalidInode)?;
+        let first_block = first
+            .checked_div(inodes_per_block)
+            .ok_or(Error::InvalidInode)?;
+        let last_block = last
+            .checked_div(inodes_per_block)
+            .ok_or(Error::InvalidInode)?;
+        let blocks = last_block
+            .checked_sub(first_block)
+            .and_then(|distance| distance.checked_add(1))
+            .ok_or(Error::InvalidInode)?;
+        let length = blocks
+            .checked_mul(block_bytes)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .ok_or(Error::ArithmeticOverflow)?;
+        let record_offset = record_offset.get();
+        let within_block = record_offset
+            .checked_rem(u64::from(block_bytes))
+            .ok_or(Error::InvalidInode)?;
+        let offset = ByteOffset::new(
+            record_offset
+                .checked_sub(within_block)
+                .ok_or(Error::ArithmeticOverflow)?,
+        );
+        let mut bytes = memory::repeated_vec(0_u8, length)?;
+        reader.read_exact_at(offset, &mut bytes)?;
+        Ok(Self { offset, bytes })
+    }
+
     /// Borrows a complete inode only when its full byte range belongs to this completed read.
     fn record(&self, offset: ByteOffset, size: usize) -> Option<&[u8]> {
         let start = usize::try_from(offset.get().checked_sub(self.offset.get())?).ok()?;
@@ -858,27 +933,13 @@ fn read_group_inode_record<'table>(
         .and_then(|window| window.record(offset, size))
         .is_none()
     {
-        const WINDOW_BYTES: u64 = 1024 * 1024;
-        let start = relative
-            .checked_sub(relative % WINDOW_BYTES)
-            .ok_or(Error::ArithmeticOverflow)?;
-        let remaining = u64::from(count)
-            .checked_mul(inode_size)
-            .and_then(|length| length.checked_sub(start))
-            .ok_or(Error::ArithmeticOverflow)?;
-        let length =
-            usize::try_from(remaining.min(WINDOW_BYTES)).map_err(|_| Error::ArithmeticOverflow)?;
-        let window_offset = ByteOffset::new(
-            table_offset
-                .checked_add(start)
-                .ok_or(Error::ArithmeticOverflow)?,
-        );
-        let mut bytes = memory::repeated_vec(0_u8, length)?;
-        reader.read_exact_at(window_offset, &mut bytes)?;
-        *table = Some(InodeTableWindow {
-            offset: window_offset,
-            bytes,
-        });
+        *table = Some(InodeTableWindow::read(
+            reader,
+            superblock,
+            &group.inode_bitmap,
+            position,
+            offset,
+        )?);
     }
     let bytes = table
         .as_ref()
@@ -1472,8 +1533,12 @@ mod tests {
 
     #[test]
     fn large_inode_table_reads_use_bounded_contiguous_windows() -> Result<()> {
-        let (superblock, allocation) = allocation_fixture(0, 4096, 8192)?;
-        let group = allocation.groups.first().ok_or(Error::InvalidSuperblock)?;
+        let (superblock, mut allocation) = allocation_fixture(0, 4096, 8192)?;
+        let group = allocation
+            .groups
+            .first_mut()
+            .ok_or(Error::InvalidSuperblock)?;
+        group.inode_bitmap.fill(0xff);
         let mut transcript = StorageTranscript::new(
             StorageTarget::Filesystem,
             DeviceLength::from_bytes(4096 * 1024),
@@ -1718,7 +1783,7 @@ mod tests {
                 3072 => buffer.fill(0xff),
                 4096 => *buffer.first_mut().ok_or(Error::DeviceIo)? = 3,
                 // Reserved, uninitialized inode records have no data allocation to traverse.
-                5120 => assert_eq!(buffer.len(), 128 * 256),
+                5120 => assert_eq!(buffer.len(), 1024),
                 _ => return Err(Error::DeviceIo),
             }
             let count = request.byte_count();
@@ -1738,8 +1803,19 @@ mod tests {
 
     #[test]
     fn inode_table_window_retains_only_completed_group_bounded_reads() -> Result<()> {
-        let (superblock, allocation) = allocation_fixture(0, 4096, 128)?;
-        let group = allocation.groups.first().ok_or(Error::InvalidSuperblock)?;
+        let (superblock, mut allocation) = allocation_fixture(0, 4096, 128)?;
+        let group = allocation
+            .groups
+            .first_mut()
+            .ok_or(Error::InvalidSuperblock)?;
+        let allocated = [105, 113, 126];
+        for bit in allocated {
+            set_inode_bitmap_bit(
+                &mut group.inode_bitmap,
+                InodeBitmapPosition::new(group.group, bit),
+                BitmapBitState::Used,
+            )?;
+        }
         let mut transcript = StorageTranscript::new(
             StorageTarget::Filesystem,
             DeviceLength::from_bytes(4096 * 1024),
@@ -1750,7 +1826,7 @@ mod tests {
                 &mut OperationDevice::new(&mut transcript),
                 &superblock,
                 group,
-                InodeBitmapPosition::new(group.group, 0),
+                InodeBitmapPosition::new(group.group, 105),
                 &mut table,
             ),
             Err(Error::OperationSuspended)
@@ -1760,21 +1836,17 @@ mod tests {
         let StorageRequest::Read { offset, buffer, .. } = &mut request else {
             return Err(Error::DeviceIo);
         };
-        assert_eq!(offset.get(), 5120);
-        assert_eq!(buffer.len(), 128 * 256);
-        for (number, record) in buffer.as_chunks_mut::<256>().0.iter_mut().enumerate() {
-            put_le_u32(
-                record,
-                disk_offset(0),
-                u32::try_from(number).map_err(|_| Error::ArithmeticOverflow)?,
-            )?;
+        assert_eq!(offset.get(), 5120 + 26 * 1024);
+        assert_eq!(buffer.len(), 6 * 1024);
+        for (number, record) in (104..128).zip(buffer.as_chunks_mut::<256>().0.iter_mut()) {
+            put_le_u32(record, disk_offset(0), number)?;
         }
         let count = request.byte_count();
         transcript.complete(StorageCompletion::success(
             CompletedStorageTransfer::from_request(request),
             count,
         ))?;
-        for bit in [0, 1, 127] {
+        for bit in allocated {
             let raw = read_group_inode_record(
                 &mut OperationDevice::new(&mut transcript),
                 &superblock,

@@ -184,6 +184,29 @@ fn read_only_mount_requires_an_authenticated_root() -> Result<()> {
 }
 
 #[test]
+fn writable_mount_bounds_sparse_inode_table_reads() -> Result<()> {
+    let mut disk = Disk::fixture();
+    // This 4 KiB fixture allocates inode slots 0 through 10, all in the first table block.
+    let table = 35 * 4096;
+    let table_end = table + 1024 * 1024;
+    let mut largest_read = 0;
+    let _mounted = disk.mount_observing(MountAccess::ReadWrite, |_, boundary, _| {
+        if let MountBoundary::Lower(StorageRequest::Read {
+            target: StorageTarget::Filesystem,
+            offset,
+            buffer,
+        }) = boundary
+            && (table..table_end).contains(&offset.get())
+        {
+            largest_read = largest_read.max(buffer.len());
+        }
+        Ok(())
+    })?;
+    assert_eq!(largest_read, 4096);
+    Ok(())
+}
+
+#[test]
 fn read_only_home_view_needs_no_journal_or_global_inode_scan() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut disk = fixture.disk;
