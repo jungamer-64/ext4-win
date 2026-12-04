@@ -3,8 +3,8 @@ use super::VerifierPlan;
 use crate::{
     TaskResult, driver_load, fixture,
     interop::{LIVE_RECOVERY_PATH, LIVE_RECOVERY_PAYLOAD, stage_live_journal_recovery},
-    process::{combine_verification_and_cleanup, run_checked, run_checked_output},
-    production::build_verified_production_bundle,
+    process::{combine_verification_and_cleanup, run_checked, run_checked_output, sha256_file},
+    production::{VerifiedProductionBundle, build_verified_production_bundle},
     session::{Operation, Phase, Session, SessionId},
     storage::{self, DisposablePartition, Partition},
     windows,
@@ -26,6 +26,8 @@ use std::{
 
 #[path = "benchmark.rs"]
 mod benchmark;
+#[path = "mount_timing.rs"]
+mod mount_timing;
 
 /// Storage and workload selected before the disposable session acquires resources.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -34,6 +36,50 @@ enum LiveWorkload {
     Assurance,
     /// Independent random-I/O dataset and repeated native measurements.
     RandomIo,
+    /// Repeated native mount timing, using the captured fixture for the selected scenario.
+    MountBenchmark(MountBenchmarkWorkload),
+}
+
+/// Governs whether the session must restore the seed before every attachment.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum MountBenchmarkWorkload {
+    /// Sparse volume that remains clean after each successful dismount.
+    Sparse,
+    /// Reapplies the committed journal fixture before Windows receives the disk.
+    Recovery,
+}
+
+impl LiveWorkload {
+    /// Determines whether the fixture needs a committed transaction beyond its home blocks.
+    const fn has_pending_replay(self) -> bool {
+        matches!(
+            self,
+            Self::Assurance | Self::MountBenchmark(MountBenchmarkWorkload::Recovery)
+        )
+    }
+
+    /// Identifies the exact probe, expected bytes and timing workload.
+    const fn mount_probe(self) -> (mount_timing::Workload, &'static str, &'static [u8]) {
+        if self.has_pending_replay() {
+            (
+                mount_timing::Workload::InitialRecovery,
+                LIVE_RECOVERY_PATH,
+                &LIVE_RECOVERY_PAYLOAD,
+            )
+        } else if matches!(self, Self::MountBenchmark(MountBenchmarkWorkload::Sparse)) {
+            (
+                mount_timing::Workload::InitialClean,
+                "live-ci/mount-probe.bin",
+                b"ext4 mount probe\n",
+            )
+        } else {
+            (
+                mount_timing::Workload::InitialClean,
+                "live-ci/large-target-0",
+                b"",
+            )
+        }
+    }
 }
 
 /// WSL attachment stage; interrupted intent is not assumed to have rolled back.
@@ -564,8 +610,10 @@ fn create_storage(session: &mut Session<LiveState>, workload: LiveWorkload) -> T
     let path = windows::literal(vhdx(session).as_os_str())?;
     session.publish(Phase::Intent(Operation::CreateVhdx))?;
     let bytes = match workload {
-        LiveWorkload::Assurance => 268_435_456_u64,
+        LiveWorkload::Assurance
+        | LiveWorkload::MountBenchmark(MountBenchmarkWorkload::Recovery) => 268_435_456_u64,
         LiveWorkload::RandomIo => 2_147_483_648,
+        LiveWorkload::MountBenchmark(MountBenchmarkWorkload::Sparse) => 4_294_967_296,
     };
     windows::management(
         &format!("New-VHD -Path {path} -Fixed -SizeBytes {bytes} | Out-Null; $true"),
@@ -703,26 +751,65 @@ fn format_storage(
     session: &mut Session<LiveState>,
     helper: &Path,
     workload: LiveWorkload,
+    seed: Option<&Path>,
 ) -> TaskResult<()> {
     let partition = attach_wsl_partition(session)?;
     session.publish(Phase::Intent(Operation::Format))?;
+    if let Some(seed) = seed
+        && seed.try_exists()?
+    {
+        copy_mount_fixture(session, workload, seed, &partition)?;
+        session.publish(Phase::Observed(Operation::Format))?;
+        return finish_wsl(session, wsl);
+    }
     let helper = linux_path(helper)?;
-    let image = fixture_image(session);
-    let directory = image
+    let private_image = fixture_image(session);
+    let directory = private_image
         .parent()
         .ok_or_else(|| io::Error::other("fixture image has no parent"))?;
     fs::create_dir(directory)?;
-    let mount = image.with_extension("mount");
+    let mount = private_image.with_extension("mount");
     fs::create_dir(&mount)?;
+    let image = seed.map_or(private_image, |seed| {
+        seed.with_extension(session.id().as_str())
+    });
     let length = scope(session)?.partition.length;
     fs::File::create_new(&image)?.set_len(length)?;
     let path = linux_path(&image)?;
     let mount = linux_path(&mount)?;
     format_filesystem(&path, &mount, &helper, workload)?;
-    if matches!(workload, LiveWorkload::Assurance) {
+    if workload.has_pending_replay() {
         eprintln!("live recovery fixture: stage the pending journal transaction");
         stage_live_journal_recovery(&image)?;
     }
+    let source = if let Some(seed) = seed {
+        // Publish the independently prepared image within the fixture directory.
+        fs::rename(&image, seed)?;
+        seed
+    } else {
+        image.as_path()
+    };
+    copy_mount_fixture(session, workload, source, &partition)?;
+    session.publish(Phase::Observed(Operation::Format))?;
+    finish_wsl(session, wsl)?;
+    remove_fixture_image(session)
+}
+
+/// Copies only to the session-owned Linux partition, checking geometry before the first write.
+/// # Errors
+/// Returns input length, storage effect, or independently observed journal-state failures.
+fn copy_mount_fixture(
+    session: &Session<LiveState>,
+    workload: LiveWorkload,
+    image: &Path,
+    partition: &str,
+) -> TaskResult<()> {
+    if fs::metadata(image)?.len() != scope(session)?.partition.length {
+        return Err(
+            io::Error::other("mount fixture length differs from its session partition").into(),
+        );
+    }
+    let path = linux_path(image)?;
     wsl_words(&[
         "--exec",
         "dd",
@@ -732,8 +819,8 @@ fn format_storage(
         "conv=fsync,notrunc",
         "status=none",
     ])?;
-    if matches!(workload, LiveWorkload::Assurance) {
-        let staged = wsl_words(&["--exec", "debugfs", "-R", "stats -h", &partition])?;
+    let staged = wsl_words(&["--exec", "debugfs", "-R", "stats -h", partition])?;
+    if workload.has_pending_replay() {
         let features = superblock_features(&staged)?;
         if !features.contains(&"has_journal") || !features.contains(&"needs_recovery") {
             return Err(io::Error::other(
@@ -744,10 +831,10 @@ fn format_storage(
         println!(
             "live recovery fixture: pending internal transaction transferred to the disposable partition"
         );
+    } else {
+        require_clean_superblock(&staged)?;
     }
-    session.publish(Phase::Observed(Operation::Format))?;
-    finish_wsl(session, wsl)?;
-    remove_fixture_image(session)
+    Ok(())
 }
 
 /// Prepares the clean home filesystem before any test-specific journal staging.
@@ -800,6 +887,19 @@ fn format_filesystem(
     // Loop-mount the scratch image so an interrupted population cannot keep the GPT partition busy.
     wsl_words(&["--exec", "mount", "-t", "ext4", "-o", "loop", target, mount])?;
     wsl_words(&["--exec", helper, "live-directory", mount])?;
+    if matches!(
+        workload,
+        LiveWorkload::MountBenchmark(MountBenchmarkWorkload::Sparse)
+    ) {
+        wsl_words(&[
+            "--exec",
+            "sh",
+            "-c",
+            "printf 'ext4 mount probe\\n' > \"$1/live-ci/mount-probe.bin\"",
+            "mount-fixture",
+            mount,
+        ])?;
+    }
     wsl_words(&["--exec", "umount", mount])?;
     if matches!(workload, LiveWorkload::RandomIo) {
         wsl_words(&["--exec", helper, "live-random-files", target])?;
@@ -1520,15 +1620,17 @@ fn exercise_offline_online(session: &mut Session<LiveState>, payload: &[u8]) -> 
 pub(crate) const READ_REMOUNT_PAYLOAD: &str = "read-remount-payload";
 
 /// Performs the fresh file open in a supervised process so a pending kernel request cannot
-/// block the live session owner. Progress goes to stderr and stdout carries only payload bytes.
+/// block the live session owner. Stdout begins with two little-endian QPC ticks, then the payload.
 /// # Errors
 /// Returns native open, read, output, or explicit close errors.
 pub(crate) fn read_remount_payload(path: &Path) -> TaskResult<()> {
     eprintln!("live remount requester: opening file");
-    let mut file = fs::File::open(path)?;
+    let (mut file, opening) = mount_timing::open(path)?;
     eprintln!("live remount requester: fresh open completed");
     let readback = (|| -> TaskResult<()> {
         let mut output = io::stdout().lock();
+        output.write_all(&opening.start.to_le_bytes())?;
+        output.write_all(&opening.end.to_le_bytes())?;
         io::copy(&mut file, &mut output)?;
         output.flush()?;
         eprintln!("live remount requester: payload read completed");
@@ -1542,14 +1644,52 @@ pub(crate) fn read_remount_payload(path: &Path) -> TaskResult<()> {
     combine_verification_and_cleanup(readback, closed)
 }
 
-/// Executes native I/O, remount, unload with attached storage, and hot-attach after restart.
+/// Confirms the selected image's payload and retains timing for its file open alone.
 /// # Errors
-/// Returns load, Verifier, discovery, filesystem, hot-attach or required detachment failures.
-fn exercise_driver(
+/// Returns counter, file I/O, close, or image payload mismatch.
+fn timed_probe(path: &Path, expected: &[u8]) -> TaskResult<mount_timing::OpenSpan> {
+    let (mut file, open) = mount_timing::open(path)?;
+    let readback = (|| -> TaskResult<()> {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if bytes != expected {
+            return Err(
+                io::Error::other("first Windows read differs from the fixture payload").into(),
+            );
+        }
+        Ok(())
+    })();
+    combine_verification_and_cleanup(readback, windows_host::close_file(file).map_err(Into::into))?;
+    Ok(open)
+}
+
+/// Decodes the exact requester output after a successful process exit.
+/// # Errors
+/// Returns an error when the requester did not report both QPC timestamps.
+fn remount_readback(bytes: &[u8]) -> io::Result<(mount_timing::OpenSpan, &[u8])> {
+    let (start, rest) = bytes
+        .split_first_chunk::<8>()
+        .ok_or_else(|| io::Error::other("remount requester omitted its open start"))?;
+    let (end, payload) = rest
+        .split_first_chunk::<8>()
+        .ok_or_else(|| io::Error::other("remount requester omitted its open completion"))?;
+    Ok((
+        mount_timing::OpenSpan {
+            start: i64::from_le_bytes(*start),
+            end: i64::from_le_bytes(*end),
+        },
+        payload,
+    ))
+}
+
+/// Starts the admitted image and confirms its runtime Verifier configuration.
+/// # Errors
+/// Returns failed scope, service, or Verifier verification.
+fn activate_driver(
     root: &Path,
     session: &mut Session<LiveState>,
     verifier: VerifierPlan,
-) -> TaskResult<Vec<u8>> {
+) -> TaskResult<String> {
     let scope = scope(session)?;
     storage::validate(&scope)?;
     let id = session.id().clone();
@@ -1566,14 +1706,85 @@ fn exercise_driver(
     session.state_mut().driver = DriverStage::Running;
     session.publish(Phase::Observed(Operation::StartDriver))?;
     verify_loaded_image(session, verifier, VerifierObservation::BeforeFilesystemIo)?;
-    let mount = mount_namespace(session)?;
-    if matches!(session.state().workload, LiveWorkload::Assurance) {
-        if fs::read(mount.join(LIVE_RECOVERY_PATH))? != LIVE_RECOVERY_PAYLOAD {
+    Ok(artifact)
+}
+
+/// Bounds a fresh open so the session owner remains available for native recovery.
+/// # Errors
+/// Returns spawn, child verification, or uncertain outcome if a pending open outlasts its deadline.
+fn supervised_mount_probe(path: &Path) -> TaskResult<Vec<u8>> {
+    let mut requester = Command::new(env::current_exe()?);
+    requester
+        .arg(READ_REMOUNT_PAYLOAD)
+        .arg(path)
+        .stderr(Stdio::inherit());
+    windows::bounded(requester, Duration::from_secs(60))
+        .and_then(|outcome| windows::checked_outcome(outcome, "mount probe"))
+}
+
+/// Confirms remount through a new open while a dismounted handle remains retained.
+/// # Errors
+/// Returns stale-handle rejection, requester, data or native rundown failures.
+fn measure_retained_remount(
+    session: &mut Session<LiveState>,
+    path: &Path,
+    payload: &[u8],
+) -> TaskResult<mount_timing::Observation> {
+    let retained = OpenOptions::new().read(true).open(path)?;
+    let remount = (|| -> TaskResult<mount_timing::Observation> {
+        let trigger_qpc = windows_host::performance_counter()?;
+        dismount_filesystem(session)?;
+        println!("live remount: verify the old handle rejects reads after dismount");
+        windows_host::require_dismounted_file_read(&retained)?;
+        println!("live remount: read through a fresh open while the old handle remains");
+        let readback = supervised_mount_probe(path);
+        match &readback {
+            Ok(_) => println!("live remount: fresh-open read completed"),
+            Err(error) => println!("live remount: fresh-open read failed: {error}"),
+        }
+        let readback = readback?;
+        let (open, observed) = remount_readback(&readback)?;
+        if observed != payload {
             return Err(io::Error::other(
-                "first Windows read differs from the committed journal payload",
+                "fresh mount while an old FILE_OBJECT remains lost durable content",
             )
             .into());
         }
+        windows_host::require_dismounted_file_read(&retained)?;
+        Ok(mount_timing::Observation {
+            workload: mount_timing::Workload::RetainedHandleRemount,
+            trigger_qpc,
+            open,
+        })
+    })();
+    println!("live remount: close the retained old handle");
+    let released = windows_host::close_file(retained).map_err(Into::into);
+    println!("live remount: old-handle close result={released:?}");
+    combine_verification_and_cleanup(remount, released)
+}
+
+/// Executes native I/O, remount, unload with attached storage, and hot-attach after restart.
+/// # Errors
+/// Returns load, Verifier, discovery, filesystem, hot-attach or required detachment failures.
+fn exercise_driver(
+    root: &Path,
+    session: &mut Session<LiveState>,
+    verifier: VerifierPlan,
+    timing: &mut mount_timing::Capture,
+) -> TaskResult<Vec<u8>> {
+    let scope = scope(session)?;
+    let initial_trigger = windows_host::performance_counter()?;
+    let artifact = activate_driver(root, session, verifier)?;
+    timing.artifact = Some(artifact.clone());
+    let mount = mount_namespace(session)?;
+    let (workload, path, expected) = session.state().workload.mount_probe();
+    let open = timed_probe(&mount.join(path), expected)?;
+    timing.observations.push(mount_timing::Observation {
+        workload,
+        trigger_qpc: initial_trigger,
+        open,
+    });
+    if matches!(workload, mount_timing::Workload::InitialRecovery) {
         println!("live internal journal recovery: PASS");
     }
     configure_identity(session)?;
@@ -1587,38 +1798,9 @@ fn exercise_driver(
         )?;
         session.publish(Phase::Observed(Operation::FilesystemIo))?;
     }
-    let retained = OpenOptions::new()
-        .read(true)
-        .open(mount.join("live-ci/alpha.bin"))?;
-    let remount = (|| -> TaskResult<()> {
-        dismount_filesystem(session)?;
-        println!("live remount: verify the old handle rejects reads after dismount");
-        windows_host::require_dismounted_file_read(&retained)?;
-        println!("live remount: read through a fresh open while the old handle remains");
-        let mut requester = Command::new(env::current_exe()?);
-        requester
-            .arg(READ_REMOUNT_PAYLOAD)
-            .arg(mount.join("live-ci/alpha.bin"))
-            .stderr(Stdio::inherit());
-        let readback = windows::bounded(requester, Duration::from_secs(60))
-            .and_then(|outcome| windows::checked_outcome(outcome, "remount readback"));
-        match &readback {
-            Ok(_) => println!("live remount: fresh-open read completed"),
-            Err(error) => println!("live remount: fresh-open read failed: {error}"),
-        }
-        if readback? != payload {
-            return Err(io::Error::other(
-                "fresh mount while an old FILE_OBJECT remains lost durable content",
-            )
-            .into());
-        }
-        windows_host::require_dismounted_file_read(&retained)?;
-        Ok(())
-    })();
-    println!("live remount: close the retained old handle");
-    let released = windows_host::close_file(retained).map_err(Into::into);
-    println!("live remount: old-handle close result={released:?}");
-    combine_verification_and_cleanup(remount, released)?;
+    let observation =
+        measure_retained_remount(session, &mount.join("live-ci/alpha.bin"), &payload)?;
+    timing.observations.push(observation);
     remove_namespace(session)?;
     exercise_offline_online(session, &payload)?;
     storage::validate(&scope)?;
@@ -1761,6 +1943,123 @@ pub(crate) fn benchmark_multi_file(root: &Path) -> TaskResult<()> {
     verify_live_vhdx(root, OsStr::new(id.as_str()), VerifierPlan::Runtime)
 }
 
+/// Runs the same mount workloads against one verified driver and reusable comparison images.
+/// # Errors
+/// Returns preparation, mount correlation, data or mandatory cleanup failures.
+pub(crate) fn benchmark_mount(root: &Path, fixtures: &Path) -> TaskResult<()> {
+    check_live_driver_host(root)?;
+    let fixtures = std::path::absolute(fixtures)?;
+    fs::create_dir_all(&fixtures)?;
+    let helper = fixture::executable(root)?;
+    let bundle = build_verified_production_bundle(root)?;
+    for (scenario, image) in [
+        (MountBenchmarkWorkload::Sparse, "sparse.img"),
+        (MountBenchmarkWorkload::Recovery, "recovery.img"),
+    ] {
+        let workload = LiveWorkload::MountBenchmark(scenario);
+        let seed = fixtures.join(image);
+        let id = SessionId::create(root)?;
+        prepare_bound_session(root, workload, id.clone(), &helper, &bundle, Some(&seed))?;
+        let measurement = measure_mount_session(root, &id, scenario, &seed);
+        let cleanup = cleanup_live_vhdx_session(root, OsStr::new(id.as_str()));
+        combine_verification_and_cleanup(measurement, cleanup)?;
+    }
+    Ok(())
+}
+
+/// Runs one controlled session; every attachment starts with a clean or restored image.
+/// # Errors
+/// Returns setup, execution, malformed evidence or insufficient correlated samples.
+fn measure_mount_session(
+    root: &Path,
+    id: &SessionId,
+    scenario: MountBenchmarkWorkload,
+    seed: &Path,
+) -> TaskResult<()> {
+    const REPETITIONS: usize = 30;
+    let mut session: Session<LiveState> = Session::load(root, "live-vhdx-sessions", id)?;
+    let trace = windows_host::TraceSession::start(
+        &root.join("crates/ext4-driver/operational-trace-v1.txt"),
+        &root.join("target/live-driver-trace"),
+    )?;
+    let mut timing = mount_timing::Capture {
+        fixture_sha256: Some(sha256_file(seed)?),
+        ..mount_timing::Capture::default()
+    };
+    let operation = (|| -> TaskResult<()> {
+        let verifier = VerifierPlan::Runtime;
+        timing.artifact = Some(activate_driver(root, &mut session, verifier)?);
+        let (workload, probe, expected) = session.state().workload.mount_probe();
+        for _ in 0..REPETITIONS {
+            dismount_filesystem(&mut session)?;
+            remove_namespace(&mut session)?;
+            attachment(&mut session, false)?;
+            wait_removed(&session)?;
+            if matches!(scenario, MountBenchmarkWorkload::Recovery) {
+                let partition = attach_wsl_partition(&mut session)?;
+                session.publish(Phase::Intent(Operation::Format))?;
+                copy_mount_fixture(&session, session.state().workload, seed, &partition)?;
+                session.publish(Phase::Observed(Operation::Format))?;
+                finish_wsl(&mut session, wsl)?;
+            }
+
+            let trigger_qpc = windows_host::performance_counter()?;
+            attachment(&mut session, true)?;
+            let mount = mount_namespace(&mut session)?;
+            let path = mount.join(probe);
+            let result = supervised_mount_probe(&path)?;
+            let (open, observed) = remount_readback(&result)?;
+            if observed != expected {
+                return Err(io::Error::other(
+                    "mounted benchmark image did not return the expected payload",
+                )
+                .into());
+            }
+            timing.observations.push(mount_timing::Observation {
+                workload,
+                trigger_qpc,
+                open,
+            });
+            if matches!(scenario, MountBenchmarkWorkload::Sparse) {
+                let observation = measure_retained_remount(&mut session, &path, expected)?;
+                timing.observations.push(observation);
+            }
+        }
+        observe_verifier(
+            &mut session,
+            VerifierObservation::BeforeAttachedUnload,
+            verifier,
+        )?;
+        dismount_filesystem(&mut session)?;
+        remove_namespace(&mut session)?;
+        attachment(&mut session, false)?;
+        wait_removed(&session)?;
+        let partition = attach_wsl_partition(&mut session)?;
+        session.publish(Phase::Intent(Operation::InspectFilesystem))?;
+        let superblock = wsl_words(&["--exec", "debugfs", "-R", "stats -h", &partition])?;
+        require_clean_superblock(&superblock)?;
+        wsl_words(&["--exec", "e2fsck", "-f", "-n", &partition])?;
+        session.publish(Phase::Observed(Operation::InspectFilesystem))?;
+        finish_wsl(&mut session, wsl)
+    })();
+    let expected_samples = if matches!(scenario, MountBenchmarkWorkload::Sparse) {
+        REPETITIONS * 2
+    } else {
+        REPETITIONS
+    };
+    let completion =
+        finish_mount_capture(trace, session.directory(), &timing).and_then(|samples| {
+            if samples != expected_samples {
+                return Err(io::Error::other(format!(
+                    "mount benchmark {scenario:?}: {samples}/{expected_samples} valid samples"
+                ))
+                .into());
+            }
+            Ok(())
+        });
+    combine_verification_and_cleanup(operation, completion)
+}
+
 /// Creates disposable storage and an identity-bound stopped installation for later activation.
 /// # Errors
 /// Returns preflight, build, storage or installation failures, preserving cleanup failures.
@@ -1768,6 +2067,20 @@ fn prepare_session(root: &Path, workload: LiveWorkload, id: SessionId) -> TaskRe
     check_live_driver_host(root)?;
     let helper = fixture::executable(root)?;
     let bundle = build_verified_production_bundle(root)?;
+    prepare_bound_session(root, workload, id, &helper, &bundle, None)
+}
+
+/// Prepares disposable storage and admits a bundle already verified for these sources.
+/// # Errors
+/// Returns any preparation failure combined with its cleanup result.
+fn prepare_bound_session(
+    root: &Path,
+    workload: LiveWorkload,
+    id: SessionId,
+    helper: &Path,
+    bundle: &VerifiedProductionBundle,
+    seed: Option<&Path>,
+) -> TaskResult<()> {
     println!("live VHDX session: {}", id.as_str());
     let state = LiveState {
         workload,
@@ -1780,13 +2093,13 @@ fn prepare_session(root: &Path, workload: LiveWorkload, id: SessionId) -> TaskRe
     let mut session = Session::create(root, "live-vhdx-sessions", id, state)?;
     let operation = (|| {
         create_storage(&mut session, workload)?;
-        format_storage(&mut session, &helper, workload)?;
+        format_storage(&mut session, helper, workload, seed)?;
         attachment(&mut session, true)?;
         let scope = scope(&session)?;
         storage::validate(&scope)?;
         session.state_mut().driver = DriverStage::Installing;
         session.publish(Phase::Intent(Operation::InstallPackage))?;
-        driver_load::install_session(root, &bundle, session.id().clone(), Some(&scope))?;
+        driver_load::install_session(root, bundle, session.id().clone(), Some(&scope))?;
         session.state_mut().driver = DriverStage::Installed;
         session.publish(Phase::Observed(Operation::InstallPackage))
     })();
@@ -1834,16 +2147,37 @@ pub(crate) fn verify_live_vhdx(root: &Path, id: &OsStr, verifier: VerifierPlan) 
             return combine_verification_and_cleanup(Err(error.into()), cleanup);
         }
     };
-    let operation = exercise_driver(root, &mut session, verifier).and_then(|payload| {
-        cleanup_bound_driver(root, &mut session)?;
-        verify_persisted_storage(&mut session, &payload)
-    });
+    let mut timing = mount_timing::Capture::default();
+    let operation =
+        exercise_driver(root, &mut session, verifier, &mut timing).and_then(|payload| {
+            cleanup_bound_driver(root, &mut session)?;
+            verify_persisted_storage(&mut session, &payload)
+        });
     let resources = cleanup_live_vhdx_session(root, OsStr::new(session.id().as_str()));
     let operation = combine_verification_and_cleanup(operation, resources);
-    let completion = trace.finish().map(|_| ()).map_err(Into::into);
+    let completion = finish_mount_capture(trace, session.directory(), &timing).map(|_| ());
     combine_verification_and_cleanup(operation, completion)?;
     println!("live VHDX driver assurance: PASS");
     Ok(())
+}
+
+/// Joins the exact capture before publishing its derived report.
+/// # Errors
+/// Returns a native capture or report-publication failure.
+fn finish_mount_capture(
+    trace: windows_host::TraceSession,
+    directory: &Path,
+    timing: &mount_timing::Capture,
+) -> TaskResult<usize> {
+    let events = trace.finish_mounts()?;
+    let path = directory.join("mount-timing.json");
+    let samples = mount_timing::write_report(&path, timing, &events)?;
+    println!(
+        "mount timing: {samples}/{} correlated samples in {}",
+        timing.observations.len(),
+        path.display()
+    );
+    Ok(samples)
 }
 
 #[cfg(test)]

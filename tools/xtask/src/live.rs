@@ -4,12 +4,12 @@ mod owner;
 #[cfg(not(windows))]
 use crate::TaskResult;
 #[cfg(windows)]
-pub(crate) use owner::benchmark_multi_file;
-#[cfg(windows)]
 pub(crate) use owner::{
     READ_REMOUNT_PAYLOAD, check_live_driver_host, cleanup_live_vhdx_session, prepare_live_vhdx,
     read_remount_payload, verify_live_vhdx,
 };
+#[cfg(windows)]
+pub(crate) use owner::{benchmark_mount, benchmark_multi_file};
 #[cfg(not(windows))]
 use std::{ffi::OsStr, io, path::Path};
 /// Who establishes Driver Verifier coverage for each image load.
@@ -55,6 +55,11 @@ pub(crate) fn prepare_live_vhdx(root: &Path, _id: &OsStr) -> TaskResult<()> {
 /// Always returns Unsupported outside Windows.
 #[cfg(not(windows))]
 pub(crate) fn benchmark_multi_file(root: &Path) -> TaskResult<()> {
+    check_live_driver_host(root)
+}
+/// Rejects mount benchmarking outside a live Windows host.
+#[cfg(not(windows))]
+pub(crate) fn benchmark_mount(root: &Path, _fixtures: &Path) -> TaskResult<()> {
     check_live_driver_host(root)
 }
 /// Rejects Windows storage reconciliation on portable hosts.

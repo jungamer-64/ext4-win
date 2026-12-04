@@ -24,7 +24,16 @@ fn remount_requester_separates_payload_and_progress() -> io::Result<()> {
         .arg(&file)
         .output()?;
     assert!(output.status.success());
-    assert_eq!(output.stdout, fs::read(&file)?);
+    let (start, bytes) = output
+        .stdout
+        .split_first_chunk::<8>()
+        .ok_or_else(|| io::Error::other("missing open start"))?;
+    let (end, payload) = bytes
+        .split_first_chunk::<8>()
+        .ok_or_else(|| io::Error::other("missing open completion"))?;
+    assert!(i64::from_le_bytes(*start) > 0);
+    assert!(i64::from_le_bytes(*end) >= i64::from_le_bytes(*start));
+    assert_eq!(payload, fs::read(&file)?);
     let stderr = String::from_utf8(output.stderr).map_err(io::Error::other)?;
     assert!(stderr.lines().eq([
         "live remount requester: opening file",

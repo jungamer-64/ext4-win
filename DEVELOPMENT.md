@@ -27,6 +27,7 @@ Cargo commands for a canonical gate.
 | `cargo xtask prepare-live-vhdx <session-id>` | A host that passes the live preflight; a fresh 32-digit lowercase hexadecimal session ID | Builds one signed production bundle without running the source gates, creates disposable ext4 storage and binds its installed service in the stopped state. |
 | `cargo xtask verify-live-vhdx <session-id>` | The same host with a prepared session, unchanged source inputs, an idle Driver Verifier, and English Windows runtime output | Exercises live I/O and remount with session-owned runtime verification. |
 | `cargo xtask verify-live-vhdx-boot-verifier <session-id>` | A dedicated guest booted with the required I/O and Deadlock Detection rules for the test driver, with the same preparation and evidence requirements | Exercises the same workload with all required rules active from driver initialization. |
+| `cargo xtask benchmark-mount <fixture-dir>` | A host that passes the live preflight | Measures kernel mount phases and synchronous file open on a sparsely populated volume, retained-handle remount, and a volume requiring journal replay. |
 | `cargo xtask benchmark-multi-file` | A host that passes the live preflight | Measures native random reads and writes on independently populated disposable storage, retaining artifact-bound latency and flush evidence. |
 | `cargo xtask cleanup-live-vhdx-session <session-id>` | Dedicated elevated Windows host | Reconciles an interrupted session and removes only resources whose recorded identities still match. |
 
@@ -60,6 +61,18 @@ Inputs are cached in `ext4-win-ucd-<version>` under the host temporary directory
 only dependency resolution, so offline generation and packaging need every UCD input
 and the notice in that cache. A hash mismatch fails the build; remove the named cache
 file to permit a fresh download.
+
+## Mount latency
+
+Dispatch the verification workflow with `driver_scenario` set to
+`mount-benchmark`. An empty `mount_benchmark_baseline` measures the selected
+revision. A full SHA for a revision containing the benchmark runs both drivers
+sequentially on the same runner and reuses the same ext4 fixture images. The
+`ext4-win-live-mount-benchmark` artifact contains ETL files, signed-image
+identities, fixture digests, and QPC-based latency distributions. The clean
+case measures a fresh attachment without requiring eviction of Windows or
+storage-device caches. The recovery case restores the committed journal before
+each attachment.
 
 ## Developer diagnostics
 

@@ -13,8 +13,8 @@ use crate::{
         verify_ro_interop,
     },
     live::{
-        VerifierPlan, benchmark_multi_file, check_live_driver_host, cleanup_live_vhdx_session,
-        prepare_live_vhdx, verify_live_vhdx,
+        VerifierPlan, benchmark_mount, benchmark_multi_file, check_live_driver_host,
+        cleanup_live_vhdx_session, prepare_live_vhdx, verify_live_vhdx,
     },
     process::repository_root,
     production::verify_production_driver,
@@ -26,6 +26,8 @@ use std::{env, ffi::OsStr, io, process::ExitCode};
 enum Task {
     /// Measures multi-file random I/O on an identity-bound disposable live session.
     BenchmarkMultiFile,
+    /// Measures mount phases against reusable disposable ext4 fixtures.
+    BenchmarkMount,
     /// Runs the complete host-independent development gate.
     Portable,
     /// Exercises the real elevated Windows ETW provider and consumer ABI.
@@ -80,6 +82,8 @@ impl Task {
         }
         if argument == "benchmark-multi-file" {
             Some(Self::BenchmarkMultiFile)
+        } else if argument == "benchmark-mount" {
+            Some(Self::BenchmarkMount)
         } else if argument == "verify-portable" {
             Some(Self::Portable)
         } else if argument == "verify-windows-host" {
@@ -185,6 +189,10 @@ fn execute() -> TaskResult<()> {
             let session_id = task_argument.as_deref().ok_or_else(usage_error)?;
             cleanup_live_vhdx_session(&repository_root, session_id)
         }
+        Task::BenchmarkMount => {
+            let path = task_argument.as_deref().ok_or_else(usage_error)?;
+            benchmark_mount(&repository_root, std::path::Path::new(path))
+        }
         Task::PrepareLiveVhdx => {
             let session_id = task_argument.as_deref().ok_or_else(usage_error)?;
             prepare_live_vhdx(&repository_root, session_id)
@@ -235,6 +243,7 @@ fn execute() -> TaskResult<()> {
                 | Task::VerifyHostedDriverLoad
                 | Task::CleanupDriverLoadSession
                 | Task::CleanupLiveVhdxSession
+                | Task::BenchmarkMount
                 | Task::PrepareLiveVhdx
                 | Task::VerifyLiveVhdx(_)
                 | Task::UnloadDriver(_) => {
@@ -254,7 +263,7 @@ fn execute() -> TaskResult<()> {
 fn usage_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: cargo xtask <verify-portable|verify-windows-host|verify-driver|verify-fuzz-replay|fuzz|verify-journal-interop|verify-ro-interop|verify-htree-interop|verify-journal-fixture-provenance|verify-production-driver|check-hosted-driver-host|prepare-hosted-driver-load SESSION_ID|verify-hosted-driver-load SESSION_ID|cleanup-driver-load-session SESSION_ID|quiesce-driver-mounts SESSION_ID|prepare-driver-unload SESSION_ID|resolve-driver-store-image OEM_INF|check-live-driver-host|prepare-live-vhdx SESSION_ID|verify-live-vhdx SESSION_ID|verify-live-vhdx-boot-verifier SESSION_ID|benchmark-multi-file|cleanup-live-vhdx-session SESSION_ID>",
+        "usage: cargo xtask <verify-portable|verify-windows-host|verify-driver|verify-fuzz-replay|fuzz|verify-journal-interop|verify-ro-interop|verify-htree-interop|verify-journal-fixture-provenance|verify-production-driver|check-hosted-driver-host|prepare-hosted-driver-load SESSION_ID|verify-hosted-driver-load SESSION_ID|cleanup-driver-load-session SESSION_ID|quiesce-driver-mounts SESSION_ID|prepare-driver-unload SESSION_ID|resolve-driver-store-image OEM_INF|check-live-driver-host|prepare-live-vhdx SESSION_ID|verify-live-vhdx SESSION_ID|verify-live-vhdx-boot-verifier SESSION_ID|benchmark-multi-file|benchmark-mount FIXTURE_DIR|cleanup-live-vhdx-session SESSION_ID>",
     )
 }
 

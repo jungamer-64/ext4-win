@@ -2,7 +2,8 @@ use crate::TaskResult;
 use core::fmt::Write as _;
 use sha2::{Digest, Sha256};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read as _},
     path::{Path, PathBuf},
     process::{self as host_process, Command, Output},
     time::{SystemTime, UNIX_EPOCH},
@@ -98,7 +99,24 @@ pub(crate) fn require_file(path: &Path, description: &str) -> Result<(), io::Err
 ///
 /// Returns an error when the file cannot be read or digest formatting fails.
 pub(crate) fn sha256_file(path: &Path) -> TaskResult<String> {
-    sha256_bytes(&fs::read(path)?)
+    let mut file = fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let count = match file.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            break;
+        }
+        digest.update(
+            buffer
+                .get(..count)
+                .ok_or_else(|| io::Error::other("file read exceeded its buffer"))?,
+        );
+    }
+    format_sha256(&digest.finalize())
 }
 
 /// Formats the SHA-256 digest of already-owned bytes without reopening a file.
@@ -107,7 +125,13 @@ pub(crate) fn sha256_file(path: &Path) -> TaskResult<String> {
 ///
 /// Returns an error only when hexadecimal formatting fails.
 pub(crate) fn sha256_bytes(bytes: &[u8]) -> TaskResult<String> {
-    let digest = Sha256::digest(bytes);
+    format_sha256(&Sha256::digest(bytes))
+}
+
+/// Encodes a binary digest for the repository's artifact records.
+/// # Errors
+/// Propagates failures formatting the fixed-width hexadecimal digits.
+fn format_sha256(digest: &[u8]) -> TaskResult<String> {
     let mut output = String::with_capacity(64);
     for byte in digest {
         write!(&mut output, "{byte:02X}")?;
