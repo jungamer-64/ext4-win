@@ -11,6 +11,33 @@ use super::journal_fixtures::ExternalJournalFixture;
 use super::journal_image::verify_primary_recovery_marker;
 use super::mutation::{mutation_file_metadata, mutation_root_file, mutation_xattr_name};
 
+/// Captures only the failed cut's images and error for CI collection.
+/// # Errors
+/// Preserves the original verification failure and reports any evidence-copy failure alongside it.
+pub(super) fn preserve_failed_cut<T>(
+    result: TaskResult<T>,
+    directory: &Path,
+    label: &str,
+    images: &[&Path],
+) -> TaskResult<T> {
+    let Err(error) = &result else {
+        return result;
+    };
+    let evidence = (|| -> TaskResult<()> {
+        let evidence = directory.join("fault-evidence").join(label);
+        fs::create_dir_all(&evidence)?;
+        fs::write(evidence.join("failure.txt"), format!("{label}\n{error}\n"))?;
+        for image in images {
+            let name = image
+                .file_name()
+                .ok_or_else(|| io::Error::other("fault image has no filename"))?;
+            fs::copy(image, evidence.join(name))?;
+        }
+        Ok(())
+    })();
+    combine_verification_and_cleanup(result, evidence)
+}
+
 /// Requires an external-journal recovery result to be one complete namespace/data/xattr endpoint.
 ///
 /// # Errors
@@ -120,22 +147,25 @@ pub(super) fn verify_external_journal_fault_matrix(
         let stem = format!("recovery-{}", effect_cut_stem(cut));
         let (filesystem, journal) =
             copy_fault_pair(&matrix_root, &stem, dirty_filesystem, dirty_journal)?;
-        let run = run_external_mount_until_boundary(&filesystem, &journal, Some(cut))?;
-        require_stopped_effect("recovery", cut, run)?;
-        let observed = {
-            let mut image = File::open(&filesystem)?;
-            read_image_block(&mut image, fixture.replay_block, fixture.block_size)?
-        };
-        require_old_new_or_sector_prefix_bytes(
-            "recovery home block",
-            &observed,
-            &old_replay_block,
-            &new_replay_block,
-        )?;
-        drive_external_core_mount_and_clean_close(&filesystem, &journal)?;
-        verify_pattern_block(&filesystem, fixture.block_size, fixture.replay_block, 0xD4)?;
-        verify_primary_recovery_marker(&filesystem, false)?;
-        verify_external_e2fsck_clean(linux, &filesystem, &journal, &stem)?;
+        let result = (|| -> TaskResult<()> {
+            let run = run_external_mount_until_boundary(&filesystem, &journal, Some(cut))?;
+            require_stopped_effect("recovery", cut, run)?;
+            let observed = {
+                let mut image = File::open(&filesystem)?;
+                read_image_block(&mut image, fixture.replay_block, fixture.block_size)?
+            };
+            require_old_new_or_sector_prefix_bytes(
+                "recovery home block",
+                &observed,
+                &old_replay_block,
+                &new_replay_block,
+            )?;
+            drive_external_core_mount_and_clean_close(&filesystem, &journal)?;
+            verify_pattern_block(&filesystem, fixture.block_size, fixture.replay_block, 0xD4)?;
+            verify_primary_recovery_marker(&filesystem, false)?;
+            verify_external_e2fsck_clean(linux, &filesystem, &journal, &stem)
+        })();
+        preserve_failed_cut(result, &matrix_root, &stem, &[&filesystem, &journal])?;
         remove_fault_pair(&filesystem, &journal)?;
     }
 
@@ -160,11 +190,14 @@ pub(super) fn verify_external_journal_fault_matrix(
         let stem = format!("close-{}", effect_cut_stem(cut));
         let (filesystem, journal) =
             copy_fault_pair(&matrix_root, &stem, &clean_filesystem, &clean_journal)?;
-        let run = run_external_clean_close_until_boundary(&filesystem, &journal, Some(cut))?;
-        require_stopped_effect("clean close", cut, run)?;
-        drive_external_core_mount_and_clean_close(&filesystem, &journal)?;
-        verify_primary_recovery_marker(&filesystem, false)?;
-        verify_external_e2fsck_clean(linux, &filesystem, &journal, &stem)?;
+        let result = (|| -> TaskResult<()> {
+            let run = run_external_clean_close_until_boundary(&filesystem, &journal, Some(cut))?;
+            require_stopped_effect("clean close", cut, run)?;
+            drive_external_core_mount_and_clean_close(&filesystem, &journal)?;
+            verify_primary_recovery_marker(&filesystem, false)?;
+            verify_external_e2fsck_clean(linux, &filesystem, &journal, &stem)
+        })();
+        preserve_failed_cut(result, &matrix_root, &stem, &[&filesystem, &journal])?;
         remove_fault_pair(&filesystem, &journal)?;
     }
 
@@ -221,51 +254,54 @@ pub(super) fn verify_external_journal_fault_matrix(
         let stem = format!("mutation-{}", effect_cut_stem(cut));
         let (filesystem, journal) =
             copy_fault_pair(&matrix_root, &stem, &clean_filesystem, &clean_journal)?;
-        let run = run_external_file_mutation_until_boundary(
-            &filesystem,
-            &journal,
-            &source_name,
-            &target_name,
-            &appended,
-            Some(cut),
-        )?;
-        let commit = require_stopped_effect("commit/checkpoint", cut, run)?;
-        let verify_recovered_pair =
-            |filesystem: &Path, journal: &Path, label: &str| -> TaskResult<()> {
-                verify_external_mutation_endpoint(
-                    linux,
-                    &matrix_root,
-                    filesystem,
-                    &old_content,
-                    &new_content,
-                    commit,
-                    label,
-                )?;
-                verify_primary_recovery_marker(filesystem, false)?;
-                verify_external_e2fsck_clean(linux, filesystem, journal, label)
-            };
+        let result = (|| -> TaskResult<()> {
+            let run = run_external_file_mutation_until_boundary(
+                &filesystem,
+                &journal,
+                &source_name,
+                &target_name,
+                &appended,
+                Some(cut),
+            )?;
+            let commit = require_stopped_effect("commit/checkpoint", cut, run)?;
+            let verify_recovered_pair =
+                |filesystem: &Path, journal: &Path, label: &str| -> TaskResult<()> {
+                    verify_external_mutation_endpoint(
+                        linux,
+                        &matrix_root,
+                        filesystem,
+                        &old_content,
+                        &new_content,
+                        commit,
+                        label,
+                    )?;
+                    verify_primary_recovery_marker(filesystem, false)?;
+                    verify_external_e2fsck_clean(linux, filesystem, journal, label)
+                };
 
-        // Cuts are ordered by effect. The first durable-only cut with a durable
-        // commit retains the completed journal flush before any checkpoint effect.
-        if independent_replay_cut.is_none()
-            && commit == MutationCommit::Durable
-            && cut.persistence == CrashPersistence::DurableOnly
-        {
-            verify_primary_recovery_marker(&filesystem, true)?;
-            let reference = format!("{stem}-e2fsck");
-            let (reference_filesystem, reference_journal) =
-                copy_fault_pair(&matrix_root, &reference, &filesystem, &journal)?;
-            let verification = (|| {
-                replay_external_journal(linux, &reference_filesystem, &reference_journal)?;
-                verify_recovered_pair(&reference_filesystem, &reference_journal, &reference)
-            })();
-            let cleanup = remove_fault_pair(&reference_filesystem, &reference_journal);
-            combine_verification_and_cleanup(verification, cleanup)?;
-            independent_replay_cut = Some(cut);
-        }
+            // Cuts are ordered by effect. The first durable-only cut with a durable
+            // commit retains the completed journal flush before any checkpoint effect.
+            if independent_replay_cut.is_none()
+                && commit == MutationCommit::Durable
+                && cut.persistence == CrashPersistence::DurableOnly
+            {
+                verify_primary_recovery_marker(&filesystem, true)?;
+                let reference = format!("{stem}-e2fsck");
+                let (reference_filesystem, reference_journal) =
+                    copy_fault_pair(&matrix_root, &reference, &filesystem, &journal)?;
+                let verification = (|| {
+                    replay_external_journal(linux, &reference_filesystem, &reference_journal)?;
+                    verify_recovered_pair(&reference_filesystem, &reference_journal, &reference)
+                })();
+                let cleanup = remove_fault_pair(&reference_filesystem, &reference_journal);
+                combine_verification_and_cleanup(verification, cleanup)?;
+                independent_replay_cut = Some(cut);
+            }
 
-        drive_external_core_mount_and_clean_close(&filesystem, &journal)?;
-        verify_recovered_pair(&filesystem, &journal, &stem)?;
+            drive_external_core_mount_and_clean_close(&filesystem, &journal)?;
+            verify_recovered_pair(&filesystem, &journal, &stem)
+        })();
+        preserve_failed_cut(result, &matrix_root, &stem, &[&filesystem, &journal])?;
         remove_fault_pair(&filesystem, &journal)?;
     }
     let independent_replay_cut = independent_replay_cut.ok_or_else(|| {

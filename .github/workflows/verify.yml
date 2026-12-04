@@ -14,6 +14,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  merge_group:
 
 permissions:
   contents: read
@@ -77,13 +78,13 @@ jobs:
         run: cargo build --locked --package xtask
 
       - name: Verify HTree interoperability
-        # The verifier builds its current-source fixture while running as root.
+        # Run loop mounts as root and keep generated evidence readable by the runner.
         run: |
           sudo env \
             "PATH=$PATH" \
             "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
             "RUSTUP_HOME=$(rustup show home)" \
-            ./target/debug/xtask verify-htree-interop
+            sh -c 'umask 022; exec "$@"' sh ./target/debug/xtask verify-htree-interop
 
       - name: Verify external journal fixture provenance
         run: |
@@ -101,6 +102,19 @@ jobs:
             "RUSTUP_HOME=$(rustup show home)" \
             ./target/debug/xtask verify-ro-interop
 
+      - name: Upload failed crash-cut evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ext4-interop-failure-evidence
+          path: |
+            target/journal-interop/**/fault-evidence/**
+            target/htree-interop/**/fault-evidence/**
+          if-no-files-found: ignore
+          retention-days: 14
+
+  fuzz-replay:
+    uses: ./.github/workflows/fuzz.yml
 
   production-driver:
     name: ${{ inputs.driver_scenario == 'load' && 'kernel initialization (WDK 28000)' || 'live ext4 read-write (WDK 28000)' }}
@@ -109,6 +123,9 @@ jobs:
     timeout-minutes: 360
     env:
       EXT4WIN_DRIVER_SCENARIO: ${{ inputs.driver_scenario || 'live' }}
+    outputs:
+      preactivation-artifact-id: ${{ steps.preactivation.outputs.artifact-id }}
+      wdk-version: ${{ steps.wdk.outputs.version }}
 
     steps:
       - name: Checkout
@@ -148,6 +165,7 @@ jobs:
           clang --version
 
       - name: Install Windows SDK and WDK 28000
+        id: wdk
         timeout-minutes: 20
         shell: pwsh
         run: |
@@ -250,9 +268,9 @@ jobs:
               -Encoding utf8 `
               -Append
 
-          "EXT4WIN_WDK_VERSION=$version" |
+          "version=$version" |
             Out-File `
-              -FilePath $env:GITHUB_ENV `
+              -FilePath $env:GITHUB_OUTPUT `
               -Encoding utf8 `
               -Append
 
@@ -789,6 +807,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Upload evidence before kernel activation
+        id: preactivation
         timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -859,32 +878,42 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      - name: List verified production bundle
-        timeout-minutes: 2
-        shell: pwsh
+  verification:
+    name: ${{ inputs.driver_scenario == 'load' && 'Initialization verification' || 'Required verification' }}
+    runs-on: ubuntu-latest
+    needs: [portable, ext4-interop, fuzz-replay, production-driver]
+    if: always()
+    timeout-minutes: 15
+    steps:
+      - name: Require all verification jobs to pass
+        if: >-
+          needs.portable.result != 'success' ||
+          needs.ext4-interop.result != 'success' ||
+          needs.fuzz-replay.result != 'success' ||
+          needs.production-driver.result != 'success'
+        env:
+          PORTABLE_RESULT: ${{ needs.portable.result }}
+          INTEROP_RESULT: ${{ needs.ext4-interop.result }}
+          FUZZ_RESULT: ${{ needs.fuzz-replay.result }}
+          DRIVER_RESULT: ${{ needs.production-driver.result }}
         run: |
-          $ErrorActionPreference = "Stop"
+          printf 'portable=%s interop=%s fuzz=%s driver=%s\n' \
+            "$PORTABLE_RESULT" "$INTEROP_RESULT" "$FUZZ_RESULT" "$DRIVER_RESULT"
+          exit 1
 
-          $bundleRoot = "target\verified-production"
-
-          if (-not (Test-Path $bundleRoot)) {
-            throw "$bundleRoot was not created"
-          }
-
-          Write-Host "Verified production artifacts:"
-
-          Get-ChildItem `
-            -Path $bundleRoot `
-            -Recurse `
-            -File |
-            Select-Object FullName, Length
+      - name: Retrieve the bundle from the driver job
+        if: success() && github.ref == 'refs/heads/main' && inputs.driver_scenario != 'load'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.production-driver.outputs.preactivation-artifact-id }}
+          path: evidence
 
       - name: Upload verified production bundle
-        if: always() && (success() || hashFiles('target/verified-production/**') != '')
+        if: success() && github.ref == 'refs/heads/main' && inputs.driver_scenario != 'load'
         timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ext4-win-verified-production-wdk-${{ env.EXT4WIN_WDK_VERSION }}
-          path: target/verified-production/**
+          name: ext4-win-verified-production-wdk-${{ needs.production-driver.outputs.wdk-version }}
+          path: evidence/verified-production
           if-no-files-found: error
           retention-days: 14

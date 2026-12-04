@@ -16,6 +16,42 @@ use super::*;
 use super::super::journal_fixtures::journal_fixture_directory;
 
 #[test]
+fn only_failed_cuts_retain_their_images_and_cut_label() -> TaskResult<()> {
+    let root = crate::process::repository_root()?;
+    let task = "fault-evidence-contract";
+    let directory = create_task_directory(&root, task)?;
+    let operation = (|| -> TaskResult<()> {
+        let filesystem = directory.join("filesystem.img");
+        let journal = directory.join("external-journal.img");
+        fs::write(&filesystem, b"filesystem bytes")?;
+        fs::write(&journal, b"journal bytes")?;
+        let images = [filesystem.as_path(), journal.as_path()];
+        preserve_failed_cut(Ok(()), &directory, "successful-cut", &images)?;
+        assert!(!directory.join("fault-evidence").exists());
+
+        let label = "recovery-effect-7-durable";
+        let result: TaskResult<()> = Err(io::Error::other("recovery error").into());
+        let kept = preserve_failed_cut(result, &directory, label, &images);
+        assert!(kept.is_err_and(|error| error.to_string() == "recovery error"));
+        let evidence = directory.join("fault-evidence").join(label);
+        assert_eq!(
+            fs::read(evidence.join("filesystem.img"))?,
+            b"filesystem bytes"
+        );
+        assert_eq!(
+            fs::read(evidence.join("external-journal.img"))?,
+            b"journal bytes"
+        );
+        assert_eq!(
+            fs::read_to_string(evidence.join("failure.txt"))?,
+            format!("{label}\nrecovery error\n")
+        );
+        Ok(())
+    })();
+    combine_verification_and_cleanup(operation, remove_task_directory(&root, &directory, task))
+}
+
+#[test]
 fn fault_matrix_covers_sector_prefixes_and_reordered_writes() -> TaskResult<()> {
     use ext4_core::StorageTarget::{ExternalJournal, Filesystem};
     let effects = [

@@ -347,9 +347,12 @@ pub(crate) fn verify_ro_interop(repository_root: &Path) -> TaskResult<()> {
                 &path,
             ]);
             run_checked(populate, "RO independent namespace")?;
-            match state {
-                "journal" => drive_core_commit_without_checkpoint(&source, b"ro-replayed")?,
-                "chain" | "orphan-file" => orphan::seed_ro_orphan(
+            let orphan = match state {
+                "journal" => {
+                    drive_core_commit_without_checkpoint(&source, b"ro-replayed")?;
+                    None
+                }
+                "chain" | "orphan-file" => Some(orphan::seed_ro_orphan(
                     linux,
                     &source,
                     &payload,
@@ -358,7 +361,7 @@ pub(crate) fn verify_ro_interop(repository_root: &Path) -> TaskResult<()> {
                     } else {
                         orphan::RoOrphanTracker::File
                     },
-                )?,
+                )?),
                 "bad-checksum" => {
                     let mut file = OpenOptions::new().read(true).write(true).open(&source)?;
                     file.seek(io::SeekFrom::Start(2044))?;
@@ -371,9 +374,10 @@ pub(crate) fn verify_ro_interop(repository_root: &Path) -> TaskResult<()> {
                     file.seek(io::SeekFrom::Start(2044))?;
                     file.write_all(&byte)?;
                     file.sync_all()?;
+                    None
                 }
-                _ => {}
-            }
+                _ => None,
+            };
             let original = sha256_file(&source)?;
             for recovery in [ReadOnlyRecovery::Replay, ReadOnlyRecovery::NoLoad] {
                 for access in [DeviceWriteAccess::Writable, DeviceWriteAccess::ReadOnly] {
@@ -397,6 +401,17 @@ pub(crate) fn verify_ro_interop(repository_root: &Path) -> TaskResult<()> {
                         || (access == DeviceWriteAccess::ReadOnly && effects != 0)
                     {
                         return Err(io::Error::other(format!("RO kernel mismatch {name}: core {actual:?}, kernel {expected:?}, effects {effects}, media changed core {core_changed}, kernel {native_changed}")).into());
+                    }
+                    if let Some(orphan) = &orphan {
+                        let protected = access == DeviceWriteAccess::ReadOnly;
+                        if !protected && expected.is_none() {
+                            return Err(io::Error::other(format!(
+                                "{name}: the RO orphan fixture must mount and reclaim allocations"
+                            ))
+                            .into());
+                        }
+                        orphan.require_allocation(linux, &native, protected)?;
+                        orphan.require_allocation(linux, &core, protected)?;
                     }
                     if recovery == ReadOnlyRecovery::Replay
                         && access == DeviceWriteAccess::Writable

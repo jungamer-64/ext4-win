@@ -1,11 +1,12 @@
 //! Orphan recovery exercised through raw ext4 fixtures and independent e2fsprogs observations.
 
 use super::crash::{
-    effect_cut_stem, enumerate_effect_cuts, require_completed_effect_probe, require_stopped_effect,
+    effect_cut_stem, enumerate_effect_cuts, preserve_failed_cut, require_completed_effect_probe,
+    require_stopped_effect,
 };
 use super::debugfs::{
-    debugfs_free_space, debugfs_request_output, debugfs_require_absent, debugfs_require_file,
-    verify_internal_e2fsck_clean,
+    debugfs_block_sequence, debugfs_free_space, debugfs_request_output, debugfs_require_absent,
+    debugfs_require_file, verify_internal_e2fsck_clean,
 };
 use super::image::{copy_exact_bytes, read_image_block, write_image_block};
 use super::journal_image::jbd2_crc32c;
@@ -18,6 +19,72 @@ pub(super) enum RoOrphanTracker {
     Chain,
     /// Authenticated special-file slot.
     File,
+}
+
+/// Exact allocations of the victim captured before unlinking it.
+#[derive(Debug)]
+pub(super) struct RoOrphan {
+    /// Victim's inode number.
+    inode: u32,
+    /// Victim's data blocks reported by debugfs.
+    blocks: Vec<u64>,
+}
+
+impl RoOrphan {
+    /// Checks the actual bitmap entries without consulting the orphan tracker or free counters.
+    /// # Errors
+    /// Returns an error when debugfs cannot establish the required allocation state.
+    pub(super) fn require_allocation(
+        &self,
+        linux: LinuxEnvironment,
+        image: &Path,
+        allocated: bool,
+    ) -> TaskResult<()> {
+        let image = linux.tool_path(image)?;
+        let allocation_state = if allocated {
+            "marked in use"
+        } else {
+            "not in use"
+        };
+        require_bitmap_entry(
+            linux,
+            &image,
+            &format!("testi <{}>", self.inode),
+            &format!("Inode {} is {allocation_state}", self.inode),
+        )?;
+        for block in &self.blocks {
+            require_bitmap_entry(
+                linux,
+                &image,
+                &format!("testb {block}"),
+                &format!("Block {block} {allocation_state}"),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Requires one exact C-locale bitmap result and no debugfs diagnostics.
+/// # Errors
+/// Returns a tool failure or unexpected stdout or stderr.
+fn require_bitmap_entry(
+    linux: LinuxEnvironment,
+    image: &str,
+    request: &str,
+    expected: &str,
+) -> TaskResult<()> {
+    let mut command = linux.command_with_environment("debugfs", "LC_ALL", "C");
+    command.args(["-R", request, image]);
+    let output = linux.oracle_output(command, &format!("{image}: debugfs {request}"))?;
+    let observed = core::str::from_utf8(&output.stdout)?.trim();
+    let diagnostics = core::str::from_utf8(&output.stderr)?.trim();
+    if observed != expected || !diagnostics.starts_with("debugfs ") || diagnostics.contains('\n') {
+        return Err(io::Error::other(format!(
+            "{image}: expected {expected:?}, debugfs reported {observed:?} ({diagnostics})"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 /// Observes the independently seeded orphan-file block without consulting production recovery.
@@ -55,15 +122,19 @@ pub(super) fn ro_orphan_entries(linux: LinuxEnvironment, image: &Path) -> TaskRe
 
 /// Seeds one unlinked allocated inode without depending on production cleanup serialization.
 /// # Errors
-/// Returns debugfs, inode identity or independent checksum encoding failures.
+/// Returns debugfs, allocation identity or independent checksum encoding failures.
 pub(super) fn seed_ro_orphan(
     linux: LinuxEnvironment,
     image: &Path,
     payload: &Path,
     tracker: RoOrphanTracker,
-) -> TaskResult<()> {
+) -> TaskResult<RoOrphan> {
     let image_path = linux.tool_path(image)?;
     let victim = create_file(linux, &image_path, &linux.tool_path(payload)?, "/victim")?;
+    let blocks = debugfs_block_sequence(linux, &image_path, "blocks /victim")?;
+    if blocks.is_empty() {
+        return Err(io::Error::other("RO orphan fixture has no allocated data block").into());
+    }
     mutate(linux, &image_path, "sif /victim links_count 0")?;
     mutate(linux, &image_path, "unlink /victim")?;
     let mut fixture = OrphanImage::open(image)?;
@@ -78,7 +149,13 @@ pub(super) fn seed_ro_orphan(
             fixture.slots(block, &[victim])?;
         }
     }
-    fixture.activate()
+    fixture.activate()?;
+    let orphan = RoOrphan {
+        inode: victim,
+        blocks,
+    };
+    orphan.require_allocation(linux, image, true)?;
+    Ok(orphan)
 }
 
 /// On-disk geometry used only by the independent fixture encoder, never by production recovery.
@@ -443,17 +520,20 @@ fn verify_orphan_fault_matrix(linux: LinuxEnvironment, root: &Path) -> TaskResul
         let label = format!("orphan-{}", effect_cut_stem(cut));
         let image = directory.join(format!("{label}.img"));
         fs::copy(&baseline, &image)?;
-        let run = run_internal_mount_until_boundary(&image, Some(cut))?;
-        require_stopped_effect("orphan recovery", cut, run)?;
-        drive_core_mount_and_clean_close(&image)?;
-        verify_internal_e2fsck_clean(linux, &image, &label)?;
-        if debugfs_free_space(linux, &image)? != expected_space {
-            return Err(io::Error::other(format!(
-                "{label} did not restore the pre-orphan allocation endpoint"
-            ))
-            .into());
-        }
-        debugfs_require_absent(linux, &image, "/victim")?;
+        let result = (|| -> TaskResult<()> {
+            let run = run_internal_mount_until_boundary(&image, Some(cut))?;
+            require_stopped_effect("orphan recovery", cut, run)?;
+            drive_core_mount_and_clean_close(&image)?;
+            verify_internal_e2fsck_clean(linux, &image, &label)?;
+            if debugfs_free_space(linux, &image)? != expected_space {
+                return Err(io::Error::other(format!(
+                    "{label} did not restore the pre-orphan allocation endpoint"
+                ))
+                .into());
+            }
+            debugfs_require_absent(linux, &image, "/victim")
+        })();
+        preserve_failed_cut(result, &directory, &label, &[&image])?;
         fs::remove_file(image)?;
     }
     println!(

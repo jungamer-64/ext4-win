@@ -41,6 +41,13 @@ test, and rustdoc gates. CI hosts and triggers are defined in the
 [verification workflow](.github/workflows/verify.yml) and
 [fuzz workflow](.github/workflows/fuzz.yml).
 
+Protect `main` with a pull-request rule and require the `Required verification`
+check from GitHub Actions. It requires the portable matrix, Linux
+interoperability, Linux and Windows fuzz replay, and the Windows live-driver
+job. The verified production artifact is published from a successful live run
+on `main` after all four jobs pass. The preparation artifact is available before
+driver activation for failure investigation.
+
 The core's [build script](crates/ext4-core/build.rs) generates its Unicode runtime
 table and the verbatim Unicode data notice in Cargo's `OUT_DIR` using the
 [generator](tools/unicode-gen/src/lib.rs), which owns the fixed encoding version and
@@ -254,6 +261,11 @@ write prefix both in isolation and with the other pending writes retained;
 it does not enumerate all pending-write subsets. Successful flushes make all
 earlier writes durable only on the target device. Pending writes on the other
 device remain independently selectable after that flush.
+
+The journal and HTree gates retain a failed cut's disk images and a
+`failure.txt` with its cut label and diagnostic under the task's
+`fault-evidence` directory. The Linux interoperability job uploads these files
+as `ext4-interop-failure-evidence`.
 
 Volume feature, geometry, and journal acceptance are determined by
 [core mount validation](crates/ext4-core/src/volume/mount.rs).

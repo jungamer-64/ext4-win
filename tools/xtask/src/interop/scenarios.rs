@@ -103,8 +103,14 @@ pub(crate) fn verify_journal_interop(repository_root: &Path) -> TaskResult<()> {
         }
         Ok(())
     })();
-    let cleanup = remove_task_directory(repository_root, &temporary_root, "journal-interop");
-    combine_verification_and_cleanup(verification, cleanup)?;
+    if verification.is_err() {
+        eprintln!(
+            "journal interoperability work retained: {}",
+            temporary_root.display()
+        );
+    }
+    verification?;
+    remove_task_directory(repository_root, &temporary_root, "journal-interop")?;
     println!("JBD2 Linux -> core recovery and clean-close interoperability: PASS");
     Ok(())
 }

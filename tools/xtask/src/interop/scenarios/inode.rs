@@ -1,6 +1,9 @@
 //! Inode semantics observed through e2fsprogs and production mount/commit/recovery operations.
 
-use super::crash::{enumerate_effect_cuts, require_completed_effect_probe, require_stopped_effect};
+use super::crash::{
+    effect_cut_stem, enumerate_effect_cuts, preserve_failed_cut, require_completed_effect_probe,
+    require_stopped_effect,
+};
 use super::debugfs::{
     debugfs_free_space, debugfs_require_absent, debugfs_require_file, debugfs_require_xattr,
     debugfs_require_xattr_absent, verify_internal_e2fsck_clean,
@@ -825,26 +828,30 @@ fn verify_data_cuts(linux: LinuxEnvironment, root: &Path, baseline: &Path) -> Ta
     let dumped = root.join("recovered.bin");
     for cut in cuts.iter().copied() {
         fs::copy(baseline, &image)?;
-        let commit = require_stopped_effect(
-            "journaled file data",
-            cut,
-            overwrite_until_boundary(&image, Some(cut))?,
-        )?;
-        drive_core_mount_and_clean_close(&image)?;
-        request(
-            linux,
-            &image,
-            &format!("dump /payload \"{}\"", linux.tool_path(&dumped)?),
-        )?;
-        let bytes = fs::read(&dumped)?;
-        if bytes == [0x11; 8192] {
-            commit.require_endpoint(MutationEndpoint::Old)?;
-        } else if bytes != [0x22; 8192] {
-            return Err(
-                io::Error::other("journaled file recovered a mixed data transaction").into(),
-            );
-        }
-        verify_internal_e2fsck_clean(linux, &image, "journaled file data recovery")?;
+        let label = format!("journaled-data-{}", effect_cut_stem(cut));
+        let result = (|| -> TaskResult<()> {
+            let commit = require_stopped_effect(
+                "journaled file data",
+                cut,
+                overwrite_until_boundary(&image, Some(cut))?,
+            )?;
+            drive_core_mount_and_clean_close(&image)?;
+            request(
+                linux,
+                &image,
+                &format!("dump /payload \"{}\"", linux.tool_path(&dumped)?),
+            )?;
+            let bytes = fs::read(&dumped)?;
+            if bytes == [0x11; 8192] {
+                commit.require_endpoint(MutationEndpoint::Old)?;
+            } else if bytes != [0x22; 8192] {
+                return Err(
+                    io::Error::other("journaled file recovered a mixed data transaction").into(),
+                );
+            }
+            verify_internal_e2fsck_clean(linux, &image, &label)
+        })();
+        preserve_failed_cut(result, root, &label, &[&image])?;
     }
     fs::remove_file(image)?;
     println!(

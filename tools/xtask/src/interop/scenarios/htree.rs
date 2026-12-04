@@ -6,7 +6,8 @@ use super::*;
 mod tests;
 
 use super::crash::{
-    effect_cut_stem, enumerate_effect_cuts, require_completed_effect_probe, require_stopped_effect,
+    effect_cut_stem, enumerate_effect_cuts, preserve_failed_cut, require_completed_effect_probe,
+    require_stopped_effect,
 };
 use super::debugfs::{
     debugfs_block_sequence, debugfs_directory_names, debugfs_path_exists, debugfs_request_output,
@@ -48,8 +49,14 @@ pub(crate) fn verify_htree_interop(repository_root: &Path) -> TaskResult<()> {
         verify_htree_fault_matrix(linux, &temporary_root)?;
         Ok(())
     })();
-    let cleanup = remove_task_directory(repository_root, &temporary_root, "htree-interop");
-    combine_verification_and_cleanup(verification, cleanup)?;
+    if verification.is_err() {
+        eprintln!(
+            "HTree interoperability work retained: {}",
+            temporary_root.display()
+        );
+    }
+    verification?;
+    remove_task_directory(repository_root, &temporary_root, "htree-interop")?;
     println!("ext4-core HTree interoperability profiles: PASS");
     Ok(())
 }
@@ -189,16 +196,20 @@ fn verify_htree_fault_matrix(linux: LinuxEnvironment, temporary_root: &Path) -> 
             let label = format!("htree-{}", effect_cut_stem(cut));
             let image = matrix_root.join(format!("{label}.img"));
             fs::copy(&baseline, &image)?;
-            let run = run_internal_htree_mutation_until_boundary(&image, Some(cut))?;
-            let commit = require_stopped_effect("HTree commit/checkpoint", cut, run)?;
-            drive_core_mount_and_clean_close(&image)?;
+            let result = (|| -> TaskResult<MutationCommit> {
+                let run = run_internal_htree_mutation_until_boundary(&image, Some(cut))?;
+                let commit = require_stopped_effect("HTree commit/checkpoint", cut, run)?;
+                drive_core_mount_and_clean_close(&image)?;
+                Ok(commit)
+            })();
+            let commit = preserve_failed_cut(result, &matrix_root, &label, &[&image])?;
             cases.push(HtreeFaultOracleCase {
                 label,
                 image,
                 commit,
             });
         }
-        verify_htree_fault_oracle_batch(linux, &cases)?;
+        verify_htree_fault_oracle_batch(linux, &matrix_root, &cases)?;
         for case in cases {
             fs::remove_file(case.image)?;
         }
@@ -276,6 +287,7 @@ fn verify_htree_fault_endpoint(
 /// an endpoint invariant fails.
 fn verify_htree_fault_oracle_batch(
     linux: LinuxEnvironment,
+    matrix_root: &Path,
     cases: &[HtreeFaultOracleCase],
 ) -> TaskResult<()> {
     if cases.is_empty() || cases.len() > HTREE_FAULT_ORACLE_BATCH {
@@ -284,12 +296,14 @@ fn verify_htree_fault_oracle_batch(
     let script = r#"set -eu
 i=0
 for image do
+    status=0
     printf '\n__EXT4WIN_HTREE_CASE_%s_LISTING__\n' "$i"
-    debugfs -R 'ls -p /' "$image" 2>&1
+    debugfs -R 'ls -p /' "$image" 2>&1 || status=$?
     printf '\n__EXT4WIN_HTREE_CASE_%s_TREE__\n' "$i"
-    debugfs -R 'htree_dump /' "$image" 2>&1
+    debugfs -R 'htree_dump /' "$image" 2>&1 || status=$?
     printf '\n__EXT4WIN_HTREE_CASE_%s_FSCK__\n' "$i"
-    e2fsck -f -n "$image" 2>&1
+    e2fsck -f -n "$image" 2>&1 || status=$?
+    printf '\n__EXT4WIN_HTREE_CASE_%s_STATUS__\n%s\n' "$i" "$status"
     printf '\n__EXT4WIN_HTREE_CASE_%s_END__\n' "$i"
     i=$((i + 1))
 done
@@ -302,15 +316,27 @@ done
     let output = run_checked_output(command, "batched HTree debugfs/e2fsck oracle")?;
     let output = String::from_utf8(output.stdout)?;
     for (index, case) in cases.iter().enumerate() {
-        let listing_marker = format!("__EXT4WIN_HTREE_CASE_{index}_LISTING__");
-        let tree_marker = format!("__EXT4WIN_HTREE_CASE_{index}_TREE__");
-        let fsck_marker = format!("__EXT4WIN_HTREE_CASE_{index}_FSCK__");
-        let end_marker = format!("__EXT4WIN_HTREE_CASE_{index}_END__");
-        let listing =
-            delimited_oracle_section(&output, &listing_marker, &tree_marker, &case.label)?;
-        let tree_dump = delimited_oracle_section(&output, &tree_marker, &fsck_marker, &case.label)?;
-        let _fsck = delimited_oracle_section(&output, &fsck_marker, &end_marker, &case.label)?;
-        verify_htree_fault_endpoint(listing, tree_dump, case.commit, &case.label)?;
+        let result = (|| -> TaskResult<()> {
+            let listing_marker = format!("__EXT4WIN_HTREE_CASE_{index}_LISTING__");
+            let tree_marker = format!("__EXT4WIN_HTREE_CASE_{index}_TREE__");
+            let fsck_marker = format!("__EXT4WIN_HTREE_CASE_{index}_FSCK__");
+            let status_marker = format!("__EXT4WIN_HTREE_CASE_{index}_STATUS__");
+            let end_marker = format!("__EXT4WIN_HTREE_CASE_{index}_END__");
+            let section = |start, end| delimited_oracle_section(&output, start, end, &case.label);
+            let listing = section(&listing_marker, &tree_marker)?;
+            let tree_dump = section(&tree_marker, &fsck_marker)?;
+            let fsck = section(&fsck_marker, &status_marker)?;
+            let status = section(&status_marker, &end_marker)?.trim().parse::<u8>()?;
+            if status != 0 {
+                return Err(io::Error::other(format!(
+                    "{} oracle failed with status {status}: {listing}{tree_dump}{fsck}",
+                    case.label
+                ))
+                .into());
+            }
+            verify_htree_fault_endpoint(listing, tree_dump, case.commit, &case.label)
+        })();
+        preserve_failed_cut(result, matrix_root, &case.label, &[&case.image])?;
     }
     Ok(())
 }
