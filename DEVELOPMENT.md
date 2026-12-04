@@ -67,11 +67,11 @@ file to permit a fresh download.
 
 ## Mount latency
 
-Dispatch the [benchmark workflow](.github/workflows/benchmark.yml), which is
-independent of verification and never gates it. An empty `mount_baseline`
-measures the selected revision. A full SHA for a revision containing the
-benchmark runs both drivers sequentially on the same runner and reuses the same
-ext4 fixture images. The
+The [benchmark workflow](.github/workflows/benchmark.yml) measures every pull
+request and push to `main` independently of verification and never gates it.
+Dispatching it with an empty `mount_baseline` measures the selected revision. A
+full SHA for a revision containing the benchmark runs both drivers sequentially
+on the same runner and reuses the same ext4 fixture images. The
 `ext4-win-live-mount-benchmark` artifact contains ETL files, signed-image
 identities, fixture digests, and QPC-based latency distributions. The clean
 case measures a fresh attachment without requiring eviction of Windows or
