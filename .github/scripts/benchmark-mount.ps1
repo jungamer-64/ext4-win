@@ -116,6 +116,7 @@ if ($Baseline) {
         }
         [ordered]@{ workload = $workload; baseline = $before; candidate = $after }
     }
-    ConvertTo-Json -InputObject @($comparison) -Depth 7 |
-        Set-Content -LiteralPath (Join-Path $evidence 'comparison.json') -Encoding utf8NoBOM
+    $json = ConvertTo-Json -InputObject @($comparison) -Depth 7 -Compress
+    $json | Set-Content -LiteralPath (Join-Path $evidence 'comparison.json') -Encoding utf8NoBOM
+    Write-Output "Mount latency comparison (microseconds): $json"
 }

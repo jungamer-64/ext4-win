@@ -58,6 +58,8 @@ pub(crate) fn benchmark_multi_file(root: &Path) -> TaskResult<()> {
     check_live_driver_host(root)
 }
 /// Rejects mount benchmarking outside a live Windows host.
+/// # Errors
+/// Returns Unsupported because the benchmark needs native mount IRPs and ETW.
 #[cfg(not(windows))]
 pub(crate) fn benchmark_mount(root: &Path, _fixtures: &Path) -> TaskResult<()> {
     check_live_driver_host(root)
