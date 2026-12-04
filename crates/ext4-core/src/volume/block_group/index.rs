@@ -591,7 +591,7 @@ fn begin_inode_scan(
     }
 }
 
-/// One external extent or resize pointer block is consumed at most once.
+/// Advances ownership discovery over an external extent or a bounded run of resize blocks.
 /// # Errors
 /// Returns corrupt pointer/tree, allocation, or read errors; suspension preserves the cursor.
 fn advance_inode_scan(
@@ -614,19 +614,25 @@ fn advance_inode_scan(
             None => *scan = InodeAllocationScan::Next,
         },
         InodeAllocationScan::ResizeRoot(root) => {
-            let blocks = read_resize_pointer_block(reader, superblock, *root)?;
+            let block_size = superblock.block_size();
+            let width =
+                usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+            let bytes = read_resize_pointer_blocks(reader, block_size, *root, width)?;
+            let blocks = parse_resize_pointer_block(&bytes)?;
             *scan = InodeAllocationScan::ResizeBranches { blocks, next: 0 };
         }
         InodeAllocationScan::ResizeBranches { blocks, next } => {
-            if let Some(block) = blocks.get(*next).copied() {
-                let reserved = read_resize_pointer_block(reader, superblock, block)?;
-                ranges.try_push(AllocationRange::new(block, 1, BlockOwnership::Exclusive)?)?;
-                for block in reserved {
-                    ranges.try_push(AllocationRange::new(block, 1, BlockOwnership::Exclusive)?)?;
-                }
-                *next = next.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
-            } else {
+            let remaining = blocks.get(*next..).ok_or(Error::InvalidInode)?;
+            if remaining.is_empty() {
                 *scan = InodeAllocationScan::Next;
+            } else {
+                let count = collect_resize_branch_ranges(
+                    reader,
+                    superblock.block_size(),
+                    remaining,
+                    ranges,
+                )?;
+                *next = next.checked_add(count).ok_or(Error::ArithmeticOverflow)?;
             }
         }
     }
@@ -953,22 +959,60 @@ fn read_group_inode_record<'table>(
     })
 }
 
-/// Reads the nonzero block addresses stored in one resize-inode pointer block.
+/// Reads only the consecutive prefix of branch addresses, in pointer order.
 /// # Errors
-///
-/// Returns an error when the block cannot be read or its length is not a whole number of pointers.
-fn read_resize_pointer_block(
+/// Rejects invalid geometry, storage suspension or failure, and allocation errors.
+fn collect_resize_branch_ranges(
     reader: &mut OperationDevice<'_>,
-    superblock: &Superblock,
-    block: BlockAddress,
-) -> Result<Vec<BlockAddress>> {
-    let block_size = superblock.block_size();
-    let mut bytes = memory::repeated_vec(
-        0_u8,
-        usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
-    )?;
-    reader.read_exact_at(block_size.offset_of(block)?, bytes.as_mut_slice())?;
-    parse_resize_pointer_block(bytes.as_slice())
+    block_size: BlockSize,
+    blocks: &[BlockAddress],
+    ranges: &mut Vec<AllocationRange>,
+) -> Result<usize> {
+    const MAX_POINTER_READ_BYTES: usize = 64 * 1024;
+    let first = *blocks.first().ok_or(Error::InvalidInode)?;
+    let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+    let limit = MAX_POINTER_READ_BYTES
+        .checked_div(width)
+        .filter(|count| *count != 0)
+        .ok_or(Error::UnsupportedBlockSize)?;
+    let count = blocks
+        .iter()
+        .zip(core::iter::successors(Some(first.get()), |block| {
+            block.checked_add(1)
+        }))
+        .take(limit)
+        .take_while(|(actual, expected)| actual.get() == *expected)
+        .count();
+    let bytes = count.checked_mul(width).ok_or(Error::ArithmeticOverflow)?;
+    let bytes = read_resize_pointer_blocks(reader, block_size, first, bytes)?;
+    let mut unread = bytes.as_slice();
+    for &branch in blocks.iter().take(count) {
+        let (pointers, remaining) = unread.split_at_checked(width).ok_or(Error::DeviceIo)?;
+        unread = remaining;
+        ranges.try_push(AllocationRange::new(branch, 1, BlockOwnership::Exclusive)?)?;
+        for reserved in parse_resize_pointer_block(pointers)? {
+            ranges.try_push(AllocationRange::new(
+                reserved,
+                1,
+                BlockOwnership::Exclusive,
+            )?)?;
+        }
+    }
+    Ok(count)
+}
+
+/// Reads one or more adjacent resize pointer blocks from the recovered view.
+/// # Errors
+/// Returns invalid range, storage suspension or failure, or an allocation error.
+fn read_resize_pointer_blocks(
+    reader: &mut OperationDevice<'_>,
+    block_size: BlockSize,
+    first: BlockAddress,
+    bytes: usize,
+) -> Result<Vec<u8>> {
+    let mut buffer = memory::repeated_vec(0_u8, bytes)?;
+    reader.read_exact_at(block_size.offset_of(first)?, &mut buffer)?;
+    Ok(buffer)
 }
 
 #[cfg(test)]
@@ -1528,6 +1572,75 @@ mod tests {
             assert_eq!(descriptor.bytes().len(), 32);
             transcript.retire_decoded_stage(1)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resize_branch_reads_stop_at_the_window_limit_and_at_address_gaps() -> Result<()> {
+        let (superblock, _) = allocation_fixture(0, 4096, 128)?;
+        let mut transcript = StorageTranscript::new(
+            StorageTarget::Filesystem,
+            DeviceLength::from_bytes(4096 * 1024),
+        );
+        // The root names 65 adjacent branches and two later branches. Each branch
+        // names a different reserved block, so decoding only the first is detectable.
+        let mut scan = InodeAllocationScan::ResizeRoot(BlockAddress::new(90));
+        let mut ranges = Vec::new();
+        let branches = (100..165_u32).chain(170..172);
+        for (start, blocks) in [(90, 1), (100, 64), (164, 1), (170, 2)] {
+            let before = ranges.len();
+            assert_eq!(
+                advance_inode_scan(
+                    &mut scan,
+                    &mut OperationDevice::new(&mut transcript),
+                    &superblock,
+                    &mut ranges,
+                ),
+                Err(Error::OperationSuspended)
+            );
+            assert_eq!(ranges.len(), before);
+            let mut request = transcript.take_pending_request()?;
+            assert_eq!(request.offset(), Some(ByteOffset::new(start * 1024)));
+            assert_eq!(request.byte_count(), blocks * 1024);
+            let StorageRequest::Read { buffer, .. } = &mut request else {
+                return Err(Error::DeviceIo);
+            };
+            if start == 90 {
+                for (offset, branch) in (0..).step_by(4).zip(branches.clone()) {
+                    put_le_u32(buffer, disk_offset(offset), branch)?;
+                }
+            } else {
+                let branch = u32::try_from(start).map_err(|_| Error::ArithmeticOverflow)?;
+                for (offset, pointer) in (0..).step_by(1024).zip(branch..).take(blocks) {
+                    put_le_u32(buffer, disk_offset(offset), pointer + 1000)?;
+                }
+            }
+            let count = request.byte_count();
+            transcript.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                count,
+            ))?;
+            advance_inode_scan(
+                &mut scan,
+                &mut OperationDevice::new(&mut transcript),
+                &superblock,
+                &mut ranges,
+            )?;
+            transcript.retire_decoded_stage(1)?;
+        }
+        advance_inode_scan(
+            &mut scan,
+            &mut OperationDevice::new(&mut transcript),
+            &superblock,
+            &mut ranges,
+        )?;
+        assert!(matches!(scan, InodeAllocationScan::Next));
+        assert!(
+            ranges
+                .iter()
+                .map(|range| range.start.get())
+                .eq(branches.flat_map(|branch| [u64::from(branch), u64::from(branch) + 1000]))
+        );
         Ok(())
     }
 
