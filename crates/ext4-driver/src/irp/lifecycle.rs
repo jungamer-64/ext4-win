@@ -1814,7 +1814,7 @@ impl PreparedIrpCompletion {
     pub(crate) fn with_mount_event(
         mut self,
         device: KernelDevice,
-        trace: crate::kernel::operational_trace::OperationalTrace,
+        trace: crate::kernel::operational_trace::MountTrace,
     ) -> Self {
         self.volume_event = Some(crate::kernel::volume_event::VolumeNotification::mounted(
             device, trace,

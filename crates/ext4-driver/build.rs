@@ -240,7 +240,7 @@ fn write_lifecycle_control_contract() -> Result<(), io::Error> {
 /// Returns an input or I/O error when the checked-in schema is incomplete, duplicated, malformed,
 /// or cannot be written to Cargo's output directory.
 fn write_operational_trace_contract() -> Result<(), io::Error> {
-    const EVENT_RECORDS: [(&str, &str); 45] = [
+    const EVENT_RECORDS: [(&str, &str); 47] = [
         ("event_cached_read", "CACHED_READ"),
         ("event_cached_write", "CACHED_WRITE"),
         ("event_cache_flush", "CACHE_FLUSH"),
@@ -286,6 +286,8 @@ fn write_operational_trace_contract() -> Result<(), io::Error> {
         ("event_mount_publication", "MOUNT_PUBLICATION"),
         ("event_mount_completion", "MOUNT_COMPLETION"),
         ("event_mount_notification", "MOUNT_NOTIFICATION"),
+        ("event_mount_queued", "MOUNT_QUEUED"),
+        ("event_mount_probe", "MOUNT_PROBE"),
     ];
     const OUTCOME_RECORDS: [(&str, &str); 5] = [
         ("outcome_selected", "SELECTED"),

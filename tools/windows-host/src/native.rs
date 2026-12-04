@@ -2653,7 +2653,7 @@ mod tests {
 
 /// ETW consumer ownership and typed fixed-scalar event records.
 mod trace;
-pub use trace::{TraceEvent, TraceSession};
+pub use trace::{TraceEvent, TraceSession, performance_counter, performance_frequency};
 
 /// Effective token identity and UUID-scoped administrator control.
 mod control;

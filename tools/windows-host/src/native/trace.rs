@@ -16,7 +16,11 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::{
-    Win32::{System::Diagnostics::Etw::*, System::Threading::GetCurrentThreadId},
+    Win32::System::{
+        Diagnostics::Etw::*,
+        Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
+        Threading::GetCurrentThreadId,
+    },
     core::GUID,
 };
 
@@ -29,6 +33,10 @@ pub struct TraceEvent {
     pub status: u32,
     /// Contract outcome name.
     pub outcome: String,
+    /// Native activity identity in canonical GUID byte order.
+    pub activity_id: [u8; 16],
+    /// Raw event timestamp in the machine's QPC clock domain.
+    pub qpc: i64,
 }
 
 /// Status/outcome observations and native reference samples have distinct payload layouts.
@@ -56,6 +64,7 @@ fn decode_record(
     kind: &TraceKind,
     bytes: &[u8],
     outcomes: &BTreeMap<u32, String>,
+    header: &EVENT_HEADER,
 ) -> io::Result<TraceRecord> {
     match kind {
         TraceKind::VpbReferences => {
@@ -78,15 +87,27 @@ fn decode_record(
                 event: event.clone(),
                 status,
                 outcome,
+                activity_id: activity_bytes(header.ActivityId),
+                qpc: header.TimeStamp,
             }))
         }
     }
 }
+/// Encodes a native GUID in the same byte order as its conventional text form.
+fn activity_bytes(activity: GUID) -> [u8; 16] {
+    let upper = (u128::from(activity.data1) << 96)
+        | (u128::from(activity.data2) << 80)
+        | (u128::from(activity.data3) << 64);
+    (upper | u128::from(u64::from_be_bytes(activity.data4))).to_be_bytes()
+}
+
 /// Bounded recent-event projection and first consumer failure; ETL remains the trace artifact.
 #[derive(Debug, Default)]
 struct Records {
     /// Last 1024 events, not an independent full trace authority.
     recent: VecDeque<TraceEvent>,
+    /// Complete mount event projection within the configured capture budget.
+    mounts: Vec<TraceEvent>,
     /// First malformed record or output error.
     failure: Option<String>,
 }
@@ -362,7 +383,9 @@ impl TraceSession {
             Context: Arc::as_ptr(&owner.context).cast_mut().cast(),
             ..Default::default()
         };
-        logfile.Anonymous1.ProcessTraceMode = 0x1000_0100;
+        logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_EVENT_RECORD
+            | PROCESS_TRACE_MODE_REAL_TIME
+            | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
         logfile.Anonymous2.EventRecordCallback = Some(event);
         let consumer = unsafe {
             // SAFETY: logfile points to initialized schema context retained by the owner and, before processing, the worker.
@@ -440,6 +463,20 @@ impl TraceSession {
             .map(|records| records.recent.iter().cloned().collect())
     }
 
+    /// Finishes the capture and returns the evidence for all mount activities.
+    /// Other operational paths cannot evict mount events from this projection.
+    /// # Errors
+    /// Returns native trace shutdown or observation loss failures.
+    pub fn finish_mounts(mut self) -> io::Result<Vec<TraceEvent>> {
+        self.stop()?;
+        let mut records = self
+            .context
+            .records
+            .lock()
+            .map_err(|_| io::Error::other("ETW output lock poisoned"))?;
+        Ok(core::mem::take(&mut records.mounts))
+    }
+
     /// Consumes every live native/worker authority even when one completion boundary fails.
     /// # Errors
     /// Returns all collected teardown errors after the worker has been joined.
@@ -455,16 +492,10 @@ impl TraceSession {
                 failures.push(error.to_string());
             }
         }
-        if let Some(consumer) = self.consumer.take() {
-            let status = unsafe {
-                // SAFETY: the owner consumes its consumer once; callback context remains retained until worker join.
-                CloseTrace(consumer)
-            };
-            if status != 7007
-                && let Err(error) = win32(status)
-            {
-                failures.push(error.to_string());
-            }
+        // A stopped controller lets ProcessTrace consume the final buffers. Force the
+        // consumer closed before joining only when the controller failed to stop.
+        if !failures.is_empty() {
+            self.close_consumer(&mut failures);
         }
         if let Some(worker) = self.worker.take() {
             match worker.join() {
@@ -473,6 +504,7 @@ impl TraceSession {
                 Err(_) => failures.push("ETW consumer worker panicked".into()),
             }
         }
+        self.close_consumer(&mut failures);
         let properties = &self.properties.header;
         if properties.EventsLost != 0
             || properties.LogBuffersLost != 0
@@ -494,6 +526,19 @@ impl TraceSession {
             Err(io::Error::other(failures.join("; ")))
         }
     }
+
+    /// Consumes the native handle once, even after a controller stop failure.
+    fn close_consumer(&mut self, failures: &mut Vec<String>) {
+        if let Some(consumer) = self.consumer.take() {
+            // SAFETY: Callback context is retained until the worker has joined.
+            let status = unsafe { CloseTrace(consumer) };
+            if status != 7007
+                && let Err(error) = win32(status)
+            {
+                failures.push(error.to_string());
+            }
+        }
+    }
 }
 impl Drop for TraceSession {
     /// Reclaims an abandoned session without detaching the native consumer worker.
@@ -504,6 +549,33 @@ impl Drop for TraceSession {
             eprintln!("ETW fallback completion failed: {error}");
         }
     }
+}
+
+/// Reads the same machine QPC clock used to timestamp native trace events.
+/// # Errors
+/// Returns an error if Windows cannot sample the counter.
+pub fn performance_counter() -> io::Result<i64> {
+    let mut counter = 0;
+    // SAFETY: Windows synchronously fills the provided stack scalar.
+    if unsafe { QueryPerformanceCounter(&mut counter) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(counter)
+}
+
+/// Reads the hardware performance counter's ticks per second.
+/// # Errors
+/// Returns an error if Windows cannot provide the counter frequency.
+pub fn performance_frequency() -> io::Result<i64> {
+    let mut frequency = 0;
+    // SAFETY: Windows synchronously fills the provided stack scalar.
+    if unsafe { QueryPerformanceFrequency(&mut frequency) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if frequency <= 0 {
+        return Err(io::Error::other("invalid QPC frequency"));
+    }
+    Ok(frequency)
 }
 
 /// Decodes the schema-selected scalar payload while Windows owns the event record.
@@ -553,7 +625,7 @@ unsafe extern "system" fn event(record: *mut EVENT_RECORD) {
             .events
             .get(&record.EventHeader.EventDescriptor.Id)
             .ok_or_else(|| io::Error::other("unknown trace event ID"))?;
-        decode_record(event, bytes, &context.outcomes)
+        decode_record(event, bytes, &context.outcomes, &record.EventHeader)
     })();
     if let Ok(mut records) = context.records.lock() {
         // The native worker bypasses harness output capture. Keep diagnostics off protocol stdout.
@@ -570,6 +642,15 @@ unsafe extern "system" fn event(record: *mut EVENT_RECORD) {
                 }
                 if records.recent.len() == 1024 {
                     records.recent.pop_front();
+                }
+                if event.event.starts_with("mount_") {
+                    if records.mounts.len() == 4096 {
+                        records.failure.get_or_insert_with(|| {
+                            "mount ETW projection exhausted its event budget".into()
+                        });
+                    } else {
+                        records.mounts.push(event.clone());
+                    }
                 }
                 records.recent.push_back(event);
             }
@@ -628,6 +709,8 @@ mod tests {
             event: name.to_owned(),
             outcome: outcome.to_owned(),
             status,
+            activity_id: [0; 16],
+            qpc: 0,
         };
         let mut records = Records {
             recent: VecDeque::from([
@@ -636,7 +719,7 @@ mod tests {
                 event("fast_io_read", "fallback", 0xc000_00bb),
                 event("fast_io_write", "completed", 0),
             ]),
-            failure: None,
+            ..Records::default()
         };
         assert!(!records.completed("fast_io_read"));
         assert!(records.completed("fast_io_write"));
@@ -651,21 +734,45 @@ mod tests {
         let outcomes = BTreeMap::from([(2, "completed".to_owned())]);
         for count in [0_u32, 1, 3, u32::MAX] {
             assert!(matches!(
-                decode_record(&TraceKind::VpbReferences, &count.to_le_bytes(), &outcomes),
+                decode_record(&TraceKind::VpbReferences, &count.to_le_bytes(), &outcomes, &EVENT_HEADER::default()),
                 Ok(TraceRecord::VpbReferences(decoded)) if decoded == count
             ));
         }
         let operation = TraceKind::Operation("vpb_retirement".to_owned());
         let payload = [0, 0, 0, 0, 2, 0, 0, 0];
         assert!(matches!(
-            decode_record(&operation, &payload, &outcomes),
+            decode_record(&operation, &payload, &outcomes, &EVENT_HEADER::default()),
             Ok(TraceRecord::Operation(event))
                 if event.status == 0 && event.outcome == "completed"
         ));
-        assert!(decode_record(&TraceKind::VpbReferences, &payload, &outcomes).is_err());
-        assert!(decode_record(&TraceKind::VpbReferences, &[1, 2, 3], &outcomes).is_err());
-        assert!(decode_record(&operation, &3_u32.to_le_bytes(), &outcomes).is_err());
-        assert!(decode_record(&operation, &[0; 8], &outcomes).is_err());
+        assert!(
+            decode_record(
+                &TraceKind::VpbReferences,
+                &payload,
+                &outcomes,
+                &EVENT_HEADER::default()
+            )
+            .is_err()
+        );
+        assert!(
+            decode_record(
+                &TraceKind::VpbReferences,
+                &[1, 2, 3],
+                &outcomes,
+                &EVENT_HEADER::default()
+            )
+            .is_err()
+        );
+        assert!(
+            decode_record(
+                &operation,
+                &3_u32.to_le_bytes(),
+                &outcomes,
+                &EVENT_HEADER::default()
+            )
+            .is_err()
+        );
+        assert!(decode_record(&operation, &[0; 8], &outcomes, &EVENT_HEADER::default()).is_err());
     }
 
     /// Checks writable native string regions through the production control-buffer pointer.

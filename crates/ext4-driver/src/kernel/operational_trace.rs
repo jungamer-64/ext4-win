@@ -116,6 +116,10 @@ pub(crate) enum OperationalPath {
     VolumeQuery,
     /// Passive native sector query against the mounted VPB's retained real device.
     VolumeSectorQuery,
+    /// Mount IRP entered the completion-driven execution path.
+    MountQueued,
+    /// Primary device and mount policy have been selected.
+    MountProbe,
     /// Mount IRP begins storage admission on the control actor.
     MountRequest,
     /// Post-recovery publication of the new device and its VPB.
@@ -163,6 +167,8 @@ impl OperationalPath {
             Self::VolumeCloseDurability => contract::TRACE_EVENT_VOLUME_CLOSE_DURABILITY,
             Self::VolumeQuery => contract::TRACE_EVENT_VOLUME_QUERY,
             Self::VolumeSectorQuery => contract::TRACE_EVENT_VOLUME_SECTOR_QUERY,
+            Self::MountQueued => contract::TRACE_EVENT_MOUNT_QUEUED,
+            Self::MountProbe => contract::TRACE_EVENT_MOUNT_PROBE,
             Self::MountRequest => contract::TRACE_EVENT_MOUNT_REQUEST,
             Self::MountPublication => contract::TRACE_EVENT_MOUNT_PUBLICATION,
             Self::MountCompletion => contract::TRACE_EVENT_MOUNT_COMPLETION,
@@ -282,6 +288,90 @@ impl OperationalTrace {
         Self {
             handle: NonZeroU64::MIN,
         }
+    }
+}
+
+/// Correlates the same mount on dispatch, the control actor, and the notification worker.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MountTrace {
+    /// Provider capability also transferred into the mounted volume.
+    provider: OperationalTrace,
+    /// ETW-generated identity, present only when the mount was admitted under capture.
+    #[cfg(not(test))]
+    activity: Option<wdk_sys::GUID>,
+}
+
+impl MountTrace {
+    /// Captures an opaque identity without changing thread-local ETW state.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the native ETW helper initializes one writable GUID"
+        )
+    )]
+    pub(crate) fn new(provider: OperationalTrace) -> Self {
+        #[cfg(not(test))]
+        let activity = {
+            let mut activity = wdk_sys::GUID::default();
+            // SAFETY: The provider remains registered and the output is a live native GUID.
+            let status = unsafe { ext4win_trace_mount_activity(provider.handle(), &mut activity) };
+            (status == STATUS_SUCCESS).then_some(activity)
+        };
+        Self {
+            provider,
+            #[cfg(not(test))]
+            activity,
+        }
+    }
+
+    /// Provides the driver-lifetime event capability for the published volume.
+    pub(crate) const fn provider(self) -> OperationalTrace {
+        self.provider
+    }
+
+    /// Emits one fixed-scalar event on this mount's activity.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the ETW writer borrows a native GUID and scalar values"
+        )
+    )]
+    pub(crate) fn record(
+        self,
+        path: OperationalPath,
+        status: NTSTATUS,
+        outcome: OperationalOutcome,
+    ) {
+        #[cfg(not(test))]
+        if let Some(activity) = &self.activity {
+            // SAFETY: This mount retains both the live provider and the GUID through the call.
+            unsafe {
+                ext4win_trace_mount_write(
+                    self.provider.handle(),
+                    path.event_id(),
+                    status,
+                    outcome.value(),
+                    activity,
+                );
+            }
+        }
+        #[cfg(test)]
+        let _event = (self, path.event_id(), status, outcome.value());
+    }
+
+    /// Preserves the actual mount-path result independently of trace publication.
+    pub(crate) fn record_status(self, path: OperationalPath, status: NTSTATUS) {
+        self.record(
+            path,
+            status,
+            if status >= STATUS_SUCCESS {
+                OperationalOutcome::Completed
+            } else {
+                OperationalOutcome::Failed
+            },
+        );
     }
 }
 
@@ -407,6 +497,17 @@ unsafe extern "system" {
     fn ext4win_trace_register(registration_handle_out: *mut u64) -> NTSTATUS;
     fn ext4win_trace_unregister(registration_handle: u64) -> NTSTATUS;
     fn ext4win_trace_write(registration_handle: u64, event_id: u16, status: NTSTATUS, outcome: u32);
+    fn ext4win_trace_mount_activity(
+        registration_handle: u64,
+        activity: *mut wdk_sys::GUID,
+    ) -> NTSTATUS;
+    fn ext4win_trace_mount_write(
+        registration_handle: u64,
+        event_id: u16,
+        status: NTSTATUS,
+        outcome: u32,
+        activity: *const wdk_sys::GUID,
+    );
     fn ext4win_trace_vpb_references(registration_handle: u64, references: u32);
 }
 
@@ -448,6 +549,8 @@ mod tests {
             OperationalPath::VolumeCloseDurability,
             OperationalPath::VolumeQuery,
             OperationalPath::VolumeSectorQuery,
+            OperationalPath::MountQueued,
+            OperationalPath::MountProbe,
             OperationalPath::MountRequest,
             OperationalPath::MountPublication,
             OperationalPath::MountCompletion,

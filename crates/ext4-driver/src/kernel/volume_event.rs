@@ -1,6 +1,6 @@
 //! Advisory volume events delivered outside actor borrows with independent mount completion.
 
-use crate::kernel::operational_trace::{OperationalOutcome, OperationalPath, OperationalTrace};
+use crate::kernel::operational_trace::{MountTrace, OperationalOutcome, OperationalPath};
 use crate::state::{KernelDevice, KernelFileObject};
 #[cfg(not(test))]
 use core::ptr::NonNull;
@@ -43,7 +43,7 @@ pub(crate) struct MountedEventDevice {
     /// Mount device retained through completion and advisory event delivery.
     device: KernelDevice,
     /// Reports completion and the independently fallible advisory event.
-    trace: OperationalTrace,
+    trace: MountTrace,
 }
 
 impl Drop for MountedEventDevice {
@@ -77,7 +77,7 @@ impl VolumeNotification {
             reason = "mount publication retains this live DEVICE_OBJECT through native reference acquisition"
         )
     )]
-    pub(crate) fn mounted(device: KernelDevice, trace: OperationalTrace) -> Self {
+    pub(crate) fn mounted(device: KernelDevice, trace: MountTrace) -> Self {
         #[cfg(not(test))]
         unsafe {
             // SAFETY: Successful publication retains the mounted device during this increment.
