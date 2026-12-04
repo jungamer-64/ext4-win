@@ -39,8 +39,11 @@ environment, or dependency-source settings; the
 
 The [development tasks](tools/xtask/src/development.rs) define the format, lint,
 test, and rustdoc gates. CI hosts and triggers are defined in the
-[verification workflow](.github/workflows/verify.yml) and
-[fuzz workflow](.github/workflows/fuzz.yml).
+[verification workflow](.github/workflows/verify.yml),
+[fuzz workflow](.github/workflows/fuzz.yml) and
+[benchmark workflow](.github/workflows/benchmark.yml). The
+[Windows driver host action](.github/actions/windows-driver-host/action.yml) is the
+single definition of the runner provisioning shared by the driver jobs.
 
 Protect `main` with a pull-request rule and require the `Required verification`
 check from GitHub Actions. It requires the portable matrix, Linux
@@ -64,10 +67,11 @@ file to permit a fresh download.
 
 ## Mount latency
 
-Dispatch the verification workflow with `driver_scenario` set to
-`mount-benchmark`. An empty `mount_benchmark_baseline` measures the selected
-revision. A full SHA for a revision containing the benchmark runs both drivers
-sequentially on the same runner and reuses the same ext4 fixture images. The
+Dispatch the [benchmark workflow](.github/workflows/benchmark.yml), which is
+independent of verification and never gates it. An empty `mount_baseline`
+measures the selected revision. A full SHA for a revision containing the
+benchmark runs both drivers sequentially on the same runner and reuses the same
+ext4 fixture images. The
 `ext4-win-live-mount-benchmark` artifact contains ETL files, signed-image
 identities, fixture digests, and QPC-based latency distributions. The clean
 case measures a fresh attachment without requiring eviction of Windows or

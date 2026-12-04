@@ -11,11 +11,6 @@ on:
         options:
           - live
           - load
-          - mount-benchmark
-      mount_benchmark_baseline:
-        description: Full SHA of a mount benchmark baseline, or blank for one baseline measurement
-        type: string
-        required: false
   pull_request:
   push:
     branches: [main]
@@ -122,7 +117,7 @@ jobs:
     uses: ./.github/workflows/fuzz.yml
 
   production-driver:
-    name: ${{ inputs.driver_scenario == 'load' && 'kernel initialization (WDK 28000)' || inputs.driver_scenario == 'mount-benchmark' && 'mount benchmark (WDK 28000)' || 'live ext4 read-write (WDK 28000)' }}
+    name: ${{ inputs.driver_scenario == 'load' && 'kernel initialization (WDK 28000)' || 'live ext4 read-write (WDK 28000)' }}
     runs-on: windows-2025-vs2026
     # Bound every step so a preparation or activation timeout leaves time for recovery and upload.
     timeout-minutes: 360
@@ -130,7 +125,7 @@ jobs:
       EXT4WIN_DRIVER_SCENARIO: ${{ inputs.driver_scenario || 'live' }}
     outputs:
       preactivation-artifact-id: ${{ steps.preactivation.outputs.artifact-id }}
-      wdk-version: ${{ steps.wdk.outputs.version }}
+      wdk-version: ${{ steps.host.outputs.wdk-version }}
 
     steps:
       - name: Checkout
@@ -139,555 +134,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install pinned Rust toolchain
-        timeout-minutes: 5
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          rustup toolchain install
-
-          rustup toolchain list
-
-      - name: Configure LLVM
-        timeout-minutes: 2
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $clang = Get-Command clang.exe -ErrorAction Stop
-          $llvmBin = Split-Path $clang.Source
-
-          Write-Host "clang: $($clang.Source)"
-          Write-Host "LLVM bin: $llvmBin"
-
-          "LIBCLANG_PATH=$llvmBin" |
-            Out-File `
-              -FilePath $env:GITHUB_ENV `
-              -Encoding utf8 `
-              -Append
-
-          clang --version
-
-      - name: Install Windows SDK and WDK 28000
-        id: wdk
-        timeout-minutes: 20
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          Write-Host "Installing Windows SDK 28000..."
-
-          # SDK setup appends MSI package names to the log path, which can
-          # exceed the path limit with WinGet's default log directory.
-          $logDirectory = New-Item -ItemType Directory -Path target -Force
-          $sdkLog = Join-Path $logDirectory.FullName "sdk.log"
-
-          winget install `
-            --id Microsoft.WindowsSDK.10.0.28000 `
-            --exact `
-            --source winget `
-            --silent `
-            --log $sdkLog `
-            --accept-package-agreements `
-            --accept-source-agreements
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Windows SDK installation failed with exit code $LASTEXITCODE"
-          }
-
-          Write-Host ""
-          Write-Host "Installing Windows WDK 28000..."
-
-          winget install `
-            --id Microsoft.WindowsWDK.10.0.28000 `
-            --exact `
-            --source winget `
-            --silent `
-            --accept-package-agreements `
-            --accept-source-agreements
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Windows WDK installation failed with exit code $LASTEXITCODE"
-          }
-
-          $kitsRoot = Join-Path `
-            ${env:ProgramFiles(x86)} `
-            "Windows Kits\10"
-
-          $libRoot = Join-Path $kitsRoot "Lib"
-
-          if (-not (Test-Path $libRoot)) {
-            throw "Windows Kits Lib directory was not found: $libRoot"
-          }
-
-          #
-          # The WinGet package version is currently 28000.2526,
-          # while the installed Windows Kits directory is
-          # 10.0.28000.0.
-          #
-          $kitVersion = Get-ChildItem `
-            -Path $libRoot `
-            -Directory |
-            Where-Object {
-              $_.Name -like "10.0.28000.*"
-            } |
-            Sort-Object {
-              [version]$_.Name
-            } -Descending |
-            Select-Object -First 1
-
-          if (-not $kitVersion) {
-            Write-Host ""
-            Write-Host "Installed Windows Kit versions:"
-
-            Get-ChildItem `
-              -Path $libRoot `
-              -Directory |
-              Select-Object Name
-
-            throw "WDK/SDK 28000 was installed but no 10.0.28000.x Kit directory was found"
-          }
-
-          $version = $kitVersion.Name
-
-          Write-Host ""
-          Write-Host "Windows Kits root: $kitsRoot"
-          Write-Host "Selected WDK version: $version"
-
-          #
-          # wdk-build recognizes these environment variables.
-          #
-          # Explicitly setting them prevents the preinstalled
-          # Windows Kit from being selected accidentally.
-          #
-          "WDKContentRoot=$kitsRoot" |
-            Out-File `
-              -FilePath $env:GITHUB_ENV `
-              -Encoding utf8 `
-              -Append
-
-          "Version_Number=$version" |
-            Out-File `
-              -FilePath $env:GITHUB_ENV `
-              -Encoding utf8 `
-              -Append
-
-          "version=$version" |
-            Out-File `
-              -FilePath $env:GITHUB_OUTPUT `
-              -Encoding utf8 `
-              -Append
-
-          #
-          # cargo-wdk can discover WDK tools itself,
-          # but exposing both x64 and x86 directories
-          # also makes the CI environment deterministic.
-          #
-          foreach ($arch in @("x64", "x86")) {
-            $bin = Join-Path `
-              $kitsRoot `
-              "bin\$version\$arch"
-
-            if (Test-Path $bin) {
-              Write-Host "Adding to PATH: $bin"
-
-              $bin |
-                Out-File `
-                  -FilePath $env:GITHUB_PATH `
-                  -Encoding utf8 `
-                  -Append
-            }
-          }
-
-      - name: Verify WDK 28000 installation
-        timeout-minutes: 2
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          Write-Host "WDKContentRoot = $env:WDKContentRoot"
-          Write-Host "Version_Number = $env:Version_Number"
-
-          $requiredPaths = @(
-            "$env:WDKContentRoot\Include\$env:Version_Number\km",
-            "$env:WDKContentRoot\Include\$env:Version_Number\shared",
-            "$env:WDKContentRoot\Lib\$env:Version_Number\km\x64"
-          )
-
-          foreach ($path in $requiredPaths) {
-            Write-Host "Checking: $path"
-
-            if (-not (Test-Path $path)) {
-              throw "Required WDK path does not exist: $path"
-            }
-          }
-
-          Write-Host ""
-          Write-Host "Available WDK tools:"
-
-          Get-ChildItem `
-            -Path "$env:WDKContentRoot\bin\$env:Version_Number" `
-            -Recurse `
-            -File `
-            -ErrorAction SilentlyContinue |
-            Where-Object {
-              $_.Name -in @(
-                "signtool.exe",
-                "Inf2Cat.exe",
-                "stampinf.exe",
-                "infverif.exe"
-              )
-            } |
-            Select-Object Name, FullName
-
-      - name: Install cargo-wdk
-        timeout-minutes: 10
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $metadataJson = cargo metadata `
-            --locked `
-            --format-version 1 | Out-String
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to resolve the locked Cargo dependency graph"
-          }
-
-          $metadata = $metadataJson | ConvertFrom-Json
-          $wdkPackages = @(foreach ($name in @("wdk-build", "wdk-sys", "wdk-alloc")) {
-            $packages = @($metadata.packages | Where-Object { $_.name -eq $name })
-            if ($packages.Count -ne 1) {
-              throw "Locked Cargo graph must contain exactly one $name package"
-            }
-            if ($packages[0].source -notmatch '^git\+') {
-              throw "Locked $name must resolve from a Git source"
-            }
-            $packages[0]
-          })
-
-          $wdkSources = @($wdkPackages.source | Sort-Object -Unique)
-          if ($wdkSources.Count -ne 1) {
-            throw "Locked windows-drivers-rs packages resolve from different sources: $($wdkSources -join ', ')"
-          }
-
-          $source = $wdkSources[0]
-          if ($source -notmatch '^git\+(?<repository>https://[^?#\s]+)(?:\?[^#]*)?#(?<revision>[0-9a-f]{40})$') {
-            throw "Unexpected locked windows-drivers-rs source: $source"
-          }
-
-          $repository = $Matches.repository
-          $revision = $Matches.revision
-          Write-Host "Locked windows-drivers-rs repository: $repository"
-          Write-Host "Locked windows-drivers-rs revision: $revision"
-
-          cargo install cargo-wdk `
-            --git $repository `
-            --rev $revision `
-            --locked
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "cargo-wdk installation failed with exit code $LASTEXITCODE"
-          }
-
-          cargo wdk --version
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to query the installed cargo-wdk version"
-          }
-
-      - name: Set up Ubuntu 26.04 WSL oracle
-        timeout-minutes: 15
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $distro = "Ubuntu-26.04"
-          $image = Join-Path `
-            $env:RUNNER_TEMP `
-            "ubuntu-26.04-wsl-amd64.wsl"
-          $imageUri = `
-            "https://releases.ubuntu.com/26.04/ubuntu-26.04-wsl-amd64.wsl"
-          $checksums = Join-Path `
-            $env:RUNNER_TEMP `
-            "ubuntu-26.04-SHA256SUMS"
-          $checksumsUri = `
-            "https://releases.ubuntu.com/26.04/SHA256SUMS"
-
-          Write-Host "=== WSL version ==="
-          wsl.exe --version
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to query WSL version"
-          }
-
-          Write-Host ""
-          Write-Host "=== WSL status ==="
-          wsl.exe --status
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to query WSL status"
-          }
-
-          Write-Host ""
-          Write-Host "=== Configure WSL2 as the default ==="
-          wsl.exe --set-default-version 2
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to configure WSL2 as the default version"
-          }
-
-          Write-Host ""
-          Write-Host "=== Download Ubuntu 26.04 WSL image ==="
-          curl.exe `
-            --fail `
-            --location `
-            --retry 5 `
-            --retry-all-errors `
-            --output $image `
-            $imageUri
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Ubuntu 26.04 WSL image download failed with exit code $LASTEXITCODE"
-          }
-
-          if (-not (Test-Path -LiteralPath $image)) {
-            throw "Ubuntu 26.04 WSL image was not downloaded: $image"
-          }
-
-          curl.exe `
-            --fail `
-            --location `
-            --retry 5 `
-            --retry-all-errors `
-            --output $checksums `
-            $checksumsUri
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Ubuntu 26.04 checksum download failed with exit code $LASTEXITCODE"
-          }
-
-          $checksumLine = Get-Content -LiteralPath $checksums |
-            Where-Object {
-              $_ -match '\*ubuntu-26\.04-wsl-amd64\.wsl$'
-            } |
-            Select-Object -First 1
-
-          if (-not $checksumLine) {
-            throw "Ubuntu 26.04 WSL checksum was not found in SHA256SUMS"
-          }
-
-          $expectedHash = ($checksumLine -split '\s+')[0].ToLowerInvariant()
-          $actualHash = (Get-FileHash `
-            -LiteralPath $image `
-            -Algorithm SHA256).Hash.ToLowerInvariant()
-
-          Write-Host "Downloaded image: $image"
-          Get-Item -LiteralPath $image |
-            Select-Object FullName, Length
-          Write-Host "Expected SHA256: $expectedHash"
-          Write-Host "Actual SHA256:   $actualHash"
-
-          if ($actualHash -ne $expectedHash) {
-            throw "Ubuntu 26.04 WSL image SHA256 mismatch"
-          }
-
-          Write-Host ""
-          Write-Host "=== Install Ubuntu 26.04 ==="
-          wsl.exe --install `
-            --from-file $image `
-            --name $distro `
-            --version 2 `
-            --no-launch
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Ubuntu 26.04 WSL installation failed with exit code $LASTEXITCODE"
-          }
-
-          wsl.exe --set-default $distro
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to set $distro as the default WSL distribution"
-          }
-
-          #
-          # setup-wsl normally leaves these CI distributions using root.
-          # Keep that contract so later direct wsl.exe calls and the xtask
-          # oracle do not trigger Ubuntu's interactive first-run user setup.
-          #
-          wsl.exe --manage $distro --set-default-user root
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to configure root as the default $distro user"
-          }
-
-          Write-Host ""
-          Write-Host "=== Installed WSL distributions ==="
-          wsl.exe --list --verbose
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to list WSL distributions"
-          }
-
-          Write-Host ""
-          Write-Host "=== Ubuntu release ==="
-          wsl.exe `
-            --distribution $distro `
-            --user root `
-            --exec cat /etc/os-release
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to start $distro"
-          }
-
-          #
-          # wsl.exe --exec does not guarantee the normal login-shell PATH.
-          # e2fsprogs tools live below /usr/sbin on Ubuntu.
-          #
-          $linuxPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-
-          Write-Host ""
-          Write-Host "=== Install e2fsprogs ==="
-          wsl.exe `
-            --distribution $distro `
-            --user root `
-            --exec /usr/bin/env `
-            "PATH=$linuxPath" `
-            "DEBIAN_FRONTEND=noninteractive" `
-            /usr/bin/apt-get update
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "apt-get update failed in $distro"
-          }
-
-          wsl.exe `
-            --distribution $distro `
-            --user root `
-            --exec /usr/bin/env `
-            "PATH=$linuxPath" `
-            "DEBIAN_FRONTEND=noninteractive" `
-            /usr/bin/apt-get install --yes e2fsprogs
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "e2fsprogs installation failed in $distro"
-          }
-
-      - name: Verify runner contract
-        timeout-minutes: 3
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          Write-Host "=== Rust ==="
-          rustc --version --verbose
-
-          Write-Host ""
-          Write-Host "=== Cargo ==="
-          cargo --version
-
-          Write-Host ""
-          Write-Host "=== cargo-wdk ==="
-          cargo wdk --version
-
-          Write-Host ""
-          Write-Host "=== LLVM ==="
-          clang --version
-
-          Write-Host ""
-          Write-Host "=== WDK ==="
-          Write-Host "WDKContentRoot=$env:WDKContentRoot"
-          Write-Host "Version_Number=$env:Version_Number"
-
-          Write-Host ""
-          Write-Host "=== WSL ==="
-          wsl.exe --status
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "WSL status query failed"
-          }
-
-          Write-Host ""
-          Write-Host "=== WSL distributions ==="
-          wsl.exe --list --verbose
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "WSL distribution query failed"
-          }
-
-          Write-Host ""
-          Write-Host "=== Linux PATH ==="
-
-          #
-          # wsl.exe --exec does not guarantee the normal
-          # interactive/login-shell PATH.
-          #
-          # e2fsprogs tools such as mke2fs/debugfs/e2fsck
-          # live below /usr/sbin on Ubuntu.
-          #
-          $linuxPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-
-          wsl.exe `
-            --distribution Ubuntu-26.04 `
-            --exec /usr/bin/env `
-            "PATH=$linuxPath" `
-            /usr/bin/env
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to execute /usr/bin/env in WSL"
-          }
-
-          Write-Host ""
-          Write-Host "=== e2fsprogs ==="
-
-          wsl.exe `
-            --distribution Ubuntu-26.04 `
-            --exec /usr/bin/env `
-            "PATH=$linuxPath" `
-            mke2fs -V
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "mke2fs is unavailable in WSL"
-          }
-
-          wsl.exe `
-            --distribution Ubuntu-26.04 `
-            --exec /usr/bin/env `
-            "PATH=$linuxPath" `
-            debugfs -V
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "debugfs is unavailable in WSL"
-          }
-
-          wsl.exe `
-            --distribution Ubuntu-26.04 `
-            --exec /usr/bin/env `
-            "PATH=$linuxPath" `
-            e2fsck -V
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "e2fsck is unavailable in WSL"
-          }
-
-          Write-Host ""
-          Write-Host "=== e2fsprogs locations ==="
-
-          foreach ($tool in @(
-            "mke2fs",
-            "debugfs",
-            "e2fsck"
-          )) {
-            wsl.exe `
-              --distribution Ubuntu-26.04 `
-              --exec /usr/bin/env `
-              "PATH=$linuxPath" `
-              /usr/bin/which $tool
-
-            if ($LASTEXITCODE -ne 0) {
-              throw "$tool could not be resolved through the CI Linux PATH"
-            }
-          }
+      - name: Provision Windows driver host
+        id: host
+        timeout-minutes: 70
+        uses: ./.github/actions/windows-driver-host
 
       # The bundle build covers only artifact properties; the kernel crate's source gates
       # run here because this is the only job with the WDK. Portable and interoperability
@@ -699,96 +149,6 @@ jobs:
           cargo xtask verify-driver
           if ($LASTEXITCODE -ne 0) { throw "Driver development gates failed with exit code $LASTEXITCODE" }
 
-      #
-      # cargo-wdk automatically generates WDRLocalTestCert
-      # for test signing.
-      #
-      # --verify-signature intentionally requires the signing
-      # certificate to already be trusted, so first perform a
-      # normal signed build to generate/reuse the certificate,
-      # then trust that certificate only inside this disposable
-      # GitHub-hosted VM.
-      #
-      - name: Bootstrap cargo-wdk test certificate
-        timeout-minutes: 10
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          Push-Location crates/ext4-driver
-
-          try {
-            cargo wdk build `
-              --profile release `
-              --locked
-
-            if ($LASTEXITCODE -ne 0) {
-              throw "Initial cargo-wdk build failed with exit code $LASTEXITCODE"
-            }
-          }
-          finally {
-            Pop-Location
-          }
-
-          Write-Host ""
-          Write-Host "Searching for WDRLocalTestCert.cer..."
-
-          $certFiles = @(Get-ChildItem `
-            -Path "$env:GITHUB_WORKSPACE\target" `
-            -Filter "WDRLocalTestCert.cer" `
-            -File `
-            -Recurse `
-            -ErrorAction SilentlyContinue)
-
-          if ($certFiles.Count -eq 0) {
-            throw "cargo-wdk did not produce WDRLocalTestCert.cer"
-          }
-
-          $certificates = @($certFiles | ForEach-Object {
-            [PSCustomObject]@{
-              File = $_
-              Certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($_.FullName)
-            }
-          })
-          $thumbprints = @($certificates.Certificate.Thumbprint | Sort-Object -Unique)
-
-          if ($thumbprints.Count -ne 1) {
-            throw "cargo-wdk produced multiple WDRLocalTestCert identities: $($thumbprints -join ', ')"
-          }
-
-          $certificateRecord = $certificates |
-            Sort-Object { $_.File.LastWriteTime } -Descending |
-            Select-Object -First 1
-          $thumbprint = $thumbprints[0]
-
-          Write-Host ""
-          Write-Host "Generated certificate identity: $thumbprint"
-          Write-Host "Selected certificate file: $($certificateRecord.File.FullName)"
-
-          #
-          # Root is required by cargo-wdk --verify-signature;
-          # TrustedPublisher admits the test-signed package install.
-          #
-          # The GitHub-hosted Windows VM is ephemeral and
-          # discarded after the job completes.
-          #
-          foreach ($store in @("Root", "TrustedPublisher")) {
-            Import-Certificate `
-              -FilePath $certificateRecord.File.FullName `
-              -CertStoreLocation "Cert:\LocalMachine\$store" |
-              Out-Null
-
-            $trusted = Get-Item `
-              -LiteralPath "Cert:\LocalMachine\$store\$thumbprint" `
-              -ErrorAction Stop
-
-            if ($trusted.Thumbprint -ne $thumbprint) {
-              throw "LocalMachine\$store certificate identity mismatch"
-            }
-
-            Write-Host "Trusted LocalMachine\$store thumbprint: $($trusted.Thumbprint)"
-          }
-
       - name: Check driver environment
         timeout-minutes: 3
         shell: pwsh
@@ -798,7 +158,6 @@ jobs:
           switch ($env:EXT4WIN_DRIVER_SCENARIO) {
             "load" { cargo xtask check-hosted-driver-host }
             "live" { cargo xtask check-live-driver-host }
-            "mount-benchmark" { cargo xtask check-live-driver-host }
             default { throw "Unsupported driver scenario: $env:EXT4WIN_DRIVER_SCENARIO" }
           }
 
@@ -807,7 +166,6 @@ jobs:
           }
 
       - name: Prepare stopped driver session
-        if: env.EXT4WIN_DRIVER_SCENARIO != 'mount-benchmark'
         timeout-minutes: 45
         shell: pwsh
         run: |
@@ -824,7 +182,6 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Upload evidence before kernel activation
-        if: env.EXT4WIN_DRIVER_SCENARIO != 'mount-benchmark'
         id: preactivation
         timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -854,30 +211,6 @@ jobs:
           ./.github/scripts/invoke-cargo-with-log.ps1 -LogPath target/live-vhdx-ci.log -CargoArguments @('xtask', 'verify-live-vhdx', $env:EXT4WIN_DRIVER_SESSION)
           exit $LASTEXITCODE
 
-      - name: Measure mount latency
-        if: env.EXT4WIN_DRIVER_SCENARIO == 'mount-benchmark'
-        timeout-minutes: 250
-        env:
-          MOUNT_BENCHMARK_BASELINE: ${{ inputs.mount_benchmark_baseline }}
-        shell: pwsh
-        run: ./.github/scripts/benchmark-mount.ps1 -Baseline $env:MOUNT_BENCHMARK_BASELINE
-
-      - name: Reconcile interrupted mount benchmark sessions
-        if: always() && env.EXT4WIN_DRIVER_SCENARIO == 'mount-benchmark'
-        timeout-minutes: 15
-        shell: pwsh
-        run: ./.github/scripts/benchmark-mount.ps1 -Cleanup
-
-      - name: Upload mount benchmark evidence
-        if: always() && env.EXT4WIN_DRIVER_SCENARIO == 'mount-benchmark'
-        timeout-minutes: 5
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ext4-win-live-mount-benchmark
-          path: target/mount-benchmark-evidence/**
-          if-no-files-found: warn
-          retention-days: 14
-
       - name: Reconcile interrupted live sessions
         if: always() && env.EXT4WIN_DRIVER_SCENARIO == 'live' && env.EXT4WIN_DRIVER_SESSION != ''
         timeout-minutes: 10
@@ -903,7 +236,7 @@ jobs:
           }
 
       - name: Upload driver execution evidence
-        if: always() && env.EXT4WIN_DRIVER_SCENARIO != 'mount-benchmark'
+        if: always()
         timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -921,7 +254,7 @@ jobs:
           retention-days: 14
 
   verification:
-    name: ${{ inputs.driver_scenario == 'load' && 'Initialization verification' || inputs.driver_scenario == 'mount-benchmark' && 'Mount benchmark verification' || 'Required verification' }}
+    name: ${{ inputs.driver_scenario == 'load' && 'Initialization verification' || 'Required verification' }}
     runs-on: ubuntu-latest
     needs: [portable, ext4-interop, fuzz-replay, production-driver]
     if: always()
@@ -944,14 +277,14 @@ jobs:
           exit 1
 
       - name: Retrieve the bundle from the driver job
-        if: success() && github.ref == 'refs/heads/main' && (inputs.driver_scenario == 'live' || inputs.driver_scenario == '')
+        if: success() && github.ref == 'refs/heads/main' && inputs.driver_scenario != 'load'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.production-driver.outputs.preactivation-artifact-id }}
           path: evidence
 
       - name: Upload verified production bundle
-        if: success() && github.ref == 'refs/heads/main' && (inputs.driver_scenario == 'live' || inputs.driver_scenario == '')
+        if: success() && github.ref == 'refs/heads/main' && inputs.driver_scenario != 'load'
         timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

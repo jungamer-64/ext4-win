@@ -1,0 +1,62 @@
+name: benchmark
+
+# Measurements are dispatched explicitly and never gate verification: their outcome is evidence
+# for comparison, not a pass/fail contract of the selected revision.
+on:
+  workflow_dispatch:
+    inputs:
+      mount_baseline:
+        description: Full SHA of a mount benchmark baseline, or blank to measure only the selected revision
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  mount:
+    name: mount latency (WDK 28000)
+    runs-on: windows-2025-vs2026
+    # Bound every step so a measurement timeout leaves time for session recovery and upload.
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Provision Windows driver host
+        timeout-minutes: 70
+        uses: ./.github/actions/windows-driver-host
+
+      - name: Check live driver environment
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          cargo xtask check-live-driver-host
+          if ($LASTEXITCODE -ne 0) { throw "Live driver preflight failed with exit code $LASTEXITCODE" }
+
+      - name: Measure mount latency
+        timeout-minutes: 250
+        env:
+          MOUNT_BENCHMARK_BASELINE: ${{ inputs.mount_baseline }}
+        shell: pwsh
+        run: ./.github/scripts/benchmark-mount.ps1 -Baseline $env:MOUNT_BENCHMARK_BASELINE
+
+      - name: Reconcile interrupted mount benchmark sessions
+        if: always()
+        timeout-minutes: 15
+        shell: pwsh
+        run: ./.github/scripts/benchmark-mount.ps1 -Cleanup
+
+      - name: Upload mount benchmark evidence
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ext4-win-live-mount-benchmark
+          path: target/mount-benchmark-evidence/**
+          if-no-files-found: warn
+          retention-days: 14
