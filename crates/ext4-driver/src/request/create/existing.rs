@@ -883,6 +883,22 @@ fn validate_existing_node_options(
     Ok(())
 }
 
+/// Selects the open failure for an existing FIFO, socket or device leaf.
+///
+/// The occupied name makes a create-only disposition collide before the directory requirement is
+/// considered. Every other disposition needs a Windows file representation that the leaf lacks;
+/// a directory-only open reports that the leaf is not a directory.
+pub(super) const fn special_file_open_error(
+    disposition: CreateDisposition,
+    requirement: CreateTargetRequirement,
+) -> DriverError {
+    match (disposition, requirement) {
+        (CreateDisposition::Create, _) => DriverError::ObjectNameCollision,
+        (_, CreateTargetRequirement::Directory) => DriverError::NotADirectory,
+        _ => DriverError::ObjectTypeMismatch,
+    }
+}
+
 /// Admits an open of the selected parent and reports whether its leaf exists.
 /// # Errors
 /// Returns create-option, parent authorization, share admission, or native gate failures.
@@ -951,6 +967,42 @@ pub(super) fn open_target_directory(
 )]
 mod tests {
     use super::*;
+
+    /// A special leaf occupies its name for every disposition, and no disposition opens it.
+    #[test]
+    fn special_file_leaf_collides_before_any_type_requirement() {
+        for requirement in [
+            CreateTargetRequirement::Any,
+            CreateTargetRequirement::Directory,
+            CreateTargetRequirement::NonDirectory,
+        ] {
+            assert_eq!(
+                special_file_open_error(CreateDisposition::Create, requirement),
+                DriverError::ObjectNameCollision
+            );
+        }
+        for disposition in [
+            CreateDisposition::Open,
+            CreateDisposition::OpenIf,
+            CreateDisposition::Overwrite,
+            CreateDisposition::OverwriteIf,
+            CreateDisposition::Supersede,
+        ] {
+            assert_eq!(
+                special_file_open_error(disposition, CreateTargetRequirement::Directory),
+                DriverError::NotADirectory
+            );
+            for requirement in [
+                CreateTargetRequirement::Any,
+                CreateTargetRequirement::NonDirectory,
+            ] {
+                assert_eq!(
+                    special_file_open_error(disposition, requirement),
+                    DriverError::ObjectTypeMismatch
+                );
+            }
+        }
+    }
 
     #[test]
     fn share_admission_failure_retains_only_observed_break_progress() {

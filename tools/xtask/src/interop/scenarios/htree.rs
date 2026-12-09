@@ -652,6 +652,7 @@ fn verify_large_directory_depth_two(
                     return Err(ext4_core::Error::WrongInodeKind);
                 }
             },
+            ext4_core::ChildLookup::Special(_) => return Err(ext4_core::Error::WrongInodeKind),
             ext4_core::ChildLookup::NotFound => {
                 return Err(ext4_core::Error::DirectoryEntryNotFound);
             }
@@ -684,6 +685,7 @@ fn verify_large_directory_depth_two(
                     return Err(ext4_core::Error::WrongInodeKind);
                 }
             },
+            ext4_core::ChildLookup::Special(_) => return Err(ext4_core::Error::WrongInodeKind),
             ext4_core::ChildLookup::NotFound => {
                 return Err(ext4_core::Error::DirectoryEntryNotFound);
             }
@@ -991,8 +993,16 @@ fn verify_locked_directory_enumeration(
             let found = drive_internal_core_read(&image, |pass| {
                 pass.lookup_child(directory, entry.name())
             })?;
-            if !matches!(found, ext4_core::ChildLookup::Found(child) if ext4_core::DirectoryEntryTarget::Node(*child.node()) == entry.target())
-            {
+            let target = match found {
+                ext4_core::ChildLookup::Found(child) => {
+                    Some(ext4_core::DirectoryEntryTarget::Node(*child.node()))
+                }
+                ext4_core::ChildLookup::Special(special) => {
+                    Some(ext4_core::DirectoryEntryTarget::Special(special))
+                }
+                ext4_core::ChildLookup::NotFound => None,
+            };
+            if target != Some(entry.target()) {
                 return Err(
                     io::Error::other("locked name reverse lookup changed its inode").into(),
                 );

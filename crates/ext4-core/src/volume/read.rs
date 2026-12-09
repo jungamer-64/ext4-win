@@ -1115,6 +1115,9 @@ impl EpochReadView<'_, '_> {
 
     /// Looks up an exact ext4 child name under a directory.
     ///
+    /// A FIFO, socket or device child carries no fscrypt policy of its own, so an encrypted
+    /// parent's policy constrains only regular, directory and symlink children.
+    ///
     /// # Errors
     /// Returns an error for unreadable directory entries or an incompatible child encryption policy.
     pub(super) fn lookup_child(
@@ -1137,7 +1140,12 @@ impl EpochReadView<'_, '_> {
         let exact_entry = self.find_raw_directory_entry(parent.inode(), query.query(), crypto)?;
         if let Some(raw) = exact_entry {
             self.superblock.require_namespace_inode(raw.inode())?;
-            let record = self.read_live_inode_record(raw.inode())?;
+            let record = self.read_raw_inode_record(raw.inode())?;
+            if let Some(special) = SpecialInode::parse(raw.inode(), &record.bytes, record.encoding)?
+            {
+                return Ok(ChildLookup::Special(special));
+            }
+            let record = record.into_live()?;
             let inode = record.parse()?;
             if let Some(context) = context
                 && (!inode.protection().is_encrypted()

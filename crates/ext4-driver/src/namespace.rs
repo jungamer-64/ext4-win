@@ -20,7 +20,7 @@ pub(crate) fn lookup_child(
     lookup: WindowsNameLookup<'_>,
 ) -> DriverResult<ChildLookup> {
     let exact = read.lookup_child(parent, &lookup.name().to_ext4()?)?;
-    if matches!(exact, ChildLookup::Found(_)) || matches!(lookup, WindowsNameLookup::Exact(_)) {
+    if !matches!(exact, ChildLookup::NotFound) || matches!(lookup, WindowsNameLookup::Exact(_)) {
         return Ok(exact);
     }
     if crate::metadata::DirectoryNameComparison::load(read, parent)?.select(NameCase::Insensitive)
@@ -217,7 +217,9 @@ fn directory_parent_id(
             ext4_core::NodeId::Directory(parent) if parent != directory => Ok(parent),
             _ => Err(ext4_core::Error::InvalidDirectoryEntry.into()),
         },
-        ChildLookup::NotFound => Err(ext4_core::Error::InvalidDirectoryEntry.into()),
+        ChildLookup::Special(_) | ChildLookup::NotFound => {
+            Err(ext4_core::Error::InvalidDirectoryEntry.into())
+        }
     }
 }
 

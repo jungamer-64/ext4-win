@@ -624,6 +624,8 @@ impl HardLinks {
 pub enum ChildLookup {
     /// The child name was found and its inode kind was validated.
     Found(DirectoryChild),
+    /// The child name binds a FIFO, socket or device inode, which has no node identity.
+    Special(SpecialInode),
     /// No child matched the requested name.
     NotFound,
 }

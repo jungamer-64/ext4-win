@@ -322,7 +322,9 @@ pub(crate) fn stage_cleanup_deletion(
         let parent = mutation.load_directory(target.parent())?;
         match mutation.lookup_child(parent.id(), target.name())? {
             ChildLookup::Found(child) if *child.node() == plan.node => {}
-            ChildLookup::Found(_) | ChildLookup::NotFound => return Err(DriverError::CannotDelete),
+            ChildLookup::Found(_) | ChildLookup::Special(_) | ChildLookup::NotFound => {
+                return Err(DriverError::CannotDelete);
+            }
         }
         let metadata = crate::metadata::staged_node_metadata(mutation, plan.node)?;
         if (matches!(plan.node, NodeId::Directory(_))

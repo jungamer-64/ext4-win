@@ -135,10 +135,15 @@ fn directory_enumeration_preserves_special_inodes_and_following_entries() -> Res
     }
     assert_eq!(listed, SPECIAL.map(|(_, _, _, kind)| kind));
     assert!(trailing_seen);
-    assert_eq!(
-        fixture.read(|pass| pass.lookup_child(root, &Ext4Name::new(b"pipe")?)),
-        Err(Error::WrongInodeKind)
-    );
+    for ((name, _, _, kind), file) in SPECIAL.iter().zip(&nodes) {
+        let ChildLookup::Special(inode) =
+            fixture.read(|pass| pass.lookup_child(root, &Ext4Name::new(name)?))?
+        else {
+            return Err(Error::InvalidDirectoryEntry);
+        };
+        assert_eq!(inode.kind(), *kind);
+        assert_eq!(inode.inode(), NodeId::File(*file).inode());
+    }
     assert_eq!(
         fixture
             .read(|pass| pass.read_hard_links(HardLinkNodeId::File(trailing)))?

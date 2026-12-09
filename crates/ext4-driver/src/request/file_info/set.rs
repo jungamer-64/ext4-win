@@ -1382,7 +1382,9 @@ pub(crate) fn validate_pending_deletion(
     let parent = read.load_directory(target.parent())?;
     match read.lookup_child(parent.id(), target.name())? {
         ChildLookup::Found(child) if *child.node() == node => {}
-        ChildLookup::Found(_) | ChildLookup::NotFound => return Err(DriverError::CannotDelete),
+        ChildLookup::Found(_) | ChildLookup::Special(_) | ChildLookup::NotFound => {
+            return Err(DriverError::CannotDelete);
+        }
     }
     let metadata = metadata_from_node(read, node)?;
     readonly.validate_attributes(metadata.file_attributes)?;
@@ -1793,25 +1795,32 @@ fn prepare_hard_link_destination(
         parent.id(),
         NameCase::Insensitive.lookup(target_windows_name),
     )?;
-    let ChildLookup::Found(target) = target else {
-        return Ok((
-            PreparedNamespaceDestination::Vacant,
-            HardLinkDirectoryChanges {
-                first: DirectoryChange::new(
-                    read,
-                    mapping,
-                    target_parent,
-                    target_name,
-                    source_node,
-                    DirectoryChangeAction::Added,
-                )?,
-                second: None,
-            },
-        ));
+    let target = match target {
+        ChildLookup::NotFound => {
+            return Ok((
+                PreparedNamespaceDestination::Vacant,
+                HardLinkDirectoryChanges {
+                    first: DirectoryChange::new(
+                        read,
+                        mapping,
+                        target_parent,
+                        target_name,
+                        source_node,
+                        DirectoryChangeAction::Added,
+                    )?,
+                    second: None,
+                },
+            ));
+        }
+        ChildLookup::Found(_) | ChildLookup::Special(_)
+            if target_collision == HardLinkTargetCollision::Reject =>
+        {
+            return Err(DriverError::ObjectNameCollision);
+        }
+        // A FIFO, socket or device link cannot be removed, like a directory link.
+        ChildLookup::Special(_) => return Err(DriverError::CannotDelete),
+        ChildLookup::Found(target) => target,
     };
-    if target_collision == HardLinkTargetCollision::Reject {
-        return Err(DriverError::ObjectNameCollision);
-    }
     let target_node = *target.node();
     if matches!(target_node, NodeId::Directory(_)) {
         return Err(DriverError::CannotDelete);
@@ -1932,7 +1941,9 @@ fn validate_rename_source(
     let parent = read.load_directory(parent)?;
     match read.lookup_child(parent.id(), name)? {
         ChildLookup::Found(child) if *child.node() == node => Ok(()),
-        ChildLookup::Found(_) | ChildLookup::NotFound => Err(DriverError::ObjectNameNotFound),
+        ChildLookup::Found(_) | ChildLookup::Special(_) | ChildLookup::NotFound => {
+            Err(DriverError::ObjectNameNotFound)
+        }
     }
 }
 
@@ -2147,6 +2158,11 @@ impl PreparedRenameMutation {
                     )
                 }
             }
+            ChildLookup::Special(_) if target_collision == RenameTargetPolicy::Reject => {
+                return Err(DriverError::ObjectNameCollision);
+            }
+            // A FIFO, socket or device link cannot be removed, like a directory target.
+            ChildLookup::Special(_) => return Err(DriverError::AccessDenied),
             ChildLookup::Found(child) => {
                 if target_collision == RenameTargetPolicy::Reject {
                     return Err(DriverError::ObjectNameCollision);
@@ -3091,7 +3107,9 @@ fn resolve_namespace_target(
                 }
                 parent_id = directory_id;
             }
-            ChildLookup::NotFound => return Err(DriverError::ObjectPathNotFound),
+            ChildLookup::Special(_) | ChildLookup::NotFound => {
+                return Err(DriverError::ObjectPathNotFound);
+            }
         };
     }
     Ok((parent_id, target.target_name().to_ext4()?))

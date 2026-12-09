@@ -111,6 +111,9 @@ pub(super) enum CreateTargetLookup {
         /// Requested spelling projected to the ext4 namespace.
         name: Ext4Name,
     },
+    /// Existing FIFO, socket or device leaf. It occupies its name but has no Windows file
+    /// representation that a handle could open.
+    SpecialFile,
     /// The containing directory selected by `SL_OPEN_TARGET_DIRECTORY`.
     ParentDirectory(ResolvedParentDirectory),
     /// Lookup stopped at a symlink that Windows must process.
@@ -527,7 +530,24 @@ fn resolve_path<R: CommittedReadPass>(
                     name: component.name().to_ext4()?,
                 });
             }
-            Ok(ChildLookup::NotFound) => return Err(DriverError::ObjectPathNotFound),
+            Ok(ChildLookup::Special(_))
+                if position == PathComponentPosition::Final
+                    && matches!(target_selection, CreateTargetSelection::ParentDirectory) =>
+            {
+                return Ok(CreateTargetLookup::ParentDirectory(
+                    ResolvedParentDirectory {
+                        directory: parent_id,
+                        location: parent_location,
+                        leaf: TargetDirectoryLeaf::Existing,
+                    },
+                ));
+            }
+            Ok(ChildLookup::Special(_)) if position == PathComponentPosition::Final => {
+                return Ok(CreateTargetLookup::SpecialFile);
+            }
+            Ok(ChildLookup::NotFound | ChildLookup::Special(_)) => {
+                return Err(DriverError::ObjectPathNotFound);
+            }
             Err(error) => return Err(error),
         };
         let child_node = *child.node();

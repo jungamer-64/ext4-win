@@ -704,6 +704,7 @@ fn verify_payload_allocation(
         )?;
         let node = match child {
             ext4_core::ChildLookup::Found(child) => *child.node(),
+            ext4_core::ChildLookup::Special(_) => return Err(ext4_core::Error::WrongInodeKind),
             ext4_core::ChildLookup::NotFound => {
                 return Err(ext4_core::Error::InvalidDirectoryEntry);
             }
@@ -783,6 +784,7 @@ pub(super) fn mutation_root_file(
                 return Err(ext4_core::Error::WrongInodeKind);
             }
         },
+        ext4_core::ChildLookup::Special(_) => return Err(ext4_core::Error::WrongInodeKind),
         ext4_core::ChildLookup::NotFound => return Err(ext4_core::Error::InvalidDirectoryEntry),
     };
     Ok((pass.directory(root.id())?, file_id))

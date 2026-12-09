@@ -483,6 +483,10 @@ fn open_or_create(
             pending_existing,
             checked_oplock,
         ),
+        CreateTargetLookup::SpecialFile => Err(existing::special_file_open_error(
+            parameters.disposition(),
+            parameters.target_requirement(),
+        )),
         CreateTargetLookup::Missing { parent, name } => {
             let creation =
                 child::AuthorizedChildCreation::authorize(owner, parent, name, mutation)?;

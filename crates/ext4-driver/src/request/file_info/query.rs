@@ -989,7 +989,7 @@ fn volume_relative_name(
                 crate::namespace::WindowsNameLookup::Exact(&visible_name),
             )? {
                 ChildLookup::Found(child) if *child.node() == node => child,
-                ChildLookup::Found(_) | ChildLookup::NotFound => {
+                ChildLookup::Found(_) | ChildLookup::Special(_) | ChildLookup::NotFound => {
                     return node_relative_name(read, node);
                 }
             };
