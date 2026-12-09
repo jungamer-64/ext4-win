@@ -750,7 +750,11 @@ pub(super) fn open_existing_node(
     let mut request = owner.authorize_existing(node, mutation)?;
     let parameters = request.parameters();
     let disposition = parameters.disposition();
-    validate_existing_node_options(node, parameters.target_requirement())?;
+    validate_existing_leaf_options(
+        ExistingLeafKind::of(node),
+        parameters.target_requirement(),
+        disposition,
+    )?;
     let intent = match disposition {
         CreateDisposition::Create => return Err(DriverError::ObjectNameCollision),
         CreateDisposition::Open | CreateDisposition::OpenIf => {
@@ -862,40 +866,67 @@ fn destructive_directory_error(directory: DirectoryNodeId) -> DriverError {
     }
 }
 
-/// Validates file-vs-directory options for an existing node.
+/// Directory shape of an existing leaf, as file-vs-directory create options observe it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExistingLeafKind {
+    /// The leaf is a directory.
+    Directory,
+    /// The leaf is a regular file, symlink, FIFO, socket or device.
+    NonDirectory,
+}
+
+impl ExistingLeafKind {
+    /// Classifies an existing node.
+    const fn of(node: NodeId) -> Self {
+        match node {
+            NodeId::Directory(_) => Self::Directory,
+            NodeId::File(_) | NodeId::Symlink(_) => Self::NonDirectory,
+        }
+    }
+}
+
+/// Validates file-vs-directory options for an existing leaf.
+///
+/// A directory-only create of an existing non-directory reports the occupied name, while a
+/// non-directory-only open of a directory reports the directory whatever the disposition.
 /// # Errors
 ///
-/// Returns an error when directory-only or non-directory-only create options contradict `node`.
-fn validate_existing_node_options(
-    node: NodeId,
+/// Returns an error when directory-only or non-directory-only create options contradict `leaf`.
+fn validate_existing_leaf_options(
+    leaf: ExistingLeafKind,
     requirement: CreateTargetRequirement,
+    disposition: CreateDisposition,
 ) -> DriverResult<()> {
-    match requirement {
-        CreateTargetRequirement::Any => {}
-        CreateTargetRequirement::Directory if !matches!(node, NodeId::Directory(_)) => {
-            return Err(DriverError::NotADirectory);
+    match (requirement, leaf) {
+        (CreateTargetRequirement::Directory, ExistingLeafKind::NonDirectory) => {
+            Err(if disposition == CreateDisposition::Create {
+                DriverError::ObjectNameCollision
+            } else {
+                DriverError::NotADirectory
+            })
         }
-        CreateTargetRequirement::NonDirectory if matches!(node, NodeId::Directory(_)) => {
-            return Err(DriverError::FileIsDirectory);
+        (CreateTargetRequirement::NonDirectory, ExistingLeafKind::Directory) => {
+            Err(DriverError::FileIsDirectory)
         }
-        CreateTargetRequirement::Directory | CreateTargetRequirement::NonDirectory => {}
+        (CreateTargetRequirement::Any, _)
+        | (CreateTargetRequirement::Directory, ExistingLeafKind::Directory)
+        | (CreateTargetRequirement::NonDirectory, ExistingLeafKind::NonDirectory) => Ok(()),
     }
-    Ok(())
 }
 
 /// Selects the open failure for an existing FIFO, socket or device leaf.
 ///
-/// The occupied name makes a create-only disposition collide before the directory requirement is
-/// considered. Every other disposition needs a Windows file representation that the leaf lacks;
-/// a directory-only open reports that the leaf is not a directory.
-pub(super) const fn special_file_open_error(
+/// The leaf is a non-directory whose name is occupied, so file-vs-directory options and a
+/// create-only disposition fail as for any existing file. Every other request needs a Windows file
+/// representation that the leaf lacks.
+pub(super) fn special_file_open_error(
     disposition: CreateDisposition,
     requirement: CreateTargetRequirement,
 ) -> DriverError {
-    match (disposition, requirement) {
-        (CreateDisposition::Create, _) => DriverError::ObjectNameCollision,
-        (_, CreateTargetRequirement::Directory) => DriverError::NotADirectory,
-        _ => DriverError::ObjectTypeMismatch,
+    match validate_existing_leaf_options(ExistingLeafKind::NonDirectory, requirement, disposition) {
+        Err(error) => error,
+        Ok(()) if disposition == CreateDisposition::Create => DriverError::ObjectNameCollision,
+        Ok(()) => DriverError::ObjectTypeMismatch,
     }
 }
 
@@ -925,7 +956,11 @@ pub(super) fn open_target_directory(
         return Err(DriverError::CannotDelete);
     }
     let node = NodeId::Directory(directory);
-    validate_existing_node_options(node, requirement)?;
+    validate_existing_leaf_options(
+        ExistingLeafKind::Directory,
+        requirement,
+        parameters.disposition(),
+    )?;
     let mut request = owner.authorize_target_directory(directory, requirement, mutation)?;
     if let Some(plan) = existing_oplock_plan(&mut request, node, operations, checked_oplock)? {
         return Ok(CreateResolution::CheckOplock(plan));
@@ -1084,15 +1119,52 @@ mod tests {
 
     #[test]
     fn destructive_create_rejects_root_and_non_directory_targets_with_exact_status() {
-        let directory = NodeId::Directory(DirectoryNodeId::ROOT);
+        let directory = ExistingLeafKind::of(NodeId::Directory(DirectoryNodeId::ROOT));
         assert_eq!(
             destructive_directory_error(DirectoryNodeId::ROOT),
             DriverError::AccessDenied
         );
+        for disposition in [CreateDisposition::Open, CreateDisposition::Create] {
+            assert_eq!(
+                validate_existing_leaf_options(
+                    directory,
+                    CreateTargetRequirement::NonDirectory,
+                    disposition
+                ),
+                Err(DriverError::FileIsDirectory)
+            );
+        }
+    }
+
+    /// A directory-only create names an occupied link; any other directory-only open of a
+    /// non-directory reports the type mismatch.
+    #[test]
+    fn directory_only_create_of_existing_file_collides() {
+        let file = ExistingLeafKind::NonDirectory;
         assert_eq!(
-            validate_existing_node_options(directory, CreateTargetRequirement::NonDirectory),
-            Err(DriverError::FileIsDirectory)
+            validate_existing_leaf_options(
+                file,
+                CreateTargetRequirement::Directory,
+                CreateDisposition::Create
+            ),
+            Err(DriverError::ObjectNameCollision)
         );
+        for disposition in [
+            CreateDisposition::Open,
+            CreateDisposition::OpenIf,
+            CreateDisposition::Overwrite,
+            CreateDisposition::OverwriteIf,
+            CreateDisposition::Supersede,
+        ] {
+            assert_eq!(
+                validate_existing_leaf_options(
+                    file,
+                    CreateTargetRequirement::Directory,
+                    disposition
+                ),
+                Err(DriverError::NotADirectory)
+            );
+        }
     }
 
     #[test]
