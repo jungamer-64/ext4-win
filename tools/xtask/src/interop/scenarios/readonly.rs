@@ -331,7 +331,7 @@ fn verify_quota_observation(linux: LinuxEnvironment, root: &Path) -> TaskResult<
             "-O",
             "quota,project",
             "-E",
-            "quotatype=usrquota:grpquota:prjquota",
+            "quotatype=usrquota:grpquota:prjquota,root_owner=65536:0",
             &path,
         ]);
         run_checked(format, "RO quota fixture format")?;
@@ -348,14 +348,28 @@ fn verify_quota_observation(linux: LinuxEnvironment, root: &Path) -> TaskResult<
             },
             DeviceWriteAccess::ReadOnly,
         )?;
-        let (records, _) = drive_core_read_observed(&mut storage, *completed, |pass| {
-            let [(_, user), (_, group), (_, project)] = subjects;
-            Ok([
-                pass.quota_record(user)?,
-                pass.quota_record(group)?,
-                pass.quota_record(project)?,
-            ])
-        })?;
+        let ((records, first, sparse, exhausted), _) =
+            drive_core_read_observed(&mut storage, *completed, |pass| {
+                let [(_, user), (_, group), (_, project)] = subjects;
+                Ok((
+                    [
+                        pass.quota_record(user)?,
+                        pass.quota_record(group)?,
+                        pass.quota_record(project)?,
+                    ],
+                    pass.next_user_quota(Ext4Uid::from_u32(0))?,
+                    pass.next_user_quota(Ext4Uid::from_u32(1))?,
+                    pass.next_user_quota(Ext4Uid::from_u32(65_537))?,
+                ))
+            })?;
+        if first.map(|(uid, _)| uid.as_u32()) != Some(0)
+            || sparse.map(|(uid, _)| uid.as_u32()) != Some(65_536)
+            || exhausted.is_some()
+        {
+            return Err(
+                io::Error::other("user quota enumeration lost a sparse UID or its end").into(),
+            );
+        }
         for ((name, _subject), record) in subjects.into_iter().zip(records) {
             let record =
                 record.ok_or_else(|| io::Error::other(format!("missing {name} quota record")))?;

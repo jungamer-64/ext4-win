@@ -228,14 +228,30 @@ impl QuotaHeader {
     /// # Errors
     /// Returns an error if any child link is out of range or the page has the wrong width.
     pub(crate) fn route(self, page: &[u8], key_byte: u8) -> Result<Option<QuotaPage>> {
+        self.validate_routes(page)?;
+        self.child(page, key_byte)
+    }
+
+    /// Checks the entire page before it can drive a sparse search.
+    ///
+    /// # Errors
+    /// Rejects incomplete pages and invalid child references.
+    pub(crate) fn validate_routes(self, page: &[u8]) -> Result<()> {
         if page.len() != QUOTA_PAGE_BYTES {
             return Err(Error::InvalidQuota);
         }
         for offset in (0..QUOTA_PAGE_BYTES).step_by(size_of::<u32>()) {
             self.page_reference(le_u32(page, DiskOffset::new(offset))?)?;
         }
-        let offset = DiskOffset::new(usize::from(key_byte) << 2);
-        self.page_reference(le_u32(page, offset)?)
+        Ok(())
+    }
+
+    /// Selects the link named by one byte of an identity.
+    ///
+    /// # Errors
+    /// Rejects a truncated or invalid link at that digit.
+    pub(crate) fn child(self, page: &[u8], digit: u8) -> Result<Option<QuotaPage>> {
+        self.page_reference(le_u32(page, DiskOffset::new(usize::from(digit) << 2))?)
     }
 
     /// Finds the unique record corresponding to a terminal radix link.

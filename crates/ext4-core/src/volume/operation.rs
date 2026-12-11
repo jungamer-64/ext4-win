@@ -193,6 +193,26 @@ impl EpochReadPass<'_, '_, '_> {
         self.view.quota_grace(kind)
     }
 
+    /// Finds the first on-disk user quota at or above an inclusive UID.
+    ///
+    /// # Errors
+    /// Skipped recovery or a corrupt route prevents observation of current accounting.
+    pub fn next_user_quota(
+        &mut self,
+        minimum: crate::Ext4Uid,
+    ) -> Result<Option<(crate::Ext4Uid, crate::QuotaRecord)>> {
+        if self
+            .view
+            .superblock
+            .quota_inode(crate::QuotaKind::User)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        self.quota_visibility.require_current()?;
+        self.view.next_user_quota(minimum)
+    }
+
     /// Reads allocation bits from one committed view, including filesystem metadata. Bit zero
     /// names `start`, relative to [`super::VolumeGeometry::allocation_start`]. Padding is zero. Only a
     /// successful result makes the scratch output usable; suspension/failure may overwrite it.

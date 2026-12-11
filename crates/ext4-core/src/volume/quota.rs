@@ -111,6 +111,58 @@ impl QuotaStream {
         read_page(view, &mut self.mapping, page, &mut self.page)?;
         self.header.record(&self.page, key).map(Some)
     }
+
+    /// Finds a radix key at or after the inclusive lower bound without probing empty IDs.
+    ///
+    /// # Errors
+    /// A cycle or a terminal link without its record makes the search result invalid.
+    fn next(
+        &mut self,
+        view: &mut EpochReadView<'_, '_>,
+        page: QuotaPage,
+        minimum: &[u8],
+        prefix: u32,
+        mut ancestors: [Option<QuotaPage>; 4],
+    ) -> Result<Option<(u32, QuotaRecord)>> {
+        if ancestors.contains(&Some(page)) {
+            return Err(Error::InvalidQuota);
+        }
+        let Some((&first, suffix)) = minimum.split_first() else {
+            read_page(view, &mut self.mapping, page, &mut self.page)?;
+            return self
+                .header
+                .record(&self.page, prefix)
+                .map(|record| Some((prefix, record)));
+        };
+        let slot = ancestors
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(Error::InvalidQuota)?;
+        *slot = Some(page);
+        let mut routes = memory::repeated_vec(0, QUOTA_PAGE_BYTES)?;
+        read_page(view, &mut self.mapping, page, &mut routes)?;
+        self.header.validate_routes(&routes)?;
+        for digit in first..=u8::MAX {
+            let Some(child) = self.header.child(&routes, digit)? else {
+                continue;
+            };
+            let minimum = if digit == first {
+                suffix
+            } else {
+                [0; 4].get(..suffix.len()).ok_or(Error::InvalidQuota)?
+            };
+            if let Some(record) = self.next(
+                view,
+                child,
+                minimum,
+                (prefix << 8) | u32::from(digit),
+                ancestors,
+            )? {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Reads quota payload through the metadata channel so committed and recovery overlays apply.
@@ -185,5 +237,27 @@ impl EpochReadView<'_, '_> {
             .quota_inode(kind)
             .map(|id| QuotaStream::open(self, id, kind).map(|stream| stream.header.grace))
             .transpose()
+    }
+
+    /// Finds the first stored user quota at or above an inclusive UID.
+    ///
+    /// # Errors
+    /// Propagates invalid metadata, storage failure and suspension while walking the radix tree.
+    pub(super) fn next_user_quota(
+        &mut self,
+        minimum: crate::Ext4Uid,
+    ) -> Result<Option<(crate::Ext4Uid, QuotaRecord)>> {
+        let Some(id) = self.superblock.quota_inode(QuotaKind::User) else {
+            return Ok(None);
+        };
+        QuotaStream::open(self, id, QuotaKind::User)?
+            .next(
+                self,
+                QuotaPage::ROOT,
+                &minimum.as_u32().to_be_bytes(),
+                0,
+                [None; 4],
+            )
+            .map(|record| record.map(|(uid, usage)| (crate::Ext4Uid::from_u32(uid), usage)))
     }
 }
