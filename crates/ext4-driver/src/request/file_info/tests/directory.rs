@@ -68,7 +68,7 @@ fn directory_name_selection_preserves_cursor_on_allocation_failure() {
 }
 
 #[test]
-fn directory_capacity_preserves_first_and_subsequent_call_semantics() {
+fn directory_capacity_allows_a_prefix_only_at_the_start_of_the_output() {
     use super::*;
     let result = (|| -> DriverResult<()> {
         let name = WindowsName::from_utf16(&[u16::from(b'x'); 255])?;
@@ -79,31 +79,27 @@ fn directory_capacity_preserves_first_and_subsequent_call_semantics() {
         ] {
             let layout = DirectoryRecordLayout::new(class, &name)?;
             assert_eq!(
-                layout.admit(0, layout.name_offset - 1, true, true),
+                layout.admit(0, layout.name_offset - 1, true),
                 Err(DriverError::BufferTooSmall)
             );
             assert_eq!(
-                layout.admit(0, layout.name_offset, true, true)?,
+                layout.admit(0, layout.name_offset, true)?,
                 Some(DirectoryRecordExtent::Prefix(layout.name_offset))
             );
             assert_eq!(
-                layout.admit(0, layout.unpadded_size - 1, true, true)?,
+                layout.admit(0, layout.unpadded_size - 1, true)?,
                 Some(DirectoryRecordExtent::Prefix(layout.unpadded_size - 1))
             );
             assert_eq!(
-                layout.admit(0, layout.unpadded_size, true, true)?,
+                layout.admit(0, layout.unpadded_size, true)?,
                 Some(DirectoryRecordExtent::Complete)
             );
             assert_eq!(
-                layout.admit(0, layout.unpadded_size - 1, true, false)?,
+                layout.admit(16, 16 + layout.unpadded_size - 1, false)?,
                 None
             );
             assert_eq!(
-                layout.admit(16, 16 + layout.unpadded_size - 1, false, true)?,
-                None
-            );
-            assert_eq!(
-                layout.admit(16, 16 + layout.unpadded_size, false, false)?,
+                layout.admit(16, 16 + layout.unpadded_size, false)?,
                 Some(DirectoryRecordExtent::Complete)
             );
         }

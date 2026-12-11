@@ -211,8 +211,10 @@ the exact ext4 spelling and, unless the request is case-sensitive, then a case-i
 short-name match. A marked directory accepts only the exact spelling. Changing the marker
 requires attribute-write access and an empty directory; directories created through Windows
 inherit it, and Linux neither honors nor inherits it. A casefold directory always reports case
-insensitivity, and the marker and casefold cannot be enabled together. A directory handle's
-search expression keeps the comparison observed by its first query.
+insensitivity, and the marker and casefold cannot be enabled together. Each directory
+search expression retains the comparison used when it was selected. Restart with a
+nonempty expression selects a new search. An independent query starts at the beginning
+with its own search expression and preserves the handle's published search.
 
 ### Declared filesystem features
 

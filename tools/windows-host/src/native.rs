@@ -12,7 +12,8 @@ use std::{
 };
 use windows_sys::{
     Wdk::Storage::FileSystem::{
-        NtQueryDirectoryFile, NtQueryInformationFile, NtQueryVolumeInformationFile,
+        FileNamesInformation, NtQueryDirectoryFile, NtQueryDirectoryFileEx, NtQueryInformationFile,
+        NtQueryVolumeInformationFile,
     },
     Win32::{
         Devices::DeviceAndDriverInstallation::SetupGetInfDriverStoreLocationW,
@@ -2049,6 +2050,19 @@ pub fn pattern_files(pattern: &Path) -> io::Result<Vec<OsString>> {
     )
 }
 
+/// Native directory scans used by the live fixture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectoryQuery {
+    /// Pack all complete entries that fit.
+    Batch,
+    /// Return one entry from the current position.
+    Single,
+    /// Restart the handle scan and return one entry.
+    Restart,
+    /// Return one entry using a request-local expression and position.
+    Independent,
+}
+
 /// Queries the native directory cursor with precisely controlled buffer and pattern semantics.
 /// # Errors
 /// Returns unexpected native status, invalid length, or malformed input.
@@ -2056,8 +2070,7 @@ fn directory_query(
     file: &FileHandle,
     pattern: Option<&str>,
     capacity: usize,
-    single: bool,
-    restart: bool,
+    query: DirectoryQuery,
     expected: u32,
 ) -> io::Result<Vec<u8>> {
     let mut expression = pattern.map(|value| wide(OsStr::new(value))).transpose()?;
@@ -2084,22 +2097,43 @@ fn directory_query(
     let mut io_status = IO_STATUS_BLOCK::default();
     let raw = file.raw()?;
     let capacity = u32::try_from(capacity).map_err(io::Error::other)?;
-    let status = unsafe {
-        // SAFETY: synchronous directory handle, optional Unicode expression and both exclusive
-        // output buffers outlive the call; no callback or overlapped lifetime is established.
-        NtQueryDirectoryFile(
-            raw,
-            ptr::null_mut(),
-            None,
-            ptr::null(),
-            &mut io_status,
-            bytes.as_mut_ptr().cast(),
-            capacity,
-            12,
-            single,
-            pattern_pointer,
-            restart,
-        )
+    let status = match query {
+        DirectoryQuery::Independent => {
+            const SINGLE_WITHOUT_CURSOR_UPDATE: u32 = 0x02 | 0x10;
+            unsafe {
+                // SAFETY: The synchronous handle and its exclusive status and name buffers live
+                // through this call. No completion callback or deferred buffer is registered.
+                NtQueryDirectoryFileEx(
+                    raw,
+                    ptr::null_mut(),
+                    None,
+                    ptr::null(),
+                    &mut io_status,
+                    bytes.as_mut_ptr().cast(),
+                    capacity,
+                    FileNamesInformation,
+                    SINGLE_WITHOUT_CURSOR_UPDATE,
+                    pattern_pointer,
+                )
+            }
+        }
+        DirectoryQuery::Batch | DirectoryQuery::Single | DirectoryQuery::Restart => unsafe {
+            // SAFETY: The synchronous handle, optional counted pattern, and exclusive status and
+            // output buffers are retained across the call, including a partial-name result.
+            NtQueryDirectoryFile(
+                raw,
+                ptr::null_mut(),
+                None,
+                ptr::null(),
+                &mut io_status,
+                bytes.as_mut_ptr().cast(),
+                capacity,
+                FileNamesInformation,
+                query != DirectoryQuery::Batch,
+                pattern_pointer,
+                query == DirectoryQuery::Restart,
+            )
+        },
     };
     if status.cast_unsigned() != expected || io_status.Information > bytes.len() {
         return Err(io::Error::other(format!(
@@ -2149,37 +2183,50 @@ fn directory_name(bytes: &[u8]) -> io::Result<OsString> {
     }
     Ok(OsString::from_wide(&units))
 }
-/// Exercises FILE_NAMES_INFORMATION retry, pattern capture, restart and alignment on a fixture.
+/// Exercises directory search publication, retry, and name record alignment on a fixture.
 /// # Errors
 /// Returns native query, record, cursor semantics or explicit release failures.
 pub fn verify_directory(directory: &Path) -> io::Result<()> {
+    use DirectoryQuery::{Batch, Independent, Restart, Single};
+
     let file = FileHandle::open(directory, 0x0010_0001, FILE_FLAG_BACKUP_SEMANTICS)?;
     let result = (|| {
-        let prefix = directory_query(&file, Some("entry-000000"), 16, true, false, 0x8000_0005)?;
+        single_name(
+            &directory_query(&file, Some("entry-000001"), 256, Independent, 0)?,
+            OsStr::new("entry-000001"),
+        )?;
+        let prefix = directory_query(&file, Some("entry-000000"), 16, Single, 0x8000_0005)?;
         if prefix.len() != 16 || u32::from_le_bytes(field(&prefix, 8)?) != 24 {
             return Err(io::Error::other("initial overflow prefix mismatch"));
         }
         single_name(
-            &directory_query(&file, Some("ignored-later-expression"), 256, true, false, 0)?,
+            &directory_query(&file, Some("ignored-later-expression"), 256, Single, 0)?,
             OsStr::new("entry-000000"),
         )?;
-        directory_query(&file, None, 256, true, false, 0x8000_0006)?;
+        directory_query(&file, None, 256, Single, 0x8000_0006)?;
         single_name(
-            &directory_query(&file, None, 256, true, true, 0)?,
-            OsStr::new("entry-000000"),
+            &directory_query(&file, Some("entry-000001"), 256, Restart, 0)?,
+            OsStr::new("entry-000001"),
+        )?;
+        directory_query(&file, None, 256, Single, 0x8000_0006)?;
+        single_name(
+            &directory_query(&file, None, 256, Restart, 0)?,
+            OsStr::new("entry-000001"),
         )
     })();
     completed(result, file.close())?;
+
     let file = FileHandle::open(directory, 0x0010_0001, FILE_FLAG_BACKUP_SEMANTICS)?;
     let result = (|| {
-        directory_query(&file, Some("no-such-entry"), 256, true, false, 0xc000_000f)?;
-        directory_query(&file, None, 256, true, false, 0x8000_0006)?;
+        directory_query(&file, Some("no-such-entry"), 256, Single, 0xc000_000f)?;
+        directory_query(&file, None, 256, Single, 0x8000_0006)?;
         Ok(())
     })();
     completed(result, file.close())?;
+
     let file = FileHandle::open(directory, 0x0010_0001, FILE_FLAG_BACKUP_SEMANTICS)?;
     let result = (|| {
-        let bytes = directory_query(&file, Some("entry-*"), 76, false, false, 0)?;
+        let bytes = directory_query(&file, Some("entry-*"), 76, Batch, 0)?;
         if bytes.len() != 76
             || u32::from_le_bytes(field(&bytes, 0)?) != 40
             || u32::from_le_bytes(field(&bytes, 40)?) != 0
@@ -2192,22 +2239,24 @@ pub fn verify_directory(directory: &Path) -> io::Result<()> {
         }
         let reference = FileHandle::open(directory, 0x0010_0001, FILE_FLAG_BACKUP_SEMANTICS)?;
         let compared = (|| {
-            let initial = directory_query(&reference, Some("entry-*"), 76, false, false, 0)?;
+            let initial = directory_query(&reference, Some("entry-*"), 76, Batch, 0)?;
             if initial != bytes {
                 return Err(io::Error::other(
                     "independent directory cursors started at different entries",
                 ));
             }
-            let expected =
-                directory_name(&directory_query(&reference, None, 256, true, false, 0)?)?;
-            if !directory_query(&file, None, 16, true, false, 0)?.is_empty() {
-                return Err(io::Error::other(
-                    "later short buffer returned an incomplete name",
-                ));
+            let expected = directory_query(&reference, None, 256, Single, 0)?;
+            single_name(
+                &directory_query(&file, Some("entry-000000"), 256, Independent, 0)?,
+                OsStr::new("entry-000000"),
+            )?;
+            let prefix = directory_query(&file, None, 16, Single, 0x8000_0005)?;
+            if prefix.len() != 16 || prefix.get(8..) != expected.get(8..16) {
+                return Err(io::Error::other("continuation overflow prefix mismatch"));
             }
             single_name(
-                &directory_query(&file, None, 256, true, false, 0)?,
-                &expected,
+                &directory_query(&file, None, 256, Single, 0)?,
+                &directory_name(&expected)?,
             )
         })();
         completed(compared, reference.close())
@@ -2275,7 +2324,7 @@ mod tests {
     }
 
     #[test]
-    fn native_directory_retry_preserves_the_next_name() -> io::Result<()> {
+    fn native_directory_search_matches_the_live_fixture_contract() -> io::Result<()> {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(io::Error::other)?
@@ -2290,27 +2339,7 @@ mod tests {
             for path in &paths {
                 std::fs::write(path, [])?;
             }
-            let reference = FileHandle::open(&root, 0x0010_0001, FILE_FLAG_BACKUP_SEMANTICS)?;
-            let observed = (|| {
-                let file = FileHandle::open(&root, 0x0010_0001, FILE_FLAG_BACKUP_SEMANTICS)?;
-                let result = (|| {
-                    let expected = directory_name(&directory_query(
-                        &reference,
-                        Some("entry-*"),
-                        256,
-                        true,
-                        false,
-                        0,
-                    )?)?;
-                    directory_query(&file, Some("entry-*"), 16, true, false, 0x8000_0005)?;
-                    single_name(
-                        &directory_query(&file, None, 256, true, false, 0)?,
-                        &expected,
-                    )
-                })();
-                completed(result, file.close())
-            })();
-            completed(observed, reference.close())
+            verify_directory(&root)
         })();
         let cleanup = (|| {
             for path in &paths {

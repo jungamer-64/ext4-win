@@ -51,7 +51,9 @@ use crate::memory::{self, DriverVec, InPlaceInitialization};
 mod control_device;
 mod directory_notification;
 mod directory_search;
-pub(crate) use directory_search::{DirectoryPattern, DirectorySearch};
+pub(crate) use directory_search::{
+    DirectoryPattern, DirectoryScanKind, DirectoryScanPlan, DirectorySearch,
+};
 mod cluster_mobility;
 mod file_control_block;
 mod file_control_block_ledger;

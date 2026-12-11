@@ -2353,16 +2353,15 @@ impl<'owner> OpenedDirectory<'owner> {
         self.opened.notification_context()
     }
 
-    /// Returns shared search state; cursor publication and first-pattern capture retain no mutable
-    /// references into the CCB, including when this FILE_OBJECT is decoded more than once.
+    /// Returns shared search state whose transitions are serialized by the FILE_OBJECT lane.
     #[expect(
         unsafe_code,
         reason = "the active FILE_OBJECT retains the shared directory search allocation"
     )]
     pub(crate) fn search(&self) -> &DirectorySearch {
         unsafe {
-            // SAFETY: Decode validated this live directory allocation. Its mutable fields use
-            // Cell/OnceCell, and every access remains on the owning device reactor.
+            // SAFETY: Decode validated this live directory allocation. Its continuation uses
+            // RefCell, and every access remains on the owning device reactor.
             self.search.as_ref()
         }
     }

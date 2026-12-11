@@ -568,7 +568,9 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
             // IRP_MN_QUERY_DIRECTORY, where QueryDirectory is active.
             stack.Parameters.QueryDirectory
         };
-        let cursor_position = if stack_flag(stack.Flags, wdk_sys::SL_INDEX_SPECIFIED) {
+        let cursor_position = if stack_flag(stack.Flags, wdk_sys::SL_NO_CURSOR_UPDATE) {
+            DirectoryCursorPosition::Independent
+        } else if stack_flag(stack.Flags, wdk_sys::SL_INDEX_SPECIFIED) {
             DirectoryCursorPosition::Index(DirectoryEntryIndex(query.FileIndex))
         } else if stack_flag(stack.Flags, wdk_sys::SL_RESTART_SCAN) {
             DirectoryCursorPosition::Restart
@@ -977,6 +979,8 @@ impl DirectoryEntryIndex {
 /// Initial directory cursor position requested by the I/O Manager.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DirectoryCursorPosition {
+    /// Scan from the beginning with a request-local search and continuation.
+    Independent,
     /// Continue from the existing CCB cursor.
     Current,
     /// Restart at the beginning of the directory.

@@ -1081,6 +1081,7 @@ fn unopened_object_without_contexts_is_invalid_parameter() {
 
 #[test]
 fn decoded_directory_views_share_publication_without_exclusive_references() {
+    use super::{DirectoryScanKind, DirectoryScanPlan};
     let volume = NonNull::<VolumeControlBlock>::dangling();
     let fixture = test_file_control_block(volume, NodeId::Directory(DirectoryNodeId::ROOT));
     let fcb = &fixture.0;
@@ -1098,27 +1099,19 @@ fn decoded_directory_views_share_publication_without_exclusive_references() {
         let first_search = directory.search();
         let second_search = second.search();
         assert_eq!(directory.id(), DirectoryNodeId::ROOT);
-        assert_eq!(first_search.cursor().ordinal(), 0);
-        let original = first_search.capture_pattern(DirectoryPattern::All)?;
-        let later_input = crate::irp::PreparedDirectoryPattern::Name(
-            crate::memory::DriverVec::try_copied_from_slice(&[u16::from(b'a')])?,
-        );
-        let later = second_search.capture_pattern(DirectoryPattern::from_prepared(
-            &later_input,
-            crate::kernel::name_expression::NameCase::Insensitive,
-        )?)?;
-        assert_eq!(original.get(), later.get());
-        let mut cursor = first_search.cursor();
+        let mut cursor = ext4_core::DirectoryScanCursor::start();
         cursor.seek_ordinal(7);
-        assert_eq!(
-            second_search.publish_after_copy(cursor, || Err(DriverError::BufferOverflow)),
-            Err(DriverError::BufferOverflow),
-        );
-        assert_eq!(first_search.cursor().ordinal(), 0);
-        assert!(!first_search.completed());
-        second_search.publish_after_copy(cursor, || Ok(()))?;
-        assert_eq!(first_search.cursor().ordinal(), 7);
-        assert!(first_search.completed());
+        second_search.finish(
+            DirectoryScanKind::Initial,
+            ext4_shared::Shared::try_new(DirectoryPattern::All)?,
+            cursor,
+            || Ok(()),
+        )?;
+        assert!(matches!(
+            first_search.plan(crate::irp::DirectoryCursorPosition::Current, false)?,
+            DirectoryScanPlan::Reuse { cursor: saved, pattern }
+                if saved == cursor && matches!(pattern.get(), DirectoryPattern::All)
+        ));
         Ok(())
     });
     assert_eq!(result, Ok(()));

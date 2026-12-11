@@ -3,6 +3,7 @@
 use ext4_shared::Shared;
 
 use super::*;
+use crate::irp::PreparedDirectoryPattern;
 use crate::kernel::name_expression::NameCase;
 
 #[cfg(test)]
@@ -137,24 +138,23 @@ impl DirectoryRecordLayout {
     }
 }
 
-/// Capacity admission distinguishes a complete record from the first-call prefix contract.
+/// Capacity admission distinguishes a complete record from an unconsumed name prefix.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DirectoryRecordExtent {
     /// All required fields and name bytes fit.
     Complete,
-    /// Only this first-call prefix may be copied; its cursor remains unconsumed.
+    /// Only this first record prefix fits; its cursor remains unconsumed.
     Prefix(usize),
 }
 impl DirectoryRecordLayout {
     /// Reserves space before the caller requests additional inode metadata.
     /// # Errors
-    /// Returns overflow or a first-call buffer smaller than the fixed fields.
+    /// Returns an error for arithmetic overflow or an undersized fixed header.
     fn admit(
         self,
         start: usize,
         capacity: usize,
         first_record: bool,
-        initial: bool,
     ) -> DriverResult<Option<DirectoryRecordExtent>> {
         if start
             .checked_add(self.unpadded_size)
@@ -163,7 +163,7 @@ impl DirectoryRecordLayout {
         {
             return Ok(Some(DirectoryRecordExtent::Complete));
         }
-        if !first_record || !initial {
+        if !first_record {
             return Ok(None);
         }
         if capacity < self.name_offset {
@@ -263,15 +263,6 @@ const ID_64_EXTD_BOTH_DIRECTORY_FILE_ID_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_ID_64_EXTD_BOTH_DIR_INFORMATION, FileId);
 /// Windows directory query entry alignment.
 const DIRECTORY_ENTRY_ALIGNMENT: usize = 8;
-/// Applies QueryDirectory cursor reset/index flags.
-fn initialize_directory_cursor(cursor: &mut DirectoryCursor, position: DirectoryCursorPosition) {
-    match position {
-        DirectoryCursorPosition::Current => {}
-        DirectoryCursorPosition::Restart => cursor.restart(),
-        DirectoryCursorPosition::Index(index) => cursor.seek_ordinal(u64::from(index.as_u32())),
-    }
-}
-
 /// Projects the 64-bit live-scan ordinal into Windows' legacy directory index field.
 fn directory_file_index(ordinal: u64) -> u32 {
     u32::try_from(ordinal).unwrap_or(0)
@@ -606,8 +597,8 @@ pub(crate) struct DirectoryQuery {
     length: IrpBufferLength,
     /// Stops packing immediately after the first match for a single-entry request.
     emission: DirectoryEntryEmission,
-    /// No previous enumeration outcome has been published on this handle.
-    initial: bool,
+    /// Completion semantics and publication authority for this scan.
+    kind: DirectoryScanKind,
     /// Private progress; publishing it requires successful output copy.
     cursor: DirectoryCursor,
     /// One request-sized output allocation retained across lower reads.
@@ -631,7 +622,7 @@ pub(crate) struct DirectoryRecord {
     name: WindowsName,
     /// Capacity-checked layout selected before metadata I/O.
     layout: DirectoryRecordLayout,
-    /// Partial first record reports overflow and does not consume the entry.
+    /// Partial leading record reports overflow and does not consume the entry.
     extent: DirectoryRecordExtent,
 }
 
@@ -677,44 +668,62 @@ fn select_directory_name(
     Ok(None)
 }
 
-/// Expression state of the directory handle when one query is admitted.
+/// Whether a new expression needs the directory's comparison before traversal.
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
     reason = "the prepared query moves directly into the request allocation without a per-query box"
 )]
 pub(crate) enum DirectoryQueryStart {
-    /// The handle already holds the expression captured by its first query.
+    /// The published expression can be used immediately.
     Prepared(DirectoryQuery),
-    /// The first query must observe this directory's comparison before capturing its expression.
-    ComparisonRequired(DirectoryNodeId),
+    /// A new expression requires the directory's current comparison policy.
+    ComparisonRequired {
+        /// Directory where the scan runs.
+        directory: DirectoryNodeId,
+        /// Completion semantics of the scan selecting the new expression.
+        kind: DirectoryScanKind,
+    },
 }
 
 impl DirectoryQuery {
-    /// Reuses the handle's expression, or reports that the first query must capture one.
+    /// Selects the request's search using the continuation published by the last stateful query.
     /// # Errors
     /// Returns invalid handle, allocation, or shared-lease exhaustion errors.
     pub(crate) fn start(mut request: PendingIrpLease<'_>) -> DriverResult<DirectoryQueryStart> {
-        let (existing, directory) = request.with_active(|active| {
+        let query = request.prepared_query_directory()?;
+        let stack = query.stack();
+        let expression_supplied = matches!(query.pattern(), PreparedDirectoryPattern::Name(_));
+        let (plan, directory) = request.with_active(|active| {
             let opened = OpenedDirectory::decode(active.current_stack()?.file_object()?)?;
-            Ok::<_, DriverError>((opened.search().expression()?, opened.id()))
+            let plan = opened
+                .search()
+                .plan(stack.cursor_position(), expression_supplied)?;
+            Ok::<_, DriverError>((plan, opened.id()))
         })?;
-        match existing {
-            Some(pattern) => {
-                Self::with_pattern(request, pattern).map(DirectoryQueryStart::Prepared)
+        match plan {
+            DirectoryScanPlan::Reuse { pattern, cursor } => Self::new(
+                stack,
+                directory,
+                pattern,
+                cursor,
+                DirectoryScanKind::Established,
+            )
+            .map(DirectoryQueryStart::Prepared),
+            DirectoryScanPlan::Select(kind) => {
+                Ok(DirectoryQueryStart::ComparisonRequired { directory, kind })
             }
-            None => Ok(DirectoryQueryStart::ComparisonRequired(directory)),
         }
     }
 
-    /// Captures the first expression under the comparison this directory had when it was observed.
-    /// A case-sensitive directory matches exactly even when the handle was opened insensitively;
-    /// later changes to the directory do not alter an expression already captured by a handle.
+    /// Prepares a new expression under the observed directory and FILE_OBJECT comparison policy.
     /// # Errors
-    /// Returns invalid handle/pattern, allocation, or shared-lease exhaustion errors.
+    /// Returns invalid handle or pattern, or allocation failure.
     pub(crate) fn capture(
         mut request: PendingIrpLease<'_>,
+        directory: DirectoryNodeId,
         comparison: crate::metadata::DirectoryNameComparison,
+        kind: DirectoryScanKind,
     ) -> DriverResult<Self> {
         let requested = request.with_active(|active| {
             let file = active.current_stack()?.file_object()?;
@@ -724,45 +733,37 @@ impl DirectoryQuery {
                 NameCase::Insensitive
             })
         })?;
-        let pattern = DirectoryPattern::from_prepared(
-            request.prepared_query_directory()?.pattern(),
+        let query = request.prepared_query_directory()?;
+        let pattern = Shared::try_new(DirectoryPattern::from_prepared(
+            query.pattern(),
             comparison.select(requested),
-        )?;
-        let pattern = request.with_active(|active| {
-            OpenedDirectory::decode(active.current_stack()?.file_object()?)?
-                .search()
-                .capture_pattern(pattern)
-        })?;
-        Self::with_pattern(request, pattern)
+        )?)?;
+        Self::new(
+            query.stack(),
+            directory,
+            pattern,
+            DirectoryCursor::start(),
+            kind,
+        )
     }
 
-    /// Binds the handle's expression; output and cursor remain private until copy.
+    /// Allocates the request's private output while preserving the chosen search state.
     /// # Errors
-    /// Returns invalid handle or allocation errors.
-    fn with_pattern(
-        mut request: PendingIrpLease<'_>,
+    /// Returns output allocation failure.
+    fn new(
+        stack: crate::irp::QueryDirectoryStack,
+        directory: DirectoryNodeId,
         pattern: Shared<DirectoryPattern>,
+        cursor: DirectoryCursor,
+        kind: DirectoryScanKind,
     ) -> DriverResult<Self> {
-        let stack = request.prepared_query_directory()?.stack();
-        let (directory, cursor, initial) = request.with_active(|active| {
-            let opened = OpenedDirectory::decode(active.current_stack()?.file_object()?)?;
-            let search = opened.search();
-            let initial = !search.completed();
-            let mut cursor = search.cursor();
-            if initial {
-                cursor.restart();
-            } else {
-                initialize_directory_cursor(&mut cursor, stack.cursor_position());
-            }
-            Ok::<_, DriverError>((opened.id(), cursor, initial))
-        })?;
         Ok(Self {
             directory,
             pattern,
             class: stack.information_class(),
             length: stack.length(),
             emission: stack.entry_emission(),
-            initial,
+            kind,
             cursor,
             packed: DriverVec::try_repeated_copy(0, stack.length().as_usize())?,
             written: 0,
@@ -805,12 +806,8 @@ impl DirectoryQuery {
             return Ok(DirectorySelection::Skip);
         };
         let layout = DirectoryRecordLayout::new(self.class, &name)?;
-        let Some(extent) = layout.admit(
-            self.written,
-            self.packed.len(),
-            self.previous.is_none(),
-            self.initial,
-        )?
+        let Some(extent) =
+            layout.admit(self.written, self.packed.len(), self.previous.is_none())?
         else {
             return Ok(DirectorySelection::Full);
         };
@@ -871,7 +868,7 @@ impl DirectoryQuery {
                 || metadata.reparse_point() == WindowsReparsePoint::None)
     }
 
-    /// Commits one packed record locally. A partial first record preserves its original cursor.
+    /// Commits one packed record locally. A partial leading record preserves its cursor.
     /// # Errors
     /// Returns allocation, arithmetic, or output serialization errors before publication.
     fn append(
@@ -943,22 +940,20 @@ impl DirectoryQuery {
         } else if self.information != 0 || exhausted.is_none() {
             IrpCompletion::from_usize(self.information)?
         } else {
-            IrpCompletion::from_error(if self.initial {
-                DriverError::NoSuchFile
-            } else {
-                DriverError::NoMoreFiles
-            })
+            IrpCompletion::from_error(self.kind.empty_error())
         };
         request.with_active(|active| {
             let cursor = exhausted.unwrap_or(self.cursor);
             if self.information == 0 {
                 let opened = OpenedDirectory::decode(active.current_stack()?.file_object()?)?;
-                return opened.search().publish_after_copy(cursor, || Ok(()));
+                return opened
+                    .search()
+                    .finish(self.kind, self.pattern, cursor, || Ok(()));
             }
             let (mut output, file_object) =
                 active.requestor_output_with_file_object(self.length)?;
             let opened = OpenedDirectory::decode(file_object)?;
-            opened.search().publish_after_copy(cursor, || {
+            opened.search().finish(self.kind, self.pattern, cursor, || {
                 output.copy_from(
                     0,
                     self.packed

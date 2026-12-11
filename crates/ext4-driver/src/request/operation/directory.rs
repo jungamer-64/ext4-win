@@ -10,10 +10,12 @@ use ext4_core::{DirectoryEntryTarget, DirectoryReadOperation, DirectoryReadTrans
     reason = "this state resides in the request allocation; per-entry boxing would add hot-path allocations"
 )]
 enum DirectoryPhase {
-    /// The handle's first query reads the directory comparison before capturing its expression.
+    /// A new search reads the directory comparison before preparing its expression.
     Comparison {
         /// Directory whose comparison selects the expression's matching.
         directory: ext4_core::DirectoryNodeId,
+        /// Controls empty results and handle publication for the newly selected search.
+        kind: crate::state::DirectoryScanKind,
         /// Unfinished inode and xattr reads.
         read: EpochReadOperation,
     },
@@ -60,8 +62,9 @@ fn start_phase(
 ) -> DriverResult<DirectoryPhase> {
     Ok(match DirectoryQuery::start(owned.request())? {
         DirectoryQueryStart::Prepared(query) => walking(query, access),
-        DirectoryQueryStart::ComparisonRequired(directory) => DirectoryPhase::Comparison {
+        DirectoryQueryStart::ComparisonRequired { directory, kind } => DirectoryPhase::Comparison {
             directory,
+            kind,
             read: EpochReadOperation::new(access.mounted_profile()),
         },
     })
@@ -145,7 +148,11 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
         }
         loop {
             match core::mem::replace(&mut self.phase, DirectoryPhase::Terminal) {
-                DirectoryPhase::Comparison { directory, read } => {
+                DirectoryPhase::Comparison {
+                    directory,
+                    kind,
+                    read,
+                } => {
                     let transition = access.with_metadata_cache(|cache, access| {
                         let context = access.committed_read(cache)?;
                         Ok::<_, DriverError>(read.run(event, context, &mut self.crypto, |pass| {
@@ -160,6 +167,7 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                         ReadTransition::SubmitLower { request, suspended } => {
                             self.phase = DirectoryPhase::Comparison {
                                 directory,
+                                kind,
                                 read: suspended,
                             };
                             return OperationTransition::SubmitLower {
@@ -174,7 +182,12 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                                 marker.as_ref(),
                             )
                             .and_then(|comparison| {
-                                DirectoryQuery::capture(self.owned.request(), comparison)
+                                DirectoryQuery::capture(
+                                    self.owned.request(),
+                                    directory,
+                                    comparison,
+                                    kind,
+                                )
                             });
                             match query {
                                 Ok(query) => self.phase = walking(query, access),

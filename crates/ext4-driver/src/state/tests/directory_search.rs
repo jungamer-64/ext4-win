@@ -125,60 +125,117 @@ fn prepared_directory_pattern_uses_owned_utf16_units() {
 }
 
 #[test]
-fn initial_search_expression_survives_restart_and_later_requests() {
+fn restart_can_replace_an_expression_and_independent_queries_preserve_it() {
+    use super::{DirectoryScanKind, DirectoryScanPlan};
+    use crate::irp::DirectoryCursorPosition::{Current, Independent, Restart};
+
     let result = (|| -> DriverResult<()> {
         let search = DirectorySearch::new();
-        let selected = WindowsName::from_utf16(&[u16::from(b'a')])?;
-        let rejected = WindowsName::from_utf16(&[u16::from(b'b')])?;
-        let original = search.capture_pattern(DirectoryPattern::Expression(
-            DirectoryNameExpression::from_utf16(
-                selected.utf16(),
-                crate::kernel::name_expression::NameCase::Exact,
-            )?,
-        ))?;
-        let mut cursor = search.cursor();
+        let alpha = WindowsName::from_utf16(&[u16::from(b'a')])?;
+        let beta = WindowsName::from_utf16(&[u16::from(b'b')])?;
+        let expression = |name: &WindowsName| {
+            Shared::try_new(DirectoryPattern::Expression(
+                DirectoryNameExpression::from_utf16(name.utf16(), NameCase::Exact)?,
+            ))
+            .map_err(DriverError::from)
+        };
+        let mut cursor = DirectoryScanCursor::start();
         cursor.seek_ordinal(37);
-        search.publish_after_copy(cursor, || Ok(()))?;
-        assert_eq!(search.cursor().ordinal(), 37);
-        let later = search.capture_pattern(DirectoryPattern::All)?;
-        let mut cursor = search.cursor();
-        cursor.restart();
-        search.publish_after_copy(cursor, || Ok(()))?;
-        assert_eq!(search.cursor(), DirectoryScanCursor::start());
-        assert_eq!(original.get().matches(&rejected), Ok(false));
-        assert_eq!(later.get().matches(&rejected), Ok(false));
-        assert!(
-            !search
-                .expression()?
-                .ok_or(DriverError::InternalInvariantViolation)?
-                .get()
-                .matches(&rejected)?
+
+        assert!(matches!(
+            search.plan(Independent, true)?,
+            DirectoryScanPlan::Select(DirectoryScanKind::Independent)
+        ));
+        search.finish(
+            DirectoryScanKind::Independent,
+            expression(&beta)?,
+            cursor,
+            || Ok(()),
+        )?;
+        assert!(matches!(
+            search.plan(Current, true)?,
+            DirectoryScanPlan::Select(DirectoryScanKind::Initial)
+        ));
+        search.finish(
+            DirectoryScanKind::Initial,
+            expression(&alpha)?,
+            cursor,
+            || Ok(()),
+        )?;
+
+        assert!(matches!(
+            search.plan(Independent, false)?,
+            DirectoryScanPlan::Select(DirectoryScanKind::Independent)
+        ));
+        search.finish(
+            DirectoryScanKind::Independent,
+            expression(&beta)?,
+            DirectoryScanCursor::start(),
+            || Ok(()),
+        )?;
+        let DirectoryScanPlan::Reuse {
+            pattern,
+            cursor: saved,
+        } = search.plan(Current, true)?
+        else {
+            return Err(DriverError::InternalInvariantViolation);
+        };
+        assert_eq!(saved, cursor);
+        assert!(pattern.get().matches(&alpha)?);
+        assert!(!pattern.get().matches(&beta)?);
+        assert!(matches!(
+            search.plan(Restart, false)?,
+            DirectoryScanPlan::Reuse { cursor, .. } if cursor == DirectoryScanCursor::start()
+        ));
+        assert!(matches!(
+            search.plan(Restart, true)?,
+            DirectoryScanPlan::Select(DirectoryScanKind::Established)
+        ));
+
+        assert_eq!(
+            search.finish(
+                DirectoryScanKind::Established,
+                expression(&beta)?,
+                DirectoryScanCursor::start(),
+                || Err(DriverError::BufferOverflow),
+            ),
+            Err(DriverError::BufferOverflow)
         );
-        assert!(search.completed());
+        assert!(matches!(
+            search.plan(Current, false)?,
+            DirectoryScanPlan::Reuse { cursor: saved, pattern }
+                if saved == cursor && pattern.get().matches(&alpha) == Ok(true)
+        ));
+
+        let restart = DirectoryScanCursor::start();
+        search.finish(
+            DirectoryScanKind::Established,
+            expression(&beta)?,
+            restart,
+            || Ok(()),
+        )?;
+        let DirectoryScanPlan::Reuse { pattern, cursor } = search.plan(Current, false)? else {
+            return Err(DriverError::InternalInvariantViolation);
+        };
+        assert_eq!(cursor, restart);
+        assert!(pattern.get().matches(&beta)?);
+        assert!(!pattern.get().matches(&alpha)?);
+
+        assert_eq!(
+            DirectoryScanKind::Initial.empty_error(),
+            DriverError::NoSuchFile
+        );
+        assert_eq!(
+            DirectoryScanKind::Independent.empty_error(),
+            DriverError::NoSuchFile
+        );
+        assert_eq!(
+            DirectoryScanKind::Established.empty_error(),
+            DriverError::NoMoreFiles
+        );
         Ok(())
     })();
     assert_eq!(result, Ok(()));
-}
-
-#[test]
-fn directory_publication_requires_successful_copy() {
-    let search = DirectorySearch::new();
-    let mut next = DirectoryScanCursor::start();
-    next.seek_ordinal(128);
-    for failure in [
-        DriverError::BufferOverflow,
-        DriverError::from(ext4_core::Error::OperationCancelled),
-    ] {
-        assert_eq!(
-            search.publish_after_copy(next, || Err(failure)),
-            Err(failure)
-        );
-        assert_eq!(search.cursor(), DirectoryScanCursor::start());
-        assert!(!search.completed());
-    }
-    assert_eq!(search.publish_after_copy(next, || Ok(())), Ok(()));
-    assert_eq!(search.cursor(), next);
-    assert!(search.completed());
 }
 
 #[test]

@@ -2974,6 +2974,14 @@ fn query_directory_search_expression_does_not_select_cursor_position() {
         for file_name in [core::ptr::null_mut(), core::ptr::addr_of_mut!(name)] {
             for (flags, expected) in [
                 (0, DirectoryCursorPosition::Current),
+                (
+                    wdk_sys::SL_NO_CURSOR_UPDATE,
+                    DirectoryCursorPosition::Independent,
+                ),
+                (
+                    wdk_sys::SL_NO_CURSOR_UPDATE | wdk_sys::SL_RESTART_SCAN,
+                    DirectoryCursorPosition::Independent,
+                ),
                 (wdk_sys::SL_RESTART_SCAN, DirectoryCursorPosition::Restart),
                 (
                     wdk_sys::SL_INDEX_SPECIFIED,

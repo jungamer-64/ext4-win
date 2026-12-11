@@ -2,7 +2,7 @@
 
 use ext4_shared::Shared;
 
-use crate::irp::PreparedDirectoryPattern;
+use crate::irp::{DirectoryCursorPosition, PreparedDirectoryPattern};
 use crate::kernel::name_expression::NameCase;
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::memory::DriverVec;
@@ -26,6 +26,45 @@ struct DirectoryContinuation {
     pattern: Shared<DirectoryPattern>,
 }
 
+/// How one query classifies an empty result and whether it can publish a continuation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DirectoryScanKind {
+    /// First stateful query on the handle.
+    Initial,
+    /// Stateful query on a handle with a published search, including explicit restart.
+    Established,
+    /// A request-local scan that leaves the handle search untouched.
+    Independent,
+}
+
+impl DirectoryScanKind {
+    /// Selects the native status for an exhausted scan that returned no entries.
+    pub(crate) const fn empty_error(self) -> DriverError {
+        match self {
+            Self::Initial | Self::Independent => DriverError::NoSuchFile,
+            Self::Established => DriverError::NoMoreFiles,
+        }
+    }
+}
+
+/// A query either selects a new search expression or carries a lease on the published one.
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the inline core cursor moves into the request without an extra allocation on every continuation"
+)]
+pub(crate) enum DirectoryScanPlan {
+    /// Evaluate this request's expression and start at the beginning of the directory.
+    Select(DirectoryScanKind),
+    /// Reuse the established expression at the requested cursor position.
+    Reuse {
+        /// Expression and comparison policy selected for the ongoing scan.
+        pattern: Shared<DirectoryPattern>,
+        /// Starting position for this query.
+        cursor: DirectoryScanCursor,
+    },
+}
+
 impl DirectorySearch {
     /// Creates a handle without a published search.
     pub(crate) const fn new() -> Self {
@@ -33,9 +72,59 @@ impl DirectorySearch {
             continuation: RefCell::new(None),
         }
     }
+
+    /// Plans one scan while the handle lane excludes another stateful query.
+    /// # Errors
+    /// Returns reference-budget exhaustion when leasing the published expression.
+    pub(crate) fn plan(
+        &self,
+        position: DirectoryCursorPosition,
+        expression_supplied: bool,
+    ) -> DriverResult<DirectoryScanPlan> {
+        use DirectoryCursorPosition::{Current, Independent, Index, Restart};
+
+        let state = self.continuation.borrow();
+        let (continuation, cursor) = match (position, state.as_ref()) {
+            (Independent, _) => {
+                return Ok(DirectoryScanPlan::Select(DirectoryScanKind::Independent));
+            }
+            (_, None) => return Ok(DirectoryScanPlan::Select(DirectoryScanKind::Initial)),
+            (Restart, Some(_)) if expression_supplied => {
+                return Ok(DirectoryScanPlan::Select(DirectoryScanKind::Established));
+            }
+            (Current, Some(search)) => (search, search.cursor),
+            (Restart, Some(search)) => (search, DirectoryScanCursor::start()),
+            (Index(index), Some(search)) => {
+                let mut cursor = search.cursor;
+                cursor.seek_ordinal(u64::from(index.as_u32()));
+                (search, cursor)
+            }
+        };
+        Ok(DirectoryScanPlan::Reuse {
+            pattern: continuation.pattern.try_acquire()?,
+            cursor,
+        })
+    }
+
+    /// Commits a stateful query's expression and cursor after copying its result.
+    /// # Errors
+    /// A failed or cancelled copy leaves the published state intact.
+    pub(crate) fn finish(
+        &self,
+        kind: DirectoryScanKind,
+        pattern: Shared<DirectoryPattern>,
+        cursor: DirectoryScanCursor,
+        copy: impl FnOnce() -> DriverResult<()>,
+    ) -> DriverResult<()> {
+        copy()?;
+        if kind != DirectoryScanKind::Independent {
+            *self.continuation.borrow_mut() = Some(DirectoryContinuation { cursor, pattern });
+        }
+        Ok(())
+    }
 }
 
-/// Filename expression captured once together with the directory handle's comparison policy.
+/// Filename expression selected together with the directory's comparison policy.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum DirectoryPattern {
     /// Every Windows-representable entry.
@@ -45,7 +134,7 @@ pub(crate) enum DirectoryPattern {
 }
 
 impl DirectoryPattern {
-    /// Captures the original expression and open-time case policy before enumeration.
+    /// Captures a new expression using the selected case policy before enumeration.
     /// # Errors
     /// Returns malformed UTF-16/name, counted-string overflow, or allocation failure.
     pub(crate) fn from_prepared(

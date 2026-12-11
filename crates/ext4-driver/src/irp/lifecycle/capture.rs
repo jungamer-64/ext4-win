@@ -47,8 +47,8 @@ pub(crate) enum AllocationStart {
 /// Owned directory pattern captured before queue insertion.
 #[derive(Debug)]
 pub(crate) enum PreparedDirectoryPattern {
-    /// No filename filter was supplied.
-    All,
+    /// No nonempty filename filter was supplied.
+    Unspecified,
     /// Requestor-owned UTF-16 filename filter copied into nonpaged driver memory.
     Name(DriverVec<u16>),
 }
@@ -1694,10 +1694,10 @@ fn capture_directory_pattern(
         .query_directory_file_name()
         .map_err(IrpCompletion::from_error)?
     else {
-        return Ok(PreparedDirectoryPattern::All);
+        return Ok(PreparedDirectoryPattern::Unspecified);
     };
     let Some(captured) = CapturedAuxiliaryInput::capture_directory_pattern(source)? else {
-        return Ok(PreparedDirectoryPattern::All);
+        return Ok(PreparedDirectoryPattern::Unspecified);
     };
     decode_directory_pattern(captured.as_slice())
 }

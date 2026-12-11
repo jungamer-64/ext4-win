@@ -1,8 +1,8 @@
 //! Live observations of per-link DOS aliases through the Windows I/O boundary.
 
 use super::{
-    FileHandle, NamespaceAccess, completed, directory_query, field, file_information_query,
-    identity, remove_namespace_link, single_name,
+    DirectoryQuery, FileHandle, NamespaceAccess, completed, directory_query, field,
+    file_information_query, identity, remove_namespace_link, single_name,
 };
 use std::{ffi::OsStr, io, path::Path};
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
@@ -81,7 +81,7 @@ fn lifecycle(directory: &Path) -> io::Result<()> {
             ));
         }
         let file = FileHandle::open(directory, 0x0010_0001, FILE_FLAG_BACKUP_SEMANTICS)?;
-        let query = directory_query(&file, Some(&first_alias), 512, true, false, 0)
+        let query = directory_query(&file, Some(&first_alias), 512, DirectoryQuery::Single, 0)
             .and_then(|record| single_name(&record, OsStr::new(first_name)));
         completed(query, file.close())?;
         std::fs::hard_link(first, hardlink)?;
