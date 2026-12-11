@@ -164,6 +164,48 @@ impl NamespaceOplockPlan {
     }
 }
 
+/// An owner flush may use the last writeback slot. If an unrelated request using
+/// that slot would itself need an acknowledgment, fail it before any write or flush.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BreakWait {
+    /// FsRtl can retain this operation through its asynchronous completion callback.
+    Allow,
+    /// A break can be initiated but this operation cannot wait for it.
+    PreserveWriteback,
+}
+
+impl BreakWait {
+    /// Only the overflow slot is restricted. Regular writeback can still pend normally.
+    fn for_slot(index: usize) -> Self {
+        if super::scheduler::ExecutionClass::Writeback
+            .slots()
+            .contains(&index)
+        {
+            Self::PreserveWriteback
+        } else {
+            Self::Allow
+        }
+    }
+
+    /// Preserve every request-specific check including parent and sharing semantics.
+    fn flags(self, requested: u32) -> u32 {
+        match self {
+            Self::Allow => requested,
+            Self::PreserveWriteback => requested | wdk_sys::OPLOCK_FLAG_COMPLETE_IF_OPLOCKED,
+        }
+    }
+
+    /// Only caller-requested nonblocking CREATE may consume an in-progress success.
+    fn outcome(self, status: NTSTATUS) -> NTSTATUS {
+        match (self, status) {
+            (Self::PreserveWriteback, wdk_sys::STATUS_OPLOCK_BREAK_IN_PROGRESS) => {
+                wdk_sys::STATUS_DEVICE_BUSY
+            }
+            _ => status,
+        }
+    }
+}
+
 /// One stream-retaining oplock check prepared before the IRP leaves driver ownership.
 #[derive(Debug)]
 #[cfg_attr(
@@ -228,14 +270,16 @@ impl OplockCheck {
         &self,
         irp: NonNull<wdk_sys::IRP>,
         continuation: NonNull<c_void>,
+        wait: BreakWait,
     ) -> (NTSTATUS, bool) {
-        unsafe {
+        let (status, admitted) = unsafe {
             // SAFETY: The envelope owns this stream lease and delegated IRP until native return or
             // callback publication, and its stable allocation is supplied as `continuation`.
             self.stream
                 .stream_context()
-                .check_oplock(irp, self.flags, continuation)
-        }
+                .check_oplock(irp, wait.flags(self.flags), continuation)
+        };
+        (wait.outcome(status), admitted)
     }
 }
 
@@ -763,6 +807,7 @@ impl OplockEnvelope {
         let owned = envelope.owned.take().unwrap_or_else(|| {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
         });
+        let wait = BreakWait::for_slot(envelope.identity.index());
         let delegated = owned.delegate_to_fsrtl();
         let irp = delegated.irp();
         envelope.delegated = Some(delegated);
@@ -780,7 +825,7 @@ impl OplockEnvelope {
         let (status, admitted) = unsafe {
             // SAFETY: The stable box retains the check, delegated IRP, continuation, and rundown
             // through native return or callback publication.
-            check.submit(irp, continuation)
+            check.submit(irp, continuation, wait)
         };
         if !admitted {
             let mut envelope = unsafe {
@@ -1005,6 +1050,30 @@ mod tests {
             ),
             0x81
         );
+    }
+
+    #[test]
+    fn overflow_writeback_cannot_consume_break_in_progress_as_write_authority() {
+        use crate::irp::ExecutionClass;
+        let ordinary = super::BreakWait::for_slot(ExecutionClass::Ordinary.slots().start);
+        let reserve = super::BreakWait::for_slot(ExecutionClass::Writeback.slots().start);
+        assert_eq!(ordinary.flags(0), 0);
+        assert_eq!(reserve.flags(0), wdk_sys::OPLOCK_FLAG_COMPLETE_IF_OPLOCKED);
+        assert_eq!(
+            ordinary.outcome(wdk_sys::STATUS_OPLOCK_BREAK_IN_PROGRESS),
+            wdk_sys::STATUS_OPLOCK_BREAK_IN_PROGRESS
+        );
+        assert_eq!(
+            reserve.outcome(wdk_sys::STATUS_OPLOCK_BREAK_IN_PROGRESS),
+            wdk_sys::STATUS_DEVICE_BUSY
+        );
+        for status in [
+            wdk_sys::STATUS_SUCCESS,
+            wdk_sys::STATUS_PENDING,
+            wdk_sys::STATUS_ACCESS_DENIED,
+        ] {
+            assert_eq!(reserve.outcome(status), status);
+        }
     }
 
     #[test]

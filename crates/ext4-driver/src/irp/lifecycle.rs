@@ -1385,7 +1385,9 @@ impl OwnedIrp {
     pub(crate) fn allows_media_verification(&self) -> bool {
         matches!(
             self.context.execution_class(),
-            super::scheduler::ExecutionClass::Ordinary | super::scheduler::ExecutionClass::Paging
+            super::scheduler::ExecutionClass::Ordinary
+                | super::scheduler::ExecutionClass::Writeback
+                | super::scheduler::ExecutionClass::Paging
         )
     }
     /// Captured progress class shared by queue capacity and handle admission, independent of reentry.
@@ -2031,7 +2033,10 @@ impl KernelIrp {
         self,
         cancellation: *mut c_void,
         ordinary_cleanup_only: bool,
-        execution: Option<super::scheduler::ExecutionClass>,
+        select: impl FnOnce(
+            super::scheduler::ExecutionClass,
+            Option<super::scheduler::HandleId>,
+        ) -> bool,
     ) -> bool {
         let slots = self.driver_context_slots().cast::<*mut c_void>();
         let context = unsafe {
@@ -2051,8 +2056,7 @@ impl KernelIrp {
         ) {
             return cancellation.is_null()
                 && !ordinary_cleanup_only
-                && execution
-                    .is_none_or(|class| class == super::scheduler::ExecutionClass::Finalization);
+                && select(super::scheduler::ExecutionClass::Finalization, None);
         }
         let context = context.cast::<QueueContext>();
         let context = unsafe {
@@ -2061,7 +2065,7 @@ impl KernelIrp {
         };
         context.matches_cancellation_context(cancellation)
             && (!ordinary_cleanup_only || context.cleanup_cancel_eligible())
-            && execution.is_none_or(|class| class == context.execution_class())
+            && select(context.execution_class(), context.queued_handle())
     }
 
     /// Returns the raw IRP pointer for writes to the WDK completion fields.

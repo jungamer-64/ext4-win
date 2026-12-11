@@ -877,7 +877,7 @@ impl QueueContext {
             _ => {}
         }
         let (prepared, cancellation_key) = PreparedRequest::capture(target, stack, major)?;
-        let execution = prepared.execution_class();
+        let execution = prepared.execution_class(stack);
         memory::boxed_try_with(|| {
             Ok(Self {
                 prepared,
@@ -911,6 +911,16 @@ impl QueueContext {
     /// Returns whether this queued request belongs to a cleanup cancellation identity.
     pub(super) fn matches_cancellation_context(&self, context: PVOID) -> bool {
         context.is_null() || self.cancellation_key.matches(context)
+    }
+
+    /// Opaque identity for preserving ordering during a locked writeback selection.
+    pub(super) fn queued_handle(&self) -> Option<super::scheduler::HandleId> {
+        match self.cancellation_key {
+            QueueCancellationKey::File(file) => {
+                Some(super::scheduler::HandleId::from_address(file.0.get()))
+            }
+            QueueCancellationKey::Device => None,
+        }
     }
 
     /// Returns whether CLEANUP may cancel this not-yet-started ordinary request.
@@ -1377,13 +1387,23 @@ impl PreparedRequest {
     }
 
     /// Derives queue capacity from the sealed request.
-    fn execution_class(&self) -> super::scheduler::ExecutionClass {
+    fn execution_class(
+        &self,
+        stack: super::CurrentIrpStackLocation<'_>,
+    ) -> super::scheduler::ExecutionClass {
         use super::scheduler::ExecutionClass;
         match self {
             Self::VerifyVolume(_) => ExecutionClass::Verification,
             Self::LockControl { releases: true }
             | Self::OplockControl(PreparedOplockControl::ReleaseBreak) => ExecutionClass::Release,
             request if request.is_paging() => ExecutionClass::Paging,
+            Self::Write(_) | Self::FlushBuffers
+                if stack
+                    .file_object()
+                    .is_ok_and(|file| file.flags() & wdk_sys::FO_VOLUME_OPEN == 0) =>
+            {
+                ExecutionClass::Writeback
+            }
             _ => ExecutionClass::Ordinary,
         }
     }
@@ -2862,6 +2882,10 @@ mod tests {
             let context = PendingIrp::capture(target, DispatchMajor::Write);
             assert!(context.is_ok());
             if let Ok(context) = context {
+                assert_eq!(
+                    context.execution_class(),
+                    crate::irp::ExecutionClass::Writeback
+                );
                 let context = &context.context;
                 let write = unsafe {
                     // SAFETY: No request borrow remains; project the fixture's published Write arm.

@@ -172,6 +172,7 @@ impl CompletionReactor {
             passive_completion_head: _,
             oplock_completion_head: _,
             ordinary_pending: _,
+            writeback_pending: _,
             release_pending: _,
             verification_pending: _,
             paging_pending: _,
@@ -362,6 +363,7 @@ impl CompletionReactor {
             passive_completion_head: UnsafeCell::new(LIST_ENTRY::default()),
             oplock_completion_head: UnsafeCell::new(LIST_ENTRY::default()),
             ordinary_pending: AtomicUsize::new(0),
+            writeback_pending: AtomicUsize::new(0),
             release_pending: AtomicUsize::new(0),
             verification_pending: AtomicUsize::new(0),
             wake_event: UnsafeCell::new(wdk_sys::KEVENT::default()),
@@ -722,6 +724,7 @@ impl CompletionReactor {
         };
         if reactor.state() != ReactorState::Stopped
             || reactor.ordinary_pending.load(Ordering::Acquire) != 0
+            || reactor.writeback_pending.load(Ordering::Acquire) != 0
             || reactor.release_pending.load(Ordering::Acquire) != 0
             || reactor.verification_pending.load(Ordering::Acquire) != 0
             || reactor.paging_pending.load(Ordering::Acquire) != 0
@@ -768,6 +771,7 @@ impl CompletionReactor {
         if reactor.state() != ReactorState::Stopped
             || !reactor.thread_handle.load(Ordering::Acquire).is_null()
             || reactor.ordinary_pending.load(Ordering::Acquire) != 0
+            || reactor.writeback_pending.load(Ordering::Acquire) != 0
             || reactor.release_pending.load(Ordering::Acquire) != 0
             || reactor.verification_pending.load(Ordering::Acquire) != 0
             || reactor.paging_pending.load(Ordering::Acquire) != 0

@@ -4,13 +4,54 @@ use super::*;
 
 /// Selector borrowed only during a locked pending-queue traversal.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum PendingIrpSelection {
+pub(super) enum PendingIrpSelection<'scan> {
     /// Cleanup may cancel only eligible ordinary requests on its FILE_OBJECT.
     Cleanup(KernelFileObject),
     /// Admit work only from the class whose execution and notification reserves are available.
     Execution(ExecutionClass),
+    /// Synchronous overflow scan retaining neither IRPs nor scheduler authority after removal.
+    Writeback(&'scan WritebackOrder<'scan>),
 }
-impl PendingIrpSelection {
+
+/// A write must not overtake an earlier ordinary request on the same FILE_OBJECT.
+/// Each ordinary queue entry can contribute at most one identity under the queue lock.
+#[derive(Debug)]
+pub(super) struct WritebackOrder<'scan> {
+    /// Immutable during the sole actor's synchronous CSQ selection.
+    scheduler: &'scan Scheduler,
+    /// Earlier ordinary requests skipped during this traversal.
+    earlier: [core::cell::Cell<Option<crate::irp::scheduler::HandleId>>; MAX_OPERATIONS],
+}
+
+impl WritebackOrder<'_> {
+    /// The CSQ traverses in FIFO order. An ineligible write remains queued until its
+    /// predecessor retires or ordinary service can install its handle dependency.
+    fn select(
+        &self,
+        class: ExecutionClass,
+        handle: Option<crate::irp::scheduler::HandleId>,
+    ) -> bool {
+        let Some(handle) = handle else { return false };
+        match class {
+            ExecutionClass::Ordinary => {
+                for entry in &self.earlier {
+                    if entry.get().is_none() || entry.get() == Some(handle) {
+                        entry.set(Some(handle));
+                        break;
+                    }
+                }
+                false
+            }
+            ExecutionClass::Writeback => {
+                self.scheduler.writeback_turn_available(handle)
+                    && !self.earlier.iter().any(|entry| entry.get() == Some(handle))
+            }
+            _ => false,
+        }
+    }
+}
+
+impl PendingIrpSelection<'_> {
     /// Selects ordinary requests that Cleanup owns cancellation authority over.
     pub(super) const fn cleanup(file_object: KernelFileObject) -> Self {
         Self::Cleanup(file_object)
@@ -400,21 +441,29 @@ unsafe fn queued_irp_matches_context(irp: PIRP, context: PVOID) -> bool {
     if context.is_null() {
         return unsafe {
             // SAFETY: Queue membership retains the published context throughout this comparison.
-            irp.published_queue_context_matches(core::ptr::null_mut(), false, None)
+            irp.published_queue_context_matches(core::ptr::null_mut(), false, |_, _| true)
         };
     }
     let selection = unsafe {
         // SAFETY: `remove_next_irp` lends this exact selector for the synchronous CSQ traversal.
-        &*context.cast::<PendingIrpSelection>()
+        &*context.cast::<PendingIrpSelection<'_>>()
     };
     match selection {
         PendingIrpSelection::Cleanup(file_object) => unsafe {
             // SAFETY: The queue lock retains the captured request throughout this comparison.
-            irp.published_queue_context_matches(file_object.as_ptr().cast(), true, None)
+            irp.published_queue_context_matches(file_object.as_ptr().cast(), true, |_, _| true)
         },
         PendingIrpSelection::Execution(class) => unsafe {
             // SAFETY: The queue lock retains the captured execution class throughout selection.
-            irp.published_queue_context_matches(core::ptr::null_mut(), false, Some(*class))
+            irp.published_queue_context_matches(core::ptr::null_mut(), false, |request, _| {
+                class.accepts(request)
+            })
+        },
+        PendingIrpSelection::Writeback(order) => unsafe {
+            // SAFETY: The synchronous selection and queue lock retain the order and the capture.
+            irp.published_queue_context_matches(core::ptr::null_mut(), false, |class, handle| {
+                order.select(class, handle)
+            })
         },
     }
 }
@@ -533,7 +582,7 @@ impl CompletionReactor {
         unsafe_code,
         reason = "removal takes the next raw IRP from the native cancel-safe queue, or from the test list under the test reactor"
     )]
-    pub(super) fn remove_next_irp(&self, selection: Option<&PendingIrpSelection>) -> PIRP {
+    pub(super) fn remove_next_irp(&self, selection: Option<&PendingIrpSelection<'_>>) -> PIRP {
         let context = selection.map_or(core::ptr::null_mut(), |selection| {
             core::ptr::from_ref(selection).cast_mut().cast::<c_void>()
         });
@@ -650,6 +699,7 @@ impl CompletionReactor {
     pub(super) fn pending_budget(&self, class: ExecutionClass) -> &AtomicUsize {
         match class {
             ExecutionClass::Ordinary => &self.ordinary_pending,
+            ExecutionClass::Writeback => &self.writeback_pending,
             ExecutionClass::Release => &self.release_pending,
             ExecutionClass::Verification => &self.verification_pending,
             ExecutionClass::Paging => &self.paging_pending,
@@ -677,6 +727,25 @@ impl CompletionReactor {
         })
     }
 
+    /// Ordinary service consumes the shared FIFO first. Under oplock pressure only a
+    /// runnable write or flush may borrow the independent writeback notification and slot.
+    pub(super) fn remove_for_execution(&self, class: ExecutionClass) -> PIRP {
+        match class {
+            ExecutionClass::Finalization => self.remove_terminal_irp(),
+            ExecutionClass::Writeback => self.with_scheduler(|scheduler| {
+                if !scheduler.has_oplock_wait() {
+                    return core::ptr::null_mut();
+                }
+                let order = WritebackOrder {
+                    scheduler,
+                    earlier: [const { core::cell::Cell::new(None) }; MAX_OPERATIONS],
+                };
+                self.remove_next_irp(Some(&PendingIrpSelection::Writeback(&order)))
+            }),
+            _ => self.remove_next_irp(Some(&PendingIrpSelection::Execution(class))),
+        }
+    }
+
     /// Converts pending CSQ ownership into explicit operation admission events.
     #[cfg(not(test))]
     #[expect(
@@ -694,24 +763,24 @@ impl CompletionReactor {
             ExecutionClass::Release,
             ExecutionClass::Paging,
             ExecutionClass::Ordinary,
+            ExecutionClass::Writeback,
         ] {
+            if class == ExecutionClass::Writeback
+                && self.writeback_pending.load(Ordering::Acquire) == 0
+            {
+                continue;
+            }
             while self.with_scheduler(|scheduler| scheduler.available(class)) {
                 let notification = match self.notifications.reserve(&self.completion_rundown, class)
                 {
                     Ok(permit) => permit,
                     Err(_) => break,
                 };
-                let selection = PendingIrpSelection::Execution(class);
-                let irp = if class == ExecutionClass::Finalization {
-                    self.remove_terminal_irp()
-                } else {
-                    self.remove_next_irp(Some(&selection))
-                };
+                let irp = self.remove_for_execution(class);
                 if irp.is_null() {
                     break;
                 }
                 admitted_any = true;
-                release_operation_reservation(self.pending_budget(class));
                 let mut owned = unsafe {
                     // SAFETY: Removal owns the live IRP and actor admission supplies its worker permit.
                     OwnedIrp::from_queued_raw(
@@ -720,6 +789,9 @@ impl CompletionReactor {
                         crate::irp::notification::IrpNotification::Worker(notification),
                     )
                 };
+                // Ordinary service can remove a writeback capture. Its queue reservation
+                // always belongs to the captured class, independent of the execution slot.
+                release_operation_reservation(self.pending_budget(owned.execution_class()));
                 let index = self.reserve_active_slot(class).unwrap_or_else(|_| {
                     KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
                 });

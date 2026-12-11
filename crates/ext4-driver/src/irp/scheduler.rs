@@ -18,6 +18,8 @@ const OWNERSHIP_SLOTS: core::ops::Range<usize> = 45..46;
 pub(crate) enum ExecutionClass {
     /// User work may block in Cache Manager while paging completes independently.
     Ordinary,
+    /// File writes and flushes can be required before the oplock owner can acknowledge.
+    Writeback,
     /// Cache and Memory Manager I/O needed by already admitted user work.
     Paging,
     /// Oplock acknowledgements and byte-range unlocks release existing waiters.
@@ -32,12 +34,19 @@ impl ExecutionClass {
     /// Disjoint execution slots also determine each class's independent notification budget.
     pub(crate) const fn slots(self) -> core::ops::Range<usize> {
         match self {
-            Self::Ordinary => 0..44,
+            Self::Ordinary => 0..43,
+            Self::Writeback => 43..44,
             Self::Verification => 44..45,
             Self::Paging => 47..63,
             Self::Release => 46..47,
             Self::Finalization => 63..64,
         }
+    }
+
+    /// Ordinary FIFO service includes writes. Only the overflow reserve is restricted to
+    /// writeback, so independent writes can still run in parallel across ordinary slots.
+    pub(super) fn accepts(self, request: Self) -> bool {
+        self == request || (self == Self::Ordinary && request == Self::Writeback)
     }
 
     /// These classes return a status-only IRP without requiring a PASSIVE_LEVEL worker.
@@ -957,6 +966,25 @@ impl Scheduler {
             .any(|slot| slot.commit.is_some() || matches!(slot.phase, Phase::Commit { .. }))
     }
 
+    /// Overflow writeback cannot park behind a handle whose owner still needs this capacity.
+    pub(super) fn writeback_turn_available(&self, handle: HandleId) -> bool {
+        let admission = Admission::Handle {
+            handle,
+            lane: HandleOperationLane::Ordinary,
+        };
+        !self.slots.iter().any(|slot| {
+            slot.admission
+                .is_some_and(|earlier| admission.waits_for(earlier))
+        })
+    }
+
+    /// An external acknowledgment can depend on more work in this volume's ordinary queue.
+    pub(super) fn has_oplock_wait(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| matches!(slot.phase, Phase::Oplock))
+    }
+
     /// At most the unique snapshot lease holder can be draining the journal.
     pub(super) fn snapshot_waiter(&self) -> Option<usize> {
         self.slots
@@ -972,11 +1000,7 @@ impl Scheduler {
         if publication_idle && !self.has_commit_work() {
             return Ok(true);
         }
-        if self
-            .slots
-            .iter()
-            .any(|slot| matches!(slot.phase, Phase::Oplock))
-        {
+        if self.has_oplock_wait() {
             return Err(DriverError::DeviceBusy);
         }
         Ok(false)
@@ -1226,6 +1250,7 @@ mod tests {
         let mut slots = [None; MAX_OPERATIONS];
         for class in [
             ExecutionClass::Ordinary,
+            ExecutionClass::Writeback,
             ExecutionClass::Release,
             ExecutionClass::Paging,
             ExecutionClass::Finalization,

@@ -321,6 +321,146 @@ fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
     }
 }
 
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "the local CSQ and scheduler jointly retain all native fixtures through cancellation and retirement"
+)]
+#[expect(
+    clippy::expect_used,
+    reason = "each synthetic IRP and the reserved writeback capacity must be available to exercise the saturated queue"
+)]
+fn oplock_saturation_preserves_runnable_writeback_and_file_order() {
+    use crate::irp::scheduler::{Admission, AdmissionStart, HandleId, Phase};
+    let mut raw_device = wdk_sys::DEVICE_OBJECT::default();
+    let device = unsafe {
+        // SAFETY: The device outlives every IRP and the initialized actor.
+        KernelDevice::from_raw(&raw mut raw_device)
+    }
+    .expect("device");
+    let storage = UnsafeCell::new(MaybeUninit::<CompletionReactor>::uninit());
+    unsafe {
+        // SAFETY: This actor stays in final-address storage until the queue and scheduler are empty.
+        CompletionReactor::initialize_at(
+            storage.get().cast(),
+            device,
+            super::ReactorTarget::ControlDevice(crate::administration::ControlCatalog::empty()),
+            OperationalTrace::host_test(),
+        )
+        .expect("reactor");
+    }
+    let reactor = unsafe {
+        // SAFETY: The previous call initialized this exact storage.
+        &*storage.get().cast::<CompletionReactor>()
+    };
+    let mut active = wdk_sys::FILE_OBJECT::default();
+    let mut queued = wdk_sys::FILE_OBJECT::default();
+    let mut owner = wdk_sys::FILE_OBJECT::default();
+    let blocked = HandleId::from_address((&raw mut active).addr());
+    let mut irps = [wdk_sys::IRP::default(); 4];
+    let mut stacks = [wdk_sys::IO_STACK_LOCATION::default(); 4];
+    let mut runnable = core::ptr::null_mut();
+    for ((irp, stack), (major, file)) in irps.iter_mut().zip(&mut stacks).zip([
+        (super::DispatchMajor::FlushBuffers, &raw mut active),
+        (super::DispatchMajor::SetVolumeInformation, &raw mut queued),
+        (super::DispatchMajor::FlushBuffers, &raw mut queued),
+        (super::DispatchMajor::FlushBuffers, &raw mut owner),
+    ]) {
+        stack.MajorFunction = u8::try_from(major.table_index()).expect("major");
+        stack.FileObject = file;
+        irp.Tail
+            .Overlay
+            .__bindgen_anon_2
+            .__bindgen_anon_1
+            .CurrentStackLocation = core::ptr::from_mut(stack);
+        runnable = core::ptr::from_mut(irp);
+        let received = unsafe {
+            // SAFETY: The arrays retain distinct requests and stack locations through actor release.
+            super::ReceivedIrp::decode(device.as_ptr(), runnable)
+        }
+        .expect("request");
+        assert_eq!(reactor.receive(received, major), wdk_sys::STATUS_PENDING);
+    }
+    assert_eq!(reactor.writeback_pending.load(Ordering::Acquire), 3);
+    assert_eq!(reactor.ordinary_pending.load(Ordering::Acquire), 1);
+    assert!(
+        reactor
+            .remove_for_execution(ExecutionClass::Writeback)
+            .is_null()
+    );
+    reactor.with_scheduler(|scheduler| {
+        for index in ExecutionClass::Ordinary.slots() {
+            let waiting = scheduler
+                .reserve(ExecutionClass::Ordinary)
+                .expect("ordinary");
+            let admission = if index == 0 {
+                Admission::Handle {
+                    handle: blocked,
+                    lane: HandleOperationLane::Ordinary,
+                }
+            } else {
+                Admission::Device
+            };
+            assert_eq!(
+                scheduler.install(waiting, admission, false),
+                Some(AdmissionStart::Admitted)
+            );
+            assert_eq!(scheduler.take_ready(), Some(waiting));
+            assert!(scheduler.set_phase(waiting, Phase::Oplock));
+        }
+        assert!(!scheduler.available(ExecutionClass::Ordinary));
+        assert!(scheduler.available(ExecutionClass::Writeback));
+        assert!(scheduler.available(ExecutionClass::Release));
+    });
+    let raw = reactor.remove_for_execution(ExecutionClass::Writeback);
+    assert_eq!(raw, runnable);
+    let owned = unsafe {
+        // SAFETY: The synchronous traversal removed only the owner's independent flush.
+        super::OwnedIrp::from_queued_raw(device, raw)
+    };
+    super::release_operation_reservation(reactor.pending_budget(owned.execution_class()));
+    let reserve = reactor
+        .with_scheduler(|scheduler| scheduler.reserve(ExecutionClass::Writeback))
+        .expect("reserve");
+    assert!(
+        reactor
+            .remove_for_execution(ExecutionClass::Writeback)
+            .is_null()
+    );
+    assert_eq!(
+        owned
+            .prepare_result(Ok(crate::irp::IrpCompletion::EMPTY))
+            .notify(),
+        wdk_sys::STATUS_SUCCESS
+    );
+    reactor.with_scheduler(|scheduler| {
+        assert!(scheduler.complete(reserve));
+        for index in ExecutionClass::Ordinary.slots() {
+            let waiting = scheduler.identity(index).expect("delegated");
+            assert!(scheduler.reclaim_oplock(waiting));
+            assert!(scheduler.complete(waiting));
+        }
+    });
+    let raw = reactor.remove_for_execution(ExecutionClass::Ordinary);
+    assert!(!raw.is_null());
+    let owned = unsafe {
+        // SAFETY: The head of the shared FIFO has one completion owner after removal.
+        super::OwnedIrp::from_queued_raw(device, raw)
+    };
+    assert_eq!(owned.execution_class(), ExecutionClass::Writeback);
+    super::release_operation_reservation(reactor.pending_budget(owned.execution_class()));
+    assert_eq!(
+        owned.prepare_cancelled().notify(),
+        wdk_sys::STATUS_CANCELLED
+    );
+    assert_eq!(reactor.writeback_pending.load(Ordering::Acquire), 1);
+    assert_eq!(reactor.ordinary_pending.load(Ordering::Acquire), 1);
+    unsafe {
+        // SAFETY: Teardown cancels the last two pending requests with their fixtures still live.
+        CompletionReactor::release_at(storage.get().cast());
+    }
+}
+
 #[derive(Debug)]
 struct TestOperation;
 

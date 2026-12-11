@@ -879,6 +879,8 @@ pub(crate) struct CompletionReactor {
     oplock_completion_head: UnsafeCell<LIST_ENTRY>,
     /// Ordinary pending queue budget; execution capacity is independently reserved.
     ordinary_pending: AtomicUsize,
+    /// Exhausting ordinary queue capacity cannot exclude oplock owner writeback.
+    writeback_pending: AtomicUsize,
     /// Release requests have independent queue and notification admission.
     release_pending: AtomicUsize,
     /// Kernel verification cannot queue behind an oplock acknowledgment or paging I/O.
@@ -1351,6 +1353,7 @@ impl CompletionReactor {
             }
             if self.state() == ReactorState::Draining
                 && self.ordinary_pending.load(Ordering::Acquire) == 0
+                && self.writeback_pending.load(Ordering::Acquire) == 0
                 && self.release_pending.load(Ordering::Acquire) == 0
                 && self.verification_pending.load(Ordering::Acquire) == 0
                 && self.paging_pending.load(Ordering::Acquire) == 0

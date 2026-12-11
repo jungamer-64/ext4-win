@@ -718,7 +718,7 @@ fn open_handle_lane(
         return Err(DriverError::FileClosed);
     }
     match execution {
-        ExecutionClass::Ordinary => Ok(HandleOperationLane::Ordinary),
+        ExecutionClass::Ordinary | ExecutionClass::Writeback => Ok(HandleOperationLane::Ordinary),
         ExecutionClass::Release => Ok(HandleOperationLane::Release),
         ExecutionClass::Paging | ExecutionClass::Verification | ExecutionClass::Finalization => {
             Err(DriverError::InternalInvariantViolation)
