@@ -478,10 +478,14 @@ impl Scheduler {
 
     /// Whether maintenance can progress while every request class is occupied.
     pub(crate) fn ownership_available(&self) -> bool {
-        !self.draining
-            && self.slots.iter().enumerate().any(|(index, slot)| {
-                OWNERSHIP_SLOTS.contains(&index) && matches!(slot.phase, Phase::Vacant)
-            })
+        !self.draining && self.ownership_idle()
+    }
+
+    /// Closing joins existing physical ownership I/O even after admission has stopped.
+    pub(crate) fn ownership_idle(&self) -> bool {
+        self.slots
+            .get(OWNERSHIP_SLOTS)
+            .is_some_and(|slots| slots.iter().all(|slot| matches!(slot.phase, Phase::Vacant)))
     }
 
     /// Establishes generation and actor ownership once for either request or maintenance admission.
@@ -1503,6 +1507,30 @@ mod tests {
             scheduler.request_cancel(slot.index()),
             CancelDisposition::Ignored
         );
+    }
+
+    #[test]
+    fn failed_close_can_join_ownership_after_retirement_starts() {
+        let mut scheduler = initialized_scheduler();
+        let close = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
+        assert!(scheduler.request_closing_wait(close, WaitCondition::JournalClean));
+        assert_eq!(scheduler.grant_wait(close.index()), Some(close));
+        assert!(scheduler.set_phase(close, Phase::Lower));
+        let renewal = require_some!(scheduler.reserve_ownership());
+        scheduler.begin_drain();
+        assert!(scheduler.reclaim_phase(close, |phase| matches!(phase, Phase::Lower)));
+        assert!(scheduler.request_closing_wait(close, WaitCondition::SessionDrain));
+        assert_eq!(
+            scheduler.request_cancel(close.index()),
+            CancelDisposition::Ignored
+        );
+        assert!(!scheduler.ownership_idle());
+        assert!(scheduler.complete(renewal));
+        assert!(scheduler.ownership_idle());
+        assert!(!scheduler.ownership_available());
+        assert_eq!(scheduler.grant_wait(close.index()), Some(close));
+        assert!(scheduler.complete(close));
+        assert!(!scheduler.has_active());
     }
 
     /// Verifies pre-commit cancellation resumes without entering lower I/O and leaves no grant.

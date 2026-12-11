@@ -2029,8 +2029,7 @@ impl CompletionReactor {
                 CompletionEvent::durability_wait(0, readiness)
             }
             WaitCondition::SessionDrain => {
-                let ownership_drained =
-                    self.with_scheduler(|scheduler| scheduler.ownership_available());
+                let ownership_drained = self.with_scheduler(|scheduler| scheduler.ownership_idle());
                 let drained = self.with_mounted_access(|access| access.session_work_drained());
                 CompletionEvent::durability_wait(
                     SESSION_DRAIN_BARRIER,
