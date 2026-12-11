@@ -5,6 +5,7 @@ use super::{
     file_information_query, identity, remove_namespace_link, single_name,
 };
 use std::{ffi::OsStr, io, path::Path};
+use windows_sys::Wdk::Storage::FileSystem::FileNamesInformation;
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
 
 /// Exercises alias opens, collision selection, wildcard matching, hard links and name tunneling.
@@ -81,8 +82,15 @@ fn lifecycle(directory: &Path) -> io::Result<()> {
             ));
         }
         let file = FileHandle::open(directory, 0x0010_0001, FILE_FLAG_BACKUP_SEMANTICS)?;
-        let query = directory_query(&file, Some(&first_alias), 512, DirectoryQuery::Single, 0)
-            .and_then(|record| single_name(&record, OsStr::new(first_name)));
+        let query = directory_query(
+            &file,
+            Some(&first_alias),
+            512,
+            DirectoryQuery::Single,
+            FileNamesInformation,
+            0,
+        )
+        .and_then(|record| single_name(&record, OsStr::new(first_name)));
         completed(query, file.close())?;
         std::fs::hard_link(first, hardlink)?;
         let hard_alias = alternate_name(hardlink)?;

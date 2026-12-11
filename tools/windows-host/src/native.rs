@@ -2071,6 +2071,7 @@ fn directory_query(
     pattern: Option<&str>,
     capacity: usize,
     query: DirectoryQuery,
+    class: i32,
     expected: u32,
 ) -> io::Result<Vec<u8>> {
     let mut expression = pattern.map(|value| wide(OsStr::new(value))).transpose()?;
@@ -2111,7 +2112,7 @@ fn directory_query(
                     &mut io_status,
                     bytes.as_mut_ptr().cast(),
                     capacity,
-                    FileNamesInformation,
+                    class,
                     SINGLE_WITHOUT_CURSOR_UPDATE,
                     pattern_pointer,
                 )
@@ -2128,7 +2129,7 @@ fn directory_query(
                 &mut io_status,
                 bytes.as_mut_ptr().cast(),
                 capacity,
-                FileNamesInformation,
+                class,
                 query != DirectoryQuery::Batch,
                 pattern_pointer,
                 query == DirectoryQuery::Restart,
@@ -2192,25 +2193,53 @@ pub fn verify_directory(directory: &Path) -> io::Result<()> {
     let file = FileHandle::open(directory, 0x0010_0001, FILE_FLAG_BACKUP_SEMANTICS)?;
     let result = (|| {
         single_name(
-            &directory_query(&file, Some("entry-000001"), 256, Independent, 0)?,
+            &directory_query(
+                &file,
+                Some("entry-000001"),
+                256,
+                Independent,
+                FileNamesInformation,
+                0,
+            )?,
             OsStr::new("entry-000001"),
         )?;
-        let prefix = directory_query(&file, Some("entry-000000"), 16, Single, 0x8000_0005)?;
+        let prefix = directory_query(
+            &file,
+            Some("entry-000000"),
+            16,
+            Single,
+            FileNamesInformation,
+            0x8000_0005,
+        )?;
         if prefix.len() != 16 || u32::from_le_bytes(field(&prefix, 8)?) != 24 {
             return Err(io::Error::other("initial overflow prefix mismatch"));
         }
         single_name(
-            &directory_query(&file, Some("ignored-later-expression"), 256, Single, 0)?,
+            &directory_query(
+                &file,
+                Some("ignored-later-expression"),
+                256,
+                Single,
+                FileNamesInformation,
+                0,
+            )?,
             OsStr::new("entry-000000"),
         )?;
-        directory_query(&file, None, 256, Single, 0x8000_0006)?;
+        directory_query(&file, None, 256, Single, FileNamesInformation, 0x8000_0006)?;
         single_name(
-            &directory_query(&file, Some("entry-000001"), 256, Restart, 0)?,
+            &directory_query(
+                &file,
+                Some("entry-000001"),
+                256,
+                Restart,
+                FileNamesInformation,
+                0,
+            )?,
             OsStr::new("entry-000001"),
         )?;
-        directory_query(&file, None, 256, Single, 0x8000_0006)?;
+        directory_query(&file, None, 256, Single, FileNamesInformation, 0x8000_0006)?;
         single_name(
-            &directory_query(&file, None, 256, Restart, 0)?,
+            &directory_query(&file, None, 256, Restart, FileNamesInformation, 0)?,
             OsStr::new("entry-000001"),
         )
     })();
@@ -2218,15 +2247,22 @@ pub fn verify_directory(directory: &Path) -> io::Result<()> {
 
     let file = FileHandle::open(directory, 0x0010_0001, FILE_FLAG_BACKUP_SEMANTICS)?;
     let result = (|| {
-        directory_query(&file, Some("no-such-entry"), 256, Single, 0xc000_000f)?;
-        directory_query(&file, None, 256, Single, 0x8000_0006)?;
+        directory_query(
+            &file,
+            Some("no-such-entry"),
+            256,
+            Single,
+            FileNamesInformation,
+            0xc000_000f,
+        )?;
+        directory_query(&file, None, 256, Single, FileNamesInformation, 0x8000_0006)?;
         Ok(())
     })();
     completed(result, file.close())?;
 
     let file = FileHandle::open(directory, 0x0010_0001, FILE_FLAG_BACKUP_SEMANTICS)?;
     let result = (|| {
-        let bytes = directory_query(&file, Some("entry-*"), 76, Batch, 0)?;
+        let bytes = directory_query(&file, Some("entry-*"), 76, Batch, FileNamesInformation, 0)?;
         if bytes.len() != 76
             || u32::from_le_bytes(field(&bytes, 0)?) != 40
             || u32::from_le_bytes(field(&bytes, 40)?) != 0
@@ -2239,23 +2275,38 @@ pub fn verify_directory(directory: &Path) -> io::Result<()> {
         }
         let reference = FileHandle::open(directory, 0x0010_0001, FILE_FLAG_BACKUP_SEMANTICS)?;
         let compared = (|| {
-            let initial = directory_query(&reference, Some("entry-*"), 76, Batch, 0)?;
+            let initial = directory_query(
+                &reference,
+                Some("entry-*"),
+                76,
+                Batch,
+                FileNamesInformation,
+                0,
+            )?;
             if initial != bytes {
                 return Err(io::Error::other(
                     "independent directory cursors started at different entries",
                 ));
             }
-            let expected = directory_query(&reference, None, 256, Single, 0)?;
+            let expected = directory_query(&reference, None, 256, Single, FileNamesInformation, 0)?;
             single_name(
-                &directory_query(&file, Some("entry-000000"), 256, Independent, 0)?,
+                &directory_query(
+                    &file,
+                    Some("entry-000000"),
+                    256,
+                    Independent,
+                    FileNamesInformation,
+                    0,
+                )?,
                 OsStr::new("entry-000000"),
             )?;
-            let prefix = directory_query(&file, None, 16, Single, 0x8000_0005)?;
+            let prefix =
+                directory_query(&file, None, 16, Single, FileNamesInformation, 0x8000_0005)?;
             if prefix.len() != 16 || prefix.get(8..) != expected.get(8..16) {
                 return Err(io::Error::other("continuation overflow prefix mismatch"));
             }
             single_name(
-                &directory_query(&file, None, 256, Single, 0)?,
+                &directory_query(&file, None, 256, Single, FileNamesInformation, 0)?,
                 &directory_name(&expected)?,
             )
         })();
@@ -2280,6 +2331,86 @@ fn verify_regular_file_case_flags(path: &Path) -> io::Result<()> {
         Ok(())
     })();
     completed(result, file.close())
+}
+
+/// Compares extended information with existing native queries on the same mounted fixture.
+/// # Errors
+/// Returns native query failures, incompatible lengths or fields, or explicit close failures.
+pub fn verify_extended_information(directory: &Path) -> io::Result<()> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FileFsFullSizeInformationEx, FileFsSizeInformation, FileIdInformation,
+        FileInternalInformation, FileStandardInformation,
+    };
+
+    // FILE_INFORMATION_CLASS values introduced after the windows-sys declarations used here.
+    const FILE_STAT_BASIC_INFORMATION_CLASS: i32 = 77;
+    const FILE_ID_ALL_EXTD_DIRECTORY_INFORMATION_CLASS: i32 = 80;
+    const FILE_ID_ALL_EXTD_BOTH_DIRECTORY_INFORMATION_CLASS: i32 = 81;
+
+    let name = "entry-000000";
+    let file = FileHandle::open(&directory.join(name), FILE_READ_ATTRIBUTES, 0)?;
+    let observation = (|| {
+        let stat = file_information_query(&file, FILE_STAT_BASIC_INFORMATION_CLASS, 104, 0)?;
+        let internal = file_information_query(&file, FileInternalInformation, 8, 0)?;
+        let id = file_information_query(&file, FileIdInformation, 24, 0)?;
+        let standard = file_information_query(&file, FileStandardInformation, 24, 0)?;
+        if stat.len() != 104
+            || stat.get(..8) != Some(internal.as_slice())
+            || stat.get(80..) != Some(id.as_slice())
+            || stat.get(40..56) != standard.get(..16)
+            || stat.get(64..68) != standard.get(16..20)
+            || field::<4>(&stat, 76)? != [0; 4]
+        {
+            return Err(io::Error::other(
+                "basic stat disagrees with file identity or standard information",
+            ));
+        }
+
+        let full = volume_information_query(&file, FileFsFullSizeInformationEx, 96, 0)?;
+        let size = volume_information_query(&file, FileFsSizeInformation, 24, 0)?;
+        let total = u64::from_le_bytes(field(&full, 0)?);
+        let available = u64::from_le_bytes(field(&full, 8)?);
+        let used = u64::from_le_bytes(field(&full, 48)?);
+        let reserved = u64::from_le_bytes(field(&full, 56)?);
+        if full.len() != 96
+            || full.get(..8) != size.get(..8)
+            || full.get(88..) != size.get(16..24)
+            || full.get(..16) != full.get(24..40)
+            || used
+                .checked_add(reserved)
+                .and_then(|value| value.checked_add(available))
+                != Some(total)
+        {
+            return Err(io::Error::other(
+                "extended volume size disagrees with allocation accounting",
+            ));
+        }
+        Ok::<_, io::Error>((internal, id))
+    })();
+    let (internal, id) = completed(observation, file.close())?;
+
+    let dir = FileHandle::open(directory, 0x0010_0001, FILE_FLAG_BACKUP_SEMANTICS)?;
+    let result = (|| {
+        let expected: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for (class, name_offset) in [
+            (FILE_ID_ALL_EXTD_DIRECTORY_INFORMATION_CLASS, 96),
+            (FILE_ID_ALL_EXTD_BOTH_DIRECTORY_INFORMATION_CLASS, 122),
+        ] {
+            let record = directory_query(&dir, Some(name), 256, DirectoryQuery::Restart, class, 0)?;
+            if field::<4>(&record, 0)? != [0; 4]
+                || u32::from_le_bytes(field(&record, 60)?) != 24
+                || record.get(72..80) != Some(internal.as_slice())
+                || record.get(80..96) != id.get(8..24)
+                || record.get(name_offset..) != Some(expected.as_slice())
+            {
+                return Err(io::Error::other(format!(
+                    "directory class {class} disagrees with the opened file name or references"
+                )));
+            }
+        }
+        Ok(())
+    })();
+    completed(result, dir.close())
 }
 
 /// Fills an exact owned host buffer from the operating system's cryptographic random source.

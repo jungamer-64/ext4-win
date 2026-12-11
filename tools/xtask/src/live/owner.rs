@@ -1286,6 +1286,7 @@ fn exercise_io(
     let directory = root.join("large-directory");
     println!("live filesystem I/O: verify native directory cursor contracts");
     windows_host::verify_directory(&directory)?;
+    windows_host::verify_extended_information(&directory)?;
     println!("live filesystem I/O: enumerate 100000 directory entries");
     let start = Instant::now();
     let mut first = None;
