@@ -252,6 +252,8 @@ pub(crate) enum WaitCondition {
     VolumeDurability,
     /// Session termination joins physical mutations, discard and MMP regardless of journal health.
     SessionDrain,
+    /// A previously ordered update may run only after the independent snapshot releases.
+    SnapshotOpen,
     /// Clean close waits until journal space is clean.
     JournalClean,
     /// Filesystem close is complete and its independent MMP release must acknowledge next.

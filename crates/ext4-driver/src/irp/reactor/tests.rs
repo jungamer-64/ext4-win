@@ -183,6 +183,144 @@ fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation() {
     }
 }
 
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "the fixture retains the IRP, stack, device and FILE_OBJECT until notification and actor release"
+)]
+#[expect(
+    clippy::expect_used,
+    reason = "the local IRP must be captured and both bounded slots must be available"
+)]
+fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
+    use crate::irp::scheduler::{Admission, AdmissionStart, HandleId, Phase, WaitCondition};
+    use crate::request::dispatch::AdmittedRequest;
+    use crate::request::operation::MutationRequestKind;
+    let mut raw_device = wdk_sys::DEVICE_OBJECT::default();
+    let mut raw_file = wdk_sys::FILE_OBJECT::default();
+    let device = unsafe {
+        // SAFETY: The fixture owns the device until actor release.
+        KernelDevice::from_raw(&raw mut raw_device)
+    }
+    .expect("device");
+    let file_object = unsafe {
+        // SAFETY: Both slots retain this same stable identity through completion.
+        KernelFileObject::from_raw(&raw mut raw_file)
+    }
+    .expect("file");
+    let storage = UnsafeCell::new(MaybeUninit::<CompletionReactor>::uninit());
+    unsafe {
+        // SAFETY: The model needs only initialized scheduler storage. No mounted access is
+        // available while the update is waiting, and release consumes this exact actor.
+        CompletionReactor::initialize_at(
+            storage.get().cast(),
+            device,
+            super::ReactorTarget::ControlDevice(crate::administration::ControlCatalog::empty()),
+            OperationalTrace::host_test(),
+        )
+        .expect("reactor");
+    }
+    let reactor = unsafe {
+        // SAFETY: Initialization succeeded in this retained storage.
+        &*storage.get().cast::<CompletionReactor>()
+    };
+    for condition in [WaitCondition::JournalClean, WaitCondition::SessionDrain] {
+        let major = super::DispatchMajor::SetVolumeInformation;
+        let mut stack = wdk_sys::IO_STACK_LOCATION {
+            MajorFunction: u8::try_from(major.table_index()).expect("volume update"),
+            FileObject: file_object.as_ptr(),
+            ..wdk_sys::IO_STACK_LOCATION::default()
+        };
+        let mut irp = wdk_sys::IRP::default();
+        irp.Tail
+            .Overlay
+            .__bindgen_anon_2
+            .__bindgen_anon_1
+            .CurrentStackLocation = &raw mut stack;
+        let received = unsafe {
+            // SAFETY: The device and IRP remain live until the test completes this request.
+            super::ReceivedIrp::decode(device.as_ptr(), &raw mut irp).expect("IRP")
+        };
+        let pending = super::PendingIrp::capture(received, major).expect("capture");
+        let owned = unsafe {
+            // SAFETY: The queue transfer and reclamation are synchronous with the fixture's sole owner.
+            super::OwnedIrp::from_queued_raw(device, pending.publish())
+        };
+        let prior = reactor.with_scheduler(|scheduler| {
+            let prior = scheduler.reserve(ExecutionClass::Ordinary).expect("first");
+            let admission = Admission::Handle {
+                handle: HandleId::from_address(file_object.as_ptr().addr()),
+                lane: HandleOperationLane::Ordinary,
+            };
+            assert_eq!(
+                scheduler.install(prior, admission, false),
+                Some(AdmissionStart::Admitted)
+            );
+            assert_eq!(scheduler.take_ready(), Some(prior));
+            assert!(scheduler.set_phase(prior, Phase::Passive));
+            prior
+        });
+        let index = reactor
+            .reserve_active_slot(ExecutionClass::Ordinary)
+            .expect("second");
+        let mut target =
+            super::ReactorTarget::ControlDevice(crate::administration::ControlCatalog::empty());
+        let admitted = AdmittedRequest::mutation(
+            owned,
+            MutationRequestKind::SetVolumeInformation,
+            OperationAdmission::Handle {
+                file_object,
+                lane: HandleOperationLane::Ordinary,
+            },
+            &mut target,
+        )
+        .expect("capture without a mounted session");
+        assert!(matches!(admitted, AdmittedRequest::OrderedMutation(_)));
+        let AdmittedRequest::OrderedMutation(request) = admitted else {
+            return;
+        };
+        reactor.install_ordered_mutation(index, request);
+        reactor.with_scheduler(|scheduler| {
+            assert!(scheduler.reclaim_phase(prior, |phase| matches!(phase, Phase::Passive)));
+            assert!(scheduler.request_wait(prior, condition));
+            assert!(scheduler.take_ready().is_none());
+            assert_eq!(scheduler.grant_wait(prior.index()), Some(prior));
+            assert!(scheduler.complete(prior));
+        });
+        reactor.grant_all_handle_turns();
+        let (identity, payload) = reactor
+            .with_slots(super::ActorSlots::take_ready)
+            .expect("handle grant");
+        assert_eq!(identity.index(), index);
+        reactor.publish_slot(
+            identity,
+            Phase::Waiting(WaitCondition::SnapshotOpen),
+            payload,
+        );
+        assert!(reactor.with_slots(super::ActorSlots::take_ready).is_none());
+        reactor.resume_after_snapshot(index);
+        let (resumed, payload) = reactor
+            .with_slots(super::ActorSlots::take_ready)
+            .expect("thaw");
+        assert_eq!(identity, resumed);
+        assert!(matches!(payload, SlotPayload::OrderedMutation(_)));
+        let SlotPayload::OrderedMutation(request) = payload else {
+            return;
+        };
+        assert_eq!(request.kind, MutationRequestKind::SetVolumeInformation);
+        assert_eq!(request.file_object, file_object);
+        assert_eq!(
+            request.owned.prepare_cancelled().notify(),
+            wdk_sys::STATUS_CANCELLED
+        );
+        assert!(reactor.with_scheduler(|scheduler| scheduler.complete(identity)));
+    }
+    unsafe {
+        // SAFETY: All captures have completed and neither slot retains any callback.
+        CompletionReactor::release_at(storage.get().cast());
+    }
+}
+
 #[derive(Debug)]
 struct TestOperation;
 

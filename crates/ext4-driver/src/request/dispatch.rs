@@ -893,16 +893,20 @@ pub(crate) fn admit_owned(
             Err(error) => return Err(AdmitOperationError::new(error, owned)),
         };
 
-    let operation = dispatch_admission(admission, owned, target, trace, finalization)?;
+    let operation = dispatch_admission(
+        admission,
+        operation_admission,
+        owned,
+        target,
+        trace,
+        finalization,
+    )?;
     match lifecycle_publication {
         LifecyclePublication::None => {}
         LifecyclePublication::Cleanup(prepared) => prepared.begin_cleanup(),
         LifecyclePublication::Close(prepared) => prepared.begin_close(),
     }
-    Ok(AdmittedRequest::Operation(AdmittedOperation::new(
-        operation,
-        operation_admission,
-    )))
+    Ok(operation)
 }
 
 /// Decodes the captured request without consuming its queued IRP.
@@ -1227,12 +1231,13 @@ fn prepare_handle_lane(
 /// its state machine.
 fn dispatch_admission(
     admission: Admission,
+    operation_admission: OperationAdmission,
     owned: OwnedIrp,
     target: &mut ReactorTarget,
     trace: crate::kernel::operational_trace::OperationalTrace,
     finalization: &mut crate::irp::FinalizationPool,
-) -> Result<Box<dyn CompletionOperation>, AdmitOperationError> {
-    match admission {
+) -> Result<AdmittedRequest, AdmitOperationError> {
+    let operation: Box<dyn CompletionOperation> = match admission {
         Admission::Snapshot => {
             target.with_mounted_access(|access| super::operation::snapshot(owned, access))
         }
@@ -1273,7 +1278,7 @@ fn dispatch_admission(
             target.with_mounted_access(|access| super::operation::raw_volume(owned, kind, access))
         }
         Admission::Mutation(kind) => {
-            target.with_mounted_access(|access| super::operation::mutation(owned, kind, access))
+            return AdmittedRequest::mutation(owned, kind, operation_admission, target);
         }
         Admission::Flush => {
             target.with_mounted_access(|access| super::operation::flush(owned, access))
@@ -1304,12 +1309,66 @@ fn dispatch_admission(
             DriverError::InvalidDeviceRequest,
             owned,
         )),
+    }?;
+    Ok(AdmittedRequest::Operation(AdmittedOperation::new(
+        operation,
+        operation_admission,
+    )))
+}
+
+/// Only the IRP and its ordering identity survive the wait. Ticket, epoch, key exclusion
+/// and mutation activity are acquired together on the granted turn.
+#[derive(Debug)]
+pub(crate) struct OrderedMutation {
+    /// Original captured request and cancellation owner.
+    pub(crate) owned: OwnedIrp,
+    /// Operation selected by the issuing thread's captures.
+    pub(crate) kind: MutationRequestKind,
+    /// Identity kept live by the IRP until terminal completion.
+    pub(crate) file_object: crate::state::KernelFileObject,
+}
+
+impl AdmittedRequest {
+    /// A successor on the same FILE_OBJECT cannot join a drain owned by its predecessor.
+    /// Device-scoped creates and paging requests already have their turn.
+    /// # Errors
+    /// Returns the original capture if immediate filesystem admission fails.
+    pub(crate) fn mutation(
+        owned: OwnedIrp,
+        kind: MutationRequestKind,
+        admission: OperationAdmission,
+        target: &mut ReactorTarget,
+    ) -> Result<Self, AdmitOperationError> {
+        match admission {
+            OperationAdmission::Handle {
+                file_object,
+                lane: HandleOperationLane::Ordinary,
+            } => Ok(Self::OrderedMutation(OrderedMutation {
+                owned,
+                kind,
+                file_object,
+            })),
+            OperationAdmission::Device => {
+                let operation = target.with_mounted_access(|access| {
+                    super::operation::mutation(owned, kind, access)
+                })?;
+                Ok(Self::Operation(AdmittedOperation::new(
+                    operation, admission,
+                )))
+            }
+            OperationAdmission::Handle { .. } => Err(AdmitOperationError::new(
+                DriverError::InternalInvariantViolation,
+                owned,
+            )),
+        }
     }
 }
 
 /// Admission either owns a scheduled operation or has already prepared terminal completion.
 #[derive(Debug)]
 pub(crate) enum AdmittedRequest {
+    /// The scheduler must grant this handle before filesystem admission.
+    OrderedMutation(OrderedMutation),
     /// An opened handle or device request retains its operation and scheduler lane.
     #[cfg_attr(
         test,

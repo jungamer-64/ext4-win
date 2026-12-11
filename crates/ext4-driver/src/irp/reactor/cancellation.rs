@@ -153,6 +153,8 @@ impl CompletionReactor {
                         let previous = core::mem::replace(event, cancelled);
                         *event = previous.prefer_cancellation(true);
                     }
+                    // The first turn reads the scheduler's sticky cancellation before admission.
+                    SlotPayload::OrderedMutation(_) => {}
                     SlotPayload::Waiting(_) => {
                         let SlotPayload::Waiting(operation) =
                             core::mem::replace(&mut slot.payload, SlotPayload::Empty)

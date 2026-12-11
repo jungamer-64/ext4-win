@@ -746,6 +746,10 @@ impl CompletionReactor {
                     })
                 });
                 let completion = match admitted {
+                    Ok(crate::request::dispatch::AdmittedRequest::OrderedMutation(request)) => {
+                        self.install_ordered_mutation(index, request);
+                        continue;
+                    }
                     Ok(crate::request::dispatch::AdmittedRequest::Operation(operation)) => {
                         self.install_admitted_at(index, operation);
                         continue;

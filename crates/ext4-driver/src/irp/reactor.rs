@@ -586,10 +586,12 @@ enum SlotPayload {
     Observation(Box<dyn CompletionOperation>),
     /// Scheduler or the sole actor owns no shell payload in this slot.
     Empty,
+    /// A captured update with handle ordering but no filesystem activity.
+    OrderedMutation(crate::request::dispatch::OrderedMutation),
     /// Operation parked behind a scheduler grant or timer.
     #[cfg(not(test))]
     Waiting(SuspendedOperation),
-    /// Next actor turn together with its event.
+    /// Next event, retained unchanged until handle dependencies have cleared.
     Ready {
         /// Owned continuation.
         operation: SuspendedOperation,
@@ -627,6 +629,7 @@ impl fmt::Debug for SlotPayload {
             #[cfg(not(test))]
             Self::Observation(_) => formatter.write_str("Observation"),
             Self::Empty => formatter.write_str("Empty"),
+            Self::OrderedMutation(_) => formatter.write_str("OrderedMutation"),
             #[cfg(not(test))]
             Self::Waiting(_) => formatter.write_str("Waiting"),
             Self::Ready { .. } => formatter.write_str("Ready"),
@@ -1156,6 +1159,45 @@ impl CompletionReactor {
         }
     }
 
+    /// Restores the captured update without replaying handle admission or media preflight.
+    fn resume_after_snapshot(&self, index: usize) {
+        self.with_scheduler(|scheduler| {
+            let ready = scheduler
+                .grant_wait(index)
+                .is_some_and(|identity| scheduler.set_phase(identity, Phase::Ready));
+            if !ready {
+                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+            }
+        });
+    }
+
+    /// Both initial and repeated preflight enter handle ordering exactly once.
+    fn install_ordered_mutation(
+        &self,
+        index: usize,
+        request: crate::request::dispatch::OrderedMutation,
+    ) {
+        let cancelled = self.take_cancel_bit(index);
+        self.with_slots(|slots| {
+            let identity = slots.scheduler.identity(index).unwrap_or_else(|| {
+                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
+            });
+            slots.publish(identity, |scheduler| {
+                scheduler.install(
+                    identity,
+                    super::scheduler::Admission::Handle {
+                        handle: super::scheduler::HandleId::from_address(
+                            request.file_object.as_ptr().addr(),
+                        ),
+                        lane: HandleOperationLane::Ordinary,
+                    },
+                    cancelled,
+                )?;
+                Some(SlotPayload::OrderedMutation(request))
+            });
+        });
+    }
+
     /// Installs an operation after cancellation was bound to its reserved fixed slot.
     #[cfg(not(test))]
     fn install_admitted_at(&self, index: usize, admitted: AdmittedOperation) {
@@ -1168,16 +1210,13 @@ impl CompletionReactor {
             slots.publish(identity, |scheduler| {
                 let start =
                     scheduler.install(identity, admission.scheduler_admission(), cancelled)?;
-                Some(match start {
-                    AdmissionStart::HandleTurn => SlotPayload::Waiting(operation),
-                    AdmissionStart::Cancelled => SlotPayload::Ready {
-                        operation,
-                        event: CompletionEvent::Core(OperationEvent::CancelRequested),
-                    },
-                    AdmissionStart::Admitted => SlotPayload::Ready {
-                        operation,
-                        event: CompletionEvent::Core(OperationEvent::Admitted),
-                    },
+                Some(SlotPayload::Ready {
+                    operation,
+                    event: CompletionEvent::Core(if start == AdmissionStart::Cancelled {
+                        OperationEvent::CancelRequested
+                    } else {
+                        OperationEvent::Admitted
+                    }),
                 })
             });
         });
@@ -1387,6 +1426,15 @@ impl CompletionReactor {
         }
     }
 
+    /// The snapshot can start between handle installation and ready delivery.
+    #[cfg(not(test))]
+    fn snapshot_open(&self) -> bool {
+        self.with_mounted_access(|access| {
+            access.storage_access().snapshot_phase()
+                == crate::kernel::stream::storage::SnapshotPhase::Open
+        })
+    }
+
     /// Advances every slot that already owns one concrete event, never probing waiting slots.
     #[cfg(not(test))]
     fn drive_ready_operations(&self) -> bool {
@@ -1397,6 +1445,40 @@ impl CompletionReactor {
             };
             let index = identity.index();
             let transition = match payload {
+                SlotPayload::OrderedMutation(request) => {
+                    if self.cancellation_is_pending(index) {
+                        OperationTransition::Complete(request.owned.prepare_cancelled())
+                    } else if !self.snapshot_open() {
+                        self.publish_slot(
+                            identity,
+                            Phase::Waiting(WaitCondition::SnapshotOpen),
+                            SlotPayload::OrderedMutation(request),
+                        );
+                        continue;
+                    } else {
+                        let admission = self.with_mounted_access(|access| {
+                            if let Err(error) = access.authorize_handle(request.file_object) {
+                                return Err(crate::request::operation::AdmitOperationError::new(
+                                    error,
+                                    request.owned,
+                                ));
+                            }
+                            crate::request::operation::mutation(request.owned, request.kind, access)
+                        });
+                        match admission {
+                            Ok(operation) => self.with_target(|target| {
+                                operation.advance(
+                                    CompletionEvent::Core(OperationEvent::Admitted),
+                                    target,
+                                )
+                            }),
+                            Err(error) => {
+                                let (error, owned) = error.into_parts();
+                                OperationTransition::Complete(owned.prepare_result(Err(error)))
+                            }
+                        }
+                    }
+                }
                 SlotPayload::Ready { operation, event } => {
                     self.with_target(|target| operation.advance(event, target))
                 }
@@ -1434,6 +1516,10 @@ impl CompletionReactor {
                         })
                     });
                     match admitted {
+                        Ok(crate::request::dispatch::AdmittedRequest::OrderedMutation(request)) => {
+                            self.install_ordered_mutation(index, request);
+                            return;
+                        }
                         Ok(crate::request::dispatch::AdmittedRequest::Operation(operation)) => {
                             self.install_admitted_at(index, operation);
                             return;
@@ -1839,7 +1925,6 @@ impl CompletionReactor {
     }
 
     /// Delivers admission after every required earlier handle operation relinquishes its lane.
-    #[cfg(not(test))]
     fn grant_all_handle_turns(&self) {
         let mut ready = self.with_scheduler(|scheduler| scheduler.ready_handle_turns());
         while ready != 0 {
@@ -1847,17 +1932,24 @@ impl CompletionReactor {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
             });
             ready &= !slot_bit(index);
-            let operation = self.with_slots(|slots| {
+            let cancelled = self.cancellation_is_pending(index);
+            self.with_slots(|slots| {
                 let Some(identity) = slots.scheduler.grant_handle_turn(index) else {
                     KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
                 };
-                slots.take_waiting(identity)
+                match &mut slots.slot_mut(identity).payload {
+                    SlotPayload::Ready { event, .. } => {
+                        if cancelled {
+                            *event = CompletionEvent::Core(OperationEvent::CancelRequested);
+                        }
+                    }
+                    SlotPayload::OrderedMutation(_) => {}
+                    _ => KernelWideInconsistency::completion_reactor_state_corruption().bugcheck(),
+                }
+                if !slots.scheduler.set_phase(identity, Phase::Ready) {
+                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+                }
             });
-            self.set_ready_operation_event(
-                index,
-                operation,
-                CompletionEvent::Core(OperationEvent::Admitted),
-            );
         }
     }
 
@@ -2027,6 +2119,12 @@ impl CompletionReactor {
                     Ok(!has_commit_work)
                 });
                 CompletionEvent::durability_wait(0, readiness)
+            }
+            WaitCondition::SnapshotOpen => {
+                if self.snapshot_open() {
+                    self.resume_after_snapshot(index);
+                }
+                return;
             }
             WaitCondition::SessionDrain => {
                 let ownership_drained = self.with_scheduler(|scheduler| scheduler.ownership_idle());
