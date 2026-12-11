@@ -242,7 +242,7 @@ impl DriverError {
             Self::NativeAdmissionDenied => wdk_sys::STATUS_CANT_WAIT,
             Self::PlanRevalidationRequired => STATUS_RETRY,
             Self::NativeAdmissionExhausted => wdk_sys::STATUS_IO_TIMEOUT,
-            Self::DeviceBusy => ntstatus(0xC000_009E),
+            Self::DeviceBusy => wdk_sys::STATUS_DEVICE_BUSY,
             Self::RawOutcomeUncertain => STATUS_DEVICE_DATA_ERROR,
             Self::CannotDelete => STATUS_CANNOT_DELETE,
             Self::VolumeDismounted => ntstatus(0xC000_026E),
@@ -484,6 +484,14 @@ mod tests {
         assert_eq!(
             DriverError::from(Error::UnsupportedVerity).ntstatus(),
             STATUS_NOT_SUPPORTED
+        );
+    }
+
+    #[test]
+    fn busy_admission_preserves_the_native_retry_status() {
+        assert_eq!(
+            DriverError::DeviceBusy.ntstatus(),
+            wdk_sys::STATUS_DEVICE_BUSY
         );
     }
 
