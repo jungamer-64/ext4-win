@@ -11,6 +11,8 @@ pub(crate) enum ReadRequestKind {
     QueryInformation,
     /// Extended-attribute query.
     QueryEa,
+    /// Native per-user quota query.
+    QueryQuota,
     /// Security descriptor query.
     QuerySecurity,
     /// Committed payload allocation query.
@@ -28,6 +30,8 @@ pub(crate) enum ReadRequestKind {
 enum PreparedReadRequest {
     /// Descriptor query pins one immutable UUID mapping before metadata reads can suspend.
     Security(crate::identity::IdentitySnapshot),
+    /// Quota selectors and emitted SIDs share this immutable mapping across I/O.
+    Quota(crate::identity::IdentitySnapshot),
     /// Regular-file data read with handle or paging stream authority.
     Data(crate::request::file_info::RegularFileDataAuthority),
     /// Non-data read class whose existing handle/device authority remains sufficient.
@@ -49,6 +53,8 @@ impl PreparedReadRequest {
                 .map(Self::Data)
         } else if kind == ReadRequestKind::QuerySecurity {
             access.identity_snapshot().map(Self::Security)
+        } else if kind == ReadRequestKind::QueryQuota {
+            access.identity_snapshot().map(Self::Quota)
         } else {
             Ok(Self::Other(kind))
         }
@@ -148,6 +154,7 @@ impl ReadRequestOperation {
             }
             PreparedReadRequest::Data(_)
             | PreparedReadRequest::Other(_)
+            | PreparedReadRequest::Quota(_)
             | PreparedReadRequest::Security(_) => Ok(None),
         }
     }
@@ -241,6 +248,14 @@ impl ReadRequestOperation {
             PreparedReadRequest::Other(ReadRequestKind::QueryEa) => {
                 crate::request::ea::query(owned.request(), read)
             }
+            PreparedReadRequest::Quota(mapping) => {
+                let mut request = owned.request();
+                crate::request::file_system_control::authorize_path_handle(&mut request, access)?;
+                if !access.mounted_profile().has_user_quotas() {
+                    return Err(DriverError::InvalidDeviceRequest);
+                }
+                crate::request::quota::query(request, read, &mapping.get().map)
+            }
             PreparedReadRequest::Security(mapping) => {
                 crate::request::security::query(owned.request(), read, &mapping.get().map)
             }
@@ -271,7 +286,11 @@ impl ReadRequestOperation {
                 crate::request::file_system_control::authorize_path_handle(&mut request, access)?;
                 crate::request::reparse::get_reparse_point(request, read)
             }
-            PreparedReadRequest::Other(ReadRequestKind::Read | ReadRequestKind::QuerySecurity) => {
+            PreparedReadRequest::Other(
+                ReadRequestKind::Read
+                | ReadRequestKind::QuerySecurity
+                | ReadRequestKind::QueryQuota,
+            ) => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                     .bugcheck()
             }

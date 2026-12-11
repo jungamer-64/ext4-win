@@ -390,6 +390,17 @@ unsafe extern "system" {
     ) -> u8;
 
     /// Copies effective user/primary-group SIDs while retaining and locking the captured subject.
+    pub(crate) fn ext4win_quota_query_subject(
+        irp: wdk_sys::PIRP,
+        sid: *mut u8,
+        length: *mut wdk_sys::ULONG,
+    ) -> wdk_sys::NTSTATUS;
+    pub(crate) fn ext4win_copy_quota_selectors(
+        irp: wdk_sys::PIRP,
+        destination: *mut u8,
+        capacity: wdk_sys::ULONG,
+        copied: *mut wdk_sys::ULONG,
+    ) -> wdk_sys::NTSTATUS;
     pub(crate) fn ext4win_creator_sids(
         subject: *mut wdk_sys::SECURITY_SUBJECT_CONTEXT,
         user: *mut u8,

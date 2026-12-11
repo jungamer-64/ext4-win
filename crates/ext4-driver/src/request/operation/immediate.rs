@@ -23,6 +23,8 @@ pub(crate) enum ImmediateRequestKind {
     QueryFeatures,
     /// Fscrypt key-status query from the committed epoch snapshot.
     GetEncryptionKeyStatus,
+    /// Native set-quota request subject to the mounted ledger's write authority.
+    SetQuota,
 }
 
 /// Explicit state of one immediate top-level operation.
@@ -79,6 +81,9 @@ impl MountedVolumeOperation for ImmediateRequestOperation {
         };
         let result = match event {
             OperationEvent::Admitted => match self.kind {
+                ImmediateRequestKind::SetQuota => {
+                    crate::request::quota::set(owned.request(), access)
+                }
                 ImmediateRequestKind::MarkHandle => {
                     crate::request::cluster_control::mark_handle(owned.request(), access)
                 }

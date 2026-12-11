@@ -1,5 +1,8 @@
 //! Requestor-context capture for requests that cross the PASSIVE_LEVEL device queue.
 
+mod quota;
+pub(crate) use quota::{PreparedQueryQuota, QuotaQueryAuthority, QuotaQueryStack, QuotaSelection};
+
 use alloc::boxed::Box;
 use core::{ffi::c_void, num::NonZeroUsize, ptr::NonNull};
 
@@ -821,9 +824,30 @@ impl QueueContextOwnership {
             Self::Cleanup | Self::Close => Err(DriverError::InternalInvariantViolation),
         }
     }
+
+    /// Borrows the retained subject and output of a quota query.
+    ///
+    /// # Errors
+    /// Requests without quota authority have no captured query or output.
+    pub(super) fn quota_query(&mut self) -> DriverResult<&mut PreparedQueryQuota> {
+        match self {
+            Self::Captured(context) => context.quota_query(),
+            Self::Cleanup | Self::Close => Err(DriverError::InternalInvariantViolation),
+        }
+    }
 }
 
 impl QueueContext {
+    /// Returns the retained selectors and output for a quota IRP.
+    ///
+    /// # Errors
+    /// A different request variant cannot authorize quota access.
+    pub(super) fn quota_query(&mut self) -> DriverResult<&mut PreparedQueryQuota> {
+        match &mut self.prepared {
+            PreparedRequest::QueryQuota(query) => Ok(query),
+            _ => Err(DriverError::InternalInvariantViolation),
+        }
+    }
     /// Paging must progress even while ordinary Cache Manager work owns its execution slots.
     pub(super) fn execution_class(&self) -> super::scheduler::ExecutionClass {
         self.execution
@@ -1213,6 +1237,10 @@ pub(crate) enum PreparedRequest {
     FlushBuffers,
     /// Extended-attribute query with an owned selection list.
     QueryEa(PreparedQueryEa),
+    /// User quota scope, selection, and reply destination captured at dispatch.
+    QueryQuota(PreparedQueryQuota),
+    /// Native quota limit change for which the issuing subject held volume management privilege.
+    SetQuota,
     /// Extended-attribute mutation.
     SetEa,
     /// Query-security request with locked output pages and a system mapping.
@@ -1507,6 +1535,12 @@ impl PreparedRequest {
                 ))
             }
             DispatchMajor::SetEa => Ok((Self::SetEa, generic_key())),
+            DispatchMajor::QueryQuota => PreparedQueryQuota::capture(target)
+                .map(|quota| (Self::QueryQuota(quota), generic_key())),
+            DispatchMajor::SetQuota => {
+                authorize_volume_management(target)?;
+                Ok((Self::SetQuota, generic_key()))
+            }
             DispatchMajor::QuerySecurity => {
                 let query = stack.query_security().map_err(IrpCompletion::from_error)?;
                 let capacity = query

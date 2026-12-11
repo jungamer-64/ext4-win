@@ -485,6 +485,33 @@ pub(crate) struct OpenedVolumeHandle {
     raw_extent: RawExtentPolicy,
     /// One-way raw-write retry authority after an uncertain lower outcome.
     raw_write_outcome: RawWriteOutcome,
+    /// User quota enumeration belongs to this exact FILE_OBJECT.
+    quota_cursor: QuotaCursor,
+}
+
+/// A single actor-published UID lower bound, with a distinct exhausted state.
+#[derive(Debug)]
+struct QuotaCursor(core::sync::atomic::AtomicU64);
+
+impl QuotaCursor {
+    /// All newly opened FILE_OBJECTs can start a scan at UID zero.
+    const fn new() -> Self {
+        Self(core::sync::atomic::AtomicU64::new(0))
+    }
+
+    /// Reads the UID to include in the next scan, or exhaustion after the last UID.
+    fn position(&self) -> Option<ext4_core::Ext4Uid> {
+        u32::try_from(self.0.load(core::sync::atomic::Ordering::Relaxed))
+            .ok()
+            .map(ext4_core::Ext4Uid::from_u32)
+    }
+
+    /// Publishes a cursor after completing the query output to the FILE_OBJECT.
+    fn publish(&self, next: Option<ext4_core::Ext4Uid>) {
+        let position = next.map_or(u64::MAX, |uid| u64::from(uid.as_u32()));
+        self.0
+            .store(position, core::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Direct-volume data authority retained from one successful create access check.
@@ -682,6 +709,7 @@ impl OpenedVolumeHandle {
             raw_access,
             raw_extent: RawExtentPolicy::FilesystemExtent,
             raw_write_outcome: RawWriteOutcome::Retryable,
+            quota_cursor: QuotaCursor::new(),
         }
     }
 
@@ -920,6 +948,8 @@ pub(super) struct OpenedHandleState {
     directory_notification_name: UnsafeCell<DirectoryNotificationName>,
     /// FILE_OBJECT-local continuation for ordinary EA enumeration.
     ea_cursor: UnsafeCell<EaCursor>,
+    /// FILE_OBJECT-local user quota scan position, independent of directory and EA cursors.
+    quota_cursor: QuotaCursor,
     /// Per-handle automatic timestamps, atomically observed by native Fast I/O.
     timestamps: HandleTimestampState,
 }
@@ -945,6 +975,7 @@ impl OpenedHandleState {
             normalized_name_access,
             directory_notification_name: UnsafeCell::new(DirectoryNotificationName::Unregistered),
             ea_cursor: UnsafeCell::new(EaCursor::START),
+            quota_cursor: QuotaCursor::new(),
             timestamps: HandleTimestampState::new(),
         }
     }
@@ -1825,6 +1856,30 @@ pub(crate) enum OpenedFileObject<'owner> {
 }
 
 impl<'owner> OpenedFileObject<'owner> {
+    /// Selects the quota cursor of the decoded FILE_OBJECT regardless of open kind.
+    #[expect(
+        unsafe_code,
+        reason = "the decoded active volume handle retains the quota cursor until the current actor step returns"
+    )]
+    fn quota_cursor(&self) -> &QuotaCursor {
+        match self {
+            Self::Node(opened) => &opened.handle().state.quota_cursor,
+            Self::Volume(opened) => unsafe {
+                // SAFETY: The active FILE_OBJECT borrow retains this driver-owned volume CCB.
+                &opened.handle.as_ref().quota_cursor
+            },
+        }
+    }
+
+    /// Returns the inclusive lower bound for the handle's next user quota scan.
+    pub(crate) fn quota_position(&self) -> Option<ext4_core::Ext4Uid> {
+        self.quota_cursor().position()
+    }
+
+    /// Updates the position once the corresponding quota records have been published.
+    pub(crate) fn publish_quota_position(&self, next: Option<ext4_core::Ext4Uid>) {
+        self.quota_cursor().publish(next);
+    }
     /// Decodes the filesystem-owned context pair according to the FSD-owned volume-open flag.
     /// # Errors
     ///

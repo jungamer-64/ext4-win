@@ -244,13 +244,17 @@ fn prepare_query(
                     output,
                 ),
                 QueryVolumeInformationClass::Attribute => {
-                    pack_attribute_information(output, operations.mounted_profile().access())
+                    let profile = operations.mounted_profile();
+                    pack_attribute_information(output, profile.access(), profile.has_user_quotas())
                 }
                 QueryVolumeInformationClass::FullSize => {
                     pack_full_size_information(geometry, sector, output)
                 }
                 QueryVolumeInformationClass::FullSizeEx => {
                     pack_full_size_information_ex(geometry, sector, output)
+                }
+                QueryVolumeInformationClass::Control => {
+                    pack_control_information(output, operations.mounted_profile().has_user_quotas())
                 }
                 QueryVolumeInformationClass::SectorSize => {
                     Err(DriverError::InternalInvariantViolation)
@@ -632,6 +636,7 @@ fn pack_full_size_information_ex(
 fn pack_attribute_information(
     output: &mut [u8],
     access: ext4_core::MediaAccess,
+    has_user_quotas: bool,
 ) -> DriverResult<IrpCompletion> {
     let header = core::mem::offset_of!(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName);
     let name_len = FILE_SYSTEM_NAME
@@ -662,6 +667,11 @@ fn pack_attribute_information(
             | FILE_SUPPORTS_EXTENDED_ATTRIBUTES
             | FILE_SUPPORTS_HARD_LINKS
             | wdk_sys::FILE_SUPPORTS_OPEN_BY_FILE_ID
+            | if has_user_quotas {
+                wdk_sys::FILE_VOLUME_QUOTAS
+            } else {
+                0
+            }
             | match access {
                 ext4_core::MediaAccess::ReadWrite => 0,
                 ext4_core::MediaAccess::ReadOnly => wdk_sys::FILE_READ_ONLY_VOLUME,
@@ -697,6 +707,37 @@ fn pack_attribute_information(
     } else {
         IrpCompletion::buffer_overflow(information)
     }
+}
+
+/// Reports the observable per-user quota ledger of the mounted volume. Quota volumes
+/// admit only read-only mounts, so the driver reports tracking without limit enforcement.
+///
+/// # Errors
+/// Returns a native information-length mismatch for an incomplete control record.
+fn pack_control_information(
+    output: &mut [u8],
+    has_user_quotas: bool,
+) -> DriverResult<IrpCompletion> {
+    use wdk_sys::FILE_FS_CONTROL_INFORMATION as Control;
+    let size = core::mem::size_of::<Control>();
+    let mut writer = fixed_record_writer(output, size)?;
+    writer.write_i64(
+        WireOffset::new(core::mem::offset_of!(Control, DefaultQuotaThreshold)),
+        -1,
+    )?;
+    writer.write_i64(
+        WireOffset::new(core::mem::offset_of!(Control, DefaultQuotaLimit)),
+        -1,
+    )?;
+    writer.write_u32(
+        WireOffset::new(core::mem::offset_of!(Control, FileSystemControlFlags)),
+        if has_user_quotas {
+            wdk_sys::FILE_VC_QUOTA_TRACK
+        } else {
+            0
+        },
+    )?;
+    information_length(size)
 }
 
 /// Encodes the seven specification-defined ULONG fields without native padding or excess output.
@@ -770,9 +811,31 @@ mod tests {
     };
 
     use super::{
-        pack_attribute_information, pack_device_information, volume_label_from_file_fs_label,
+        pack_attribute_information, pack_control_information, pack_device_information,
+        volume_label_from_file_fs_label,
     };
     use ext4_core::{Ext4VolumeLabel, FilesystemUuid};
+
+    #[test]
+    fn native_volume_information_reports_read_only_user_quota_support() -> Result<(), DriverError> {
+        let mut attributes = [0_u8; 32];
+        pack_attribute_information(&mut attributes, ext4_core::MediaAccess::ReadOnly, true)?;
+        let writer = LittleEndianInput::new(&attributes);
+        assert_ne!(
+            writer.read_u32(WireOffset::new(0))? & wdk_sys::FILE_VOLUME_QUOTAS,
+            0
+        );
+        let mut control = [0_u8; core::mem::size_of::<wdk_sys::FILE_FS_CONTROL_INFORMATION>()];
+        pack_control_information(&mut control, true)?;
+        let input = LittleEndianInput::new(&control);
+        assert_eq!(input.read_i64(WireOffset::new(24))?, -1);
+        assert_eq!(input.read_i64(WireOffset::new(32))?, -1);
+        assert_eq!(
+            input.read_u32(WireOffset::new(40))?,
+            wdk_sys::FILE_VC_QUOTA_TRACK
+        );
+        Ok(())
+    }
 
     /// Completes only filesystem reads; read-only noload mount must not issue media effects.
     /// # Errors
@@ -1234,7 +1297,10 @@ mod tests {
     #[test]
     fn attribute_information_reports_read_only_media() {
         let mut buffer = [0; 128];
-        assert!(pack_attribute_information(&mut buffer, ext4_core::MediaAccess::ReadOnly).is_ok());
+        assert!(
+            pack_attribute_information(&mut buffer, ext4_core::MediaAccess::ReadOnly, false)
+                .is_ok()
+        );
         let attributes = LittleEndianInput::new(&buffer).read_u32(WireOffset::new(
             core::mem::offset_of!(wdk_sys::FILE_FS_ATTRIBUTE_INFORMATION, FileSystemAttributes),
         ));
@@ -1244,8 +1310,11 @@ mod tests {
     #[test]
     fn attribute_information_reports_ext4_hard_links_and_file_id_opens() {
         let mut buffer = vec![0xA5; 128];
-        let written =
-            pack_attribute_information(buffer.as_mut_slice(), ext4_core::MediaAccess::ReadWrite);
+        let written = pack_attribute_information(
+            buffer.as_mut_slice(),
+            ext4_core::MediaAccess::ReadWrite,
+            false,
+        );
         assert_eq!(written, IrpCompletion::from_usize(20));
         let attributes = LittleEndianInput::new(buffer.as_slice()).read_u32(WireOffset::new(
             core::mem::offset_of!(wdk_sys::FILE_FS_ATTRIBUTE_INFORMATION, FileSystemAttributes),
@@ -1270,26 +1339,30 @@ mod tests {
 
         let mut exact = [0xA5; 20];
         assert_eq!(
-            pack_attribute_information(&mut exact, ext4_core::MediaAccess::ReadWrite),
+            pack_attribute_information(&mut exact, ext4_core::MediaAccess::ReadWrite, false),
             IrpCompletion::from_usize(20)
         );
         assert_eq!(buffer.get(..20), Some(exact.as_slice()));
 
         let mut short = [0xA5; 19];
         assert_eq!(
-            pack_attribute_information(&mut short, ext4_core::MediaAccess::ReadWrite),
+            pack_attribute_information(&mut short, ext4_core::MediaAccess::ReadWrite, false),
             IrpCompletion::buffer_overflow(19)
         );
         assert_eq!(buffer.get(..19), Some(short.as_slice()));
         let mut header_only = [0xA5; 12];
         assert_eq!(
-            pack_attribute_information(&mut header_only, ext4_core::MediaAccess::ReadWrite),
+            pack_attribute_information(&mut header_only, ext4_core::MediaAccess::ReadWrite, false),
             IrpCompletion::buffer_overflow(12)
         );
         assert_eq!(buffer.get(..12), Some(header_only.as_slice()));
         let mut missing_header = [0xA5; 11];
         assert_eq!(
-            pack_attribute_information(&mut missing_header, ext4_core::MediaAccess::ReadWrite),
+            pack_attribute_information(
+                &mut missing_header,
+                ext4_core::MediaAccess::ReadWrite,
+                false
+            ),
             Err(DriverError::InfoLengthMismatch)
         );
         assert_eq!(missing_header, [0xA5; 11]);

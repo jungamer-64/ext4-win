@@ -35,6 +35,10 @@ pub(crate) enum DispatchMajor {
     QueryEa,
     /// Extended-attribute mutation.
     SetEa,
+    /// User quota query.
+    QueryQuota,
+    /// User quota limit change.
+    SetQuota,
     /// Byte-range lock request.
     LockControl,
     /// Shutdown notification.
@@ -70,6 +74,8 @@ impl DispatchMajor {
             Self::Cleanup => 0x12,
             Self::QuerySecurity => 0x14,
             Self::SetSecurity => 0x15,
+            Self::QueryQuota => 0x19,
+            Self::SetQuota => 0x1A,
             Self::PlugAndPlay => 0x1B,
         }
     }

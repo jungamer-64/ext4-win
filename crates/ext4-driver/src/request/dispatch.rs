@@ -97,6 +97,8 @@ pub(crate) fn install(driver: &mut DRIVER_OBJECT) -> Result<(), DispatchInstallE
     table.set(DispatchMajor::FileSystemControl, file_system_control)?;
     table.set(DispatchMajor::DeviceControl, device_control)?;
     table.set(DispatchMajor::QueryEa, query_ea)?;
+    table.set(DispatchMajor::QueryQuota, query_quota)?;
+    table.set(DispatchMajor::SetQuota, set_quota)?;
     table.set(DispatchMajor::SetEa, set_ea)?;
     table.set(DispatchMajor::LockControl, lock_control)?;
     table.set(DispatchMajor::Shutdown, shutdown)?;
@@ -351,6 +353,34 @@ unsafe extern "C" fn query_ea(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     }
 }
 
+/// Receives a native user quota query while its issuing thread is still active.
+/// # Safety
+/// The I/O Manager must supply a live device and the current IRP with a query-quota stack.
+#[expect(
+    unsafe_code,
+    reason = "the registered WDK dispatch callback receives native IRP and device pointers"
+)]
+unsafe extern "C" fn query_quota(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
+    unsafe {
+        // SAFETY: The I/O Manager invokes this registered entry with a live IRP and device.
+        dispatch(device, irp, DispatchMajor::QueryQuota)
+    }
+}
+
+/// Receives a native request to change user quota limits.
+/// # Safety
+/// The I/O Manager must supply a live device and the current IRP with a set-quota stack.
+#[expect(
+    unsafe_code,
+    reason = "the registered WDK dispatch callback receives native IRP and device pointers"
+)]
+unsafe extern "C" fn set_quota(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
+    unsafe {
+        // SAFETY: The I/O Manager invokes this registered entry with a live IRP and device.
+        dispatch(device, irp, DispatchMajor::SetQuota)
+    }
+}
+
 /// Handles extended-attribute mutations.
 ///
 /// # Safety
@@ -555,6 +585,8 @@ const fn dispatch_policy(device_kind: DriverDeviceKind, major: DispatchMajor) ->
             | DispatchMajor::DirectoryControl
             | DispatchMajor::FlushBuffers
             | DispatchMajor::QueryEa
+            | DispatchMajor::QueryQuota
+            | DispatchMajor::SetQuota
             | DispatchMajor::SetEa
             | DispatchMajor::LockControl
             | DispatchMajor::Shutdown
@@ -580,6 +612,8 @@ const fn dispatch_policy(device_kind: DriverDeviceKind, major: DispatchMajor) ->
             | DispatchMajor::FileSystemControl
             | DispatchMajor::FlushBuffers
             | DispatchMajor::QueryEa
+            | DispatchMajor::QueryQuota
+            | DispatchMajor::SetQuota
             | DispatchMajor::SetEa
             | DispatchMajor::LockControl
             | DispatchMajor::QuerySecurity
@@ -894,6 +928,12 @@ fn classify_captured(owned: &OwnedIrp, target: &ReactorTarget) -> DriverResult<A
         )) => Admission::Directory,
         ActorRequest::Captured(PreparedRequest::QueryEa(_)) => {
             Admission::Read(ReadRequestKind::QueryEa)
+        }
+        ActorRequest::Captured(PreparedRequest::QueryQuota(_)) => {
+            Admission::Read(ReadRequestKind::QueryQuota)
+        }
+        ActorRequest::Captured(PreparedRequest::SetQuota) => {
+            Admission::Immediate(ImmediateRequestKind::SetQuota)
         }
         ActorRequest::Captured(PreparedRequest::QuerySecurity { .. }) => {
             Admission::Read(ReadRequestKind::QuerySecurity)

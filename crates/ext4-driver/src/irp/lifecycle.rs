@@ -14,6 +14,9 @@ pub(crate) use capture::{
     PreparedQueryDirectory, PreparedQueryEa, PreparedRead, PreparedRequest, PreparedSetInformation,
     PreparedWrite,
 };
+pub(crate) use capture::{
+    PreparedQueryQuota, QuotaQueryAuthority, QuotaQueryStack, QuotaSelection,
+};
 use capture::{QueueContext, QueueContextOwnership};
 
 /// Cache policy requested by this IRP independently of its FILE_OBJECT.
@@ -431,6 +434,23 @@ impl ActiveIrp<'_> {
             return Err(DriverError::InvalidParameter);
         }
         self.associated_system_buffer()
+    }
+
+    /// Whether the I/O manager supplied an output buffer with IRP-long ownership.
+    #[expect(
+        unsafe_code,
+        reason = "IRP transfer flags and MDL identity are immutable while dispatch owns the request"
+    )]
+    pub(super) fn has_managed_output(&self) -> bool {
+        let flags = unsafe {
+            // SAFETY: Dispatch retains the live IRP and its initialized transfer flags.
+            (*self.irp.as_ptr()).Flags
+        };
+        let mdl = unsafe {
+            // SAFETY: The I/O Manager's MDL association is stable while dispatch retains the IRP.
+            (*self.irp.as_ptr()).MdlAddress
+        };
+        flags & wdk_sys::IRP_BUFFERED_IO != 0 || !mdl.is_null()
     }
 
     /// Captures an opaque requestor buffer without creating a Rust reference to its bytes.
@@ -1333,6 +1353,19 @@ impl<'a> PendingIrpLease<'a> {
     /// Returns an invariant error when this is not a query-EA request.
     pub(crate) fn prepared_query_ea(&self) -> DriverResult<&PreparedQueryEa> {
         self.owner.context.query_ea()
+    }
+
+    /// Borrows the separately captured native buffer (if any) and the active IRP.
+    ///
+    /// # Errors
+    /// A request of a different major has no captured quota query.
+    pub(crate) fn quota_query_parts(
+        &mut self,
+    ) -> DriverResult<(&mut PreparedQueryQuota, ActiveIrp<'_>)> {
+        Ok((
+            self.owner.context.quota_query()?,
+            self.owner.target.active(),
+        ))
     }
 }
 

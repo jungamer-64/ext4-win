@@ -12,6 +12,7 @@ pub(crate) mod file_system_control;
 pub(crate) mod fsctl;
 pub(crate) mod operation;
 pub(crate) mod paging_file;
+pub(crate) mod quota;
 pub(crate) mod reparse;
 pub(crate) mod security;
 pub(crate) mod volume_info;

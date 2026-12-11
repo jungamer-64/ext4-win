@@ -473,6 +473,13 @@ pub struct MountedProfile {
 }
 
 impl MountedProfile {
+    /// Whether the admitted filesystem declares an internal user quota stream.
+    #[must_use]
+    pub const fn has_user_quotas(&self) -> bool {
+        self.superblock
+            .quota_inode(crate::QuotaKind::User)
+            .is_some()
+    }
     /// Starts a fresh physical primary observation using this mount's immutable interpretation.
     /// No mounted cache, epoch overlay, recovery state or media-write authority is borrowed.
     #[must_use]

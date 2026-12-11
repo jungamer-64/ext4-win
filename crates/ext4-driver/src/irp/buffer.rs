@@ -692,6 +692,30 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         })
     }
 
+    /// Takes quota selectors and the reply length from the quota-specific union arm.
+    ///
+    /// # Errors
+    /// Returns a missing FILE_OBJECT or an invalid I/O length at the capture boundary.
+    #[expect(
+        unsafe_code,
+        reason = "only the IRP_MJ_QUERY_QUOTA capture selects the QueryQuota stack arm"
+    )]
+    pub(crate) fn query_quota(self) -> DriverResult<super::QuotaQueryStack> {
+        let stack = self.location();
+        let query = unsafe {
+            // SAFETY: The query-quota major selects this arm for the retained stack.
+            stack.Parameters.QueryQuota
+        };
+        self.kernel_file_object()?;
+        Ok(super::QuotaQueryStack {
+            length: IrpBufferLength::from_ulong(query.Length)?,
+            list_length: IrpBufferLength::from_ulong(query.SidListLength)?,
+            has_start: !query.StartSid.is_null(),
+            restart: stack_flag(stack.Flags, wdk_sys::SL_RESTART_SCAN),
+            single: stack_flag(stack.Flags, wdk_sys::SL_RETURN_SINGLE_ENTRY),
+        })
+    }
+
     /// Returns the I/O Manager-captured EA-name list for a queue-time owned copy.
     /// # Errors
     ///
