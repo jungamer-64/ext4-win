@@ -208,6 +208,11 @@ impl CompletionReactor {
                     );
             }
             OplockSubmission::Pending => {
+                // The snapshot may already be waiting when an admitted operation reaches FsRtl.
+                // Re-evaluate before sleeping, without cancelling the delegated request.
+                if let Some(waiter) = self.with_scheduler(|scheduler| scheduler.snapshot_waiter()) {
+                    self.grant_available_wait(waiter);
+                }
                 if self.cancellation_is_pending(index) {
                     self.request_active_cancel(index);
                 }

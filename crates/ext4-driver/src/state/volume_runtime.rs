@@ -393,7 +393,6 @@ impl VolumeRuntime {
     }
 
     /// Whether journal space has no granted commit or published overlay awaiting checkpoint.
-    #[cfg(not(test))]
     pub(crate) fn publication_is_idle(&self) -> bool {
         self.active_mutations.get().load(Ordering::Acquire) == 0
             && self.coordinator.publication_is_idle()

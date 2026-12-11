@@ -254,6 +254,8 @@ pub(crate) enum WaitCondition {
     SessionDrain,
     /// A previously ordered update may run only after the independent snapshot releases.
     SnapshotOpen,
+    /// Snapshot exclusion must yield if an outstanding break can require ordinary writes.
+    SnapshotDrain,
     /// Clean close waits until journal space is clean.
     JournalClean,
     /// Filesystem close is complete and its independent MMP release must acknowledge next.
@@ -955,6 +957,31 @@ impl Scheduler {
             .any(|slot| slot.commit.is_some() || matches!(slot.phase, Phase::Commit { .. }))
     }
 
+    /// At most the unique snapshot lease holder can be draining the journal.
+    pub(super) fn snapshot_waiter(&self) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|slot| matches!(slot.phase, Phase::Waiting(WaitCondition::SnapshotDrain)))
+    }
+
+    /// FsRtl can need ordinary owner writeback before acknowledging a break. A reversible
+    /// freeze cannot wait for such a request while withholding that writeback.
+    /// # Errors
+    /// Returns a retryable busy status only while the journal still needs to drain.
+    pub(super) fn snapshot_ready(&self, publication_idle: bool) -> DriverResult<bool> {
+        if publication_idle && !self.has_commit_work() {
+            return Ok(true);
+        }
+        if self
+            .slots
+            .iter()
+            .any(|slot| matches!(slot.phase, Phase::Oplock))
+        {
+            return Err(DriverError::DeviceBusy);
+        }
+        Ok(false)
+    }
+
     /// Installs one wait condition from actor ownership.
     pub(crate) fn request_wait(&mut self, identity: SlotId, condition: WaitCondition) -> bool {
         self.set_phase(identity, Phase::Waiting(condition))
@@ -1509,6 +1536,35 @@ mod tests {
             scheduler.request_cancel(slot.index()),
             CancelDisposition::Ignored
         );
+    }
+
+    #[test]
+    fn snapshot_yields_to_oplock_writeback_in_either_arrival_order() {
+        for snapshot_first in [false, true] {
+            let mut scheduler = initialized_scheduler();
+            let snapshot = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
+            let opening = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
+            if snapshot_first {
+                assert!(scheduler.request_wait(snapshot, WaitCondition::SnapshotDrain));
+                assert_eq!(scheduler.snapshot_waiter(), Some(snapshot.index()));
+                assert_eq!(scheduler.snapshot_ready(false), Ok(false));
+            }
+            assert!(scheduler.set_phase(opening, Phase::Oplock));
+            if !snapshot_first {
+                assert!(scheduler.request_wait(snapshot, WaitCondition::SnapshotDrain));
+            }
+            assert_eq!(
+                scheduler.snapshot_ready(false),
+                Err(super::DriverError::DeviceBusy)
+            );
+            assert_eq!(scheduler.grant_wait(snapshot.index()), Some(snapshot));
+            assert!(scheduler.complete(snapshot));
+            assert_eq!(scheduler.snapshot_waiter(), None);
+            assert!(scheduler.reclaim_oplock(opening));
+            assert_eq!(scheduler.snapshot_ready(false), Ok(false));
+            assert!(scheduler.complete(opening));
+            assert_eq!(scheduler.snapshot_ready(true), Ok(true));
+        }
     }
 
     #[test]

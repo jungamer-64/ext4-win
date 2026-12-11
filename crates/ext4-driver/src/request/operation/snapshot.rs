@@ -212,7 +212,7 @@ impl SnapshotOperation {
                 work: SnapshotPhaseWork::Clean,
             };
             OperationTransition::Wait {
-                condition: WaitCondition::JournalClean,
+                condition: WaitCondition::SnapshotDrain,
                 suspended: self,
             }
         }
@@ -257,7 +257,7 @@ impl MountedVolumeOperation for SnapshotOperation {
                     work: SnapshotPhaseWork::Drain,
                 };
                 OperationTransition::Wait {
-                    condition: WaitCondition::JournalClean,
+                    condition: WaitCondition::SnapshotDrain,
                     suspended: self,
                 }
             }
@@ -315,6 +315,14 @@ impl MountedVolumeOperation for SnapshotOperation {
                         lease,
                         Err(DriverError::InternalInvariantViolation),
                     );
+                }
+                // A paging or cleanup mutation can enter between a grant and its delivery.
+                // Seal only in the actor turn that observes the final idle publication.
+                if let Err(error) = access.authorize_durability() {
+                    return Self::finish(owned, lease, Err(error));
+                }
+                if !access.publication_is_idle() {
+                    return self.cache(owned, lease, DriverVec::new());
                 }
                 lease.seal();
                 let request = StorageRequest::Flush {

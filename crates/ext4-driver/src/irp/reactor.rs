@@ -2120,6 +2120,16 @@ impl CompletionReactor {
                 });
                 CompletionEvent::durability_wait(0, readiness)
             }
+            WaitCondition::SnapshotDrain => {
+                let publication = self.with_mounted_access(|access| {
+                    access.authorize_durability()?;
+                    Ok(access.publication_is_idle())
+                });
+                let readiness = publication.and_then(|idle| {
+                    self.with_scheduler(|scheduler| scheduler.snapshot_ready(idle))
+                });
+                CompletionEvent::durability_wait(1, readiness)
+            }
             WaitCondition::SnapshotOpen => {
                 if self.snapshot_open() {
                     self.resume_after_snapshot(index);

@@ -2220,7 +2220,6 @@ impl MountedVolumeAccess<'_> {
     }
 
     /// Reports whether no mutation or checkpoint owns journal space.
-    #[cfg(not(test))]
     pub(crate) fn publication_is_idle(&self) -> bool {
         self.runtime.publication_is_idle()
     }
