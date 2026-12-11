@@ -36,7 +36,7 @@ typedef struct { PFILE_OBJECT SharedCacheMap; } SECTION_OBJECT_POINTERS;
 typedef struct {
     LARGE_INTEGER AllocationSize, FileSize, ValidDataLength;
 } CC_FILE_SIZES;
-typedef struct { ULONGLONG Epoch; ULONG NumberOfLinks, WritableData; } EXT4WIN_PUBLISHED_STREAM_METADATA;
+typedef struct { ULONGLONG Epoch; ULONG NumberOfLinks, CachedWritableData; } EXT4WIN_PUBLISHED_STREAM_METADATA;
 typedef struct {
     CC_FILE_SIZES Header;
     FAST_MUTEX HeaderMutex;
@@ -164,7 +164,7 @@ int main(void)
     stream.MainResource.readers = 1;
     assert(commit(FALSE, 0, FALSE, 1, 16384, 4096, 4096) == STATUS_SUCCESS);
     observe(TRUE, 1, 8192, 8192, 4096);
-    assert(stream.PublishedMetadata.NumberOfLinks == 2 && stream.PublishedMetadata.WritableData);
+    assert(stream.PublishedMetadata.NumberOfLinks == 2 && stream.PublishedMetadata.CachedWritableData);
     assert(commit(TRUE, 1, FALSE, 2, 8192, 8192, 12288) == STATUS_SUCCESS);
     observe(TRUE, 2, 8192, 8192, 12288);
     assert(!stream.CacheProjectionPending && reference_calls == 0 && cache_calls == 0);

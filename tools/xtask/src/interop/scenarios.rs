@@ -26,6 +26,7 @@ mod journal_image;
 mod journal_replay;
 mod live_recovery;
 mod mutation;
+mod quota;
 
 pub(crate) use htree::verify_htree_interop;
 pub(crate) use journal_fixtures::verify_journal_fixture_provenance;
@@ -91,6 +92,7 @@ pub(crate) fn verify_journal_interop(repository_root: &Path) -> TaskResult<()> {
         },
     ];
     let verification = (|| -> TaskResult<()> {
+        quota::verify_quota_mutation(linux, &temporary_root)?;
         inode::verify_inode_contracts(linux, &temporary_root)?;
         orphan::verify_orphan_recovery(linux, &temporary_root)?;
         verify_internal_mutation_profiles(linux, &temporary_root)?;

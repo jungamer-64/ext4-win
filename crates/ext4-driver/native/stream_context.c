@@ -42,7 +42,7 @@ typedef struct _EXT4WIN_PUBLISHED_STREAM_METADATA {
     ULONG FileAttributes;
     ULONG NumberOfLinks;
     ULONG Directory;
-    ULONG WritableData;
+    ULONG CachedWritableData;
 } EXT4WIN_PUBLISHED_STREAM_METADATA, *PEXT4WIN_PUBLISHED_STREAM_METADATA;
 
 typedef struct _EXT4WIN_FAST_IO_QUERY_SNAPSHOT {
@@ -54,7 +54,7 @@ typedef struct _EXT4WIN_FAST_IO_QUERY_SNAPSHOT {
 typedef struct _EXT4WIN_FAST_IO_TRANSFER_OBSERVATION {
     LONGLONG Eof;
     ULONG Flags;
-    UCHAR Cached, Media, Close, Mutation, ReadAccess, WriteAccess, Policy, WritableData, Archive;
+    UCHAR Cached, Media, Close, Mutation, ReadAccess, WriteAccess, Policy, CachedWritableData, Archive;
 } EXT4WIN_FAST_IO_TRANSFER_OBSERVATION;
 
 extern BOOLEAN NTAPI ext4win_fast_io_query_admit(ULONG flags, UCHAR read_access, UCHAR possible,
@@ -106,7 +106,7 @@ C_ASSERT(sizeof(EXT4WIN_STREAM_CONTEXT) <= MAXSHORT);
 C_ASSERT(sizeof(EXT4WIN_PUBLISHED_STREAM_METADATA) == 56);
 C_ASSERT(FIELD_OFFSET(EXT4WIN_PUBLISHED_STREAM_METADATA, CreationTime) == 8);
 C_ASSERT(FIELD_OFFSET(EXT4WIN_PUBLISHED_STREAM_METADATA, Directory) == 48);
-C_ASSERT(FIELD_OFFSET(EXT4WIN_PUBLISHED_STREAM_METADATA, WritableData) == 52);
+C_ASSERT(FIELD_OFFSET(EXT4WIN_PUBLISHED_STREAM_METADATA, CachedWritableData) == 52);
 
 static VOID
 ext4win_trace_selected(
@@ -192,13 +192,13 @@ VOID NTAPI ext4win_stream_mark_paging_file(PVOID header)
 
 /* Only the coherent committed inode projection determines data protection. */
 BOOLEAN NTAPI
-ext4win_stream_data_writable(PVOID header)
+ext4win_stream_cached_data_writable(PVOID header)
 {
     PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(header);
     BOOLEAN writable;
     if (stream == NULL) { return FALSE; }
     ExAcquireFastMutex(&stream->HeaderMutex);
-    writable = (stream->MetadataValid != 0) && (stream->PublishedMetadata.WritableData != 0);
+    writable = (stream->MetadataValid != 0) && (stream->PublishedMetadata.CachedWritableData != 0);
     ExReleaseFastMutex(&stream->HeaderMutex);
     return writable;
 }
@@ -209,7 +209,7 @@ ext4win_stream_section_io_available(PEXT4WIN_STREAM_CONTEXT stream, ULONG protec
 {
     PEXT4WIN_STREAM_CONTEXT volume = (stream->Kind == 2) ? stream : stream->VolumeStream;
     return volume != NULL && ext4win_storage_section_io(volume->RustState,
-        ext4win_stream_data_writable(&stream->Header), protection);
+        ext4win_stream_cached_data_writable(&stream->Header), protection);
 }
 
 static BOOLEAN
@@ -1217,7 +1217,7 @@ BOOLEAN NTAPI ext4win_fast_io_observe(PFILE_OBJECT file, EXT4WIN_FAST_IO_TRANSFE
     RtlZeroMemory(output, sizeof(*output));
     ExAcquireFastMutex(&stream->HeaderMutex);
     output->Eof = stream->Header.FileSize.QuadPart;
-    output->WritableData = (stream->MetadataValid != 0) && (stream->PublishedMetadata.WritableData != 0);
+    output->CachedWritableData = (stream->MetadataValid != 0) && (stream->PublishedMetadata.CachedWritableData != 0);
     output->Archive = (stream->MetadataValid != 0) && ((stream->PublishedMetadata.FileAttributes & FILE_ATTRIBUTE_ARCHIVE) != 0);
     ExReleaseFastMutex(&stream->HeaderMutex);
     output->Flags = ext4win_file_flags(file);

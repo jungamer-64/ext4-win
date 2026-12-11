@@ -4,7 +4,7 @@ use super::scope::*;
 use super::view::EpochReadView;
 use crate::disk_format::quota::{QUOTA_PAGE_BYTES, QuotaHeader, QuotaPage};
 use crate::disk_format::superblock::RecoveryState;
-use crate::{QuotaBytes, QuotaGrace, QuotaInodes, QuotaKind, QuotaRecord, QuotaSubject};
+use crate::{QuotaGrace, QuotaKind, QuotaRecord, QuotaSubject};
 use core::num::NonZeroU64;
 
 /// Whether the mounted view can expose committed quota records.
@@ -43,11 +43,11 @@ impl QuotaVisibility {
 }
 
 /// A single internal quota stream. The cursor maps ext4 blocks; quota pages remain 1 KiB.
-struct QuotaStream {
+pub(super) struct QuotaStream {
     /// Resolves extents for the current view only.
     mapping: ExtentMappingCursor,
     /// Bounds established from the same inode and its on-disk header.
-    header: QuotaHeader,
+    pub(super) header: QuotaHeader,
     /// Reusable page buffer, including across ext4 blocks larger than a quota page.
     page: Vec<u8>,
 }
@@ -58,7 +58,11 @@ impl QuotaStream {
     /// # Errors
     /// Rejects a non-regular, unlinked or protected inode and missing initialized metadata.
     /// Storage suspensions are propagated to the operation owning the view.
-    fn open(view: &mut EpochReadView<'_, '_>, id: InodeId, kind: QuotaKind) -> Result<Self> {
+    pub(super) fn open(
+        view: &mut EpochReadView<'_, '_>,
+        id: InodeId,
+        kind: QuotaKind,
+    ) -> Result<Self> {
         let inode = view
             .read_allocated_inode_record(id)?
             .ok_or(Error::InvalidQuota)?
@@ -86,6 +90,18 @@ impl QuotaStream {
             header,
             page,
         })
+    }
+
+    /// Resolves and loads an existing initialized page in the immutable epoch.
+    /// # Errors
+    /// Returns an invalid mapping, suspends for lower I/O, or propagates a lower failure.
+    pub(super) fn load_page(
+        &mut self,
+        view: &mut EpochReadView<'_, '_>,
+        page: QuotaPage,
+        bytes: &mut [u8],
+    ) -> Result<ByteOffset> {
+        read_page(view, &mut self.mapping, page, bytes)
     }
 
     /// Looks up exactly one record by the four radix bytes of its 32-bit identity.
@@ -208,6 +224,7 @@ fn read_page(
     else {
         return Err(Error::InvalidQuota);
     };
+    view.observe_resource(MutationResource::journal_block(physical_start))?;
     let physical = block_size
         .offset_of(physical_start)?
         .get()
@@ -219,42 +236,6 @@ fn read_page(
 }
 
 impl EpochReadView<'_, '_> {
-    /// Stages one positive release against the existing record in each enabled quota domain.
-    /// The caller must publish these postimages in the same batch that retires the allocation.
-    ///
-    /// # Errors
-    /// Rejects a missing or undersized charge; the caller must discard all staged images.
-    pub(super) fn release_quota_usage(
-        &mut self,
-        images: &mut super::metadata_image::MetadataImages,
-        owner: Ext4Owner,
-        project: crate::Ext4ProjectId,
-        space: QuotaBytes,
-        inodes: QuotaInodes,
-    ) -> Result<()> {
-        if space.as_u64() == 0 && inodes.as_u64() == 0 {
-            return Ok(());
-        }
-        for subject in [
-            QuotaSubject::User(owner.uid()),
-            QuotaSubject::Group(owner.gid()),
-            QuotaSubject::Project(project),
-        ] {
-            let Some(id) = self.superblock.quota_inode(subject.kind()) else {
-                continue;
-            };
-            let mut stream = QuotaStream::open(self, id, subject.kind())?;
-            let key = subject.tree_key();
-            let offset = stream
-                .read_terminal(self, key)?
-                .ok_or(Error::InvalidQuota)?;
-            stream
-                .header
-                .release(&mut stream.page, key, space, inodes)?;
-            images.patch(self, offset, &stream.page)?;
-        }
-        Ok(())
-    }
     /// Validates the fixed on-disk entry points of every declared internal quota stream.
     ///
     /// # Errors

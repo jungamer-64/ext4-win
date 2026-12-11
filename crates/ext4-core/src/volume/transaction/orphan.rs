@@ -95,18 +95,16 @@ pub(in crate::volume) fn prepare_orphan_batch(
             .insert(StagedInodeRecord::Recovering(inode))?;
         OrphanProgress::Remaining(allocation)
     };
-    let (clusters, mut next_superblock) = mutation.committed_cluster_state()?;
-    let mut images = mutation.recovery_images()?;
     if let Some((owner, project)) = ownership {
-        mutation.volume.release_quota_usage(
-            &mut images,
+        mutation.stage_orphan_quota_release(
             owner,
             project,
             QuotaBytes::from_bytes(retired_space),
             retired_inodes,
         )?;
     }
-    let mut metadata = images.into_blocks();
+    let (clusters, mut next_superblock) = mutation.committed_cluster_state()?;
+    let mut metadata = mutation.recovery_images()?.into_blocks();
     if matches!(progress, OrphanProgress::Complete) {
         clear_orphan_tracking(
             &mut mutation.volume,

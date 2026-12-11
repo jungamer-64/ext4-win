@@ -2,9 +2,54 @@
 
 use super::inode::{Ext4Gid, Ext4Uid};
 use crate::disk::block::ByteOffset;
-use crate::disk::endian::{DiskOffset, le_u16, le_u32, le_u64, put_fixed};
+use crate::disk::endian::{DiskOffset, le_u16, le_u32, le_u64, put_fixed, put_le_u16, put_le_u32};
 use crate::{Error, Result};
 use core::num::NonZeroU64;
+
+/// Signed change within the quota byte and inode domains. A transaction folds all changes
+/// to a subject before checking its limits, including simultaneous releases and charges.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct QuotaDelta {
+    /// Difference in charged bytes.
+    space: i128,
+    /// Difference in charged inode units.
+    inodes: i128,
+}
+
+impl QuotaDelta {
+    /// Translates the predecessor and successor measurements without narrowing either counter.
+    pub(crate) fn between(
+        before: (QuotaBytes, QuotaInodes),
+        after: (QuotaBytes, QuotaInodes),
+    ) -> Self {
+        // Both counters fit in u64 and the signed difference fits in i128.
+        Self {
+            space: i128::from(after.0.as_u64()).saturating_sub(i128::from(before.0.as_u64())),
+            inodes: i128::from(after.1.as_u64()).saturating_sub(i128::from(before.1.as_u64())),
+        }
+    }
+
+    /// Combines deltas before admission against the subject's record.
+    /// # Errors
+    /// Returns an overflow when the total cannot be represented.
+    pub(crate) fn combine(self, other: Self) -> Result<Self> {
+        Ok(Self {
+            space: self
+                .space
+                .checked_add(other.space)
+                .ok_or(Error::ArithmeticOverflow)?,
+            inodes: self
+                .inodes
+                .checked_add(other.inodes)
+                .ok_or(Error::ArithmeticOverflow)?,
+        })
+    }
+
+    /// A net zero change requires no tree access.
+    pub(crate) const fn is_zero(self) -> bool {
+        self.space == 0 && self.inodes == 0
+    }
+}
 
 /// Project identity stored in an ext4 inode; project zero is a valid accounting subject.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -174,13 +219,22 @@ impl QuotaPage {
     pub(crate) fn offset(self) -> ByteOffset {
         ByteOffset::new(u64::from(self.0) << 10)
     }
+
+    /// Exclusive page boundary or page index, depending on the owning field.
+    pub(crate) const fn index(self) -> u32 {
+        self.0
+    }
 }
 
 /// Validated bounds and grace periods shared by routing and record reads.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct QuotaHeader {
     /// All reachable pages are bounded by both this count and the inode's EOF.
     pages: u32,
+    /// Head of the singly linked list of completely unused pages.
+    pub(crate) unused: Option<QuotaPage>,
+    /// Head of the doubly linked list of partially occupied data pages.
+    pub(crate) available: Option<QuotaPage>,
     /// Durations selected by the quota administrator.
     pub(crate) grace: QuotaGrace,
 }
@@ -207,16 +261,122 @@ impl QuotaHeader {
         if pages < 2 || QuotaPage(pages).offset().get() > file_bytes {
             return Err(Error::InvalidQuota);
         }
-        let header = Self {
+        let mut header = Self {
             pages,
+            unused: None,
+            available: None,
             grace: QuotaGrace {
                 space_seconds: le_u32(page, DiskOffset::new(8))?,
                 inode_seconds: le_u32(page, DiskOffset::new(12))?,
             },
         };
-        header.page_reference(le_u32(page, DiskOffset::new(24))?)?;
-        header.page_reference(le_u32(page, DiskOffset::new(28))?)?;
+        header.unused = header.page_reference(le_u32(page, DiskOffset::new(24))?)?;
+        header.available = header.page_reference(le_u32(page, DiskOffset::new(28))?)?;
         Ok(header)
+    }
+
+    /// Exclusive upper page boundary and stream size.
+    pub(crate) const fn end(self) -> QuotaPage {
+        QuotaPage(self.pages)
+    }
+
+    /// Reserves a logical page at the end of the ledger.
+    /// # Errors
+    /// Rejects growth beyond the on-disk page-count field.
+    pub(crate) fn append_page(&mut self) -> Result<QuotaPage> {
+        let page = self.end();
+        self.pages = self.pages.checked_add(1).ok_or(Error::NoSpace)?;
+        Ok(page)
+    }
+
+    /// Persists the page inventory without modifying grace periods or flags.
+    /// # Errors
+    /// Rejects a truncated information page.
+    pub(crate) fn write_inventory(self, page: &mut [u8]) -> Result<()> {
+        put_le_u32(page, DiskOffset::new(20), self.pages)?;
+        put_le_u32(
+            page,
+            DiskOffset::new(24),
+            self.unused.map_or(0, QuotaPage::index),
+        )?;
+        put_le_u32(
+            page,
+            DiskOffset::new(28),
+            self.available.map_or(0, QuotaPage::index),
+        )
+    }
+
+    /// Installs a new child only in an unused routing slot.
+    /// # Errors
+    /// Rejects an occupied index or a truncated routing page.
+    pub(crate) fn insert_route(self, page: &mut [u8], digit: u8, child: QuotaPage) -> Result<()> {
+        if self.child(page, digit)?.is_some() {
+            return Err(Error::InvalidQuota);
+        }
+        put_le_u32(
+            page,
+            DiskOffset::new(usize::from(digit) << 2),
+            child.index(),
+        )
+    }
+
+    /// Reads and verifies the header and occupancy for a data or free page.
+    /// # Errors
+    /// Rejects corrupt links, mismatched count, or invalid page width.
+    pub(crate) fn data_page(self, page: &[u8]) -> Result<QuotaDataPage> {
+        let next = self.page_reference(le_u32(page, DiskOffset::new(0))?)?;
+        let previous = self.page_reference(le_u32(page, DiskOffset::new(4))?)?;
+        let entries = le_u16(page, DiskOffset::new(8))?;
+        let (records, _) = page
+            .get(DATA_HEADER_BYTES..QUOTA_PAGE_BYTES)
+            .ok_or(Error::InvalidQuota)?
+            .as_chunks::<RECORD_BYTES>();
+        let occupied = records
+            .iter()
+            .filter(|record| record.iter().any(|byte| *byte != 0))
+            .count();
+        if occupied != usize::from(entries) {
+            return Err(Error::InvalidQuota);
+        }
+        Ok(QuotaDataPage {
+            next,
+            previous,
+            entries,
+        })
+    }
+
+    /// Installs the first charge for a subject in a validated data page.
+    /// # Errors
+    /// Rejects an occupied subject, a full page or a delta outside the first-record domain.
+    pub(crate) fn insert_usage(
+        self,
+        page: &mut [u8],
+        key: u32,
+        delta: QuotaDelta,
+        now: u64,
+    ) -> Result<bool> {
+        let mut header = self.data_page(page)?;
+        let (slots, _) = page
+            .get_mut(DATA_HEADER_BYTES..QUOTA_PAGE_BYTES)
+            .ok_or(Error::InvalidQuota)?
+            .as_chunks_mut::<RECORD_BYTES>();
+        let mut empty = None;
+        for slot in slots {
+            if slot.iter().all(|byte| *byte == 0) {
+                if empty.is_none() {
+                    empty = Some(slot);
+                }
+            } else if le_u32(slot, DiskOffset::new(0))? == key {
+                return Err(Error::InvalidQuota);
+            }
+        }
+        let slot = empty.ok_or(Error::InvalidQuota)?;
+        let record = QuotaRecord::parse(slot)?.adjusted(delta, self.grace, now)?;
+        put_le_u32(slot, DiskOffset::new(0), key)?;
+        record.write_usage(slot)?;
+        header.entries = header.entries.checked_add(1).ok_or(Error::InvalidQuota)?;
+        header.write(page)?;
+        Ok(header.is_full())
     }
 
     /// A stored nonzero link must name a page after the fixed root.
@@ -275,20 +435,16 @@ impl QuotaHeader {
     /// # Errors
     /// A missing, ambiguous or inconsistent record cannot be used as an update destination.
     fn record_slot(self, page: &[u8], key: u32) -> Result<QuotaSlot> {
-        self.page_reference(le_u32(page, DiskOffset::new(0))?)?;
-        self.page_reference(le_u32(page, DiskOffset::new(4))?)?;
-        let entries = usize::from(le_u16(page, DiskOffset::new(8))?);
+        self.data_page(page)?;
         let (slots, _padding) = page
             .get(DATA_HEADER_BYTES..QUOTA_PAGE_BYTES)
             .ok_or(Error::InvalidQuota)?
             .as_chunks::<RECORD_BYTES>();
-        let mut occupied = 0_usize;
         let mut record = None;
         for (index, bytes) in slots.iter().enumerate() {
             if bytes.iter().all(|byte| *byte == 0) {
                 continue;
             }
-            occupied = occupied.checked_add(1).ok_or(Error::InvalidQuota)?;
             if le_u32(bytes, DiskOffset::new(0))? == key {
                 if record.is_some() {
                     return Err(Error::InvalidQuota);
@@ -300,50 +456,62 @@ impl QuotaHeader {
                 record = Some(QuotaSlot(offset));
             }
         }
-        if occupied != entries {
-            return Err(Error::InvalidQuota);
-        }
         record.ok_or(Error::InvalidQuota)
     }
 
-    /// Removes already-accounted ownership from a record without reallocating the quota tree.
+    /// Changes an existing record in place after checking both counters.
     /// # Errors
-    /// Rejects inconsistent occupancy, missing accounting or usage smaller than the release.
-    pub(crate) fn release(
+    /// Rejects inconsistent occupancy, invalid arithmetic or additional usage over a limit.
+    pub(crate) fn adjust(
         self,
         page: &mut [u8],
         key: u32,
-        space: QuotaBytes,
-        inodes: QuotaInodes,
+        delta: QuotaDelta,
+        now: u64,
     ) -> Result<()> {
         let slot = self.record_slot(page, key)?;
         let record = QuotaRecord::parse(slot.read(page)?)?;
-        let space_after = record
-            .space_used
-            .0
-            .checked_sub(space.0)
-            .ok_or(Error::InvalidQuota)?;
-        let inodes_after = record
-            .inodes_used
-            .0
-            .checked_sub(inodes.0)
-            .ok_or(Error::InvalidQuota)?;
+        let record = record.adjusted(delta, self.grace, now)?;
         let bytes = slot.write(page)?;
-        put_fixed(bytes, DiskOffset::new(48), &space_after.to_le_bytes())?;
-        put_fixed(bytes, DiskOffset::new(24), &inodes_after.to_le_bytes())?;
-        if space.0 != 0
-            && space_after.div_ceil(1024) <= record.space_soft_limit.map_or(0, QuotaBlocks::as_u64)
-        {
-            put_fixed(bytes, DiskOffset::new(56), &0_u64.to_le_bytes())?;
-        }
-        if inodes.0 != 0 && inodes_after <= record.inode_soft_limit.map_or(0, QuotaInodes::as_u64) {
-            put_fixed(bytes, DiskOffset::new(64), &0_u64.to_le_bytes())?;
-        }
-        if bytes.iter().all(|byte| *byte == 0) {
-            // vfsv1 uses an inode deadline of one to distinguish an empty UID 0 record from a free slot.
-            put_fixed(bytes, DiskOffset::new(64), &1_u64.to_le_bytes())?;
-        }
-        Ok(())
+        record.write_usage(bytes)
+    }
+}
+
+/// Allocator links on a quota data page, independent of the radix links that reference records.
+pub(crate) struct QuotaDataPage {
+    /// The next page on the current list.
+    pub(crate) next: Option<QuotaPage>,
+    /// The previous page when on the partially occupied list.
+    pub(crate) previous: Option<QuotaPage>,
+    /// Number of occupied records.
+    pub(crate) entries: u16,
+}
+
+impl QuotaDataPage {
+    /// Returns whether this page must leave the partially occupied list.
+    pub(crate) fn is_full(&self) -> bool {
+        usize::from(self.entries)
+            == QUOTA_PAGE_BYTES
+                .saturating_sub(DATA_HEADER_BYTES)
+                .checked_div(RECORD_BYTES)
+                .unwrap_or(0)
+    }
+
+    /// Encodes the list links and record count of the staged page.
+    /// # Errors
+    /// Rejects a truncated page.
+    pub(crate) fn write(&self, page: &mut [u8]) -> Result<()> {
+        put_le_u32(
+            page,
+            DiskOffset::new(0),
+            self.next.map_or(0, QuotaPage::index),
+        )?;
+        put_le_u32(
+            page,
+            DiskOffset::new(4),
+            self.previous.map_or(0, QuotaPage::index),
+        )?;
+        put_le_u16(page, DiskOffset::new(8), self.entries)
     }
 }
 
@@ -373,6 +541,66 @@ impl QuotaSlot {
 }
 
 impl QuotaRecord {
+    /// Computes both counters and deadlines before changing the page.
+    /// # Errors
+    /// Rejects usage outside the counter domain or a positive change beyond an active limit.
+    fn adjusted(self, delta: QuotaDelta, grace: QuotaGrace, now: u64) -> Result<Self> {
+        let bytes = adjusted_count(self.space_used.0, delta.space)?;
+        let inodes = adjusted_count(self.inodes_used.0, delta.inodes)?;
+        let space_deadline = updated_deadline(
+            bytes.div_ceil(1024),
+            delta.space,
+            self.space_soft_limit.map(QuotaBlocks::as_u64),
+            self.space_hard_limit.map(QuotaBlocks::as_u64),
+            self.space_deadline,
+            grace.space_seconds,
+            now,
+        )?;
+        let inode_deadline = updated_deadline(
+            inodes,
+            delta.inodes,
+            self.inode_soft_limit.map(QuotaInodes::as_u64),
+            self.inode_hard_limit.map(QuotaInodes::as_u64),
+            self.inode_deadline,
+            grace.inode_seconds,
+            now,
+        )?;
+        Ok(Self {
+            space_used: QuotaBytes(bytes),
+            inodes_used: QuotaInodes(inodes),
+            space_deadline,
+            inode_deadline,
+            ..self
+        })
+    }
+
+    /// Rewrites usage fields while preserving the record's independent policy and identifier.
+    /// # Errors
+    /// Rejects a truncated slot.
+    fn write_usage(self, bytes: &mut [u8]) -> Result<()> {
+        put_fixed(bytes, DiskOffset::new(48), &self.space_used.0.to_le_bytes())?;
+        put_fixed(
+            bytes,
+            DiskOffset::new(24),
+            &self.inodes_used.0.to_le_bytes(),
+        )?;
+        put_fixed(
+            bytes,
+            DiskOffset::new(56),
+            &self.space_deadline.map_or(0, NonZeroU64::get).to_le_bytes(),
+        )?;
+        put_fixed(
+            bytes,
+            DiskOffset::new(64),
+            &self.inode_deadline.map_or(0, NonZeroU64::get).to_le_bytes(),
+        )?;
+        if bytes.iter().all(|byte| *byte == 0) {
+            // vfsv1 reserves this escaped encoding for a populated all-zero record for ID 0.
+            put_fixed(bytes, DiskOffset::new(64), &1_u64.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
     /// Reads an occupied record, including the escaped encoding for an all-zero UID 0 record.
     ///
     /// # Errors
@@ -402,6 +630,53 @@ impl QuotaRecord {
             },
         })
     }
+}
+
+/// # Errors
+/// A negative or overflowing counter is outside the serialized usage domain.
+fn adjusted_count(current: u64, delta: i128) -> Result<u64> {
+    let value = i128::from(current)
+        .checked_add(delta)
+        .ok_or(Error::InvalidQuota)?;
+    u64::try_from(value).map_err(|_| Error::InvalidQuota)
+}
+
+/// Applies soft-limit grace in the counter's limit units, independently of the other counter.
+/// # Errors
+/// Rejects growth beyond an active limit or an unrepresentable deadline.
+fn updated_deadline(
+    after: u64,
+    delta: i128,
+    soft: Option<u64>,
+    hard: Option<u64>,
+    deadline: Option<NonZeroU64>,
+    grace: u32,
+    now: u64,
+) -> Result<Option<NonZeroU64>> {
+    if delta == 0 {
+        return Ok(deadline);
+    }
+    if delta > 0 && hard.is_some_and(|limit| after > limit) {
+        return Err(Error::DiskQuotaExceeded);
+    }
+    let above_soft = soft.is_some_and(|limit| after > limit);
+    if !above_soft {
+        return Ok(None);
+    }
+    if delta < 0 {
+        return Ok(deadline);
+    }
+    if let Some(deadline) = deadline {
+        if now >= deadline.get() {
+            return Err(Error::DiskQuotaExceeded);
+        }
+        return Ok(Some(deadline));
+    }
+    Ok(Some(
+        now.checked_add(u64::from(grace))
+            .and_then(|time| NonZeroU64::new(time.max(1)))
+            .ok_or(Error::InvalidTimestamp)?,
+    ))
 }
 
 #[cfg(test)]
@@ -456,6 +731,8 @@ mod tests {
         let mut page = [0_u8; 1024];
         let quota = QuotaHeader {
             pages: 8,
+            unused: None,
+            available: None,
             grace: QuotaGrace {
                 space_seconds: 60,
                 inode_seconds: 30,
@@ -489,6 +766,8 @@ mod tests {
     fn vfsv1_release_updates_usage_and_grace_at_the_soft_limit() -> Result<()> {
         let quota = QuotaHeader {
             pages: 8,
+            unused: None,
+            available: None,
             grace: QuotaGrace {
                 space_seconds: 60,
                 inode_seconds: 30,
@@ -511,22 +790,54 @@ mod tests {
         }
         let before = page;
         assert_eq!(
-            quota.release(&mut page, 12, QuotaBytes(1), QuotaInodes(4)),
+            quota.adjust(
+                &mut page,
+                12,
+                QuotaDelta {
+                    space: -1,
+                    inodes: -4
+                },
+                0
+            ),
             Err(Error::InvalidQuota)
         );
         assert_eq!(page, before);
-        quota.release(&mut page, 12, QuotaBytes(1024), QuotaInodes(1))?;
+        quota.adjust(
+            &mut page,
+            12,
+            QuotaDelta {
+                space: -1024,
+                inodes: -1,
+            },
+            0,
+        )?;
         let above = quota.record(&page, 12)?;
         assert_eq!(above.space_used, QuotaBytes(5120));
         assert_eq!(above.space_deadline, NonZeroU64::new(120));
         assert_eq!(above.inodes_used, QuotaInodes(2));
         assert_eq!(above.inode_deadline, None);
-        quota.release(&mut page, 12, QuotaBytes(1024), QuotaInodes(0))?;
+        quota.adjust(
+            &mut page,
+            12,
+            QuotaDelta {
+                space: -1024,
+                inodes: 0,
+            },
+            0,
+        )?;
         let at_limit = quota.record(&page, 12)?;
         assert_eq!(at_limit.space_used, QuotaBytes(4096));
         assert_eq!(at_limit.space_soft_limit, Some(QuotaBlocks(4)));
         assert_eq!(at_limit.space_deadline, None);
-        quota.release(&mut page, 0, QuotaBytes(512), QuotaInodes(1))?;
+        quota.adjust(
+            &mut page,
+            0,
+            QuotaDelta {
+                space: -512,
+                inodes: -1,
+            },
+            0,
+        )?;
         assert_eq!(le_u64(&page, DiskOffset::new(80))?, 1);
         assert_eq!(quota.record(&page, 0)?.inode_deadline, None);
         assert_eq!(quota.record(&page, 12)?, at_limit);

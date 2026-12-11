@@ -254,7 +254,8 @@ fn prepare_query(
                     pack_full_size_information_ex(geometry, sector, output)
                 }
                 QueryVolumeInformationClass::Control => {
-                    pack_control_information(output, operations.mounted_profile().has_user_quotas())
+                    let profile = operations.mounted_profile();
+                    pack_control_information(output, profile.access(), profile.has_user_quotas())
                 }
                 QueryVolumeInformationClass::SectorSize => {
                     Err(DriverError::InternalInvariantViolation)
@@ -709,13 +710,13 @@ fn pack_attribute_information(
     }
 }
 
-/// Reports the observable per-user quota ledger of the mounted volume. Quota volumes
-/// admit only read-only mounts, so the driver reports tracking without limit enforcement.
+/// Reports the mounted user's ledger and whether the mount can enforce quota admission.
 ///
 /// # Errors
 /// Returns a native information-length mismatch for an incomplete control record.
 fn pack_control_information(
     output: &mut [u8],
+    access: ext4_core::MediaAccess,
     has_user_quotas: bool,
 ) -> DriverResult<IrpCompletion> {
     use wdk_sys::FILE_FS_CONTROL_INFORMATION as Control;
@@ -731,10 +732,10 @@ fn pack_control_information(
     )?;
     writer.write_u32(
         WireOffset::new(core::mem::offset_of!(Control, FileSystemControlFlags)),
-        if has_user_quotas {
-            wdk_sys::FILE_VC_QUOTA_TRACK
-        } else {
-            0
+        match (has_user_quotas, access) {
+            (true, ext4_core::MediaAccess::ReadWrite) => wdk_sys::FILE_VC_QUOTA_ENFORCE,
+            (true, ext4_core::MediaAccess::ReadOnly) => wdk_sys::FILE_VC_QUOTA_TRACK,
+            (false, _) => 0,
         },
     )?;
     information_length(size)
@@ -826,13 +827,18 @@ mod tests {
             0
         );
         let mut control = [0_u8; core::mem::size_of::<wdk_sys::FILE_FS_CONTROL_INFORMATION>()];
-        pack_control_information(&mut control, true)?;
+        pack_control_information(&mut control, ext4_core::MediaAccess::ReadOnly, true)?;
         let input = LittleEndianInput::new(&control);
         assert_eq!(input.read_i64(WireOffset::new(24))?, -1);
         assert_eq!(input.read_i64(WireOffset::new(32))?, -1);
         assert_eq!(
             input.read_u32(WireOffset::new(40))?,
             wdk_sys::FILE_VC_QUOTA_TRACK
+        );
+        pack_control_information(&mut control, ext4_core::MediaAccess::ReadWrite, true)?;
+        assert_eq!(
+            LittleEndianInput::new(&control).read_u32(WireOffset::new(40))?,
+            wdk_sys::FILE_VC_QUOTA_ENFORCE
         );
         Ok(())
     }

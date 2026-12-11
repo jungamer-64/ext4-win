@@ -462,6 +462,11 @@ fn open_or_create(
     };
     operations.authorize_create()?;
     let parameters = owner.parameters();
+    if parameters.file_mode() == crate::irp::CreateFileMode::PagingFile
+        && operations.mounted_profile().has_internal_quotas()
+    {
+        return Err(DriverError::NotSupported);
+    }
     let lookup = target.resolve(
         LookupOptions {
             name_case: parameters.name_case(),

@@ -1,0 +1,507 @@
+//! Quota charges and ledger postimages owned by an ordinary metadata transaction.
+
+use super::*;
+use crate::disk_format::quota::{QUOTA_PAGE_BYTES, QuotaDelta, QuotaHeader, QuotaPage};
+use crate::volume::quota::QuotaStream;
+use crate::{Ext4ProjectId, QuotaBytes, QuotaInodes, QuotaKind, QuotaSubject};
+
+/// Charge belonging to one namespace inode, including its shared attribute references.
+struct InodeCharge {
+    /// Identity in the user and group ledgers.
+    owner: Ext4Owner,
+    /// Identity in the project ledger.
+    project: Ext4ProjectId,
+    /// Charged allocation and inode units.
+    usage: (QuotaBytes, QuotaInodes),
+}
+
+impl InodeCharge {
+    /// Projects the inode owner into the specified accounting domain.
+    const fn subject(&self, kind: QuotaKind) -> QuotaSubject {
+        match kind {
+            QuotaKind::User => QuotaSubject::User(self.owner.uid()),
+            QuotaKind::Group => QuotaSubject::Group(self.owner.gid()),
+            QuotaKind::Project => QuotaSubject::Project(self.project),
+        }
+    }
+}
+
+/// Changes for one domain, grouped by the ext4 radix key.
+#[derive(Default)]
+struct DomainChanges(Vec<(u32, QuotaDelta)>);
+
+impl DomainChanges {
+    /// Folds all inode contributions to a subject before the limit check.
+    /// # Errors
+    /// Returns counter overflow or fallible growth of the local change set.
+    fn add(&mut self, subject: QuotaSubject, delta: QuotaDelta) -> Result<()> {
+        if delta.is_zero() {
+            return Ok(());
+        }
+        let key = subject.tree_key();
+        if let Some((_, current)) = self.0.iter_mut().find(|(id, _)| *id == key) {
+            *current = current.combine(delta)?;
+        } else {
+            self.0.try_push((key, delta))?;
+        }
+        Ok(())
+    }
+
+    /// Applies one inode's changes, charging the destination for its full ownership on transfer.
+    /// # Errors
+    /// Returns arithmetic overflow or inability to stage a subject's change.
+    fn transition(
+        &mut self,
+        kind: QuotaKind,
+        before: Option<&InodeCharge>,
+        after: Option<&InodeCharge>,
+    ) -> Result<()> {
+        const ZERO: (QuotaBytes, QuotaInodes) =
+            (QuotaBytes::from_bytes(0), QuotaInodes::from_count(0));
+        if let (Some(before), Some(after)) = (before, after)
+            && before.subject(kind) == after.subject(kind)
+        {
+            return self.add(
+                after.subject(kind),
+                QuotaDelta::between(before.usage, after.usage),
+            );
+        }
+        if let Some(before) = before {
+            self.add(
+                before.subject(kind),
+                QuotaDelta::between(before.usage, ZERO),
+            )?;
+        }
+        if let Some(after) = after {
+            self.add(after.subject(kind), QuotaDelta::between(ZERO, after.usage))?;
+        }
+        Ok(())
+    }
+}
+
+/// One touched ledger page, retaining the original physical location until file growth.
+struct PageImage {
+    /// Quota-file page identity.
+    page: QuotaPage,
+    /// Existing allocation, if the page predated this transaction.
+    physical: Option<ByteOffset>,
+    /// Staged quota bytes.
+    bytes: Vec<u8>,
+}
+
+/// Private logical edits to one ledger, including allocator links and the radix path.
+struct QuotaFileEdit {
+    /// The predecessor mapping and header remain authoritative for existing-page reads.
+    stream: QuotaStream,
+    /// Successor allocator state.
+    header: QuotaHeader,
+    /// Most recent postimage for each changed page.
+    pages: Vec<PageImage>,
+}
+
+impl QuotaFileEdit {
+    /// Opens the committed ledger selected by the superblock.
+    /// # Errors
+    /// Rejects an invalid quota inode or header and propagates lower reads.
+    fn open(view: &mut EpochReadView<'_, '_>, id: InodeId, kind: QuotaKind) -> Result<Self> {
+        let stream = QuotaStream::open(view, id, kind)?;
+        Ok(Self {
+            header: stream.header,
+            stream,
+            pages: Vec::new(),
+        })
+    }
+
+    /// Loads an existing page or a previously staged successor.
+    /// # Errors
+    /// Rejects an unmapped page and propagates fallible I/O and allocation.
+    fn load(&mut self, view: &mut EpochReadView<'_, '_>, page: QuotaPage) -> Result<PageImage> {
+        if let Some(staged) = self.pages.iter().find(|staged| staged.page == page) {
+            return Ok(PageImage {
+                page,
+                physical: staged.physical,
+                bytes: memory::copied_slice(&staged.bytes)?,
+            });
+        }
+        let mut bytes = memory::repeated_vec(0, QUOTA_PAGE_BYTES)?;
+        let physical = self.stream.load_page(view, page, &mut bytes)?;
+        Ok(PageImage {
+            page,
+            physical: Some(physical),
+            bytes,
+        })
+    }
+
+    /// Keeps a sole successor for each page across subjects which share one data page.
+    /// # Errors
+    /// Returns inability to retain a newly edited page.
+    fn store(&mut self, image: PageImage) -> Result<()> {
+        if let Some(staged) = self
+            .pages
+            .iter_mut()
+            .find(|staged| staged.page == image.page)
+        {
+            *staged = image;
+            return Ok(());
+        }
+        self.pages.try_push(image)
+    }
+
+    /// Acquires a whole free page or appends a page to the quota inode.
+    /// # Errors
+    /// Rejects a corrupt free-list head and propagates read or allocation failure.
+    fn allocate_page(&mut self, view: &mut EpochReadView<'_, '_>) -> Result<PageImage> {
+        if let Some(free) = self.header.unused {
+            let mut page = self.load(view, free)?;
+            let data = self.header.data_page(&page.bytes)?;
+            if data.entries != 0
+                || data.previous.is_some()
+                || data.next == Some(free)
+                || self.header.available == Some(free)
+            {
+                return Err(Error::InvalidQuota);
+            }
+            self.header.unused = data.next;
+            page.bytes.fill(0);
+            return Ok(page);
+        }
+        Ok(PageImage {
+            page: self.header.append_page()?,
+            physical: None,
+            bytes: memory::repeated_vec(0, QUOTA_PAGE_BYTES)?,
+        })
+    }
+
+    /// Inserts usage in the available data page and advances its list when it fills.
+    /// # Errors
+    /// Rejects corrupt list connections, duplicate subjects, and invalid charges.
+    fn insert(
+        &mut self,
+        view: &mut EpochReadView<'_, '_>,
+        route: &[Option<QuotaPage>; 4],
+        key: u32,
+        delta: QuotaDelta,
+        now: u64,
+    ) -> Result<QuotaPage> {
+        let mut page = if let Some(available) = self.header.available {
+            let page = self.load(view, available)?;
+            let data = self.header.data_page(&page.bytes)?;
+            if data.previous.is_some()
+                || data.next == Some(available)
+                || data.is_full()
+                || data.entries == 0
+            {
+                return Err(Error::InvalidQuota);
+            }
+            page
+        } else {
+            self.allocate_page(view)?
+        };
+        if route.contains(&Some(page.page)) {
+            return Err(Error::InvalidQuota);
+        }
+        let full = self.header.insert_usage(&mut page.bytes, key, delta, now)?;
+        if full {
+            let mut data = self.header.data_page(&page.bytes)?;
+            if let Some(next) = data.next {
+                if route.contains(&Some(next)) || self.header.unused == Some(next) {
+                    return Err(Error::InvalidQuota);
+                }
+                let mut next_page = self.load(view, next)?;
+                let mut next_header = self.header.data_page(&next_page.bytes)?;
+                if next_header.previous != Some(page.page)
+                    || next_header.entries == 0
+                    || next_header.is_full()
+                {
+                    return Err(Error::InvalidQuota);
+                }
+                next_header.previous = None;
+                next_header.write(&mut next_page.bytes)?;
+                self.store(next_page)?;
+            }
+            self.header.available = data.next.take();
+            data.write(&mut page.bytes)?;
+        } else {
+            self.header.available = Some(page.page);
+        }
+        let id = page.page;
+        self.store(page)?;
+        Ok(id)
+    }
+
+    /// Applies a subject's net change and extends missing radix paths when needed.
+    /// # Errors
+    /// Returns invalid routing, a quota limit denial, or pre-commit storage failure.
+    fn adjust(
+        &mut self,
+        view: &mut EpochReadView<'_, '_>,
+        key: u32,
+        delta: QuotaDelta,
+        now: u64,
+    ) -> Result<()> {
+        let mut node = QuotaPage::ROOT;
+        let mut route = [None; 4];
+        let digits = key.to_be_bytes();
+        for (depth, digit) in digits.into_iter().enumerate() {
+            let terminal = depth == digits.len().saturating_sub(1);
+            *route.get_mut(depth).ok_or(Error::InvalidQuota)? = Some(node);
+            let mut current = self.load(view, node)?;
+            node = if let Some(child) = self.header.route(&current.bytes, digit)? {
+                if route.contains(&Some(child)) {
+                    return Err(Error::InvalidQuota);
+                }
+                if terminal {
+                    let mut page = self.load(view, child)?;
+                    self.header.adjust(&mut page.bytes, key, delta, now)?;
+                    return self.store(page);
+                }
+                child
+            } else {
+                let child = if terminal {
+                    self.insert(view, &route, key, delta, now)?
+                } else {
+                    let page = self.allocate_page(view)?;
+                    let id = page.page;
+                    if route.contains(&Some(id)) {
+                        return Err(Error::InvalidQuota);
+                    }
+                    self.store(page)?;
+                    id
+                };
+                self.header.insert_route(&mut current.bytes, digit, child)?;
+                self.store(current)?;
+                if terminal {
+                    return Ok(());
+                }
+                child
+            };
+        }
+        Err(Error::InvalidQuota)
+    }
+
+    /// Resolves page edits into journaled file writes, allocating normal ext4 blocks if needed.
+    /// Internal quota inode growth consumes free filesystem clusters without creating a charge.
+    /// # Errors
+    /// Returns metadata, I/O, extent growth, or physical space exhaustion errors.
+    fn stage(mut self, mutation: &mut MetadataMutation<'_, '_>, id: InodeId) -> Result<()> {
+        if self.stream.header != self.header {
+            let mut info = self.load(&mut mutation.volume, QuotaPage::INFO)?;
+            self.header.write_inventory(&mut info.bytes)?;
+            self.store(info)?;
+        }
+        let growing = self.stream.header.end() != self.header.end();
+        let mut growth = if growing {
+            let raw = mutation.volume.read_live_inode_record(id)?;
+            let inode = raw.parse()?;
+            Some((raw, mutation.mutable_extent_tree(&inode)?))
+        } else {
+            None
+        };
+        for page in self.pages {
+            let offset = if let Some(offset) = page.physical {
+                offset
+            } else {
+                let (_, tree) = growth.as_mut().ok_or(Error::InvalidQuota)?;
+                quota_page_growth_offset(mutation, tree, page.page)?
+            };
+            mutation.stage_file_write(
+                FileDataPersistence::Journaled,
+                RangeWrite {
+                    offset,
+                    bytes: page.bytes,
+                },
+            )?;
+        }
+        if let Some((mut raw, tree)) = growth {
+            let current = raw.parse()?.size().bytes();
+            let size = FileSize::from_bytes(current.max(self.header.end().offset().get()));
+            raw.set_encoded_size(
+                mutation
+                    .volume
+                    .superblock
+                    .inode_data_encoding()
+                    .encode_file_size(size)?,
+            )?;
+            mutation.stage_extent_tree(&mut raw, tree)?;
+            mutation.inode_updates.insert(raw.into())?;
+        }
+        Ok(())
+    }
+}
+
+/// Maps an appended quota page, staging a complete zero block before its first partial write.
+/// # Errors
+/// Rejects unsupported mappings and propagates physical allocation and size errors.
+fn quota_page_growth_offset(
+    mutation: &mut MetadataMutation<'_, '_>,
+    tree: &mut MutableExtentTree,
+    page: QuotaPage,
+) -> Result<ByteOffset> {
+    let block_size = mutation.volume.superblock.block_size();
+    let width = u64::from(block_size.bytes());
+    let position = page.offset().get();
+    let logical = LogicalBlock::try_from(position.checked_div(width).ok_or(Error::InvalidQuota)?)?;
+    let physical = match tree.map_logical(logical) {
+        BlockMapping::Physical(block) => block,
+        BlockMapping::Hole => {
+            let block = mutation.allocate_extent_block(tree, logical)?;
+            tree.insert_or_extend_initialized(logical, block)?;
+            mutation.stage_file_write(
+                FileDataPersistence::Journaled,
+                RangeWrite {
+                    offset: block_size.offset_of(block)?,
+                    bytes: memory::repeated_vec(
+                        0,
+                        usize::try_from(width).map_err(|_| Error::ArithmeticOverflow)?,
+                    )?,
+                },
+            )?;
+            block
+        }
+        BlockMapping::Uninitialized => return Err(Error::InvalidQuota),
+    };
+    let in_block = position.checked_rem(width).ok_or(Error::InvalidQuota)?;
+    Ok(ByteOffset::new(
+        block_size
+            .offset_of(physical)?
+            .get()
+            .checked_add(in_block)
+            .ok_or(Error::ArithmeticOverflow)?,
+    ))
+}
+
+impl MetadataMutation<'_, '_> {
+    /// Stages the release for one partial or terminal orphan batch.
+    /// # Errors
+    /// An absent or undersized charge makes the recovery update invalid.
+    pub(super) fn stage_orphan_quota_release(
+        &mut self,
+        owner: Ext4Owner,
+        project: Ext4ProjectId,
+        space: QuotaBytes,
+        inodes: QuotaInodes,
+    ) -> Result<()> {
+        let charge = InodeCharge {
+            owner,
+            project,
+            usage: (space, inodes),
+        };
+        let delta = QuotaDelta::between(
+            charge.usage,
+            (QuotaBytes::from_bytes(0), QuotaInodes::from_count(0)),
+        );
+        if delta.is_zero() {
+            return Ok(());
+        }
+        for kind in [QuotaKind::User, QuotaKind::Group, QuotaKind::Project] {
+            if let Some(id) = self.volume.superblock.quota_inode(kind) {
+                let mut ledger = QuotaFileEdit::open(&mut self.volume, id, kind)?;
+                ledger.adjust(&mut self.volume, charge.subject(kind).tree_key(), delta, 0)?;
+                ledger.stage(self, id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Derives owner transitions from the committed and staged inode records.
+    /// # Errors
+    /// Returns quota admission, malformed predecessor or staged metadata, and allocation errors.
+    #[inline(never)]
+    pub(super) fn stage_quota_usage(&mut self, now: Ext4Timestamp) -> Result<()> {
+        let superblock = self.volume.superblock;
+        if !superblock.has_internal_quotas() {
+            return Ok(());
+        }
+        let mut changes = [
+            (QuotaKind::User, DomainChanges::default()),
+            (QuotaKind::Group, DomainChanges::default()),
+            (QuotaKind::Project, DomainChanges::default()),
+        ];
+        for position in 0..self.inode_updates.len() {
+            let staged = self
+                .inode_updates
+                .record_at(position)
+                .ok_or(Error::InvalidInode)?;
+            let id = staged.id();
+            if superblock.is_quota_inode(id) {
+                continue;
+            }
+            let after = match staged {
+                StagedInodeRecord::Live(raw) => Some(InodeCharge::read(
+                    raw.raw(),
+                    &mut self.volume,
+                    &self.xattr_updates,
+                )?),
+                StagedInodeRecord::Deleted(_) => None,
+                StagedInodeRecord::Recovering(_) | StagedInodeRecord::Attribute(_) => continue,
+            };
+            let predecessor = self.volume.read_allocated_inode_record(id)?;
+            let before = match predecessor {
+                Some(raw) if !raw.flags()?.is_attribute_value() => {
+                    Some(InodeCharge::read(&raw, &mut self.volume, &[])?)
+                }
+                _ => None,
+            };
+            for (kind, ledger) in &mut changes {
+                if superblock.quota_inode(*kind).is_some() {
+                    ledger.transition(*kind, before.as_ref(), after.as_ref())?;
+                }
+            }
+        }
+        let now = u64::try_from(now.seconds()).unwrap_or(0);
+        for (kind, changes) in changes {
+            let Some(id) = superblock.quota_inode(kind) else {
+                continue;
+            };
+            let mut subjects = changes
+                .0
+                .into_iter()
+                .filter(|(_, delta)| !delta.is_zero())
+                .peekable();
+            if subjects.peek().is_none() {
+                continue;
+            }
+            let mut ledger = QuotaFileEdit::open(&mut self.volume, id, kind)?;
+            for (key, delta) in subjects {
+                ledger.adjust(&mut self.volume, key, delta, now)?;
+            }
+            ledger.stage(self, id)?;
+        }
+        Ok(())
+    }
+}
+
+impl InodeCharge {
+    /// Reads the physical byte charge and any per-reference EA inode charges.
+    /// # Errors
+    /// Returns malformed ownership, inode or attribute metadata and suspended storage reads.
+    fn read(
+        raw: &RawInodeRecord<Vec<u8>>,
+        volume: &mut EpochReadView<'_, '_>,
+        xattrs: &[BlockImage],
+    ) -> Result<Self> {
+        let superblock = volume.superblock;
+        let inode = raw.parse()?;
+        let mut inodes = 1_usize;
+        if superblock.attribute_value_storage() == xattr_storage::AttributeValueStorage::Inodes {
+            let body = xattr_storage::parse_inline_xattrs(raw.inline_xattr_region()?)?;
+            inodes = inodes.saturating_add(body.attribute_references().count());
+            if let Some(block) = raw.xattr_block()? {
+                let bytes = super::xattr::xattr_image(volume, xattrs, block)?;
+                let external =
+                    xattr_storage::parse_external_xattr_block(&bytes, block, &superblock)?;
+                inodes = inodes.saturating_add(external.attribute_references().count());
+            }
+        }
+        Ok(InodeCharge {
+            owner: Ext4Owner::from_disk(raw.bytes())?,
+            project: raw.project_id()?,
+            usage: (
+                QuotaBytes::from_bytes(inode.allocation_size().bytes()),
+                QuotaInodes::from_count(
+                    u64::try_from(inodes).map_err(|_| Error::ArithmeticOverflow)?,
+                ),
+            ),
+        })
+    }
+}

@@ -232,19 +232,25 @@ reports its committed private metadata view; noload observes home metadata.
 
 ### Native user quota queries
 
-On a read-only volume with an internal user quota file, Windows exposes
-`FILE_VOLUME_QUOTAS`, the tracking state in `FileFsControlInformation`, and the
+On a volume with an internal user quota file, Windows exposes
+`FILE_VOLUME_QUOTAS`, the mounted quota state in `FileFsControlInformation`, and the
 committed user records through `NtQueryQuotaInformationFile`. The effective user
 may query their own SID explicitly. Enumerating the ledger or querying another SID
 requires enabled `SeManageVolumePrivilege`. A scan resumes on the same file object
 in ext4 UID order. The UID mapping in effect at admission selects both the queried
 identity and the returned SID.
 
+Writable mounts enforce all declared internal ledgers. Allocation and ownership
+charges commit with the inode and allocation metadata, including growth of a
+quota file. Cached writes and writable mappings require proof of initialized
+coverage through EOF in the inode-resident extent root. A file capability prevents
+cached admission because retiring it can allocate attribute storage. Paging-file
+opens are unsupported on quota volumes.
+
 The native soft and hard limits are expressed in bytes, with `-1` for unlimited.
 The change time is zero because the ext4 record carries grace deadlines but no
 record modification time. On a `noload` mount with pending journal recovery, quota
-queries return a volume-dirty status. Setting quota limits on a read-only mount
-requires writable media authority and returns write protection.
+queries return a volume-dirty status.
 
 ### Free-space discard
 

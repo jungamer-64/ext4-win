@@ -29,7 +29,7 @@ struct TransferObservation {
     /// Reactor-owned read/write reliability projection.
     policy: u8,
     /// Inode protection from the same coherent metadata snapshot as EOF.
-    writable_data: u8,
+    cached_writable_data: u8,
     /// Cached writes need no new archive-attribute transition.
     archive: u8,
 }
@@ -124,11 +124,11 @@ extern "system" fn ext4win_fast_io_query_admit(
 }
 
 /// Independent inode and volume facts govern acceptance of cached data.
-fn data_transfer_admitted(policy: u8, writable_data: u8, archive: u8, read: bool) -> bool {
+fn data_transfer_admitted(policy: u8, cached_writable_data: u8, archive: u8, read: bool) -> bool {
     if read {
         NativeIoPolicy::from_raw(policy).permits(false)
     } else {
-        NativeIoPolicy::from_raw(policy).permits(true) && writable_data != 0 && archive != 0
+        NativeIoPolicy::from_raw(policy).permits(true) && cached_writable_data != 0 && archive != 0
     }
 }
 
@@ -185,7 +185,7 @@ unsafe extern "system" fn ext4win_fast_io_check_if_possible(
         read_access: 0,
         write_access: 0,
         policy: 2,
-        writable_data: 0,
+        cached_writable_data: 0,
         archive: 0,
     };
     if unsafe {
@@ -216,7 +216,7 @@ unsafe extern "system" fn ext4win_fast_io_check_if_possible(
         read != 0,
     ) || !data_transfer_admitted(
         observation.policy,
-        observation.writable_data,
+        observation.cached_writable_data,
         observation.archive,
         read != 0,
     ) || if read != 0 {

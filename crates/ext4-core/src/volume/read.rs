@@ -434,6 +434,9 @@ impl EpochReadView<'_, '_> {
         self.superblock.require_namespace_inode(inode_id)?;
         Ok(NodeMetadataSnapshot::from_inode(
             &self.read_inode_record(inode_id)?,
+            self.superblock
+                .has_internal_quotas()
+                .then_some(self.superblock.block_size()),
         ))
     }
 

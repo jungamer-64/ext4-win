@@ -379,7 +379,7 @@ fn verify_quota_observation(linux: LinuxEnvironment, root: &Path) -> TaskResult<
         {
             let record =
                 record.ok_or_else(|| io::Error::other(format!("missing {name} quota record")))?;
-            *expected = quota_usage_oracle(linux, &image, name)?;
+            *expected = super::quota::quota_usage_oracle(linux, &image, name, 0)?;
             if (record.space_used.as_u64(), record.inodes_used.as_u64()) != *expected {
                 return Err(io::Error::other(format!(
                     "{name} quota disagrees with debugfs: {record:?}, expected {expected:?}"
@@ -395,25 +395,6 @@ fn verify_quota_observation(linux: LinuxEnvironment, root: &Path) -> TaskResult<
         }
     }
     Ok(())
-}
-
-/// Reads the usage for ID 0 from e2fsprogs without using the production quota parser.
-/// # Errors
-/// Returns command errors or a missing/malformed usage record.
-fn quota_usage_oracle(linux: LinuxEnvironment, image: &Path, kind: &str) -> TaskResult<(u64, u64)> {
-    let oracle = debugfs::debugfs_request_output(linux, image, &format!("list_quota {kind}"))?;
-    oracle
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split_whitespace();
-            if fields.next()? != "0" {
-                return None;
-            }
-            let space = fields.next()?.parse::<u64>().ok()?;
-            let inodes = fields.nth(2)?.parse::<u64>().ok()?;
-            Some((space, inodes))
-        })
-        .ok_or_else(|| io::Error::other(format!("missing debugfs {kind} quota: {oracle}")).into())
 }
 
 /// Checks each quota domain when recovering an independently charged orphan.
@@ -439,7 +420,7 @@ fn verify_quota_orphan(
         );
     }
     for ((name, _), before) in subjects.into_iter().zip(initial) {
-        let charged = quota_usage_oracle(linux, image, name)?;
+        let charged = super::quota::quota_usage_oracle(linux, image, name, 0)?;
         if charged.0.checked_sub(before.0) != Some(4096)
             || charged.1.checked_sub(before.1) != Some(1)
         {
@@ -555,7 +536,7 @@ fn require_quota_usage_on_media(
     initial: [(u64, u64); 3],
 ) -> TaskResult<()> {
     for ((name, _), before) in subjects.into_iter().zip(initial) {
-        let recovered = quota_usage_oracle(linux, image, name)?;
+        let recovered = super::quota::quota_usage_oracle(linux, image, name, 0)?;
         if recovered != before {
             return Err(io::Error::other(format!(
                 "debugfs {name} quota after reclaim: {recovered:?}, expected {before:?}"

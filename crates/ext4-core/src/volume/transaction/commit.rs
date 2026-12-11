@@ -233,6 +233,7 @@ impl MetadataMutation<'_, '_> {
         if self.volume.published_epoch() != Some(coordinator.published_epoch()) {
             return Err(Error::ClusterReferenceConflict);
         }
+        self.stage_quota_usage(now)?;
         let mut journal_blocks = self.metadata_images(Some(now))?.into_blocks();
         let _validated_next_state = self.committed_cluster_state()?;
         let mut observed = ObservedResourceVersionSet::new(ticket, &coordinator.mount());
@@ -257,7 +258,7 @@ impl MetadataMutation<'_, '_> {
                 .ok_or(Error::InvalidInode)?;
             let inode_id = inode.id();
             match inode {
-                StagedInodeRecord::Live(_) => {
+                StagedInodeRecord::Live(_) if !self.volume.superblock.is_quota_inode(inode_id) => {
                     let record = self.raw_inode_for_policy(inode_id)?;
                     node_metadata_updates.try_push(self.node_metadata_update(&record)?)?;
                 }
@@ -265,7 +266,9 @@ impl MetadataMutation<'_, '_> {
                     node_metadata_updates
                         .try_push(NodeMetadataUpdate::Retired { inode: inode_id })?;
                 }
-                StagedInodeRecord::Recovering(_) | StagedInodeRecord::Attribute(_) => {}
+                StagedInodeRecord::Live(_)
+                | StagedInodeRecord::Recovering(_)
+                | StagedInodeRecord::Attribute(_) => {}
             }
             let resource = MutationResource::inode(inode_id);
             observed.include(resource, coordinator.resource_version(resource))?;
@@ -293,6 +296,8 @@ impl MetadataMutation<'_, '_> {
             match write.persistence {
                 FileDataPersistence::Ordered => data_writes.try_push(write.write)?,
                 FileDataPersistence::Journaled => {
+                    let resource = MutationResource::journal_block(write.block);
+                    observed.include(resource, coordinator.resource_version(resource))?;
                     journal_blocks.try_push(JournalBlock::new(write.block, write.write.bytes))?
                 }
             }

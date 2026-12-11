@@ -1039,6 +1039,23 @@ fn parse_node(
     Ok(depth)
 }
 
+/// Checks initialized coverage using only the inode-resident extent root.
+/// An indexed root requires a resolved mapping and is unsuitable for an allocation-free proof.
+/// # Errors
+/// Returns an error when the root's depth, extent entries or ordering are inconsistent.
+pub(crate) fn inode_root_covers_initialized(root: &InodeExtentRoot, blocks: u64) -> Result<bool> {
+    let mut end = 0;
+    let depth = parse_node(root.bytes(), None, NodeRoute::ROOT, |extent| {
+        if extent.logical_start().as_u64() == end
+            && extent.initialization() == ExtentInitialization::Initialized
+        {
+            end = extent.end_logical();
+        }
+        Ok(())
+    })?;
+    Ok(depth == 0 && end >= blocks)
+}
+
 /// Parses one leaf extent entry from `raw`.
 /// # Errors
 ///

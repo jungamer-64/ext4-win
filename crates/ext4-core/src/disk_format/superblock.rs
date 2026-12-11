@@ -1495,9 +1495,6 @@ impl FeatureSet {
     /// Returns an error when write-domain invariants cannot be maintained for
     /// the advertised feature profile.
     pub(crate) fn read_write(compat: u32, incompat: u32, read_only_compat: u32) -> Result<Self> {
-        if read_only_compat & RO_COMPAT_QUOTA != 0 {
-            return Err(Error::UnsupportedWriteFeature);
-        }
         Self::journaled_orphan_cleanup(compat, incompat, read_only_compat)
     }
 

@@ -331,6 +331,7 @@ const fn core_error_status(error: Error) -> NTSTATUS {
         Error::MmpOwnerActive => ntstatus(0xC000_009E),
         Error::MmpOwnershipLost => STATUS_VOLUME_DIRTY,
         Error::DirtyVolume | Error::QuotaRecoveryRequired => STATUS_VOLUME_DIRTY,
+        Error::DiskQuotaExceeded => wdk_sys::STATUS_DISK_QUOTA_EXCEEDED,
         Error::ReadOnlyFilesystem => wdk_sys::STATUS_MEDIA_WRITE_PROTECTED,
         Error::InvalidRecoveryMemoryLimit => STATUS_INVALID_PARAMETER,
         Error::RecoveryMemoryLimitExceeded => wdk_sys::STATUS_QUOTA_EXCEEDED,

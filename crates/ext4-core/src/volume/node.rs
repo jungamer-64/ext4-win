@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 
+use crate::disk::block::BlockSize;
 use crate::disk_format::dir::DirectoryEntryKind;
 use crate::disk_format::inode::{
     Ext4LinkCount, Ext4Security, Ext4Times, FileAllocationSize, FileSize, Inode, InodeId,
@@ -122,6 +123,19 @@ pub struct NodeMetadataSnapshot {
     links_count: Ext4LinkCount,
     /// Payload mutation eligibility derived from the observed inode's protection flags.
     data_policy: NodeDataPolicy,
+    /// Whether cached or mapped writes can be accepted before quota admission.
+    cache_write_coverage: CacheWriteCoverage,
+}
+
+/// Allocation proof attached to the same inode snapshot as the published EOF.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CacheWriteCoverage {
+    /// This volume has no internal quota accounting.
+    Unmetered,
+    /// Every visible file block has an initialized destination.
+    Initialized,
+    /// The inode-root summary cannot establish initialized coverage.
+    Unproven,
 }
 
 /// Final live metadata or allocation retirement from one resolved mutation.
@@ -156,11 +170,27 @@ pub enum NodeDataPolicy {
 
 impl NodeMetadataSnapshot {
     /// Observes one validated ext4 inode.
-    pub(super) fn from_inode(inode: &Inode) -> Self {
+    pub(super) fn from_inode(inode: &Inode, quota_block_size: Option<BlockSize>) -> Self {
         let node = match inode.kind() {
             InodeKind::File => NodeId::File(FileNodeId::new(inode.id())),
             InodeKind::Directory => NodeId::Directory(DirectoryNodeId::new(inode.id())),
             InodeKind::Symlink => NodeId::Symlink(SymlinkNodeId::new(inode.id())),
+        };
+        let cache_write_coverage = match quota_block_size {
+            None => CacheWriteCoverage::Unmetered,
+            Some(size)
+                if inode.size().bytes() != 0
+                    && inode.extent_root().is_ok_and(|root| {
+                        crate::disk_format::extent::inode_root_covers_initialized(
+                            root,
+                            inode.size().bytes().div_ceil(u64::from(size.bytes())),
+                        )
+                        .unwrap_or(false)
+                    }) =>
+            {
+                CacheWriteCoverage::Initialized
+            }
+            Some(_) => CacheWriteCoverage::Unproven,
         };
         Self {
             node,
@@ -176,6 +206,7 @@ impl NodeMetadataSnapshot {
             } else {
                 NodeDataPolicy::ReadOnly
             },
+            cache_write_coverage,
         }
     }
 
@@ -201,6 +232,21 @@ impl NodeMetadataSnapshot {
     #[must_use]
     pub const fn data_policy(self) -> NodeDataPolicy {
         self.data_policy
+    }
+
+    /// Allows an in-EOF cached write when its induced writeback cannot allocate charged storage.
+    /// Clearing a file capability can itself rewrite a shared attribute block.
+    #[must_use]
+    pub fn permits_cached_write(self, xattrs: &crate::XattrSet) -> bool {
+        self.data_policy == NodeDataPolicy::Writable
+            && match self.cache_write_coverage {
+                CacheWriteCoverage::Unmetered => true,
+                CacheWriteCoverage::Initialized => !xattrs.entries().any(|(name, _)| {
+                    name.namespace() == crate::XattrNamespace::Security
+                        && name.local() == b"capability"
+                }),
+                CacheWriteCoverage::Unproven => false,
+            }
     }
 
     /// Logical payload length in the observed inode.

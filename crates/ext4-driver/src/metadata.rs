@@ -68,6 +68,8 @@ impl WindowsFileId {
 pub(crate) struct WindowsNodeMetadata {
     /// Sole source for ext4 inode facts.
     inode: ext4_core::NodeMetadataSnapshot,
+    /// In-EOF cache admission from the same inode and xattr publication.
+    cached_write: bool,
     /// Validated Windows attribute overlay.
     attributes: WindowsAttributes,
     /// Interpretation of the inode kind and validated private reparse xattr.
@@ -114,6 +116,7 @@ impl WindowsNodeMetadata {
         };
         Ok(Self {
             inode,
+            cached_write: inode.permits_cached_write(xattrs),
             attributes,
             reparse,
         })
@@ -130,6 +133,10 @@ impl WindowsNodeMetadata {
     /// Ext4 payload eligibility paired with the projected attributes.
     pub(crate) const fn data_policy(self) -> NodeDataPolicy {
         self.inode.data_policy()
+    }
+    /// Whether the Cache Manager can accept writes backed by the current inode layout.
+    pub(crate) const fn permits_cached_write(self) -> bool {
+        self.cached_write
     }
     /// Coherent logical payload length.
     pub(crate) const fn size(self) -> FileSize {

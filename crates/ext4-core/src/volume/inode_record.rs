@@ -2097,7 +2097,7 @@ mod tests {
         record.set_encoded_size(record.raw.encoding.encode_file_size(eof)?)?;
         record.set_encoded_allocation_size(record.raw.encoding.encode_allocation_size(charge)?)?;
         let inode = record.parse()?;
-        let snapshot = NodeMetadataSnapshot::from_inode(&inode);
+        let snapshot = NodeMetadataSnapshot::from_inode(&inode, None);
         assert_eq!(snapshot.node().inode().as_u32(), 16);
         assert_eq!(snapshot.size(), eof);
         assert_eq!(snapshot.allocation_size(), charge);
@@ -2108,7 +2108,7 @@ mod tests {
 
         record.set_permissions(Ext4Permissions::new(0o444)?)?;
         record.mark_verity()?;
-        let verified = NodeMetadataSnapshot::from_inode(&record.parse()?);
+        let verified = NodeMetadataSnapshot::from_inode(&record.parse()?, None);
         assert_eq!(verified.data_policy(), crate::NodeDataPolicy::ReadOnly);
         assert_eq!(snapshot.data_policy(), crate::NodeDataPolicy::Writable);
         Ok(())

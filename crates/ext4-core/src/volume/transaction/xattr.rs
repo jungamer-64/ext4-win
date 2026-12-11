@@ -2,6 +2,28 @@
 
 use super::*;
 
+/// Reads a shared attribute block through the selected metadata postimages or the epoch.
+/// # Errors
+/// Returns an invalid address, allocation failure or suspended storage read.
+pub(super) fn xattr_image(
+    volume: &mut EpochReadView<'_, '_>,
+    staged: &[BlockImage],
+    block: BlockAddress,
+) -> Result<Vec<u8>> {
+    if let Some(staged) = staged.iter().rev().find(|image| image.block == block) {
+        return memory::copied_slice(&staged.bytes);
+    }
+    let block_size = volume.superblock.block_size();
+    let mut bytes = memory::repeated_vec(
+        0_u8,
+        usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
+    )?;
+    volume
+        .device
+        .read_metadata_exact_at(block_size.offset_of(block)?, &mut bytes)?;
+    Ok(bytes)
+}
+
 impl MutationResolvePass<'_, '_, '_> {
     /// Checks layout capacity without allocating blocks, value inodes or staging writes.
     ///
@@ -147,7 +169,13 @@ impl MetadataMutation<'_, '_> {
         &mut self,
         raw_inode: &LiveInodeRecord,
     ) -> Result<NodeMetadataSnapshot> {
-        Ok(NodeMetadataSnapshot::from_inode(&raw_inode.parse()?))
+        let superblock = self.volume.superblock;
+        Ok(NodeMetadataSnapshot::from_inode(
+            &raw_inode.parse()?,
+            superblock
+                .has_internal_quotas()
+                .then_some(superblock.block_size()),
+        ))
     }
 
     /// Pairs the staged inode observation with its opaque attributes before commit.
@@ -186,23 +214,7 @@ impl MetadataMutation<'_, '_> {
     /// Returns an error when `block` cannot be read from the mounted device or block-size arithmetic
     /// cannot be represented.
     pub(super) fn xattr_block_bytes(&mut self, block: BlockAddress) -> Result<Vec<u8>> {
-        if let Some(staged) = self
-            .xattr_updates
-            .iter()
-            .rev()
-            .find(|image| image.block == block)
-        {
-            return memory::copied_slice(&staged.bytes);
-        }
-        let block_size = self.volume.superblock.block_size();
-        let mut bytes = memory::repeated_vec(
-            0_u8,
-            usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
-        )?;
-        self.volume
-            .device
-            .read_metadata_exact_at(block_size.offset_of(block)?, &mut bytes)?;
-        Ok(bytes)
+        xattr_image(&mut self.volume, &self.xattr_updates, block)
     }
 
     /// Stages a complete distinct value inode; value sharing is never inferred from equal bytes.

@@ -15,6 +15,7 @@ mod inline_data;
 mod inodes;
 mod namespace;
 mod orphan;
+mod quota;
 mod relocation;
 mod staging;
 mod zero_deallocation;

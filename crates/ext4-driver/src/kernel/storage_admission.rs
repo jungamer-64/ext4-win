@@ -222,9 +222,9 @@ impl StorageAdmission {
     }
 
     /// Private copy-on-write sections do not acquire backing-file write authority.
-    pub(super) fn section_admitted(&self, writable_data: bool, protection: u32) -> bool {
+    pub(super) fn section_admitted(&self, cached_writable_data: bool, protection: u32) -> bool {
         let write = protection & (wdk_sys::PAGE_READWRITE | wdk_sys::PAGE_EXECUTE_READWRITE) != 0;
-        self.ordinary_io_admitted(write) && (!write || writable_data)
+        self.ordinary_io_admitted(write) && (!write || cached_writable_data)
     }
 
     /// Creates require every independent gate to admit them.
@@ -391,7 +391,7 @@ unsafe extern "system" fn ext4win_storage_media_state(state: *const StorageAdmis
 
 /// Selects backing-file section authority after native resource acquisition.
 /// # Safety
-/// The enclosing volume retains `state`; `writable_data` is its committed inode observation.
+/// The enclosing volume retains `state`; `cached_writable_data` is its committed inode observation.
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
@@ -400,11 +400,11 @@ unsafe extern "system" fn ext4win_storage_media_state(state: *const StorageAdmis
 #[unsafe(no_mangle)]
 unsafe extern "system" fn ext4win_storage_section_io(
     state: *const StorageAdmission,
-    writable_data: u8,
+    cached_writable_data: u8,
     protection: u32,
 ) -> u8 {
     // SAFETY: The native volume retains this allocation through the call.
-    u8::from(unsafe { &*state }.section_admitted(writable_data != 0, protection))
+    u8::from(unsafe { &*state }.section_admitted(cached_writable_data != 0, protection))
 }
 
 /// Selects direct paging admission without exposing phase encodings to C.

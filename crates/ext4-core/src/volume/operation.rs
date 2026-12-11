@@ -45,17 +45,10 @@ pub trait CommittedReadPass {
     /// # Errors
     /// Returns an inode-kind mismatch, storage failure or malformed inode.
     fn load_node_metadata(&mut self, node: NodeId) -> Result<super::NodeMetadataSnapshot> {
-        let snapshot = match node {
-            NodeId::File(id) => {
-                super::NodeMetadataSnapshot::from_inode(self.load_file(id)?.inode())
-            }
-            NodeId::Directory(id) => {
-                super::NodeMetadataSnapshot::from_inode(self.load_directory(id)?.inode())
-            }
-            NodeId::Symlink(id) => {
-                super::NodeMetadataSnapshot::from_inode(self.load_symlink(id)?.inode())
-            }
-        };
+        let snapshot = self.load_inode_metadata(node.inode())?;
+        if snapshot.node() != node {
+            return Err(Error::WrongInodeKind);
+        }
         Ok(snapshot)
     }
 

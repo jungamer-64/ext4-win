@@ -172,8 +172,8 @@ pub(super) struct StreamMetadata {
     pub(super) links: u32,
     /// Fixed native directory discriminator.
     pub(super) directory: u32,
-    /// Inode payload eligibility, independent from security and volume reliability.
-    pub(super) writable_data: u32,
+    /// In-EOF cached writes require initialized charged storage on quota volumes.
+    pub(super) cached_writable_data: u32,
 }
 
 impl StreamMetadata {
@@ -194,7 +194,7 @@ impl StreamMetadata {
                 u32::from(snapshot.links_count().on_disk_count())
             },
             directory: u32::from(directory),
-            writable_data: u32::from(snapshot.data_policy() == ext4_core::NodeDataPolicy::Writable),
+            cached_writable_data: u32::from(snapshot.permits_cached_write()),
         }
     }
 }
@@ -560,6 +560,26 @@ impl NodeStream {
         self.metadata.lock().is_ok_and(|metadata| {
             metadata
                 .is_some_and(|metadata| metadata.attributes & wdk_sys::FILE_ATTRIBUTE_ARCHIVE != 0)
+        })
+    }
+
+    /// Observes cache write eligibility from one committed native metadata projection.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the retained stream owns the coherent native cache admission field"
+        )
+    )]
+    pub(crate) fn permits_cached_write(&self) -> bool {
+        #[cfg(not(test))]
+        unsafe {
+            // SAFETY: This stream retains the header while the native mutex protects the read.
+            ext4win_stream_cached_data_writable(self.header.as_ptr()) != 0
+        }
+        #[cfg(test)]
+        self.metadata.lock().is_ok_and(|metadata| {
+            metadata.is_some_and(|metadata| metadata.cached_writable_data != 0)
         })
     }
     /// Allocates a node advanced header in an unbound construction state.
@@ -1426,7 +1446,7 @@ impl NodeStream {
                     }
                     let main =
                         super::section::ordinary_shared(self.main_resource()?, self.sections.get());
-                    if !self.archive_is_set() {
+                    if !self.archive_is_set() || !self.permits_cached_write() {
                         return Err(DriverError::PlanRevalidationRequired);
                     }
                     if !unsafe {
@@ -1608,18 +1628,9 @@ impl NodeStream {
     /// Returns a cache admission failure or inode write protection. Cache-map and MDL-completion
     /// preparation may exist.
     #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "ordinary write admission observes committed inode protection in the native header"
-    )]
     fn ensure_ordinary_io(&self, write: bool) -> DriverResult<()> {
         self.ensure_cache_admission(write)?;
-        if write
-            && unsafe {
-                // SAFETY: This stream retains its coherent native metadata; caller holds MainResource.
-                ext4win_stream_data_writable(self.header.as_ptr())
-            } == 0
-        {
+        if write && !self.permits_cached_write() {
             return Err(DriverError::AccessDenied);
         }
         Ok(())
@@ -2422,7 +2433,7 @@ unsafe extern "system" {
         header: *mut c_void,
         file: wdk_sys::PFILE_OBJECT,
     ) -> NTSTATUS;
-    fn ext4win_stream_data_writable(stream_header: *mut c_void) -> u8;
+    fn ext4win_stream_cached_data_writable(stream_header: *mut c_void) -> u8;
     fn ext4win_prepare_mdl_completion(
         queue: *const c_void,
         file: wdk_sys::PFILE_OBJECT,
@@ -3085,7 +3096,10 @@ mod tests {
         assert_eq!(core::mem::offset_of!(StreamMetadata, epoch), 0);
         assert_eq!(core::mem::offset_of!(StreamMetadata, creation), 8);
         assert_eq!(core::mem::offset_of!(StreamMetadata, directory), 48);
-        assert_eq!(core::mem::offset_of!(StreamMetadata, writable_data), 52);
+        assert_eq!(
+            core::mem::offset_of!(StreamMetadata, cached_writable_data),
+            52
+        );
     }
 
     #[test]

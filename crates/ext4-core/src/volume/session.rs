@@ -473,6 +473,12 @@ pub struct MountedProfile {
 }
 
 impl MountedProfile {
+    /// Whether any of the inode ownership domains requires transactional allocation accounting.
+    #[must_use]
+    pub const fn has_internal_quotas(&self) -> bool {
+        self.superblock.has_internal_quotas()
+    }
+
     /// Whether the admitted filesystem declares an internal user quota stream.
     #[must_use]
     pub const fn has_user_quotas(&self) -> bool {

@@ -229,6 +229,11 @@ impl FileControlBlock {
         self.stream_context.archive_is_set()
     }
 
+    /// Observes the storage proof published with the committed stream size.
+    pub(crate) fn permits_cached_write(&self) -> bool {
+        self.stream_context.permits_cached_write()
+    }
+
     /// Rules out native residency without waiting for a Cc/MM owner.
     /// # Errors
     ///
