@@ -48,6 +48,8 @@ struct MountedVolumeDeviceExtension {
     storage: crate::kernel::stream::storage::VolumeStorageAccess,
     /// PnP-only publication authority; storage workers retain only the narrower access view.
     removal: crate::kernel::stream::storage::StorageRemovalPublisher,
+    /// Dispatch captures a token SID only when this mount can cap caller capacity.
+    quota_capacity: bool,
     /// Immutable lower route used by device-scoped PnP requests without a FILE_OBJECT.
     lower: KernelDevice,
     /// Sole shutdown-notification ownership, consumed once by dismount or removal.
@@ -240,6 +242,27 @@ impl MediaVerificationAssociation {
 }
 
 impl MountedVolumeDevice {
+    /// Observes the immutable dispatch projection without borrowing the mounted actor.
+    /// # Errors
+    /// Returns an invalid device when this IRP was routed outside a mounted volume.
+    #[expect(
+        unsafe_code,
+        reason = "a received volume-query IRP retains the initialized device extension through capture"
+    )]
+    pub(crate) fn captures_quota_capacity(device: KernelDevice) -> DriverResult<bool> {
+        if super::driver_device_kind(device)? != DriverDeviceKind::MountedVolume {
+            return Err(DriverError::InvalidDeviceRequest);
+        }
+        let extension = device
+            .extension_address()
+            .cast::<MountedVolumeDeviceExtension>();
+        Ok(unsafe {
+            // SAFETY: The published immutable projection lives until device deletion and is
+            // inaccessible to mutation or teardown through this scalar observation.
+            core::ptr::addr_of!((*extension).quota_capacity).read()
+        })
+    }
+
     /// Captures the exact mounted association and separately retained real device for a lower gate.
     /// # Errors
     /// Returns withdrawn routing as dismounted, or a foreign/removing association, before any
@@ -407,6 +430,10 @@ impl MountedVolumeDevice {
         unsafe {
             // SAFETY: Initialize the publisher before borrowing any typed extension value.
             removal_slot.write(removal);
+            let profile = binding.actor.runtime.profile();
+            core::ptr::addr_of_mut!((*extension_pointer.as_ptr()).quota_capacity).write(
+                profile.access() == ext4_core::MediaAccess::ReadWrite && profile.has_user_quotas(),
+            );
         }
         let retirement_slot = unsafe {
             // SAFETY: The unpublished allocation contains this disjoint writable field.

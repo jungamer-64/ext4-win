@@ -248,6 +248,13 @@ cached admission because retiring it can allocate attribute storage. Paging-file
 opens are unsupported on quota volumes.
 
 The native soft and hard limits are expressed in bytes, with `-1` for unlimited.
+On writable mounts, `NtSetQuotaInformationFile` requires enabled
+`SeManageVolumePrivilege` and validates the complete SID batch before journaling
+the updates together. Finite limits must be positive multiples of 1 KiB. Changing
+the space limits leaves inode limits and usage intact.
+Capacity queries on writable quota volumes limit the calling UID's allocation
+units by its hard limit and any expired soft limit. The physical fields in the
+full-size information classes remain volume-wide.
 The change time is zero because the ext4 record carries grace deadlines but no
 record modification time. On a `noload` mount with pending journal recovery, quota
 queries return a volume-dirty status.

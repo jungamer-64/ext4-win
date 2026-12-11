@@ -233,9 +233,15 @@ fn prepare_query(
                     identity.label(),
                     output,
                 ),
-                QueryVolumeInformationClass::Size => {
-                    pack_size_information(geometry, sector, output)
-                }
+                QueryVolumeInformationClass::Size
+                | QueryVolumeInformationClass::FullSize
+                | QueryVolumeInformationClass::FullSizeEx => pack_capacity(
+                    stack.information_class(),
+                    geometry,
+                    CallerCapacity::physical(geometry),
+                    sector,
+                    output,
+                ),
                 QueryVolumeInformationClass::Device => pack_device_information(
                     operations
                         .storage_route()
@@ -247,12 +253,6 @@ fn prepare_query(
                     let profile = operations.mounted_profile();
                     pack_attribute_information(output, profile.access(), profile.has_user_quotas())
                 }
-                QueryVolumeInformationClass::FullSize => {
-                    pack_full_size_information(geometry, sector, output)
-                }
-                QueryVolumeInformationClass::FullSizeEx => {
-                    pack_full_size_information_ex(geometry, sector, output)
-                }
                 QueryVolumeInformationClass::Control => {
                     let profile = operations.mounted_profile();
                     pack_control_information(output, profile.access(), profile.has_user_quotas())
@@ -263,6 +263,130 @@ fn prepare_query(
             }
         })
         .map(VolumeQueryPlan::Complete)
+}
+
+/// Projects one calling UID's usable space from the same committed view as the volume counters.
+/// # Errors
+/// Returns stale authority, quota metadata, clock or output failures. Quota reads can suspend.
+pub(crate) fn query_quota_capacity(
+    mut request: PendingIrpLease<'_>,
+    access: &MountedVolumeAccess<'_>,
+    read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
+    uid: Option<ext4_core::Ext4Uid>,
+) -> DriverResult<IrpCompletion> {
+    super::file_system_control::authorize_path_handle(&mut request, access)?;
+    let geometry = access.volume_geometry();
+    let sector = access.storage_route().filesystem_sector_size();
+    let mut capacity = CallerCapacity::physical(geometry);
+    if let Some(uid) = uid
+        && let Some(record) = read.quota_record(ext4_core::QuotaSubject::User(uid))?
+    {
+        let now = u64::try_from(crate::kernel::time::current_ext4_timestamp()?.seconds())
+            .map_err(|_| DriverError::InvalidParameter)?;
+        capacity.apply_quota(geometry, record, now)?;
+    }
+    request.with_active(|active| {
+        let stack = active.current_stack()?.query_volume()?;
+        pack_capacity(
+            stack.information_class(),
+            geometry,
+            capacity,
+            sector,
+            active.buffered_output(stack.length())?,
+        )
+    })
+}
+
+/// Caller-visible capacity in the allocation-unit domain, independent of physical free space.
+#[derive(Clone, Copy)]
+struct CallerCapacity {
+    /// Total units available to the caller under the effective limit.
+    total: u64,
+    /// Units available for an additional allocation.
+    available: u64,
+}
+
+impl CallerCapacity {
+    /// Usable geometry when there is no effective limit.
+    fn physical(geometry: VolumeGeometry) -> Self {
+        Self {
+            total: geometry.cluster_count().as_u64(),
+            available: geometry.available_cluster_count().as_u64(),
+        }
+    }
+
+    /// Intersects physical capacity with the hard limit and any expired soft limit.
+    /// # Errors
+    /// Returns an invalid allocation-unit width or an unrepresentable projection.
+    fn apply_quota(
+        &mut self,
+        geometry: VolumeGeometry,
+        record: ext4_core::QuotaRecord,
+        now: u64,
+    ) -> DriverResult<()> {
+        let expired_soft = record.space_soft_limit.filter(|_| {
+            record
+                .space_deadline
+                .is_some_and(|deadline| now >= deadline.get())
+        });
+        let effective = [record.space_hard_limit, expired_soft]
+            .into_iter()
+            .flatten()
+            .min_by_key(|limit| limit.as_u64());
+        let Some(limit) = effective else {
+            return Ok(());
+        };
+        self.apply_space_limit(geometry, limit, record.space_used.as_u64())
+    }
+
+    /// Converts the effective byte allowance to whole physical allocation units.
+    /// # Errors
+    /// Returns an invalid allocation-unit width or an unrepresentable projection.
+    fn apply_space_limit(
+        &mut self,
+        geometry: VolumeGeometry,
+        limit: ext4_core::QuotaBlocks,
+        used_bytes: u64,
+    ) -> DriverResult<()> {
+        // The vfsv1 limit is wider than byte usage after scaling by 1024.
+        let byte_limit = u128::from(limit.as_u64()) << 10;
+        let width = u128::from(geometry.cluster_size().bytes());
+        let total = byte_limit
+            .checked_div(width)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        let available = byte_limit
+            .saturating_sub(u128::from(used_bytes))
+            .checked_div(width)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        self.total = u64::try_from(total.min(u128::from(self.total)))
+            .map_err(|_| DriverError::InternalInvariantViolation)?;
+        self.available = u64::try_from(available.min(u128::from(self.available)))
+            .map_err(|_| DriverError::InternalInvariantViolation)?;
+        Ok(())
+    }
+}
+
+/// # Errors
+/// Returns an invalid query class, unrepresentable count, or a short output.
+fn pack_capacity(
+    class: QueryVolumeInformationClass,
+    geometry: VolumeGeometry,
+    caller: CallerCapacity,
+    sector: TransferSectorSize,
+    output: &mut [u8],
+) -> DriverResult<IrpCompletion> {
+    match class {
+        QueryVolumeInformationClass::Size => {
+            pack_size_information(geometry, caller, sector, output)
+        }
+        QueryVolumeInformationClass::FullSize => {
+            pack_full_size_information(geometry, caller, sector, output)
+        }
+        QueryVolumeInformationClass::FullSizeEx => {
+            pack_full_size_information_ex(geometry, caller, sector, output)
+        }
+        _ => Err(DriverError::InvalidInfoClass),
+    }
 }
 
 /// Executes volume information mutations.
@@ -444,6 +568,7 @@ fn pack_volume_information(
 /// or the output buffer is too small.
 fn pack_size_information(
     geometry: VolumeGeometry,
+    caller: CallerCapacity,
     sector: TransferSectorSize,
     output: &mut [u8],
 ) -> DriverResult<IrpCompletion> {
@@ -454,16 +579,14 @@ fn pack_size_information(
             FILE_FS_SIZE_INFORMATION,
             TotalAllocationUnits
         )),
-        i64::try_from(geometry.cluster_count().as_u64())
-            .map_err(|_| DriverError::InvalidParameter)?,
+        i64::try_from(caller.total).map_err(|_| DriverError::InvalidParameter)?,
     )?;
     writer.write_i64(
         WireOffset::new(core::mem::offset_of!(
             FILE_FS_SIZE_INFORMATION,
             AvailableAllocationUnits
         )),
-        i64::try_from(geometry.available_cluster_count().as_u64())
-            .map_err(|_| DriverError::InvalidParameter)?,
+        i64::try_from(caller.available).map_err(|_| DriverError::InvalidParameter)?,
     )?;
     writer.write_u32(
         WireOffset::new(core::mem::offset_of!(
@@ -516,13 +639,12 @@ fn pack_device_information(
 /// `FILE_FS_FULL_SIZE_INFORMATION` or the output buffer is too small.
 fn pack_full_size_information(
     geometry: VolumeGeometry,
+    caller: CallerCapacity,
     sector: TransferSectorSize,
     output: &mut [u8],
 ) -> DriverResult<IrpCompletion> {
-    let total = i64::try_from(geometry.cluster_count().as_u64())
-        .map_err(|_| DriverError::InvalidParameter)?;
-    let available = i64::try_from(geometry.available_cluster_count().as_u64())
-        .map_err(|_| DriverError::InvalidParameter)?;
+    let total = i64::try_from(caller.total).map_err(|_| DriverError::InvalidParameter)?;
+    let available = i64::try_from(caller.available).map_err(|_| DriverError::InvalidParameter)?;
     let free = i64::try_from(geometry.free_cluster_count().as_u64())
         .map_err(|_| DriverError::InvalidParameter)?;
     let size = core::mem::size_of::<FILE_FS_FULL_SIZE_INFORMATION>();
@@ -568,13 +690,13 @@ fn pack_full_size_information(
 /// Packs the extended allocation breakdown from one committed filesystem geometry.
 ///
 /// ext4 reserves part of its free-space pool for privileged allocation. The Windows driver
-/// offers no access to that reserve, so both available counts exclude it and the reserved
-/// field accounts for its free clusters. Quotas, Windows storage reserves, and backing
-/// storage pools contribute no additional filesystem accounting.
+/// offers no access to that reserve. Physical availability excludes reserved units, and the
+/// caller's effective quota can further reduce the caller-specific fields.
 /// # Errors
 /// Returns inconsistent cluster counts, unrepresentable sector geometry, or a short buffer.
 fn pack_full_size_information_ex(
     geometry: VolumeGeometry,
+    caller: CallerCapacity,
     sector: TransferSectorSize,
     output: &mut [u8],
 ) -> DriverResult<IrpCompletion> {
@@ -604,11 +726,11 @@ fn pack_full_size_information_ex(
         ),
         (
             core::mem::offset_of!(FullSize, CallerTotalAllocationUnits),
-            total,
+            caller.total,
         ),
         (
             core::mem::offset_of!(FullSize, CallerAvailableAllocationUnits),
-            available,
+            caller.available,
         ),
         (core::mem::offset_of!(FullSize, UsedAllocationUnits), used),
         (
@@ -1021,10 +1143,11 @@ mod tests {
         assert!(reserved > 0);
         let geometry = mount_fixture(&filesystem)?.into_parts().1.geometry();
         assert_eq!(geometry.cluster_size().bytes(), 4096);
+        let caller = super::CallerCapacity::physical(geometry);
         let sector = crate::state::TransferSectorSize::from_bytes(512)?;
         let mut size = [0xA5; 24];
         assert_eq!(
-            super::pack_size_information(geometry, sector, &mut size)?,
+            super::pack_size_information(geometry, caller, sector, &mut size)?,
             IrpCompletion::from_usize(24)?
         );
         let record = LittleEndianInput::new(&size);
@@ -1033,7 +1156,7 @@ mod tests {
         assert_eq!(record.read_u32(WireOffset::new(20))?, 512);
         let mut full = [0xA5; 32];
         assert_eq!(
-            super::pack_full_size_information(geometry, sector, &mut full)?,
+            super::pack_full_size_information(geometry, caller, sector, &mut full)?,
             IrpCompletion::from_usize(32)?
         );
         let record = LittleEndianInput::new(&full);
@@ -1049,7 +1172,7 @@ mod tests {
             .ok_or(DriverError::InvalidParameter)?;
         let mut extended = [0xA5; 104];
         assert_eq!(
-            super::pack_full_size_information_ex(geometry, sector, &mut extended)?,
+            super::pack_full_size_information_ex(geometry, caller, sector, &mut extended)?,
             IrpCompletion::from_usize(96)?
         );
         let reply = LittleEndianInput::new(&extended);
@@ -1074,22 +1197,46 @@ mod tests {
 
         let mut short_extended = [0xA5; 95];
         assert_eq!(
-            super::pack_full_size_information_ex(geometry, sector, &mut short_extended),
+            super::pack_full_size_information_ex(geometry, caller, sector, &mut short_extended),
             Err(DriverError::InfoLengthMismatch)
         );
         assert_eq!(short_extended, [0xA5; 95]);
         let mut short_size = [0xA5; 23];
         assert_eq!(
-            super::pack_size_information(geometry, sector, &mut short_size),
+            super::pack_size_information(geometry, caller, sector, &mut short_size),
             Err(DriverError::InfoLengthMismatch)
         );
         assert_eq!(short_size, [0xA5; 23]);
         let mut short_full = [0xA5; 31];
         assert_eq!(
-            super::pack_full_size_information(geometry, sector, &mut short_full),
+            super::pack_full_size_information(geometry, caller, sector, &mut short_full),
             Err(DriverError::InfoLengthMismatch)
         );
         assert_eq!(short_full, [0xA5; 31]);
+
+        let mut limited = caller;
+        let limit =
+            core::num::NonZeroU64::new(40).ok_or(DriverError::InternalInvariantViolation)?;
+        limited.apply_space_limit(
+            geometry,
+            ext4_core::QuotaBlocks::from_nonzero_kib(limit),
+            21 * 1024,
+        )?;
+        super::pack_size_information(geometry, limited, sector, &mut size)?;
+        let record = LittleEndianInput::new(&size);
+        assert_eq!(record.read_u64(WireOffset::new(0))?, 10);
+        assert_eq!(record.read_u64(WireOffset::new(8))?, 4);
+        super::pack_full_size_information(geometry, limited, sector, &mut full)?;
+        let record = LittleEndianInput::new(&full);
+        assert_eq!(record.read_u64(WireOffset::new(0))?, 10);
+        assert_eq!(record.read_u64(WireOffset::new(8))?, 4);
+        assert_eq!(record.read_u64(WireOffset::new(16))?, free);
+        super::pack_full_size_information_ex(geometry, limited, sector, &mut extended)?;
+        let record = LittleEndianInput::new(&extended);
+        assert_eq!(record.read_u64(WireOffset::new(0))?, total);
+        assert_eq!(record.read_u64(WireOffset::new(8))?, available);
+        assert_eq!(record.read_u64(WireOffset::new(24))?, 10);
+        assert_eq!(record.read_u64(WireOffset::new(32))?, 4);
         Ok(())
     }
 

@@ -370,6 +370,8 @@ struct MetadataMutation<'storage, 'epoch> {
     mark_filesystem_error: bool,
     /// Committed directory relations used by this mutation and its post-commit publications.
     directory_dependencies: Vec<InodeId>,
+    /// Operator-selected space policies installed after accounting on this transaction's inodes.
+    quota_limits: Vec<(crate::QuotaSubject, crate::QuotaSpaceLimits)>,
 }
 
 impl core::fmt::Debug for MutationResolvePass<'_, '_, '_> {
@@ -1485,6 +1487,7 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             volume_label_update: None,
             mark_filesystem_error: false,
             directory_dependencies: Vec::new(),
+            quota_limits: Vec::new(),
         }
     }
 }

@@ -13,6 +13,8 @@ pub(crate) enum ReadRequestKind {
     QueryEa,
     /// Native per-user quota query.
     QueryQuota,
+    /// Free-space request that captured the effective user on a quota-enforced mount.
+    QuotaCapacity,
     /// Security descriptor query.
     QuerySecurity,
     /// Committed payload allocation query.
@@ -32,6 +34,8 @@ enum PreparedReadRequest {
     Security(crate::identity::IdentitySnapshot),
     /// Quota selectors and emitted SIDs share this immutable mapping across I/O.
     Quota(crate::identity::IdentitySnapshot),
+    /// UID resolved once from the issuing token, when its SID has an ext4 identity.
+    Capacity(Option<ext4_core::Ext4Uid>),
     /// Regular-file data read with handle or paging stream authority.
     Data(crate::request::file_info::RegularFileDataAuthority),
     /// Non-data read class whose existing handle/device authority remains sufficient.
@@ -55,6 +59,19 @@ impl PreparedReadRequest {
             access.identity_snapshot().map(Self::Security)
         } else if kind == ReadRequestKind::QueryQuota {
             access.identity_snapshot().map(Self::Quota)
+        } else if kind == ReadRequestKind::QuotaCapacity {
+            let crate::irp::ActorRequest::Captured(
+                crate::irp::PreparedRequest::QueryVolumeInformation(Some(sid)),
+            ) = owned.actor_request()
+            else {
+                return Err(DriverError::InternalInvariantViolation);
+            };
+            let snapshot = access.identity_snapshot()?;
+            match snapshot.get().map.uid(*sid) {
+                Ok(uid) => Ok(Self::Capacity(Some(uid))),
+                Err(ext4_security::Error::UnmappedIdentity) => Ok(Self::Capacity(None)),
+                Err(error) => Err(error.into()),
+            }
         } else {
             Ok(Self::Other(kind))
         }
@@ -155,6 +172,7 @@ impl ReadRequestOperation {
             PreparedReadRequest::Data(_)
             | PreparedReadRequest::Other(_)
             | PreparedReadRequest::Quota(_)
+            | PreparedReadRequest::Capacity(_)
             | PreparedReadRequest::Security(_) => Ok(None),
         }
     }
@@ -256,6 +274,14 @@ impl ReadRequestOperation {
                 }
                 crate::request::quota::query(request, read, &mapping.get().map)
             }
+            PreparedReadRequest::Capacity(uid) => {
+                crate::request::volume_info::query_quota_capacity(
+                    owned.request(),
+                    access,
+                    read,
+                    *uid,
+                )
+            }
             PreparedReadRequest::Security(mapping) => {
                 crate::request::security::query(owned.request(), read, &mapping.get().map)
             }
@@ -289,7 +315,8 @@ impl ReadRequestOperation {
             PreparedReadRequest::Other(
                 ReadRequestKind::Read
                 | ReadRequestKind::QuerySecurity
-                | ReadRequestKind::QueryQuota,
+                | ReadRequestKind::QueryQuota
+                | ReadRequestKind::QuotaCapacity,
             ) => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                     .bugcheck()

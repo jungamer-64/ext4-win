@@ -1,7 +1,9 @@
 //! Requestor-context capture for requests that cross the PASSIVE_LEVEL device queue.
 
 mod quota;
-pub(crate) use quota::{PreparedQueryQuota, QuotaQueryAuthority, QuotaQueryStack, QuotaSelection};
+pub(crate) use quota::{
+    PreparedQueryQuota, PreparedSetQuota, QuotaQueryAuthority, QuotaQueryStack, QuotaSelection,
+};
 
 use alloc::boxed::Box;
 use core::{ffi::c_void, num::NonZeroUsize, ptr::NonNull};
@@ -1197,7 +1199,7 @@ pub(crate) enum PreparedRequest {
     /// Namespace mutations retain the original requestor for replacement checks.
     NamespaceInformation(crate::kernel::requestor_subject::RequestorSubject),
     /// Volume information query.
-    QueryVolumeInformation,
+    QueryVolumeInformation(Option<ext4_security::Sid>),
     /// Volume information mutation.
     SetVolumeInformation,
     /// Directory request with all requestor-owned auxiliary input captured.
@@ -1240,7 +1242,7 @@ pub(crate) enum PreparedRequest {
     /// User quota scope, selection, and reply destination captured at dispatch.
     QueryQuota(PreparedQueryQuota),
     /// Native quota limit change for which the issuing subject held volume management privilege.
-    SetQuota,
+    SetQuota(PreparedSetQuota),
     /// Extended-attribute mutation.
     SetEa,
     /// Query-security request with locked output pages and a system mapping.
@@ -1427,9 +1429,8 @@ impl PreparedRequest {
                 Ok((Self::QueryInformation(target.data_io_kind()), generic_key()))
             }
             DispatchMajor::SetInformation => Self::capture_set_information(target, stack),
-            DispatchMajor::QueryVolumeInformation => {
-                Ok((Self::QueryVolumeInformation, generic_key()))
-            }
+            DispatchMajor::QueryVolumeInformation => quota::capacity_subject(target)
+                .map(|subject| (Self::QueryVolumeInformation(subject), generic_key())),
             DispatchMajor::SetVolumeInformation => Ok((Self::SetVolumeInformation, generic_key())),
             DispatchMajor::DirectoryControl => Ok((
                 match stack.directory_control_minor() {
@@ -1537,10 +1538,8 @@ impl PreparedRequest {
             DispatchMajor::SetEa => Ok((Self::SetEa, generic_key())),
             DispatchMajor::QueryQuota => PreparedQueryQuota::capture(target)
                 .map(|quota| (Self::QueryQuota(quota), generic_key())),
-            DispatchMajor::SetQuota => {
-                authorize_volume_management(target)?;
-                Ok((Self::SetQuota, generic_key()))
-            }
+            DispatchMajor::SetQuota => PreparedSetQuota::capture(target)
+                .map(|quota| (Self::SetQuota(quota), generic_key())),
             DispatchMajor::QuerySecurity => {
                 let query = stack.query_security().map_err(IrpCompletion::from_error)?;
                 let capacity = query

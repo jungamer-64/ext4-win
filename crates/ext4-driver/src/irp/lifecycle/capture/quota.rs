@@ -1,8 +1,10 @@
 //! Captures the selectors, effective token authority, and output lifetime of a quota query.
 
 use super::*;
-use crate::irp::IrpBufferLength;
+use crate::irp::{IrpBufferLength, QueryVolumeInformationClass};
 use crate::wire::{LittleEndianInput, WireOffset};
+use core::num::NonZeroU64;
+use ext4_core::{QuotaBlocks, QuotaSpaceLimits};
 use ext4_security::Sid;
 
 /// Independently captured extents of the I/O Manager's native QueryQuota parameters.
@@ -23,12 +25,133 @@ pub(crate) struct QuotaQueryStack {
 const MAX_SCAN_REPLY: usize = 8192;
 /// Maximum owned snapshot of an explicit list sent through the native API.
 const MAX_SID_LIST: usize = 65536;
+/// Bounds the complete quota update snapshot processed by one journal transaction.
+const MAX_QUOTA_UPDATE: usize = 65536;
 /// Maximum serialized Windows SID size, including its subauthorities.
 const MAX_SID: usize = 68;
 /// Bytes before the SID in FILE_GET_QUOTA_INFORMATION.
 const SID_LIST_HEADER: usize = core::mem::offset_of!(wdk_sys::FILE_GET_QUOTA_INFORMATION, Sid);
 /// Upper bound for a complete eight-byte-aligned FILE_QUOTA_INFORMATION entry.
 const MAX_REPLY_RECORD: usize = 112;
+
+/// Quota limit settings captured after requestor-context privilege admission.
+#[derive(Debug)]
+pub(crate) struct PreparedSetQuota {
+    /// Decoded SID and space limits for every complete input record.
+    entries: DriverVec<(Sid, QuotaSpaceLimits)>,
+}
+
+impl PreparedSetQuota {
+    /// Borrows changes while the IRP retains the original authorization.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (Sid, QuotaSpaceLimits)> + '_ {
+        self.entries.as_slice().iter().copied()
+    }
+
+    /// Captures the complete native buffer while its requestor context is still available.
+    /// # Errors
+    /// Returns privilege, buffer capture, record or allocation failure before the request is queued.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "native quota input capture writes only the owned initialized bounded snapshot"
+        )
+    )]
+    pub(super) fn capture(target: &ActiveIrp<'_>) -> Result<Self, IrpCompletion> {
+        super::authorize_volume_management(target)?;
+        let length = target
+            .current_stack()
+            .and_then(|stack| stack.set_quota_length())
+            .map_err(IrpCompletion::from_error)?
+            .as_usize();
+        if length == 0 || length > MAX_QUOTA_UPDATE {
+            return Err(invalid_list());
+        }
+        let mut snapshot =
+            DriverVec::try_with_capacity(length).map_err(IrpCompletion::from_error)?;
+        snapshot
+            .try_resize_copy(length, 0)
+            .map_err(IrpCompletion::from_error)?;
+        #[cfg(not(test))]
+        {
+            let capacity = u32::try_from(length).map_err(|_| invalid_list())?;
+            let status = unsafe {
+                // SAFETY: The dispatch view retains the original IRP and the snapshot has the complete extent.
+                ffi::ext4win_capture_quota_changes(
+                    target.irp.as_ptr(),
+                    snapshot.as_mut_slice().as_mut_ptr(),
+                    capacity,
+                )
+            };
+            ensure_native_success(status)?;
+        }
+        decode_changes(snapshot.as_slice()).map(|entries| Self { entries })
+    }
+}
+
+/// Interprets a FILE_QUOTA_INFORMATION chain once, with byte-to-KiB conversion at this boundary.
+/// # Errors
+/// Rejects malformed record lengths, SIDs, limits, or memory growth.
+fn decode_changes(mut bytes: &[u8]) -> Result<DriverVec<(Sid, QuotaSpaceLimits)>, IrpCompletion> {
+    use wdk_sys::FILE_QUOTA_INFORMATION as Entry;
+    const SID: usize = core::mem::offset_of!(Entry, Sid);
+    let mut changes = DriverVec::new();
+    loop {
+        let input = LittleEndianInput::new(bytes);
+        let next = input
+            .read_u32(WireOffset::new(core::mem::offset_of!(
+                Entry,
+                NextEntryOffset
+            )))
+            .ok()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(invalid_list)?;
+        let sid_length = input
+            .read_u32(WireOffset::new(core::mem::offset_of!(Entry, SidLength)))
+            .ok()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(invalid_list)?;
+        let end = SID.checked_add(sid_length).ok_or_else(invalid_list)?;
+        let sid = decode_sid(bytes.get(SID..end).ok_or_else(invalid_list)?)?;
+        let soft = decode_limit(
+            input
+                .read_i64(WireOffset::new(core::mem::offset_of!(
+                    Entry,
+                    QuotaThreshold
+                )))
+                .map_err(IrpCompletion::from_error)?,
+        )?;
+        let hard = decode_limit(
+            input
+                .read_i64(WireOffset::new(core::mem::offset_of!(Entry, QuotaLimit)))
+                .map_err(IrpCompletion::from_error)?,
+        )?;
+        changes
+            .try_push((sid, QuotaSpaceLimits { soft, hard }))
+            .map_err(IrpCompletion::from_error)?;
+        if next == 0 {
+            return Ok(changes);
+        }
+        if next < end || next & 7 != 0 {
+            return Err(invalid_list());
+        }
+        bytes = bytes.get(next..).ok_or_else(invalid_list)?;
+    }
+}
+
+/// # Errors
+/// A finite Windows limit must be positive and exactly representable in 1 KiB units.
+fn decode_limit(native: i64) -> Result<Option<QuotaBlocks>, IrpCompletion> {
+    if native == -1 {
+        return Ok(None);
+    }
+    u64::try_from(native)
+        .ok()
+        .filter(|bytes| bytes.is_multiple_of(1024))
+        .and_then(|bytes| NonZeroU64::new(bytes >> 10))
+        .map(|blocks| Some(QuotaBlocks::from_nonzero_kib(blocks)))
+        .ok_or_else(|| IrpCompletion::from_error(DriverError::InvalidParameter))
+}
 
 /// Query scope established on the issuing thread.
 #[derive(Clone, Copy, Debug)]
@@ -98,7 +221,7 @@ impl PreparedQueryQuota {
             .current_stack()
             .and_then(|stack| stack.query_quota())
             .map_err(IrpCompletion::from_error)?;
-        let authority = capture_subject(target)?;
+        let authority = capture_subject(target, false)?;
         let selection = capture_selection(target, &stack)?;
         let reply_bound = match &selection {
             QuotaSelection::List(list) if !stack.single => list
@@ -135,7 +258,10 @@ impl PreparedQueryQuota {
         reason = "the issuing IRP and two output buffers remain owned until the native subject snapshot returns"
     )
 )]
-fn capture_subject(_target: &ActiveIrp<'_>) -> Result<QuotaQueryAuthority, IrpCompletion> {
+fn capture_subject(
+    _target: &ActiveIrp<'_>,
+    _require_sid: bool,
+) -> Result<QuotaQueryAuthority, IrpCompletion> {
     #[cfg(not(test))]
     {
         let mut sid = [0; MAX_SID];
@@ -147,6 +273,7 @@ fn capture_subject(_target: &ActiveIrp<'_>) -> Result<QuotaQueryAuthority, IrpCo
                 _target.irp.as_ptr(),
                 sid.as_mut_ptr(),
                 &raw mut length,
+                u8::from(_require_sid),
             )
         };
         ensure_native_success(status)?;
@@ -160,6 +287,30 @@ fn capture_subject(_target: &ActiveIrp<'_>) -> Result<QuotaQueryAuthority, IrpCo
     Sid::unix(1, 1000)
         .map(QuotaQueryAuthority::Own)
         .map_err(|_| invalid_sid())
+}
+
+/// # Errors
+/// Returns query class, volume dispatch or requestor token capture failures.
+pub(super) fn capacity_subject(target: &ActiveIrp<'_>) -> Result<Option<Sid>, IrpCompletion> {
+    let class = target
+        .current_stack()
+        .and_then(|stack| stack.query_volume())
+        .map_err(IrpCompletion::from_error)?
+        .information_class();
+    if !matches!(
+        class,
+        QueryVolumeInformationClass::Size
+            | QueryVolumeInformationClass::FullSize
+            | QueryVolumeInformationClass::FullSizeEx
+    ) || !crate::state::MountedVolumeDevice::captures_quota_capacity(target.device())
+        .map_err(IrpCompletion::from_error)?
+    {
+        return Ok(None);
+    }
+    match capture_subject(target, true)? {
+        QuotaQueryAuthority::Own(sid) => Ok(Some(sid)),
+        QuotaQueryAuthority::Volume => Ok(None),
+    }
 }
 
 /// Snapshots the selected I/O Manager-owned selector before it leaves the dispatch stack.
@@ -278,6 +429,7 @@ const fn invalid_list() -> IrpCompletion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::LittleEndianOutput;
 
     /// A linked selector cannot skip SID bounds or cross the captured list extent.
     /// # Panics
@@ -298,5 +450,53 @@ mod tests {
             *next_offset = 12;
         }
         assert_eq!(decode_list(&overlapping).err(), Some(invalid_list()));
+    }
+
+    /// # Errors
+    /// Returns a fixture encoding failure before decoding its native record chain.
+    /// # Panics
+    /// Panics if a later malformed entry can pass batch validation or a limit changes units.
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "assertions distinguish native batch validation from a fixture buffer encoding error"
+    )]
+    #[test]
+    fn validates_all_native_set_quota_entries() -> DriverResult<()> {
+        let mut bytes = [0; 108];
+        for (start, next, sid, soft, hard) in [(0, 56, 18, 1024, 2048), (56, 0, 19, -1, 4096)] {
+            let mut output = LittleEndianOutput::new(
+                bytes
+                    .get_mut(start..)
+                    .ok_or(DriverError::InvalidBufferSize)?,
+            );
+            output.write_u32(WireOffset::new(0), next)?;
+            output.write_u32(WireOffset::new(4), 12)?;
+            output.write_i64(WireOffset::new(24), soft)?;
+            output.write_i64(WireOffset::new(32), hard)?;
+            output.write_bytes(WireOffset::new(40), &[1, 1, 0, 0, 0, 0, 0, 5, sid, 0, 0, 0])?;
+        }
+        assert_eq!(
+            decode_changes(&bytes).map(|entries| entries
+                .as_slice()
+                .iter()
+                .map(|(_, limits)| (
+                    limits.soft.map(QuotaBlocks::as_u64),
+                    limits.hard.map(QuotaBlocks::as_u64)
+                ))
+                .collect::<alloc::vec::Vec<_>>()),
+            Ok(alloc::vec![(Some(1), Some(2)), (None, Some(4))])
+        );
+        assert_eq!(
+            decode_changes(bytes.get(..107).unwrap_or_default()).err(),
+            Some(invalid_list())
+        );
+        LittleEndianOutput::new(&mut bytes).write_i64(WireOffset::new(88), 4097)?;
+        assert_eq!(
+            decode_changes(&bytes).err(),
+            Some(IrpCompletion::from_error(DriverError::InvalidParameter))
+        );
+        assert!(decode_limit(0).is_err());
+        assert!(decode_limit(-2).is_err());
+        Ok(())
     }
 }

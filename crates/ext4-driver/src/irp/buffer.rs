@@ -716,6 +716,21 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         })
     }
 
+    /// # Errors
+    /// Returns a missing file object or a quota-set extent outside the IRP length domain.
+    #[expect(
+        unsafe_code,
+        reason = "IRP_MJ_SET_QUOTA exclusively identifies the SetQuota stack arm"
+    )]
+    pub(super) fn set_quota_length(self) -> DriverResult<IrpBufferLength> {
+        self.kernel_file_object()?;
+        let parameters = unsafe {
+            // SAFETY: The set-quota dispatch has selected this union arm.
+            self.location().Parameters.SetQuota
+        };
+        IrpBufferLength::from_ulong(parameters.Length)
+    }
+
     /// Returns the I/O Manager-captured EA-name list for a queue-time owned copy.
     /// # Errors
     ///

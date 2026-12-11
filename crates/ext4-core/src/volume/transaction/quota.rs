@@ -1,9 +1,41 @@
 //! Quota charges and ledger postimages owned by an ordinary metadata transaction.
 
 use super::*;
-use crate::disk_format::quota::{QUOTA_PAGE_BYTES, QuotaDelta, QuotaHeader, QuotaPage};
+use crate::disk_format::quota::{
+    QUOTA_PAGE_BYTES, QuotaDelta, QuotaHeader, QuotaPage, QuotaRecordEdit,
+};
 use crate::volume::quota::QuotaStream;
-use crate::{Ext4ProjectId, QuotaBytes, QuotaInodes, QuotaKind, QuotaSubject};
+use crate::{Ext4ProjectId, QuotaBytes, QuotaInodes, QuotaKind, QuotaSpaceLimits, QuotaSubject};
+
+impl MutationResolvePass<'_, '_, '_> {
+    /// Replaces one subject's space policy in the transaction without altering its usage
+    /// or inode limits. An explicitly lowered limit can be smaller than current usage.
+    /// # Errors
+    /// Returns an unsupported feature for a missing ledger or a failure to retain the update.
+    pub fn set_quota_space_limits(
+        &mut self,
+        subject: QuotaSubject,
+        limits: QuotaSpaceLimits,
+    ) -> Result<()> {
+        self.edit(|pass| {
+            if pass
+                .mutation
+                .volume
+                .superblock
+                .quota_inode(subject.kind())
+                .is_none()
+            {
+                return Err(Error::UnsupportedWriteFeature);
+            }
+            let updates = &mut pass.mutation.quota_limits;
+            if let Some((_, existing)) = updates.iter_mut().find(|(key, _)| *key == subject) {
+                *existing = limits;
+                return Ok(());
+            }
+            updates.try_push((subject, limits))
+        })
+    }
+}
 
 /// Charge belonging to one namespace inode, including its shared attribute references.
 struct InodeCharge {
@@ -180,7 +212,7 @@ impl QuotaFileEdit {
         view: &mut EpochReadView<'_, '_>,
         route: &[Option<QuotaPage>; 4],
         key: u32,
-        delta: QuotaDelta,
+        edit: QuotaRecordEdit,
         now: u64,
     ) -> Result<QuotaPage> {
         let mut page = if let Some(available) = self.header.available {
@@ -200,7 +232,7 @@ impl QuotaFileEdit {
         if route.contains(&Some(page.page)) {
             return Err(Error::InvalidQuota);
         }
-        let full = self.header.insert_usage(&mut page.bytes, key, delta, now)?;
+        let full = self.header.insert_record(&mut page.bytes, key, edit, now)?;
         if full {
             let mut data = self.header.data_page(&page.bytes)?;
             if let Some(next) = data.next {
@@ -229,14 +261,14 @@ impl QuotaFileEdit {
         Ok(id)
     }
 
-    /// Applies a subject's net change and extends missing radix paths when needed.
+    /// Applies a subject's record change and extends missing radix paths when needed.
     /// # Errors
     /// Returns invalid routing, a quota limit denial, or pre-commit storage failure.
-    fn adjust(
+    fn edit(
         &mut self,
         view: &mut EpochReadView<'_, '_>,
         key: u32,
-        delta: QuotaDelta,
+        edit: QuotaRecordEdit,
         now: u64,
     ) -> Result<()> {
         let mut node = QuotaPage::ROOT;
@@ -252,13 +284,13 @@ impl QuotaFileEdit {
                 }
                 if terminal {
                     let mut page = self.load(view, child)?;
-                    self.header.adjust(&mut page.bytes, key, delta, now)?;
+                    self.header.edit_record(&mut page.bytes, key, edit, now)?;
                     return self.store(page);
                 }
                 child
             } else {
                 let child = if terminal {
-                    self.insert(view, &route, key, delta, now)?
+                    self.insert(view, &route, key, edit, now)?
                 } else {
                     let page = self.allocate_page(view)?;
                     let id = page.page;
@@ -396,7 +428,12 @@ impl MetadataMutation<'_, '_> {
         for kind in [QuotaKind::User, QuotaKind::Group, QuotaKind::Project] {
             if let Some(id) = self.volume.superblock.quota_inode(kind) {
                 let mut ledger = QuotaFileEdit::open(&mut self.volume, id, kind)?;
-                ledger.adjust(&mut self.volume, charge.subject(kind).tree_key(), delta, 0)?;
+                ledger.edit(
+                    &mut self.volume,
+                    charge.subject(kind).tree_key(),
+                    QuotaRecordEdit::Usage(delta),
+                    0,
+                )?;
                 ledger.stage(self, id)?;
             }
         }
@@ -449,6 +486,7 @@ impl MetadataMutation<'_, '_> {
             }
         }
         let now = u64::try_from(now.seconds()).unwrap_or(0);
+        let limits = core::mem::take(&mut self.quota_limits);
         for (kind, changes) in changes {
             let Some(id) = superblock.quota_inode(kind) else {
                 continue;
@@ -458,12 +496,24 @@ impl MetadataMutation<'_, '_> {
                 .into_iter()
                 .filter(|(_, delta)| !delta.is_zero())
                 .peekable();
-            if subjects.peek().is_none() {
+            let mut policies = limits
+                .iter()
+                .filter(|(subject, _)| subject.kind() == kind)
+                .peekable();
+            if subjects.peek().is_none() && policies.peek().is_none() {
                 continue;
             }
             let mut ledger = QuotaFileEdit::open(&mut self.volume, id, kind)?;
             for (key, delta) in subjects {
-                ledger.adjust(&mut self.volume, key, delta, now)?;
+                ledger.edit(&mut self.volume, key, QuotaRecordEdit::Usage(delta), now)?;
+            }
+            for (subject, policy) in policies {
+                ledger.edit(
+                    &mut self.volume,
+                    subject.tree_key(),
+                    QuotaRecordEdit::SpaceLimits(*policy),
+                    now,
+                )?;
             }
             ledger.stage(self, id)?;
         }

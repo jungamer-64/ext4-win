@@ -30,6 +30,8 @@ pub(crate) enum MutationRequestKind {
     SetInformation,
     /// Extended-attribute mutation.
     SetEa,
+    /// Privileged quota limit update for one native batch.
+    SetQuota,
     /// Security-descriptor mutation.
     SetSecurity,
     /// Volume-label mutation.
@@ -78,6 +80,8 @@ enum PreparedMutationRequest {
     Verity(VerityPreparation),
     /// Extended attributes use retained handle authority.
     SetEa,
+    /// Each SID has already been converted through the same mounted identity snapshot.
+    SetQuota(crate::memory::DriverVec<(ext4_core::QuotaSubject, ext4_core::QuotaSpaceLimits)>),
     /// Reparse creation uses captured privilege and retained write authority.
     SetReparsePoint,
     /// Reparse deletion uses retained write authority.
@@ -182,6 +186,9 @@ impl PreparedMutationRequest {
                 Ok(Self::DirectoryCasefold { directory, state })
             }
             MutationRequestKind::SetEa => Ok(Self::SetEa),
+            MutationRequestKind::SetQuota => {
+                crate::request::quota::prepare_set(owned, access).map(Self::SetQuota)
+            }
             MutationRequestKind::SetReparsePoint => Ok(Self::SetReparsePoint),
             MutationRequestKind::DeleteReparsePoint => Ok(Self::DeleteReparsePoint),
             MutationRequestKind::SetVolumeInformation => Ok(Self::SetVolumeInformation),
@@ -202,6 +209,7 @@ impl PreparedMutationRequest {
             Self::Security(_) => MutationRequestKind::SetSecurity,
             Self::SetInformation(_) => MutationRequestKind::SetInformation,
             Self::SetEa => MutationRequestKind::SetEa,
+            Self::SetQuota(_) => MutationRequestKind::SetQuota,
             Self::DirectoryCasefold { .. } => MutationRequestKind::SetDirectoryCasefold,
             Self::SetReparsePoint => MutationRequestKind::SetReparsePoint,
             Self::DeleteReparsePoint => MutationRequestKind::DeleteReparsePoint,
@@ -901,6 +909,7 @@ impl MutationRequestOperation {
             | PreparedMutationRequest::SetReparsePoint
             | PreparedMutationRequest::DeleteReparsePoint => true,
             PreparedMutationRequest::SetVolumeInformation
+            | PreparedMutationRequest::SetQuota(_)
             | PreparedMutationRequest::ReleaseAllocation
             | PreparedMutationRequest::CleanupDeletion => false,
         };

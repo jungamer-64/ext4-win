@@ -5,7 +5,7 @@
 /* Capture only the authority this request needs. A privileged request has no SID
  * restriction; every other user-mode enumeration is confined to its effective SID. */
 NTSTATUS NTAPI
-ext4win_quota_query_subject(PIRP irp, PUCHAR sid, PULONG length)
+ext4win_quota_query_subject(PIRP irp, PUCHAR sid, PULONG length, BOOLEAN require_sid)
 {
     SECURITY_SUBJECT_CONTEXT subject;
     PTOKEN_USER user = NULL;
@@ -15,7 +15,7 @@ ext4win_quota_query_subject(PIRP irp, PUCHAR sid, PULONG length)
     if (irp->RequestorMode == KernelMode) { return STATUS_SUCCESS; }
     status = ext4win_capture_irp_subject(irp, &subject);
     if (!NT_SUCCESS(status)) { return status; }
-    if (!ext4win_subject_has_privilege(&subject, SE_MANAGE_VOLUME_PRIVILEGE)) {
+    if (require_sid || !ext4win_subject_has_privilege(&subject, SE_MANAGE_VOLUME_PRIVILEGE)) {
         SeLockSubjectContext(&subject);
         status = SeQueryInformationToken(SeQuerySubjectContextToken(&subject),
             TokenUser, (PVOID *)&user);

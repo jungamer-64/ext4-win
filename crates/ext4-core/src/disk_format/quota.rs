@@ -129,11 +129,35 @@ impl QuotaSubject {
 pub struct QuotaBlocks(u64);
 
 impl QuotaBlocks {
+    /// Creates a finite limit in 1 KiB quota blocks.
+    #[must_use]
+    pub const fn from_nonzero_kib(blocks: NonZeroU64) -> Self {
+        Self(blocks.get())
+    }
+
     /// Returns the limit in quota blocks.
     #[must_use]
     pub const fn as_u64(self) -> u64 {
         self.0
     }
+}
+
+/// Replacement policy for a subject's space limits. An absent limit is unlimited.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuotaSpaceLimits {
+    /// Grace-limited space threshold.
+    pub soft: Option<QuotaBlocks>,
+    /// Immediately enforced space limit.
+    pub hard: Option<QuotaBlocks>,
+}
+
+/// Changes to one record in a quota transaction.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum QuotaRecordEdit {
+    /// Changes measured usage subject to current limits.
+    Usage(QuotaDelta),
+    /// Replaces space limits without altering inode limits or either usage counter.
+    SpaceLimits(QuotaSpaceLimits),
 }
 
 /// Disk-space usage measured in bytes.
@@ -345,14 +369,14 @@ impl QuotaHeader {
         })
     }
 
-    /// Installs the first charge for a subject in a validated data page.
+    /// Installs the first charge or explicit limits for a subject in a validated data page.
     /// # Errors
     /// Rejects an occupied subject, a full page or a delta outside the first-record domain.
-    pub(crate) fn insert_usage(
+    pub(crate) fn insert_record(
         self,
         page: &mut [u8],
         key: u32,
-        delta: QuotaDelta,
+        edit: QuotaRecordEdit,
         now: u64,
     ) -> Result<bool> {
         let mut header = self.data_page(page)?;
@@ -371,9 +395,9 @@ impl QuotaHeader {
             }
         }
         let slot = empty.ok_or(Error::InvalidQuota)?;
-        let record = QuotaRecord::parse(slot)?.adjusted(delta, self.grace, now)?;
+        let record = QuotaRecord::parse(slot)?.edited(edit, self.grace, now)?;
         put_le_u32(slot, DiskOffset::new(0), key)?;
-        record.write_usage(slot)?;
+        record.write(slot)?;
         header.entries = header.entries.checked_add(1).ok_or(Error::InvalidQuota)?;
         header.write(page)?;
         Ok(header.is_full())
@@ -462,18 +486,18 @@ impl QuotaHeader {
     /// Changes an existing record in place after checking both counters.
     /// # Errors
     /// Rejects inconsistent occupancy, invalid arithmetic or additional usage over a limit.
-    pub(crate) fn adjust(
+    pub(crate) fn edit_record(
         self,
         page: &mut [u8],
         key: u32,
-        delta: QuotaDelta,
+        edit: QuotaRecordEdit,
         now: u64,
     ) -> Result<()> {
         let slot = self.record_slot(page, key)?;
         let record = QuotaRecord::parse(slot.read(page)?)?;
-        let record = record.adjusted(delta, self.grace, now)?;
+        let record = record.edited(edit, self.grace, now)?;
         let bytes = slot.write(page)?;
-        record.write_usage(bytes)
+        record.write(bytes)
     }
 }
 
@@ -541,6 +565,31 @@ impl QuotaSlot {
 }
 
 impl QuotaRecord {
+    /// Selects an accounting or policy change before any record bytes are written.
+    /// # Errors
+    /// Returns an active quota denial or a time or usage outside the format.
+    fn edited(self, edit: QuotaRecordEdit, grace: QuotaGrace, now: u64) -> Result<Self> {
+        match edit {
+            QuotaRecordEdit::Usage(delta) => self.adjusted(delta, grace, now),
+            QuotaRecordEdit::SpaceLimits(limits) => {
+                let above = limits
+                    .soft
+                    .is_some_and(|soft| self.space_used.0.div_ceil(1024) > soft.0);
+                let space_deadline = if !above {
+                    None
+                } else {
+                    Some(grace_expiration(now, grace.space_seconds)?)
+                };
+                Ok(Self {
+                    space_soft_limit: limits.soft,
+                    space_hard_limit: limits.hard,
+                    space_deadline,
+                    ..self
+                })
+            }
+        }
+    }
+
     /// Computes both counters and deadlines before changing the page.
     /// # Errors
     /// Rejects usage outside the counter domain or a positive change beyond an active limit.
@@ -574,10 +623,16 @@ impl QuotaRecord {
         })
     }
 
-    /// Rewrites usage fields while preserving the record's independent policy and identifier.
+    /// Writes the policy and usage associated with the slot's existing identifier.
     /// # Errors
     /// Rejects a truncated slot.
-    fn write_usage(self, bytes: &mut [u8]) -> Result<()> {
+    fn write(self, bytes: &mut [u8]) -> Result<()> {
+        for (offset, value) in [
+            (32, self.space_hard_limit.map_or(0, QuotaBlocks::as_u64)),
+            (40, self.space_soft_limit.map_or(0, QuotaBlocks::as_u64)),
+        ] {
+            put_fixed(bytes, DiskOffset::new(offset), &value.to_le_bytes())?;
+        }
         put_fixed(bytes, DiskOffset::new(48), &self.space_used.0.to_le_bytes())?;
         put_fixed(
             bytes,
@@ -672,11 +727,16 @@ fn updated_deadline(
         }
         return Ok(Some(deadline));
     }
-    Ok(Some(
-        now.checked_add(u64::from(grace))
-            .and_then(|time| NonZeroU64::new(time.max(1)))
-            .ok_or(Error::InvalidTimestamp)?,
-    ))
+    grace_expiration(now, grace).map(Some)
+}
+
+/// Converts a shared grace period to an on-disk absolute deadline.
+/// # Errors
+/// Returns an unrepresentable timestamp when the deadline would overflow.
+fn grace_expiration(now: u64, duration: u32) -> Result<NonZeroU64> {
+    now.checked_add(u64::from(duration))
+        .and_then(|time| NonZeroU64::new(time.max(1)))
+        .ok_or(Error::InvalidTimestamp)
 }
 
 #[cfg(test)]
@@ -790,25 +850,25 @@ mod tests {
         }
         let before = page;
         assert_eq!(
-            quota.adjust(
+            quota.edit_record(
                 &mut page,
                 12,
-                QuotaDelta {
+                QuotaRecordEdit::Usage(QuotaDelta {
                     space: -1,
                     inodes: -4
-                },
+                }),
                 0
             ),
             Err(Error::InvalidQuota)
         );
         assert_eq!(page, before);
-        quota.adjust(
+        quota.edit_record(
             &mut page,
             12,
-            QuotaDelta {
+            QuotaRecordEdit::Usage(QuotaDelta {
                 space: -1024,
                 inodes: -1,
-            },
+            }),
             0,
         )?;
         let above = quota.record(&page, 12)?;
@@ -816,31 +876,79 @@ mod tests {
         assert_eq!(above.space_deadline, NonZeroU64::new(120));
         assert_eq!(above.inodes_used, QuotaInodes(2));
         assert_eq!(above.inode_deadline, None);
-        quota.adjust(
+        quota.edit_record(
             &mut page,
             12,
-            QuotaDelta {
+            QuotaRecordEdit::Usage(QuotaDelta {
                 space: -1024,
                 inodes: 0,
-            },
+            }),
             0,
         )?;
         let at_limit = quota.record(&page, 12)?;
         assert_eq!(at_limit.space_used, QuotaBytes(4096));
         assert_eq!(at_limit.space_soft_limit, Some(QuotaBlocks(4)));
         assert_eq!(at_limit.space_deadline, None);
-        quota.adjust(
+        quota.edit_record(
             &mut page,
             0,
-            QuotaDelta {
+            QuotaRecordEdit::Usage(QuotaDelta {
                 space: -512,
                 inodes: -1,
-            },
+            }),
             0,
         )?;
         assert_eq!(le_u64(&page, DiskOffset::new(80))?, 1);
         assert_eq!(quota.record(&page, 0)?.inode_deadline, None);
         assert_eq!(quota.record(&page, 12)?, at_limit);
+        Ok(())
+    }
+
+    /// # Errors
+    /// Propagates an invalid fixture or a refusal of usage within the soft-limit grace interval.
+    /// # Panics
+    /// Panics if hard equality, expired grace or a denied edit violates the record contract.
+    #[test]
+    fn vfsv1_enforces_deadlines_and_hard_limits_without_losing_usage() -> Result<()> {
+        let quota = QuotaHeader {
+            pages: 8,
+            unused: None,
+            available: None,
+            grace: QuotaGrace {
+                space_seconds: 60,
+                inode_seconds: 30,
+            },
+        };
+        let mut page = [0; QUOTA_PAGE_BYTES];
+        let limits = QuotaRecordEdit::SpaceLimits(QuotaSpaceLimits {
+            soft: Some(QuotaBlocks(2)),
+            hard: Some(QuotaBlocks(4)),
+        });
+        let _full = quota.insert_record(&mut page, 42, limits, 100)?;
+        let grow = |space| QuotaRecordEdit::Usage(QuotaDelta { space, inodes: 0 });
+        quota.edit_record(&mut page, 42, grow(2048), 100)?;
+        assert_eq!(quota.record(&page, 42)?.space_deadline, None);
+        quota.edit_record(&mut page, 42, grow(1024), 100)?;
+        assert_eq!(
+            quota.record(&page, 42)?.space_deadline,
+            NonZeroU64::new(160)
+        );
+        quota.edit_record(&mut page, 42, grow(1024), 159)?;
+        let charged = page;
+        assert_eq!(
+            quota.edit_record(&mut page, 42, grow(1), 159),
+            Err(Error::DiskQuotaExceeded)
+        );
+        assert_eq!(page, charged);
+        quota.edit_record(&mut page, 42, grow(-1024), 160)?;
+        let expired = page;
+        assert_eq!(
+            quota.edit_record(&mut page, 42, grow(1), 160),
+            Err(Error::DiskQuotaExceeded)
+        );
+        assert_eq!(page, expired);
+        quota.edit_record(&mut page, 42, grow(-1024), 161)?;
+        assert_eq!(quota.record(&page, 42)?.space_deadline, None);
         Ok(())
     }
 }

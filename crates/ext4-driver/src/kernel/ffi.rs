@@ -394,6 +394,17 @@ unsafe extern "system" {
         irp: wdk_sys::PIRP,
         sid: *mut u8,
         length: *mut wdk_sys::ULONG,
+        require_sid: wdk_sys::BOOLEAN,
+    ) -> wdk_sys::NTSTATUS;
+    /// Snapshots the original quota-setting input before the IRP is queued.
+    /// # Safety
+    /// Retain the initiating IRP in its requestor context and provide exactly `length`
+    /// writable bytes selected by its validated SetQuota stack extent.
+    #[cfg(not(test))]
+    pub(crate) fn ext4win_capture_quota_changes(
+        irp: wdk_sys::PIRP,
+        destination: *mut u8,
+        length: wdk_sys::ULONG,
     ) -> wdk_sys::NTSTATUS;
     pub(crate) fn ext4win_copy_quota_selectors(
         irp: wdk_sys::PIRP,

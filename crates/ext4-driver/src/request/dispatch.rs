@@ -932,13 +932,18 @@ fn classify_captured(owned: &OwnedIrp, target: &ReactorTarget) -> DriverResult<A
         ActorRequest::Captured(PreparedRequest::QueryQuota(_)) => {
             Admission::Read(ReadRequestKind::QueryQuota)
         }
-        ActorRequest::Captured(PreparedRequest::SetQuota) => {
-            Admission::Immediate(ImmediateRequestKind::SetQuota)
+        ActorRequest::Captured(PreparedRequest::SetQuota(_)) => {
+            Admission::Mutation(MutationRequestKind::SetQuota)
         }
         ActorRequest::Captured(PreparedRequest::QuerySecurity { .. }) => {
             Admission::Read(ReadRequestKind::QuerySecurity)
         }
-        ActorRequest::Captured(PreparedRequest::QueryVolumeInformation) => Admission::VolumeQuery,
+        ActorRequest::Captured(PreparedRequest::QueryVolumeInformation(Some(_))) => {
+            Admission::Read(ReadRequestKind::QuotaCapacity)
+        }
+        ActorRequest::Captured(PreparedRequest::QueryVolumeInformation(None)) => {
+            Admission::VolumeQuery
+        }
         ActorRequest::Captured(PreparedRequest::Create) => {
             Admission::Mutation(MutationRequestKind::Create)
         }

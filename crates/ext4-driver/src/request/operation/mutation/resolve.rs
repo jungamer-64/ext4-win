@@ -249,6 +249,20 @@ impl MutationRequestOperation {
                     ),
                 }
             }
+            PreparedMutationRequest::SetQuota(entries) => {
+                crate::request::file_system_control::authorize_path_handle(
+                    &mut owned.request(),
+                    operations,
+                )?;
+                for &(subject, limits) in entries.as_slice() {
+                    mutation.set_quota_space_limits(subject, limits)?;
+                }
+                Ok(DriverResolveDisposition::Mutation(
+                    PendingDriverPublication::new(PendingDriverEffect::Normal(
+                        IrpCompletion::EMPTY,
+                    )),
+                ))
+            }
             PreparedMutationRequest::SetEa => {
                 let completion = crate::request::ea::set(owned.request(), mutation)?;
                 Ok(DriverResolveDisposition::Mutation(

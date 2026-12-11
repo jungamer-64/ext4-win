@@ -1,13 +1,14 @@
 //! Native per-user quota queries translated from the committed ext4 user quota tree.
 
 use crate::irp::{
-    IrpCompletion, PendingIrpLease, PreparedQueryQuota, QuotaQueryAuthority, QuotaSelection,
+    ActorRequest, IrpCompletion, OwnedIrp, PendingIrpLease, PreparedQueryQuota, PreparedRequest,
+    QuotaQueryAuthority, QuotaSelection,
 };
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::memory::DriverVec;
 use crate::state::{MountedVolumeAccess, OpenedFileObject};
 use crate::wire::{LittleEndianOutput, WireOffset};
-use ext4_core::{EpochReadPass, Ext4Uid, QuotaBlocks, QuotaRecord, QuotaSubject};
+use ext4_core::{EpochReadPass, Ext4Uid, QuotaBlocks, QuotaRecord, QuotaSpaceLimits, QuotaSubject};
 use ext4_security::{IdentityMap, Sid};
 use wdk_sys::FILE_QUOTA_INFORMATION;
 
@@ -18,20 +19,38 @@ const ALIGNMENT: usize = 8;
 /// UID at which a restarted scan begins.
 const FIRST_USER: Ext4Uid = Ext4Uid::from_u32(0);
 
-/// Applies the native write gate for a quota ledger before any input is consumed.
+/// Resolves the full native quota batch against one identity snapshot before mutation admission.
 ///
 /// # Errors
-/// Missing user quotas return invalid device request; an admitted user quota ledger
-/// belongs to a read-only mount and returns write protection.
-pub(crate) fn set(
-    mut request: PendingIrpLease<'_>,
+/// Rejects stale handles, missing quotas, protected media, unmapped SIDs or duplicate UIDs.
+pub(crate) fn prepare_set(
+    owned: &mut OwnedIrp,
     access: &MountedVolumeAccess<'_>,
-) -> DriverResult<IrpCompletion> {
-    super::file_system_control::authorize_path_handle(&mut request, access)?;
+) -> DriverResult<DriverVec<(QuotaSubject, QuotaSpaceLimits)>> {
+    super::file_system_control::authorize_path_handle(&mut owned.request(), access)?;
     if !access.mounted_profile().has_user_quotas() {
         return Err(DriverError::InvalidDeviceRequest);
     }
-    Err(ext4_core::Error::ReadOnlyFilesystem.into())
+    if access.mounted_profile().access() != ext4_core::MediaAccess::ReadWrite {
+        return Err(ext4_core::Error::ReadOnlyFilesystem.into());
+    }
+    let snapshot = access.identity_snapshot()?;
+    let ActorRequest::Captured(PreparedRequest::SetQuota(captured)) = owned.actor_request() else {
+        return Err(DriverError::InternalInvariantViolation);
+    };
+    let mut entries = DriverVec::new();
+    for (sid, limits) in captured.entries() {
+        let subject = QuotaSubject::User(snapshot.get().map.uid(sid)?);
+        if entries
+            .as_slice()
+            .iter()
+            .any(|(current, _)| *current == subject)
+        {
+            return Err(DriverError::InvalidParameter);
+        }
+        entries.try_push((subject, limits))?;
+    }
+    Ok(entries)
 }
 
 /// The three accounting fields representable in the Windows ABI.

@@ -1490,7 +1490,7 @@ where
                 operation = suspended;
             }
             ext4_core::MutationResolveTransition::Complete(result) => {
-                let resolved = result.map_err(core_task_error)?;
+                let resolved = result?;
                 let output = pass_output.ok_or_else(|| {
                     io::Error::other("successful mutation resolve lost its owned output")
                 })?;

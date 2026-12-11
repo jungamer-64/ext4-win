@@ -1581,6 +1581,33 @@ mod tests {
         put_le_u32(raw, offset.checked_add_bytes(4)?, child)
     }
 
+    #[test]
+    fn cached_overwrite_proof_requires_initialized_coverage() -> crate::Result<()> {
+        let mut root = [0; 60];
+        put_header(&mut root, 2, 4, 0)?;
+        put_leaf(&mut root, 0, 0, 1, 100)?;
+        put_leaf(&mut root, 1, 1, 1, 300)?;
+        assert!(super::inode_root_covers_initialized(
+            &InodeExtentRoot::from_bytes(root),
+            2
+        )?);
+        assert!(!super::inode_root_covers_initialized(
+            &InodeExtentRoot::from_bytes(root),
+            3
+        )?);
+        put_leaf(&mut root, 1, 2, 1, 300)?;
+        assert!(!super::inode_root_covers_initialized(
+            &InodeExtentRoot::from_bytes(root),
+            2
+        )?);
+        put_leaf(&mut root, 1, 1, 0x8001, 300)?;
+        assert!(!super::inode_root_covers_initialized(
+            &InodeExtentRoot::from_bytes(root),
+            2
+        )?);
+        Ok(())
+    }
+
     /// A depth-one tree routing `[0, 50)` to block 10 and `[50, end)` to block 11.
     /// # Errors
     /// Returns fixture encoding failures.
