@@ -209,11 +209,12 @@ fn case_sensitive_information_reports_only_marked_directories() {
     use crate::metadata::DirectoryNameComparison;
     for (comparison, flags) in [
         (
-            DirectoryNameComparison::CaseSensitive,
+            Some(DirectoryNameComparison::CaseSensitive),
             wdk_sys::FILE_CS_FLAG_CASE_SENSITIVE_DIR,
         ),
-        (DirectoryNameComparison::Casefold, 0),
-        (DirectoryNameComparison::CallerSelected, 0),
+        (Some(DirectoryNameComparison::Casefold), 0),
+        (Some(DirectoryNameComparison::CallerSelected), 0),
+        (None, 0),
     ] {
         let mut output = [0xA5_u8; 8];
         assert_eq!(
@@ -225,7 +226,7 @@ fn case_sensitive_information_reports_only_marked_directories() {
     }
     let mut short = [0xA5_u8; 3];
     assert_eq!(
-        super::pack_case_sensitive_information(&mut short, DirectoryNameComparison::CaseSensitive),
+        super::pack_case_sensitive_information(&mut short, None),
         Err(DriverError::BufferTooSmall)
     );
     assert_eq!(short, [0xA5; 3]);

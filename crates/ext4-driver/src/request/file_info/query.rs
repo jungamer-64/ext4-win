@@ -56,8 +56,8 @@ enum QueryFilePlan {
     CaseSensitive {
         /// Caller output capacity.
         length: IrpBufferLength,
-        /// Directory selected by the handle.
-        directory: DirectoryNodeId,
+        /// Directory whose marker applies to the query, if the handle opened a directory.
+        directory: Option<DirectoryNodeId>,
     },
     /// Traverse the ext4 namespace for every name of one hard-linkable inode.
     HardLinks {
@@ -153,7 +153,10 @@ pub(super) fn query_file_information(
                 return Ok(QueryFilePlan::HardLinks { length, target });
             }
             QueryFileInformationClass::CaseSensitive => {
-                let directory = OpenedDirectory::decode(file_object)?.id();
+                let directory = match opened_file.node() {
+                    NodeId::Directory(_) => Some(OpenedDirectory::decode(file_object)?.id()),
+                    NodeId::File(_) | NodeId::Symlink(_) => None,
+                };
                 return Ok(QueryFilePlan::CaseSensitive { length, directory });
             }
             QueryFileInformationClass::Basic
@@ -197,7 +200,9 @@ pub(super) fn query_file_information(
             return query_hard_link_information(request, length, target, read);
         }
         QueryFilePlan::CaseSensitive { length, directory } => {
-            let comparison = crate::metadata::DirectoryNameComparison::load(read, directory)?;
+            let comparison = directory
+                .map(|id| crate::metadata::DirectoryNameComparison::load(read, id))
+                .transpose()?;
             return request.with_active(|active| {
                 pack_case_sensitive_information(active.buffered_output(length)?, comparison)
             });
@@ -864,22 +869,19 @@ fn pack_id_information(
     IrpCompletion::from_usize(size)
 }
 
-/// Packs FILE_CASE_SENSITIVE_INFORMATION. Only a directory marked case-sensitive reports the flag;
-/// casefold and caller-selected directories both accept case-insensitive Windows requests.
+/// Packs FILE_CASE_SENSITIVE_INFORMATION from an optional directory comparison policy.
 /// # Errors
 ///
 /// Returns an error when the output buffer is too small for `FILE_CASE_SENSITIVE_INFORMATION`.
 fn pack_case_sensitive_information(
     output: &mut [u8],
-    comparison: crate::metadata::DirectoryNameComparison,
+    comparison: Option<crate::metadata::DirectoryNameComparison>,
 ) -> DriverResult<IrpCompletion> {
     let size = core::mem::size_of::<wdk_sys::FILE_CASE_SENSITIVE_INFORMATION>();
-    let flags = match comparison {
-        crate::metadata::DirectoryNameComparison::CaseSensitive => {
-            wdk_sys::FILE_CS_FLAG_CASE_SENSITIVE_DIR
-        }
-        crate::metadata::DirectoryNameComparison::Casefold
-        | crate::metadata::DirectoryNameComparison::CallerSelected => 0,
+    let flags = if comparison == Some(crate::metadata::DirectoryNameComparison::CaseSensitive) {
+        wdk_sys::FILE_CS_FLAG_CASE_SENSITIVE_DIR
+    } else {
+        0
     };
     fixed_record_writer(output, size)?.write_u32(
         WireOffset::new(core::mem::offset_of!(

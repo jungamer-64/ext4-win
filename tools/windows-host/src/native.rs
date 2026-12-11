@@ -12,8 +12,8 @@ use std::{
 };
 use windows_sys::{
     Wdk::Storage::FileSystem::{
-        FileNamesInformation, NtQueryDirectoryFile, NtQueryDirectoryFileEx, NtQueryInformationFile,
-        NtQueryVolumeInformationFile,
+        FileCaseSensitiveInformation, FileNamesInformation, NtQueryDirectoryFile,
+        NtQueryDirectoryFileEx, NtQueryInformationFile, NtQueryVolumeInformationFile,
     },
     Win32::{
         Devices::DeviceAndDriverInstallation::SetupGetInfDriverStoreLocationW,
@@ -2260,6 +2260,24 @@ pub fn verify_directory(directory: &Path) -> io::Result<()> {
             )
         })();
         completed(compared, reference.close())
+    })();
+    completed(result, file.close())?;
+    verify_regular_file_case_flags(&directory.join("entry-000000"))
+}
+
+/// Checks the directory-only flag's wire value on an ordinary file with attribute-read access.
+/// # Errors
+/// Returns native query, unexpected flags or explicit release failures.
+fn verify_regular_file_case_flags(path: &Path) -> io::Result<()> {
+    let file = FileHandle::open(path, FILE_READ_ATTRIBUTES, 0)?;
+    let result = (|| {
+        let flags = file_information_query(&file, FileCaseSensitiveInformation, 4, 0)?;
+        if flags != [0; 4] {
+            return Err(io::Error::other(
+                "file case flag query did not return four zero bytes",
+            ));
+        }
+        Ok(())
     })();
     completed(result, file.close())
 }
