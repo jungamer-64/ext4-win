@@ -646,6 +646,10 @@ pub(crate) enum DirectoryInformationClass {
     Id64Extd,
     /// Windows `FileId64ExtdBothDirectoryInformation`.
     Id64ExtdBoth,
+    /// Windows `FileIdAllExtdDirectoryInformation`.
+    IdAllExtd,
+    /// Windows `FileIdAllExtdBothDirectoryInformation`.
+    IdAllExtdBoth,
 }
 
 impl DirectoryInformationClass {
@@ -671,6 +675,12 @@ impl DirectoryInformationClass {
             }
             wdk_sys::_FILE_INFORMATION_CLASS::FileId64ExtdBothDirectoryInformation => {
                 Ok(Self::Id64ExtdBoth)
+            }
+            wdk_sys::_FILE_INFORMATION_CLASS::FileIdAllExtdDirectoryInformation => {
+                Ok(Self::IdAllExtd)
+            }
+            wdk_sys::_FILE_INFORMATION_CLASS::FileIdAllExtdBothDirectoryInformation => {
+                Ok(Self::IdAllExtdBoth)
             }
             _ => Err(DriverError::InvalidInfoClass),
         }

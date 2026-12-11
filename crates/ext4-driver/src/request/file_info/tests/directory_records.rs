@@ -278,3 +278,56 @@ fn identity_directory_records_preserve_exact_windows_layouts() {
         );
     }
 }
+
+#[test]
+fn all_extended_directory_records_return_both_ids_and_the_bound_name() {
+    let result = (|| -> DriverResult<()> {
+        let mut metadata = test_metadata(super::FileMetadataKind::Symlink)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        let id = 0x0000_0009_1234_5678;
+        metadata.file_id = crate::metadata::WindowsFileId::from_u64(id)?;
+        let name = WindowsName::from_utf16(&[u16::from(b'a')])?;
+        let alias = crate::short_name::ShortName::from_utf16(&[u16::from(b'A')])?;
+        for (class, name_offset, expected_length) in [
+            (DirectoryInformationClass::IdAllExtd, 96, 98),
+            (DirectoryInformationClass::IdAllExtdBoth, 122, 124),
+        ] {
+            let layout = DirectoryRecordLayout::new(class, &name)?;
+            assert_eq!(layout.unpadded_size, expected_length);
+            let mut output = [0xA5; 128];
+            pack_directory_record(
+                &mut output,
+                0,
+                class,
+                7,
+                &name,
+                DirectoryMetadata {
+                    file: metadata.into(),
+                    ea_size: 44,
+                    short_name: Some(alias),
+                },
+                layout,
+            )?;
+            assert_eq!(le_u32(&output, 60), Some(2));
+            assert_eq!(le_u32(&output, 64), Some(44));
+            assert_eq!(le_u32(&output, 68), Some(wdk_sys::IO_REPARSE_TAG_SYMLINK));
+            assert_eq!(le_u64(&output, 72), Some(id));
+            assert_eq!(le_u64(&output, 80), Some(id));
+            assert_eq!(le_u64(&output, 88), Some(0));
+            if class == DirectoryInformationClass::IdAllExtdBoth {
+                assert_eq!(output.get(96..100), Some([2, 0, b'A', 0].as_slice()));
+            }
+            assert_eq!(
+                output.get(name_offset..expected_length),
+                Some([b'a', 0].as_slice())
+            );
+            assert!(
+                output
+                    .get(expected_length..)
+                    .is_some_and(|tail| tail.iter().all(|byte| *byte == 0xA5))
+            );
+        }
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}

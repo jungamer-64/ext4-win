@@ -28,6 +28,12 @@ impl DirectoryInformationClass {
             Self::IdExtdBoth => ID_EXTD_BOTH_DIRECTORY_INFORMATION_NAME_OFFSET,
             Self::Id64Extd => ID_64_EXTD_DIRECTORY_INFORMATION_NAME_OFFSET,
             Self::Id64ExtdBoth => ID_64_EXTD_BOTH_DIRECTORY_INFORMATION_NAME_OFFSET,
+            Self::IdAllExtd => {
+                core::mem::offset_of!(wdk_sys::FILE_ID_ALL_EXTD_DIR_INFORMATION, FileName)
+            }
+            Self::IdAllExtdBoth => {
+                core::mem::offset_of!(wdk_sys::FILE_ID_ALL_EXTD_BOTH_DIR_INFORMATION, FileName)
+            }
         }
     }
 
@@ -42,7 +48,9 @@ impl DirectoryInformationClass {
             | Self::IdExtd
             | Self::IdExtdBoth
             | Self::Id64Extd
-            | Self::Id64ExtdBoth => Some(DIRECTORY_EA_SIZE_OFFSET),
+            | Self::Id64ExtdBoth
+            | Self::IdAllExtd
+            | Self::IdAllExtdBoth => Some(DIRECTORY_EA_SIZE_OFFSET),
         }
     }
 
@@ -53,21 +61,29 @@ impl DirectoryInformationClass {
             Self::IdBoth => Some(ID_BOTH_DIRECTORY_SHORT_NAME_LENGTH_OFFSET),
             Self::IdExtdBoth => Some(ID_EXTD_BOTH_DIRECTORY_SHORT_NAME_LENGTH_OFFSET),
             Self::Id64ExtdBoth => Some(ID_64_EXTD_BOTH_DIRECTORY_SHORT_NAME_LENGTH_OFFSET),
+            Self::IdAllExtdBoth => Some(core::mem::offset_of!(
+                wdk_sys::FILE_ID_ALL_EXTD_BOTH_DIR_INFORMATION,
+                ShortNameLength
+            )),
             Self::Directory
             | Self::Full
             | Self::Names
             | Self::IdFull
             | Self::IdExtd
-            | Self::Id64Extd => None,
+            | Self::Id64Extd
+            | Self::IdAllExtd => None,
         }
     }
 
     /// Returns the byte offset of the reparse-tag field when the class carries one.
     const fn reparse_tag_offset(self) -> Option<usize> {
         match self {
-            Self::IdExtd | Self::IdExtdBoth | Self::Id64Extd | Self::Id64ExtdBoth => {
-                Some(DIRECTORY_REPARSE_TAG_OFFSET)
-            }
+            Self::IdExtd
+            | Self::IdExtdBoth
+            | Self::Id64Extd
+            | Self::Id64ExtdBoth
+            | Self::IdAllExtd
+            | Self::IdAllExtdBoth => Some(DIRECTORY_REPARSE_TAG_OFFSET),
             Self::Directory
             | Self::Full
             | Self::Both
@@ -77,7 +93,7 @@ impl DirectoryInformationClass {
         }
     }
 
-    /// Returns the file-identity field carried by the wire class.
+    /// Returns the file-identity fields carried by the wire class.
     const fn file_id_layout(self) -> Option<DirectoryFileIdLayout> {
         match self {
             Self::IdFull => Some(DirectoryFileIdLayout::U64(ID_FULL_DIRECTORY_FILE_ID_OFFSET)),
@@ -94,18 +110,36 @@ impl DirectoryInformationClass {
             Self::Id64ExtdBoth => Some(DirectoryFileIdLayout::U64(
                 ID_64_EXTD_BOTH_DIRECTORY_FILE_ID_OFFSET,
             )),
+            Self::IdAllExtd => Some(DirectoryFileIdLayout::Both {
+                id64: core::mem::offset_of!(wdk_sys::FILE_ID_ALL_EXTD_DIR_INFORMATION, FileId),
+                id128: core::mem::offset_of!(wdk_sys::FILE_ID_ALL_EXTD_DIR_INFORMATION, FileId128),
+            }),
+            Self::IdAllExtdBoth => Some(DirectoryFileIdLayout::Both {
+                id64: core::mem::offset_of!(wdk_sys::FILE_ID_ALL_EXTD_BOTH_DIR_INFORMATION, FileId),
+                id128: core::mem::offset_of!(
+                    wdk_sys::FILE_ID_ALL_EXTD_BOTH_DIR_INFORMATION,
+                    FileId128
+                ),
+            }),
             Self::Directory | Self::Full | Self::Both | Self::Names => None,
         }
     }
 }
 
-/// File-identity field carried by one directory-record wire class.
+/// Layout of the file references in a directory record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DirectoryFileIdLayout {
     /// Eight-byte `LARGE_INTEGER` identity.
     U64(usize),
     /// Sixteen-byte `FILE_ID_128` identity.
     U128(usize),
+    /// Two representations of the same file reference.
+    Both {
+        /// Offset of the eight-byte reference.
+        id64: usize,
+        /// Offset of the sixteen-byte reference.
+        id128: usize,
+    },
 }
 
 /// Variable directory record layout for one emitted entry.
@@ -429,6 +463,14 @@ fn pack_directory_record(
             DirectoryFileIdLayout::U128(offset) => {
                 LittleEndianOutput::new(buffer).write_bytes(
                     record_field_offset(start, offset)?,
+                    &metadata.file_id.to_file_id_128(),
+                )?;
+            }
+            DirectoryFileIdLayout::Both { id64, id128 } => {
+                let mut output = LittleEndianOutput::new(buffer);
+                output.write_u64(record_field_offset(start, id64)?, metadata.file_id.as_u64())?;
+                output.write_bytes(
+                    record_field_offset(start, id128)?,
                     &metadata.file_id.to_file_id_128(),
                 )?;
             }

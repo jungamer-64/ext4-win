@@ -3042,6 +3042,14 @@ fn query_directory_stack_decodes_identity_classes() {
             wdk_sys::_FILE_INFORMATION_CLASS::FileId64ExtdBothDirectoryInformation,
             DirectoryInformationClass::Id64ExtdBoth,
         ),
+        (
+            wdk_sys::_FILE_INFORMATION_CLASS::FileIdAllExtdDirectoryInformation,
+            DirectoryInformationClass::IdAllExtd,
+        ),
+        (
+            wdk_sys::_FILE_INFORMATION_CLASS::FileIdAllExtdBothDirectoryInformation,
+            DirectoryInformationClass::IdAllExtdBoth,
+        ),
     ] {
         let mut stack = wdk_sys::IO_STACK_LOCATION {
             FileObject: NonNull::<wdk_sys::FILE_OBJECT>::dangling().as_ptr(),
