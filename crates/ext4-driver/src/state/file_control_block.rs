@@ -224,14 +224,9 @@ impl FileControlBlock {
         unsafe { self.owner.as_ref() }.publish_paging_storage(NonNull::from(self), storage);
     }
 
-    /// Observes the committed archive attribute before selecting a data-only cache write.
-    pub(crate) fn archive_is_set(&self) -> bool {
-        self.stream_context.archive_is_set()
-    }
-
-    /// Observes the storage proof published with the committed stream size.
-    pub(crate) fn permits_cached_write(&self) -> bool {
-        self.stream_context.permits_cached_write()
+    /// Checks the committed stream projection before selecting a data-only cache write.
+    pub(crate) fn cached_write_ready(&self) -> bool {
+        self.stream_context.cached_write_ready()
     }
 
     /// Rules out native residency without waiting for a Cc/MM owner.

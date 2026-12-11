@@ -191,7 +191,7 @@ VOID NTAPI ext4win_stream_mark_paging_file(PVOID header)
 }
 
 /* Only the coherent committed inode projection determines data protection. */
-BOOLEAN NTAPI
+static BOOLEAN
 ext4win_stream_cached_data_writable(PVOID header)
 {
     PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(header);
@@ -1191,16 +1191,17 @@ PVOID NTAPI ext4win_stream_mdl_queue(_In_ PFILE_OBJECT file)
     return stream->RustState;
 }
 
-/* The archive bit belongs to the committed inode projection, never a second dirty flag. */
-BOOLEAN NTAPI ext4win_stream_archive_is_set(PVOID stream_header)
+/* A cached write needs neither an archive transition nor a new storage charge. */
+BOOLEAN NTAPI ext4win_stream_cached_write_ready(PVOID stream_header)
 {
     PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(stream_header);
-    BOOLEAN archived;
+    BOOLEAN ready;
     if (stream == NULL) { return FALSE; }
     ExAcquireFastMutex(&stream->HeaderMutex);
-    archived = stream->MetadataValid && ((stream->PublishedMetadata.FileAttributes & FILE_ATTRIBUTE_ARCHIVE) != 0);
+    ready = stream->MetadataValid && (stream->PublishedMetadata.CachedWritableData != 0) &&
+        ((stream->PublishedMetadata.FileAttributes & FILE_ATTRIBUTE_ARCHIVE) != 0);
     ExReleaseFastMutex(&stream->HeaderMutex);
-    return archived;
+    return ready;
 }
 
 /* Fixed observation only; Rust decides whether this callback may select Fast I/O. */

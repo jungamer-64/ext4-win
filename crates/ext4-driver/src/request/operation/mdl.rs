@@ -126,7 +126,7 @@ impl MdlOperation {
                         return Err(DriverError::AccessDenied);
                     }
                     if opened.timestamp_policy().requires_journaled_write()
-                        || !opened.file_control_block().archive_is_set()
+                        || !opened.file_control_block().cached_write_ready()
                     {
                         return Err(DriverError::NotSupported);
                     }

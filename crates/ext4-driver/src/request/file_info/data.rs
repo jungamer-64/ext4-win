@@ -259,8 +259,7 @@ pub(crate) fn prepare_write_cache_plan(
             || matches!(mode, DataTransferMode::Direct(_))
             || write_through
             || opened.timestamp_policy().requires_journaled_write()
-            || !opened.file_control_block().archive_is_set()
-            || !opened.file_control_block().permits_cached_write()
+            || !opened.file_control_block().cached_write_ready()
             || end > eof
         {
             return Ok(WriteCachePlan::PurgeBeforeDirect(PassiveWork::purge(

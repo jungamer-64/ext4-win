@@ -542,7 +542,7 @@ impl StreamContext {
 }
 
 impl NodeStream {
-    /// Observes the archive bit from the sole coherent committed metadata projection.
+    /// Checks the archive and storage conditions under one coherent native metadata observation.
     #[cfg_attr(
         not(test),
         expect(
@@ -550,36 +550,18 @@ impl NodeStream {
             reason = "the retained native header serializes this observation with its metadata mutex"
         )
     )]
-    pub(crate) fn archive_is_set(&self) -> bool {
+    pub(crate) fn cached_write_ready(&self) -> bool {
         #[cfg(not(test))]
         unsafe {
             // SAFETY: This owner retains the native header through its bounded metadata observation.
-            ext4win_stream_archive_is_set(self.header.as_ptr()) != 0
+            ext4win_stream_cached_write_ready(self.header.as_ptr()) != 0
         }
         #[cfg(test)]
         self.metadata.lock().is_ok_and(|metadata| {
-            metadata
-                .is_some_and(|metadata| metadata.attributes & wdk_sys::FILE_ATTRIBUTE_ARCHIVE != 0)
-        })
-    }
-
-    /// Observes cache write eligibility from one committed native metadata projection.
-    #[cfg_attr(
-        not(test),
-        expect(
-            unsafe_code,
-            reason = "the retained stream owns the coherent native cache admission field"
-        )
-    )]
-    pub(crate) fn permits_cached_write(&self) -> bool {
-        #[cfg(not(test))]
-        unsafe {
-            // SAFETY: This stream retains the header while the native mutex protects the read.
-            ext4win_stream_cached_data_writable(self.header.as_ptr()) != 0
-        }
-        #[cfg(test)]
-        self.metadata.lock().is_ok_and(|metadata| {
-            metadata.is_some_and(|metadata| metadata.cached_writable_data != 0)
+            metadata.is_some_and(|metadata| {
+                metadata.cached_writable_data != 0
+                    && metadata.attributes & wdk_sys::FILE_ATTRIBUTE_ARCHIVE != 0
+            })
         })
     }
     /// Allocates a node advanced header in an unbound construction state.
@@ -1377,7 +1359,7 @@ impl NodeStream {
                     self.sizes()?.file_size(),
                 )?;
                 let mut information = 0;
-                self.ensure_ordinary_io(false)?;
+                self.ensure_cache_admission(false)?;
                 let status = unsafe {
                     // SAFETY: The sealed transfer retains its writable mapping and file; Rust
                     // selected the current in-EOF range under MainResource before the SEH call.
@@ -1446,9 +1428,6 @@ impl NodeStream {
                     }
                     let main =
                         super::section::ordinary_shared(self.main_resource()?, self.sections.get());
-                    if !self.archive_is_set() || !self.permits_cached_write() {
-                        return Err(DriverError::PlanRevalidationRequired);
-                    }
                     if !unsafe {
                         // SAFETY: The same retained request rechecks Cc without waiting under MainResource.
                         admission.accepted(transfer.file_object().as_ptr(), _length)
@@ -1461,7 +1440,10 @@ impl NodeStream {
                         _length,
                         self.sizes()?.file_size(),
                     )?;
-                    self.ensure_ordinary_io(true)?;
+                    if !self.cached_write_ready() {
+                        return Err(DriverError::PlanRevalidationRequired);
+                    }
+                    self.ensure_cache_admission(true)?;
                     let status = unsafe {
                         // SAFETY: The sealed transfer retains its readable mapping and file; current EOF
                         // cannot change under MainResource, and C owns expected SEH status capture.
@@ -1572,9 +1554,6 @@ impl NodeStream {
                 }
                 let _main =
                     super::section::ordinary_shared(self.main_resource()?, self.sections.get());
-                if request.action() == crate::irp::MdlTransfer::Write && !self.archive_is_set() {
-                    return Err(DriverError::NotSupported);
-                }
                 if request.action() == crate::irp::MdlTransfer::Write
                     && !unsafe {
                         // SAFETY: The same retained request rechecks admission without waiting under MainResource.
@@ -1592,7 +1571,11 @@ impl NodeStream {
                 let offset = i64::try_from(request.start().bytes())
                     .map_err(|_| DriverError::InvalidParameter)?;
                 let mut information = 0;
-                self.ensure_ordinary_io(request.action() == crate::irp::MdlTransfer::Write)?;
+                let write = request.action() == crate::irp::MdlTransfer::Write;
+                if write && !self.cached_write_ready() {
+                    return Err(DriverError::NotSupported);
+                }
+                self.ensure_cache_admission(write)?;
                 let status = match request.action() {
                     crate::irp::MdlTransfer::Read => unsafe {
                         // SAFETY: Current-EOF selection holds MainResource; C owns partial read-chain cleanup.
@@ -1621,19 +1604,6 @@ impl NodeStream {
         }
         #[cfg(test)]
         Err(DriverError::NotSupported)
-    }
-
-    /// Rejects ordinary cache acquisition independently of lower media presence.
-    /// # Errors
-    /// Returns a cache admission failure or inode write protection. Cache-map and MDL-completion
-    /// preparation may exist.
-    #[cfg(not(test))]
-    fn ensure_ordinary_io(&self, write: bool) -> DriverResult<()> {
-        self.ensure_cache_admission(write)?;
-        if write && !self.permits_cached_write() {
-            return Err(DriverError::AccessDenied);
-        }
-        Ok(())
     }
 
     /// Acquires one operation-specific, uniquely owned section gate through committed publication.
@@ -2433,7 +2403,6 @@ unsafe extern "system" {
         header: *mut c_void,
         file: wdk_sys::PFILE_OBJECT,
     ) -> NTSTATUS;
-    fn ext4win_stream_cached_data_writable(stream_header: *mut c_void) -> u8;
     fn ext4win_prepare_mdl_completion(
         queue: *const c_void,
         file: wdk_sys::PFILE_OBJECT,
@@ -2512,7 +2481,7 @@ unsafe extern "system" {
     ) -> NTSTATUS;
 
     /// Observes the committed archive attribute under the native header mutex.
-    fn ext4win_stream_archive_is_set(header: *mut c_void) -> u8;
+    fn ext4win_stream_cached_write_ready(header: *mut c_void) -> u8;
 
     fn ext4win_stream_observe_publication(
         stream_header: *mut c_void,
@@ -3080,7 +3049,7 @@ mod tests {
         let stream =
             NodeStream::try_new_staged_node(StreamSizes::EMPTY, OperationalTrace::host_test())?;
         assert_eq!(stream.sizes()?, StreamSizes::EMPTY);
-        assert!(!stream.archive_is_set());
+        assert!(!stream.cached_write_ready());
         assert!(
             stream
                 .metadata
