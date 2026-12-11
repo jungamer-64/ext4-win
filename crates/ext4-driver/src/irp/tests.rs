@@ -2169,6 +2169,10 @@ fn query_volume_stack_decodes_supported_information_class() {
             QueryVolumeInformationClass::FullSize,
         ),
         (
+            wdk_sys::_FSINFOCLASS::FileFsFullSizeInformationEx,
+            QueryVolumeInformationClass::FullSizeEx,
+        ),
+        (
             wdk_sys::_FSINFOCLASS::FileFsSectorSizeInformation,
             QueryVolumeInformationClass::SectorSize,
         ),

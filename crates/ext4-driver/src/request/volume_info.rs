@@ -249,6 +249,9 @@ fn prepare_query(
                 QueryVolumeInformationClass::FullSize => {
                     pack_full_size_information(geometry, sector, output)
                 }
+                QueryVolumeInformationClass::FullSizeEx => {
+                    pack_full_size_information_ex(geometry, sector, output)
+                }
                 QueryVolumeInformationClass::SectorSize => {
                     Err(DriverError::InternalInvariantViolation)
                 }
@@ -552,6 +555,70 @@ fn pack_full_size_information(
             FILE_FS_FULL_SIZE_INFORMATION,
             BytesPerSector
         )),
+        sector.as_u32(),
+    )?;
+    information_length(size)
+}
+
+/// Packs the extended allocation breakdown from one committed filesystem geometry.
+///
+/// ext4 reserves part of its free-space pool for privileged allocation. The Windows driver
+/// offers no access to that reserve, so both available counts exclude it and the reserved
+/// field accounts for its free clusters. Quotas, Windows storage reserves, and backing
+/// storage pools contribute no additional filesystem accounting.
+/// # Errors
+/// Returns inconsistent cluster counts, unrepresentable sector geometry, or a short buffer.
+fn pack_full_size_information_ex(
+    geometry: VolumeGeometry,
+    sector: TransferSectorSize,
+    output: &mut [u8],
+) -> DriverResult<IrpCompletion> {
+    use wdk_sys::FILE_FS_FULL_SIZE_INFORMATION_EX as FullSize;
+
+    let total = geometry.cluster_count().as_u64();
+    let free = geometry.free_cluster_count().as_u64();
+    let available = geometry.available_cluster_count().as_u64();
+    let used = total
+        .checked_sub(free)
+        .ok_or(DriverError::InternalInvariantViolation)?;
+    let reserved = free
+        .checked_sub(available)
+        .ok_or(DriverError::InternalInvariantViolation)?;
+    let sectors_per_cluster = sector.sectors_per_cluster(geometry.cluster_size())?;
+
+    let size = core::mem::size_of::<FullSize>();
+    let mut writer = fixed_record_writer(output, size)?;
+    for (offset, value) in [
+        (
+            core::mem::offset_of!(FullSize, ActualTotalAllocationUnits),
+            total,
+        ),
+        (
+            core::mem::offset_of!(FullSize, ActualAvailableAllocationUnits),
+            available,
+        ),
+        (
+            core::mem::offset_of!(FullSize, CallerTotalAllocationUnits),
+            total,
+        ),
+        (
+            core::mem::offset_of!(FullSize, CallerAvailableAllocationUnits),
+            available,
+        ),
+        (core::mem::offset_of!(FullSize, UsedAllocationUnits), used),
+        (
+            core::mem::offset_of!(FullSize, TotalReservedAllocationUnits),
+            reserved,
+        ),
+    ] {
+        writer.write_u64(WireOffset::new(offset), value)?;
+    }
+    writer.write_u32(
+        WireOffset::new(core::mem::offset_of!(FullSize, SectorsPerAllocationUnit)),
+        sectors_per_cluster,
+    )?;
+    writer.write_u32(
+        WireOffset::new(core::mem::offset_of!(FullSize, BytesPerSector)),
         sector.as_u32(),
     )?;
     information_length(size)
@@ -905,6 +972,43 @@ mod tests {
         assert_eq!(record.read_u64(WireOffset::new(16))?, free);
         assert_eq!(record.read_u32(WireOffset::new(24))?, 8);
         assert_eq!(record.read_u32(WireOffset::new(28))?, 512);
+        let total = u64::from(disk.read_u32(WireOffset::new(1028))?)
+            | (u64::from(disk.read_u32(WireOffset::new(1360))?) << 32);
+        assert_eq!(disk.read_u32(WireOffset::new(1044))?, 0);
+        let used = total
+            .checked_sub(free)
+            .ok_or(DriverError::InvalidParameter)?;
+        let mut extended = [0xA5; 104];
+        assert_eq!(
+            super::pack_full_size_information_ex(geometry, sector, &mut extended)?,
+            IrpCompletion::from_usize(96)?
+        );
+        let reply = LittleEndianInput::new(&extended);
+        for (offset, expected) in [
+            (0, total),
+            (8, available),
+            (16, 0),
+            (24, total),
+            (32, available),
+            (40, 0),
+            (48, used),
+            (56, reserved),
+            (64, 0),
+            (72, 0),
+            (80, 0),
+        ] {
+            assert_eq!(reply.read_u64(WireOffset::new(offset))?, expected);
+        }
+        assert_eq!(reply.read_u32(WireOffset::new(88))?, 8);
+        assert_eq!(reply.read_u32(WireOffset::new(92))?, 512);
+        assert_eq!(extended.get(96..), Some([0xA5; 8].as_slice()));
+
+        let mut short_extended = [0xA5; 95];
+        assert_eq!(
+            super::pack_full_size_information_ex(geometry, sector, &mut short_extended),
+            Err(DriverError::InfoLengthMismatch)
+        );
+        assert_eq!(short_extended, [0xA5; 95]);
         let mut short_size = [0xA5; 23];
         assert_eq!(
             super::pack_size_information(geometry, sector, &mut short_size),

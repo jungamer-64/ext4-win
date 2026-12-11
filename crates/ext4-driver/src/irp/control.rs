@@ -495,6 +495,8 @@ pub(crate) enum QueryVolumeInformationClass {
     Attribute,
     /// Windows `FileFsFullSizeInformation`.
     FullSize,
+    /// Windows `FileFsFullSizeInformationEx`.
+    FullSizeEx,
     /// Windows `FileFsSectorSizeInformation`.
     SectorSize,
 }
@@ -511,6 +513,7 @@ impl QueryVolumeInformationClass {
             FILE_FS_DEVICE_INFORMATION_CLASS => Ok(Self::Device),
             FILE_FS_ATTRIBUTE_INFORMATION_CLASS => Ok(Self::Attribute),
             FILE_FS_FULL_SIZE_INFORMATION_CLASS => Ok(Self::FullSize),
+            wdk_sys::_FSINFOCLASS::FileFsFullSizeInformationEx => Ok(Self::FullSizeEx),
             FILE_FS_SECTOR_SIZE_INFORMATION_CLASS => Ok(Self::SectorSize),
             _ => Err(DriverError::InvalidInfoClass),
         }
