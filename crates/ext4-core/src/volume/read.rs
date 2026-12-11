@@ -1459,6 +1459,27 @@ impl EpochReadView<'_, '_> {
         Ok(())
     }
 
+    /// Resolves an allocated inode before interpreting its metadata outside the namespace.
+    /// # Errors
+    /// Returns inode geometry, bitmap or record authentication failures.
+    pub(super) fn read_allocated_inode_record(
+        &mut self,
+        id: InodeId,
+    ) -> Result<Option<RawInodeRecord<Vec<u8>>>> {
+        let position = InodeBitmapPosition::from_inode(&self.superblock, id)?;
+        let descriptor =
+            BlockGroupDescriptor::read_from(&mut self.device, &self.superblock, position.group())?;
+        let bytes = descriptor.read_bitmap(
+            &mut self.device,
+            &self.superblock,
+            AllocationBitmapKind::Inode,
+        )?;
+        if inode_bitmap_bit_state(&bytes, position)? != BitmapBitState::Used {
+            return Ok(None);
+        }
+        self.read_raw_inode_record(id).map(Some)
+    }
+
     /// Reads an inode record together with its on-device offset.
     /// # Errors
     ///

@@ -2,7 +2,7 @@
 
 use super::inode::{Ext4Gid, Ext4Uid};
 use crate::disk::block::ByteOffset;
-use crate::disk::endian::{DiskOffset, le_u16, le_u32, le_u64};
+use crate::disk::endian::{DiskOffset, le_u16, le_u32, le_u64, put_fixed};
 use crate::{Error, Result};
 use core::num::NonZeroU64;
 
@@ -96,6 +96,10 @@ impl QuotaBlocks {
 pub struct QuotaBytes(u64);
 
 impl QuotaBytes {
+    /// Creates a byte charge from an admitted inode allocation measurement.
+    pub(crate) const fn from_bytes(value: u64) -> Self {
+        Self(value)
+    }
     /// Returns the charged byte count, including charged blocks outside the logical EOF.
     #[must_use]
     pub const fn as_u64(self) -> u64 {
@@ -108,6 +112,10 @@ impl QuotaBytes {
 pub struct QuotaInodes(u64);
 
 impl QuotaInodes {
+    /// Creates a charge in the quota inode-count domain.
+    pub(crate) const fn from_count(value: u64) -> Self {
+        Self(value)
+    }
     /// Returns the inode count.
     #[must_use]
     pub const fn as_u64(self) -> u64 {
@@ -260,6 +268,13 @@ impl QuotaHeader {
     /// Rejects malformed data pages, invalid list links, inconsistent occupancy, and
     /// dangling or ambiguous tree links instead of treating them as unlimited quotas.
     pub(crate) fn record(self, page: &[u8], key: u32) -> Result<QuotaRecord> {
+        QuotaRecord::parse(self.record_slot(page, key)?.read(page)?)
+    }
+
+    /// Establishes the exact slot selected by a terminal radix link before an in-place edit.
+    /// # Errors
+    /// A missing, ambiguous or inconsistent record cannot be used as an update destination.
+    fn record_slot(self, page: &[u8], key: u32) -> Result<QuotaSlot> {
         self.page_reference(le_u32(page, DiskOffset::new(0))?)?;
         self.page_reference(le_u32(page, DiskOffset::new(4))?)?;
         let entries = usize::from(le_u16(page, DiskOffset::new(8))?);
@@ -269,7 +284,7 @@ impl QuotaHeader {
             .as_chunks::<RECORD_BYTES>();
         let mut occupied = 0_usize;
         let mut record = None;
-        for bytes in slots {
+        for (index, bytes) in slots.iter().enumerate() {
             if bytes.iter().all(|byte| *byte == 0) {
                 continue;
             }
@@ -278,13 +293,82 @@ impl QuotaHeader {
                 if record.is_some() {
                     return Err(Error::InvalidQuota);
                 }
-                record = Some(QuotaRecord::parse(bytes)?);
+                let offset = index
+                    .checked_mul(RECORD_BYTES)
+                    .and_then(|offset| offset.checked_add(DATA_HEADER_BYTES))
+                    .ok_or(Error::InvalidQuota)?;
+                record = Some(QuotaSlot(offset));
             }
         }
         if occupied != entries {
             return Err(Error::InvalidQuota);
         }
         record.ok_or(Error::InvalidQuota)
+    }
+
+    /// Removes already-accounted ownership from a record without reallocating the quota tree.
+    /// # Errors
+    /// Rejects inconsistent occupancy, missing accounting or usage smaller than the release.
+    pub(crate) fn release(
+        self,
+        page: &mut [u8],
+        key: u32,
+        space: QuotaBytes,
+        inodes: QuotaInodes,
+    ) -> Result<()> {
+        let slot = self.record_slot(page, key)?;
+        let record = QuotaRecord::parse(slot.read(page)?)?;
+        let space_after = record
+            .space_used
+            .0
+            .checked_sub(space.0)
+            .ok_or(Error::InvalidQuota)?;
+        let inodes_after = record
+            .inodes_used
+            .0
+            .checked_sub(inodes.0)
+            .ok_or(Error::InvalidQuota)?;
+        let bytes = slot.write(page)?;
+        put_fixed(bytes, DiskOffset::new(48), &space_after.to_le_bytes())?;
+        put_fixed(bytes, DiskOffset::new(24), &inodes_after.to_le_bytes())?;
+        if space.0 != 0
+            && space_after.div_ceil(1024) <= record.space_soft_limit.map_or(0, QuotaBlocks::as_u64)
+        {
+            put_fixed(bytes, DiskOffset::new(56), &0_u64.to_le_bytes())?;
+        }
+        if inodes.0 != 0 && inodes_after <= record.inode_soft_limit.map_or(0, QuotaInodes::as_u64) {
+            put_fixed(bytes, DiskOffset::new(64), &0_u64.to_le_bytes())?;
+        }
+        if bytes.iter().all(|byte| *byte == 0) {
+            // vfsv1 uses an inode deadline of one to distinguish an empty UID 0 record from a free slot.
+            put_fixed(bytes, DiskOffset::new(64), &1_u64.to_le_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+/// Offset of one fixed-width record in an authenticated terminal quota page.
+struct QuotaSlot(usize);
+
+impl QuotaSlot {
+    /// # Errors
+    /// The slot and its complete record must fit in the same page.
+    fn read<'page>(&self, page: &'page [u8]) -> Result<&'page [u8]> {
+        let end = self
+            .0
+            .checked_add(RECORD_BYTES)
+            .ok_or(Error::InvalidQuota)?;
+        page.get(self.0..end).ok_or(Error::InvalidQuota)
+    }
+
+    /// # Errors
+    /// The entire selected record must remain present in its owned page.
+    fn write<'page>(&self, page: &'page mut [u8]) -> Result<&'page mut [u8]> {
+        let end = self
+            .0
+            .checked_add(RECORD_BYTES)
+            .ok_or(Error::InvalidQuota)?;
+        page.get_mut(self.0..end).ok_or(Error::InvalidQuota)
     }
 }
 
@@ -394,6 +478,58 @@ mod tests {
         assert_eq!(quota.record(&page, 1)?.space_used, QuotaBytes(8192));
         put_le_u32(&mut page, DiskOffset::new(88), 0)?;
         assert_eq!(quota.record(&page, 0), Err(Error::InvalidQuota));
+        Ok(())
+    }
+
+    /// # Errors
+    /// Propagates errors from encoding the known page and releasing its occupied records.
+    /// # Panics
+    /// Panics when a release changes the wrong counter, clears a live deadline or escapes UID 0 incorrectly.
+    #[test]
+    fn vfsv1_release_updates_usage_and_grace_at_the_soft_limit() -> Result<()> {
+        let quota = QuotaHeader {
+            pages: 8,
+            grace: QuotaGrace {
+                space_seconds: 60,
+                inode_seconds: 30,
+            },
+        };
+        let mut page = [0_u8; 1024];
+        put_le_u16(&mut page, DiskOffset::new(8), 2)?;
+        for (offset, value) in [
+            (40, 1),   // UID 0 inode usage.
+            (64, 512), // UID 0 byte usage.
+            (88, 12),  // Second record's UID.
+            (104, 2),  // Inode soft limit.
+            (112, 3),  // Inode usage.
+            (128, 4),  // Space soft limit in KiB.
+            (136, 6144),
+            (144, 120),
+            (152, 90),
+        ] {
+            put_le_u32(&mut page, DiskOffset::new(offset), value)?;
+        }
+        let before = page;
+        assert_eq!(
+            quota.release(&mut page, 12, QuotaBytes(1), QuotaInodes(4)),
+            Err(Error::InvalidQuota)
+        );
+        assert_eq!(page, before);
+        quota.release(&mut page, 12, QuotaBytes(1024), QuotaInodes(1))?;
+        let above = quota.record(&page, 12)?;
+        assert_eq!(above.space_used, QuotaBytes(5120));
+        assert_eq!(above.space_deadline, NonZeroU64::new(120));
+        assert_eq!(above.inodes_used, QuotaInodes(2));
+        assert_eq!(above.inode_deadline, None);
+        quota.release(&mut page, 12, QuotaBytes(1024), QuotaInodes(0))?;
+        let at_limit = quota.record(&page, 12)?;
+        assert_eq!(at_limit.space_used, QuotaBytes(4096));
+        assert_eq!(at_limit.space_soft_limit, Some(QuotaBlocks(4)));
+        assert_eq!(at_limit.space_deadline, None);
+        quota.release(&mut page, 0, QuotaBytes(512), QuotaInodes(1))?;
+        assert_eq!(le_u64(&page, DiskOffset::new(80))?, 1);
+        assert_eq!(quota.record(&page, 0)?.inode_deadline, None);
+        assert_eq!(quota.record(&page, 12)?, at_limit);
         Ok(())
     }
 }

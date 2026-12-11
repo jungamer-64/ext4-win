@@ -159,6 +159,21 @@ impl RawInodeRecord<Vec<u8>> {
         &self.bytes
     }
 
+    /// Observes assignment even after unlink has made the inode ineligible for a live handle.
+    /// # Errors
+    /// Rejects an invalid inode extra-field boundary without interpreting xattr bytes as an ID.
+    pub(super) fn project_id(&self) -> Result<crate::Ext4ProjectId> {
+        if InodeRecordLayout::parse(&self.bytes)?
+            .contains(INODE_PROJECT_ID_OFFSET, size_of::<u32>())
+        {
+            return Ok(crate::Ext4ProjectId::from_u32(le_u32(
+                &self.bytes,
+                disk_offset(INODE_PROJECT_ID_OFFSET),
+            )?));
+        }
+        Ok(crate::Ext4ProjectId::DEFAULT_PROJECT)
+    }
+
     /// Moves this record into the uninitialized allocated-inode state.
     pub(super) fn into_allocated(self) -> AllocatedInodeRecord {
         AllocatedInodeRecord { raw: self }
@@ -386,16 +401,8 @@ impl LiveInodeRecord {
     /// # Errors
     /// A malformed extra-field span or truncated flags cannot supply project attributes.
     pub(super) fn project_attributes(&self) -> Result<crate::ProjectAttributes> {
-        let bytes = &self.raw.bytes;
-        let id = if InodeRecordLayout::parse(bytes)?
-            .contains(INODE_PROJECT_ID_OFFSET, size_of::<u32>())
-        {
-            crate::Ext4ProjectId::from_u32(le_u32(bytes, disk_offset(INODE_PROJECT_ID_OFFSET))?)
-        } else {
-            crate::Ext4ProjectId::DEFAULT_PROJECT
-        };
         Ok(crate::ProjectAttributes {
-            id,
+            id: self.raw.project_id()?,
             inherit: self.raw.flags()?.inherits_project(),
         })
     }

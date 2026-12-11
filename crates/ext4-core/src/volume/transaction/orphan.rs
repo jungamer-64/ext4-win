@@ -3,9 +3,9 @@
 use super::*;
 use crate::disk_format::extent::ExtentTail;
 use crate::volume::orphan::{
-    ORPHAN_METADATA_BUDGET, OrphanProgress, OrphanRecoveryTarget, OrphanSource, extent_context,
-    read_allocated_inode,
+    OrphanProgress, OrphanRecoveryTarget, OrphanSource, extent_context, orphan_metadata_budget,
 };
+use crate::{QuotaBytes, QuotaInodes};
 
 /// Maximum data-block references released in one batch, additionally split at group boundaries.
 const RELEASE_BLOCK_BUDGET: u64 = 1024;
@@ -41,7 +41,10 @@ pub(in crate::volume) fn prepare_orphan_batch(
     );
     let superblock = mutation.volume.superblock;
     let block_size = superblock.block_size();
-    let raw = read_allocated_inode(&mut mutation.volume, target.tracking.inode)?;
+    let raw = mutation
+        .volume
+        .read_allocated_inode_record(target.tracking.inode)?
+        .ok_or(Error::InvalidOrphanTracking)?;
     if let OrphanSource::Chain { next } = target.tracking.source
         && (le_u32(raw.bytes(), disk_offset(INODE_DTIME_OFFSET))?
             != next.map_or(0, InodeId::as_u32)
@@ -50,18 +53,42 @@ pub(in crate::volume) fn prepare_orphan_batch(
         return Err(Error::InvalidOrphanTracking);
     }
     let mut inode = RecoverableOrphanInode::parse(raw)?;
+    let quotas = superblock.has_internal_quotas();
+    let ownership = if quotas {
+        Some((
+            Ext4Owner::from_disk(inode.raw().bytes())?,
+            inode.raw().project_id()?,
+        ))
+    } else {
+        None
+    };
     let released = release_orphan_tail(&mut mutation, &mut inode)?;
+    let mut retired_inodes = QuotaInodes::from_count(0);
+    let mut retired_space = 0;
     let progress = if released.is_empty() {
         if let RecoverableOrphanInode::Unlinked(_) = inode {
+            if quotas {
+                retired_space = target.allocation.size(superblock)?.bytes();
+                retired_inodes = target.allocation.inode_charge();
+            }
             mutation.reclaim_inode(inode.raw())?;
         }
         mutation.inode_updates.insert(inode.finish()?)?;
         OrphanProgress::Complete
     } else {
         let allocation = target.allocation.releasing(superblock, &released)?;
+        let remaining = allocation.size(superblock)?;
+        if quotas {
+            retired_space = target
+                .allocation
+                .size(superblock)?
+                .bytes()
+                .checked_sub(remaining.bytes())
+                .ok_or(Error::InvalidQuota)?;
+        }
         let encoded = superblock
             .inode_data_encoding()
-            .encode_allocation_size(allocation.size(superblock)?)?;
+            .encode_allocation_size(remaining)?;
         inode.raw_mut().set_encoded_allocation_size(encoded)?;
         mutation
             .inode_updates
@@ -69,7 +96,17 @@ pub(in crate::volume) fn prepare_orphan_batch(
         OrphanProgress::Remaining(allocation)
     };
     let (clusters, mut next_superblock) = mutation.committed_cluster_state()?;
-    let mut metadata = mutation.recovery_images()?.into_blocks();
+    let mut images = mutation.recovery_images()?;
+    if let Some((owner, project)) = ownership {
+        mutation.volume.release_quota_usage(
+            &mut images,
+            owner,
+            project,
+            QuotaBytes::from_bytes(retired_space),
+            retired_inodes,
+        )?;
+    }
+    let mut metadata = images.into_blocks();
     if matches!(progress, OrphanProgress::Complete) {
         clear_orphan_tracking(
             &mut mutation.volume,
@@ -78,7 +115,7 @@ pub(in crate::volume) fn prepare_orphan_batch(
             &mut next_superblock,
         )?;
     }
-    if metadata.len() > ORPHAN_METADATA_BUDGET {
+    if metadata.len() > orphan_metadata_budget(superblock) {
         return Err(Error::TransactionTooLarge);
     }
     let sequence = if let Some(journal) = journal {
@@ -227,7 +264,7 @@ fn clear_orphan_tracking(
             }
             put_le_u32(raw, disk_offset(0xe8), next.map_or(0, InodeId::as_u32))?;
             Superblock::refresh_checksum(raw)?;
-            *superblock = Superblock::parse_mutable(raw)?;
+            *superblock = Superblock::parse_orphan_cleanup(raw)?;
         }
     }
     Ok(())

@@ -1,6 +1,7 @@
 //! Mount-private orphan inventory and checkpointed cleanup ownership.
 
 use super::scope::*;
+use crate::QuotaInodes;
 use crate::disk_format::inode::InodeData;
 use crate::disk_format::orphan::OrphanBlockContext;
 use crate::disk_format::superblock::JournalMode;
@@ -10,7 +11,21 @@ const MAX_ORPHAN_BLOCKS: u64 = 512;
 
 /// Conservative payload credits for group allocation metadata, extent pruning, inode tables,
 /// the primary superblock and terminal orphan/xattr/inode-bitmap updates.
-pub(super) const ORPHAN_METADATA_BUDGET: usize = 32;
+const ORPHAN_METADATA_BUDGET: usize = 32;
+
+/// Each available quota domain contributes at most one existing quota record page to a
+/// release batch. Reserve those blocks before submitting the first orphan transaction.
+pub(super) fn orphan_metadata_budget(superblock: Superblock) -> usize {
+    let quota_blocks = [
+        crate::QuotaKind::User,
+        crate::QuotaKind::Group,
+        crate::QuotaKind::Project,
+    ]
+    .into_iter()
+    .filter(|kind| superblock.quota_inode(*kind).is_some())
+    .count();
+    ORPHAN_METADATA_BUDGET.saturating_add(quota_blocks)
+}
 
 /// Admits complete secure-retirement batches under the same fixed journal credits as recovery.
 /// One data reference plus the maximum pruned extent path can retire this many clusters. Each
@@ -115,7 +130,9 @@ impl ValidatedOrphanInventory {
                 inode,
                 volume.superblock.orphan_file().map(|file| file.inode),
             )?;
-            let raw = read_allocated_inode(volume, inode)?;
+            let raw = volume
+                .read_allocated_inode_record(inode)?
+                .ok_or(Error::InvalidOrphanTracking)?;
             let next = match le_u32(raw.bytes(), disk_offset(INODE_DTIME_OFFSET))? {
                 0 => None,
                 value => Some(InodeId::try_from(value).map_err(|_| Error::InvalidOrphanTracking)?),
@@ -148,7 +165,9 @@ impl ValidatedOrphanInventory {
             entry.inode,
             volume.superblock.orphan_file().map(|file| file.inode),
         )?;
-        let raw = read_allocated_inode(volume, entry.inode)?;
+        let raw = volume
+            .read_allocated_inode_record(entry.inode)?
+            .ok_or(Error::InvalidOrphanTracking)?;
         if raw.flags()?.zero_on_deallocation() {
             require_zero_retirement_profile(volume.superblock)?;
         }
@@ -242,31 +261,11 @@ fn validate_recovery_identity(
         || inode.as_u32() > superblock.inode_count().as_u32()
         || Some(inode) == special
         || superblock.journal_mode() == JournalMode::Internal(inode)
+        || superblock.is_quota_inode(inode)
     {
         return Err(Error::InvalidOrphanTracking);
     }
     Ok(())
-}
-
-/// Reads an allocated checksum-valid inode rather than trusting an orphan slot alone.
-/// # Errors
-/// Returns corruption for a free inode or bad checksum, or an underlying read failure.
-pub(super) fn read_allocated_inode(
-    volume: &mut EpochReadView<'_, '_>,
-    inode: InodeId,
-) -> Result<RawInodeRecord<Vec<u8>>> {
-    let position = InodeBitmapPosition::from_inode(&volume.superblock, inode)?;
-    let descriptor =
-        BlockGroupDescriptor::read_from(&mut volume.device, &volume.superblock, position.group())?;
-    let bytes = descriptor.read_bitmap(
-        &mut volume.device,
-        &volume.superblock,
-        AllocationBitmapKind::Inode,
-    )?;
-    if inode_bitmap_bit_state(&bytes, position)? != BitmapBitState::Used {
-        return Err(Error::InvalidOrphanTracking);
-    }
-    volume.read_raw_inode_record(inode)
 }
 
 /// Extent checksum identity available without granting live namespace access.
@@ -306,6 +305,8 @@ pub(super) struct InodeAllocation {
     clusters: Vec<InodeClusterCharge>,
     /// Entry-derived value charge retained until terminal attribute reclamation.
     attribute_values: FileAllocationSize,
+    /// The owner inode and each separately charged value reference, including shared values.
+    inode_charge: QuotaInodes,
 }
 
 /// One charged cluster, independent of other inodes' references to shared metadata.
@@ -333,12 +334,21 @@ impl InodeAllocation {
             superblock.block_count().as_u64(),
         );
         let mut references = 0_u64;
+        let inline = xattr_storage::parse_inline_xattrs(inode.raw().inline_xattr_region()?)?;
+        let mut inode_charge = 1_u64;
+        let quotas = superblock.has_internal_quotas();
+        if quotas {
+            inode_charge = inode_charge
+                .checked_add(
+                    u64::try_from(inline.attribute_references().count())
+                        .map_err(|_| Error::ArithmeticOverflow)?,
+                )
+                .ok_or(Error::ArithmeticOverflow)?;
+        }
         let mut allocation = Self {
             clusters: Vec::new(),
-            attribute_values: xattr_storage::parse_inline_xattrs(
-                inode.raw().inline_xattr_region()?,
-            )?
-            .attribute_value_allocation(superblock)?,
+            attribute_values: inline.attribute_value_allocation(superblock)?,
+            inode_charge: QuotaInodes::from_count(inode_charge),
         };
         if let InodeStorage::Extents(root) = data.storage() {
             visit_allocations(
@@ -395,6 +405,15 @@ impl InodeAllocation {
                 .device
                 .read_exact_at(superblock.block_size().offset_of(block)?, &mut bytes)?;
             let xattrs = xattr_storage::parse_external_xattr_block(&bytes, block, &superblock)?;
+            if quotas {
+                inode_charge = inode_charge
+                    .checked_add(
+                        u64::try_from(xattrs.attribute_references().count())
+                            .map_err(|_| Error::ArithmeticOverflow)?,
+                    )
+                    .ok_or(Error::ArithmeticOverflow)?;
+                allocation.inode_charge = QuotaInodes::from_count(inode_charge);
+            }
             allocation.attribute_values = FileAllocationSize::from_bytes(
                 allocation
                     .attribute_values
@@ -451,6 +470,7 @@ impl InodeAllocation {
         let mut next = Self {
             clusters: memory::copied_slice(&self.clusters)?,
             attribute_values: self.attribute_values,
+            inode_charge: self.inode_charge,
         };
         for block in blocks {
             let cluster = superblock.cluster_of_block(*block)?;
@@ -471,6 +491,11 @@ impl InodeAllocation {
             }
         }
         Ok(next)
+    }
+
+    /// Quota ownership retired at final reclamation; a partial truncate retains these charges.
+    pub(super) const fn inode_charge(&self) -> QuotaInodes {
+        self.inode_charge
     }
 
     /// Complete i_blocks charge under the filesystem's cluster geometry.
@@ -501,7 +526,9 @@ fn visit_orphan_file(
 ) -> Result<()> {
     if let Some(file) = volume.superblock.orphan_file() {
         validate_recovery_identity(volume.superblock, file.inode, None)?;
-        let raw = read_allocated_inode(volume, file.inode)?;
+        let raw = volume
+            .read_allocated_inode_record(file.inode)?
+            .ok_or(Error::InvalidOrphanTracking)?;
         let inode = raw.parse()?;
         let block_size = volume.superblock.block_size();
         let block_bytes = u64::from(block_size.bytes());

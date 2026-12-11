@@ -370,26 +370,17 @@ fn verify_quota_observation(linux: LinuxEnvironment, root: &Path) -> TaskResult<
                 io::Error::other("user quota enumeration lost a sparse UID or its end").into(),
             );
         }
-        for ((name, _subject), record) in subjects.into_iter().zip(records) {
+        let mut usage = [(0, 0); 3];
+        for ((name, record), expected) in subjects
+            .map(|(name, _)| name)
+            .into_iter()
+            .zip(records)
+            .zip(&mut usage)
+        {
             let record =
                 record.ok_or_else(|| io::Error::other(format!("missing {name} quota record")))?;
-            let oracle =
-                debugfs::debugfs_request_output(linux, &image, &format!("list_quota {name}"))?;
-            let expected = oracle
-                .lines()
-                .find_map(|line| {
-                    let mut fields = line.split_whitespace();
-                    if fields.next()? != "0" {
-                        return None;
-                    }
-                    let space = fields.next()?.parse::<u64>().ok()?;
-                    let inodes = fields.nth(2)?.parse::<u64>().ok()?;
-                    Some((space, inodes))
-                })
-                .ok_or_else(|| {
-                    io::Error::other(format!("missing debugfs {name} quota: {oracle}"))
-                })?;
-            if (record.space_used.as_u64(), record.inodes_used.as_u64()) != expected {
+            *expected = quota_usage_oracle(linux, &image, name)?;
+            if (record.space_used.as_u64(), record.inodes_used.as_u64()) != *expected {
                 return Err(io::Error::other(format!(
                     "{name} quota disagrees with debugfs: {record:?}, expected {expected:?}"
                 ))
@@ -400,25 +391,100 @@ fn verify_quota_observation(linux: LinuxEnvironment, root: &Path) -> TaskResult<
             return Err(io::Error::other("quota observation changed its read-only image").into());
         }
         if block_size == "4096" {
-            verify_unrecovered_quota_orphan(linux, root, &image)?;
+            verify_quota_orphan(linux, root, &image, subjects, usage)?;
         }
     }
     Ok(())
 }
 
-/// An outstanding legacy-chain orphan cannot be reclaimed without quota accounting, and
-/// noload cannot observe usage from a skipped journal.
+/// Reads the usage for ID 0 from e2fsprogs without using the production quota parser.
+/// # Errors
+/// Returns command errors or a missing/malformed usage record.
+fn quota_usage_oracle(linux: LinuxEnvironment, image: &Path, kind: &str) -> TaskResult<(u64, u64)> {
+    let oracle = debugfs::debugfs_request_output(linux, image, &format!("list_quota {kind}"))?;
+    oracle
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next()? != "0" {
+                return None;
+            }
+            let space = fields.next()?.parse::<u64>().ok()?;
+            let inodes = fields.nth(2)?.parse::<u64>().ok()?;
+            Some((space, inodes))
+        })
+        .ok_or_else(|| io::Error::other(format!("missing debugfs {kind} quota: {oracle}")).into())
+}
+
+/// Checks each quota domain when recovering an independently charged orphan.
 ///
 /// # Errors
-/// Propagates fixture construction and detects an unsafe mount or change to the orphan.
-fn verify_unrecovered_quota_orphan(
+/// Propagates fixture, orphan recovery and independent usage or allocation mismatches.
+fn verify_quota_orphan(
     linux: LinuxEnvironment,
     root: &Path,
     image: &Path,
+    subjects: [(&str, QuotaSubject); 3],
+    initial: [(u64, u64); 3],
 ) -> TaskResult<()> {
     let payload = root.join("quota-orphan-payload.bin");
     fs::write(&payload, PAYLOAD)?;
-    let orphan = orphan::seed_ro_orphan(linux, image, &payload, orphan::RoOrphanTracker::Chain)?;
+    let path = linux.tool_path(image)?;
+    let victim = orphan::create_file(linux, &path, &linux.tool_path(&payload)?, "/victim")?;
+    let mut e2fsck = linux.command("e2fsck");
+    let repair = e2fsck.args(["-f", "-y", &path]).output()?;
+    if !matches!(repair.status.code(), Some(0 | 1)) {
+        return Err(
+            io::Error::other(format!("charging quota fixture with e2fsck: {repair:?}")).into(),
+        );
+    }
+    for ((name, _), before) in subjects.into_iter().zip(initial) {
+        let charged = quota_usage_oracle(linux, image, name)?;
+        if charged.0.checked_sub(before.0) != Some(4096)
+            || charged.1.checked_sub(before.1) != Some(1)
+        {
+            return Err(io::Error::other(format!(
+                "unexpected {name} orphan charge: {charged:?}, initial {before:?}"
+            ))
+            .into());
+        }
+    }
+    let orphan = orphan::track_ro_orphan(linux, image, victim, orphan::RoOrphanTracker::Chain)?;
+    let digest = sha256_file(image)?;
+    let replay_access = MountAccess::ReadOnly {
+        recovery: ReadOnlyRecovery::Replay,
+    };
+    let probe = root.join("quota-orphan-probe.img");
+    fs::copy(image, &probe)?;
+    let effects = super::crash::require_completed_effect_probe(
+        "quota orphan recovery",
+        run_internal_mount_until_boundary(&probe, replay_access, None)?,
+    )?;
+    fs::remove_file(&probe)?;
+    for (index, effect) in effects.iter().enumerate() {
+        if !matches!(effect, StorageEffect::Flush { .. }) {
+            continue;
+        }
+        let cut = EffectCut {
+            effect: index
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("effect index exhausted"))?,
+            persistence: CrashPersistence::DurableOnly,
+        };
+        let interrupted = root.join(format!("quota-orphan-cut-{}.img", cut.effect));
+        fs::copy(image, &interrupted)?;
+        super::crash::require_stopped_effect(
+            "quota orphan recovery",
+            cut,
+            run_internal_mount_until_boundary(&interrupted, replay_access, Some(cut))?,
+        )?;
+        if !run_internal_mount_until_boundary(&interrupted, replay_access, None)?.completed {
+            return Err(io::Error::other("quota orphan restart stopped before publication").into());
+        }
+        orphan.require_allocation(linux, &interrupted, false)?;
+        require_quota_usage_on_media(linux, &interrupted, subjects, initial)?;
+        fs::remove_file(interrupted)?;
+    }
     let mut storage = ObservedStorage {
         inner: FileStorageAdapter::open_internal(image)?,
         access: DeviceWriteAccess::Writable,
@@ -439,23 +505,65 @@ fn verify_unrecovered_quota_orphan(
             io::Error::other("noload quota admitted stale accounting or wrote media").into(),
         );
     }
-    let replay = mount_internal_core(
-        &mut storage,
-        MountAccess::ReadOnly {
-            recovery: ReadOnlyRecovery::Replay,
-        },
-        DeviceWriteAccess::Writable,
-    );
-    if !replay.err().is_some_and(|error| {
-        error
-            .downcast_ref::<ext4_core::MountFailure>()
-            .is_some_and(|failure| failure.reason == ext4_core::Error::UnsupportedWriteFeature)
-    }) {
-        return Err(
-            io::Error::other("quota mount accepted an orphan that needs accounting").into(),
-        );
+    for (access, recovery) in [
+        (
+            DeviceWriteAccess::ReadOnly,
+            ReadOnlyRecovery::Memory {
+                limit: ext4_core::RecoveryMemoryLimit::DEFAULT,
+            },
+        ),
+        (DeviceWriteAccess::Writable, ReadOnlyRecovery::Replay),
+    ] {
+        storage.access = access;
+        let completed =
+            mount_internal_core(&mut storage, MountAccess::ReadOnly { recovery }, access).map_err(
+                |error| io::Error::other(format!("quota orphan mount with {recovery:?}: {error}")),
+            )?;
+        let (usage, _) = drive_core_read_observed(&mut storage, *completed, |pass| {
+            let mut usage = [(0, 0); 3];
+            for ((_, subject), used) in subjects.into_iter().zip(&mut usage) {
+                let record = pass
+                    .quota_record(subject)?
+                    .ok_or(ext4_core::Error::InvalidQuota)?;
+                *used = (record.space_used.as_u64(), record.inodes_used.as_u64());
+            }
+            Ok(usage)
+        })?;
+        if usage != initial {
+            return Err(io::Error::other(format!(
+                "incorrect quota after {recovery:?}: {usage:?}, expected {initial:?}"
+            ))
+            .into());
+        }
+        if access == DeviceWriteAccess::ReadOnly {
+            if storage.effects != 0 || sha256_file(image)? != digest {
+                return Err(io::Error::other("private quota recovery modified the image").into());
+            }
+            orphan.require_allocation(linux, image, true)?;
+        }
     }
-    orphan.require_allocation(linux, image, true)
+    orphan.require_allocation(linux, image, false)?;
+    require_quota_usage_on_media(linux, image, subjects, initial)
+}
+
+/// # Errors
+/// Reports a failed oracle or a persisted usage that diverges from the expected endpoint.
+fn require_quota_usage_on_media(
+    linux: LinuxEnvironment,
+    image: &Path,
+    subjects: [(&str, QuotaSubject); 3],
+    initial: [(u64, u64); 3],
+) -> TaskResult<()> {
+    for ((name, _), before) in subjects.into_iter().zip(initial) {
+        let recovered = quota_usage_oracle(linux, image, name)?;
+        if recovered != before {
+            return Err(io::Error::other(format!(
+                "debugfs {name} quota after reclaim: {recovered:?}, expected {before:?}"
+            ))
+            .into());
+        }
+    }
+    debugfs::verify_internal_e2fsck_clean(linux, image, "quota orphan recovery")
 }
 
 /// Compares native-kernel and production-core RO recovery on disposable image pairs.

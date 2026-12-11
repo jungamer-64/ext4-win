@@ -1031,6 +1031,7 @@ fn mount_external_core<S: HostStorage>(
 /// Returns an error for invalid boundary selection, host I/O, external discovery, or core rejection.
 fn run_internal_mount_until_boundary(
     filesystem: &Path,
+    access: ext4_core::MountAccess,
     cut: Option<EffectCut>,
 ) -> TaskResult<EffectBoundaryRun> {
     let mut storage = CrashStorageAdapter::open_internal(filesystem)?;
@@ -1041,7 +1042,7 @@ fn run_internal_mount_until_boundary(
         probe_core_mount(&mut storage, filesystem_length)?
             .start(
                 ext4_core::FscryptKeySet::empty(),
-                ext4_core::MountAccess::ReadWrite,
+                access,
                 ext4_core::DeviceWriteAccess::Writable,
                 mmp_owner()?,
                 mmp_time()?,

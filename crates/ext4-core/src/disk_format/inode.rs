@@ -772,6 +772,15 @@ pub struct Ext4Owner {
 }
 
 impl Ext4Owner {
+    /// Decodes UID and GID independently of an inode's namespace link count.
+    /// # Errors
+    /// Rejects a record which cannot supply its Linux ownership fields.
+    pub(crate) fn from_disk(raw: &[u8]) -> Result<Self> {
+        Ok(Self::new(
+            Ext4Uid::from_u32(parse_uid(raw)?),
+            Ext4Gid::from_u32(parse_gid(raw)?),
+        ))
+    }
     /// Creates an ext4 owner.
     #[must_use]
     pub const fn new(uid: Ext4Uid, gid: Ext4Gid) -> Self {
@@ -2018,10 +2027,7 @@ impl Inode {
         if data.flags.is_attribute_value() {
             return Err(Error::InvalidInode);
         }
-        let owner = Ext4Owner::new(
-            Ext4Uid::from_u32(parse_uid(raw)?),
-            Ext4Gid::from_u32(parse_gid(raw)?),
-        );
+        let owner = Ext4Owner::from_disk(raw)?;
         let times = parse_times(raw)?;
         let count = le_u16(raw, disk_offset(26))?;
         let links_count = if data.kind() == InodeKind::Directory && count == 1 {

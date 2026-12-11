@@ -4,7 +4,7 @@ use alloc::boxed::Box;
 use core::mem::MaybeUninit;
 
 use super::block_group::AllocationIndexBuild;
-use super::orphan::{ORPHAN_METADATA_BUDGET, OrphanRecoveryQueue, ValidatedOrphanInventory};
+use super::orphan::{OrphanRecoveryQueue, ValidatedOrphanInventory, orphan_metadata_budget};
 use super::scope::*;
 use super::session_marker::prepare_session_checkpoint;
 use super::transaction::{
@@ -1600,7 +1600,8 @@ impl MountOperation {
             if self.access == super::MountAccess::ReadWrite
                 || self.recovery.is_some()
                 || quota_replay
-                || (self.device_access == super::DeviceWriteAccess::Writable
+                || (!publication.superblock.has_internal_quotas()
+                    && self.device_access == super::DeviceWriteAccess::Writable
                     && publication.superblock.permits_orphan_cleanup())
             {
                 ValidatedOrphanInventory::load(&mut volume)
@@ -1611,14 +1612,17 @@ impl MountOperation {
         };
         match result {
             Ok(orphans) => {
-                // Reclamation changes usage even when the writes target only a private overlay.
-                if !orphans.is_empty() && publication.superblock.has_internal_quotas() {
+                if !orphans.is_empty()
+                    && publication.superblock.has_internal_quotas()
+                    && (!publication.superblock.permits_orphan_cleanup()
+                        || (publication.journal.is_none() && self.recovery.is_none()))
+                {
                     return MountStep::Yield(self.fail(Error::UnsupportedWriteFeature));
                 }
                 if !orphans.is_empty()
                     && let Some(journal) = &publication.journal
                     && let Err(error) = journal.require_metadata_capacity(
-                        ORPHAN_METADATA_BUDGET,
+                        orphan_metadata_budget(publication.superblock),
                         publication.superblock.block_size(),
                     )
                 {

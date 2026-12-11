@@ -131,6 +131,19 @@ pub(super) fn seed_ro_orphan(
 ) -> TaskResult<RoOrphan> {
     let image_path = linux.tool_path(image)?;
     let victim = create_file(linux, &image_path, &linux.tool_path(payload)?, "/victim")?;
+    track_ro_orphan(linux, image, victim, tracker)
+}
+
+/// Converts a prepared `/victim` into an orphan while preserving its pre-existing allocation.
+/// # Errors
+/// Returns debugfs, allocation identity or independent checksum encoding failures.
+pub(super) fn track_ro_orphan(
+    linux: LinuxEnvironment,
+    image: &Path,
+    victim: u32,
+    tracker: RoOrphanTracker,
+) -> TaskResult<RoOrphan> {
+    let image_path = linux.tool_path(image)?;
     let blocks = debugfs_block_sequence(linux, &image_path, "blocks /victim")?;
     if blocks.is_empty() {
         return Err(io::Error::other("RO orphan fixture has no allocated data block").into());
@@ -512,7 +525,8 @@ fn verify_orphan_fault_matrix(linux: LinuxEnvironment, root: &Path) -> TaskResul
 
     let probe = directory.join("probe.img");
     fs::copy(&baseline, &probe)?;
-    let probe_run = run_internal_mount_until_boundary(&probe, None)?;
+    let access = ext4_core::MountAccess::ReadWrite;
+    let probe_run = run_internal_mount_until_boundary(&probe, access, None)?;
     let effects = require_completed_effect_probe("orphan recovery", probe_run)?;
     let cuts = enumerate_effect_cuts(&effects)?;
     fs::remove_file(&probe)?;
@@ -521,7 +535,7 @@ fn verify_orphan_fault_matrix(linux: LinuxEnvironment, root: &Path) -> TaskResul
         let image = directory.join(format!("{label}.img"));
         fs::copy(&baseline, &image)?;
         let result = (|| -> TaskResult<()> {
-            let run = run_internal_mount_until_boundary(&image, Some(cut))?;
+            let run = run_internal_mount_until_boundary(&image, access, Some(cut))?;
             require_stopped_effect("orphan recovery", cut, run)?;
             drive_core_mount_and_clean_close(&image)?;
             verify_internal_e2fsck_clean(linux, &image, &label)?;
@@ -569,12 +583,15 @@ fn verify_corrupt_orphan_rejected(
     drop(file);
 
     let before = sha256_file(&image)?;
-    let error = match run_internal_mount_until_boundary(&image, None) {
-        Ok(_) => {
-            return Err(io::Error::other("corrupt orphan metadata mounted successfully").into());
-        }
-        Err(error) => error,
-    };
+    let error =
+        match run_internal_mount_until_boundary(&image, ext4_core::MountAccess::ReadWrite, None) {
+            Ok(_) => {
+                return Err(
+                    io::Error::other("corrupt orphan metadata mounted successfully").into(),
+                );
+            }
+            Err(error) => error,
+        };
     if !error
         .to_string()
         .contains("ext4 metadata checksum mismatch")
@@ -607,7 +624,12 @@ fn mutate(linux: LinuxEnvironment, image: &str, request: &str) -> TaskResult<Str
 /// Creates one allocated file and obtains its identity from the independent tool.
 /// # Errors
 /// Returns a command or missing-inode error.
-fn create_file(linux: LinuxEnvironment, image: &str, payload: &str, path: &str) -> TaskResult<u32> {
+pub(super) fn create_file(
+    linux: LinuxEnvironment,
+    image: &str,
+    payload: &str,
+    path: &str,
+) -> TaskResult<u32> {
     let output = mutate(linux, image, &format!("write {payload} {path}"))?;
     output
         .lines()

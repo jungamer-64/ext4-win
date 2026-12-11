@@ -1495,16 +1495,26 @@ impl FeatureSet {
     /// Returns an error when write-domain invariants cannot be maintained for
     /// the advertised feature profile.
     pub(crate) fn read_write(compat: u32, incompat: u32, read_only_compat: u32) -> Result<Self> {
+        if read_only_compat & RO_COMPAT_QUOTA != 0 {
+            return Err(Error::UnsupportedWriteFeature);
+        }
+        Self::journaled_orphan_cleanup(compat, incompat, read_only_compat)
+    }
+
+    /// # Errors
+    /// Rejects recovery without a journal or with features that orphan cleanup cannot preserve.
+    fn journaled_orphan_cleanup(compat: u32, incompat: u32, read_only_compat: u32) -> Result<Self> {
         if compat & COMPAT_HAS_JOURNAL == 0 {
             return Err(Error::UnsupportedWriteFeature);
         }
-        Self::mutable(compat, incompat, read_only_compat)
+        Self::orphan_cleanup(compat, incompat, read_only_compat)
     }
 
-    /// Validates metadata updates independently of journal availability.
+    /// Admits the metadata operations shared by normal mutations and orphan release.
+    /// The recovery protocol selects whether the result may reach media.
     /// # Errors
-    /// Rejects features whose mutable metadata is not implemented.
-    fn mutable(compat: u32, incompat: u32, read_only_compat: u32) -> Result<Self> {
+    /// Rejects features whose metadata cannot be preserved by orphan release.
+    fn orphan_cleanup(compat: u32, incompat: u32, read_only_compat: u32) -> Result<Self> {
         Self::read_only(compat, incompat, read_only_compat).map_err(|error| match error {
             Error::UnsupportedReadOnlyFeature => Error::UnsupportedWriteFeature,
             error => error,
@@ -1538,7 +1548,7 @@ impl FeatureSet {
         {
             return Err(Error::UnsupportedWriteFeature);
         }
-        if read_only_compat & (RO_COMPAT_READONLY | RO_COMPAT_QUOTA) != 0 {
+        if read_only_compat & RO_COMPAT_READONLY != 0 {
             return Err(Error::UnsupportedWriteFeature);
         }
         Ok(Self::from_raw(compat, incompat, read_only_compat))
@@ -2190,7 +2200,15 @@ impl Superblock {
                 crate::MediaAccess::ReadOnly,
                 checksum_validation,
             ),
-            _ => Self::parse_with_policy(
+            crate::MountAccess::ReadOnly {
+                recovery: crate::ReadOnlyRecovery::Memory { .. },
+            } => Self::parse_with_policy(
+                raw,
+                FeatureSet::journaled_orphan_cleanup,
+                crate::MediaAccess::ReadWrite,
+                checksum_validation,
+            ),
+            crate::MountAccess::ReadWrite => Self::parse_with_policy(
                 raw,
                 FeatureSet::read_write,
                 crate::MediaAccess::ReadWrite,
@@ -2227,10 +2245,10 @@ impl Superblock {
     /// Parses an admitted metadata update, including no-journal orphan cleanup.
     /// # Errors
     /// Rejects unsupported updates and malformed or unauthenticated bytes.
-    pub(crate) fn parse_mutable(raw: &[u8]) -> Result<Self> {
+    pub(crate) fn parse_orphan_cleanup(raw: &[u8]) -> Result<Self> {
         Self::parse_with_policy(
             raw,
-            FeatureSet::mutable,
+            FeatureSet::orphan_cleanup,
             crate::MediaAccess::ReadOnly,
             SuperblockChecksumValidation::Required,
         )
@@ -2239,7 +2257,7 @@ impl Superblock {
     /// Orphan cleanup requires implemented writable features and no recorded filesystem error.
     pub(crate) fn permits_orphan_cleanup(self) -> bool {
         self.state & EXT4_ERROR_FS == 0
-            && FeatureSet::mutable(
+            && FeatureSet::orphan_cleanup(
                 self.features.declared.compatible.bits(),
                 self.features.declared.incompatible.bits(),
                 self.features.declared.read_only_compatible.bits(),
@@ -2598,6 +2616,11 @@ impl Superblock {
     /// Returns the metadata-owned quota inode for one accounting domain.
     pub(crate) const fn quota_inode(self, kind: QuotaKind) -> Option<InodeId> {
         self.quota_inodes.get(kind)
+    }
+
+    /// Identifies quota metadata before a recovery tracker may claim an inode.
+    pub(crate) fn is_quota_inode(self, inode: InodeId) -> bool {
+        self.quota_inodes.contains(inode)
     }
 
     /// Whether any orphan reclamation would need to account for quota usage.

@@ -175,9 +175,11 @@ write-protected media cannot admit required journal recovery. Replay admits a da
 primary checksum only through a valid committed replacement in the journal. The
 recovery markers are cleared through a journal checkpoint after orphan cleanup.
 Standard RO does not claim or inspect MMP ownership. `noload` requires a valid
-primary checksum and skips journal loading, including external-journal discovery. It permits
-independently admitted orphan cleanup, which requires writable media and no recorded
-filesystem error and then uses home writes without a journal.
+primary checksum and skips journal loading, including external-journal discovery. On
+volumes without internal quotas, it permits independently admitted orphan cleanup,
+which requires writable media and no recorded filesystem error and uses home writes
+without a journal. With internal quotas, replay and private recovery publish each
+orphan's allocation retirement and quota release in the same recovery batch.
 
 `memory` selects private recovery and bounded primary-checksum rescue through
 authenticated journal replay. It issues no lower media write or flush, including at

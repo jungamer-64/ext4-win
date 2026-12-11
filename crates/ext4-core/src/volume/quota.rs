@@ -4,7 +4,7 @@ use super::scope::*;
 use super::view::EpochReadView;
 use crate::disk_format::quota::{QUOTA_PAGE_BYTES, QuotaHeader, QuotaPage};
 use crate::disk_format::superblock::RecoveryState;
-use crate::{QuotaGrace, QuotaKind, QuotaRecord, QuotaSubject};
+use crate::{QuotaBytes, QuotaGrace, QuotaInodes, QuotaKind, QuotaRecord, QuotaSubject};
 use core::num::NonZeroU64;
 
 /// Whether the mounted view can expose committed quota records.
@@ -59,7 +59,10 @@ impl QuotaStream {
     /// Rejects a non-regular, unlinked or protected inode and missing initialized metadata.
     /// Storage suspensions are propagated to the operation owning the view.
     fn open(view: &mut EpochReadView<'_, '_>, id: InodeId, kind: QuotaKind) -> Result<Self> {
-        let inode = view.read_inode_record(id)?;
+        let inode = view
+            .read_allocated_inode_record(id)?
+            .ok_or(Error::InvalidQuota)?
+            .parse()?;
         if inode.kind() != InodeKind::File
             || inode.links_count() != Ext4LinkCount::ONE
             || inode.protection().is_encrypted()
@@ -95,6 +98,20 @@ impl QuotaStream {
         view: &mut EpochReadView<'_, '_>,
         key: u32,
     ) -> Result<Option<QuotaRecord>> {
+        if self.read_terminal(view, key)?.is_none() {
+            return Ok(None);
+        }
+        self.header.record(&self.page, key).map(Some)
+    }
+
+    /// Loads the selected terminal page and identifies its initialized location in this view.
+    /// # Errors
+    /// Returns storage or corruption failures, including a cycle on the selected route.
+    fn read_terminal(
+        &mut self,
+        view: &mut EpochReadView<'_, '_>,
+        key: u32,
+    ) -> Result<Option<ByteOffset>> {
         let mut page = QuotaPage::ROOT;
         let mut ancestors = [None; 4];
         for (depth, digit) in key.to_be_bytes().into_iter().enumerate() {
@@ -108,8 +125,7 @@ impl QuotaStream {
             }
             page = child;
         }
-        read_page(view, &mut self.mapping, page, &mut self.page)?;
-        self.header.record(&self.page, key).map(Some)
+        read_page(view, &mut self.mapping, page, &mut self.page).map(Some)
     }
 
     /// Finds a radix key at or after the inclusive lower bound without probing empty IDs.
@@ -175,7 +191,7 @@ fn read_page(
     mapping: &mut ExtentMappingCursor,
     page: QuotaPage,
     output: &mut [u8],
-) -> Result<()> {
+) -> Result<ByteOffset> {
     let block_size = view.superblock.block_size();
     let position = page.offset().get();
     let block_bytes = u64::from(block_size.bytes());
@@ -197,11 +213,48 @@ fn read_page(
         .get()
         .checked_add(offset)
         .ok_or(Error::ArithmeticOverflow)?;
-    view.device
-        .read_metadata_exact_at(ByteOffset::new(physical), output)
+    let physical = ByteOffset::new(physical);
+    view.device.read_metadata_exact_at(physical, output)?;
+    Ok(physical)
 }
 
 impl EpochReadView<'_, '_> {
+    /// Stages one positive release against the existing record in each enabled quota domain.
+    /// The caller must publish these postimages in the same batch that retires the allocation.
+    ///
+    /// # Errors
+    /// Rejects a missing or undersized charge; the caller must discard all staged images.
+    pub(super) fn release_quota_usage(
+        &mut self,
+        images: &mut super::metadata_image::MetadataImages,
+        owner: Ext4Owner,
+        project: crate::Ext4ProjectId,
+        space: QuotaBytes,
+        inodes: QuotaInodes,
+    ) -> Result<()> {
+        if space.as_u64() == 0 && inodes.as_u64() == 0 {
+            return Ok(());
+        }
+        for subject in [
+            QuotaSubject::User(owner.uid()),
+            QuotaSubject::Group(owner.gid()),
+            QuotaSubject::Project(project),
+        ] {
+            let Some(id) = self.superblock.quota_inode(subject.kind()) else {
+                continue;
+            };
+            let mut stream = QuotaStream::open(self, id, subject.kind())?;
+            let key = subject.tree_key();
+            let offset = stream
+                .read_terminal(self, key)?
+                .ok_or(Error::InvalidQuota)?;
+            stream
+                .header
+                .release(&mut stream.page, key, space, inodes)?;
+            images.patch(self, offset, &stream.page)?;
+        }
+        Ok(())
+    }
     /// Validates the fixed on-disk entry points of every declared internal quota stream.
     ///
     /// # Errors
