@@ -268,3 +268,74 @@ fn id_information_reuses_the_internal_reference_and_volume_serial() {
     );
     assert_eq!(short, [0xA5; 23]);
 }
+
+#[test]
+fn stat_basic_uses_the_shared_file_stream_and_volume_metadata() {
+    let result = (|| -> crate::kernel::status::DriverResult<()> {
+        use ext4_core::{ClusterSize, Ext4LinkCount, FileAllocationSize, FileSize, FilesystemUuid};
+
+        let mut metadata = test_metadata(super::FileMetadataKind::Symlink)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        let id = 0xabcd_4321_0000_0077;
+        metadata.file_id = crate::metadata::WindowsFileId::from_u64(id)?;
+        metadata.links_count = Ext4LinkCount::new(3)?;
+        let serial = crate::state::VolumeSerialNumber::from_uuid(FilesystemUuid::from_bytes([
+            0x78, 0x56, 0x34, 0x12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        ]));
+        let deletion = crate::state::LinkDeletionInformation {
+            selected_pending: false,
+            pending_links: 1,
+        };
+        let sizes = crate::kernel::stream::StreamSizes::try_from_ext4(
+            FileSize::from_bytes(4100),
+            FileAllocationSize::from_bytes(4096),
+            ClusterSize::new(4096)?,
+        )?;
+        let device = wdk_sys::FILE_FS_DEVICE_INFORMATION {
+            DeviceType: wdk_sys::FILE_DEVICE_DISK,
+            Characteristics: wdk_sys::FILE_REMOVABLE_MEDIA,
+        };
+        let mut output = [0xa5; 112];
+        assert_eq!(
+            super::pack_stat_basic_information(
+                &mut output,
+                serial,
+                metadata,
+                deletion,
+                sizes,
+                device
+            ),
+            crate::irp::IrpCompletion::from_usize(104)
+        );
+        assert_eq!(le_u64(&output, 0), Some(id));
+        for offset in [8, 16, 24, 32] {
+            assert_eq!(le_i64(&output, offset), Some(116_444_736_010_000_000));
+        }
+        assert_eq!(le_i64(&output, 40), Some(4096));
+        assert_eq!(le_i64(&output, 48), Some(4100));
+        assert_eq!(
+            le_u32(&output, 56),
+            Some(wdk_sys::FILE_ATTRIBUTE_REPARSE_POINT)
+        );
+        assert_eq!(le_u32(&output, 60), Some(wdk_sys::IO_REPARSE_TAG_SYMLINK));
+        assert_eq!(le_u32(&output, 64), Some(2));
+        assert_eq!(le_u32(&output, 68), Some(wdk_sys::FILE_DEVICE_DISK));
+        assert_eq!(le_u32(&output, 72), Some(wdk_sys::FILE_REMOVABLE_MEDIA));
+        assert_eq!(le_u32(&output, 76), Some(0));
+        assert_eq!(le_u64(&output, 80), Some(0x1234_5678));
+        assert_eq!(le_u64(&output, 88), Some(id));
+        assert_eq!(le_u64(&output, 96), Some(0));
+        assert_eq!(output.get(104..), Some([0xa5; 8].as_slice()));
+
+        let mut short = [0xa5; 103];
+        assert_eq!(
+            super::pack_stat_basic_information(
+                &mut short, serial, metadata, deletion, sizes, device
+            ),
+            Err(DriverError::BufferTooSmall),
+        );
+        assert_eq!(short, [0xa5; 103]);
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}

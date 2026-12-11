@@ -97,6 +97,7 @@ pub(super) fn query_file_information(
     mut request: PendingIrpLease<'_>,
     read: &mut impl CommittedReadPass,
     serial: crate::state::VolumeSerialNumber,
+    device_information: impl FnOnce() -> wdk_sys::FILE_FS_DEVICE_INFORMATION,
 ) -> DriverResult<IrpCompletion> {
     let plan = request.with_active(|active| {
         let current = active.current_stack()?;
@@ -167,7 +168,8 @@ pub(super) fn query_file_information(
             | QueryFileInformationClass::Internal
             | QueryFileInformationClass::NetworkOpen
             | QueryFileInformationClass::AttributeTag
-            | QueryFileInformationClass::Id => {}
+            | QueryFileInformationClass::Id
+            | QueryFileInformationClass::StatBasic => {}
         }
         Ok(QueryFilePlan::Metadata {
             length,
@@ -294,6 +296,14 @@ pub(super) fn query_file_information(
                 pack_attribute_tag_information(buffer, metadata)
             }
             QueryFileInformationClass::Id => pack_id_information(buffer, serial, metadata),
+            QueryFileInformationClass::StatBasic => pack_stat_basic_information(
+                buffer,
+                serial,
+                metadata,
+                deletion,
+                stream_sizes,
+                device_information(),
+            ),
             QueryFileInformationClass::Position
             | QueryFileInformationClass::All
             | QueryFileInformationClass::Ea
@@ -864,6 +874,86 @@ fn pack_id_information(
     )?;
     writer.write_bytes(
         WireOffset::new(core::mem::offset_of!(wdk_sys::FILE_ID_INFORMATION, FileId)),
+        &metadata.file_id.to_file_id_128(),
+    )?;
+    IrpCompletion::from_usize(size)
+}
+
+/// Packs the handle's stream and namespace observations with the mounted volume identity.
+/// # Errors
+/// Returns inconsistent link accounting or a short output buffer.
+fn pack_stat_basic_information(
+    output: &mut [u8],
+    serial: crate::state::VolumeSerialNumber,
+    metadata: FileMetadata,
+    deletion: LinkDeletionInformation,
+    stream_sizes: crate::kernel::stream::StreamSizes,
+    device: wdk_sys::FILE_FS_DEVICE_INFORMATION,
+) -> DriverResult<IrpCompletion> {
+    use wdk_sys::FILE_STAT_BASIC_INFORMATION as Stat;
+
+    let links = WindowsLinkInformation::from_metadata(metadata, deletion)?;
+    let size = core::mem::size_of::<Stat>();
+    let mut writer = fixed_record_writer(output, size)?;
+    for (offset, value) in [
+        (
+            core::mem::offset_of!(Stat, CreationTime),
+            windows_time_quad(metadata.times.created().unwrap_or(metadata.times.changed())),
+        ),
+        (
+            core::mem::offset_of!(Stat, LastAccessTime),
+            windows_time_quad(metadata.times.accessed()),
+        ),
+        (
+            core::mem::offset_of!(Stat, LastWriteTime),
+            windows_time_quad(metadata.times.modified()),
+        ),
+        (
+            core::mem::offset_of!(Stat, ChangeTime),
+            windows_time_quad(metadata.times.changed()),
+        ),
+        (
+            core::mem::offset_of!(Stat, AllocationSize),
+            stream_sizes.allocation_charge(),
+        ),
+        (
+            core::mem::offset_of!(Stat, EndOfFile),
+            stream_sizes.file_size(),
+        ),
+    ] {
+        writer.write_i64(WireOffset::new(offset), value)?;
+    }
+    for (offset, value) in [
+        (
+            core::mem::offset_of!(Stat, FileAttributes),
+            metadata.file_attributes,
+        ),
+        (
+            core::mem::offset_of!(Stat, ReparseTag),
+            reparse_tag(metadata.reparse_point),
+        ),
+        (
+            core::mem::offset_of!(Stat, NumberOfLinks),
+            links.accessible_links,
+        ),
+        (core::mem::offset_of!(Stat, DeviceType), device.DeviceType),
+        (
+            core::mem::offset_of!(Stat, DeviceCharacteristics),
+            device.Characteristics,
+        ),
+    ] {
+        writer.write_u32(WireOffset::new(offset), value)?;
+    }
+    writer.write_u64(
+        WireOffset::new(core::mem::offset_of!(Stat, FileId)),
+        metadata.file_id.as_u64(),
+    )?;
+    writer.write_u64(
+        WireOffset::new(core::mem::offset_of!(Stat, VolumeSerialNumber)),
+        u64::from(serial.as_u32()),
+    )?;
+    writer.write_bytes(
+        WireOffset::new(core::mem::offset_of!(Stat, FileId128)),
         &metadata.file_id.to_file_id_128(),
     )?;
     IrpCompletion::from_usize(size)

@@ -230,6 +230,12 @@ impl ReadRequestOperation {
                     owned.request(),
                     read,
                     crate::state::VolumeSerialNumber::from_uuid(access.volume_identity().uuid()),
+                    || {
+                        access
+                            .storage_route()
+                            .filesystem_control_device()
+                            .volume_device_information()
+                    },
                 )
             }
             PreparedReadRequest::Other(ReadRequestKind::QueryEa) => {

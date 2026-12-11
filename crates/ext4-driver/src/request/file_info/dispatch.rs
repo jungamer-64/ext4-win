@@ -37,8 +37,9 @@ pub(crate) fn query(
     request: PendingIrpLease<'_>,
     read: &mut impl CommittedReadPass,
     serial: crate::state::VolumeSerialNumber,
+    device_information: impl FnOnce() -> wdk_sys::FILE_FS_DEVICE_INFORMATION,
 ) -> DriverResult<IrpCompletion> {
-    query_file_information(request, read, serial)
+    query_file_information(request, read, serial, device_information)
 }
 
 /// Executes file information mutations.

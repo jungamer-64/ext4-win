@@ -2723,6 +2723,10 @@ fn query_file_stack_decodes_name_attribute_tag_and_link_classes() {
             QueryFileInformationClass::Id,
         ),
         (
+            wdk_sys::_FILE_INFORMATION_CLASS::FileStatBasicInformation,
+            QueryFileInformationClass::StatBasic,
+        ),
+        (
             wdk_sys::_FILE_INFORMATION_CLASS::FileCaseSensitiveInformation,
             QueryFileInformationClass::CaseSensitive,
         ),
