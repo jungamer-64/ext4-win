@@ -1,6 +1,73 @@
 //! Namespace and metadata mutations with link and ownership invariants.
 
 use super::{xattr::NAMED_ACL, *};
+use ext4_core::{Ext4ProjectId, ProjectAttributes};
+
+#[test]
+fn project_boundaries_inherit_and_survive_remount() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.disk.enable_ro_compatible_feature(0x2000)?;
+    fixture.remount()?;
+    let container_name = Ext4Name::new(b"project")?;
+    let new_name = Ext4Name::new(b"new")?;
+    let outside_name = Ext4Name::new(b"outside")?;
+    let moved_name = Ext4Name::new(b"moved")?;
+    let project = ProjectAttributes {
+        id: Ext4ProjectId::from_u32(98_771),
+        inherit: true,
+    };
+    let (container, child, outside) = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        let directory_meta =
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?);
+        let directory = pass.create_directory(root, &container_name, directory_meta)?;
+        let directory_node = pass.node(NodeId::Directory(directory.id()))?;
+        pass.set_project_attributes(directory_node, project)?;
+        let child = pass.create_file(directory, &new_name, metadata)?;
+        let directory_child = pass.create_directory(directory, &moved_name, directory_meta)?;
+        let outside = pass.create_file(root, &outside_name, metadata)?;
+        Ok((directory_child.id(), child.id(), outside.id()))
+    })?;
+    fixture.remount()?;
+    assert_eq!(
+        fixture.read(|pass| pass.project_attributes(NodeId::Directory(container)))?,
+        Some(project)
+    );
+    assert_eq!(
+        fixture.read(|pass| pass.project_attributes(NodeId::File(child)))?,
+        Some(ProjectAttributes {
+            id: project.id,
+            inherit: false
+        })
+    );
+    let rename = fixture.mutate(|pass| {
+        let source = pass.directory(DirectoryNodeId::ROOT)?;
+        let target = pass.directory(container)?;
+        pass.rename_child(
+            source,
+            &outside_name,
+            target,
+            &moved_name,
+            NamespaceDestination::Vacant,
+        )
+    });
+    assert_eq!(rename, Err(Error::ProjectBoundary));
+    let link = fixture.mutate(|pass| {
+        let source = pass.hard_link_source(HardLinkNodeId::File(outside))?;
+        let target = pass.directory(container)?;
+        pass.create_hard_link(source, target, &moved_name, NamespaceDestination::Vacant)
+    });
+    assert_eq!(link, Err(Error::ProjectBoundary));
+    assert_eq!(
+        fixture.read(|pass| pass.project_attributes(NodeId::File(outside)))?,
+        Some(ProjectAttributes {
+            id: Ext4ProjectId::DEFAULT_PROJECT,
+            inherit: false
+        })
+    );
+    Ok(())
+}
 
 #[test]
 fn directory_enumeration_preserves_special_inodes_and_following_entries() -> Result<()> {

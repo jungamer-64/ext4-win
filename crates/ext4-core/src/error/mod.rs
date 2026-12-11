@@ -62,6 +62,8 @@ pub enum Error {
     UnsupportedQuotaFormat,
     /// Journal replay was skipped and the home quota records can be stale.
     QuotaRecoveryRequired,
+    /// The destination inherits a different project from the inode entering it.
+    ProjectBoundary,
     /// The orphan file exceeds the bounded recovery profile.
     OrphanRecoveryLimitExceeded,
     /// An inode did not contain the requested node kind.
@@ -183,6 +185,7 @@ impl fmt::Display for Error {
             Self::InvalidQuota => "invalid ext4 quota metadata",
             Self::UnsupportedQuotaFormat => "unsupported ext4 quota file version",
             Self::QuotaRecoveryRequired => "quota records require journal recovery",
+            Self::ProjectBoundary => "destination directory requires a different ext4 project",
             Self::OrphanRecoveryLimitExceeded => "ext4 orphan file exceeds recovery capacity",
             Self::WrongInodeKind => "inode has the wrong kind",
             Self::UnsupportedBlockMap => "unsupported inode block map",

@@ -11,6 +11,9 @@ use core::num::NonZeroU64;
 pub struct Ext4ProjectId(u32);
 
 impl Ext4ProjectId {
+    /// Default assignment when a parent directory does not inherit its project.
+    pub const DEFAULT_PROJECT: Self = Self(0);
+
     /// Constructs a project identity from its on-disk representation.
     #[must_use]
     pub const fn from_u32(value: u32) -> Self {
@@ -22,6 +25,15 @@ impl Ext4ProjectId {
     pub const fn as_u32(self) -> u32 {
         self.0
     }
+}
+
+/// An inode's ext4 project membership and directory inheritance policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProjectAttributes {
+    /// Project charged for this inode when project quotas are active.
+    pub id: Ext4ProjectId,
+    /// New children inherit this project's ID; existing children retain their assignments.
+    pub inherit: bool,
 }
 
 /// Independent accounting domains, each backed by its own internal inode.

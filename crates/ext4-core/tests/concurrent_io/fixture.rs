@@ -179,11 +179,19 @@ impl Disk {
     /// Declares verity support using independent raw superblock fields before mounting.
     /// # Errors
     /// Returns an error when the fixture does not contain the declared superblock fields.
+    pub(super) fn enable_verity_feature(&mut self) -> Result<()> {
+        self.enable_ro_compatible_feature(0x8000)
+    }
+
+    /// Declares a feature using the fixture's independent superblock checksum.
+    ///
+    /// # Errors
+    /// Returns an error if either the feature word or checksum is outside the fixture image.
     #[expect(
         clippy::disallowed_methods,
-        reason = "checked four-byte fixture fields receive exactly four independently encoded bytes"
+        reason = "checked fixture superblock words receive exactly four independently encoded bytes"
     )]
-    pub(super) fn enable_verity_feature(&mut self) -> Result<()> {
+    pub(super) fn enable_ro_compatible_feature(&mut self, feature: u32) -> Result<()> {
         let features = u32::from_le_bytes(
             self.filesystem
                 .get(1124..1128)
@@ -194,7 +202,7 @@ impl Disk {
         self.filesystem
             .get_mut(1124..1128)
             .ok_or(Error::InvalidSuperblock)?
-            .copy_from_slice(&(features | 0x8000).to_le_bytes());
+            .copy_from_slice(&(features | feature).to_le_bytes());
         let checksum = fixture_crc32c(
             u32::MAX,
             self.filesystem

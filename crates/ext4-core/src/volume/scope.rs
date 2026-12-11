@@ -155,6 +155,8 @@ pub(super) const INODE_ATIME_EXTRA_OFFSET: usize = 140;
 pub(super) const INODE_CRTIME_OFFSET: usize = 144;
 /// Offset of `i_crtime_extra` in an inode record.
 pub(super) const INODE_CRTIME_EXTRA_OFFSET: usize = 148;
+/// Offset of i_projid in the declared extended inode fields.
+pub(super) const INODE_PROJECT_ID_OFFSET: usize = 156;
 /// Offset of `i_uid_high` in an inode record.
 pub(super) const INODE_UID_HI_OFFSET: usize = 120;
 /// Offset of `i_gid_high` in an inode record.

@@ -381,6 +381,47 @@ impl AllocatedInodeRecord {
 }
 
 impl LiveInodeRecord {
+    /// Observes the default project for inodes whose declared extra fields stop before i_projid.
+    ///
+    /// # Errors
+    /// A malformed extra-field span or truncated flags cannot supply project attributes.
+    pub(super) fn project_attributes(&self) -> Result<crate::ProjectAttributes> {
+        let bytes = &self.raw.bytes;
+        let id = if InodeRecordLayout::parse(bytes)?
+            .contains(INODE_PROJECT_ID_OFFSET, size_of::<u32>())
+        {
+            crate::Ext4ProjectId::from_u32(le_u32(bytes, disk_offset(INODE_PROJECT_ID_OFFSET))?)
+        } else {
+            crate::Ext4ProjectId::DEFAULT_PROJECT
+        };
+        Ok(crate::ProjectAttributes {
+            id,
+            inherit: self.raw.flags()?.inherits_project(),
+        })
+    }
+
+    /// Stages project metadata without overwriting an inode's xattr area.
+    ///
+    /// # Errors
+    /// Rejects a nonzero ID when the inode does not already declare space for the field.
+    pub(super) fn set_project_attributes(
+        &mut self,
+        project: crate::ProjectAttributes,
+    ) -> Result<()> {
+        let bytes = &mut self.raw.bytes;
+        if InodeRecordLayout::parse(bytes)?.contains(INODE_PROJECT_ID_OFFSET, size_of::<u32>()) {
+            put_le_u32(
+                bytes,
+                disk_offset(INODE_PROJECT_ID_OFFSET),
+                project.id.as_u32(),
+            )?;
+        } else if project.id != crate::Ext4ProjectId::DEFAULT_PROJECT {
+            return Err(Error::UnsupportedInodeMutation);
+        }
+        let flags = self.raw.flags()?.with_project_inheritance(project.inherit);
+        self.raw.set_flags(flags)
+    }
+
     /// Storage facts passed to the final allocation release boundary without copying the record.
     pub(super) const fn raw(&self) -> &RawInodeRecord<Vec<u8>> {
         &self.raw

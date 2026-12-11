@@ -5,8 +5,8 @@ use super::crash::{
     require_stopped_effect,
 };
 use super::debugfs::{
-    debugfs_free_space, debugfs_require_absent, debugfs_require_file, debugfs_require_xattr,
-    debugfs_require_xattr_absent, verify_internal_e2fsck_clean,
+    debugfs_free_space, debugfs_request_output, debugfs_require_absent, debugfs_require_file,
+    debugfs_require_xattr, debugfs_require_xattr_absent, verify_internal_e2fsck_clean,
 };
 use super::htree::format_htree_image;
 use super::image::read_image_block;
@@ -22,6 +22,7 @@ pub(super) fn verify_inode_contracts(
 ) -> TaskResult<()> {
     let root = temporary_root.join("inode-contracts");
     fs::create_dir(&root)?;
+    verify_project_inheritance(linux, &root)?;
     verify_attribute_values(linux, &root)?;
     verify_casefold_names(linux, &root)?;
     verify_bitmap_publication(linux, &root)?;
@@ -48,6 +49,65 @@ pub(super) fn verify_inode_contracts(
     verify_directory_links(linux, &root, &image)?;
     println!("ext4 inode field and data-journaling contracts: PASS");
     Ok(())
+}
+
+/// Checks how e2fsprogs decodes the project metadata written by a core transaction.
+/// # Errors
+/// Reports format, mount, transaction, or disagreement with the independent inode reader.
+fn verify_project_inheritance(linux: LinuxEnvironment, root: &Path) -> TaskResult<()> {
+    let image = root.join("project-inheritance.img");
+    File::create(&image)?.set_len(64 * 1024 * 1024)?;
+    let mut format = linux.command("mke2fs");
+    format.args([
+        "-q",
+        "-F",
+        "-t",
+        "ext4",
+        "-b",
+        "4096",
+        "-O",
+        "project,^quota",
+    ]);
+    format.arg(linux.tool_path(&image)?);
+    run_checked(format, "project fixture format")?;
+    let project_id = ext4_core::Ext4ProjectId::from_u32(42);
+    drive_internal_core_mutation(&image, |pass| {
+        use ext4_core::{
+            DirectoryNodeId, Ext4Name, Ext4Permissions, NewDirectoryMetadata, NodeId,
+            ProjectAttributes,
+        };
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let file = mutation_file_metadata()?;
+        let directory = pass.create_directory(
+            root,
+            &Ext4Name::new(b"project")?,
+            NewDirectoryMetadata::new(file.owner(), Ext4Permissions::new(0o755)?),
+        )?;
+        let entry = pass.node(NodeId::Directory(directory.id()))?;
+        pass.set_project_attributes(
+            entry,
+            ProjectAttributes {
+                id: project_id,
+                inherit: true,
+            },
+        )?;
+        let _file = pass.create_file(directory, &Ext4Name::new(b"file")?, file)?;
+        Ok(())
+    })?;
+    for path in ["/project", "/project/file"] {
+        let output = debugfs_request_output(linux, &image, &format!("stat {path}"))?;
+        let project = output
+            .split_once("Project:")
+            .and_then(|(_, fields)| fields.split_whitespace().next())
+            .and_then(|id| id.parse::<u32>().ok());
+        if project != Some(project_id.as_u32()) {
+            return Err(io::Error::other(format!(
+                "{path} project ID disagrees with debugfs: {output}"
+            ))
+            .into());
+        }
+    }
+    verify_internal_e2fsck_clean(linux, &image, "project inheritance")
 }
 
 /// Checks stored spellings and folded index placement with an independent formatter and fsck.

@@ -55,6 +55,8 @@ const EXT4_SECRM_FL: u32 = 0x0000_0001;
 const EXT4_ENCRYPT_FL: u32 = 0x0000_0800;
 /// Inode-body payload storage flag.
 const EXT4_INLINE_DATA_FL: u32 = 0x1000_0000;
+/// Directory policy for project membership and cross-project namespace operations.
+const EXT4_PROJINHERIT_FL: u32 = 0x2000_0000;
 /// Inode flag selecting the filesystem Unicode directory comparison contract.
 const EXT4_CASEFOLD_FL: u32 = 0x4000_0000;
 /// Inode flag selecting fs-verity authenticated file contents.
@@ -1360,6 +1362,19 @@ pub(crate) enum FileDataPersistence {
 pub struct InodeFlags(u32);
 
 impl InodeFlags {
+    /// Whether the directory passes its project to newly created children.
+    pub(crate) const fn inherits_project(self) -> bool {
+        self.0 & EXT4_PROJINHERIT_FL != 0
+    }
+
+    /// Updates only the directory's project inheritance policy.
+    pub(crate) const fn with_project_inheritance(self, inherit: bool) -> Self {
+        if inherit {
+            Self(self.0 | EXT4_PROJINHERIT_FL)
+        } else {
+            Self(self.0 & !EXT4_PROJINHERIT_FL)
+        }
+    }
     /// Whether releasing the final owner of an allocation requires physical zero completion.
     pub(crate) const fn zero_on_deallocation(self) -> bool {
         self.0 & EXT4_SECRM_FL != 0

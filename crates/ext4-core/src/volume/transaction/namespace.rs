@@ -135,10 +135,8 @@ impl MutationResolvePass<'_, '_, '_> {
         self.edit(|pass| {
             pass.ensure_child_absent(parent.inode(), name)?;
             pass.require_directory_entry_create_mutation(parent.inode())?;
-            let parent_inode = pass
-                .mutation
-                .raw_inode_for_policy(parent.inode())?
-                .parse()?;
+            let parent_raw = pass.mutation.raw_inode_for_policy(parent.inode())?;
+            let parent_inode = parent_raw.parse()?;
             let inherited_context = pass.inherited_fscrypt_context(&parent_inode)?;
             let allocated_inode = pass.mutation.allocate_inode()?;
             let mut raw_inode = allocated_inode.initialize_file(
@@ -148,6 +146,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 pass.mutation.volume.superblock.block_size(),
                 pass.mutation.volume.superblock.inode_timestamp_encoding(),
             )?;
+            pass.inherit_project(&parent_raw, &mut raw_inode, InodeKind::File)?;
             pass.apply_fscrypt_context(&mut raw_inode, inherited_context)?;
             pass.mutation.inherit_acl(&parent_inode, &mut raw_inode)?;
             pass.mutation.initialize_inline_file(&mut raw_inode)?;
@@ -215,10 +214,9 @@ impl MutationResolvePass<'_, '_, '_> {
             let (source_edit, mut raw_source) = pass.mutation.edit_live_inode(source_inode_id)?;
             let source_inode = raw_source.parse()?;
             let _namespace = source_inode.namespace_mutation()?;
-            let target_parent_inode = pass
-                .mutation
-                .raw_inode_for_policy(target_parent.inode())?
-                .parse()?;
+            let target_raw = pass.mutation.raw_inode_for_policy(target_parent.inode())?;
+            let target_parent_inode = target_raw.parse()?;
+            pass.require_project_destination(&raw_source, &target_raw)?;
             pass.require_child_encryption_policy(&source_inode, &target_parent_inode)?;
 
             let mut add_link = true;
@@ -277,6 +275,46 @@ impl MutationResolvePass<'_, '_, '_> {
         })
     }
 
+    /// Applies project membership when the parent has requested inheritance.
+    ///
+    /// # Errors
+    /// Rejects a project that cannot fit in the child's declared inode area.
+    fn inherit_project(
+        &self,
+        parent: &LiveInodeRecord,
+        child: &mut LiveInodeRecord,
+        kind: InodeKind,
+    ) -> Result<()> {
+        if self.mutation.volume.superblock.has_projects() {
+            let parent = parent.project_attributes()?;
+            if parent.inherit {
+                child.set_project_attributes(crate::ProjectAttributes {
+                    id: parent.id,
+                    inherit: kind == InodeKind::Directory,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforces the ext4 project boundary for rename and hard-link insertion.
+    ///
+    /// # Errors
+    /// Returns a cross-project failure before modifying either directory entry.
+    fn require_project_destination(
+        &self,
+        child: &LiveInodeRecord,
+        destination: &LiveInodeRecord,
+    ) -> Result<()> {
+        if self.mutation.volume.superblock.has_projects() {
+            let project = destination.project_attributes()?;
+            if project.inherit && child.project_attributes()?.id != project.id {
+                return Err(Error::ProjectBoundary);
+            }
+        }
+        Ok(())
+    }
+
     /// Requires children entering an encrypted directory to carry its fscrypt policy.
     /// # Errors
     ///
@@ -319,10 +357,8 @@ impl MutationResolvePass<'_, '_, '_> {
         self.edit(|pass| {
             pass.ensure_child_absent(parent.inode(), name)?;
             pass.require_directory_entry_create_mutation(parent.inode())?;
-            let parent_inode = pass
-                .mutation
-                .raw_inode_for_policy(parent.inode())?
-                .parse()?;
+            let parent_raw = pass.mutation.raw_inode_for_policy(parent.inode())?;
+            let parent_inode = parent_raw.parse()?;
             let inherited_context = pass.inherited_fscrypt_context(&parent_inode)?;
             let allocated_inode = pass.mutation.allocate_inode()?;
             let mut raw_inode = if pass.mutation.volume.superblock.supports_inline_data()
@@ -373,6 +409,7 @@ impl MutationResolvePass<'_, '_, '_> {
 
                 raw_inode
             };
+            pass.inherit_project(&parent_raw, &mut raw_inode, InodeKind::Directory)?;
             pass.apply_fscrypt_context(&mut raw_inode, inherited_context)?;
             pass.mutation.inherit_acl(&parent_inode, &mut raw_inode)?;
             let inode_id = raw_inode.id();
@@ -417,15 +454,13 @@ impl MutationResolvePass<'_, '_, '_> {
             }
             pass.ensure_child_absent(parent.inode(), name)?;
             pass.require_directory_entry_create_mutation(parent.inode())?;
-            let parent_inode = pass
-                .mutation
-                .raw_inode_for_policy(parent.inode())?
-                .parse()?;
+            let parent_raw = pass.mutation.raw_inode_for_policy(parent.inode())?;
+            let parent_inode = parent_raw.parse()?;
             if parent_inode.protection().is_encrypted() {
                 return Err(Error::UnsupportedEncryption);
             }
             let allocated_inode = pass.mutation.allocate_inode()?;
-            let raw_inode = if target.is_inline() {
+            let mut raw_inode = if target.is_inline() {
                 allocated_inode.initialize_inline_symlink(
                     metadata,
                     parent_inode.flags(),
@@ -480,6 +515,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 pass.mutation.stage_extent_tree(&mut raw_inode, tree)?;
                 raw_inode
             };
+            pass.inherit_project(&parent_raw, &mut raw_inode, InodeKind::Symlink)?;
             let inode_id = raw_inode.id();
             pass.add_directory_entry(parent.inode(), name, inode_id, DirectoryEntryKind::Symlink)?;
             pass.mutation.inode_updates.insert(raw_inode.into())?;
@@ -552,20 +588,21 @@ impl MutationResolvePass<'_, '_, '_> {
                 return Ok(());
             }
             pass.mutation.stage_live_inode(source.inode())?;
-            let child_inode = pass
-                .mutation
-                .raw_inode_for_policy(source.inode())?
-                .parse()?;
+            let child_raw = pass.mutation.raw_inode_for_policy(source.inode())?;
+            let child_inode = child_raw.parse()?;
             let _namespace = child_inode.namespace_mutation()?;
             if child_inode.kind() == InodeKind::Directory && source.inode() == InodeId::ROOT {
                 return Err(Error::CannotRemoveRoot);
             }
-            if source_parent != target_parent {
-                let destination_inode =
-                    pass.mutation.raw_inode_for_policy(target_parent)?.parse()?;
-                pass.require_child_encryption_policy(&child_inode, &destination_inode)?;
-                if child_inode.kind() == InodeKind::Directory {
-                    pass.require_acyclic_directory_move(source.inode(), target_parent)?;
+            let moving = source_parent != target_parent;
+            if moving || pass.mutation.volume.superblock.has_projects() {
+                let target_raw = pass.mutation.raw_inode_for_policy(target_parent)?;
+                pass.require_project_destination(&child_raw, &target_raw)?;
+                if moving {
+                    pass.require_child_encryption_policy(&child_inode, &target_raw.parse()?)?;
+                    if child_inode.kind() == InodeKind::Directory {
+                        pass.require_acyclic_directory_move(source.inode(), target_parent)?;
+                    }
                 }
             }
             let kind = directory_entry_kind(child_inode.kind());

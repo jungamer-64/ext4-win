@@ -889,6 +889,31 @@ pub struct CheckpointPublication {
 }
 
 impl MutationResolvePass<'_, '_, '_> {
+    /// Sets one inode's project and, for directories, whether future children inherit it.
+    ///
+    /// # Errors
+    /// Rejects an undeclared project feature, inheritance on a non-directory, or a
+    /// nonzero project that cannot fit without moving existing inline attributes.
+    pub fn set_project_attributes(
+        &mut self,
+        node: TransactionNode,
+        project: crate::ProjectAttributes,
+    ) -> Result<()> {
+        self.edit(|pass| {
+            if !pass.mutation.volume.superblock.has_projects() {
+                return Err(Error::UnsupportedWriteFeature);
+            }
+            let (edit, mut raw) = pass.mutation.edit_live_inode(node.inode())?;
+            let inode = raw.parse()?;
+            let _metadata = inode.metadata_mutation()?;
+            if project.inherit && inode.kind() != InodeKind::Directory {
+                return Err(Error::WrongInodeKind);
+            }
+            raw.set_project_attributes(project)?;
+            raw.touch_metadata(pass.now)?;
+            pass.mutation.inode_updates.finish_edit(edit, raw.into())
+        })
+    }
     /// Runs a staging operation while retaining failure and completion authority in this pass.
     /// # Errors
     /// Returns the first rejected operation's error, including failures handled by nested callers.

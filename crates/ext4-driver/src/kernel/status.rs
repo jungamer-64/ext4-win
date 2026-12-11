@@ -320,6 +320,7 @@ const fn core_error_status(error: Error) -> NTSTATUS {
         Error::NameAlreadyExists => STATUS_OBJECT_NAME_COLLISION,
         Error::TooManyLinks => ntstatus(0xC000_0265),
         Error::WrongInodeKind => STATUS_OBJECT_TYPE_MISMATCH,
+        Error::ProjectBoundary => wdk_sys::STATUS_NOT_SAME_DEVICE,
         Error::NoSpace
         | Error::NoFreeInode
         | Error::DirectorySizeLimit

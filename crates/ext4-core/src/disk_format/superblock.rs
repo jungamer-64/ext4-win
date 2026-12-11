@@ -1538,7 +1538,7 @@ impl FeatureSet {
         {
             return Err(Error::UnsupportedWriteFeature);
         }
-        if read_only_compat & (RO_COMPAT_READONLY | RO_COMPAT_QUOTA | RO_COMPAT_PROJECT) != 0 {
+        if read_only_compat & (RO_COMPAT_READONLY | RO_COMPAT_QUOTA) != 0 {
             return Err(Error::UnsupportedWriteFeature);
         }
         Ok(Self::from_raw(compat, incompat, read_only_compat))
@@ -2605,6 +2605,11 @@ impl Superblock {
         self.quota_inodes.user.is_some()
             || self.quota_inodes.group.is_some()
             || self.quota_inodes.project.is_some()
+    }
+
+    /// Whether namespace mutations interpret Linux inode project identifiers.
+    pub(crate) const fn has_projects(self) -> bool {
+        self.features.declared.read_only_compatible.bits() & RO_COMPAT_PROJECT != 0
     }
 
     /// Keeps filesystem-owned metadata outside the user namespace, including file-ID opens.

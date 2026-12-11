@@ -150,6 +150,21 @@ impl core::fmt::Debug for EpochReadPass<'_, '_, '_> {
 }
 
 impl EpochReadPass<'_, '_, '_> {
+    /// Observes the inode's project fields where the filesystem has declared project IDs.
+    ///
+    /// # Errors
+    /// Propagates inode reads and rejects metadata-owned or stale inode identities.
+    pub fn project_attributes(&mut self, node: NodeId) -> Result<Option<crate::ProjectAttributes>> {
+        if !self.view.superblock.has_projects() {
+            return Ok(None);
+        }
+        self.view.superblock.require_namespace_inode(node.inode())?;
+        let raw = self.view.read_live_inode_record(node.inode())?;
+        if LoadedNode::from_inode(raw.parse()?).id() != node {
+            return Err(Error::WrongInodeKind);
+        }
+        raw.project_attributes().map(Some)
+    }
     /// Observes a committed quota record, if the accounting domain and subject exist.
     ///
     /// # Errors
