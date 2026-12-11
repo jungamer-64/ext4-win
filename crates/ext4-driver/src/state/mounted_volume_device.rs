@@ -256,11 +256,12 @@ impl MountedVolumeDevice {
         let extension = device
             .extension_address()
             .cast::<MountedVolumeDeviceExtension>();
-        Ok(unsafe {
-            // SAFETY: The published immutable projection lives until device deletion and is
-            // inaccessible to mutation or teardown through this scalar observation.
-            core::ptr::addr_of!((*extension).quota_capacity).read()
-        })
+        let quota_capacity = unsafe {
+            // SAFETY: The identified device has the mounted extension layout.
+            core::ptr::addr_of!((*extension).quota_capacity)
+        };
+        // SAFETY: The published projection is initialized and immutable until device deletion.
+        Ok(unsafe { quota_capacity.read() })
     }
 
     /// Captures the exact mounted association and separately retained real device for a lower gate.
@@ -430,10 +431,17 @@ impl MountedVolumeDevice {
         unsafe {
             // SAFETY: Initialize the publisher before borrowing any typed extension value.
             removal_slot.write(removal);
-            let profile = binding.actor.runtime.profile();
-            core::ptr::addr_of_mut!((*extension_pointer.as_ptr()).quota_capacity).write(
-                profile.access() == ext4_core::MediaAccess::ReadWrite && profile.has_user_quotas(),
-            );
+        }
+        let quota_capacity_slot = unsafe {
+            // SAFETY: The unpublished allocation contains this disjoint projection field.
+            core::ptr::addr_of_mut!((*extension_pointer.as_ptr()).quota_capacity)
+        };
+        let profile = binding.actor.runtime.profile();
+        let quota_capacity =
+            profile.access() == ext4_core::MediaAccess::ReadWrite && profile.has_user_quotas();
+        unsafe {
+            // SAFETY: Mount owns initialization of this immutable field before publication.
+            quota_capacity_slot.write(quota_capacity);
         }
         let retirement_slot = unsafe {
             // SAFETY: The unpublished allocation contains this disjoint writable field.
