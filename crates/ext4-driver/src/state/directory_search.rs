@@ -7,81 +7,31 @@ use crate::kernel::name_expression::NameCase;
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::memory::DriverVec;
 use crate::namespace::WindowsName;
-use core::cell::{Cell, OnceCell};
+use core::cell::RefCell;
 use ext4_core::DirectoryScanCursor;
 
-/// The first expression is captured once, even across restart and failed output copies.
+/// Search expression and continuation published together for a directory FILE_OBJECT.
 #[derive(Debug)]
 pub(crate) struct DirectorySearch {
-    /// Last continuation published after a successful requestor copy.
-    cursor: Cell<DirectoryScanCursor>,
-    /// Unset until the first request captures its expression.
-    pattern: OnceCell<Shared<DirectoryPattern>>,
-    /// Distinguishes initial no-match/overflow semantics from subsequent queries.
-    completed: Cell<bool>,
+    /// The exclusive handle lane serializes planning and publication.
+    continuation: RefCell<Option<DirectoryContinuation>>,
 }
+
+/// Position and expression retained for the next stateful query.
+#[derive(Debug)]
+struct DirectoryContinuation {
+    /// Cursor following the last published result.
+    cursor: DirectoryScanCursor,
+    /// The matching policy that selected the entries leading to this cursor.
+    pattern: Shared<DirectoryPattern>,
+}
+
 impl DirectorySearch {
-    /// Creates a handle that has neither captured a pattern nor consumed an entry.
+    /// Creates a handle without a published search.
     pub(crate) const fn new() -> Self {
         Self {
-            cursor: Cell::new(DirectoryScanCursor::start()),
-            pattern: OnceCell::new(),
-            completed: Cell::new(false),
+            continuation: RefCell::new(None),
         }
-    }
-    /// Publishes one request's continuation only after its output copy succeeds.
-    /// The exclusive handle lane retains this search through the entire transition.
-    /// # Errors
-    /// A failed or cancelled copy leaves the previous publication unchanged.
-    pub(crate) fn publish_after_copy(
-        &self,
-        cursor: DirectoryScanCursor,
-        copy: impl FnOnce() -> DriverResult<()>,
-    ) -> DriverResult<()> {
-        copy()?;
-        self.cursor.set(cursor);
-        self.completed.set(true);
-        Ok(())
-    }
-
-    /// Returns the continuation last published by a completed output copy.
-    pub(crate) fn cursor(&self) -> DirectoryScanCursor {
-        self.cursor.get()
-    }
-
-    /// Returns whether a query has published its result for this handle.
-    pub(crate) fn completed(&self) -> bool {
-        self.completed.get()
-    }
-
-    /// Leases the original expression without parsing later caller input.
-    /// # Errors
-    /// Returns reference-budget exhaustion without changing the search.
-    pub(crate) fn expression(&self) -> DriverResult<Option<Shared<DirectoryPattern>>> {
-        self.pattern
-            .get()
-            .map(Shared::try_acquire)
-            .transpose()
-            .map_err(Into::into)
-    }
-
-    /// Only the first request selects an expression. The handle lane excludes competing queries.
-    /// # Errors
-    /// Returns allocation or reference-budget exhaustion.
-    pub(crate) fn capture_pattern(
-        &self,
-        input: DirectoryPattern,
-    ) -> DriverResult<Shared<DirectoryPattern>> {
-        if self.pattern.get().is_none() {
-            self.pattern
-                .set(Shared::try_new(input)?)
-                .map_err(|_| DriverError::InternalInvariantViolation)?;
-        }
-        self.pattern
-            .get()
-            .ok_or(DriverError::InternalInvariantViolation)?
-            .try_acquire()
-            .map_err(Into::into)
     }
 }
 
