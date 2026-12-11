@@ -6,7 +6,9 @@ use super::journal_fixtures::{
     parse_journal_fixture_manifest,
 };
 use super::*;
-use ext4_core::{DeviceWriteAccess, MountAccess, ReadOnlyRecovery};
+use ext4_core::{
+    DeviceWriteAccess, Ext4Gid, Ext4ProjectId, Ext4Uid, MountAccess, QuotaSubject, ReadOnlyRecovery,
+};
 
 /// Stable file bytes used for both native and core namespace observations.
 const PAYLOAD: &[u8] = b"ro-mount-payload\n";
@@ -303,6 +305,90 @@ fn core_observation(
     ))
 }
 
+/// Compares quota records from production mounts with the independently generated image and
+/// the debugfs quota reader. A read-only mount must leave the image byte-for-byte intact.
+///
+/// # Errors
+/// Propagates filesystem construction, oracle parsing, read-only mount and observation errors.
+fn verify_quota_observation(linux: LinuxEnvironment, root: &Path) -> TaskResult<()> {
+    let subjects = [
+        ("user", QuotaSubject::User(Ext4Uid::from_u32(0))),
+        ("group", QuotaSubject::Group(Ext4Gid::from_u32(0))),
+        ("project", QuotaSubject::Project(Ext4ProjectId::from_u32(0))),
+    ];
+    for block_size in ["1024", "4096"] {
+        let image = root.join(format!("quota-{block_size}.img"));
+        File::create(&image)?.set_len(64 * 1024 * 1024)?;
+        let path = linux.tool_path(&image)?;
+        let mut format = linux.command("mke2fs");
+        format.args([
+            "-q",
+            "-F",
+            "-t",
+            "ext4",
+            "-b",
+            block_size,
+            "-O",
+            "quota,project",
+            "-E",
+            "quotatype=usrquota:grpquota:prjquota",
+            &path,
+        ]);
+        run_checked(format, "RO quota fixture format")?;
+        let checksum = sha256_file(&image)?;
+        let mut storage = ObservedStorage {
+            inner: FileStorageAdapter::open_internal(&image)?,
+            access: DeviceWriteAccess::ReadOnly,
+            effects: 0,
+        };
+        let completed = mount_internal_core(
+            &mut storage,
+            MountAccess::ReadOnly {
+                recovery: ReadOnlyRecovery::Replay,
+            },
+            DeviceWriteAccess::ReadOnly,
+        )?;
+        let (records, _) = drive_core_read_observed(&mut storage, *completed, |pass| {
+            let [(_, user), (_, group), (_, project)] = subjects;
+            Ok([
+                pass.quota_record(user)?,
+                pass.quota_record(group)?,
+                pass.quota_record(project)?,
+            ])
+        })?;
+        for ((name, _subject), record) in subjects.into_iter().zip(records) {
+            let record =
+                record.ok_or_else(|| io::Error::other(format!("missing {name} quota record")))?;
+            let oracle =
+                debugfs::debugfs_request_output(linux, &image, &format!("list_quota {name}"))?;
+            let expected = oracle
+                .lines()
+                .find_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    if fields.next()? != "0" {
+                        return None;
+                    }
+                    let space = fields.next()?.parse::<u64>().ok()?;
+                    let inodes = fields.nth(2)?.parse::<u64>().ok()?;
+                    Some((space, inodes))
+                })
+                .ok_or_else(|| {
+                    io::Error::other(format!("missing debugfs {name} quota: {oracle}"))
+                })?;
+            if (record.space_used.as_u64(), record.inodes_used.as_u64()) != expected {
+                return Err(io::Error::other(format!(
+                    "{name} quota disagrees with debugfs: {record:?}, expected {expected:?}"
+                ))
+                .into());
+            }
+        }
+        if storage.effects != 0 || sha256_file(&image)? != checksum {
+            return Err(io::Error::other("quota observation changed its read-only image").into());
+        }
+    }
+    Ok(())
+}
+
 /// Compares native-kernel and production-core RO recovery on disposable image pairs.
 /// # Errors
 /// Requires Linux root/loop authority and pinned tools; rejects any mount or observable mismatch.
@@ -314,6 +400,7 @@ pub(crate) fn verify_ro_interop(repository_root: &Path) -> TaskResult<()> {
     linux.require_loop_device_authority()?;
     let root = create_task_directory(repository_root, "ro-interop")?;
     let verification = (|| -> TaskResult<()> {
+        verify_quota_observation(linux, &root)?;
         let payload = root.join("payload.bin");
         fs::write(&payload, PAYLOAD)?;
         for state in ["clean", "journal", "chain", "orphan-file", "bad-checksum"] {

@@ -329,7 +329,7 @@ const fn core_error_status(error: Error) -> NTSTATUS {
         Error::MissingEncryptionKey => STATUS_ACCESS_DENIED,
         Error::MmpOwnerActive => ntstatus(0xC000_009E),
         Error::MmpOwnershipLost => STATUS_VOLUME_DIRTY,
-        Error::DirtyVolume => STATUS_VOLUME_DIRTY,
+        Error::DirtyVolume | Error::QuotaRecoveryRequired => STATUS_VOLUME_DIRTY,
         Error::ReadOnlyFilesystem => wdk_sys::STATUS_MEDIA_WRITE_PROTECTED,
         Error::InvalidRecoveryMemoryLimit => STATUS_INVALID_PARAMETER,
         Error::RecoveryMemoryLimitExceeded => wdk_sys::STATUS_QUOTA_EXCEEDED,
@@ -355,6 +355,7 @@ const fn core_error_status(error: Error) -> NTSTATUS {
         | Error::UnsupportedDirectoryHash
         | Error::UnsupportedInodeMutation
         | Error::UnsupportedEncryption
+        | Error::UnsupportedQuotaFormat
         | Error::UnsupportedVerity => STATUS_NOT_SUPPORTED,
         Error::OrphanRecoveryLimitExceeded => STATUS_NOT_SUPPORTED,
         Error::DeviceRange
@@ -375,6 +376,7 @@ const fn core_error_status(error: Error) -> NTSTATUS {
         | Error::InvalidClusterGeometry
         | Error::InvalidInode
         | Error::InvalidOrphanTracking
+        | Error::InvalidQuota
         | Error::InvalidExtentTree
         | Error::InvalidDirectoryEntry
         | Error::ClusterReferenceConflict

@@ -526,6 +526,8 @@ impl MountedProfile {
 pub struct CommittedEpoch {
     /// Immutable media authority inherited by each successor.
     access: super::MediaAccess,
+    /// Read authority derived from the recovery mode admitted at mount.
+    pub(super) quota_visibility: super::quota::QuotaVisibility,
     /// Origin retained independently of on-disk UUID and local sequence numbers.
     pub(super) mount: MountIdentity,
     /// Monotonic registry identity.
@@ -576,6 +578,7 @@ impl CommittedEpoch {
         Self {
             mount,
             access: access.media_access(),
+            quota_visibility: super::quota::QuotaVisibility::for_mount(access, superblock),
             sequence: EpochSequence::INITIAL,
             superblock,
             fscrypt_keys,
@@ -599,6 +602,7 @@ impl CommittedEpoch {
         Ok(Self {
             mount: current.mount,
             access: current.access,
+            quota_visibility: current.quota_visibility,
             sequence,
             superblock,
             fscrypt_keys,

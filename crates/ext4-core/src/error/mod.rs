@@ -56,6 +56,12 @@ pub enum Error {
     InvalidTimestamp,
     /// Orphan tracking refers to malformed, duplicated, or inconsistent inode state.
     InvalidOrphanTracking,
+    /// An internal quota inode or a traversed part of its quota tree is inconsistent.
+    InvalidQuota,
+    /// The requested quota file version is not supported.
+    UnsupportedQuotaFormat,
+    /// Journal replay was skipped and the home quota records can be stale.
+    QuotaRecoveryRequired,
     /// The orphan file exceeds the bounded recovery profile.
     OrphanRecoveryLimitExceeded,
     /// An inode did not contain the requested node kind.
@@ -174,6 +180,9 @@ impl fmt::Display for Error {
             Self::InvalidInode => "invalid ext4 inode",
             Self::InvalidTimestamp => "timestamp is outside the ext4 inode encoding",
             Self::InvalidOrphanTracking => "invalid ext4 orphan tracking",
+            Self::InvalidQuota => "invalid ext4 quota metadata",
+            Self::UnsupportedQuotaFormat => "unsupported ext4 quota file version",
+            Self::QuotaRecoveryRequired => "quota records require journal recovery",
             Self::OrphanRecoveryLimitExceeded => "ext4 orphan file exceeds recovery capacity",
             Self::WrongInodeKind => "inode has the wrong kind",
             Self::UnsupportedBlockMap => "unsupported inode block map",

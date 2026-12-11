@@ -10,5 +10,6 @@ pub(crate) mod journal;
 pub(crate) mod mmp;
 pub(crate) mod name;
 pub(crate) mod orphan;
+pub(crate) mod quota;
 pub(crate) mod superblock;
 pub(crate) mod xattr;

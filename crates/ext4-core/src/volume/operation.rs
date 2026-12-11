@@ -133,6 +133,8 @@ pub trait CommittedReadPass {
 /// [`Error::OperationSuspended`] so the owning [`EpochReadOperation`] can move the resulting owned
 /// request into lower-I/O ownership.
 pub struct EpochReadPass<'pass, 'storage, 'epoch> {
+    /// Quota queries require a view that did not skip pending replay at mount.
+    quota_visibility: super::quota::QuotaVisibility,
     /// Internal committed-epoch view used only for this restartable pass.
     view: &'pass mut EpochReadView<'storage, 'epoch>,
     /// Mutable provider objects owned by the enclosing top-level operation.
@@ -148,6 +150,34 @@ impl core::fmt::Debug for EpochReadPass<'_, '_, '_> {
 }
 
 impl EpochReadPass<'_, '_, '_> {
+    /// Observes a committed quota record, if the accounting domain and subject exist.
+    ///
+    /// # Errors
+    /// Returns a recovery or corruption failure when the view cannot supply authoritative
+    /// accounting. An absent record is returned only for an absent tree or radix route.
+    pub fn quota_record(
+        &mut self,
+        subject: crate::QuotaSubject,
+    ) -> Result<Option<crate::QuotaRecord>> {
+        if self.view.superblock.quota_inode(subject.kind()).is_none() {
+            return Ok(None);
+        }
+        self.quota_visibility.require_current()?;
+        self.view.quota_record(subject)
+    }
+
+    /// Observes the grace intervals for one enabled quota domain.
+    ///
+    /// # Errors
+    /// A skipped journal or malformed quota info header prevents observation of current intervals.
+    pub fn quota_grace(&mut self, kind: crate::QuotaKind) -> Result<Option<crate::QuotaGrace>> {
+        if self.view.superblock.quota_inode(kind).is_none() {
+            return Ok(None);
+        }
+        self.quota_visibility.require_current()?;
+        self.view.quota_grace(kind)
+    }
+
     /// Reads allocation bits from one committed view, including filesystem metadata. Bit zero
     /// names `start`, relative to [`super::VolumeGeometry::allocation_start`]. Padding is zero. Only a
     /// successful result makes the scratch output usable; suspension/failure may overwrite it.
@@ -452,6 +482,7 @@ impl EpochReadOperation {
             let mut view =
                 EpochReadView::observing(device, epoch, context.versions, &mut self.observed);
             let mut pass = EpochReadPass {
+                quota_visibility: epoch.quota_visibility,
                 view: &mut view,
                 crypto,
             };

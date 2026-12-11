@@ -1,0 +1,189 @@
+//! Operation-local access to private ext4 quota metadata.
+
+use super::scope::*;
+use super::view::EpochReadView;
+use crate::disk_format::quota::{QUOTA_PAGE_BYTES, QuotaHeader, QuotaPage};
+use crate::disk_format::superblock::RecoveryState;
+use crate::{QuotaGrace, QuotaKind, QuotaRecord, QuotaSubject};
+use core::num::NonZeroU64;
+
+/// Whether the mounted view can expose committed quota records.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum QuotaVisibility {
+    /// Home or recovered view can answer accounting queries.
+    Current,
+    /// The selected mount skipped a journal that could contain newer accounting records.
+    NeedsReplay,
+}
+
+impl QuotaVisibility {
+    /// Preserves the mount decision independently of the superblock's persistent dirty marker.
+    pub(super) fn for_mount(access: super::MountAccess, superblock: Superblock) -> Self {
+        if matches!(
+            access,
+            super::MountAccess::ReadOnly {
+                recovery: super::ReadOnlyRecovery::NoLoad
+            }
+        ) && superblock.recovery_state() == RecoveryState::NeedsRecovery
+        {
+            Self::NeedsReplay
+        } else {
+            Self::Current
+        }
+    }
+
+    /// # Errors
+    /// A view that skipped required replay cannot authoritatively report quota usage.
+    pub(super) const fn require_current(self) -> Result<()> {
+        match self {
+            Self::Current => Ok(()),
+            Self::NeedsReplay => Err(Error::QuotaRecoveryRequired),
+        }
+    }
+}
+
+/// A single internal quota stream. The cursor maps ext4 blocks; quota pages remain 1 KiB.
+struct QuotaStream {
+    /// Resolves extents for the current view only.
+    mapping: ExtentMappingCursor,
+    /// Bounds established from the same inode and its on-disk header.
+    header: QuotaHeader,
+    /// Reusable page buffer, including across ext4 blocks larger than a quota page.
+    page: Vec<u8>,
+}
+
+impl QuotaStream {
+    /// Opens an internal stream without granting namespace or mutation authority.
+    ///
+    /// # Errors
+    /// Rejects a non-regular, unlinked or protected inode and missing initialized metadata.
+    /// Storage suspensions are propagated to the operation owning the view.
+    fn open(view: &mut EpochReadView<'_, '_>, id: InodeId, kind: QuotaKind) -> Result<Self> {
+        let inode = view.read_inode_record(id)?;
+        if inode.kind() != InodeKind::File
+            || inode.links_count() != Ext4LinkCount::ONE
+            || inode.protection().is_encrypted()
+            || inode.protection().is_verity()
+        {
+            return Err(Error::InvalidQuota);
+        }
+        let InodeStorage::Extents(root) = inode.storage() else {
+            return Err(Error::InvalidQuota);
+        };
+        let mut mapping = ExtentMappingCursor::new(
+            root,
+            view.superblock.block_size(),
+            view.extent_tree_context(&inode),
+        )?;
+        let mut page = memory::repeated_vec(0, QUOTA_PAGE_BYTES)?;
+        read_page(view, &mut mapping, QuotaPage::INFO, &mut page)?;
+        let header = QuotaHeader::parse(kind, &page, inode.size().bytes())?;
+        Ok(Self {
+            mapping,
+            header,
+            page,
+        })
+    }
+
+    /// Looks up exactly one record by the four radix bytes of its 32-bit identity.
+    ///
+    /// # Errors
+    /// Storage or corruption failures, including a cycle on this route, cannot be
+    /// interpreted as an absent record.
+    fn lookup(
+        &mut self,
+        view: &mut EpochReadView<'_, '_>,
+        key: u32,
+    ) -> Result<Option<QuotaRecord>> {
+        let mut page = QuotaPage::ROOT;
+        let mut ancestors = [None; 4];
+        for (depth, digit) in key.to_be_bytes().into_iter().enumerate() {
+            *ancestors.get_mut(depth).ok_or(Error::InvalidQuota)? = Some(page);
+            read_page(view, &mut self.mapping, page, &mut self.page)?;
+            let Some(child) = self.header.route(&self.page, digit)? else {
+                return Ok(None);
+            };
+            if ancestors.contains(&Some(child)) {
+                return Err(Error::InvalidQuota);
+            }
+            page = child;
+        }
+        read_page(view, &mut self.mapping, page, &mut self.page)?;
+        self.header.record(&self.page, key).map(Some)
+    }
+}
+
+/// Reads quota payload through the metadata channel so committed and recovery overlays apply.
+///
+/// # Errors
+/// A reachable quota page must map to initialized storage. Holes or unwritten extents
+/// would otherwise look like an empty routing page.
+fn read_page(
+    view: &mut EpochReadView<'_, '_>,
+    mapping: &mut ExtentMappingCursor,
+    page: QuotaPage,
+    output: &mut [u8],
+) -> Result<()> {
+    let block_size = view.superblock.block_size();
+    let position = page.offset().get();
+    let block_bytes = u64::from(block_size.bytes());
+    let logical = LogicalBlock::try_from(
+        position
+            .checked_div(block_bytes)
+            .ok_or(Error::InvalidQuota)?,
+    )?;
+    let offset = position
+        .checked_rem(block_bytes)
+        .ok_or(Error::InvalidQuota)?;
+    let ExtentBlockRun::Initialized { physical_start, .. } =
+        mapping.map_run(logical, NonZeroU64::MIN, &mut view.device)?
+    else {
+        return Err(Error::InvalidQuota);
+    };
+    let physical = block_size
+        .offset_of(physical_start)?
+        .get()
+        .checked_add(offset)
+        .ok_or(Error::ArithmeticOverflow)?;
+    view.device
+        .read_metadata_exact_at(ByteOffset::new(physical), output)
+}
+
+impl EpochReadView<'_, '_> {
+    /// Validates the fixed on-disk entry points of every declared internal quota stream.
+    ///
+    /// # Errors
+    /// Propagates incomplete I/O and rejects malformed headers or root pages before publication.
+    pub(super) fn validate_quota_roots(&mut self) -> Result<()> {
+        for kind in [QuotaKind::User, QuotaKind::Group, QuotaKind::Project] {
+            if let Some(id) = self.superblock.quota_inode(kind) {
+                let mut stream = QuotaStream::open(self, id, kind)?;
+                read_page(self, &mut stream.mapping, QuotaPage::ROOT, &mut stream.page)?;
+                stream.header.route(&stream.page, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a subject in the current view after the caller establishes that replay was applied.
+    ///
+    /// # Errors
+    /// Distinguishes malformed quota metadata from an absent subject or quota stream.
+    pub(super) fn quota_record(&mut self, subject: QuotaSubject) -> Result<Option<QuotaRecord>> {
+        let Some(id) = self.superblock.quota_inode(subject.kind()) else {
+            return Ok(None);
+        };
+        QuotaStream::open(self, id, subject.kind())?.lookup(self, subject.tree_key())
+    }
+
+    /// Reads the grace intervals of an admitted accounting domain.
+    ///
+    /// # Errors
+    /// Propagates corrupt or inaccessible quota headers, independent of absent quota domains.
+    pub(super) fn quota_grace(&mut self, kind: QuotaKind) -> Result<Option<QuotaGrace>> {
+        self.superblock
+            .quota_inode(kind)
+            .map(|id| QuotaStream::open(self, id, kind).map(|stream| stream.header.grace))
+            .transpose()
+    }
+}

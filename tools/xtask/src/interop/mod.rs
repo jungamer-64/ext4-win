@@ -1668,7 +1668,7 @@ where
 ///
 /// Returns an error for image I/O, mount/read suspension, unexpected non-read I/O, the terminal
 /// read result, request-count overflow, or clean close.
-fn drive_internal_core_read_observed<F, R>(image: &Path, mut read: F) -> TaskResult<(R, usize)>
+fn drive_internal_core_read_observed<F, R>(image: &Path, read: F) -> TaskResult<(R, usize)>
 where
     F: for<'storage, 'epoch> FnMut(
         &mut ext4_core::EpochReadPass<'_, 'storage, 'epoch>,
@@ -1680,7 +1680,25 @@ where
         ext4_core::MountAccess::ReadWrite,
         ext4_core::DeviceWriteAccess::Writable,
     )?;
-    let (profile, epoch, coordinator, _mmp) = (*completed).into_parts();
+    drive_core_read_observed(&mut storage, *completed, read)
+}
+
+/// Drives a read and close in the admitted mounted view, including RO recovery views.
+///
+/// # Errors
+/// Preserves storage, terminal read and close failures. The read itself must submit only reads.
+fn drive_core_read_observed<F, R, S>(
+    storage: &mut S,
+    completed: ext4_core::CompletedMount,
+    mut read: F,
+) -> TaskResult<(R, usize)>
+where
+    S: HostStorage,
+    F: for<'storage, 'epoch> FnMut(
+        &mut ext4_core::EpochReadPass<'_, 'storage, 'epoch>,
+    ) -> ext4_core::Result<R>,
+{
+    let (profile, epoch, coordinator, _mmp) = completed.into_parts();
     let mut cache = ext4_core::MetadataCache::try_new(&epoch).unwrap_or_default();
     let mut operation = ext4_core::EpochReadOperation::new(&profile);
     let mut event = ext4_core::OperationEvent::Admitted;
@@ -1706,8 +1724,7 @@ where
                     .checked_add(1)
                     .ok_or_else(|| io::Error::other("lower read count overflow"))?;
                 event = ext4_core::OperationEvent::StorageCompleted(complete_file_request(
-                    &mut storage,
-                    request,
+                    storage, request,
                 )?);
                 operation = suspended;
             }
@@ -1716,7 +1733,7 @@ where
             }
         }
     };
-    complete_core_clean_close(&mut storage, &profile, &coordinator)?;
+    complete_core_clean_close(storage, &profile, &coordinator)?;
     Ok((output, lower_reads))
 }
 

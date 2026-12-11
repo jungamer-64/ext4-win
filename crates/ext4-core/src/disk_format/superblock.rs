@@ -7,6 +7,7 @@ use crate::disk::storage::OperationDevice;
 use crate::disk_format::inode::{
     DirectorySizeEncoding, FileSizeEncoding, InodeBlockCountEncoding, InodeDataEncoding, InodeId,
 };
+use crate::disk_format::quota::QuotaKind;
 use crate::error::{Error, Result};
 use crate::memory;
 use core::num::NonZeroU32;
@@ -1809,6 +1810,8 @@ pub struct Superblock {
     journal_mode: JournalMode,
     /// Validated special orphan-file identity and entry-validity marker.
     orphan_file: Option<OrphanFile>,
+    /// Hidden quota streams selected by the filesystem metadata.
+    quota_inodes: QuotaInodes,
     /// Head of the fallback orphan chain; each member stores its successor in i_dtime.
     last_orphan: Option<InodeId>,
     /// Filesystem UUID used for checksums and journal matching.
@@ -1841,6 +1844,79 @@ struct ParsedDirectoryMetadata {
     default_hash_version: DirectoryHashVersion,
     /// Optional casefold encoding selected by the filesystem.
     casefold: Option<super::name::NameSemantics>,
+}
+
+/// Superblock-owned identities of the internal quota streams.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct QuotaInodes {
+    /// User quota stream, ordinarily reserved inode 3.
+    user: Option<InodeId>,
+    /// Group quota stream, ordinarily reserved inode 4.
+    group: Option<InodeId>,
+    /// Project quota stream, allocated from the ordinary inode range.
+    project: Option<InodeId>,
+}
+
+impl QuotaInodes {
+    /// Decodes identities only where the superblock declares internal quotas.
+    ///
+    /// # Errors
+    /// Rejects duplicate, out-of-volume, or wrongly reserved quota inode numbers and a
+    /// project quota stream declared without project identifiers.
+    fn parse(raw: &[u8], features: FeatureSet, count: InodeCount, first: InodeId) -> Result<Self> {
+        let bits = features.declared.read_only_compatible.bits();
+        if bits & RO_COMPAT_QUOTA == 0 {
+            return Ok(Self {
+                user: None,
+                group: None,
+                project: None,
+            });
+        }
+        let user = le_u32(raw, disk_offset(0x240))?;
+        let group = le_u32(raw, disk_offset(0x244))?;
+        let project = le_u32(raw, disk_offset(0x26c))?;
+        if (user != 0 && user != 3 && user < first.as_u32())
+            || (group != 0 && group != 4 && group < first.as_u32())
+            || (project != 0 && (bits & RO_COMPAT_PROJECT == 0 || project < first.as_u32()))
+            || (user != 0 && (user == group || user == project))
+            || (group != 0 && group == project)
+        {
+            return Err(Error::InvalidQuota);
+        }
+        Ok(Self {
+            user: Self::inode_number(user, count)?,
+            group: Self::inode_number(group, count)?,
+            project: Self::inode_number(project, count)?,
+        })
+    }
+
+    /// Zero means this quota kind has no internal stream.
+    ///
+    /// # Errors
+    /// A nonzero identity outside the inode table cannot be used as quota metadata.
+    fn inode_number(raw: u32, count: InodeCount) -> Result<Option<InodeId>> {
+        if raw == 0 {
+            return Ok(None);
+        }
+        if raw > count.as_u32() {
+            return Err(Error::InvalidQuota);
+        }
+        InodeId::try_from(raw).map(Some)
+    }
+
+    /// Resolves the internal stream declared for one accounting domain.
+    const fn get(self, kind: QuotaKind) -> Option<InodeId> {
+        match kind {
+            QuotaKind::User => self.user,
+            QuotaKind::Group => self.group,
+            QuotaKind::Project => self.project,
+        }
+    }
+
+    /// Checks internal ownership without depending on the user's namespace.
+    fn contains(self, inode: InodeId) -> bool {
+        [self.user, self.group, self.project].contains(&Some(inode))
+    }
 }
 
 /// Validates the checksum selected by the feature policy.
@@ -2016,6 +2092,7 @@ impl Superblock {
             && self.descriptor_size == other.descriptor_size
             && self.journal_mode == other.journal_mode
             && self.orphan_file.map(|file| file.inode) == other.orphan_file.map(|file| file.inode)
+            && self.quota_inodes == other.quota_inodes
             && self.checksum_seed == other.checksum_seed
             && self.directory_hash_seed == other.directory_hash_seed
             && self.directory_hash_signedness == other.directory_hash_signedness
@@ -2298,6 +2375,13 @@ impl Superblock {
         let journal_mode = parse_journal_mode(raw, features)?;
         let checksum_seed = features.checksum_seed_source().seed(raw, &uuid)?;
         let (orphan_file, last_orphan) = parse_orphan_state(raw, features, inode_count)?;
+        let quota_inodes = QuotaInodes::parse(raw, features, inode_count, first_inode)?;
+        if matches!(journal_mode, JournalMode::Internal(inode) if quota_inodes.contains(inode))
+            || orphan_file.is_some_and(|file| quota_inodes.contains(file.inode))
+            || last_orphan.is_some_and(|inode| quota_inodes.contains(inode))
+        {
+            return Err(Error::InvalidQuota);
+        }
         let directory = parse_directory_metadata(raw, features)?;
         let mmp = parse_mmp(
             raw,
@@ -2330,6 +2414,7 @@ impl Superblock {
             descriptor_size,
             journal_mode,
             orphan_file,
+            quota_inodes,
             last_orphan,
             uuid,
             volume_label,
@@ -2510,9 +2595,21 @@ impl Superblock {
         self.features.has_resize_inode() && inode.as_u32() == EXT4_RESIZE_INODE_ID
     }
 
+    /// Returns the metadata-owned quota inode for one accounting domain.
+    pub(crate) const fn quota_inode(self, kind: QuotaKind) -> Option<InodeId> {
+        self.quota_inodes.get(kind)
+    }
+
+    /// Whether any orphan reclamation would need to account for quota usage.
+    pub(crate) const fn has_internal_quotas(self) -> bool {
+        self.quota_inodes.user.is_some()
+            || self.quota_inodes.group.is_some()
+            || self.quota_inodes.project.is_some()
+    }
+
     /// Keeps filesystem-owned metadata outside the user namespace, including file-ID opens.
-    /// Root is the only namespace inode below `s_first_ino`; configured journal and orphan
-    /// inodes remain private even when their numbers are in the ordinary allocation range.
+    /// Root is the only namespace inode below `s_first_ino`. Metadata-owned inodes remain
+    /// private even when allocated from the ordinary range.
     /// # Errors
     /// Returns invalid inode for a reserved, metadata-owned, or out-of-volume identity.
     pub(crate) fn require_namespace_inode(self, inode: InodeId) -> Result<()> {
@@ -2520,6 +2617,7 @@ impl Superblock {
             || inode.as_u32() > self.inode_count.as_u32()
             || self.journal_mode == JournalMode::Internal(inode)
             || self.orphan_file.is_some_and(|file| file.inode == inode)
+            || self.quota_inodes.contains(inode)
         {
             return Err(Error::InvalidInode);
         }

@@ -1542,7 +1542,7 @@ impl MountOperation {
         MountStep::Continue(self)
     }
 
-    /// Reads only the mandatory root inode in the recovered namespace before mount publication.
+    /// Validates the root inode and the entry points of any available quota trees.
     #[inline(never)]
     fn validate_root(mut self: Box<Self>, publication: MountPublicationSeed) -> MountStep {
         let result = {
@@ -1557,6 +1557,15 @@ impl MountOperation {
                         return Err(Error::InvalidInode);
                     }
                     Ok(())
+                })
+                .and_then(|()| {
+                    match super::quota::QuotaVisibility::for_mount(
+                        self.access,
+                        publication.superblock,
+                    ) {
+                        super::quota::QuotaVisibility::Current => volume.validate_quota_roots(),
+                        super::quota::QuotaVisibility::NeedsReplay => Ok(()),
+                    }
                 })
         };
         match result {
@@ -1590,6 +1599,10 @@ impl MountOperation {
         };
         match result {
             Ok(orphans) => {
+                // Reclamation changes usage even when the writes target only a private overlay.
+                if !orphans.is_empty() && publication.superblock.has_internal_quotas() {
+                    return MountStep::Yield(self.fail(Error::UnsupportedWriteFeature));
+                }
                 if !orphans.is_empty()
                     && let Some(journal) = &publication.journal
                     && let Err(error) = journal.require_metadata_capacity(
