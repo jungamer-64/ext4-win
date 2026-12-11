@@ -385,8 +385,63 @@ fn verify_quota_observation(linux: LinuxEnvironment, root: &Path) -> TaskResult<
         if storage.effects != 0 || sha256_file(&image)? != checksum {
             return Err(io::Error::other("quota observation changed its read-only image").into());
         }
+        if block_size == "4096" {
+            verify_unrecovered_quota_orphan(linux, root, &image)?;
+        }
     }
     Ok(())
+}
+
+/// An outstanding legacy-chain orphan cannot be reclaimed without quota accounting, and
+/// noload cannot observe usage from a skipped journal.
+///
+/// # Errors
+/// Propagates fixture construction and detects an unsafe mount or change to the orphan.
+fn verify_unrecovered_quota_orphan(
+    linux: LinuxEnvironment,
+    root: &Path,
+    image: &Path,
+) -> TaskResult<()> {
+    let payload = root.join("quota-orphan-payload.bin");
+    fs::write(&payload, PAYLOAD)?;
+    let orphan = orphan::seed_ro_orphan(linux, image, &payload, orphan::RoOrphanTracker::Chain)?;
+    let mut storage = ObservedStorage {
+        inner: FileStorageAdapter::open_internal(image)?,
+        access: DeviceWriteAccess::Writable,
+        effects: 0,
+    };
+    let noload = mount_internal_core(
+        &mut storage,
+        MountAccess::ReadOnly {
+            recovery: ReadOnlyRecovery::NoLoad,
+        },
+        DeviceWriteAccess::Writable,
+    )?;
+    let (record, _) = drive_core_read_observed(&mut storage, *noload, |pass| {
+        Ok(pass.quota_record(QuotaSubject::User(Ext4Uid::from_u32(0))))
+    })?;
+    if record != Err(ext4_core::Error::QuotaRecoveryRequired) || storage.effects != 0 {
+        return Err(
+            io::Error::other("noload quota admitted stale accounting or wrote media").into(),
+        );
+    }
+    let replay = mount_internal_core(
+        &mut storage,
+        MountAccess::ReadOnly {
+            recovery: ReadOnlyRecovery::Replay,
+        },
+        DeviceWriteAccess::Writable,
+    );
+    if !replay.err().is_some_and(|error| {
+        error
+            .downcast_ref::<ext4_core::MountFailure>()
+            .is_some_and(|failure| failure.reason == ext4_core::Error::UnsupportedWriteFeature)
+    }) {
+        return Err(
+            io::Error::other("quota mount accepted an orphan that needs accounting").into(),
+        );
+    }
+    orphan.require_allocation(linux, image, true)
 }
 
 /// Compares native-kernel and production-core RO recovery on disposable image pairs.

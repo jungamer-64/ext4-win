@@ -1586,8 +1586,20 @@ impl MountOperation {
             let device = OperationDevice::new(&mut self.filesystem);
             let mut volume =
                 EpochReadView::recovery(device, publication.superblock, &self.fscrypt_keys, None);
+            // A writable RO checkpoint still needs to know whether it would leave any
+            // quota-bearing orphans behind, including the legacy chain.
+            let quota_replay = publication.superblock.has_internal_quotas()
+                && self.device_access == super::DeviceWriteAccess::Writable
+                && publication.journal.is_some()
+                && matches!(
+                    self.access,
+                    super::MountAccess::ReadOnly {
+                        recovery: super::ReadOnlyRecovery::Replay
+                    }
+                );
             if self.access == super::MountAccess::ReadWrite
                 || self.recovery.is_some()
+                || quota_replay
                 || (self.device_access == super::DeviceWriteAccess::Writable
                     && publication.superblock.permits_orphan_cleanup())
             {
