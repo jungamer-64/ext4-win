@@ -239,6 +239,44 @@ fn restart_can_replace_an_expression_and_independent_queries_preserve_it() {
 }
 
 #[test]
+fn stateful_copy_excludes_overlapping_search_and_output() {
+    use crate::irp::DirectoryCursorPosition::Current;
+
+    let result = (|| -> DriverResult<()> {
+        let search = DirectorySearch::new();
+        let mut cursor = DirectoryScanCursor::start();
+        cursor.seek_ordinal(7);
+        let first = Shared::try_new(DirectoryPattern::All)?;
+        let nested = first.try_acquire()?;
+        search.finish(DirectoryScanKind::Initial, first, cursor, || {
+            assert!(matches!(
+                search.plan(Current, false),
+                Err(DriverError::InternalInvariantViolation)
+            ));
+            let mut copied = false;
+            let overlap = search.finish(
+                DirectoryScanKind::Initial,
+                nested,
+                DirectoryScanCursor::start(),
+                || {
+                    copied = true;
+                    Ok(())
+                },
+            );
+            assert_eq!(overlap, Err(DriverError::InternalInvariantViolation));
+            assert!(!copied);
+            Ok(())
+        })?;
+        assert!(matches!(
+            search.plan(Current, false)?,
+            DirectoryScanPlan::Reuse { cursor: saved, .. } if saved == cursor
+        ));
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
 fn directory_dos_expressions_match_native_vectors() {
     let result = (|| -> DriverResult<()> {
         for (expression, name, expected) in [

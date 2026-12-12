@@ -75,7 +75,7 @@ impl DirectorySearch {
 
     /// Plans one scan while the handle lane excludes another stateful query.
     /// # Errors
-    /// Returns reference-budget exhaustion when leasing the published expression.
+    /// Rejects overlap with publication or reference-budget exhaustion when leasing the pattern.
     pub(crate) fn plan(
         &self,
         position: DirectoryCursorPosition,
@@ -83,7 +83,10 @@ impl DirectorySearch {
     ) -> DriverResult<DirectoryScanPlan> {
         use DirectoryCursorPosition::{Current, Independent, Index, Restart};
 
-        let state = self.continuation.borrow();
+        let state = self
+            .continuation
+            .try_borrow()
+            .map_err(|_| DriverError::InternalInvariantViolation)?;
         let (continuation, cursor) = match (position, state.as_ref()) {
             (Independent, _) => {
                 return Ok(DirectoryScanPlan::Select(DirectoryScanKind::Independent));
@@ -108,7 +111,8 @@ impl DirectorySearch {
 
     /// Commits a stateful query's expression and cursor after copying its result.
     /// # Errors
-    /// A failed or cancelled copy leaves the published state intact.
+    /// Rejects overlapping publication before writing any output. A failed or cancelled
+    /// copy leaves the previous search intact.
     pub(crate) fn finish(
         &self,
         kind: DirectoryScanKind,
@@ -116,10 +120,15 @@ impl DirectorySearch {
         cursor: DirectoryScanCursor,
         copy: impl FnOnce() -> DriverResult<()>,
     ) -> DriverResult<()> {
-        copy()?;
-        if kind != DirectoryScanKind::Independent {
-            *self.continuation.borrow_mut() = Some(DirectoryContinuation { cursor, pattern });
+        if kind == DirectoryScanKind::Independent {
+            return copy();
         }
+        let mut state = self
+            .continuation
+            .try_borrow_mut()
+            .map_err(|_| DriverError::InternalInvariantViolation)?;
+        copy()?;
+        *state = Some(DirectoryContinuation { cursor, pattern });
         Ok(())
     }
 }
