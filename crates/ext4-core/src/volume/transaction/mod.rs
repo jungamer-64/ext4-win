@@ -374,6 +374,8 @@ struct MetadataMutation<'storage, 'epoch> {
     quota_limits: Vec<(crate::QuotaSubject, crate::QuotaSpaceLimits)>,
     /// Admission snapshot scoped to user charges. Group and project limits always apply.
     user_quota: crate::QuotaPolicy,
+    /// Scoped to the current resolve attempt, never retained by a suspended request.
+    user_observer: Option<&'storage mut dyn FnMut(crate::UserQuotaEvent)>,
 }
 
 impl core::fmt::Debug for MutationResolvePass<'_, '_, '_> {
@@ -1491,6 +1493,7 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             directory_dependencies: Vec::new(),
             quota_limits: Vec::new(),
             user_quota: crate::QuotaPolicy::default(),
+            user_observer: None,
         }
     }
 }

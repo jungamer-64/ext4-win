@@ -2,12 +2,19 @@
 
 use super::*;
 use crate::disk_format::quota::{
-    QUOTA_PAGE_BYTES, QuotaDelta, QuotaHeader, QuotaPage, QuotaRecordEdit,
+    Crossings, QUOTA_PAGE_BYTES, QuotaDelta, QuotaHeader, QuotaPage, QuotaRecordEdit,
 };
 use crate::volume::quota::QuotaStream;
 use crate::{Ext4ProjectId, QuotaBytes, QuotaInodes, QuotaKind, QuotaSpaceLimits, QuotaSubject};
 
-impl MutationResolvePass<'_, '_, '_> {
+impl<'storage> MutationResolvePass<'storage, '_, '_> {
+    /// Collects provisional events for this pass only. Discard them on suspension
+    /// or restart. Publish crossings only with the committed mutation and a
+    /// denial only with a terminal quota rejection.
+    pub fn observe_user_quota(&mut self, observer: &'storage mut dyn FnMut(crate::UserQuotaEvent)) {
+        self.mutation.user_observer = Some(observer);
+    }
+
     /// Binds the caller's user-ledger policy to this pass. Supply the same snapshot
     /// on each resumed pass so a single request cannot observe multiple defaults.
     #[must_use]
@@ -222,7 +229,7 @@ impl QuotaFileEdit {
         key: u32,
         edit: QuotaRecordEdit,
         now: u64,
-    ) -> Result<QuotaPage> {
+    ) -> Result<(QuotaPage, Crossings)> {
         let mut page = if let Some(available) = self.header.available {
             let page = self.load(view, available)?;
             let data = self.header.data_page(&page.bytes)?;
@@ -240,7 +247,7 @@ impl QuotaFileEdit {
         if route.contains(&Some(page.page)) {
             return Err(Error::InvalidQuota);
         }
-        let full = self.header.insert_record(&mut page.bytes, key, edit, now)?;
+        let (full, crossings) = self.header.insert_record(&mut page.bytes, key, edit, now)?;
         if full {
             let mut data = self.header.data_page(&page.bytes)?;
             if let Some(next) = data.next {
@@ -266,7 +273,7 @@ impl QuotaFileEdit {
         }
         let id = page.page;
         self.store(page)?;
-        Ok(id)
+        Ok((id, crossings))
     }
 
     /// Applies a subject's record change and extends missing radix paths when needed.
@@ -278,7 +285,7 @@ impl QuotaFileEdit {
         key: u32,
         edit: QuotaRecordEdit,
         now: u64,
-    ) -> Result<()> {
+    ) -> Result<Crossings> {
         let mut node = QuotaPage::ROOT;
         let mut route = [None; 4];
         let digits = key.to_be_bytes();
@@ -292,27 +299,26 @@ impl QuotaFileEdit {
                 }
                 if terminal {
                     let mut page = self.load(view, child)?;
-                    self.header.edit_record(&mut page.bytes, key, edit, now)?;
-                    return self.store(page);
+                    let crossings = self.header.edit_record(&mut page.bytes, key, edit, now)?;
+                    self.store(page)?;
+                    return Ok(crossings);
                 }
                 child
             } else {
-                let child = if terminal {
-                    self.insert(view, &route, key, edit, now)?
-                } else {
-                    let page = self.allocate_page(view)?;
-                    let id = page.page;
-                    if route.contains(&Some(id)) {
-                        return Err(Error::InvalidQuota);
-                    }
-                    self.store(page)?;
-                    id
-                };
+                if terminal {
+                    let (child, crossings) = self.insert(view, &route, key, edit, now)?;
+                    self.header.insert_route(&mut current.bytes, digit, child)?;
+                    self.store(current)?;
+                    return Ok(crossings);
+                }
+                let page = self.allocate_page(view)?;
+                let child = page.page;
+                if route.contains(&Some(child)) {
+                    return Err(Error::InvalidQuota);
+                }
+                self.store(page)?;
                 self.header.insert_route(&mut current.bytes, digit, child)?;
                 self.store(current)?;
-                if terminal {
-                    return Ok(());
-                }
                 child
             };
         }
@@ -517,12 +523,32 @@ impl MetadataMutation<'_, '_> {
                 QuotaKind::Group | QuotaKind::Project => crate::QuotaPolicy::default(),
             };
             for (key, delta) in subjects {
-                ledger.edit(
+                let charge = ledger.edit(
                     &mut self.volume,
                     key,
                     QuotaRecordEdit::Usage(delta, policy),
                     now,
-                )?;
+                );
+                if kind == QuotaKind::User
+                    && let Some(observe) = &mut self.user_observer
+                {
+                    let uid = crate::Ext4Uid::from_u32(key);
+                    match charge {
+                        Ok(crossings) => {
+                            if crossings.soft {
+                                observe(crate::UserQuotaEvent::Threshold(uid));
+                            }
+                            if crossings.hard {
+                                observe(crate::UserQuotaEvent::Limit(uid));
+                            }
+                        }
+                        Err(Error::DiskQuotaExceeded) => {
+                            observe(crate::UserQuotaEvent::Denied(uid))
+                        }
+                        Err(_) => {}
+                    }
+                }
+                charge?;
             }
             for (subject, policy) in policies {
                 ledger.edit(

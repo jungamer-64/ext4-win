@@ -170,6 +170,44 @@ pub struct QuotaPolicy {
     pub defaults: QuotaSpaceLimits,
 }
 
+/// An observation from a single user-ledger resolve attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UserQuotaEvent {
+    /// A provisional charge moved above a soft limit.
+    Threshold(Ext4Uid),
+    /// A provisional charge moved above a hard limit while tracking.
+    Limit(Ext4Uid),
+    /// A hard limit or expired grace prevented a charge.
+    Denied(Ext4Uid),
+}
+
+/// A charge can cross both thresholds in one operation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Crossings {
+    /// At least one resource newly exceeded its soft limit.
+    pub(crate) soft: bool,
+    /// At least one resource newly exceeded its hard limit.
+    pub(crate) hard: bool,
+}
+
+impl Crossings {
+    /// Compare usage against unchanged limits. Setting limits alone is not a charge.
+    fn between(before: QuotaRecord, after: QuotaRecord) -> Self {
+        let space = |limit: QuotaBlocks| {
+            before.space_used.0.div_ceil(1024) <= limit.0
+                && after.space_used.0.div_ceil(1024) > limit.0
+        };
+        let inodes =
+            |limit: QuotaInodes| before.inodes_used.0 <= limit.0 && after.inodes_used.0 > limit.0;
+        Self {
+            soft: before.space_soft_limit.is_some_and(space)
+                || before.inode_soft_limit.is_some_and(inodes),
+            hard: before.space_hard_limit.is_some_and(space)
+                || before.inode_hard_limit.is_some_and(inodes),
+        }
+    }
+}
+
 /// Changes to one record in a quota transaction.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum QuotaRecordEdit {
@@ -397,7 +435,7 @@ impl QuotaHeader {
         key: u32,
         edit: QuotaRecordEdit,
         now: u64,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Crossings)> {
         let mut header = self.data_page(page)?;
         let (slots, _) = page
             .get_mut(DATA_HEADER_BYTES..QUOTA_PAGE_BYTES)
@@ -424,7 +462,7 @@ impl QuotaHeader {
         record.write(slot)?;
         header.entries = header.entries.checked_add(1).ok_or(Error::InvalidQuota)?;
         header.write(page)?;
-        Ok(header.is_full())
+        Ok((header.is_full(), Crossings::between(initial, record)))
     }
 
     /// A stored nonzero link must name a page after the fixed root.
@@ -573,12 +611,12 @@ impl QuotaHeader {
         key: u32,
         edit: QuotaRecordEdit,
         now: u64,
-    ) -> Result<()> {
+    ) -> Result<Crossings> {
         let slot = self.record_slot(page, key)?;
-        let record = QuotaRecord::parse(slot.read(page)?)?;
-        let record = record.edited(edit, self.grace, now)?;
-        let bytes = slot.write(page)?;
-        record.write(bytes)
+        let before = QuotaRecord::parse(slot.read(page)?)?;
+        let record = before.edited(edit, self.grace, now)?;
+        record.write(slot.write(page)?)?;
+        Ok(Crossings::between(before, record))
     }
 }
 
@@ -1100,9 +1138,18 @@ mod tests {
         let _full = quota.insert_record(&mut page, 42, limits, 100)?;
         let grow =
             |space| QuotaRecordEdit::Usage(QuotaDelta { space, inodes: 0 }, QuotaPolicy::default());
-        quota.edit_record(&mut page, 42, grow(2048), 100)?;
+        assert_eq!(
+            quota.edit_record(&mut page, 42, grow(2048), 100)?,
+            super::Crossings::default()
+        );
         assert_eq!(quota.record(&page, 42)?.space_deadline, None);
-        quota.edit_record(&mut page, 42, grow(1024), 100)?;
+        assert_eq!(
+            quota.edit_record(&mut page, 42, grow(1024), 100)?,
+            super::Crossings {
+                soft: true,
+                hard: false
+            }
+        );
         assert_eq!(
             quota.record(&page, 42)?.space_deadline,
             NonZeroU64::new(160)
@@ -1159,13 +1206,22 @@ mod tests {
             quota.insert_record(&mut page, 7, charge(QuotaMode::Enforce, defaults), 100),
             Err(Error::DiskQuotaExceeded)
         );
-        let _full = quota.insert_record(&mut page, 7, charge(QuotaMode::Track, defaults), 100)?;
-        quota.edit_record(
+        let (_, first) =
+            quota.insert_record(&mut page, 7, charge(QuotaMode::Track, defaults), 100)?;
+        assert_eq!(
+            first,
+            super::Crossings {
+                soft: true,
+                hard: true
+            }
+        );
+        let subsequent = quota.edit_record(
             &mut page,
             7,
             charge(QuotaMode::Track, QuotaSpaceLimits::default()),
             170,
         )?;
+        assert_eq!(subsequent, super::Crossings::default());
         let tracked = quota.record(&page, 7)?;
         assert_eq!(tracked.space_used, QuotaBytes(6144));
         assert_eq!(tracked.space_deadline, NonZeroU64::new(160));
