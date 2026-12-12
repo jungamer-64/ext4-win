@@ -231,6 +231,8 @@ fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
             FileObject: file_object.as_ptr(),
             ..wdk_sys::IO_STACK_LOCATION::default()
         };
+        stack.Parameters.SetVolume.FsInformationClass =
+            wdk_sys::_FSINFOCLASS::FileFsLabelInformation;
         let mut irp = wdk_sys::IRP::default();
         irp.Tail
             .Overlay
@@ -368,6 +370,10 @@ fn oplock_saturation_preserves_runnable_writeback_and_file_order() {
     ]) {
         stack.MajorFunction = u8::try_from(major.table_index()).expect("major");
         stack.FileObject = file;
+        if matches!(major, super::DispatchMajor::SetVolumeInformation) {
+            stack.Parameters.SetVolume.FsInformationClass =
+                wdk_sys::_FSINFOCLASS::FileFsLabelInformation;
+        }
         irp.Tail
             .Overlay
             .__bindgen_anon_2
