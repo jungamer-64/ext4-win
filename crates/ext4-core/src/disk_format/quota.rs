@@ -424,11 +424,68 @@ impl QuotaHeader {
         self.child(page, key_byte)
     }
 
+    /// Finds the first stored key at or above `minimum` using a single page buffer.
+    /// Backtracking reloads a parent from the same immutable view. Only the four routing
+    /// page numbers and the current key need to survive a descent.
+    ///
+    /// # Errors
+    /// Propagates page reads and rejects malformed routes, cycles and dangling record links.
+    pub(crate) fn next_record(
+        self,
+        minimum: u32,
+        page: &mut [u8],
+        mut read: impl FnMut(QuotaPage, &mut [u8]) -> Result<()>,
+    ) -> Result<Option<(u32, QuotaRecord)>> {
+        let mut path = [QuotaPage::ROOT; size_of::<u32>()];
+        let mut key = minimum.to_be_bytes();
+        let mut depth = 0;
+        'walk: loop {
+            let branch = path.get(..=depth).ok_or(Error::InvalidQuota)?;
+            read(*branch.last().ok_or(Error::InvalidQuota)?, page)?;
+            self.validate_routes(page)?;
+            let (prefix, remaining) = key.split_at_mut_checked(depth).ok_or(Error::InvalidQuota)?;
+            let (first, suffix) = remaining.split_first_mut().ok_or(Error::InvalidQuota)?;
+            for digit in *first..=u8::MAX {
+                let Some(child) = self.child(page, digit)? else {
+                    continue;
+                };
+                if branch.contains(&child) {
+                    return Err(Error::InvalidQuota);
+                }
+                if digit != *first {
+                    *first = digit;
+                    suffix.fill(0);
+                }
+                if suffix.is_empty() {
+                    read(child, page)?;
+                    let id = u32::from_be_bytes(key);
+                    return Ok(Some((id, self.record(page, id)?)));
+                }
+                depth = branch.len();
+                *path.get_mut(depth).ok_or(Error::InvalidQuota)? = child;
+                continue 'walk;
+            }
+
+            // The entire prefix is exhausted. Carry into the closest non-final digit,
+            // starting the next subtree at its lowest possible key.
+            remaining.fill(0);
+            for (parent, digit) in prefix.iter_mut().enumerate().rev() {
+                let (next, carry) = digit.overflowing_add(1);
+                *digit = next;
+                if !carry {
+                    depth = parent;
+                    continue 'walk;
+                }
+            }
+            return Ok(None);
+        }
+    }
+
     /// Checks the entire page before it can drive a sparse search.
     ///
     /// # Errors
     /// Rejects incomplete pages and invalid child references.
-    pub(crate) fn validate_routes(self, page: &[u8]) -> Result<()> {
+    fn validate_routes(self, page: &[u8]) -> Result<()> {
         if page.len() != QUOTA_PAGE_BYTES {
             return Err(Error::InvalidQuota);
         }
@@ -442,7 +499,7 @@ impl QuotaHeader {
     ///
     /// # Errors
     /// Rejects a truncated or invalid link at that digit.
-    pub(crate) fn child(self, page: &[u8], digit: u8) -> Result<Option<QuotaPage>> {
+    fn child(self, page: &[u8], digit: u8) -> Result<Option<QuotaPage>> {
         self.page_reference(le_u32(page, DiskOffset::new(usize::from(digit) << 2))?)
     }
 
@@ -778,6 +835,74 @@ mod tests {
             put_le_u32(&mut routing, DiskOffset::new(1020), invalid)?;
             assert_eq!(quota.route(&routing, 3), Err(Error::InvalidQuota));
         }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Propagates malformed fixture pages or a rejected route to a stored key.
+    /// # Panics
+    /// A search that carries across two full digits must restart at the next prefix's
+    /// lowest record, even when both terminal links share one data page.
+    #[test]
+    fn sparse_quota_scan_carries_between_prefixes_and_stops_at_maximum() -> Result<()> {
+        let mut info = [0_u8; 32];
+        put_le_u32(&mut info, DiskOffset::new(0), 0xd9c0_1f11)?;
+        put_le_u32(&mut info, DiskOffset::new(4), 1)?;
+        put_le_u32(&mut info, DiskOffset::new(20), 12)?;
+        let quota = QuotaHeader::parse(QuotaKind::User, &info, 12 * 1024)?;
+        let mut page = [0_u8; QUOTA_PAGE_BYTES];
+        let read = |address: QuotaPage, bytes: &mut [u8]| {
+            bytes.fill(0);
+            match address.index() {
+                1 => {
+                    put_le_u32(bytes, DiskOffset::new(0), 2)?;
+                    put_le_u32(bytes, DiskOffset::new(4), 5)?;
+                    put_le_u32(bytes, DiskOffset::new(1020), 8)
+                }
+                2 => put_le_u32(bytes, DiskOffset::new(1020), 3),
+                3 => put_le_u32(bytes, DiskOffset::new(1020), 4),
+                4 => put_le_u32(bytes, DiskOffset::new(4), 11),
+                5 => put_le_u32(bytes, DiskOffset::new(0), 6),
+                6 => put_le_u32(bytes, DiskOffset::new(0), 7),
+                7 => put_le_u32(bytes, DiskOffset::new(0), 11),
+                8 => put_le_u32(bytes, DiskOffset::new(1020), 9),
+                9 => put_le_u32(bytes, DiskOffset::new(1020), 10),
+                10 => put_le_u32(bytes, DiskOffset::new(1020), 11),
+                11 => {
+                    put_le_u16(bytes, DiskOffset::new(8), 3)?;
+                    put_le_u32(bytes, DiskOffset::new(16), 0x00ff_ff01)?;
+                    put_le_u32(bytes, DiskOffset::new(88), 0x0100_0000)?;
+                    put_le_u32(bytes, DiskOffset::new(160), u32::MAX)
+                }
+                _ => Err(Error::InvalidQuota),
+            }
+        };
+        for (minimum, expected) in [
+            (0, 0x00ff_ff01),
+            (0x00ff_ff02, 0x0100_0000),
+            (0x0100_0000, 0x0100_0000),
+            (0x0100_0001, u32::MAX),
+            (u32::MAX, u32::MAX),
+        ] {
+            let record = quota.next_record(minimum, &mut page, read)?;
+            assert_eq!(record.map(|(key, _)| key), Some(expected));
+        }
+        let exhausted = quota.next_record(u32::MAX, &mut page, |address, bytes| {
+            read(address, bytes)?;
+            if address == QuotaPage(10) {
+                bytes.fill(0);
+            }
+            Ok(())
+        })?;
+        assert_eq!(exhausted, None);
+        let cycle = quota.next_record(0x00ff_ff02, &mut page, |address, bytes| {
+            read(address, bytes)?;
+            if address == QuotaPage(7) {
+                put_le_u32(bytes, DiskOffset::new(0), 5)?;
+            }
+            Ok(())
+        });
+        assert_eq!(cycle, Err(Error::InvalidQuota));
         Ok(())
     }
 
