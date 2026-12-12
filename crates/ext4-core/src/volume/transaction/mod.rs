@@ -372,6 +372,8 @@ struct MetadataMutation<'storage, 'epoch> {
     directory_dependencies: Vec<InodeId>,
     /// Operator-selected space policies installed after accounting on this transaction's inodes.
     quota_limits: Vec<(crate::QuotaSubject, crate::QuotaSpaceLimits)>,
+    /// Admission snapshot scoped to user charges. Group and project limits always apply.
+    user_quota: crate::QuotaPolicy,
 }
 
 impl core::fmt::Debug for MutationResolvePass<'_, '_, '_> {
@@ -1488,6 +1490,7 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             mark_filesystem_error: false,
             directory_dependencies: Vec::new(),
             quota_limits: Vec::new(),
+            user_quota: crate::QuotaPolicy::default(),
         }
     }
 }

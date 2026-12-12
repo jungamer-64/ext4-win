@@ -8,6 +8,14 @@ use crate::volume::quota::QuotaStream;
 use crate::{Ext4ProjectId, QuotaBytes, QuotaInodes, QuotaKind, QuotaSpaceLimits, QuotaSubject};
 
 impl MutationResolvePass<'_, '_, '_> {
+    /// Binds the caller's user-ledger policy to this pass. Supply the same snapshot
+    /// on each resumed pass so a single request cannot observe multiple defaults.
+    #[must_use]
+    pub fn with_user_quota_policy(mut self, policy: crate::QuotaPolicy) -> Self {
+        self.mutation.user_quota = policy;
+        self
+    }
+
     /// Replaces one subject's space policy in the transaction without altering its usage
     /// or inode limits. An explicitly lowered limit can be smaller than current usage.
     /// # Errors
@@ -431,7 +439,7 @@ impl MetadataMutation<'_, '_> {
                 ledger.edit(
                     &mut self.volume,
                     charge.subject(kind).tree_key(),
-                    QuotaRecordEdit::Usage(delta),
+                    QuotaRecordEdit::Usage(delta, crate::QuotaPolicy::default()),
                     0,
                 )?;
                 ledger.stage(self, id)?;
@@ -504,8 +512,17 @@ impl MetadataMutation<'_, '_> {
                 continue;
             }
             let mut ledger = QuotaFileEdit::open(&mut self.volume, id, kind)?;
+            let policy = match kind {
+                QuotaKind::User => self.user_quota,
+                QuotaKind::Group | QuotaKind::Project => crate::QuotaPolicy::default(),
+            };
             for (key, delta) in subjects {
-                ledger.edit(&mut self.volume, key, QuotaRecordEdit::Usage(delta), now)?;
+                ledger.edit(
+                    &mut self.volume,
+                    key,
+                    QuotaRecordEdit::Usage(delta, policy),
+                    now,
+                )?;
             }
             for (subject, policy) in policies {
                 ledger.edit(
