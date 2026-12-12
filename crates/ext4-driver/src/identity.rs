@@ -607,7 +607,7 @@ mod tests {
         };
         let mut target = ReactorTarget::ControlDevice(crate::administration::ControlCatalog {
             identities: catalog,
-            policies: crate::policy::PolicyCatalog::empty(),
+            ..crate::administration::ControlCatalog::empty()
         });
         let work = PassiveWork::Identity(work);
         work.authorize_storage(|| target.with_mounted_access(|access| access.authorize_storage()))?;

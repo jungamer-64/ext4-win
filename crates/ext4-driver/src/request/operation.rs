@@ -92,6 +92,8 @@ pub(crate) use mdl::mdl;
 mod cleanup;
 mod close;
 mod keys;
+mod quota_control;
+pub(crate) use quota_control::set_quota_control;
 mod mmp;
 mod trim;
 pub(crate) use trim::trim;

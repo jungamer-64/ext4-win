@@ -15,6 +15,7 @@ mod identity;
 mod irp;
 mod kernel;
 mod policy;
+mod quota_control;
 /// Generated control-device identity shared with the host lifecycle owner.
 mod lifecycle_control {
     include!(concat!(env!("OUT_DIR"), "/lifecycle-control-v1.rs"));

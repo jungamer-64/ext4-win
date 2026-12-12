@@ -677,6 +677,9 @@ impl MutationRequestOperation {
                     );
                 }
             };
+            if let Some(control) = self.quota_control {
+                pass = pass.with_user_quota_policy(control.policy);
+            }
             match Self::execute_resolve(
                 request,
                 DriverResolveState {

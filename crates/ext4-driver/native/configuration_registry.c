@@ -22,7 +22,7 @@ NTSTATUS ext4win_configuration_open_root(PCUNICODE_STRING service, ULONG domain,
     NTSTATUS status;
     PAGED_CODE();
     *output = NULL;
-    if (domain > 1) { return STATUS_INVALID_PARAMETER; }
+    if (domain > 2) { return STATUS_INVALID_PARAMETER; }
     if (service == NULL || service->Buffer == NULL ||
         service->Length == 0 || (service->Length & 1) != 0 ||
         service->Length > service->MaximumLength) {
@@ -34,7 +34,8 @@ NTSTATUS ext4win_configuration_open_root(PCUNICODE_STRING service, ULONG domain,
     RtlInitUnicodeString(&name, L"Parameters");
     status = configuration_key(service_key, &name, KEY_CREATE_SUB_KEY, TRUE, &parameters);
     if (NT_SUCCESS(status)) {
-        RtlInitUnicodeString(&name, domain == 0 ? L"IdentityMappings" : L"MountPolicies");
+        RtlInitUnicodeString(&name, domain == 0 ? L"IdentityMappings" :
+            domain == 1 ? L"MountPolicies" : L"UserQuotas");
         status = configuration_key(parameters, &name,
             KEY_CREATE_SUB_KEY | KEY_ENUMERATE_SUB_KEYS, TRUE, output);
         ZwClose(parameters);

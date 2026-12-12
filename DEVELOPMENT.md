@@ -230,7 +230,7 @@ describe on-disk declarations, not current mutation permission; an independent o
 or reliability failure can prevent writes after writable mount admission. Memory recovery
 reports its committed private metadata view; noload observes home metadata.
 
-### Native user quota queries
+### Native user quota controls
 
 On a volume with an internal user quota file, Windows exposes
 `FILE_VOLUME_QUOTAS`, the mounted quota state in `FileFsControlInformation`, and the
@@ -240,7 +240,18 @@ requires enabled `SeManageVolumePrivilege`. A scan resumes on the same file obje
 in ext4 UID order. The UID mapping in effect at admission selects both the queried
 identity and the returned SID.
 
-Writable mounts enforce all declared internal ledgers. Allocation and ownership
+Writable mounts enforce group and project limits. User quotas start in enforcement
+mode. Setting `FileFsControlInformation` requires enabled `SeManageVolumePrivilege`
+and a writable direct-volume handle. Tracking mode records usage and deadlines
+while allowing additional user usage. Disabling accounting is unsupported.
+The service stores mode, notification flags and default byte limits in
+`Parameters\UserQuotas\<UUID>\Table`. Mounts share the durable settings for that UUID.
+A mutation retains its admission snapshot through retries. New settings take effect
+after registry flush. If a failed save cannot be reconciled by reading and flushing
+the value, further admissions return busy until an explicit replacement succeeds.
+Only a new user record created by charging inherits defaults.
+
+Allocation and ownership
 charges commit with the inode and allocation metadata, including growth of a
 quota file. Cached writes and writable mappings require proof of initialized
 coverage through EOF in the inode-resident extent root. A file capability prevents
@@ -252,7 +263,7 @@ On writable mounts, `NtSetQuotaInformationFile` requires enabled
 `SeManageVolumePrivilege` and validates the complete SID batch before journaling
 the updates together. Finite limits must be positive multiples of 1 KiB. Changing
 the space limits leaves inode limits and usage intact.
-Capacity queries on writable quota volumes limit the calling UID's allocation
+In enforcement mode, capacity queries on writable quota volumes limit the calling UID's allocation
 units by its hard limit and any expired soft limit. The physical fields in the
 full-size information classes remain volume-wide.
 The change time is zero because the ext4 record carries grace deadlines but no

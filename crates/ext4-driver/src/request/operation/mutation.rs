@@ -749,6 +749,8 @@ pub(super) struct MutationRequestOperation {
     ticket: u64,
     /// Close-drain activity retained until every terminal/checkpoint path drops this operation.
     _activity: MutationActivityLease,
+    /// User admission is fixed for this logical request, including stale-plan retries.
+    quota_control: Option<crate::quota_control::QuotaControl>,
     /// Timestamp fixed for the logical mutation across every replay pass.
     now: ext4_core::Ext4Timestamp,
     /// Captured request semantics plus any paging stream lease.
@@ -972,6 +974,10 @@ impl MutationRequestOperation {
             Ok(crypto) => crypto,
             Err(error) => return Err(AdmitOperationError::new(error, owned)),
         };
+        let quota_control = match access.quota_control() {
+            Ok(control) => control,
+            Err(error) => return Err(AdmitOperationError::new(error, owned)),
+        };
         let (ticket, activity) = match access.admit_mutation() {
             Ok(admission) => admission,
             Err(error) => return Err(AdmitOperationError::new(error, owned)),
@@ -1015,6 +1021,7 @@ impl MutationRequestOperation {
                     trace,
                     ticket,
                     _activity: activity,
+                    quota_control,
                     now,
                     request,
                     crypto,

@@ -20,6 +20,8 @@ pub(crate) enum ConfigurationDomain {
     Identity = 0,
     /// Future-mounted-session policy.
     MountPolicy = 1,
+    /// Live user quota settings.
+    UserQuota = 2,
 }
 
 /// Bytes reserved for KEY_VALUE_PARTIAL_INFORMATION and a maximum whole-table value.
@@ -56,6 +58,7 @@ impl RegistryStore {
                     match domain {
                         ConfigurationDomain::Identity => 0,
                         ConfigurationDomain::MountPolicy => 1,
+                        ConfigurationDomain::UserQuota => 2,
                     },
                     &mut handle,
                 )

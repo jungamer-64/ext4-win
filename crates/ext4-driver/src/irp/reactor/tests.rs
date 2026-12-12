@@ -664,7 +664,8 @@ fn consume_transition(transition: OperationTransition) {
                     let _owned = owned;
                     let _result = result;
                 }
-                crate::irp::PassiveWorkCompletion::Flush(result)
+                crate::irp::PassiveWorkCompletion::QuotaControl(result)
+                | crate::irp::PassiveWorkCompletion::Flush(result)
                 | crate::irp::PassiveWorkCompletion::CloseWriteback(result)
                 | crate::irp::PassiveWorkCompletion::Purge(result)
                 | crate::irp::PassiveWorkCompletion::CleanupOplock(result) => {

@@ -526,18 +526,21 @@ impl QueryVolumeInformationClass {
 /// Decoded set-volume filesystem information class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SetVolumeInformationClass {
-    /// Windows `FileFsLabelInformation`.
+    /// Windows volume label.
     Label,
+    /// Windows user quota settings.
+    Control,
 }
 
 impl SetVolumeInformationClass {
     /// Decodes a raw WDK filesystem information class for volume mutations.
     /// # Errors
     ///
-    /// Returns an error when the filesystem information class is not `FileFsLabelInformation`.
+    /// Rejects unsupported set-volume classes before accessing the input buffer.
     pub(super) fn from_raw(value: wdk_sys::FS_INFORMATION_CLASS) -> Result<Self, DriverError> {
         match value {
             FILE_FS_LABEL_INFORMATION_CLASS => Ok(Self::Label),
+            wdk_sys::_FSINFOCLASS::FileFsControlInformation => Ok(Self::Control),
             _ => Err(DriverError::InvalidInfoClass),
         }
     }

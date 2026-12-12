@@ -1212,6 +1212,8 @@ pub(crate) enum PreparedRequest {
     QueryVolumeInformation(Option<ext4_security::Sid>),
     /// Volume information mutation.
     SetVolumeInformation,
+    /// Management privilege checked on the issuing thread before passive persistence.
+    SetQuotaControl,
     /// Directory request with all requestor-owned auxiliary input captured.
     DirectoryControl(PreparedDirectoryControl),
     /// Mount parameters decoded while the kernel still owns the original request stack.
@@ -1451,7 +1453,20 @@ impl PreparedRequest {
             DispatchMajor::SetInformation => Self::capture_set_information(target, stack),
             DispatchMajor::QueryVolumeInformation => quota::capacity_subject(target)
                 .map(|subject| (Self::QueryVolumeInformation(subject), generic_key())),
-            DispatchMajor::SetVolumeInformation => Ok((Self::SetVolumeInformation, generic_key())),
+            DispatchMajor::SetVolumeInformation => {
+                let class = stack
+                    .set_volume()
+                    .map_err(IrpCompletion::from_error)?
+                    .information_class();
+                let prepared = match class {
+                    crate::irp::SetVolumeInformationClass::Control => {
+                        authorize_volume_management(target)?;
+                        Self::SetQuotaControl
+                    }
+                    crate::irp::SetVolumeInformationClass::Label => Self::SetVolumeInformation,
+                };
+                Ok((prepared, generic_key()))
+            }
             DispatchMajor::DirectoryControl => Ok((
                 match stack.directory_control_minor() {
                     DirectoryControlMinorFunction::QueryDirectory => {

@@ -590,7 +590,7 @@ impl MountedVolumeBinding {
         mount: CompletedMount,
         storage: MountedStorage,
         trace: OperationalTrace,
-        catalog: &mut crate::identity::IdentityDirectory,
+        catalog: &mut crate::administration::MountDirectory<'_>,
     ) -> DriverResult<Self> {
         let runtime = VolumeRuntime::try_new(mount, storage, catalog)?;
         let actor = memory::boxed_try_with(|| {
@@ -677,6 +677,32 @@ impl MountedVolumeAccess<'_> {
     pub(crate) fn name_tunnel(&self) -> &crate::kernel::name_tunnel::NameTunnel {
         &self.volume.name_tunnel
     }
+    /// # Errors
+    /// Returns busy while the durable quota settings are uncertain.
+    pub(crate) fn quota_control(&self) -> DriverResult<Option<crate::quota_control::QuotaControl>> {
+        self.runtime
+            .quotas
+            .as_ref()
+            .map(|binding| binding.get().snapshot())
+            .transpose()
+    }
+
+    /// # Errors
+    /// Rejects a missing ledger, read-only or revoked storage, or a concurrent registry update.
+    pub(crate) fn prepare_quota_control(
+        &self,
+        next: crate::quota_control::QuotaControl,
+    ) -> DriverResult<alloc::boxed::Box<crate::quota_control::Save>> {
+        self.authorize_storage()?;
+        self.runtime.authorize_media_write()?;
+        let binding = self
+            .runtime
+            .quotas
+            .as_ref()
+            .ok_or(DriverError::InvalidDeviceRequest)?;
+        crate::quota_control::Save::prepare(binding, next)
+    }
+
     /// Pins the UUID identity table only for metadata/security operation admission.
     /// # Errors
     /// Returns finite reference-budget exhaustion.

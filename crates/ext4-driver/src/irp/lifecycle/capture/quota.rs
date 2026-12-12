@@ -2,9 +2,11 @@
 
 use super::*;
 use crate::irp::{IrpBufferLength, QueryVolumeInformationClass};
+use crate::quota_control::decode_limit;
 use crate::wire::{LittleEndianInput, WireOffset};
-use core::num::NonZeroU64;
-use ext4_core::{QuotaBlocks, QuotaSpaceLimits};
+#[cfg(test)]
+use ext4_core::QuotaBlocks;
+use ext4_core::QuotaSpaceLimits;
 use ext4_security::Sid;
 
 /// Independently captured extents of the I/O Manager's native QueryQuota parameters.
@@ -120,12 +122,14 @@ fn decode_changes(mut bytes: &[u8]) -> Result<DriverVec<(Sid, QuotaSpaceLimits)>
                     QuotaThreshold
                 )))
                 .map_err(IrpCompletion::from_error)?,
-        )?;
+        )
+        .map_err(IrpCompletion::from_error)?;
         let hard = decode_limit(
             input
                 .read_i64(WireOffset::new(core::mem::offset_of!(Entry, QuotaLimit)))
                 .map_err(IrpCompletion::from_error)?,
-        )?;
+        )
+        .map_err(IrpCompletion::from_error)?;
         changes
             .try_push((sid, QuotaSpaceLimits { soft, hard }))
             .map_err(IrpCompletion::from_error)?;
@@ -137,20 +141,6 @@ fn decode_changes(mut bytes: &[u8]) -> Result<DriverVec<(Sid, QuotaSpaceLimits)>
         }
         bytes = bytes.get(next..).ok_or_else(invalid_list)?;
     }
-}
-
-/// # Errors
-/// A finite Windows limit must be positive and exactly representable in 1 KiB units.
-fn decode_limit(native: i64) -> Result<Option<QuotaBlocks>, IrpCompletion> {
-    if native == -1 {
-        return Ok(None);
-    }
-    u64::try_from(native)
-        .ok()
-        .filter(|bytes| bytes.is_multiple_of(1024))
-        .and_then(|bytes| NonZeroU64::new(bytes >> 10))
-        .map(|blocks| Some(QuotaBlocks::from_nonzero_kib(blocks)))
-        .ok_or_else(|| IrpCompletion::from_error(DriverError::InvalidParameter))
 }
 
 /// Query scope established on the issuing thread.

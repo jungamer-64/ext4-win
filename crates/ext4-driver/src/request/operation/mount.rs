@@ -545,10 +545,7 @@ impl MountRequestOperation {
             return Err(DriverError::InvalidParameter);
         };
         let binding = crate::state::MountedVolumeBinding::from_completed_mount(
-            *completed,
-            devices,
-            trace,
-            catalog.identities,
+            *completed, devices, trace, catalog,
         )?;
 
         let device = MountedVolumeDevice::publish_mount(

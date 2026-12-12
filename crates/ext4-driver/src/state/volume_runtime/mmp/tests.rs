@@ -444,12 +444,12 @@ fn binding(
             u64::try_from(disk.filesystem.len()).map_err(|_| DriverError::InvalidParameter)?,
         ),
     )?;
-    let mut catalog = crate::identity::IdentityCatalog::empty();
+    let mut catalog = crate::administration::ControlCatalog::empty();
     crate::state::MountedVolumeBinding::from_completed_mount(
         disk.mount()?,
         MountedStorage::primary(device, lower),
         crate::kernel::operational_trace::OperationalTrace::host_test(),
-        catalog.directory_mut(),
+        &mut catalog.mount_directory(),
     )
 }
 

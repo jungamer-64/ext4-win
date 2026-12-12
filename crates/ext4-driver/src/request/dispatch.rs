@@ -812,6 +812,8 @@ enum Admission {
     VolumeControl(super::operation::VolumeControlRequestKind),
     /// Volume information query.
     VolumeQuery,
+    /// Privileged live quota configuration uses the passive registry worker.
+    SetQuotaControl,
     /// Unsupported request retained for terminal completion.
     Unsupported,
 }
@@ -977,6 +979,7 @@ fn classify_captured(owned: &OwnedIrp, target: &ReactorTarget) -> DriverResult<A
         ActorRequest::Captured(PreparedRequest::SetSecurity { .. }) => {
             Admission::Mutation(MutationRequestKind::SetSecurity)
         }
+        ActorRequest::Captured(PreparedRequest::SetQuotaControl) => Admission::SetQuotaControl,
         ActorRequest::Captured(PreparedRequest::SetVolumeInformation) => {
             Admission::Mutation(MutationRequestKind::SetVolumeInformation)
         }
@@ -1136,9 +1139,11 @@ fn classify_handle_request(
         {
             None
         }
-        Admission::Directory | Admission::Read(_) | Admission::Raw(_) | Admission::VolumeQuery => {
-            Some(HandleRequestClass::Ordinary)
-        }
+        Admission::Directory
+        | Admission::Read(_)
+        | Admission::Raw(_)
+        | Admission::VolumeQuery
+        | Admission::SetQuotaControl => Some(HandleRequestClass::Ordinary),
         Admission::Mutation(MutationRequestKind::Create) => None,
         Admission::Mutation(MutationRequestKind::Write)
             if data_io_kind == Some(DataIoKind::Paging) =>
@@ -1288,6 +1293,9 @@ fn dispatch_admission(
         }
         Admission::Immediate(kind) => {
             target.with_mounted_access(|_| super::operation::immediate(owned, kind))
+        }
+        Admission::SetQuotaControl => {
+            target.with_mounted_access(|_| super::operation::set_quota_control(owned))
         }
         Admission::VolumeQuery => target.with_mounted_access(|_| super::volume_info::query(owned)),
         Admission::Notification => {

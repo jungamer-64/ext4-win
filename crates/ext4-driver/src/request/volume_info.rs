@@ -33,6 +33,7 @@ use crate::irp::reactor::{
     CompletionEvent, CompletionOperation, MountedVolumeOperation, OperationTransition,
     ReactorTarget,
 };
+use crate::quota_control::{QuotaControl, byte_limit};
 
 /// Ownership phase of a volume query; native work can outlive the actor's mounted-state borrow.
 #[derive(Debug)]
@@ -255,7 +256,7 @@ fn prepare_query(
                 }
                 QueryVolumeInformationClass::Control => {
                     let profile = operations.mounted_profile();
-                    pack_control_information(output, profile.access(), profile.has_user_quotas())
+                    pack_control_information(output, profile.access(), operations.quota_control()?)
                 }
                 QueryVolumeInformationClass::SectorSize => {
                     Err(DriverError::InternalInvariantViolation)
@@ -279,11 +280,16 @@ pub(crate) fn query_quota_capacity(
     let sector = access.storage_route().filesystem_sector_size();
     let mut capacity = CallerCapacity::physical(geometry);
     if let Some(uid) = uid
-        && let Some(record) = read.quota_record(ext4_core::QuotaSubject::User(uid))?
+        && let Some(control) = access.quota_control()?
+        && control.policy.mode == ext4_core::QuotaMode::Enforce
     {
-        let now = u64::try_from(crate::kernel::time::current_ext4_timestamp()?.seconds())
-            .map_err(|_| DriverError::InvalidParameter)?;
-        capacity.apply_quota(geometry, record, now)?;
+        if let Some(record) = read.quota_record(ext4_core::QuotaSubject::User(uid))? {
+            let now = u64::try_from(crate::kernel::time::current_ext4_timestamp()?.seconds())
+                .map_err(|_| DriverError::InvalidParameter)?;
+            capacity.apply_quota(geometry, record, now)?;
+        } else if let Some(limit) = control.policy.defaults.hard {
+            capacity.apply_space_limit(geometry, limit, 0)?;
+        }
     }
     request.with_active(|active| {
         let stack = active.current_stack()?.query_volume()?;
@@ -412,13 +418,12 @@ pub(crate) fn set(
     ))
 }
 
-/// Authorizes the direct-volume handle before interpreting any label bytes.
 /// # Errors
-/// Returns a handle, mount admission, write access or native input failure.
-fn prepare_label_change(
+/// Requires an active direct-volume handle with write access on the issuing mount.
+fn authorize_volume_change(
     active: &crate::irp::ActiveIrp<'_>,
     operations: &MountedVolumeAccess<'_>,
-) -> DriverResult<Ext4VolumeLabel> {
+) -> DriverResult<()> {
     let current = active.current_stack()?;
     let opened = OpenedVolume::decode(current.file_object()?).map_err(|error| match error {
         DriverError::ObjectTypeMismatch => DriverError::AccessDenied,
@@ -429,8 +434,72 @@ fn prepare_label_change(
     }
     operations.authorize_handle(opened.file_object())?;
     opened.require_data_write()?;
+    Ok(())
+}
+
+/// Captured privilege and a live writable handle are both required before registry admission.
+/// # Errors
+/// Rejects a foreign handle, wrong class, malformed settings or unavailable ledger.
+pub(super) fn prepare_control(
+    mut request: PendingIrpLease<'_>,
+    access: &MountedVolumeAccess<'_>,
+) -> DriverResult<Box<crate::quota_control::Save>> {
+    request.with_active(|active| {
+        authorize_volume_change(active, access)?;
+        let stack = active.current_stack()?.set_volume()?;
+        if stack.information_class() != SetVolumeInformationClass::Control {
+            return Err(DriverError::InvalidInfoClass);
+        }
+        let next = decode_control_information(active.buffered_input(stack.length())?)?;
+        access.prepare_quota_control(next)
+    })
+}
+
+/// # Errors
+/// Volume-wide free-space management is unsupported. Accept only the three quota fields.
+fn decode_control_information(bytes: &[u8]) -> DriverResult<QuotaControl> {
+    use wdk_sys::FILE_FS_CONTROL_INFORMATION as Control;
+    if bytes.len() < core::mem::size_of::<Control>() {
+        return Err(DriverError::InfoLengthMismatch);
+    }
+    let input = LittleEndianInput::new(bytes);
+    for offset in [
+        core::mem::offset_of!(Control, FreeSpaceStartFiltering),
+        core::mem::offset_of!(Control, FreeSpaceThreshold),
+        core::mem::offset_of!(Control, FreeSpaceStopFiltering),
+    ] {
+        if input.read_i64(WireOffset::new(offset))? != 0 {
+            return Err(DriverError::NotSupported);
+        }
+    }
+    QuotaControl::decode(
+        input.read_i64(WireOffset::new(core::mem::offset_of!(
+            Control,
+            DefaultQuotaThreshold
+        )))?,
+        input.read_i64(WireOffset::new(core::mem::offset_of!(
+            Control,
+            DefaultQuotaLimit
+        )))?,
+        input.read_u32(WireOffset::new(core::mem::offset_of!(
+            Control,
+            FileSystemControlFlags
+        )))?,
+    )
+}
+
+/// Authorizes the direct-volume handle before interpreting any label bytes.
+/// # Errors
+/// Returns a handle, mount admission, write access or native input failure.
+fn prepare_label_change(
+    active: &crate::irp::ActiveIrp<'_>,
+    operations: &MountedVolumeAccess<'_>,
+) -> DriverResult<Ext4VolumeLabel> {
+    authorize_volume_change(active, operations)?;
+    let current = active.current_stack()?;
     let stack = current.set_volume()?;
     match stack.information_class() {
+        SetVolumeInformationClass::Control => Err(DriverError::InvalidInfoClass),
         SetVolumeInformationClass::Label => {
             volume_label_from_file_fs_label(active.buffered_input(stack.length())?)
         }
@@ -839,26 +908,29 @@ fn pack_attribute_information(
 fn pack_control_information(
     output: &mut [u8],
     access: ext4_core::MediaAccess,
-    has_user_quotas: bool,
+    control: Option<QuotaControl>,
 ) -> DriverResult<IrpCompletion> {
     use wdk_sys::FILE_FS_CONTROL_INFORMATION as Control;
     let size = core::mem::size_of::<Control>();
     let mut writer = fixed_record_writer(output, size)?;
+    let flags = control.map_or(0, |mut settings| {
+        if access == ext4_core::MediaAccess::ReadOnly {
+            settings.policy.mode = ext4_core::QuotaMode::Track;
+        }
+        settings.flags()
+    });
+    let defaults = control.unwrap_or_default().policy.defaults;
     writer.write_i64(
         WireOffset::new(core::mem::offset_of!(Control, DefaultQuotaThreshold)),
-        -1,
+        byte_limit(defaults.soft)?,
     )?;
     writer.write_i64(
         WireOffset::new(core::mem::offset_of!(Control, DefaultQuotaLimit)),
-        -1,
+        byte_limit(defaults.hard)?,
     )?;
     writer.write_u32(
         WireOffset::new(core::mem::offset_of!(Control, FileSystemControlFlags)),
-        match (has_user_quotas, access) {
-            (true, ext4_core::MediaAccess::ReadWrite) => wdk_sys::FILE_VC_QUOTA_ENFORCE,
-            (true, ext4_core::MediaAccess::ReadOnly) => wdk_sys::FILE_VC_QUOTA_TRACK,
-            (false, _) => 0,
-        },
+        flags,
     )?;
     information_length(size)
 }
@@ -949,7 +1021,11 @@ mod tests {
             0
         );
         let mut control = [0_u8; core::mem::size_of::<wdk_sys::FILE_FS_CONTROL_INFORMATION>()];
-        pack_control_information(&mut control, ext4_core::MediaAccess::ReadOnly, true)?;
+        pack_control_information(
+            &mut control,
+            ext4_core::MediaAccess::ReadOnly,
+            Some(super::QuotaControl::default()),
+        )?;
         let input = LittleEndianInput::new(&control);
         assert_eq!(input.read_i64(WireOffset::new(24))?, -1);
         assert_eq!(input.read_i64(WireOffset::new(32))?, -1);
@@ -957,10 +1033,43 @@ mod tests {
             input.read_u32(WireOffset::new(40))?,
             wdk_sys::FILE_VC_QUOTA_TRACK
         );
-        pack_control_information(&mut control, ext4_core::MediaAccess::ReadWrite, true)?;
+        pack_control_information(
+            &mut control,
+            ext4_core::MediaAccess::ReadWrite,
+            Some(super::QuotaControl::default()),
+        )?;
         assert_eq!(
             LittleEndianInput::new(&control).read_u32(WireOffset::new(40))?,
             wdk_sys::FILE_VC_QUOTA_ENFORCE
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn quota_control_round_trips_native_flags_and_rejects_disabling_tracking()
+    -> Result<(), DriverError> {
+        let mut bytes = [0; 48];
+        let flags = wdk_sys::FILE_VC_QUOTA_TRACK | wdk_sys::FILE_VC_LOG_QUOTA_LIMIT;
+        let policy = super::QuotaControl::decode(1024, 4096, flags)?;
+        pack_control_information(&mut bytes, ext4_core::MediaAccess::ReadWrite, Some(policy))?;
+        assert_eq!(super::decode_control_information(&bytes)?, policy);
+        assert_eq!(
+            super::decode_control_information(bytes.get(..47).unwrap_or_default()),
+            Err(DriverError::InfoLengthMismatch)
+        );
+        let mut writer = super::LittleEndianOutput::new(&mut bytes);
+        writer.write_u32(WireOffset::new(40), 0)?;
+        assert_eq!(
+            super::decode_control_information(&bytes),
+            Err(DriverError::InvalidParameter)
+        );
+        assert_eq!(
+            super::QuotaControl::decode(-1, -1, 3),
+            Err(DriverError::InvalidParameter)
+        );
+        assert_eq!(
+            super::QuotaControl::decode(1025, -1, flags),
+            Err(DriverError::InvalidParameter)
         );
         Ok(())
     }
@@ -1063,12 +1172,12 @@ mod tests {
         let length = ext4_core::DeviceLength::from_bytes(
             u64::try_from(filesystem.len()).map_err(|_| DriverError::InvalidParameter)?,
         );
-        let mut catalog = crate::identity::IdentityCatalog::empty();
+        let mut catalog = crate::administration::ControlCatalog::empty();
         let mut binding = MountedVolumeBinding::from_completed_mount(
             *mount_fixture(&filesystem)?,
             MountedStorage::primary(target, LowerStorageDevice::from_device(target, length)?),
             crate::kernel::operational_trace::OperationalTrace::host_test(),
-            catalog.directory_mut(),
+            &mut catalog.mount_directory(),
         )?;
         binding.with_access(|access| {
             let owner = access.file_object_owner();

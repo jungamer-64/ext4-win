@@ -6,9 +6,10 @@ use crate::irp::{
 };
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::memory::DriverVec;
+use crate::quota_control::byte_limit;
 use crate::state::{MountedVolumeAccess, OpenedFileObject};
 use crate::wire::{LittleEndianOutput, WireOffset};
-use ext4_core::{EpochReadPass, Ext4Uid, QuotaBlocks, QuotaRecord, QuotaSpaceLimits, QuotaSubject};
+use ext4_core::{EpochReadPass, Ext4Uid, QuotaRecord, QuotaSpaceLimits, QuotaSubject};
 use ext4_security::{IdentityMap, Sid};
 use wdk_sys::FILE_QUOTA_INFORMATION;
 
@@ -167,21 +168,6 @@ impl Reply {
         } else {
             Ok(IrpCompletion::native_status(empty_status))
         }
-    }
-}
-
-/// Native limits use signed bytes and reserve -1 for unbounded use.
-///
-/// # Errors
-/// An ext4 value outside signed native byte range cannot be projected.
-fn byte_limit(limit: Option<QuotaBlocks>) -> DriverResult<i64> {
-    match limit {
-        None => Ok(-1),
-        Some(blocks) => blocks
-            .as_u64()
-            .checked_mul(1024)
-            .and_then(|bytes| i64::try_from(bytes).ok())
-            .ok_or(DriverError::InvalidBufferSize),
     }
 }
 

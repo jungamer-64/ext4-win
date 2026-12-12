@@ -266,6 +266,8 @@ impl EpochPublicationSlots {
 pub(crate) struct VolumeRuntime {
     /// UUID-specific identity publication independent of inode epochs.
     pub(super) identity: crate::identity::IdentityBinding,
+    /// UUID publication is retained only when a user quota file is mounted.
+    pub(super) quotas: Option<Shared<crate::quota_control::Binding>>,
     /// Raw metadata reuse owned by this volume and borrowed only by the sole reactor actor.
     pub(super) metadata_cache: ext4_core::MetadataCache,
     /// Immutable feature, geometry, and device identity.
@@ -297,10 +299,16 @@ impl VolumeRuntime {
     pub(crate) fn try_new(
         mount: CompletedMount,
         storage: MountedStorage,
-        catalog: &mut crate::identity::IdentityDirectory,
+        catalog: &mut crate::administration::MountDirectory<'_>,
     ) -> DriverResult<Self> {
         let (profile, epoch, coordinator, mmp) = mount.into_parts();
-        let identity = catalog.binding(epoch.identity().uuid())?;
+        let uuid = epoch.identity().uuid();
+        let identity = catalog.identities.binding(uuid)?;
+        let quotas = if profile.has_user_quotas() {
+            Some(catalog.quotas.bind(uuid)?)
+        } else {
+            None
+        };
         let mut native_reliability = IoReliabilityOwner::try_new()?;
         native_reliability.publish(
             match profile.access() {
@@ -313,6 +321,7 @@ impl VolumeRuntime {
         let metadata_cache = ext4_core::MetadataCache::try_new(&epoch).unwrap_or_default();
         Ok(Self {
             identity,
+            quotas,
             metadata_cache,
             profile,
             epochs: EpochRegistry::try_new(epoch)?,

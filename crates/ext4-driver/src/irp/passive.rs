@@ -57,6 +57,8 @@ pub(crate) enum PassiveWork {
     Identity(alloc::boxed::Box<crate::identity::IdentityWork>),
     /// Retained mount-policy save or reconciliation.
     Policy(alloc::boxed::Box<crate::policy::PolicyWork>),
+    /// UUID-scoped persistence retained independently of media access.
+    QuotaControl(alloc::boxed::Box<crate::quota_control::Save>),
     /// Read sector geometry without blocking the actor or retaining its mounted-state borrow.
     SectorSize {
         /// Borrowed native admission; the suspended mounted operation and worker rundown
@@ -201,6 +203,8 @@ pub(crate) enum PassiveWorkCompletion {
     Identity(alloc::vec::Vec<u8>),
     /// Fixed-size mount-policy persistence observation.
     Policy([u8; ext4_control::POLICY_REPLY_BYTES]),
+    /// A durable successor or the native error after any required reconciliation.
+    QuotaControl(DriverResult<()>),
     /// Native sector observation, including its exact failure status.
     SectorSize(DriverResult<crate::kernel::storage::SectorSizeInformation>),
     /// MDL chain acquisition and observed byte count.
@@ -311,6 +315,7 @@ impl PassiveWork {
             Self::OpenExternalJournal { .. }
             | Self::Identity(_)
             | Self::Policy(_)
+            | Self::QuotaControl(_)
             | Self::Uninitialize { .. }
             | Self::CleanupOplock { .. } => Ok(()),
             Self::SectorSize { .. }
@@ -436,6 +441,7 @@ impl PassiveWork {
             }
             Self::Identity(work) => PassiveWorkCompletion::Identity((*work).execute()),
             Self::Policy(work) => PassiveWorkCompletion::Policy((*work).execute()),
+            Self::QuotaControl(work) => PassiveWorkCompletion::QuotaControl((*work).execute()),
             Self::SectorSize {
                 query,
                 logical,
@@ -571,6 +577,7 @@ impl PassiveWork {
             }
             Self::Identity(work) => PassiveWorkCompletion::Identity((*work).failed(error)),
             Self::Policy(work) => PassiveWorkCompletion::Policy((*work).failed(error)),
+            Self::QuotaControl(_) => PassiveWorkCompletion::QuotaControl(Err(error)),
             Self::SectorSize { .. } => PassiveWorkCompletion::SectorSize(Err(error)),
             Self::Mdl { owned, .. } => PassiveWorkCompletion::Mdl {
                 owned,
