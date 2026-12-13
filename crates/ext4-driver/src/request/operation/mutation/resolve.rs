@@ -159,12 +159,17 @@ impl MutationRequestOperation {
                     PendingDriverPublication::new(PendingDriverEffect::Normal(completion)),
                 ))
             }
-            PreparedMutationRequest::Create { mapping, creator } => {
+            PreparedMutationRequest::Create {
+                mapping,
+                creator,
+                quota_admission,
+            } => {
                 match crate::request::create::execute(
                     owned.request(),
                     operations,
                     mutation,
                     crate::request::create::CreateContinuation {
+                        quota_admission: *quota_admission,
                         pending_existing: state.pending_existing_create,
                         prepared_write_open: state.write_open,
                         namespace_oplocks: state.namespace_oplocks,

@@ -1237,6 +1237,22 @@ mod tests {
             Err(Error::DiskQuotaExceeded)
         );
         assert_eq!(quota.record(&page, 7)?, tracked);
+
+        // No hard limit can mask the exact transition at the retained soft deadline.
+        let soft_only = QuotaSpaceLimits {
+            soft: defaults.soft,
+            hard: None,
+        };
+        let mut soft_page = [0; QUOTA_PAGE_BYTES];
+        quota.insert_record(&mut soft_page, 8, charge(QuotaMode::Track, soft_only), 100)?;
+        let enforce = charge(QuotaMode::Enforce, QuotaSpaceLimits::default());
+        quota.edit_record(&mut soft_page, 8, enforce, 159)?;
+        let before_expiry = soft_page;
+        assert_eq!(
+            quota.edit_record(&mut soft_page, 8, enforce, 160),
+            Err(Error::DiskQuotaExceeded)
+        );
+        assert_eq!(soft_page, before_expiry);
         Ok(())
     }
 }

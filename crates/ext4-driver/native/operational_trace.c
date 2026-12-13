@@ -18,13 +18,23 @@ NTSTATUS NTAPI ext4win_quota_register(VOID)
 }
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
-static VOID write_quota(
-    _In_ PCEVENT_DESCRIPTOR descriptor,
+VOID NTAPI ext4win_quota_write(
     _In_reads_(36) const WCHAR *uuid,
-    _In_ ULONG uid)
+    _In_ ULONG uid,
+    _In_ USHORT event_id)
 {
+    PCEVENT_DESCRIPTOR descriptor;
     EVENT_DATA_DESCRIPTOR data[2];
     WCHAR text[37] = {0};
+    if (event_id == QuotaThreshold.Id) {
+        descriptor = &QuotaThreshold;
+    } else if (event_id == QuotaLimit.Id) {
+        descriptor = &QuotaLimit;
+    } else if (event_id == QuotaDenied.Id) {
+        descriptor = &QuotaDenied;
+    } else {
+        return;
+    }
     if (!EtwEventEnabled(quota_registration, descriptor)) {
         return;
     }
@@ -32,24 +42,6 @@ static VOID write_quota(
     EventDataDescCreate(&data[0], text, sizeof(text));
     EventDataDescCreate(&data[1], &uid, sizeof(uid));
     (VOID)EtwWrite(quota_registration, descriptor, NULL, RTL_NUMBER_OF(data), data);
-}
-
-_IRQL_requires_max_(PASSIVE_LEVEL)
-VOID NTAPI ext4win_quota_threshold(_In_reads_(36) const WCHAR *uuid, _In_ ULONG uid)
-{
-    write_quota(&QuotaThreshold, uuid, uid);
-}
-
-_IRQL_requires_max_(PASSIVE_LEVEL)
-VOID NTAPI ext4win_quota_limit(_In_reads_(36) const WCHAR *uuid, _In_ ULONG uid)
-{
-    write_quota(&QuotaLimit, uuid, uid);
-}
-
-_IRQL_requires_max_(PASSIVE_LEVEL)
-VOID NTAPI ext4win_quota_denied(_In_reads_(36) const WCHAR *uuid, _In_ ULONG uid)
-{
-    write_quota(&QuotaDenied, uuid, uid);
 }
 
 _IRQL_requires_max_(PASSIVE_LEVEL)

@@ -202,6 +202,16 @@ impl OperationalOutcome {
     }
 }
 
+/// Application event IDs from quota.man; pass data, not a callback, to the native writer.
+const fn quota_payload(event: ext4_core::UserQuotaEvent) -> (u16, u32) {
+    use ext4_core::UserQuotaEvent;
+    match event {
+        UserQuotaEvent::Threshold(uid) => (1, uid.as_u32()),
+        UserQuotaEvent::Limit(uid) => (2, uid.as_u32()),
+        UserQuotaEvent::Denied(uid) => (3, uid.as_u32()),
+    }
+}
+
 /// Copyable, write-only capability attenuated from the unique provider registration owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
@@ -227,16 +237,11 @@ impl OperationalTrace {
     ) {
         #[cfg(not(test))]
         {
-            use ext4_core::UserQuotaEvent;
             let text = crate::kernel::configuration_registry::key_text(uuid);
-            let (write, uid): (unsafe extern "system" fn(*const u16, u32), _) = match event {
-                UserQuotaEvent::Threshold(uid) => (ext4win_quota_threshold, uid),
-                UserQuotaEvent::Limit(uid) => (ext4win_quota_limit, uid),
-                UserQuotaEvent::Denied(uid) => (ext4win_quota_denied, uid),
-            };
-            // SAFETY: The mounted actor retains registration through this call. Each
-            // native routine copies exactly the 36 initialized UTF-16 code units.
-            unsafe { write(text.as_ptr(), uid.as_u32()) }
+            let (event_id, uid) = quota_payload(event);
+            // SAFETY: The mounted actor retains registration through this call. The
+            // native writer copies exactly the 36 initialized UTF-16 code units.
+            unsafe { ext4win_quota_write(text.as_ptr(), uid, event_id) }
         }
         #[cfg(test)]
         let _notification = (uuid, event);
@@ -532,9 +537,7 @@ fn unregister(handle: NonZeroU64) {
 )]
 unsafe extern "system" {
     fn ext4win_quota_register() -> NTSTATUS;
-    fn ext4win_quota_threshold(uuid: *const u16, uid: u32);
-    fn ext4win_quota_limit(uuid: *const u16, uid: u32);
-    fn ext4win_quota_denied(uuid: *const u16, uid: u32);
+    fn ext4win_quota_write(uuid: *const u16, uid: u32, event_id: u16);
     fn ext4win_trace_register(registration_handle_out: *mut u64) -> NTSTATUS;
     fn ext4win_trace_unregister(registration_handle: u64) -> NTSTATUS;
     fn ext4win_trace_write(registration_handle: u64, event_id: u16, status: NTSTATUS, outcome: u32);
@@ -559,6 +562,15 @@ unsafe extern "system" {
 )]
 mod tests {
     use super::{OperationalOutcome, OperationalPath, OperationalTrace};
+
+    #[test]
+    fn quota_events_preserve_manifest_ids_and_uid() {
+        use ext4_core::UserQuotaEvent::{Denied, Limit, Threshold};
+        let uid = ext4_core::Ext4Uid::from_u32(42);
+        assert_eq!(super::quota_payload(Threshold(uid)), (1, 42));
+        assert_eq!(super::quota_payload(Limit(uid)), (2, 42));
+        assert_eq!(super::quota_payload(Denied(uid)), (3, 42));
+    }
 
     #[test]
     fn event_schema_has_unique_nonzero_domains() {

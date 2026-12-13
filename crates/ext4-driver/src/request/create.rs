@@ -36,6 +36,7 @@ pub(crate) use child::{PendingCreatePublication, PreparedCreatePublication};
 pub(crate) use existing::{
     CheckedCreateOplock, CreateOplockPlan, PendingExistingCreateOpen, publish_existing_mutation,
 };
+pub(crate) use target::CreateQuotaAdmission;
 use target::{CreateTarget, CreateTargetLookup, LookupOptions};
 
 /// Executes a decoded create/open IRP.
@@ -50,6 +51,7 @@ pub(crate) fn execute<'a>(
     creation: crate::identity::CreationContext<'a>,
 ) -> DriverResult<CreateResolution> {
     let CreateContinuation {
+        quota_admission,
         pending_existing,
         prepared_write_open,
         namespace_oplocks,
@@ -58,6 +60,7 @@ pub(crate) fn execute<'a>(
     let identity = creation.mapping;
     let creator = creation.creator;
     if pending_existing.is_some() {
+        quota_admission.check(None)?;
         return existing::resume_existing_open(
             request,
             operations,
@@ -69,8 +72,10 @@ pub(crate) fn execute<'a>(
         );
     }
     let mounted_volume = operations.file_object_owner();
+    let decoded = PreparedCreateRequest::decode(request, mounted_volume, identity, creator)?;
+    quota_admission.check(Some(&decoded.target))?;
     open_or_create(
-        PreparedCreateRequest::decode(request, mounted_volume, identity, creator)?,
+        decoded,
         mounted_volume,
         operations,
         mutation,
@@ -82,6 +87,8 @@ pub(crate) fn execute<'a>(
 
 /// Operation-owned create state lent only for one restart-local resolution pass.
 pub(crate) struct CreateContinuation<'state> {
+    /// Restricts recovery to direct volume opens on every resolution pass.
+    pub(crate) quota_admission: CreateQuotaAdmission,
     /// Share-admitted existing open retained across native size and image gates.
     pub(crate) pending_existing: &'state mut Option<PendingExistingCreateOpen>,
     /// Exact successful image-section preflight, when required.

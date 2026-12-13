@@ -248,7 +248,9 @@ The service stores mode, notification flags and default byte limits in
 `Parameters\UserQuotas\<UUID>\Table`. Mounts share the durable settings for that UUID.
 A mutation retains its admission snapshot through retries. New settings take effect
 after registry flush. If a failed save cannot be reconciled by reading and flushing
-the value, further admissions return busy until an explicit replacement succeeds.
+the value, new quota-dependent mutations return busy until an explicit replacement
+succeeds. Direct volume opens remain available for this recovery; namespace opens
+remain blocked and the normal access and privilege checks still apply.
 Only a new user record created by charging inherits defaults.
 
 The Application log uses the separate `ext4win-Quota` provider. Register its manifest

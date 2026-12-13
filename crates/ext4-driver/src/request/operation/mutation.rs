@@ -1,6 +1,7 @@
 //! Journaled top-level mutations driven by reactor events through durable publication.
 
 use super::*;
+use crate::request::create::CreateQuotaAdmission;
 
 mod commit;
 mod notification;
@@ -69,6 +70,8 @@ enum PreparedMutationRequest {
         mapping: crate::identity::IdentitySnapshot,
         /// Explicit creator mapping may be absent for an existing-object open.
         creator: crate::identity::CreationIdentity,
+        /// A missing durable policy may admit only the direct volume recovery path.
+        quota_admission: CreateQuotaAdmission,
     },
     /// Owner/mode mutation pins the same mapping for every replay and reverse conversion.
     Security(crate::identity::IdentitySnapshot),
@@ -178,7 +181,11 @@ impl PreparedMutationRequest {
                         Err(error) => Err(error),
                     }
                 })?;
-                Ok(Self::Create { mapping, creator })
+                Ok(Self::Create {
+                    mapping,
+                    creator,
+                    quota_admission: CreateQuotaAdmission::Normal,
+                })
             }
             MutationRequestKind::SetDirectoryCasefold => {
                 let (directory, state) =
@@ -943,7 +950,7 @@ impl MutationRequestOperation {
         kind: MutationRequestKind,
         access: &mut MountedVolumeAccess<'_>,
     ) -> Result<Box<Self>, AdmitOperationError> {
-        let request = match PreparedMutationRequest::prepare(kind, &mut owned, access) {
+        let mut request = match PreparedMutationRequest::prepare(kind, &mut owned, access) {
             Ok(request) => request,
             Err(error) => return Err(AdmitOperationError::new(error, owned)),
         };
@@ -976,9 +983,20 @@ impl MutationRequestOperation {
             Ok(crypto) => crypto,
             Err(error) => return Err(AdmitOperationError::new(error, owned)),
         };
-        let quota_control = match access.quota_control() {
-            Ok(control) => control,
-            Err(error) => return Err(AdmitOperationError::new(error, owned)),
+        let quota_control = match (&mut request, access.quota_control()) {
+            (_, Ok(control)) => control,
+            (
+                PreparedMutationRequest::Create {
+                    quota_admission, ..
+                },
+                Err(DriverError::DeviceBusy),
+            ) => {
+                // The canonical target decoder runs during resolution. Constrain every retry
+                // before proceeding without a snapshot; namespace opens remain fail-closed.
+                *quota_admission = CreateQuotaAdmission::DirectVolumeOnly;
+                None
+            }
+            (_, Err(error)) => return Err(AdmitOperationError::new(error, owned)),
         };
         let (ticket, activity) = match access.admit_mutation() {
             Ok(admission) => admission,

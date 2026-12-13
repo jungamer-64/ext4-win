@@ -33,6 +33,27 @@ pub(super) enum CreateTarget {
     Namespace(NamespaceTarget),
 }
 
+/// Scope retained across retries when the durable user quota policy is uncertain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CreateQuotaAdmission {
+    /// Normal quota snapshot or a volume without a user ledger.
+    Normal,
+    /// Only the noncharging volume handle path can recover the policy.
+    DirectVolumeOnly,
+}
+
+impl CreateQuotaAdmission {
+    /// A resumed existing open has no fresh target and is always a namespace operation.
+    /// # Errors
+    /// Returns busy unless the decoded target proves that recovery cannot charge quota.
+    pub(super) fn check(self, target: Option<&CreateTarget>) -> DriverResult<()> {
+        match (self, target) {
+            (Self::Normal, _) | (Self::DirectVolumeOnly, Some(CreateTarget::Volume)) => Ok(()),
+            (Self::DirectVolumeOnly, _) => Err(DriverError::DeviceBusy),
+        }
+    }
+}
+
 /// Namespace request with its name and anchor decoded from FILE_OBJECT.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct NamespaceTarget(NamespaceName);
@@ -951,6 +972,20 @@ mod tests {
             validate_file_reference_create(CreateDisposition::OpenIf),
             Err(DriverError::InvalidParameter)
         );
+    }
+
+    #[test]
+    fn uncertain_quota_allows_only_direct_volume_recovery() -> DriverResult<()> {
+        let root = CreateTarget::Namespace(NamespaceTarget(NamespaceName::Path {
+            name: CreatePathName::decode(&[UTF16_BACKSLASH])?,
+            anchor: CreatePathAnchor::VolumeRoot,
+        }));
+        let recovery = CreateQuotaAdmission::DirectVolumeOnly;
+        recovery.check(Some(&CreateTarget::Volume))?;
+        assert_eq!(recovery.check(Some(&root)), Err(DriverError::DeviceBusy));
+        assert_eq!(recovery.check(None), Err(DriverError::DeviceBusy));
+        CreateQuotaAdmission::Normal.check(Some(&root))?;
+        CreateQuotaAdmission::Normal.check(None)
     }
 
     #[test]

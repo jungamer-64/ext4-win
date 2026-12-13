@@ -167,7 +167,8 @@ pub fn uuid_text(uuid: FilesystemUuid) -> [u8; 36] {
         .filter(|(index, _)| ![8, 13, 18, 23].contains(index))
         .zip(source)
     {
-        *target = digits[usize::from(nibble)];
+        // Preserve the four-bit proof at the lookup even after iterator lowering.
+        *target = digits[usize::from(nibble & 0x0f)];
     }
     output
 }
