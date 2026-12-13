@@ -47,6 +47,43 @@ pub(crate) struct QuotaControl {
     log_flags: u32,
 }
 
+/// Only crossings in the pass that reaches durable publication are visible.
+/// A terminal denial excludes every earlier provisional charge in the batch.
+#[derive(Default, Debug)]
+pub(crate) struct Notifications {
+    /// Collected only for enabled thresholds. Logging cannot veto an otherwise valid mutation.
+    pub(crate) crossings: DriverVec<ext4_core::UserQuotaEvent>,
+    /// Only one user can terminate the pass.
+    pub(crate) denial: Option<ext4_core::Ext4Uid>,
+}
+
+impl QuotaControl {
+    /// A disabled notification policy requires no observation or allocation.
+    pub(crate) const fn logging(self) -> bool {
+        self.log_flags != 0
+    }
+
+    /// Collect best-effort messages without making ETW resources an allocation prerequisite.
+    pub(crate) fn observe(self, pending: &mut Notifications, event: ext4_core::UserQuotaEvent) {
+        use ext4_core::UserQuotaEvent;
+        let enabled = match event {
+            UserQuotaEvent::Threshold(_) => wdk_sys::FILE_VC_LOG_QUOTA_THRESHOLD,
+            UserQuotaEvent::Limit(_) | UserQuotaEvent::Denied(_) => {
+                wdk_sys::FILE_VC_LOG_QUOTA_LIMIT
+            }
+        };
+        if self.log_flags & enabled == 0 {
+            return;
+        }
+        if let UserQuotaEvent::Denied(uid) = event {
+            pending.denial = Some(uid);
+        } else {
+            // Pool pressure may drop diagnostics, just as a full ETW buffer can.
+            let _delivery = pending.crossings.try_push(event);
+        }
+    }
+}
+
 /// Stored as signed byte limits followed by the validated native flags, without ABI padding.
 const RECORD_BYTES: usize = 20;
 
@@ -223,6 +260,15 @@ impl Catalog {
 }
 
 impl Binding {
+    /// Associates the user-ledger event with the registry identity of this mounted volume.
+    pub(crate) fn report(
+        &self,
+        trace: crate::kernel::operational_trace::OperationalTrace,
+        event: ext4_core::UserQuotaEvent,
+    ) {
+        trace.record_quota(self.uuid, event);
+    }
+
     /// # Errors
     /// An uncertain registry effect cannot establish new quota admission.
     pub(crate) fn snapshot(&self) -> DriverResult<QuotaControl> {
@@ -320,6 +366,30 @@ impl Drop for Save {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// # Panics
+    /// Fails if either logging bit selects the other category or a denial enters the commit list.
+    #[test]
+    fn native_flags_select_committed_crossings_and_terminal_denials() {
+        use ext4_core::UserQuotaEvent::{Denied, Limit, Threshold};
+        let uid = ext4_core::Ext4Uid::from_u32(42);
+        for (flag, expected, refused) in [
+            (wdk_sys::FILE_VC_LOG_QUOTA_THRESHOLD, Threshold(uid), None),
+            (wdk_sys::FILE_VC_LOG_QUOTA_LIMIT, Limit(uid), Some(uid)),
+        ] {
+            let control = QuotaControl {
+                log_flags: flag,
+                ..QuotaControl::default()
+            };
+            let mut pending = Notifications::default();
+            for event in [Threshold(uid), Limit(uid), Denied(uid)] {
+                control.observe(&mut pending, event);
+            }
+            assert_eq!(pending.crossings.as_slice(), &[expected]);
+            assert_eq!(pending.denial, refused);
+        }
+        assert!(!QuotaControl::default().logging());
+    }
 
     /// # Errors
     /// Returns record encoding or kernel allocation failures.

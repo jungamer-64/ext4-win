@@ -751,6 +751,8 @@ pub(super) struct MutationRequestOperation {
     _activity: MutationActivityLease,
     /// User admission is fixed for this logical request, including stale-plan retries.
     quota_control: Option<crate::quota_control::QuotaControl>,
+    /// Replaced on each successful resolution, consumed only by durable publication.
+    quota_crossings: crate::memory::DriverVec<ext4_core::UserQuotaEvent>,
     /// Timestamp fixed for the logical mutation across every replay pass.
     now: ext4_core::Ext4Timestamp,
     /// Captured request semantics plus any paging stream lease.
@@ -1022,6 +1024,7 @@ impl MutationRequestOperation {
                     ticket,
                     _activity: activity,
                     quota_control,
+                    quota_crossings: crate::memory::DriverVec::new(),
                     now,
                     request,
                     crypto,

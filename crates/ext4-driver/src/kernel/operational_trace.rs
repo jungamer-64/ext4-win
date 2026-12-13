@@ -211,6 +211,37 @@ pub(crate) struct OperationalTrace {
 }
 
 impl OperationalTrace {
+    /// The Application provider shares registration lifetime with operational tracing.
+    /// Logging is best effort and never changes a completed allocation or denial.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "synchronous manifest event writes borrow the UUID for one call"
+        )
+    )]
+    pub(crate) fn record_quota(
+        self,
+        uuid: ext4_core::FilesystemUuid,
+        event: ext4_core::UserQuotaEvent,
+    ) {
+        #[cfg(not(test))]
+        {
+            use ext4_core::UserQuotaEvent;
+            let text = crate::kernel::configuration_registry::key_text(uuid);
+            let (write, uid): (unsafe extern "system" fn(*const u16, u32), _) = match event {
+                UserQuotaEvent::Threshold(uid) => (ext4win_quota_threshold, uid),
+                UserQuotaEvent::Limit(uid) => (ext4win_quota_limit, uid),
+                UserQuotaEvent::Denied(uid) => (ext4win_quota_denied, uid),
+            };
+            // SAFETY: The mounted actor retains registration through this call. Each
+            // native routine copies exactly the 36 initialized UTF-16 code units.
+            unsafe { write(text.as_ptr(), uid.as_u32()) }
+        }
+        #[cfg(test)]
+        let _notification = (uuid, event);
+    }
+
     /// Samples one native VPB count without file identities or kernel addresses.
     #[cfg(not(test))]
     #[expect(
@@ -405,9 +436,15 @@ impl OperationalTraceRegistration {
                 return Err(status);
             }
             let handle = NonZeroU64::new(handle).ok_or(wdk_sys::STATUS_INTERNAL_ERROR)?;
-            Ok(Self {
+            let registration = Self {
                 handle: Some(handle),
-            })
+            };
+            // SAFETY: DriverEntry owns both providers. Drop unwinds both on any later error.
+            let quota = unsafe { ext4win_quota_register() };
+            if quota < STATUS_SUCCESS {
+                return Err(quota);
+            }
+            Ok(registration)
         }
         #[cfg(test)]
         {
@@ -494,6 +531,10 @@ fn unregister(handle: NonZeroU64) {
     reason = "these declarations expose the native ETW registration and scalar event boundary"
 )]
 unsafe extern "system" {
+    fn ext4win_quota_register() -> NTSTATUS;
+    fn ext4win_quota_threshold(uuid: *const u16, uid: u32);
+    fn ext4win_quota_limit(uuid: *const u16, uid: u32);
+    fn ext4win_quota_denied(uuid: *const u16, uid: u32);
     fn ext4win_trace_register(registration_handle_out: *mut u64) -> NTSTATUS;
     fn ext4win_trace_unregister(registration_handle: u64) -> NTSTATUS;
     fn ext4win_trace_write(registration_handle: u64, event_id: u16, status: NTSTATUS, outcome: u32);

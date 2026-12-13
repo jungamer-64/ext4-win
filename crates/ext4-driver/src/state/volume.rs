@@ -677,6 +677,13 @@ impl MountedVolumeAccess<'_> {
     pub(crate) fn name_tunnel(&self) -> &crate::kernel::name_tunnel::NameTunnel {
         &self.volume.name_tunnel
     }
+    /// Writes through the provider retained by this actor for the mounted ledger.
+    pub(crate) fn report_user_quota(&self, event: ext4_core::UserQuotaEvent) {
+        if let Some(binding) = &self.runtime.quotas {
+            binding.get().report(self.operational_trace(), event);
+        }
+    }
+
     /// # Errors
     /// Returns busy while the durable quota settings are uncertain.
     pub(crate) fn quota_control(&self) -> DriverResult<Option<crate::quota_control::QuotaControl>> {

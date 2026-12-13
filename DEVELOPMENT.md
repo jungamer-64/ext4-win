@@ -251,8 +251,20 @@ after registry flush. If a failed save cannot be reconciled by reading and flush
 the value, further admissions return busy until an explicit replacement succeeds.
 Only a new user record created by charging inherits defaults.
 
-Allocation and ownership
-charges commit with the inode and allocation metadata, including growth of a
+The Application log uses the separate `ext4win-Quota` provider. Register its manifest
+from an elevated shell using the installed driver's absolute path for both resources.
+
+```powershell
+wevtutil im crates\ext4-driver\quota.man /rf:"$DriverPath" /mf:"$DriverPath"
+```
+
+Before removing that image, unregister with `wevtutil um crates\ext4-driver\quota.man`.
+The threshold flag reports a newly exceeded soft limit. The limit flag reports a
+newly exceeded hard limit or a rejected user charge. Events identify the filesystem
+UUID and UID. Only committed charges produce crossing events. Delivery is best
+effort and cannot change the outcome of I/O.
+
+Allocation and ownership charges commit with the inode and allocation metadata, including growth of a
 quota file. Cached writes and writable mappings require proof of initialized
 coverage through EOF in the inode-resident extent root. A file capability prevents
 cached admission because retiring it can allocate attribute storage. Paging-file

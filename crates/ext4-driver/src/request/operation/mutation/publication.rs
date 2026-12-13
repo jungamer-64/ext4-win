@@ -265,6 +265,9 @@ impl PreparedPublication for MutationRequestOperation {
                         ));
                     }
                 };
+                for crossing in core::mem::take(&mut self.quota_crossings) {
+                    access.report_user_quota(crossing);
+                }
                 let (pending, stream_projection) = publication.into_parts();
                 let PreparedDriverPublication {
                     effect,

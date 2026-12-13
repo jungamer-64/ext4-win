@@ -663,7 +663,15 @@ impl MutationRequestOperation {
             return self.restart_resolution(owned, size_changes, deletion, operations);
         }
         let mut publication = None;
+        let mut notifications = crate::quota_control::Notifications::default();
         let resolved = {
+            let mut observer =
+                self.quota_control
+                    .filter(|control| control.logging())
+                    .map(|control| {
+                        let pending = &mut notifications;
+                        move |event| control.observe(pending, event)
+                    });
             let request = &self.request;
             let context = match operations.mutation_context(cache.access(epoch.epoch())) {
                 Ok(context) => context,
@@ -679,6 +687,9 @@ impl MutationRequestOperation {
             };
             if let Some(control) = self.quota_control {
                 pass = pass.with_user_quota_policy(control.policy);
+                if let Some(observe) = observer.as_mut() {
+                    pass.observe_user_quota(observe);
+                }
             }
             match Self::execute_resolve(
                 request,
@@ -975,6 +986,7 @@ impl MutationRequestOperation {
                 })
             }
             MutationResolveTransition::Complete(Ok(resolved)) => {
+                self.quota_crossings = notifications.crossings;
                 self.completion_durability = resolved.completion_durability();
                 let Some(publication) = publication else {
                     return MutationStep::Transition(
@@ -1006,6 +1018,11 @@ impl MutationRequestOperation {
                 })
             }
             MutationResolveTransition::Complete(Err(error)) => {
+                if error == Error::DiskQuotaExceeded
+                    && let Some(uid) = notifications.denial
+                {
+                    operations.report_user_quota(ext4_core::UserQuotaEvent::Denied(uid));
+                }
                 MutationStep::Transition(self.complete_error(owned, DriverError::from(error)))
             }
         }

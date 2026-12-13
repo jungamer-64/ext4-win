@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<instrumentationManifest xmlns="http://schemas.microsoft.com/win/2004/08/events"
+                         xmlns:win="http://manifests.microsoft.com/win/2004/08/windows/events">
+  <instrumentation>
+    <events>
+      <provider name="ext4win-Quota" guid="{DA2CFC90-4F64-48E2-8919-223AEDC94206}"
+                symbol="Ext4Quota" resourceFileName="ext4win.sys" messageFileName="ext4win.sys">
+        <channels>
+          <importChannel name="Application" chid="Application"/>
+        </channels>
+        <templates>
+          <template tid="Account">
+            <data name="Filesystem" inType="win:UnicodeString"/>
+            <data name="Uid" inType="win:UInt32"/>
+          </template>
+        </templates>
+        <events>
+          <event value="1" symbol="QuotaThreshold" level="win:Warning" channel="Application"
+                 template="Account" message="$(string.threshold)"/>
+          <event value="2" symbol="QuotaLimit" level="win:Warning" channel="Application"
+                 template="Account" message="$(string.limit)"/>
+          <event value="3" symbol="QuotaDenied" level="win:Warning" channel="Application"
+                 template="Account" message="$(string.denied)"/>
+        </events>
+      </provider>
+    </events>
+  </instrumentation>
+  <localization>
+    <resources culture="en-US">
+      <stringTable>
+        <string id="threshold" value="User %2 exceeded a soft quota limit on ext4 volume %1."/>
+        <string id="limit" value="User %2 exceeded a hard quota limit on ext4 volume %1."/>
+        <string id="denied" value="A quota limit prevented additional usage by user %2 on ext4 volume %1."/>
+      </stringTable>
+    </resources>
+  </localization>
+</instrumentationManifest>

@@ -123,6 +123,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             io::Error::new(io::ErrorKind::NotFound, "Cargo did not provide OUT_DIR")
         })?);
 
+    compile_quota_events(&wdk_include_paths, &out_directory)?;
+
     // clang-cl currently diagnoses /external:anglebrackets as an unused driver
     // argument, which becomes fatal under /WX. Mark WDK/SDK directories as Clang
     // system include paths instead. Repository-generated headers remain ordinary
@@ -168,6 +170,54 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     native.compile("ext4win_security_capture");
+    Ok(())
+}
+
+/// Build provider descriptors and matching message resources from the same manifest.
+/// # Errors
+/// Missing Windows Kit tools or rejected manifest inputs prevent driver publication.
+fn compile_quota_events(includes: &[PathBuf], out: &std::path::Path) -> io::Result<()> {
+    let version_dir = includes
+        .iter()
+        .find(|dir| dir.ends_with("km"))
+        .and_then(|dir| dir.parent())
+        .ok_or_else(|| io::Error::other("missing Windows Kit kernel include path"))?;
+    let root = version_dir
+        .parent()
+        .and_then(std::path::Path::parent)
+        .ok_or_else(|| io::Error::other("missing Windows Kit root"))?;
+    let version = version_dir
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing Windows Kit version"))?;
+    let host = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        _ => return Err(io::Error::other("unsupported Windows Kit host")),
+    };
+    let tools = root.join("bin").join(version).join(host);
+    let manifest = std::env::current_dir()?.join("quota.man");
+    println!("cargo:rerun-if-changed=quota.man");
+    for (name, args) in [
+        ("mc.exe", &["-km", "-h", ".", "-r", "."][..]),
+        ("rc.exe", &["/nologo", "/foquota.res", "quota.rc"][..]),
+    ] {
+        let path = tools.join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let mut cmd = std::process::Command::new(path);
+        cmd.current_dir(out).args(args);
+        if name == "mc.exe" {
+            cmd.arg(&manifest);
+        }
+        let status = cmd.status()?;
+        if !status.success() {
+            return Err(io::Error::other(format!("{name} failed with {status}")));
+        }
+    }
+    println!(
+        "cargo:rustc-link-arg-cdylib={}",
+        out.join("quota.res").display()
+    );
     Ok(())
 }
 
