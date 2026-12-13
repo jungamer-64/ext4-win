@@ -607,6 +607,39 @@ impl MutationResolveOperation {
 }
 
 impl MutationResolveReady {
+    /// Lends only a committed read pass for a native open on read-only media.
+    /// This shares lower-read suspension with the resolver, never its staging surface.
+    /// # Errors
+    /// Returns a stale context if the mount or exact epoch changed between attempts.
+    pub fn with_committed_open<T>(
+        &mut self,
+        context: super::CommittedOpenContext<'_>,
+        crypto: &mut dyn CryptographicOperation,
+        open: impl FnOnce(&mut EpochReadPass<'_, '_, '_>) -> T,
+    ) -> Result<T> {
+        let cache = context.cache;
+        let epoch = cache.epoch();
+        if self.mount != epoch.mount
+            || self
+                .epoch
+                .is_some_and(|sequence| sequence != epoch.sequence())
+        {
+            return Err(Error::StaleReadContext);
+        }
+        self.epoch = Some(epoch.sequence());
+        let device = OperationDevice::with_overlay(
+            &mut self.filesystem,
+            epoch,
+            Some(cache.into_block_access()),
+        );
+        let mut view = EpochReadView::committed(device, epoch);
+        Ok(open(&mut EpochReadPass {
+            quota_visibility: epoch.quota_visibility,
+            view: &mut view,
+            crypto,
+        }))
+    }
+
     /// Borrows an ephemeral synchronous resolve pass.
     ///
     /// The returned pass cannot enter a completion envelope. It must be consumed by

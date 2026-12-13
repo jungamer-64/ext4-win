@@ -21,7 +21,7 @@ use crate::{
 use super::attachment::{CreateHandlePolicy, PendingFileControlBlockClaim, PreparedNodeAttachment};
 use super::target::{ResolvedNode, ResolvedParentDirectory, TargetDirectoryLeaf};
 use super::{
-    AuthorizedOpen, CreateCompletionOwner, CreateResolution, DriverMutationPass,
+    AuthorizedOpen, CreateCompletionOwner, CreatePass, CreateResolution, DriverMutationPass,
     RequestedCreationMetadata,
 };
 
@@ -525,8 +525,8 @@ impl PendingExistingCreateOpen {
 fn select_existing_open_gate(
     pending: PendingExistingCreateOpen,
     pending_existing: &mut Option<PendingExistingCreateOpen>,
-    operations: &mut MountedVolumeAccess<'_>,
-    mutation: &mut DriverMutationPass<'_, '_, '_>,
+    operations: &MountedVolumeAccess<'_>,
+    mutation: &mut impl CreatePass,
 ) -> DriverResult<CreateResolution> {
     if let Some((fcb, open_count)) = pending.oplock_reservation_target() {
         *pending_existing = Some(pending);
@@ -545,10 +545,10 @@ fn select_existing_open_gate(
 ///
 /// Returns security, namespace, reparse, or exact-gate validation failures. A stale namespace or
 /// reparse projection returns the private retry status so operation ownership can restart cleanly.
-pub(super) fn resume_existing_open<'a>(
+pub(super) fn resume_existing_open<'a, P: CreatePass>(
     mut request: PendingIrpLease<'a>,
-    operations: &mut MountedVolumeAccess<'_>,
-    mutation: &mut DriverMutationPass<'_, '_, '_>,
+    operations: &MountedVolumeAccess<'_>,
+    mutation: &mut P,
     pending_existing: &mut Option<PendingExistingCreateOpen>,
     prepared_write_open: Option<&PreparedStreamWriteOpen>,
     identity: &'a ext4_security::IdentityMap,
@@ -563,6 +563,9 @@ pub(super) fn resume_existing_open<'a>(
         let stack = current.create()?;
         let parameters = stack.parameters();
         parameters.validate_supported_flags()?;
+        if P::READ_ONLY {
+            parameters.require_read_only_open()?;
+        }
         let file_object = UninitializedFileObject::decode(file_object)?;
         Ok::<_, DriverError>((
             active.device(),
@@ -619,13 +622,53 @@ pub(super) fn resume_existing_open<'a>(
 fn finish_existing_create(
     pending: &mut Option<PendingExistingCreateOpen>,
     gate: Option<&PreparedStreamWriteOpen>,
-    operations: &mut MountedVolumeAccess<'_>,
-    mutation: &mut DriverMutationPass<'_, '_, '_>,
+    operations: &MountedVolumeAccess<'_>,
+    mutation: &mut impl CreatePass,
 ) -> DriverResult<CreateResolution> {
     let open = pending
         .as_mut()
         .ok_or(DriverError::InternalInvariantViolation)?;
     open.validate_gate(gate)?;
+    if matches!(open.intent, ExistingCreateIntent::Open(_))
+        && open.paging_target.is_none()
+        && open.paging.is_none()
+    {
+        return Ok(CreateResolution::Attach(super::PreparedOpen::Existing));
+    }
+    mutation.with_staging(|pass| stage_existing_create(open, operations, pass))
+}
+
+/// Publishes the prepared, non-staging claim when its read borrow ends in this same turn.
+/// # Errors
+/// Returns an invariant error if the retained claim is absent or requires a commit.
+pub(super) fn publish_existing_open(
+    pending: &mut Option<PendingExistingCreateOpen>,
+    gate: Option<&PreparedStreamWriteOpen>,
+    operations: &mut MountedVolumeAccess<'_>,
+) -> DriverResult<CreateCompletion> {
+    let open = pending
+        .as_ref()
+        .ok_or(DriverError::InternalInvariantViolation)?;
+    if !matches!(open.intent, ExistingCreateIntent::Open(_))
+        || open.paging_target.is_some()
+        || open.paging.is_some()
+    {
+        return Err(DriverError::InternalInvariantViolation);
+    }
+    let open = pending
+        .take()
+        .ok_or(DriverError::InternalInvariantViolation)?;
+    Ok(open.complete(gate, operations))
+}
+
+/// Only a writable resolve pass can prepare a reset or paging allocation.
+/// # Errors
+/// Returns invalid setup, allocation or staging failures before publishing a handle.
+fn stage_existing_create(
+    open: &mut PendingExistingCreateOpen,
+    operations: &MountedVolumeAccess<'_>,
+    mutation: &mut DriverMutationPass<'_, '_, '_>,
+) -> DriverResult<CreateResolution> {
     if open.paging_target.is_some() && open.paging.is_none() {
         let (current, logical_size) = if matches!(open.intent, ExistingCreateIntent::Reset { .. }) {
             (
@@ -707,10 +750,7 @@ fn finish_existing_create(
         mutation.set_times(node, times)?;
         return Ok(CreateResolution::ExistingMutation);
     }
-    let open = pending
-        .take()
-        .ok_or(DriverError::InternalInvariantViolation)?;
-    Ok(CreateResolution::Complete(open.complete(gate, operations)))
+    Err(DriverError::InternalInvariantViolation)
 }
 
 /// Publishes the operation-owned existing claim after its reset commit is durable.
@@ -741,8 +781,8 @@ pub(super) fn open_existing_node(
     owner: CreateCompletionOwner<'_>,
     create_ea: CreateEa,
     target: ResolvedNode,
-    operations: &mut MountedVolumeAccess<'_>,
-    mutation: &mut DriverMutationPass<'_, '_, '_>,
+    operations: &MountedVolumeAccess<'_>,
+    mutation: &mut impl CreatePass,
     pending_existing: &mut Option<PendingExistingCreateOpen>,
     checked_oplock: Option<&CheckedCreateOplock>,
 ) -> DriverResult<CreateResolution> {
@@ -805,10 +845,8 @@ pub(super) fn open_existing_node(
         let current = if matches!(pending.intent, ExistingCreateIntent::Reset { .. }) {
             ext4_core::FileSize::from_bytes(0)
         } else {
-            pending
-                .attachment
-                .claim()
-                .contiguous_storage(file, mutation)?
+            mutation
+                .with_staging(|pass| pending.attachment.claim().contiguous_storage(file, pass))?
                 .initialized_length()
         };
         let target = if matches!(pending.intent, ExistingCreateIntent::Reset { .. }) {
@@ -937,7 +975,7 @@ pub(super) fn open_target_directory(
     owner: CreateCompletionOwner<'_>,
     create_ea: CreateEa,
     target: ResolvedParentDirectory,
-    operations: &mut MountedVolumeAccess<'_>,
+    operations: &MountedVolumeAccess<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
     pending_existing: &mut Option<PendingExistingCreateOpen>,
     checked_oplock: Option<&CheckedCreateOplock>,

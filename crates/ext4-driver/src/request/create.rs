@@ -39,14 +39,50 @@ pub(crate) use existing::{
 pub(crate) use target::CreateQuotaAdmission;
 use target::{CreateTarget, CreateTargetLookup, LookupOptions};
 
+/// Existing opens share one native protocol, but a committed pass has no staging capability.
+pub(crate) trait CreatePass: CommittedReadPass {
+    /// Whether the request and its final native grant must both be non-modifying.
+    const READ_ONLY: bool;
+
+    /// Executes an effect only when the caller owns a writable resolve pass.
+    /// # Errors
+    /// Returns write protection or the requested staging failure.
+    fn with_staging<T>(
+        &mut self,
+        stage: impl FnOnce(&mut DriverMutationPass<'_, '_, '_>) -> DriverResult<T>,
+    ) -> DriverResult<T>;
+}
+
+impl CreatePass for DriverMutationPass<'_, '_, '_> {
+    const READ_ONLY: bool = false;
+
+    fn with_staging<T>(
+        &mut self,
+        stage: impl FnOnce(&mut DriverMutationPass<'_, '_, '_>) -> DriverResult<T>,
+    ) -> DriverResult<T> {
+        stage(self)
+    }
+}
+
+impl CreatePass for ext4_core::EpochReadPass<'_, '_, '_> {
+    const READ_ONLY: bool = true;
+
+    fn with_staging<T>(
+        &mut self,
+        _stage: impl FnOnce(&mut DriverMutationPass<'_, '_, '_>) -> DriverResult<T>,
+    ) -> DriverResult<T> {
+        Err(ext4_core::Error::ReadOnlyFilesystem.into())
+    }
+}
+
 /// Executes a decoded create/open IRP.
 /// # Errors
 ///
 /// Returns an error when create stack decoding or ext4 open/create handling rejects the request.
-pub(crate) fn execute<'a>(
+pub(crate) fn execute<'a, P: CreatePass>(
     request: PendingIrpLease<'a>,
-    operations: &mut MountedVolumeAccess<'_>,
-    mutation: &mut DriverMutationPass<'_, '_, '_>,
+    operations: &MountedVolumeAccess<'_>,
+    mutation: &mut P,
     continuation: CreateContinuation<'_>,
     creation: crate::identity::CreationContext<'a>,
 ) -> DriverResult<CreateResolution> {
@@ -74,9 +110,11 @@ pub(crate) fn execute<'a>(
     let mounted_volume = operations.file_object_owner();
     let decoded = PreparedCreateRequest::decode(request, mounted_volume, identity, creator)?;
     quota_admission.check(Some(&decoded.target))?;
+    if P::READ_ONLY {
+        decoded.owner.parameters().require_read_only_open()?;
+    }
     open_or_create(
         decoded,
-        mounted_volume,
         operations,
         mutation,
         pending_existing,
@@ -102,6 +140,8 @@ pub(crate) struct CreateContinuation<'state> {
 /// Driver-visible result of one restartable create resolve pass.
 #[derive(Debug)]
 pub(crate) enum CreateResolution {
+    /// No more reads are needed; publish in this same actor turn after the read borrow ends.
+    Attach(PreparedOpen),
     /// No filesystem mutation was staged and the create may complete immediately.
     Complete(CreateCompletion),
     /// A resident regular-file write-open must flush its executable image outside the actor.
@@ -345,10 +385,10 @@ impl<'a> CreateCompletionOwner<'a> {
     /// # Errors
     ///
     /// Returns metadata/descriptor errors or native denial without producing attachment authority.
-    fn authorize_existing(
+    fn authorize_existing<P: CreatePass>(
         mut self,
         node: NodeId,
-        read: &mut impl CommittedReadPass,
+        read: &mut P,
     ) -> DriverResult<AuthorizedOpen<'a>> {
         crate::request::ea::authorize_open(read, node, self.parameters.no_ea_knowledge())?;
         let metadata = crate::metadata::load_node_metadata(read, node)?;
@@ -363,6 +403,9 @@ impl<'a> CreateCompletionOwner<'a> {
             state.authorize_operation(descriptor.as_native(), required)?;
             state.authorize_requested(descriptor.as_native(), requested)
         })?;
+        if P::READ_ONLY {
+            granted_access.require_read_only()?;
+        }
         if matches!(node, NodeId::File(_))
             && metadata.data_policy() == ext4_core::NodeDataPolicy::ReadOnly
             && granted_access.as_raw() & (wdk_sys::FILE_WRITE_DATA | wdk_sys::FILE_APPEND_DATA) != 0
@@ -436,11 +479,10 @@ impl AuthorizedOpen<'_> {
 /// Dispatches one freshly decoded create under the mounted volume's namespace admission.
 /// # Errors
 /// Returns the target resolution, authorization, or selected create operation's failure.
-fn open_or_create(
+fn open_or_create<P: CreatePass>(
     request: PreparedCreateRequest<'_>,
-    mounted_volume: NonNull<VolumeControlBlock>,
-    operations: &mut MountedVolumeAccess<'_>,
-    mutation: &mut DriverMutationPass<'_, '_, '_>,
+    operations: &MountedVolumeAccess<'_>,
+    mutation: &mut P,
     pending_existing: &mut Option<PendingExistingCreateOpen>,
     namespace_oplocks: Option<NamespaceOplockPlan>,
     checked_oplock: Option<&CheckedCreateOplock>,
@@ -461,9 +503,9 @@ fn open_or_create(
             operations.authorize_create()?;
             let owner =
                 owner.authorize_existing(NodeId::Directory(DirectoryNodeId::ROOT), mutation)?;
-            return open_volume(owner, create_ea, mounted_volume, operations)
-                .map(CreateCompletion::Handle)
-                .map(CreateResolution::Complete);
+            return prepare_volume_open(owner, create_ea)
+                .map(PreparedOpen::Volume)
+                .map(CreateResolution::Attach);
         }
         CreateTarget::Namespace(target) => target,
     };
@@ -499,6 +541,7 @@ fn open_or_create(
             parameters.disposition(),
             parameters.target_requirement(),
         )),
+        CreateTargetLookup::Missing { .. } if P::READ_ONLY => Err(DriverError::ObjectNameNotFound),
         CreateTargetLookup::Missing { parent, name } => {
             let creation =
                 child::AuthorizedChildCreation::authorize(owner, parent, name, mutation)?;
@@ -506,18 +549,21 @@ fn open_or_create(
             if namespace_oplocks != Some(oplocks) {
                 return Ok(CreateResolution::CheckNamespaceOplocks(oplocks));
             }
-            let publication = creation.stage(create_ea, operations, mutation)?;
+            let publication =
+                mutation.with_staging(|pass| creation.stage(create_ea, operations, pass))?;
             memory::boxed_try_with(move || Ok(publication)).map(CreateResolution::Mutation)
         }
-        CreateTargetLookup::ParentDirectory(target) => existing::open_target_directory(
-            owner,
-            create_ea,
-            target,
-            operations,
-            mutation,
-            pending_existing,
-            checked_oplock,
-        ),
+        CreateTargetLookup::ParentDirectory(target) => mutation.with_staging(|pass| {
+            existing::open_target_directory(
+                owner,
+                create_ea,
+                target,
+                operations,
+                pass,
+                pending_existing,
+                checked_oplock,
+            )
+        }),
         CreateTargetLookup::ReparseSymlink {
             point,
             unparsed_path,
@@ -544,17 +590,74 @@ fn create_symlink_reparse_completion(
     Ok(CreateCompletion::ReparseSymlink(buffer))
 }
 
-/// Opens the mounted volume itself and publishes a typed volume FILE_OBJECT.
+/// Non-suspending finalization after a read-only or writable existing-open pass.
+#[derive(Debug)]
+pub(crate) enum PreparedOpen {
+    /// The operation retains the share claim and any atomic oplock reservation.
+    Existing,
+    /// A direct volume requires a final, actor-exclusive share admission.
+    Volume(PreparedVolumeOpen),
+}
+
+/// A direct volume handle preallocated for the authorizing create's exact file object.
+#[derive(Debug)]
+pub(crate) struct PreparedVolumeOpen {
+    /// Identity retained under the same top-level IRP until synchronous publication.
+    file: crate::state::KernelFileObject,
+    /// Original grant, sharing and attachment choices.
+    policy: CreateHandlePolicy,
+    /// Prepared storage transferred to FILE_OBJECT after successful admission.
+    handle: Box<OpenedVolumeHandle>,
+}
+
+impl PreparedOpen {
+    /// Publishes without yielding between committed observation and native attachment.
+    /// # Errors
+    /// Rejects a changed file identity, invalid retained claim or final share conflict.
+    pub(crate) fn publish(
+        self,
+        mut request: PendingIrpLease<'_>,
+        operations: &mut MountedVolumeAccess<'_>,
+        pending: &mut Option<PendingExistingCreateOpen>,
+        gate: Option<&PreparedStreamWriteOpen>,
+    ) -> DriverResult<CreateCompletion> {
+        match self {
+            Self::Existing => existing::publish_existing_open(pending, gate, operations),
+            Self::Volume(prepared) => {
+                if pending.is_some() || gate.is_some() {
+                    return Err(DriverError::InternalInvariantViolation);
+                }
+                request.with_active(|active| {
+                    let current = active.current_stack()?;
+                    let file = UninitializedFileObject::decode(current.file_object()?)?;
+                    if file.kernel_file_object() != prepared.file {
+                        return Err(DriverError::InternalInvariantViolation);
+                    }
+                    operations.open_volume_handle(
+                        prepared.file,
+                        prepared.policy.granted_access(),
+                        prepared.policy.share_access(),
+                    )?;
+                    publish_volume_stream(
+                        file,
+                        operations.file_object_owner(),
+                        prepared.handle,
+                        prepared.policy.file_object_flags(),
+                    );
+                    Ok(CreateCompletion::Handle(CreateAction::Opened))
+                })
+            }
+        }
+    }
+}
+
+/// Allocates the direct handle only after authorization and option validation.
 /// # Errors
-///
-/// Returns an error when EAs are supplied, share-access validation fails, handle allocation fails,
-/// or the completion-owned FILE_OBJECT cannot be attached.
-fn open_volume(
+/// Returns invalid EA or file-object state, rejected deletion, or allocation failure.
+fn prepare_volume_open(
     mut request: AuthorizedOpen<'_>,
     create_ea: CreateEa,
-    volume: NonNull<VolumeControlBlock>,
-    operations: &mut MountedVolumeAccess<'_>,
-) -> DriverResult<CreateAction> {
+) -> DriverResult<PreparedVolumeOpen> {
     if !create_ea.is_empty() {
         return Err(DriverError::InvalidParameter);
     }
@@ -572,14 +675,10 @@ fn open_volume(
             policy.granted_access(),
         )))
     })?;
-    request.with_file_object(move |file_object| {
-        operations.open_volume_handle(
-            file_object.kernel_file_object(),
-            policy.granted_access(),
-            policy.share_access(),
-        )?;
-        publish_volume_stream(file_object, volume, handle, policy.file_object_flags());
-        Ok(())
-    })?;
-    Ok(CreateAction::Opened)
+    let file = request.with_file_object(|object| Ok(object.kernel_file_object()))?;
+    Ok(PreparedVolumeOpen {
+        file,
+        policy,
+        handle,
+    })
 }

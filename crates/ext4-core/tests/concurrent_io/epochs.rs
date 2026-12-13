@@ -3,6 +3,73 @@
 use super::*;
 
 #[test]
+fn committed_open_uses_only_reads_on_the_exact_read_only_mount() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    assert!(matches!(
+        fixture
+            .coordinator
+            .committed_open_context(fixture.cache.access(&fixture.epoch)),
+        Err(Error::StaleReadContext)
+    ));
+    let (profile, epoch, mut coordinator, _lease) = fixture
+        .disk
+        .mount(MountAccess::ReadOnly {
+            recovery: ReadOnlyRecovery::NoLoad,
+        })?
+        .into_parts();
+    let mut cache = MetadataCache::default();
+    let mut foreign =
+        MutationResolveOperation::new(&fixture.profile).accept(OperationEvent::Admitted)?;
+    assert!(matches!(
+        foreign.with_committed_open(
+            coordinator.committed_open_context(cache.access(&epoch))?,
+            &mut PlainCrypto,
+            |_| ()
+        ),
+        Err(Error::StaleReadContext)
+    ));
+    let mut operation = MutationResolveOperation::new(&profile);
+    let mut event = OperationEvent::Admitted;
+    fixture.disk.storage_effects = 0;
+    loop {
+        let mut ready = operation.accept(event)?;
+        let result = ready.with_committed_open(
+            coordinator.committed_open_context(cache.access(&epoch))?,
+            &mut PlainCrypto,
+            |read| read.load_directory(DirectoryNodeId::ROOT),
+        )?;
+        match result {
+            Ok(directory) => {
+                assert_eq!(directory.id(), DirectoryNodeId::ROOT);
+                break;
+            }
+            Err(Error::OperationSuspended) => {
+                let MutationResolveTransition::SubmitLower { request, suspended } =
+                    ready.finish(Err(Error::OperationSuspended))
+                else {
+                    return Err(Error::DeviceIo);
+                };
+                assert!(matches!(request, StorageRequest::Read { .. }));
+                operation = suspended;
+                event = OperationEvent::StorageCompleted(fixture.disk.complete(request)?);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    assert_eq!(fixture.disk.storage_effects, 0);
+    assert!(matches!(
+        coordinator.mutation_context(cache.access(&epoch)),
+        Err(Error::ReadOnlyFilesystem)
+    ));
+    coordinator.revoke_media_ownership();
+    assert!(matches!(
+        coordinator.committed_open_context(cache.access(&epoch)),
+        Err(Error::MmpOwnershipLost)
+    ));
+    Ok(())
+}
+
+#[test]
 fn mutation_staging_requires_current_writable_session_admission() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let mut foreign = Fixture::new()?;

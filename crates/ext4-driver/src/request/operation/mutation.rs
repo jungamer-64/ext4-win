@@ -165,11 +165,11 @@ impl PreparedMutationRequest {
             MutationRequestKind::Create => {
                 let mapping = access.identity_snapshot()?;
                 let creator = owned.request().with_active(|active| {
-                    let policy = active
-                        .current_stack()?
-                        .create()?
-                        .parameters()
-                        .access_check();
+                    let parameters = active.current_stack()?.create()?.parameters();
+                    if access.mounted_profile().access() == ext4_core::MediaAccess::ReadOnly {
+                        parameters.require_read_only_open()?;
+                    }
+                    let policy = parameters.access_check();
                     match active
                         .create_access_state(policy)?
                         .creator_identity(&mapping.get().map)
@@ -998,7 +998,14 @@ impl MutationRequestOperation {
             }
             (_, Err(error)) => return Err(AdmitOperationError::new(error, owned)),
         };
-        let (ticket, activity) = match access.admit_mutation() {
+        let admission = if kind == MutationRequestKind::Create
+            && access.mounted_profile().access() == ext4_core::MediaAccess::ReadOnly
+        {
+            access.admit_read_only_open()
+        } else {
+            access.admit_mutation()
+        };
+        let (ticket, activity) = match admission {
             Ok(admission) => admission,
             Err(error) => return Err(AdmitOperationError::new(error, owned)),
         };

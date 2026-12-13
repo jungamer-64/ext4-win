@@ -67,8 +67,8 @@ pub use operation::{
     MutationResolveReady, MutationResolveTransition, ReadTransition,
 };
 pub use session::{
-    CheckpointLease, CommitLease, CommittedEpoch, CommittedReadContext, EpochSequence,
-    MountedProfile, MutationCoordinatorState, MutationLease, MutationResolveContext,
+    CheckpointLease, CommitLease, CommittedEpoch, CommittedOpenContext, CommittedReadContext,
+    EpochSequence, MountedProfile, MutationCoordinatorState, MutationLease, MutationResolveContext,
     MutationResource, ObservedResourceVersionSet, ResourceVersion, VisibilityLease, VolumeGeometry,
     VolumeIdentity,
 };

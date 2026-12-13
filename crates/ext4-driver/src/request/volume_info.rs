@@ -1147,16 +1147,20 @@ mod tests {
         }
     }
 
-    #[test]
+    /// Keeps the synthetic device and backing bytes alive throughout a mounted actor turn.
     #[expect(
         unsafe_code,
-        reason = "the native fixtures and pinned volume outlive each synchronous IRP view"
+        reason = "the synthetic device is retained beyond the lifetime of the mounted binding"
     )]
-    fn label_change_requires_a_writable_direct_volume_open() -> Result<(), DriverError> {
+    fn with_read_only_mount(
+        test: impl FnOnce(
+            &mut super::MountedVolumeAccess<'_>,
+            crate::state::KernelDevice,
+            &[u8],
+        ) -> Result<(), DriverError>,
+    ) -> Result<(), DriverError> {
         use crate::kernel::storage::{LowerStorageDevice, MountedStorage};
-        use crate::state::{
-            KernelDevice, MountedVolumeBinding, OpenedVolumeHandle, RawVolumeAccess,
-        };
+        use crate::state::{KernelDevice, MountedVolumeBinding};
 
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tools/xtask/fixtures/journal/external-4k-v3-64.filesystem.img");
@@ -1179,7 +1183,73 @@ mod tests {
             crate::kernel::operational_trace::OperationalTrace::host_test(),
             &mut catalog.mount_directory(),
         )?;
-        binding.with_access(|access| {
+        binding.with_access(|access| test(access, target, &filesystem))
+    }
+
+    #[test]
+    fn read_only_open_retains_drain_ownership_across_committed_metadata_reads()
+    -> Result<(), DriverError> {
+        use ext4_core::{
+            DirectoryNodeId, MutationResolveOperation, MutationResolveTransition, OperationEvent,
+        };
+        with_read_only_mount(|access, _target, filesystem| {
+            let denied = DriverError::from(ext4_core::Error::ReadOnlyFilesystem);
+            assert_eq!(access.admit_mutation().err(), Some(denied));
+            assert!(access.publication_is_idle());
+            let (_ticket, activity) = access.admit_read_only_open()?;
+            let epoch = access.acquire_epoch()?;
+            let mut crypto = access.new_crypto_operation()?;
+            let mut operation = MutationResolveOperation::new(access.mounted_profile());
+            let mut event = OperationEvent::Admitted;
+            loop {
+                assert!(!access.publication_is_idle());
+                assert!(access.is_current_epoch(&epoch));
+                let mut ready = operation.accept(event)?;
+                let result = access.with_metadata_cache(|cache, access| {
+                    access.authorize_create()?;
+                    let context = access.committed_open_context(cache.access(epoch.epoch()))?;
+                    Ok::<_, DriverError>(ready.with_committed_open(
+                        context,
+                        &mut crypto,
+                        |pass| pass.load_directory(DirectoryNodeId::ROOT),
+                    )?)
+                })?;
+                match result {
+                    Ok(root) => {
+                        assert_eq!(root.id(), DirectoryNodeId::ROOT);
+                        break;
+                    }
+                    Err(ext4_core::Error::OperationSuspended) => {
+                        let MutationResolveTransition::SubmitLower { request, suspended } =
+                            ready.finish(Err(ext4_core::Error::OperationSuspended))
+                        else {
+                            return Err(DriverError::InternalInvariantViolation);
+                        };
+                        event = OperationEvent::StorageCompleted(complete_geometry_read(
+                            request, filesystem,
+                        )?);
+                        operation = suspended;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            drop(epoch);
+            drop(activity);
+            assert!(access.publication_is_idle());
+            assert_eq!(access.admit_mutation().err(), Some(denied));
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "the native fixtures and pinned volume outlive each synchronous IRP view"
+    )]
+    fn label_change_requires_a_writable_direct_volume_open() -> Result<(), DriverError> {
+        use crate::state::{OpenedVolumeHandle, RawVolumeAccess};
+
+        with_read_only_mount(|access, target, _filesystem| {
             let owner = access.file_object_owner();
             // SAFETY: The mounted access retains this exact pinned volume and its stream.
             let volume = unsafe { owner.as_ref() };

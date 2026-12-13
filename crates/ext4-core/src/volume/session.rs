@@ -783,6 +783,15 @@ pub struct CommittedReadContext<'state> {
     pub(super) versions: &'state ResourceVersionTable,
 }
 
+/// A single current read-only epoch for an open that can publish a native handle.
+/// The caller pins the exact epoch across lower reads and must renew this proof on
+/// every pass. No resource-version or staging authority is lent to the open.
+#[derive(Debug)]
+pub struct CommittedOpenContext<'state> {
+    /// Cache access tied to both the immutable epoch lease and the live coordinator borrow.
+    pub(super) cache: crate::MetadataCacheAccess<'state>,
+}
+
 /// Coordinator-admitted snapshot for one synchronous mutation pass.
 /// Its constructor checks the session and selected epoch. Staging remains provisional; sealing
 /// and commit preparation revalidate against the current coordinator before any effect.
@@ -965,6 +974,24 @@ impl MutationCoordinatorState {
             cache,
             versions: &self.resource_versions,
         })
+    }
+
+    /// Admits a non-staging open on a read-only mount, tied to the exact current epoch.
+    /// Unlike a general read this cannot span even an unrelated key publication.
+    /// # Errors
+    /// Returns revoked ownership, a foreign or stale epoch, or a writable session.
+    pub fn committed_open_context<'state>(
+        &'state self,
+        cache: crate::MetadataCacheAccess<'state>,
+    ) -> Result<CommittedOpenContext<'state>> {
+        self.require_session_authority()?;
+        let epoch = cache.epoch();
+        if epoch.access != super::MediaAccess::ReadOnly
+            || self.published_epoch() != epoch.publication_id()
+        {
+            return Err(Error::StaleReadContext);
+        }
+        Ok(CommittedOpenContext { cache })
     }
 
     /// Admits staging against this session's current writable epoch.

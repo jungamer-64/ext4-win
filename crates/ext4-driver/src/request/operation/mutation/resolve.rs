@@ -28,6 +28,8 @@ struct DriverResolveState<'a> {
 
 /// Result of one driver request surface invoked inside an ephemeral core resolve pass.
 enum DriverResolveDisposition {
+    /// Publish an existing handle in the same actor turn after dropping the core borrow.
+    Attach(crate::request::create::PreparedOpen),
     /// Raw source reads require cache/paging exclusion established outside the actor.
     PrepareRelocation,
     /// Merkle construction must wait for stream-wide data and section exclusion.
@@ -82,6 +84,71 @@ enum DriverResolveDisposition {
 }
 
 impl MutationRequestOperation {
+    /// Runs create handling with the same identity and native continuations on either mount type.
+    /// # Errors
+    /// Returns a create failure or rejects attempts to run unrelated work as an open.
+    fn execute_create(
+        request: &PreparedMutationRequest,
+        state: &mut DriverResolveState<'_>,
+        owned: &mut OwnedIrp,
+        operations: &MountedVolumeAccess<'_>,
+        mutation: &mut impl crate::request::create::CreatePass,
+    ) -> DriverResult<DriverResolveDisposition> {
+        let PreparedMutationRequest::Create {
+            mapping,
+            creator,
+            quota_admission,
+        } = request
+        else {
+            return Err(DriverError::InternalInvariantViolation);
+        };
+        match crate::request::create::execute(
+            owned.request(),
+            operations,
+            mutation,
+            crate::request::create::CreateContinuation {
+                quota_admission: *quota_admission,
+                pending_existing: state.pending_existing_create,
+                prepared_write_open: state.write_open,
+                namespace_oplocks: state.namespace_oplocks,
+                checked_oplock: state.create_oplock,
+            },
+            crate::identity::CreationContext {
+                mapping: &mapping.get().map,
+                creator: *creator,
+            },
+        )? {
+            crate::request::create::CreateResolution::Attach(open) => {
+                Ok(DriverResolveDisposition::Attach(open))
+            }
+            crate::request::create::CreateResolution::Complete(completion) => Ok(
+                DriverResolveDisposition::Complete(TopLevelCompletion::Create(completion)),
+            ),
+            crate::request::create::CreateResolution::PrepareWriteOpen { fcb, node } => {
+                Ok(DriverResolveDisposition::PrepareWriteOpen { fcb, node })
+            }
+            crate::request::create::CreateResolution::CheckOplock(plan) => {
+                Ok(DriverResolveDisposition::CheckOplock(plan))
+            }
+            crate::request::create::CreateResolution::ReserveOplock { fcb, open_count } => {
+                Ok(DriverResolveDisposition::ReserveOplock { fcb, open_count })
+            }
+            crate::request::create::CreateResolution::CheckNamespaceOplocks(plan) => {
+                Ok(DriverResolveDisposition::CheckNamespaceOplocks { plan })
+            }
+            crate::request::create::CreateResolution::ExistingMutation => {
+                Ok(DriverResolveDisposition::Mutation(
+                    PendingDriverPublication::new(PendingDriverEffect::ExistingCreate),
+                ))
+            }
+            crate::request::create::CreateResolution::Mutation(publication) => {
+                Ok(DriverResolveDisposition::Mutation(
+                    PendingDriverPublication::new(PendingDriverEffect::Create(publication)),
+                ))
+            }
+        }
+    }
+
     /// Runs the concrete driver mutation surface inside one restart-local core pass.
     /// # Errors
     ///
@@ -89,7 +156,7 @@ impl MutationRequestOperation {
     /// preparation, or cleanup lifecycle validation.
     fn execute_resolve(
         request: &PreparedMutationRequest,
-        state: DriverResolveState<'_>,
+        mut state: DriverResolveState<'_>,
         owned: &mut OwnedIrp,
         operations: &mut crate::state::MountedVolumeAccess<'_>,
         mutation: &mut crate::request::DriverMutationPass<'_, '_, '_>,
@@ -159,53 +226,8 @@ impl MutationRequestOperation {
                     PendingDriverPublication::new(PendingDriverEffect::Normal(completion)),
                 ))
             }
-            PreparedMutationRequest::Create {
-                mapping,
-                creator,
-                quota_admission,
-            } => {
-                match crate::request::create::execute(
-                    owned.request(),
-                    operations,
-                    mutation,
-                    crate::request::create::CreateContinuation {
-                        quota_admission: *quota_admission,
-                        pending_existing: state.pending_existing_create,
-                        prepared_write_open: state.write_open,
-                        namespace_oplocks: state.namespace_oplocks,
-                        checked_oplock: state.create_oplock,
-                    },
-                    crate::identity::CreationContext {
-                        mapping: &mapping.get().map,
-                        creator: *creator,
-                    },
-                )? {
-                    crate::request::create::CreateResolution::Complete(completion) => Ok(
-                        DriverResolveDisposition::Complete(TopLevelCompletion::Create(completion)),
-                    ),
-                    crate::request::create::CreateResolution::PrepareWriteOpen { fcb, node } => {
-                        Ok(DriverResolveDisposition::PrepareWriteOpen { fcb, node })
-                    }
-                    crate::request::create::CreateResolution::CheckOplock(plan) => {
-                        Ok(DriverResolveDisposition::CheckOplock(plan))
-                    }
-                    crate::request::create::CreateResolution::ReserveOplock { fcb, open_count } => {
-                        Ok(DriverResolveDisposition::ReserveOplock { fcb, open_count })
-                    }
-                    crate::request::create::CreateResolution::CheckNamespaceOplocks(plan) => {
-                        Ok(DriverResolveDisposition::CheckNamespaceOplocks { plan })
-                    }
-                    crate::request::create::CreateResolution::ExistingMutation => {
-                        Ok(DriverResolveDisposition::Mutation(
-                            PendingDriverPublication::new(PendingDriverEffect::ExistingCreate),
-                        ))
-                    }
-                    crate::request::create::CreateResolution::Mutation(publication) => {
-                        Ok(DriverResolveDisposition::Mutation(
-                            PendingDriverPublication::new(PendingDriverEffect::Create(publication)),
-                        ))
-                    }
-                }
+            PreparedMutationRequest::Create { .. } => {
+                Self::execute_create(request, &mut state, owned, operations, mutation)
             }
             PreparedMutationRequest::DataWrite(authority) => {
                 match crate::request::file_info::write(owned.request(), mutation, authority)? {
@@ -638,6 +660,26 @@ impl MutationRequestOperation {
         })
     }
 
+    /// Resolves one non-staging open while the coordinator remains immutably borrowed.
+    ///
+    /// Keep the committed view and open scratch off writable resolution and commit paths.
+    /// # Errors
+    /// Propagates stale epochs, suspension and normal create failures before attachment.
+    #[inline(never)]
+    fn resolve_committed_open(
+        ready: &mut ext4_core::MutationResolveReady,
+        context: ext4_core::CommittedOpenContext<'_>,
+        crypto: &mut CngOperation,
+        request: &PreparedMutationRequest,
+        state: &mut DriverResolveState<'_>,
+        owned: &mut OwnedIrp,
+        operations: &MountedVolumeAccess<'_>,
+    ) -> DriverResult<DriverResolveDisposition> {
+        ready.with_committed_open(context, crypto, |read| {
+            Self::execute_create(request, state, owned, operations, read)
+        })?
+    }
+
     /// Integrates resolution using cache authority scoped to this synchronous reactor pass.
     fn resolve_event(
         mut self: Box<Self>,
@@ -678,46 +720,86 @@ impl MutationRequestOperation {
                         move |event| control.observe(pending, event)
                     });
             let request = &self.request;
-            let context = match operations.mutation_context(cache.access(epoch.epoch())) {
-                Ok(context) => context,
-                Err(error) => return MutationStep::Transition(self.complete_error(owned, error)),
-            };
-            let mut pass = match ready.begin_pass(context, self.now, &mut self.crypto) {
-                Ok(pass) => pass,
-                Err(error) => {
-                    return MutationStep::Transition(
-                        self.complete_error(owned, DriverError::from(error)),
-                    );
-                }
-            };
-            if let Some(control) = self.quota_control {
-                pass = pass.with_user_quota_policy(control.policy);
-                if let Some(observe) = observer.as_mut() {
-                    pass.observe_user_quota(observe);
-                }
-            }
-            match Self::execute_resolve(
-                request,
-                DriverResolveState {
-                    paging: self.paging.as_ref(),
-                    cleanup_deletion: &mut self.cleanup_deletion,
-                    cleanup_parent_oplock: self.cleanup_parent_oplock.as_slice(),
-                    namespace_oplocks: self.namespace_oplocks.as_ref().map(|held| held.plan),
-                    descendant_oplocks: if self.descendant_oplocks.is_some() {
-                        crate::request::file_info::DescendantOplockProgress::Broken
-                    } else {
-                        crate::request::file_info::DescendantOplockProgress::Unchecked
-                    },
-                    create_oplock: self.create_oplock.as_ref(),
-                    disposition_deletion: &mut self.disposition_deletion,
-                    prepared_deletion: deletion.as_ref(),
-                    pending_existing_create: &mut self.pending_existing_create,
-                    write_open: self.write_open.as_ref(),
+            let mut state = DriverResolveState {
+                paging: self.paging.as_ref(),
+                cleanup_deletion: &mut self.cleanup_deletion,
+                cleanup_parent_oplock: self.cleanup_parent_oplock.as_slice(),
+                namespace_oplocks: self.namespace_oplocks.as_ref().map(|held| held.plan),
+                descendant_oplocks: if self.descendant_oplocks.is_some() {
+                    crate::request::file_info::DescendantOplockProgress::Broken
+                } else {
+                    crate::request::file_info::DescendantOplockProgress::Unchecked
                 },
-                &mut owned,
-                operations,
-                &mut pass,
-            ) {
+                create_oplock: self.create_oplock.as_ref(),
+                disposition_deletion: &mut self.disposition_deletion,
+                prepared_deletion: deletion.as_ref(),
+                pending_existing_create: &mut self.pending_existing_create,
+                write_open: self.write_open.as_ref(),
+            };
+            // Keep one staging slot in place through resolution and native preflight.
+            // A committed open never fills this slot and cannot be resolved as a mutation.
+            let mut pass = None;
+            let disposition = if operations.mounted_profile().access()
+                == ext4_core::MediaAccess::ReadOnly
+            {
+                let context = match operations.committed_open_context(cache.access(epoch.epoch())) {
+                    Ok(context) => context,
+                    Err(error) => {
+                        return MutationStep::Transition(self.complete_error(owned, error));
+                    }
+                };
+                Self::resolve_committed_open(
+                    &mut ready,
+                    context,
+                    &mut self.crypto,
+                    request,
+                    &mut state,
+                    &mut owned,
+                    operations,
+                )
+            } else {
+                let context = match operations.mutation_context(cache.access(epoch.epoch())) {
+                    Ok(context) => context,
+                    Err(error) => {
+                        return MutationStep::Transition(self.complete_error(owned, error));
+                    }
+                };
+                let staged = match ready.begin_pass(context, self.now, &mut self.crypto) {
+                    Ok(pass) => pass,
+                    Err(error) => {
+                        return MutationStep::Transition(
+                            self.complete_error(owned, DriverError::from(error)),
+                        );
+                    }
+                };
+                let writable = pass.insert(match self.quota_control {
+                    Some(control) => staged.with_user_quota_policy(control.policy),
+                    None => staged,
+                });
+                if let Some(observe) = observer.as_mut() {
+                    writable.observe_user_quota(observe);
+                }
+                Self::execute_resolve(request, state, &mut owned, operations, writable)
+            };
+            match disposition {
+                Ok(DriverResolveDisposition::Attach(open)) => {
+                    drop(pass);
+                    let completion = match open.publish(
+                        owned.request(),
+                        operations,
+                        &mut self.pending_existing_create,
+                        self.write_open.as_ref(),
+                    ) {
+                        Ok(completion) => completion,
+                        Err(error) => {
+                            return MutationStep::Transition(self.complete_error(owned, error));
+                        }
+                    };
+                    drop(self.write_open.take());
+                    return MutationStep::Transition(OperationTransition::Complete(
+                        self.prepare_success(owned, TopLevelCompletion::Create(completion)),
+                    ));
+                }
                 Ok(DriverResolveDisposition::Complete(completion)) => {
                     if self.request.kind() == MutationRequestKind::Create {
                         if self.pending_existing_create.is_some() {
@@ -908,6 +990,11 @@ impl MutationRequestOperation {
                     return self.reserve_create_oplock(owned, fcb, open_count, operations);
                 }
                 Ok(DriverResolveDisposition::Mutation(prepared)) => {
+                    let Some(pass) = pass else {
+                        return MutationStep::Transition(
+                            self.complete_error(owned, DriverError::InternalInvariantViolation),
+                        );
+                    };
                     while let Some(parent) = crate::state::DirectoryChange::uncovered_parent(
                         prepared.changes.as_slice(),
                         self.metadata_oplocks.as_slice(),

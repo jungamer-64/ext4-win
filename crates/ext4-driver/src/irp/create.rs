@@ -102,6 +102,24 @@ impl CreateParameters {
         })
     }
 
+    /// Allows only existing-object opens that cannot request a media effect.
+    /// MAXIMUM_ALLOWED is resolved by the normal access check before the final grant check.
+    /// # Errors
+    /// Returns write protection for modifying dispositions, protocols or requested rights.
+    pub(crate) fn require_read_only_open(self) -> DriverResult<()> {
+        let requested = map_file_generic_access(self.desired_access.as_raw());
+        if self.disposition != CreateDisposition::Open
+            || self.file_mode != CreateFileMode::Ordinary
+            || self.deletion != CreateDeletion::Retain
+            || self.target_selection != CreateTargetSelection::NamedObject
+            || self.require_writable_exclusive
+            || requested & !(READ_ONLY_RIGHTS | wdk_sys::MAXIMUM_ALLOWED) != 0
+        {
+            return Err(ext4_core::Error::ReadOnlyFilesystem.into());
+        }
+        Ok(())
+    }
+
     /// Returns the privilege protocol sealed with this create request.
     pub(super) const fn intent(self) -> CreateIntent {
         self.intent
@@ -469,7 +487,21 @@ impl DesiredAccess {
     }
 }
 
+/// Data, metadata, traverse, execution, standard read and synchronization rights only.
+const READ_ONLY_RIGHTS: wdk_sys::ACCESS_MASK =
+    wdk_sys::FILE_GENERIC_READ | wdk_sys::FILE_GENERIC_EXECUTE;
+
 impl GrantedAccess {
+    /// Checks the complete concrete grant, including previous and privileged rights.
+    /// # Errors
+    /// Rejects any right outside the read/execute set before share or oplock admission.
+    pub(crate) fn require_read_only(self) -> DriverResult<()> {
+        if map_file_generic_access(self.raw) & !READ_ONLY_RIGHTS != 0 {
+            return Err(ext4_core::Error::ReadOnlyFilesystem.into());
+        }
+        Ok(())
+    }
+
     /// Constructs concrete rights after the access-check boundary authorizes them.
     pub(super) const fn from_authorized(
         raw: wdk_sys::ACCESS_MASK,
@@ -1529,6 +1561,110 @@ pub(super) const FILE_SHARE_ACCESS_MASK: wdk_sys::USHORT = 0x0007;
 )]
 mod privilege_tests {
     use super::{CreateDisposition, CreatePrivilegeAccess};
+
+    #[test]
+    fn read_only_open_checks_request_and_effective_grant_not_sharing() {
+        use super::*;
+        let decode = |access, disposition, options, share, flags| {
+            CreateParameters::decode(
+                access,
+                (disposition << CREATE_DISPOSITION_SHIFT) | options,
+                share,
+                IrpBufferLength(0),
+                flags,
+            )
+            .and_then(CreateParameters::require_read_only_open)
+        };
+        let denied = Err(DriverError::from(ext4_core::Error::ReadOnlyFilesystem));
+        for access in [
+            wdk_sys::GENERIC_READ,
+            wdk_sys::GENERIC_EXECUTE,
+            wdk_sys::MAXIMUM_ALLOWED,
+        ] {
+            assert_eq!(
+                decode(access, FILE_OPEN_DISPOSITION, 0, FILE_SHARE_ACCESS_MASK, 0),
+                Ok(())
+            );
+        }
+        for disposition in [
+            FILE_CREATE_DISPOSITION,
+            FILE_OPEN_IF_DISPOSITION,
+            FILE_OVERWRITE_DISPOSITION,
+            FILE_OVERWRITE_IF_DISPOSITION,
+            FILE_SUPERSEDE_DISPOSITION,
+        ] {
+            assert_eq!(decode(wdk_sys::GENERIC_READ, disposition, 0, 0, 0), denied);
+        }
+        assert_eq!(
+            decode(
+                wdk_sys::DELETE,
+                FILE_OPEN_DISPOSITION,
+                wdk_sys::FILE_DELETE_ON_CLOSE,
+                0,
+                0
+            ),
+            denied
+        );
+        assert_eq!(
+            decode(
+                wdk_sys::GENERIC_READ,
+                FILE_OPEN_DISPOSITION,
+                wdk_sys::FILE_DISALLOW_EXCLUSIVE,
+                0,
+                0
+            ),
+            denied
+        );
+        for flag in [
+            wdk_sys::SL_OPEN_PAGING_FILE,
+            wdk_sys::SL_OPEN_TARGET_DIRECTORY,
+        ] {
+            assert_eq!(
+                decode(
+                    wdk_sys::GENERIC_READ,
+                    FILE_OPEN_DISPOSITION,
+                    0,
+                    0,
+                    u8::try_from(flag).unwrap_or_default()
+                ),
+                denied
+            );
+        }
+        let grant = |mask| {
+            GrantedAccess::from_authorized(
+                mask,
+                ValidDataLengthAccess::Denied,
+                NamespaceReplacementAccess::CheckDescriptor,
+            )
+            .require_read_only()
+        };
+        assert_eq!(
+            grant(wdk_sys::FILE_GENERIC_READ | wdk_sys::FILE_EXECUTE),
+            Ok(())
+        );
+        assert_eq!(
+            grant(trusted_kernel_access(wdk_sys::MAXIMUM_ALLOWED)),
+            denied
+        );
+        for right in [
+            wdk_sys::GENERIC_ALL,
+            wdk_sys::GENERIC_WRITE,
+            wdk_sys::FILE_WRITE_DATA,
+            wdk_sys::FILE_APPEND_DATA,
+            wdk_sys::FILE_WRITE_EA,
+            wdk_sys::FILE_WRITE_ATTRIBUTES,
+            wdk_sys::DELETE,
+            wdk_sys::FILE_DELETE_CHILD,
+            wdk_sys::WRITE_DAC,
+            wdk_sys::WRITE_OWNER,
+        ] {
+            assert_eq!(
+                decode(right, FILE_OPEN_DISPOSITION, 0, FILE_SHARE_ACCESS_MASK, 0),
+                denied
+            );
+            assert_eq!(grant(wdk_sys::FILE_GENERIC_READ | right), denied);
+        }
+    }
 
     #[test]
     fn privilege_rights_follow_disposition_and_explicit_requests() {

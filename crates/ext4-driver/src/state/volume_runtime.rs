@@ -477,6 +477,17 @@ impl VolumeRuntime {
             .read_context(cache.access(self.epochs.current()))?)
     }
 
+    /// Binds native handle preparation to one read-only, leased publication.
+    /// # Errors
+    /// Rejects unreliable storage or an epoch that is not the current read-only publication.
+    pub(crate) fn committed_open_context<'cache>(
+        &'cache self,
+        cache: ext4_core::MetadataCacheAccess<'cache>,
+    ) -> DriverResult<ext4_core::CommittedOpenContext<'cache>> {
+        self.authorize_media_read()?;
+        Ok(self.coordinator.committed_open_context(cache)?)
+    }
+
     /// Captures provisional staging admission independently of native per-handle state.
     /// # Errors
     /// Returns media revocation, unreliable writes or a stale/foreign epoch before staging starts.
@@ -538,6 +549,24 @@ impl VolumeRuntime {
     pub(crate) fn admit_key_change(&mut self) -> DriverResult<(u64, MutationActivityLease)> {
         self.authorize_ownership()?;
         self.failure.authorize_mutation()?;
+        self.ticket_and_activity()
+    }
+
+    /// Retains close-drain accounting for handle publication without media-write authority.
+    /// # Errors
+    /// Rejects a writable mount, unreadable media or exhausted lifetime accounting.
+    pub(crate) fn admit_read_only_open(&mut self) -> DriverResult<(u64, MutationActivityLease)> {
+        self.authorize_media_read()?;
+        if self.profile.access() != ext4_core::MediaAccess::ReadOnly {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        self.ticket_and_activity()
+    }
+
+    /// Assigns FIFO identity and a close-drain reference, but no staging or media rights.
+    /// # Errors
+    /// Rejects exhausted activity or ticket counters and revoked session ownership.
+    fn ticket_and_activity(&mut self) -> DriverResult<(u64, MutationActivityLease)> {
         let activity = MutationActivityLease::acquire(&self.active_mutations)?;
         let ticket = self
             .coordinator

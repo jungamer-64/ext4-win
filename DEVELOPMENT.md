@@ -169,6 +169,14 @@ shared [control codec](crates/ext4-control/src/lib.rs) owns its wire layout and 
 An Unknown outcome must be reconciled by query before another replacement or mount
 selection can proceed.
 
+After read-only publication, direct volume and existing-object opens use a
+committed read pass. Only ordinary named-object `FILE_OPEN` requests are admitted;
+paging setup, delete-on-close, writable-exclusive opens and requests for the parent
+directory are not. Share flags do not grant access. Both the requested rights and
+the final grant must be read/execute-only: if `MAXIMUM_ALLOWED` resolves to
+modifying rights, the open fails rather than silently reducing the grant. Request
+explicit read access for a read-only handle.
+
 `--access read-only` selects ordinary journal replay; `--recovery replay` selects it
 explicitly. Required recovery writes reach media before read-only publication, so
 write-protected media cannot admit required journal recovery. Replay admits a damaged

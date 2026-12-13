@@ -1923,6 +1923,17 @@ impl MountedVolumeAccess<'_> {
         self.runtime.committed_read(cache)
     }
 
+    /// Keeps the coordinator borrowed until the read-only preparation pass returns.
+    /// # Errors
+    /// Rejects revoked storage and stale, foreign or writable epochs.
+    pub(crate) fn committed_open_context<'cache>(
+        &'cache self,
+        cache: ext4_core::MetadataCacheAccess<'cache>,
+    ) -> DriverResult<ext4_core::CommittedOpenContext<'cache>> {
+        self.authorize_storage()?;
+        self.runtime.committed_open_context(cache)
+    }
+
     /// Admits a staging snapshot while retaining independent native per-handle preparation.
     /// # Errors
     /// Returns storage removal, media revocation or a stale/foreign snapshot before staging.
@@ -1970,6 +1981,15 @@ impl MountedVolumeAccess<'_> {
         self.authorize_storage()?;
         self.storage_access().authorize_paging()?;
         self.runtime.admit_mutation()
+    }
+
+    /// Admits a non-staging open with the usual storage and close-drain lifetime.
+    /// # Errors
+    /// Rejects storage exclusion, invalid media policy or operation-accounting failure.
+    pub(crate) fn admit_read_only_open(&mut self) -> DriverResult<(u64, MutationActivityLease)> {
+        self.authorize_storage()?;
+        self.storage_access().authorize_paging()?;
+        self.runtime.admit_read_only_open()
     }
 
     /// Admits mount-local key publication while retaining volume-close drain ownership.

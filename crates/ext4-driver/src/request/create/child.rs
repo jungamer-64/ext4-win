@@ -100,7 +100,7 @@ impl<'a> AuthorizedChildCreation<'a> {
     pub(super) fn stage(
         self,
         create_ea: CreateEa,
-        operations: &mut MountedVolumeAccess<'_>,
+        operations: &MountedVolumeAccess<'_>,
         mutation: &mut DriverMutationPass<'_, '_, '_>,
     ) -> DriverResult<PendingCreatePublication> {
         let Self {
