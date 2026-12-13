@@ -276,7 +276,9 @@ The native soft and hard limits are expressed in bytes, with `-1` for unlimited.
 On writable mounts, `NtSetQuotaInformationFile` requires enabled
 `SeManageVolumePrivilege` and validates the complete SID batch before journaling
 the updates together. Finite limits must be positive multiples of 1 KiB. Changing
-the space limits leaves inode limits and usage intact.
+the space limits leaves inode limits and usage intact. Reapplying the same soft
+limit, including a hard-only update, preserves any active or expired grace deadline
+while usage remains above the soft limit.
 In enforcement mode, capacity queries on writable quota volumes limit the calling UID's allocation
 units by its hard limit and any expired soft limit. The physical fields in the
 full-size information classes remain volume-wide.

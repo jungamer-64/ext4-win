@@ -208,6 +208,8 @@ fn identity_text_vectors() -> Result<(), Error> {
         ]
     );
     assert_eq!(&uuid_text(uuid), b"00112233-4455-6677-8899-aabbccddeeff");
+    let mixed = parse_uuid("01234567-89ab-cdef-fedc-ba9876543210")?;
+    assert_eq!(&uuid_text(mixed), b"01234567-89ab-cdef-fedc-ba9876543210");
     let text = "S-1-281474976710655-0-4294967295";
     let sid: Sid = text.parse()?;
     assert_eq!(

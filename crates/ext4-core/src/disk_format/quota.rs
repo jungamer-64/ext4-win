@@ -696,6 +696,9 @@ impl QuotaRecord {
                     .is_some_and(|soft| self.space_used.0.div_ceil(1024) > soft.0);
                 let space_deadline = if !above {
                     None
+                } else if limits.soft == self.space_soft_limit && self.space_deadline.is_some() {
+                    // Replaying a limit update must not renew even an expired grace period.
+                    self.space_deadline
                 } else {
                     Some(grace_expiration(now, grace.space_seconds)?)
                 };
@@ -1170,6 +1173,70 @@ mod tests {
         assert_eq!(page, expired);
         quota.edit_record(&mut page, 42, grow(-1024), 161)?;
         assert_eq!(quota.record(&page, 42)?.space_deadline, None);
+        Ok(())
+    }
+
+    /// # Errors
+    /// Propagates fixture serialization or an unexpected denial before the soft deadline.
+    /// # Panics
+    /// Fails if changing only the hard limit or replaying limits grants extra grace.
+    #[test]
+    fn unchanged_soft_limit_preserves_the_original_grace_deadline() -> Result<()> {
+        let quota = QuotaHeader {
+            pages: 8,
+            unused: None,
+            available: None,
+            grace: QuotaGrace {
+                space_seconds: 60,
+                inode_seconds: 30,
+            },
+        };
+        let mut page = [0; QUOTA_PAGE_BYTES];
+        let limits = |soft: Option<u64>, hard: Option<u64>| {
+            QuotaRecordEdit::SpaceLimits(QuotaSpaceLimits {
+                soft: soft.map(QuotaBlocks),
+                hard: hard.map(QuotaBlocks),
+            })
+        };
+        let usage =
+            |space| QuotaRecordEdit::Usage(QuotaDelta { space, inodes: 0 }, QuotaPolicy::default());
+        quota.insert_record(&mut page, 42, limits(Some(2), None), 90)?;
+        quota.edit_record(&mut page, 42, usage(3072), 100)?;
+        let original = page;
+        quota.edit_record(&mut page, 42, limits(Some(2), None), 159)?;
+        assert_eq!(page, original);
+        quota.edit_record(&mut page, 42, limits(Some(2), Some(8)), 160)?;
+        quota.edit_record(&mut page, 42, limits(Some(2), Some(8)), u64::MAX)?;
+        let expired = quota.record(&page, 42)?;
+        assert_eq!(expired.space_deadline, NonZeroU64::new(160));
+        assert_eq!(expired.space_used, QuotaBytes(3072));
+        assert_eq!(expired.space_hard_limit, Some(QuotaBlocks(8)));
+        assert_eq!(
+            quota.edit_record(&mut page, 42, usage(1), 161),
+            Err(Error::DiskQuotaExceeded)
+        );
+        assert_eq!(quota.record(&page, 42)?, expired);
+
+        let missing = QuotaRecord {
+            space_deadline: None,
+            ..expired
+        };
+        assert_eq!(
+            missing
+                .edited(limits(Some(2), Some(8)), quota.grace, 170)?
+                .space_deadline,
+            NonZeroU64::new(230)
+        );
+        quota.edit_record(&mut page, 42, limits(Some(1), Some(8)), 180)?;
+        assert_eq!(
+            quota.record(&page, 42)?.space_deadline,
+            NonZeroU64::new(240)
+        );
+        for soft in [Some(3), Some(4), None] {
+            let mut cleared = page;
+            quota.edit_record(&mut cleared, 42, limits(soft, Some(8)), 190)?;
+            assert_eq!(quota.record(&cleared, 42)?.space_deadline, None);
+        }
         Ok(())
     }
 

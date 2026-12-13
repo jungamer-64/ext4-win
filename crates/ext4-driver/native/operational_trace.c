@@ -2,6 +2,11 @@
 #define MCGEN_DISABLE_PROVIDER_CODE_GENERATION
 #include "quota.h"
 
+/* Keep the generated manifest IDs in sync with the Rust quota payload. */
+C_ASSERT(QuotaThreshold_value == 1);
+C_ASSERT(QuotaLimit_value == 2);
+C_ASSERT(QuotaDenied_value == 3);
+
 /* Written only by DriverEntry and after all mounted actors have joined. */
 static REGHANDLE quota_registration;
 
