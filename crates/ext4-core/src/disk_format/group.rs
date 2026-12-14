@@ -199,16 +199,24 @@ impl BlockGroupDescriptor {
                 .checked_sub(within_block)
                 .ok_or(Error::ArithmeticOverflow)?,
         );
-        let mut block = memory::repeated_vec(
-            0_u8,
-            usize::try_from(block_bytes).map_err(|_| Error::ArithmeticOverflow)?,
-        )?;
-        reader.read_metadata_exact_at(block_offset, &mut block)?;
         let start = usize::try_from(within_block).map_err(|_| Error::ArithmeticOverflow)?;
         let end = start
             .checked_add(usize::from(superblock.descriptor_size().as_u16()))
             .ok_or(Error::ArithmeticOverflow)?;
-        let bytes = memory::copied_slice(block.get(start..end).ok_or(Error::InvalidSuperblock)?)?;
+        let bytes = if let Some(bytes) = reader.copy_resident_metadata_range(
+            block_offset,
+            superblock.block_size(),
+            start..end,
+        )? {
+            bytes
+        } else {
+            let mut block = memory::repeated_vec(
+                0_u8,
+                usize::try_from(block_bytes).map_err(|_| Error::ArithmeticOverflow)?,
+            )?;
+            reader.read_metadata_exact_at(block_offset, &mut block)?;
+            memory::copied_slice(block.get(start..end).ok_or(Error::InvalidSuperblock)?)?
+        };
         verify_block_group_descriptor_checksum(superblock, group, &bytes)?;
         let block_bitmap = descriptor_block_address(
             &bytes,

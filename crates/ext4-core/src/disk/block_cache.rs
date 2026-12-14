@@ -111,11 +111,21 @@ impl<'cache> BlockCacheAccess<'cache> {
         range: core::ops::Range<usize>,
         out: &mut [u8],
     ) -> bool {
+        self.resident_range(block, range)
+            .is_some_and(|source| memory::copy_exact(out, source).is_ok())
+    }
+
+    /// Borrows only an admitted resident range.
+    pub(crate) fn resident_range(
+        &self,
+        block: BlockAddress,
+        range: core::ops::Range<usize>,
+    ) -> Option<&[u8]> {
         match &self.reuse {
             CacheReuse::Lookup(storage) | CacheReuse::Register(storage) => {
-                storage.read(block, range, out)
+                storage.resident_range(block, range)
             }
-            CacheReuse::Detached | CacheReuse::Disabled => false,
+            CacheReuse::Detached | CacheReuse::Disabled => None,
         }
     }
 
@@ -185,22 +195,14 @@ impl CacheStorage {
             .checked_mul(width)?;
         Some(start..start.checked_add(width)?)
     }
-    /// Copies only resident, fully registered bytes.
-    fn read(&self, block: BlockAddress, range: core::ops::Range<usize>, out: &mut [u8]) -> bool {
-        let Some(set) = self.set(block) else {
-            return false;
-        };
-        let Some(way) = self
+    /// Borrows only resident, fully registered bytes.
+    fn resident_range(&self, block: BlockAddress, range: core::ops::Range<usize>) -> Option<&[u8]> {
+        let set = self.set(block)?;
+        let way = self
             .sets
             .get(set)
-            .and_then(|set| set.blocks.iter().position(|key| *key == Some(block)))
-        else {
-            return false;
-        };
-        self.bytes_range(set, way)
-            .and_then(|range| self.bytes.get(range))
-            .and_then(|bytes| bytes.get(range))
-            .is_some_and(|source| memory::copy_exact(out, source).is_ok())
+            .and_then(|set| set.blocks.iter().position(|key| *key == Some(block)))?;
+        self.bytes.get(self.bytes_range(set, way)?)?.get(range)
     }
     /// A complete copy precedes making the block identity visible.
     pub(crate) fn insert(&mut self, block: BlockAddress, bytes: &[u8]) {
@@ -297,16 +299,17 @@ mod tests {
             bytes: memory::repeated_vec(0, 4096)?,
         };
         let before = (storage.sets.capacity(), storage.bytes.capacity());
-        let mut out = [0_u8; 64];
         storage.insert(BlockAddress::new(7), &[1; 63]);
-        assert!(!storage.read(BlockAddress::new(7), 0..64, &mut out));
+        assert_eq!(storage.resident_range(BlockAddress::new(7), 0..64), None);
         for block in 0..5_u64 {
             storage.insert(BlockAddress::new(block), &[2; 1024]);
         }
-        assert!(!storage.read(BlockAddress::new(0), 0..64, &mut out));
+        assert_eq!(storage.resident_range(BlockAddress::new(0), 0..64), None);
         for block in 1..5_u64 {
-            assert!(storage.read(BlockAddress::new(block), 100..164, &mut out));
-            assert_eq!(out, [2; 64]);
+            assert_eq!(
+                storage.resident_range(BlockAddress::new(block), 100..164),
+                Some([2; 64].as_slice())
+            );
         }
         assert_eq!((storage.sets.capacity(), storage.bytes.capacity()), before);
         Ok(())

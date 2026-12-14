@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use super::block::{ByteOffset, DeviceLength};
+use super::block::{BlockAddress, BlockSize, ByteOffset, DeviceLength};
 use super::block_cache::{BlockCacheAccess, CacheReadStamp};
 use crate::memory::{self, FallibleVec};
 use crate::{Error, Result};
@@ -592,6 +592,44 @@ impl<'transcript> OperationDevice<'transcript> {
         Ok(())
     }
 
+    /// Copies a subrange of an already resident full metadata block, without reading or populating
+    /// the transcript. A miss leaves the caller's normal whole-block path unchanged.
+    /// # Errors
+    /// Returns an invalid device range or an allocation failure on a resident block.
+    pub(crate) fn copy_resident_metadata_range(
+        &self,
+        block_offset: ByteOffset,
+        block_size: BlockSize,
+        range: core::ops::Range<usize>,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(cache) = self
+            .cache
+            .as_ref()
+            .filter(|cache| cache.block_size() == block_size)
+        else {
+            return Ok(None);
+        };
+        let width = u64::from(block_size.bytes());
+        if self.transcript.target != StorageTarget::Filesystem
+            || !self.overlay.is_none_or(StorageReadOverlay::is_passthrough)
+            || !block_offset.get().is_multiple_of(width)
+        {
+            return Ok(None);
+        }
+        let block = BlockAddress::new(
+            block_offset
+                .get()
+                .checked_div(width)
+                .ok_or(Error::InvalidSuperblock)?,
+        );
+        let Some(bytes) = cache.resident_range(block, range) else {
+            return Ok(None);
+        };
+        let width = usize::try_from(width).map_err(|_| Error::ArithmeticOverflow)?;
+        validate_device_range(self.transcript.len(), block_offset, width)?;
+        Ok(Some(memory::copied_slice(bytes)?))
+    }
+
     /// Reads raw metadata by complete filesystem blocks, with overlay preceding shared reuse.
     /// # Errors
     /// Returns range, allocation, short-completion or suspended lower-read failures.
@@ -796,6 +834,98 @@ mod tests {
         ) -> Result<()> {
             Ok(())
         }
+    }
+
+    /// One descriptor-sized replacement in a real filesystem block.
+    #[derive(Debug)]
+    struct DescriptorOverlay;
+
+    impl StorageReadOverlay for DescriptorOverlay {
+        fn read(&self, _: StorageTarget, offset: ByteOffset, out: &mut [u8]) -> Result<bool> {
+            if offset.get() != 1056 || out.len() != 32 {
+                return Ok(false);
+            }
+            out.fill(0x6b);
+            Ok(true)
+        }
+
+        fn apply(&self, _: StorageTarget, offset: ByteOffset, out: &mut [u8]) -> Result<()> {
+            if offset.get() == 1024 {
+                out.get_mut(32..64).ok_or(Error::DeviceRange)?.fill(0x6b);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn resident_metadata_ranges_require_cache_authority_and_no_overlay_work() -> Result<()> {
+        use crate::disk::block_cache::{CacheReuse, CacheStorage};
+
+        let block_size = BlockSize::from_superblock_log(0)?;
+        let block = BlockAddress::new(1);
+        let offset = block_size.offset_of(block)?;
+        let stamp = CacheReadStamp::new(1, 2, 3);
+        let mut storage = CacheStorage::try_new(block_size, 8192)?;
+        let mut block_bytes = memory::repeated_vec(0x42_u8, 1024)?;
+        block_bytes
+            .get_mut(32..64)
+            .ok_or(Error::DeviceRange)?
+            .fill(0x53);
+        storage.insert(block, &block_bytes);
+        let mut transcript =
+            StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(4096));
+        let cache = BlockCacheAccess::new(CacheReuse::Lookup(&mut storage), stamp, block_size);
+        let device = OperationDevice::with_overlay(&mut transcript, &EmptyOverlay, Some(cache));
+        for (range, expected) in [(0..32, 0x42), (32..64, 0x53)] {
+            let copied = device.copy_resident_metadata_range(offset, block_size, range)?;
+            assert_eq!(copied.as_deref(), Some([expected; 32].as_slice()));
+        }
+        assert_eq!(
+            device.copy_resident_metadata_range(ByteOffset::new(2048), block_size, 0..32)?,
+            None
+        );
+        assert!(matches!(
+            transcript.take_pending_request(),
+            Err(Error::DeviceIo)
+        ));
+
+        let cache = BlockCacheAccess::new(CacheReuse::Lookup(&mut storage), stamp, block_size);
+        let device =
+            OperationDevice::with_overlay(&mut transcript, &DescriptorOverlay, Some(cache));
+        assert_eq!(
+            device.copy_resident_metadata_range(offset, block_size, 32..64)?,
+            None
+        );
+        for reuse in [CacheReuse::Disabled, CacheReuse::Detached] {
+            let cache = BlockCacheAccess::new(reuse, stamp, block_size);
+            let device = OperationDevice::with_overlay(&mut transcript, &EmptyOverlay, Some(cache));
+            assert_eq!(
+                device.copy_resident_metadata_range(offset, block_size, 32..64)?,
+                None
+            );
+        }
+
+        let mut out = memory::repeated_vec(0_u8, 1024)?;
+        let mut read = |transcript: &mut StorageTranscript| {
+            let cache = BlockCacheAccess::new(CacheReuse::Disabled, stamp, block_size);
+            OperationDevice::with_overlay(transcript, &DescriptorOverlay, Some(cache))
+                .read_metadata_exact_at(offset, &mut out)
+        };
+        assert_eq!(read(&mut transcript), Err(Error::OperationSuspended));
+        let mut request = transcript.take_pending_request()?;
+        assert_eq!(request.offset(), Some(offset));
+        assert_eq!(request.byte_count(), 1024);
+        let StorageRequest::Read { buffer, .. } = &mut request else {
+            return Err(Error::DeviceIo);
+        };
+        buffer.fill(0x42);
+        transcript.complete(StorageCompletion::success(
+            CompletedStorageTransfer::from_request(request),
+            1024,
+        ))?;
+        read(&mut transcript)?;
+        assert_eq!(out.get(32..64), Some([0x6b; 32].as_slice()));
+        Ok(())
     }
 
     #[test]
