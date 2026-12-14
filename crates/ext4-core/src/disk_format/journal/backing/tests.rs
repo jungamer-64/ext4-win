@@ -110,8 +110,15 @@ fn valid_internal_layout_clones_keep_logical_and_physical_mapping() {
         let split =
             InternalJournalLayout::new(&[test_extent(2, 2, 30)?, test_extent(0, 2, 10)?], 4, 100)?;
         assert!(matches!(&split.extents, InternalJournalExtents::Many(_)));
+        let reversed =
+            InternalJournalLayout::new(&[test_extent(0, 2, 12)?, test_extent(2, 2, 10)?], 4, 100)?;
+        assert!(matches!(&reversed.extents, InternalJournalExtents::Many(_)));
 
-        for (layout, physical) in [(single, [10, 11, 12, 13]), (split, [10, 11, 30, 31])] {
+        for (layout, physical) in [
+            (single, [10, 11, 12, 13]),
+            (split, [10, 11, 30, 31]),
+            (reversed, [12, 13, 10, 11]),
+        ] {
             let original = JournalLocation::Internal(layout);
             let cloned = original.try_clone()?;
             assert_eq!(cloned, original);
@@ -127,6 +134,49 @@ fn valid_internal_layout_clones_keep_logical_and_physical_mapping() {
             }
             assert!(!cloned.contains_home_block(BlockAddress::new(20))?);
         }
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn physically_consecutive_maximal_extents_share_one_logical_mapping() {
+    let result = (|| -> Result<()> {
+        let block_size = BlockSize::from_superblock_log(0)?;
+        let layout = InternalJournalLayout::new(
+            &[
+                test_extent(32_768, 32_768, 33_768)?,
+                test_extent(0, 32_768, 1_000)?,
+            ],
+            65_536,
+            70_000,
+        )?;
+        assert!(matches!(&layout.extents, InternalJournalExtents::One(_)));
+        let location = JournalLocation::Internal(layout);
+        let cloned = location.try_clone()?;
+        assert_eq!(cloned, location);
+        assert_eq!(
+            cloned.superblock_offset(block_size)?,
+            block_size.offset_of(BlockAddress::new(1_000))?
+        );
+        for (logical, physical) in [
+            (0, 1_000),
+            (32_767, 33_767),
+            (32_768, 33_768),
+            (65_535, 66_535),
+        ] {
+            let block = BlockAddress::new(physical);
+            assert_eq!(
+                cloned.offset_of(logical, block_size)?,
+                block_size.offset_of(block)?
+            );
+            assert!(cloned.contains_home_block(block)?);
+        }
+        for block in [999, 66_536] {
+            assert!(!cloned.contains_home_block(BlockAddress::new(block))?);
+        }
+        cloned.validate_backing(JournalBackingLength(32_768))?;
+        cloned.validate_backing(JournalBackingLength(65_536))?;
         Ok(())
     })();
     assert_eq!(result, Ok(()));

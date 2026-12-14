@@ -387,7 +387,7 @@ pub(super) struct InternalJournalLayout {
 /// Inline storage for a contiguous journal, or owned storage for other layouts.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum InternalJournalExtents {
-    /// The entire journal is one initialized extent.
+    /// The entire journal maps to one contiguous physical run.
     One(JournalExtent),
     /// A fragmented journal, or an empty mapping with zero capacity.
     Many(Vec<JournalExtent>),
@@ -485,9 +485,9 @@ impl InternalJournalLayout {
             return Err(Error::UnsupportedJournal);
         }
         Ok(Self {
-            extents: match mapped.as_slice() {
-                [extent] => InternalJournalExtents::One(*extent),
-                _ => InternalJournalExtents::Many(mapped),
+            extents: match JournalExtent::contiguous_run(&mapped) {
+                Some(run) => InternalJournalExtents::One(run),
+                None => InternalJournalExtents::Many(mapped),
             },
         })
     }
@@ -534,6 +534,18 @@ struct JournalExtent {
 }
 
 impl JournalExtent {
+    /// Folds fully validated logical-order extents into one run only if physically consecutive.
+    fn contiguous_run(extents: &[Self]) -> Option<Self> {
+        let (first, remaining) = extents.split_first()?;
+        remaining.iter().try_fold(*first, |run, extent| {
+            (run.physical_end == extent.physical_start.get()).then_some(Self {
+                logical_end: extent.logical_end,
+                physical_end: extent.physical_end,
+                ..run
+            })
+        })
+    }
+
     /// Builds a checked journal extent from logical and physical bounds.
     /// # Errors
     ///
