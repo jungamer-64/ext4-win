@@ -81,4 +81,5 @@ pub use volume::{
     TrimAlignment, TrimBatchResult, TrimCompletion, TrimCompletionMismatch, TrimCursor,
     TrimFailure, TrimIoOutcome, TrimRange, TrimRequest, TrimScanOperation, TrimScanTransition,
     TrimSelection, ValidatedExternalJournal, VisibilityLease, VolumeGeometry, VolumeIdentity,
+    ZeroRangeAllocation,
 };

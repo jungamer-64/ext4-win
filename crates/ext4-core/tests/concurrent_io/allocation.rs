@@ -742,3 +742,55 @@ fn final_unlink_publishes_retirement_before_inode_reuse() -> Result<()> {
     assert_eq!(fixture_u32(&fixture.disk.filesystem, offset)?, 1);
     Ok(())
 }
+
+#[test]
+fn zero_range_preserves_edges_and_only_releases_whole_sparse_blocks() -> Result<()> {
+    use ext4_core::ZeroRangeAllocation;
+    for policy in [ZeroRangeAllocation::Retain, ZeroRangeAllocation::Release] {
+        let mut fixture = Fixture::new()?;
+        let id = fixture.a;
+        let width = fixture.epoch.geometry().block_size().bytes() as usize;
+        let mut bytes = vec![0xab; width * 4];
+        fixture.mutate(|pass| {
+            let file = pass.file(id)?;
+            pass.write_file_range(file, FileOffset::ZERO, &bytes)
+        })?;
+        let before = fixture.read(|pass| pass.load_node_metadata(NodeId::File(id)))?;
+        fixture.mutate(|pass| {
+            let file = pass.file(id)?;
+            pass.zero_file_range(
+                file,
+                FileOffset::from_bytes(7),
+                FileOffset::from_bytes((width * 4 - 3) as u64),
+                policy,
+            )
+        })?;
+        fixture.remount()?;
+        let after = fixture.read(|pass| pass.load_node_metadata(NodeId::File(id)))?;
+        assert_eq!(before.size(), after.size());
+        assert_eq!(
+            before.allocation_size() > after.allocation_size(),
+            policy == ZeroRangeAllocation::Release
+        );
+        fixture.read(|pass| pass.read_file(id, FileOffset::ZERO, &mut bytes))?;
+        assert_eq!(&bytes[..7], &[0xab; 7]);
+        assert!(bytes[7..width * 4 - 3].iter().all(|&b| b == 0));
+        assert_eq!(&bytes[width * 4 - 3..], &[0xab; 3]);
+        fixture.mutate(|pass| {
+            let file = pass.file(id)?;
+            pass.zero_file_range(
+                file,
+                FileOffset::from_bytes(8),
+                FileOffset::from_bytes(u64::MAX),
+                policy,
+            )
+        })?;
+        assert_eq!(
+            fixture
+                .read(|pass| pass.load_node_metadata(NodeId::File(id)))?
+                .size(),
+            before.size()
+        );
+    }
+    Ok(())
+}

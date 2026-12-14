@@ -79,5 +79,5 @@ pub use transaction::{
     NamespaceDestination, OrderedDataDurability, PendingCleanJournalDurability,
     PendingCommitDurability, PublishedMutation, ReservedMutation, ResolvedMutation,
     StorageRequestSequence, StorageRequestSequenceStep, TransactionDirectory, TransactionFile,
-    TransactionHardLinkSource, TransactionNode, TransactionSymlink,
+    TransactionHardLinkSource, TransactionNode, TransactionSymlink, ZeroRangeAllocation,
 };

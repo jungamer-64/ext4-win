@@ -345,6 +345,24 @@ impl Extent {
         ))
     }
 
+    /// Selects a nonempty logical subrange, keeping its physical displacement and state.
+    /// # Errors
+    /// Rejects a reversed or uncovered range before the physical address can be used for release.
+    pub(crate) fn subrange(self, first: u64, end: u64) -> Result<Self> {
+        if first >= end || end > self.end_logical() {
+            return Err(Error::InvalidExtentTree);
+        }
+        let logical = LogicalBlock::try_from(first)?;
+        let len = u16::try_from(end.checked_sub(first).ok_or(Error::InvalidExtentTree)?)
+            .map_err(|_| Error::InvalidExtentTree)?;
+        Ok(Self::from_parts(
+            logical,
+            ExtentLength::new(len)?,
+            self.physical_at(logical)?,
+            self.initialization,
+        ))
+    }
+
     /// Maps a logical block if it falls inside this extent.
     #[must_use]
     pub fn map_logical(self, logical_block: LogicalBlock) -> BlockMapping {

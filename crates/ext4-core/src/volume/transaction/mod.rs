@@ -10,6 +10,7 @@ pub(super) use fast_commit::resolve_delta_postconditions;
 mod commit;
 mod contiguous;
 mod file_data;
+pub use file_data::ZeroRangeAllocation;
 mod fscrypt;
 mod inline_data;
 mod inodes;

@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// Treatment of whole blocks covered by a zero write. Partial blocks retain their mapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ZeroRangeAllocation {
+    /// Retain allocated storage without allocating holes.
+    Retain,
+    /// Drop covered mappings, including unwritten reservations.
+    Release,
+}
+
 /// Allocation authority is absent from an EOF-bounded initialized overwrite.
 enum FileWritePlan {
     /// Every payload byte has a validated initialized physical destination.
@@ -244,7 +253,12 @@ impl MutationResolvePass<'_, '_, '_> {
                 }
                 FileWritePlan::AllocationChange(mut tree) => {
                     if offset.bytes() > inode.size().bytes() {
-                        pass.stage_visible_extension_gap(&inode, &tree, inode.size(), offset)?;
+                        pass.stage_initialized_zeroes(
+                            &inode,
+                            &tree,
+                            FileOffset::from_bytes(inode.size().bytes()),
+                            offset,
+                        )?;
                     }
                     if inode.protection().is_encrypted() {
                         pass.stage_encrypted_inode_stream_write(
@@ -446,21 +460,113 @@ impl MutationResolvePass<'_, '_, '_> {
         tree.replace_extents(updated)
     }
 
-    /// Stages zeroes for existing allocated blocks that become visible inside a sparse extension.
+    /// Clears the intersection of a half-open range with the file without changing EOF.
+    /// All mapping changes, quota deltas and partial block writes belong to the same edit.
+    /// # Errors
+    /// Rejects reversed bounds, protected data, unavailable keys and unstaged allocation or I/O.
+    pub fn zero_file_range(
+        &mut self,
+        file: TransactionFile,
+        start: FileOffset,
+        beyond: FileOffset,
+        allocation: ZeroRangeAllocation,
+    ) -> Result<()> {
+        self.edit(|pass| {
+            if start > beyond {
+                return Err(Error::InvalidWriteRange);
+            }
+            let (edit, mut raw_inode) = pass.mutation.edit_live_inode(file.inode())?;
+            let inode = raw_inode.parse()?;
+            pass.require_file_data_mutation(&inode)?;
+            let end = FileOffset::from_bytes(beyond.bytes().min(inode.size().bytes()));
+            if start < end {
+                if let InodeStorage::InlineData(data) = inode.storage() {
+                    let mut bytes = memory::copied_slice(data.file()?)?;
+                    let first =
+                        usize::try_from(start.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+                    let stop =
+                        usize::try_from(end.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+                    bytes
+                        .get_mut(first..stop)
+                        .ok_or(Error::DeviceRange)?
+                        .fill(0);
+                    if !pass.mutation.store_inline_file(&mut raw_inode, &bytes)? {
+                        return Err(Error::InvalidWriteRange);
+                    }
+                } else {
+                    let mut tree = pass.mutation.mutable_extent_tree(&inode)?;
+                    if allocation == ZeroRangeAllocation::Release {
+                        let width = u64::from(pass.mutation.volume.superblock.block_size().bytes());
+                        let first = round_up_div(start.bytes(), width)?;
+                        let stop = end
+                            .bytes()
+                            .checked_div(width)
+                            .ok_or(Error::InvalidSuperblock)?;
+                        if first < stop {
+                            pass.release_covered_blocks(&mut tree, first, stop)?;
+                        }
+                    }
+                    pass.stage_initialized_zeroes(&inode, &tree, start, end)?;
+                    if allocation == ZeroRangeAllocation::Release {
+                        pass.mutation.stage_extent_tree(&mut raw_inode, tree)?;
+                    }
+                }
+                pass.mutation.retire_file_privileges(&mut raw_inode)?;
+                raw_inode.touch_contents(pass.now)?;
+            }
+            pass.mutation
+                .inode_updates
+                .finish_edit(edit, raw_inode.into())?;
+            Ok(())
+        })
+    }
+
+    /// Splits at both logical boundaries before dropping individual cluster references.
+    /// # Errors
+    /// A malformed mapping, accounting failure or unavailable tree storage aborts the edit.
+    fn release_covered_blocks(
+        &mut self,
+        tree: &mut MutableExtentTree,
+        first: u64,
+        stop: u64,
+    ) -> Result<()> {
+        let mut kept = Vec::new();
+        for extent in tree.extents().iter().copied() {
+            let start = extent.logical_start().as_u64();
+            let end = extent.end_logical();
+            let left = first.max(start);
+            let right = stop.min(end);
+            if left >= right {
+                kept.try_push(extent)?;
+                continue;
+            }
+            if start < left {
+                kept.try_push(extent.subrange(start, left)?)?;
+            }
+            self.mutation
+                .free_extent(extent.subrange(left, right)?, 0)?;
+            if right < end {
+                kept.try_push(extent.subrange(right, end)?)?;
+            }
+        }
+        tree.replace_extents(kept)
+    }
+
+    /// Stages zeroes only where mapped contents can be visible, using the file encryption key.
     /// # Errors
     ///
     /// Returns an error when extent arithmetic overflows, encryption fails, or zero writes cannot
     /// be staged.
-    fn stage_visible_extension_gap(
+    fn stage_initialized_zeroes(
         &mut self,
         inode: &Inode,
         tree: &MutableExtentTree,
-        old_size: FileSize,
-        write_offset: FileOffset,
+        start: FileOffset,
+        end: FileOffset,
     ) -> Result<()> {
         let persistence = inode.data_persistence();
-        let gap_start = old_size.bytes();
-        let gap_end = write_offset.bytes();
+        let gap_start = start.bytes();
+        let gap_end = end.bytes();
         if gap_start >= gap_end {
             return Ok(());
         }
@@ -895,10 +1001,10 @@ impl MutationResolvePass<'_, '_, '_> {
             }
             if new_size > inode.size() {
                 let tree = pass.mutation.mutable_extent_tree(&inode)?;
-                pass.stage_visible_extension_gap(
+                pass.stage_initialized_zeroes(
                     &inode,
                     &tree,
-                    inode.size(),
+                    FileOffset::from_bytes(inode.size().bytes()),
                     FileOffset::from_bytes(new_size.bytes()),
                 )?;
             }
