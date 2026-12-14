@@ -1099,8 +1099,14 @@ fn write_regular_file_windowed(
         let total =
             NonZeroUsize::new(range.length()).ok_or(DriverError::InternalInvariantViolation)?;
         let mut windows = DataTransferWindows::new(total);
+        // A suspended inode read restarts this pass without touching the input.
+        // Keep allocation failure ahead of terminal selection errors as before.
+        let selected = match mutation.file(file_id) {
+            Err(error @ ext4_core::Error::OperationSuspended) => return Err(error.into()),
+            result => result,
+        };
         let mut snapshot = DriverVec::try_repeated_copy(0_u8, windows.snapshot_capacity())?;
-        let file = mutation.file(file_id)?;
+        let file = selected?;
         while let Some(window) = windows.next_window()? {
             let chunk = snapshot
                 .as_mut_slice()
