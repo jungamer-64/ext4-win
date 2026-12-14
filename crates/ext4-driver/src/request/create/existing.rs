@@ -10,6 +10,7 @@ use crate::{
         CreateTargetRequirement, PendingIrpLease, RegularFileWriteAccess,
     },
     kernel::status::{DriverError, DriverResult},
+    metadata::WindowsNodeMetadata,
     request::{ea::CreateEa, paging_file},
     state::{
         CommittedNodeStreamMetadata, ExistingStreamResidency, FileControlBlock,
@@ -260,9 +261,24 @@ impl CommittedOpenTarget {
         operations: &MountedVolumeAccess<'_>,
         read: &mut impl CommittedReadPass,
     ) -> DriverResult<Self> {
+        let metadata = crate::metadata::load_node_metadata(read, node.node)?;
+        Self::from_snapshot(node, operations, metadata)
+    }
+
+    /// Binds the selected node to metadata already observed in this committed pass.
+    /// # Errors
+    /// Returns a node identity invariant or a stream size conversion failure.
+    fn from_snapshot(
+        node: ResolvedNode,
+        operations: &MountedVolumeAccess<'_>,
+        metadata: WindowsNodeMetadata,
+    ) -> DriverResult<Self> {
+        if metadata.node() != node.node {
+            return Err(DriverError::InternalInvariantViolation);
+        }
         let stream = CommittedNodeStreamMetadata::new(
             NodeStreamMetadata::try_from_snapshot(
-                crate::metadata::load_node_metadata(read, node.node)?,
+                metadata,
                 operations.volume_geometry().cluster_size(),
             )?,
             operations.current_epoch_sequence(),
@@ -591,7 +607,7 @@ pub(super) fn resume_existing_open<'a, P: CreatePass>(
         metadata,
         device,
     };
-    let owner = owner.authorize_existing(pending.target.node, mutation)?;
+    let (owner, _) = owner.authorize_existing(pending.target.node, mutation)?;
     let current_policy =
         CreateHandlePolicy::from_authorized(parameters, owner.granted_access(), device)?;
     if current_policy != pending.policy {
@@ -787,7 +803,7 @@ pub(super) fn open_existing_node(
     checked_oplock: Option<&CheckedCreateOplock>,
 ) -> DriverResult<CreateResolution> {
     let node = target.node;
-    let mut request = owner.authorize_existing(node, mutation)?;
+    let (mut request, metadata) = owner.authorize_existing(node, mutation)?;
     let parameters = request.parameters();
     let disposition = parameters.disposition();
     validate_existing_leaf_options(
@@ -829,7 +845,7 @@ pub(super) fn open_existing_node(
     }
     let checked_oplock = checked_oplock.ok_or(DriverError::InternalInvariantViolation)?;
     let deletion = prepare_create_deletion(policy, node, &target.location, mutation)?;
-    let target = CommittedOpenTarget::observe(target, operations, mutation)?;
+    let target = CommittedOpenTarget::from_snapshot(target, operations, metadata)?;
     let mut pending = PendingExistingCreateOpen::prepare(
         &mut request,
         target,

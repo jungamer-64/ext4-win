@@ -18,6 +18,7 @@ use crate::{
     },
     kernel::status::{DriverError, DriverResult},
     memory,
+    metadata::WindowsNodeMetadata,
     request::{
         ea::CreateEa,
         reparse::{NodeSymlinkReparsePoint, UnparsedPathLength},
@@ -381,7 +382,7 @@ impl<'a> CreateCompletionOwner<'a> {
         })
     }
 
-    /// Authorizes one existing object and consumes unvalidated completion authority.
+    /// Authorizes an existing object and returns its same-pass metadata with attachment authority.
     /// # Errors
     ///
     /// Returns metadata/descriptor errors or native denial without producing attachment authority.
@@ -389,7 +390,7 @@ impl<'a> CreateCompletionOwner<'a> {
         mut self,
         node: NodeId,
         read: &mut P,
-    ) -> DriverResult<AuthorizedOpen<'a>> {
+    ) -> DriverResult<(AuthorizedOpen<'a>, WindowsNodeMetadata)> {
         let metadata = {
             let xattrs = read.read_xattrs(node)?;
             crate::request::ea::authorize_open_from_xattrs(
@@ -397,7 +398,7 @@ impl<'a> CreateCompletionOwner<'a> {
                 self.parameters.no_ea_knowledge(),
             )?;
             let inode = read.load_node_metadata(node)?;
-            crate::metadata::WindowsNodeMetadata::from_ext4(inode, &xattrs)?
+            WindowsNodeMetadata::from_ext4(inode, &xattrs)?
         };
         let descriptor = CreateSecurityDescriptor::for_node(read, node, self.identity)?;
         let required = self.parameters.existing_operation_required_access();
@@ -419,10 +420,13 @@ impl<'a> CreateCompletionOwner<'a> {
         {
             return Err(DriverError::AccessDenied);
         }
-        Ok(AuthorizedOpen {
-            owner: self,
-            granted_access,
-        })
+        Ok((
+            AuthorizedOpen {
+                owner: self,
+                granted_access,
+            },
+            metadata,
+        ))
     }
     /// Authorizes the containing directory independently of the observed leaf.
     /// Replacement authority is checked against the target during set-information.
@@ -508,7 +512,7 @@ fn open_or_create<P: CreatePass>(
                 return Err(DriverError::InvalidParameter);
             }
             operations.authorize_create()?;
-            let owner =
+            let (owner, _) =
                 owner.authorize_existing(NodeId::Directory(DirectoryNodeId::ROOT), mutation)?;
             return prepare_volume_open(owner, create_ea)
                 .map(PreparedOpen::Volume)
