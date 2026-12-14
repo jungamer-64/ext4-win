@@ -91,6 +91,23 @@ fn verity_covers_staged_ordered_and_journaled_file_images() -> Result<()> {
             })?;
             assert_eq!(zeroes, [0; 8]);
         }
+        fixture.remount()?;
+        let mut small = [0xff; 8];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut small))?,
+            ReadBytes::from_usize(4)
+        );
+        assert_eq!(&small, b"oXYZ\xff\xff\xff\xff");
+        let mut spanning = [0xff; 13];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(
+                created,
+                FileOffset::from_bytes(8189),
+                &mut spanning
+            ))?,
+            ReadBytes::from_usize(13)
+        );
+        assert_eq!(&spanning, b"\0\0\0created\0\0\0");
     }
     Ok(())
 }

@@ -820,7 +820,12 @@ impl EpochReadView<'_, '_> {
             .checked_div(block_bytes_u64)
             .ok_or(Error::InvalidVerityMetadata)?;
         let mut data_block = memory::repeated_vec(0_u8, block_bytes)?;
-        let mut proof_block = memory::repeated_vec(0_u8, block_bytes)?;
+        // A single data block authenticates directly against the descriptor root.
+        let mut proof_block = if plan.verifier.tree_bytes() == 0 {
+            Vec::new()
+        } else {
+            memory::repeated_vec(0_u8, block_bytes)?
+        };
 
         for data_block_index in first_block..=final_block {
             data_block.fill(0);
