@@ -79,7 +79,6 @@ pub(in crate::volume) fn prepare_orphan_batch(
         return Err(Error::InvalidOrphanTracking);
     }
     let mut inode = RecoverableOrphanInode::parse(raw)?;
-    let truncating = matches!(&inode, RecoverableOrphanInode::Truncating(_));
     let quotas = superblock.has_internal_quotas();
     let ownership = if quotas {
         Some((
@@ -138,7 +137,9 @@ pub(in crate::volume) fn prepare_orphan_batch(
             retired_inodes,
         )?;
     }
-    let (clusters, mut next_superblock) = if truncating && mutation.cluster_deltas.is_empty() {
+    // Reclaiming the inode alone changes its bitmap and counters, not cluster ownership.
+    // Check after attribute and quota work, which can also change cluster references.
+    let (clusters, mut next_superblock) = if mutation.cluster_deltas.is_empty() {
         mutation.volume.committed_clusters()?.validate_deltas(&[])?;
         (
             OrphanClusterCompletion::Unchanged,

@@ -290,7 +290,7 @@ fn track_truncation_to_zero(fixture: &mut Fixture) -> Result<()> {
     track_legacy_chain_head(disk, node)
 }
 
-/// Adds a linked file with a terminal next pointer to the fixture's orphan chain.
+/// Adds a file with a terminal next pointer to the fixture's orphan chain.
 /// # Errors
 /// Returns fixture superblock offset or checksum image failures.
 fn track_legacy_chain_head(disk: &mut Disk, node: NodeId) -> Result<()> {
@@ -316,6 +316,79 @@ fn track_legacy_chain_head(disk: &mut Disk, node: NodeId) -> Result<()> {
     {
         *target = byte;
     }
+    Ok(())
+}
+
+#[test]
+fn terminal_empty_orphan_reclaims_only_its_inode_once() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let root = DirectoryNodeId::ROOT;
+    let name = Ext4Name::new(b"empty-orphan")?;
+    let free_inodes = fixture_u32(&fixture.disk.filesystem, 1040)?;
+    let free_clusters = fixture.epoch.geometry().free_cluster_count();
+    let directory = fixture
+        .read(|pass| pass.node_data_allocation(NodeId::Directory(root), FileOffset::ZERO))?
+        .ok_or(Error::InvalidExtentTree)?;
+    assert_eq!(directory.end().bytes(), 4096);
+    let start = usize::try_from(directory.physical().ok_or(Error::DeviceRange)?.get())
+        .map_err(|_| Error::DeviceRange)?;
+    let end = start.checked_add(4096).ok_or(Error::DeviceRange)?;
+    let before = fixture
+        .disk
+        .filesystem
+        .get(start..end)
+        .ok_or(Error::DeviceRange)?
+        .to_vec();
+    let create = |pass: &mut MutationResolvePass<'_, '_, '_>| {
+        let parent = pass.directory(root)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        Ok(pass.create_file(parent, &name, metadata)?.id())
+    };
+    let file = fixture.mutate(create)?;
+    let node = NodeId::File(file);
+    assert_eq!(
+        fixture
+            .read(|pass| pass.load_node_metadata(node))?
+            .allocation_size()
+            .bytes(),
+        0
+    );
+    assert_eq!(fixture.epoch.geometry().free_cluster_count(), free_clusters);
+    let allocated = fixture_u32(&fixture.disk.filesystem, 1040)?;
+    assert_eq!(allocated.checked_add(1), Some(free_inodes));
+
+    // Model a still-open, unlinked file: restore the original checksummed directory
+    // block, keep the inode allocated and put its zero-link record on the chain.
+    let disk = &mut fixture.disk;
+    let block = disk
+        .filesystem
+        .get_mut(start..end)
+        .ok_or(Error::DeviceRange)?;
+    for (byte, saved) in block.iter_mut().zip(before) {
+        *byte = saved;
+    }
+    let inode = fixture_inode_offset(disk, node)?;
+    let record = disk
+        .filesystem
+        .get_mut(inode..)
+        .ok_or(Error::InvalidInode)?;
+    let flags = fixture_u32(record, 32)?;
+    record.get_mut(26..28).ok_or(Error::InvalidInode)?.fill(0);
+    disk.encode_inode(node, flags, None)?;
+    track_legacy_chain_head(disk, node)?;
+
+    for _ in 0..2 {
+        fixture.remount()?;
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, 1256)?, 0);
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, 1040)?, free_inodes);
+        assert_eq!(fixture.epoch.geometry().free_cluster_count(), free_clusters);
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(root, &name))?,
+            ChildLookup::NotFound
+        ));
+    }
+    assert_eq!(fixture.mutate(create)?, file);
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, 1040)?, allocated);
     Ok(())
 }
 
