@@ -318,10 +318,8 @@ impl EpochReadView<'_, '_> {
         inode_id: InodeId,
         name: &XattrName,
     ) -> Result<Option<XattrValue>> {
-        self.read_inode_xattrs(inode_id)?
-            .get(name)
-            .map(XattrValue::try_clone)
-            .transpose()
+        // The set is an owned read snapshot; move its value without changing the inode.
+        self.read_inode_xattrs(inode_id)?.remove(name)
     }
 
     /// Resolves a context against the operation's key snapshot and records its freshness dependency.
