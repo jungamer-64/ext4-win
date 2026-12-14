@@ -103,12 +103,10 @@ impl WindowsName {
         })
     }
 
-    /// Converts a raw ext4 name if Windows can represent it without escaping.
-    ///
+    /// Borrows a representable component and counts its Windows code units.
     /// # Errors
-    /// Returns `InvalidName` for invalid UTF-8 or characters outside the Windows namespace.
-    /// Allocation can fail for an otherwise representable name.
-    pub(crate) fn from_ext4(name: &Ext4Name) -> DriverResult<Self> {
+    /// Rejects invalid UTF-8, forbidden characters and unit count overflow.
+    fn ext4_text(name: &Ext4Name) -> DriverResult<(&str, usize)> {
         let text = str::from_utf8(name.bytes()).map_err(|_| DriverError::InvalidName)?;
         let mut units = 0_usize;
         for ch in text.chars() {
@@ -122,6 +120,16 @@ impl WindowsName {
                 .checked_add(ch.len_utf16())
                 .ok_or(DriverError::InvalidBufferSize)?;
         }
+        Ok((text, units))
+    }
+
+    /// Converts a raw ext4 name if Windows can represent it without escaping.
+    ///
+    /// # Errors
+    /// Returns `InvalidName` for invalid UTF-8 or characters outside the Windows namespace.
+    /// Allocation can fail for an otherwise representable name.
+    pub(crate) fn from_ext4(name: &Ext4Name) -> DriverResult<Self> {
+        let (text, units) = Self::ext4_text(name)?;
         let mut utf16 = DriverVec::try_with_capacity(units)?;
         for unit in text.encode_utf16() {
             utf16
@@ -168,6 +176,19 @@ impl WindowsName {
     pub(crate) fn equals(&self, requested: &Self) -> bool {
         self.utf16 == requested.utf16
     }
+
+    /// Compares a validated component with the same Windows mapping for each UTF-16 unit.
+    fn matches_upcased(
+        &self,
+        units: usize,
+        candidate: impl Iterator<Item = u16>,
+        upcase: fn(u16) -> u16,
+    ) -> bool {
+        units == self.utf16.len()
+            && candidate
+                .zip(self.utf16.iter())
+                .all(|(left, right)| upcase(left) == upcase(*right))
+    }
 }
 
 /// Requested Windows-visible spelling and the caller's comparison authority.
@@ -200,15 +221,30 @@ impl<'name> WindowsNameLookup<'name> {
     pub(crate) fn matches(self, candidate: &WindowsName) -> bool {
         match self {
             Self::Exact(name) => candidate.equals(name),
-            Self::CaseInsensitive { name, upcase } => {
-                candidate.utf16.len() == name.utf16.len()
-                    && candidate
-                        .utf16
-                        .iter()
-                        .zip(name.utf16.iter())
-                        .all(|(left, right)| upcase(*left) == upcase(*right))
-            }
+            Self::CaseInsensitive { name, upcase } => name.matches_upcased(
+                candidate.utf16.len(),
+                candidate.utf16.iter().copied(),
+                upcase,
+            ),
         }
+    }
+
+    /// Tests a sibling spelling without allocating a Windows name. Unrepresentable
+    /// siblings are invisible and cannot shadow a DOS alias.
+    /// # Errors
+    /// Propagates failures other than an unrepresentable spelling.
+    pub(crate) fn matches_visible_ext4(self, candidate: &Ext4Name) -> DriverResult<bool> {
+        let (text, units) = match WindowsName::ext4_text(candidate) {
+            Ok(projected) => projected,
+            Err(DriverError::InvalidName) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        Ok(match self {
+            Self::Exact(name) => text.encode_utf16().eq(name.utf16.iter().copied()),
+            Self::CaseInsensitive { name, upcase } => {
+                name.matches_upcased(units, text.encode_utf16(), upcase)
+            }
+        })
     }
 }
 
@@ -325,6 +361,38 @@ mod tests {
         assert!(!lookup.matches(&decomposed));
         assert!(!super::WindowsNameLookup::Exact(&upper).matches(&lower));
         assert!(WindowsName::from_ext4(&ext4_core::Ext4Name::new(b"a:b")?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_sibling_projection_preserves_alias_shadowing() -> super::DriverResult<()> {
+        use super::{Ext4Name, WindowsNameLookup};
+
+        let omitted = Ext4Name::new(b"File:1.Txt")?;
+        for (requested, sibling, shadows) in [
+            ("FILE~1.TXT", "FILE~1.TXT", true),
+            ("FILE~1.TXT", "File~1.Txt", true),
+            ("FILE~1.TXT", "File~2.Txt", false),
+            ("FILE~1.TXT", "File~1.TxtX", false),
+            ("A\u{65e5}\u{1f4c1}", "a\u{65e5}\u{1f4c1}", true),
+            ("A\u{65e5}\u{1f4c1}", "a\u{65e5}\u{1f4c2}", false),
+        ] {
+            let name = WindowsName::from_ext4(&Ext4Name::new(requested.as_bytes())?)?;
+            let lookup = WindowsNameLookup::CaseInsensitive {
+                name: &name,
+                upcase: |unit| match unit {
+                    0x61..=0x7a => unit ^ 0x20,
+                    _ => unit,
+                },
+            };
+            let sibling = Ext4Name::new(sibling.as_bytes())?;
+            let owned = WindowsName::from_ext4(&sibling)?;
+            assert_eq!(lookup.matches_visible_ext4(&sibling)?, shadows);
+            assert_eq!(lookup.matches(&owned), shadows);
+            let exact = WindowsNameLookup::Exact(&name);
+            assert_eq!(exact.matches_visible_ext4(&sibling)?, exact.matches(&owned));
+            assert!(!lookup.matches_visible_ext4(&omitted)?);
+        }
         Ok(())
     }
 

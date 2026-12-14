@@ -439,17 +439,13 @@ fn visible_alias_candidate(
         return Ok(None);
     };
     let windows = alias.windows_name()?;
+    let lookup = NameCase::Insensitive.lookup(&windows);
     let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
     while let Some(entry) = read.next_directory_entry(&mut reader)? {
         if entry.entry().name() == name {
             continue;
         }
-        let long = match WindowsName::from_ext4(entry.entry().name()) {
-            Ok(long) => long,
-            Err(DriverError::InvalidName) => continue,
-            Err(error) => return Err(error),
-        };
-        if NameCase::Insensitive.lookup(&windows).matches(&long) {
+        if lookup.matches_visible_ext4(entry.entry().name())? {
             return Ok(None);
         }
     }
