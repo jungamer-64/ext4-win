@@ -2181,6 +2181,16 @@ impl Inode {
         &self.data.storage
     }
 
+    /// Takes the decoded visible payload of an inline regular file.
+    /// # Errors
+    /// Returns wrong-inode-kind without an inline file payload.
+    pub(crate) fn into_inline_file_bytes(self) -> Result<Vec<u8>> {
+        match self.data.storage {
+            InodeStorage::InlineData(InodeInlineData::File(bytes)) => Ok(bytes),
+            _ => Err(Error::WrongInodeKind),
+        }
+    }
+
     /// Returns the extent root when this inode uses extents.
     ///
     /// # Errors

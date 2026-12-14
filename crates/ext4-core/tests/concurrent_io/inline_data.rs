@@ -273,6 +273,69 @@ fn full_inline_rewrites_keep_short_suffix_and_extent_fallback() -> Result<()> {
 }
 
 #[test]
+fn inline_partial_edits_preserve_both_regions_and_public_attributes() -> Result<()> {
+    let mut fixture = inline_fixture()?;
+    let file = fixture.a;
+    let node = NodeId::File(file);
+    let name = XattrName::new(XattrNamespace::User, b"tag")?;
+    let mut expected = [b'p'; 96];
+    fixture.mutate(|pass| {
+        let target = pass.node(node)?;
+        pass.set_xattr(
+            target,
+            XattrName::new(XattrNamespace::User, b"tag")?,
+            XattrValue::new(b"kept")?,
+        )?;
+        let target = pass.file(file)?;
+        pass.write_file_range(target, FileOffset::ZERO, &expected)
+    })?;
+
+    let patch = *b"cross-split!";
+    fixture.mutate(|pass| {
+        let target = pass.file(file)?;
+        pass.write_file_range(target, FileOffset::from_bytes(55), &patch)
+    })?;
+    let expected_patch: &mut [u8; 12] = expected
+        .get_mut(55..67)
+        .ok_or(Error::DeviceRange)?
+        .try_into()
+        .map_err(|_| Error::DeviceRange)?;
+    *expected_patch = patch;
+    fixture.remount()?;
+    let mut actual = [0; 96];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+        ReadBytes::from_usize(expected.len())
+    );
+    assert_eq!(actual, expected);
+
+    fixture.mutate(|pass| {
+        let target = pass.file(file)?;
+        pass.zero_file_range(
+            target,
+            FileOffset::from_bytes(57),
+            FileOffset::from_bytes(64),
+            ZeroRangeAllocation::Retain,
+        )
+    })?;
+    expected.get_mut(57..64).ok_or(Error::DeviceRange)?.fill(0);
+    fixture.remount()?;
+    let metadata = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(metadata.size().bytes(), 96);
+    assert_eq!(metadata.allocation_size().bytes(), 0);
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+        ReadBytes::from_usize(expected.len())
+    );
+    assert_eq!(actual, expected);
+    let tag = fixture
+        .read(|pass| pass.read_xattr(node, &name))?
+        .ok_or(Error::InvalidXattr)?;
+    assert_eq!(tag.bytes(), b"kept");
+    Ok(())
+}
+
+#[test]
 fn inline_directories_enumerate_move_grow_and_delete() -> Result<()> {
     let mut fixture = inline_fixture()?;
     let owner = Ext4Owner::new(Ext4Uid::from_u32(1000), Ext4Gid::from_u32(1000));

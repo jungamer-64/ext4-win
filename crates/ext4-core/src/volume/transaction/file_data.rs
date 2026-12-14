@@ -276,13 +276,20 @@ impl MutationResolvePass<'_, '_, '_> {
                         // This write supplies the complete successor, including any extension.
                         bytes
                     } else {
-                        let mut payload = memory::repeated_vec(0, total)?;
-                        memory::copy_exact(
+                        let mut payload = if total == previous.len() {
+                            // The parsed inode owns a copy; the raw record is still
+                            // the authoritative input if inline storage cannot fit.
+                            inode.into_inline_file_bytes()?
+                        } else {
+                            let mut payload = memory::repeated_vec(0, total)?;
+                            memory::copy_exact(
+                                payload
+                                    .get_mut(..previous.len())
+                                    .ok_or(Error::DeviceRange)?,
+                                previous,
+                            )?;
                             payload
-                                .get_mut(..previous.len())
-                                .ok_or(Error::DeviceRange)?,
-                            previous,
-                        )?;
+                        };
                         let start =
                             usize::try_from(offset.bytes()).map_err(|_| Error::DeviceRange)?;
                         let end = start
@@ -541,8 +548,8 @@ impl MutationResolvePass<'_, '_, '_> {
             pass.require_file_data_mutation(&inode)?;
             let end = FileOffset::from_bytes(beyond.bytes().min(inode.size().bytes()));
             if start < end {
-                if let InodeStorage::InlineData(data) = inode.storage() {
-                    let mut bytes = memory::copied_slice(data.file()?)?;
+                if matches!(inode.storage(), InodeStorage::InlineData(_)) {
+                    let mut bytes = inode.into_inline_file_bytes()?;
                     let first =
                         usize::try_from(start.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
                     let stop =
