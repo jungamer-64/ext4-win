@@ -544,10 +544,17 @@ pub(crate) fn set_external_xattr_refcount(
 /// Returns an error when public xattr names collide or both sets contain a private fscrypt context.
 pub(crate) fn merge_xattr_sets(left: InodeXattrSet, right: InodeXattrSet) -> Result<InodeXattrSet> {
     let mut entries = left.public.entries;
-    let right_entries = right.public.entries;
+    let mut right_entries = right.public.entries;
     if entries.is_empty() {
         entries = right_entries;
     } else {
+        if entries
+            .len()
+            .checked_add(right_entries.len())
+            .is_some_and(|total| total > entries.capacity() && total <= right_entries.capacity())
+        {
+            core::mem::swap(&mut entries, &mut right_entries);
+        }
         entries
             .try_reserve_exact(right_entries.len())
             .map_err(|_| Error::OutOfMemory)?;
@@ -1980,6 +1987,72 @@ mod tests {
             merged.inline_data.as_ref().map(XattrValue::bytes),
             Some(b"tail".as_slice())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_uses_right_spare_rows_only_when_left_cannot_fit() -> crate::Result<()> {
+        for left_has_room in [false, true] {
+            let mut left = InodeXattrSet::from_parts(
+                XattrSet::from_entries(vec![(
+                    XattrName::new(XattrNamespace::User, b"m")?,
+                    XattrValue::new(b"middle")?,
+                )])?,
+                Some(XattrValue::new(&[0xA5; 40])?),
+            );
+            let mut right = InodeXattrSet::from_parts(
+                XattrSet::from_entries(vec![
+                    (
+                        XattrName::new(XattrNamespace::User, b"z")?,
+                        XattrValue::new(b"last")?,
+                    ),
+                    (
+                        XattrName::new(XattrNamespace::User, b"a")?,
+                        XattrValue::new(b"first")?,
+                    ),
+                ])?,
+                None,
+            );
+            right.set_inline_data(XattrValue::new(b"tail")?);
+            right
+                .public
+                .entries
+                .try_reserve_exact(1)
+                .map_err(|_| crate::Error::OutOfMemory)?;
+            if left_has_room {
+                left.public
+                    .entries
+                    .try_reserve_exact(2)
+                    .map_err(|_| crate::Error::OutOfMemory)?;
+            }
+            assert_eq!(left.public.entries.capacity() >= 3, left_has_room);
+            let storage = if left_has_room {
+                left.public.entries.as_ptr()
+            } else {
+                right.public.entries.as_ptr()
+            };
+            let merged = merge_xattr_sets(left, right)?;
+            assert_eq!(merged.public.entries.as_ptr(), storage);
+            assert!(
+                merged
+                    .public()
+                    .entries()
+                    .map(|(name, value)| (name.local(), value.bytes()))
+                    .eq([
+                        (b"a".as_slice(), b"first".as_slice()),
+                        (b"m".as_slice(), b"middle".as_slice()),
+                        (b"z".as_slice(), b"last".as_slice()),
+                    ])
+            );
+            assert_eq!(
+                merged.encryption_context().map(XattrValue::bytes),
+                Some([0xA5; 40].as_slice())
+            );
+            assert_eq!(
+                merged.inline_data.as_ref().map(XattrValue::bytes),
+                Some(b"tail".as_slice())
+            );
+        }
         Ok(())
     }
 
