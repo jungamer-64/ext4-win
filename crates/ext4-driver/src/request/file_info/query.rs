@@ -259,8 +259,8 @@ pub(super) fn query_file_information(
                 position,
                 ea_size,
             };
-            let mut output = DriverVec::try_repeated_copy(0_u8, length.as_usize())?;
-            let packed = pack_all_information(output.as_mut_slice(), &snapshot, name.as_slice())?;
+            let (output, packed) =
+                stage_all_information(length.as_usize(), &snapshot, name.as_slice())?;
             request.with_active(|active| {
                 let source = output
                     .as_slice()
@@ -395,8 +395,7 @@ fn query_hard_link_information(
 ) -> DriverResult<IrpCompletion> {
     let links = read.read_hard_links(target)?;
     let links = WindowsHardLinks::try_from_ext4(&links, read)?;
-    let mut packed = DriverVec::try_repeated_copy(0_u8, length.as_usize())?;
-    let result = pack_hard_link_information(packed.as_mut_slice(), &links)?;
+    let (packed, result) = stage_hard_link_information(length.as_usize(), &links)?;
     request.with_active(|active| {
         let output = active.buffered_output(length)?;
         let destination = output
@@ -533,20 +532,20 @@ const HARD_LINK_ENTRY_NAME_LENGTH_OFFSET: usize = 16;
 /// Offset of FileName in FILE_LINK_ENTRY_INFORMATION.
 const HARD_LINK_ENTRY_NAME_OFFSET: usize = 20;
 
-/// Packs FILE_LINKS_INFORMATION and as many complete aligned entries as the output can hold.
+/// Stages FILE_LINKS_INFORMATION and complete entries without allocating unused caller capacity.
 /// # Errors
 ///
 /// Returns an error when the header is truncated, no entries were supplied, record arithmetic
-/// overflows, or a field cannot be written inside the output buffer.
-fn pack_hard_link_information(
-    output: &mut [u8],
+/// overflows, allocation fails, or a field cannot be written inside the output buffer.
+fn stage_hard_link_information(
+    capacity: usize,
     links: &WindowsHardLinks,
-) -> DriverResult<HardLinkInformationPacking> {
+) -> DriverResult<(DriverVec<u8>, HardLinkInformationPacking)> {
     let entries = links.entries();
     if entries.is_empty() {
         return Err(DriverError::InternalInvariantViolation);
     }
-    if output.len() < HARD_LINKS_HEADER_SIZE {
+    if capacity < HARD_LINKS_HEADER_SIZE {
         return Err(DriverError::InfoLengthMismatch);
     }
 
@@ -562,11 +561,13 @@ fn pack_hard_link_information(
             .checked_add(size)
             .ok_or(DriverError::InvalidBufferSize)?;
     }
-    let bytes_needed = u32::try_from(bytes_needed).map_err(|_| DriverError::InvalidBufferSize)?;
+    let needed_wire = u32::try_from(bytes_needed).map_err(|_| DriverError::InvalidBufferSize)?;
+    let mut packed = DriverVec::try_repeated_copy(0_u8, capacity.min(bytes_needed))?;
+    let output = packed.as_mut_slice();
 
     clear_record(output, 0, HARD_LINKS_HEADER_SIZE)?;
     LittleEndianOutput::new(output)
-        .write_u32(wire_offset(HARD_LINKS_BYTES_NEEDED_OFFSET), bytes_needed)?;
+        .write_u32(wire_offset(HARD_LINKS_BYTES_NEEDED_OFFSET), needed_wire)?;
     let mut written = HARD_LINKS_HEADER_SIZE;
     let mut information = HARD_LINKS_HEADER_SIZE;
     let mut entries_returned = 0_usize;
@@ -608,10 +609,13 @@ fn pack_hard_link_information(
         wire_offset(HARD_LINKS_ENTRIES_RETURNED_OFFSET),
         u32::try_from(entries_returned).map_err(|_| DriverError::InvalidBufferSize)?,
     )?;
-    Ok(HardLinkInformationPacking {
-        information,
-        all_entries_returned: entries_returned == entries.len(),
-    })
+    Ok((
+        packed,
+        HardLinkInformationPacking {
+            information,
+            all_entries_returned: entries_returned == entries.len(),
+        },
+    ))
 }
 
 /// Packs one FILE_LINK_ENTRY_INFORMATION record.
@@ -1483,6 +1487,24 @@ struct AllFileInformation {
     position: i64,
     /// Packed Windows EA charge from the same epoch as metadata.
     ea_size: u32,
+}
+
+/// Stages only the aggregate record the caller can receive, keeping the Windows minimum.
+/// # Errors
+/// Returns a layout, allocation, or packing error before caller output is published.
+fn stage_all_information(
+    capacity: usize,
+    snapshot: &AllFileInformation,
+    name: &[u16],
+) -> DriverResult<(DriverVec<u8>, FileInformationPacking)> {
+    let required = ALL_INFORMATION_NAME_OFFSET
+        .checked_add(FILE_NAME_INFORMATION_NAME_OFFSET)
+        .and_then(|prefix| prefix.checked_add(core::mem::size_of_val(name)))
+        .ok_or(DriverError::InvalidBufferSize)?
+        .max(ALL_INFORMATION_MIN_SIZE);
+    let mut output = DriverVec::try_repeated_copy(0_u8, capacity.min(required))?;
+    let packing = pack_all_information(output.as_mut_slice(), snapshot, name)?;
+    Ok((output, packing))
 }
 
 /// Packs FILE_ALL_INFORMATION without deriving handle rights or stream sizes from inode data.

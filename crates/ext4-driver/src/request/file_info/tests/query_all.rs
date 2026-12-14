@@ -84,3 +84,52 @@ fn all_information_preserves_partial_progress_and_minimum_size() {
     );
     assert!(short.iter().all(|byte| *byte == 0xA5));
 }
+
+#[test]
+fn all_information_stages_only_the_returnable_name_prefix() {
+    let snapshot = snapshot();
+    assert!(snapshot.is_some());
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    for (name, capacity, staged_length, expected_completion) in [
+        ([].as_slice(), 4096, 104, IrpCompletion::from_usize(100)),
+        (
+            [0x005C].as_slice(),
+            4096,
+            104,
+            IrpCompletion::from_usize(102),
+        ),
+        (
+            [0x005C, 0x0064, 0x005C, 0x0066].as_slice(),
+            4096,
+            108,
+            IrpCompletion::from_usize(108),
+        ),
+        (
+            [0x005C, 0x0064, 0x005C, 0x0066].as_slice(),
+            105,
+            105,
+            IrpCompletion::buffer_overflow(104),
+        ),
+    ] {
+        let staged = super::stage_all_information(capacity, &snapshot, name);
+        assert!(staged.is_ok());
+        let Ok((bytes, packed)) = staged else {
+            return;
+        };
+        assert_eq!(bytes.len(), staged_length);
+        assert_eq!(packed.completion(), expected_completion);
+        let wire_name = bytes.as_slice().get(100..packed.information());
+        assert!(wire_name.is_some());
+        let Some(wire_name) = wire_name else {
+            return;
+        };
+        let expected_name: alloc::vec::Vec<u8> = name
+            .iter()
+            .flat_map(|unit| unit.to_le_bytes())
+            .take(wire_name.len())
+            .collect();
+        assert_eq!(wire_name, expected_name.as_slice());
+    }
+}

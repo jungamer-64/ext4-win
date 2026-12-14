@@ -44,41 +44,48 @@ fn standard_link_information_rejects_short_output() {
 
 #[test]
 fn hard_link_information_packs_complete_aligned_entries() {
-    let links = windows_hard_links(&[(7, &[u16::from(b'a')]), (11, &[u16::from(b'b'), 0x00E9])]);
+    let links = windows_hard_links(&[
+        (7, &[u16::from(b'a')]),
+        (11, &[u16::from(b'b'), 0x00E9, 0x3001]),
+    ]);
     assert!(links.is_some());
     let Some(links) = links else {
         return;
     };
-    let mut output = vec![0xA5_u8; 56];
-
-    let packed = super::pack_hard_link_information(&mut output, &links);
+    let staged = super::stage_hard_link_information(4096, &links);
+    assert!(staged.is_ok());
+    let Ok((output, packed)) = staged else {
+        return;
+    };
+    let output = output.as_slice();
+    assert_eq!(output.len(), 58);
     assert_eq!(
         packed,
-        Ok(super::HardLinkInformationPacking {
-            information: 56,
+        super::HardLinkInformationPacking {
+            information: 58,
             all_entries_returned: true,
-        })
+        }
     );
     assert_eq!(
-        le_u32(&output, super::HARD_LINKS_BYTES_NEEDED_OFFSET),
-        Some(56)
+        le_u32(output, super::HARD_LINKS_BYTES_NEEDED_OFFSET),
+        Some(58)
     );
     assert_eq!(
-        le_u32(&output, super::HARD_LINKS_ENTRIES_RETURNED_OFFSET),
+        le_u32(output, super::HARD_LINKS_ENTRIES_RETURNED_OFFSET),
         Some(2)
     );
 
     let first = super::HARD_LINKS_HEADER_SIZE;
     assert_eq!(
-        le_u32(&output, first + super::HARD_LINK_ENTRY_NEXT_OFFSET),
+        le_u32(output, first + super::HARD_LINK_ENTRY_NEXT_OFFSET),
         Some(24)
     );
     assert_eq!(
-        le_u64(&output, first + super::HARD_LINK_ENTRY_PARENT_ID_OFFSET),
+        le_u64(output, first + super::HARD_LINK_ENTRY_PARENT_ID_OFFSET),
         Some(7)
     );
     assert_eq!(
-        le_u32(&output, first + super::HARD_LINK_ENTRY_NAME_LENGTH_OFFSET),
+        le_u32(output, first + super::HARD_LINK_ENTRY_NAME_LENGTH_OFFSET),
         Some(1)
     );
     assert_eq!(
@@ -92,28 +99,25 @@ fn hard_link_information_packs_complete_aligned_entries() {
     let second = first + 24;
     assert_eq!(output.get(first_name_end..second), Some([0, 0].as_slice()));
     assert_eq!(
-        le_u32(&output, second + super::HARD_LINK_ENTRY_NEXT_OFFSET),
+        le_u32(output, second + super::HARD_LINK_ENTRY_NEXT_OFFSET),
         Some(0)
     );
     assert_eq!(
-        le_u64(&output, second + super::HARD_LINK_ENTRY_PARENT_ID_OFFSET),
+        le_u64(output, second + super::HARD_LINK_ENTRY_PARENT_ID_OFFSET),
         Some(11)
     );
     assert_eq!(
-        le_u32(&output, second + super::HARD_LINK_ENTRY_NAME_LENGTH_OFFSET),
-        Some(2)
+        le_u32(output, second + super::HARD_LINK_ENTRY_NAME_LENGTH_OFFSET),
+        Some(3)
     );
     assert_eq!(
         output.get(
             second + super::HARD_LINK_ENTRY_NAME_OFFSET
-                ..second + super::HARD_LINK_ENTRY_NAME_OFFSET + 4
+                ..second + super::HARD_LINK_ENTRY_NAME_OFFSET + 6
         ),
-        Some([b'b', 0, 0xE9, 0].as_slice())
+        Some([b'b', 0, 0xE9, 0, 0x01, 0x30].as_slice())
     );
-    assert_eq!(
-        packed.and_then(super::HardLinkInformationPacking::completion),
-        IrpCompletion::from_usize(56)
-    );
+    assert_eq!(packed.completion(), IrpCompletion::from_usize(58));
 }
 
 #[test]
@@ -124,59 +128,70 @@ fn hard_link_information_returns_only_complete_entries_on_overflow() {
         return;
     };
 
-    let mut one_entry = vec![0xA5_u8; 30];
-    let packed = super::pack_hard_link_information(&mut one_entry, &links);
+    let staged = super::stage_hard_link_information(31, &links);
+    assert!(staged.is_ok());
+    let Ok((one_entry, packed)) = staged else {
+        return;
+    };
+    assert_eq!(one_entry.len(), 31);
     assert_eq!(
         packed,
-        Ok(super::HardLinkInformationPacking {
+        super::HardLinkInformationPacking {
             information: 30,
             all_entries_returned: false,
-        })
+        }
     );
     assert_eq!(
-        le_u32(&one_entry, super::HARD_LINKS_BYTES_NEEDED_OFFSET),
+        le_u32(one_entry.as_slice(), super::HARD_LINKS_BYTES_NEEDED_OFFSET),
         Some(56)
     );
     assert_eq!(
-        le_u32(&one_entry, super::HARD_LINKS_ENTRIES_RETURNED_OFFSET),
+        le_u32(
+            one_entry.as_slice(),
+            super::HARD_LINKS_ENTRIES_RETURNED_OFFSET
+        ),
         Some(1)
     );
     assert_eq!(
         le_u32(
-            &one_entry,
+            one_entry.as_slice(),
             super::HARD_LINKS_HEADER_SIZE + super::HARD_LINK_ENTRY_NEXT_OFFSET
         ),
         Some(0)
     );
-    assert_eq!(
-        packed.and_then(super::HardLinkInformationPacking::completion),
-        IrpCompletion::buffer_overflow(30)
-    );
+    assert_eq!(packed.completion(), IrpCompletion::buffer_overflow(30));
 
-    let mut header_only = [0xA5_u8; super::HARD_LINKS_HEADER_SIZE];
-    let packed = super::pack_hard_link_information(&mut header_only, &links);
+    let staged = super::stage_hard_link_information(super::HARD_LINKS_HEADER_SIZE, &links);
+    assert!(staged.is_ok());
+    let Ok((header_only, packed)) = staged else {
+        return;
+    };
     assert_eq!(
         packed,
-        Ok(super::HardLinkInformationPacking {
+        super::HardLinkInformationPacking {
             information: super::HARD_LINKS_HEADER_SIZE,
             all_entries_returned: false,
-        })
+        }
     );
     assert_eq!(
-        le_u32(&header_only, super::HARD_LINKS_BYTES_NEEDED_OFFSET),
+        le_u32(
+            header_only.as_slice(),
+            super::HARD_LINKS_BYTES_NEEDED_OFFSET
+        ),
         Some(56)
     );
     assert_eq!(
-        le_u32(&header_only, super::HARD_LINKS_ENTRIES_RETURNED_OFFSET),
+        le_u32(
+            header_only.as_slice(),
+            super::HARD_LINKS_ENTRIES_RETURNED_OFFSET
+        ),
         Some(0)
     );
 
-    let mut truncated = [0xA5_u8; super::HARD_LINKS_HEADER_SIZE - 1];
     assert_eq!(
-        super::pack_hard_link_information(&mut truncated, &links),
+        super::stage_hard_link_information(super::HARD_LINKS_HEADER_SIZE - 1, &links),
         Err(DriverError::InfoLengthMismatch)
     );
-    assert!(truncated.iter().all(|byte| *byte == 0xA5));
 }
 
 #[test]
