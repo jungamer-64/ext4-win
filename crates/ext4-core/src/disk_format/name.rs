@@ -106,6 +106,8 @@ pub(crate) enum InvalidEncodingPolicy {
 pub(crate) enum NameKey<'a> {
     /// Borrowed raw component, including a whole-name invalid-encoding fallback.
     Opaque(&'a [u8]),
+    /// Admitted Unicode whose complete normalized key is the original byte sequence.
+    Identity(&'a [u8]),
     /// Complete normalized name, potentially longer than an on-disk directory component.
     Unicode(Vec<u8>),
 }
@@ -113,7 +115,7 @@ impl NameKey<'_> {
     /// Bytes used identically by equality and index hashing.
     pub(crate) fn bytes(&self) -> &[u8] {
         match self {
-            Self::Opaque(bytes) => bytes,
+            Self::Opaque(bytes) | Self::Identity(bytes) => bytes,
             Self::Unicode(bytes) => bytes,
         }
     }
@@ -139,11 +141,10 @@ impl NameSemantics {
         match self {
             Self::Bytewise => Ok(NameKey::Opaque(bytes)),
             Self::Folded(policy) => match normalization::fold(bytes) {
-                Ok(bytes) => Ok(NameKey::Unicode(bytes)),
                 Err(Error::InvalidName) if policy == InvalidEncodingPolicy::Opaque => {
                     Ok(NameKey::Opaque(bytes))
                 }
-                Err(error) => Err(error),
+                result => result,
             },
         }
     }
@@ -188,6 +189,57 @@ mod tests {
             Ext4Name::validate_bytes(bytes)?;
             assert_eq!(Ext4Name::new(bytes)?.bytes(), bytes);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn admitted_identity_names_share_their_key_and_preserve_hash_bytes() -> Result<()> {
+        use crate::disk_format::directory_hash::DirectoryHashScheme;
+        use crate::disk_format::superblock::{
+            DirectoryHashSeed, DirectoryHashSignedness, DirectoryHashVersion,
+        };
+        let scheme = DirectoryHashScheme::from_metadata(
+            DirectoryHashSeed::from_words([0; 4]),
+            DirectoryHashVersion::HalfMd4,
+            DirectoryHashSignedness::Unsigned,
+        );
+        let longest = [b'z'; 255];
+        for flags in [0, 1] {
+            let names = NameSemantics::from_encoding(1, flags)?;
+            for bytes in [
+                b"readme-42.txt".as_slice(),
+                "\u{6771}\u{4eac}\u{99c5}".as_bytes(),
+                longest.as_slice(),
+            ] {
+                let name = Ext4Name::new(bytes)?;
+                let key = names.key(name.bytes())?;
+                assert_eq!(key.bytes(), bytes);
+                assert!(matches!(key, NameKey::Identity(_)));
+                assert!(core::ptr::eq(key.bytes(), name.bytes()));
+                assert_eq!(names.hash(&name, scheme)?, scheme.hash(bytes));
+            }
+            for (input, expected) in [
+                ("x\u{6771}A\u{df}", "x\u{6771}ass"),
+                ("q\u{6771}\u{301}\u{323}", "q\u{6771}\u{323}\u{301}"),
+                ("ab\u{301}\u{200d}\u{323}", "ab\u{301}\u{323}"),
+                ("z\u{301}\u{300}", "z\u{301}\u{300}"),
+                ("a\u{200d}", "a"),
+                ("\u{200d}", ""),
+            ] {
+                let name = Ext4Name::new(input.as_bytes())?;
+                let key = names.key(name.bytes())?;
+                assert!(matches!(key, NameKey::Unicode(_)));
+                assert_eq!(key.bytes(), expected.as_bytes());
+                assert_eq!(names.hash(&name, scheme)?, scheme.hash(expected.as_bytes()));
+                assert_eq!(name.bytes(), input.as_bytes());
+            }
+        }
+        let future = "id-X\u{1fae0}".as_bytes();
+        let strict = NameSemantics::from_encoding(1, 1)?;
+        assert_eq!(strict.key(future).err(), Some(Error::InvalidName));
+        let opaque = NameSemantics::from_encoding(1, 0)?.key(future)?;
+        assert!(matches!(opaque, NameKey::Opaque(_)));
+        assert!(core::ptr::eq(opaque.bytes(), future));
         Ok(())
     }
 
@@ -244,7 +296,10 @@ mod tests {
                 }
                 Ok(bytes)
             };
-            assert_eq!(normalization::fold(&decode(input)?)?, decode(expected)?);
+            assert_eq!(
+                normalization::fold(&decode(input)?)?.bytes(),
+                decode(expected)?
+            );
         }
         Ok(())
     }

@@ -4,6 +4,7 @@
 //! emitted alongside the table in the build output and retained in distributions.
 //! The build generator owns its layout and verifies authenticated normalization vectors.
 
+use super::NameKey;
 use crate::{Error, Result, memory::FallibleVec as _};
 use alloc::vec::Vec;
 
@@ -113,14 +114,19 @@ impl Table {
     /// Expands each closed scalar mapping, then stably orders the resulting non-starters.
     /// # Errors
     /// Preserves allocation, malformed artifact and invalid Unicode errors.
-    fn apply(self, input: &str) -> Result<Vec<(char, u8)>> {
+    fn apply(self, input: &str) -> Result<NameKey<'_>> {
         let mut output = Vec::new();
         let mut segment_start = 0_usize;
-        for cp in input.chars() {
+        let mut first_record = None;
+        for (offset, cp) in input.char_indices() {
             let mut identity = [0; 4];
             let mapping = match self.record(u32::from(cp))? {
+                // U121CF03 omits only identity mappings of class zero. No later mark
+                // can reorder across this prefix of starters, so keep it as UTF-8.
+                None if first_record.is_none() => continue,
                 None => cp.encode_utf8(&mut identity),
                 Some(record) => {
+                    first_record.get_or_insert(offset);
                     let field = 4_usize;
                     let start = usize::try_from(word(record, field)?)
                         .map_err(|_| Error::ArithmeticOverflow)?;
@@ -159,7 +165,11 @@ impl Table {
                 }
             }
         }
-        Ok(output)
+        let Some(start) = first_record else {
+            return Ok(NameKey::Identity(input.as_bytes()));
+        };
+        let prefix = input.as_bytes().get(..start).ok_or(Error::InvalidName)?;
+        encode(prefix, output).map(NameKey::Unicode)
     }
 }
 /// Validates the original input, expands closed scalar mappings, then orders their results.
@@ -167,7 +177,7 @@ impl Table {
 /// using its result class; reordering the original scalar sequence first produces different keys.
 /// # Errors
 /// Returns invalid UTF-8, unsupported-age scalars, allocation or malformed generated data errors.
-pub(super) fn fold(bytes: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn fold(bytes: &[u8]) -> Result<NameKey<'_>> {
     let input = core::str::from_utf8(bytes).map_err(|_| Error::InvalidName)?;
     let table = Table::load()?;
     for cp in input.chars() {
@@ -175,13 +185,14 @@ pub(super) fn fold(bytes: &[u8]) -> Result<Vec<u8>> {
             return Err(Error::InvalidName);
         }
     }
-    encode(table.apply(input)?)
+    table.apply(input)
 }
-/// Encodes owned ordered scalars through fallible byte growth.
+/// Appends the ordered suffix to the unchanged prefix through fallible byte growth.
 /// # Errors
 /// Returns allocation failure.
-fn encode(scalars: Vec<(char, u8)>) -> Result<Vec<u8>> {
+fn encode(prefix: &[u8], scalars: Vec<(char, u8)>) -> Result<Vec<u8>> {
     let mut output = Vec::new();
+    output.try_extend_from_slice(prefix)?;
     for (cp, _) in scalars {
         let mut bytes = [0; 4];
         output.try_extend_from_slice(cp.encode_utf8(&mut bytes).as_bytes())?;
