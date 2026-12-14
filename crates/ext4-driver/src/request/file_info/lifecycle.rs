@@ -319,8 +319,7 @@ pub(crate) fn stage_cleanup_deletion(
             // target allocation until this batch commits, defers, or aborts before external effects.
             target_pointer.as_ref()
         };
-        let parent = mutation.load_directory(target.parent())?;
-        match mutation.lookup_child(parent.id(), target.name())? {
+        match mutation.lookup_child(target.parent(), target.name())? {
             ChildLookup::Found(child) if *child.node() == plan.node => {}
             ChildLookup::Found(_) | ChildLookup::Special(_) | ChildLookup::NotFound => {
                 return Err(DriverError::CannotDelete);

@@ -740,9 +740,8 @@ impl ResolvedNode {
                 self.node == NodeId::Directory(DirectoryNodeId::ROOT)
             }
             OpenedLocation::DirectoryEntry { parent, name } => {
-                let parent = read.load_directory(*parent)?;
                 matches!(
-                    read.lookup_child(parent.id(), name)?,
+                    read.lookup_child(*parent, name)?,
                     ChildLookup::Found(child) if *child.node() == self.node
                 )
             }

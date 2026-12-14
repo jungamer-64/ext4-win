@@ -1446,8 +1446,7 @@ pub(crate) fn validate_pending_deletion(
     target: &FileDeleteTarget,
     readonly: DeleteReadonlyPolicy,
 ) -> DriverResult<()> {
-    let parent = read.load_directory(target.parent())?;
-    match read.lookup_child(parent.id(), target.name())? {
+    match read.lookup_child(target.parent(), target.name())? {
         ChildLookup::Found(child) if *child.node() == node => {}
         ChildLookup::Found(_) | ChildLookup::Special(_) | ChildLookup::NotFound => {
             return Err(DriverError::CannotDelete);
@@ -2005,8 +2004,7 @@ fn validate_rename_source(
     name: &Ext4Name,
     node: NodeId,
 ) -> DriverResult<()> {
-    let parent = read.load_directory(parent)?;
-    match read.lookup_child(parent.id(), name)? {
+    match read.lookup_child(parent, name)? {
         ChildLookup::Found(child) if *child.node() == node => Ok(()),
         ChildLookup::Found(_) | ChildLookup::Special(_) | ChildLookup::NotFound => {
             Err(DriverError::ObjectNameNotFound)
