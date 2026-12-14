@@ -638,7 +638,20 @@ fn attribute_value_entries_in_shared_blocks_have_one_reference() -> Result<()> {
             node,
             XattrName::new(XattrNamespace::User, b"shared")?,
             XattrValue::new(b"replacement")?,
-        )
+        )?;
+        assert_eq!(
+            pass.staged_node_metadata(NodeId::File(a))?
+                .allocation_size()
+                .bytes(),
+            4096 + 4096 + 4 * 8192
+        );
+        assert_eq!(
+            pass.staged_node_metadata(NodeId::File(b))?
+                .allocation_size()
+                .bytes(),
+            4096 + 4096 + 5 * 8192
+        );
+        Ok(())
     })?;
     fixture.remount()?;
     assert_eq!(

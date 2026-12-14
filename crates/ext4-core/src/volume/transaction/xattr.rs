@@ -18,9 +18,44 @@ pub(super) fn xattr_image(
     staged: &[BlockImage],
     block: BlockAddress,
 ) -> Result<Vec<u8>> {
-    if let Some(staged) = staged.iter().rev().find(|image| image.block == block) {
-        return memory::copied_slice(&staged.bytes);
+    if let Some(bytes) = staged_xattr_bytes(staged, block) {
+        return memory::copied_slice(bytes);
     }
+    read_committed_xattr_image(volume, block)
+}
+
+/// Projects one result from a staged or committed xattr block without retaining a borrow.
+/// # Errors
+/// Propagates device reads, allocation, and any projection failure.
+pub(super) fn with_xattr_image<T>(
+    volume: &mut EpochReadView<'_, '_>,
+    staged: &[BlockImage],
+    block: BlockAddress,
+    project: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
+    if let Some(bytes) = staged_xattr_bytes(staged, block) {
+        project(bytes)
+    } else {
+        project(&read_committed_xattr_image(volume, block)?)
+    }
+}
+
+/// Borrows the latest staged image for one physical xattr block.
+fn staged_xattr_bytes(staged: &[BlockImage], block: BlockAddress) -> Option<&[u8]> {
+    staged
+        .iter()
+        .rev()
+        .find(|image| image.block == block)
+        .map(|image| image.bytes.as_slice())
+}
+
+/// Reads exactly one whole xattr block through the epoch's device view.
+/// # Errors
+/// Returns invalid offsets, allocation failure, or suspended storage reads.
+fn read_committed_xattr_image(
+    volume: &mut EpochReadView<'_, '_>,
+    block: BlockAddress,
+) -> Result<Vec<u8>> {
     let block_size = volume.superblock.block_size();
     let mut bytes = memory::repeated_vec(
         0_u8,

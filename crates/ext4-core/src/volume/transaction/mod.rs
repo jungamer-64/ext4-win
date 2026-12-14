@@ -1684,11 +1684,17 @@ impl MetadataMutation<'_, '_> {
         if let Some(block) = raw_inode.xattr_block()? {
             ranges.try_push(InodeAllocationClusterRange::from_block(superblock, block)?)?;
             if value_inodes {
-                let bytes = self.xattr_block_bytes(block)?;
-                let external =
-                    xattr_storage::parse_external_xattr_block(&bytes, block, &superblock)?;
+                let charge = xattr::with_xattr_image(
+                    &mut self.volume,
+                    &self.xattr_updates,
+                    block,
+                    |bytes| {
+                        xattr_storage::parse_external_xattr_block(bytes, block, &superblock)?
+                            .attribute_value_allocation(superblock)
+                    },
+                )?;
                 attribute_bytes = attribute_bytes
-                    .checked_add(external.attribute_value_allocation(superblock)?.bytes())
+                    .checked_add(charge.bytes())
                     .ok_or(Error::ArithmeticOverflow)?;
             }
         }

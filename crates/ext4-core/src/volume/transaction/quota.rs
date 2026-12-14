@@ -655,10 +655,14 @@ impl InodeCharge {
             let body = xattr_storage::parse_inline_xattrs(raw.inline_xattr_region()?)?;
             inodes = inodes.saturating_add(body.attribute_references().count());
             if let Some(block) = raw.xattr_block()? {
-                let bytes = super::xattr::xattr_image(volume, xattrs, block)?;
-                let external =
-                    xattr_storage::parse_external_xattr_block(&bytes, block, &superblock)?;
-                inodes = inodes.saturating_add(external.attribute_references().count());
+                let references = super::xattr::with_xattr_image(volume, xattrs, block, |bytes| {
+                    Ok(
+                        xattr_storage::parse_external_xattr_block(bytes, block, &superblock)?
+                            .attribute_references()
+                            .count(),
+                    )
+                })?;
+                inodes = inodes.saturating_add(references);
             }
         }
         Ok(InodeCharge {
