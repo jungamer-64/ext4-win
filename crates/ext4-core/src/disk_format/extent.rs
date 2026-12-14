@@ -699,11 +699,7 @@ impl MutableExtentTree {
                 .checked_add(1)
                 .ok_or(Error::ArithmeticOverflow)?;
             let bytes = serialize_external_extent_node(block_size, 0, chunk, context)?;
-            let block_bytes = memory::copied_slice(&bytes)?;
-            external_blocks.try_push(SerializedExtentBlock {
-                block,
-                bytes: block_bytes,
-            })?;
+            external_blocks.try_push(SerializedExtentBlock { block, bytes })?;
             nodes.try_push(SerializedNode {
                 first_logical: chunk
                     .first()
@@ -711,7 +707,6 @@ impl MutableExtentTree {
                     .logical_start(),
                 depth: 0,
                 block,
-                bytes,
             })?;
             remaining_extents = remainder;
         }
@@ -740,16 +735,11 @@ impl MutableExtentTree {
                     .ok_or(Error::ArithmeticOverflow)?;
                 let bytes =
                     serialize_external_index_node(block_size, parent_depth, chunk, context)?;
-                let block_bytes = memory::copied_slice(&bytes)?;
-                external_blocks.try_push(SerializedExtentBlock {
-                    block,
-                    bytes: block_bytes,
-                })?;
+                external_blocks.try_push(SerializedExtentBlock { block, bytes })?;
                 parents.try_push(SerializedNode {
                     first_logical: chunk.first().ok_or(Error::InvalidExtentTree)?.first_logical,
                     depth: parent_depth,
                     block,
-                    bytes,
                 })?;
                 remaining_nodes = remainder;
             }
@@ -791,6 +781,11 @@ impl SerializedExtentTree {
     pub fn external_blocks(&self) -> &[SerializedExtentBlock] {
         self.external_blocks.as_slice()
     }
+
+    /// Transfers the encoded external blocks to a staging consumer.
+    pub(crate) fn into_external_blocks(self) -> Vec<SerializedExtentBlock> {
+        self.external_blocks
+    }
 }
 
 /// Serialized external extent metadata block.
@@ -814,6 +809,11 @@ impl SerializedExtentBlock {
     pub fn bytes(&self) -> &[u8] {
         self.bytes.as_slice()
     }
+
+    /// Transfers the physical identity and full encoded byte allocation together.
+    pub(crate) fn into_parts(self) -> (BlockAddress, Vec<u8>) {
+        (self.block, self.bytes)
+    }
 }
 
 /// Serialized external node used while building parent indexes.
@@ -825,8 +825,6 @@ struct SerializedNode {
     depth: u16,
     /// Physical block containing this node.
     block: BlockAddress,
-    /// Full block image.
-    bytes: Vec<u8>,
 }
 
 /// External extent node waiting to be read in depth-first disk order.
@@ -1537,7 +1535,8 @@ fn extent_block_checksum(
 )]
 mod tests {
     use super::{
-        EXTENT_LEN_INITIALIZED_MAX, ExtentInitialization, ExtentLength, ExtentTreeContext,
+        EXTENT_LEN_INITIALIZED_MAX, Extent, ExtentInitialization, ExtentLength, ExtentTree,
+        ExtentTreeContext, LogicalBlock, MutableExtentTree, SerializedExtentBlock,
         parse_extent_length, refresh_external_extent_block_checksum,
         verify_external_extent_block_checksum,
     };
@@ -1545,6 +1544,82 @@ mod tests {
     use crate::disk::endian::{put_le_u16, put_le_u32};
     use crate::disk_format::inode::{InodeExtentRoot, InodeId};
     use crate::error::Error;
+    use crate::memory::FallibleVec;
+    use alloc::vec::Vec;
+
+    /// Read the freshly serialized external blocks by their physical addresses.
+    struct SerializedExtentReader<'a>(&'a [SerializedExtentBlock]);
+
+    impl super::ExtentNodeReader for SerializedExtentReader<'_> {
+        fn read_extent_bytes(&mut self, offset: ByteOffset, out: &mut [u8]) -> crate::Result<()> {
+            let image = self
+                .0
+                .iter()
+                .find(|image| image.block().get().checked_mul(1024) == Some(offset.get()))
+                .ok_or(Error::DeviceIo)?;
+            crate::memory::copy_exact(out, image.bytes())
+        }
+    }
+
+    #[test]
+    fn checksummed_multilevel_extent_tree_round_trips_owned_images() -> crate::Result<()> {
+        let block_size = BlockSize::from_superblock_log(0)?;
+        let context = ExtentTreeContext::metadata_csum(0x37aa_851a, InodeId::try_from(12)?, 4);
+        let len = ExtentLength::new(1)?;
+        let mut extents = Vec::new();
+        for logical in (0..680_u64).step_by(2) {
+            let physical =
+                BlockAddress::new(logical.checked_add(2000).ok_or(Error::ArithmeticOverflow)?);
+            let first = LogicalBlock::try_from(logical)?;
+            extents.try_push(if logical.is_multiple_of(4) {
+                Extent::initialized(first, len, physical)
+            } else {
+                Extent::uninitialized(first, len, physical)
+            })?;
+        }
+        let mut tree = MutableExtentTree::from_extents(extents)?;
+        assert_eq!(tree.required_metadata_blocks(block_size)?, 6);
+        let mut reserved = Vec::new();
+        for block in 100..106 {
+            reserved.try_push(BlockAddress::new(block))?;
+        }
+        tree.set_metadata_blocks(reserved);
+        let serialized = tree.serialize(block_size, context)?;
+        assert!(
+            serialized
+                .external_blocks()
+                .iter()
+                .map(|image| image.block().get())
+                .eq(100..106)
+        );
+        let root = InodeExtentRoot::from_bytes(*serialized.inode_root());
+        let mut reader = SerializedExtentReader(serialized.external_blocks());
+        let parsed = ExtentTree::load_inode_tree(&root, block_size, &mut reader, context)?;
+        assert_eq!(parsed.extents(), tree.extents());
+        assert!(
+            parsed
+                .metadata_blocks
+                .iter()
+                .map(|block| block.get())
+                .eq([105, 100, 101, 102, 103, 104])
+        );
+
+        let first = serialized
+            .external_blocks()
+            .first()
+            .ok_or(Error::DeviceIo)?
+            .bytes()
+            .as_ptr();
+        let (block, bytes) = serialized
+            .into_external_blocks()
+            .into_iter()
+            .next()
+            .ok_or(Error::DeviceIo)?
+            .into_parts();
+        assert_eq!(block.get(), 100);
+        assert_eq!(bytes.as_ptr(), first);
+        Ok(())
+    }
 
     /// Independently encoded 1 KiB external leaves at blocks 10 and 11.
     struct ExternalNodes {

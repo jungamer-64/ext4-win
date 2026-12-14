@@ -1594,7 +1594,7 @@ impl MetadataMutation<'_, '_> {
             block_size,
             crate::volume::orphan::extent_context(self.volume.superblock, &data),
         )?;
-        self.stage_serialized_extent_tree(raw_inode, &serialized)?;
+        self.stage_serialized_extent_tree(raw_inode, serialized)?;
         self.set_inode_allocation_size(raw_inode, Some(&tree))
     }
 
@@ -1683,21 +1683,19 @@ impl MetadataMutation<'_, '_> {
         Ok(FileAllocationSize::from_bytes(bytes))
     }
 
-    /// Copies a serialized extent tree into the inode and metadata block staging areas.
+    /// Writes the serialized inode root, then transfers external blocks into staging.
     /// # Errors
     ///
-    /// Returns an error when the serialized inode-root extent payload cannot be written.
+    /// Returns an error when the inode-root extent payload cannot be written or staging cannot grow.
     fn stage_serialized_extent_tree(
         &mut self,
         raw_inode: &mut impl ExtentInodeRecord,
-        serialized: &SerializedExtentTree,
+        serialized: SerializedExtentTree,
     ) -> Result<()> {
         raw_inode.set_extent_root_bytes(serialized.inode_root())?;
-        for block in serialized.external_blocks() {
-            self.extent_updates.try_push(BlockImage {
-                block: block.block(),
-                bytes: memory::copied_slice(block.bytes())?,
-            })?;
+        for image in serialized.into_external_blocks() {
+            let (block, bytes) = image.into_parts();
+            self.extent_updates.try_push(BlockImage { block, bytes })?;
         }
         Ok(())
     }
