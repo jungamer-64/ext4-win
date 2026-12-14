@@ -93,10 +93,11 @@ impl MetadataMutation<'_, '_> {
             prefix.get_mut(4..).ok_or(Error::DeviceRange)?,
             first.bytes(),
         )?;
-        set.set_inline_data(XattrValue::new(second.bytes())?);
+        let second_len = second.bytes().len();
+        set.set_inline_data(XattrValue::from_owned(second.into_bytes())?);
 
         let length = 60_usize
-            .checked_add(second.bytes().len())
+            .checked_add(second_len)
             .ok_or(Error::ArithmeticOverflow)?;
         let size = self
             .volume
