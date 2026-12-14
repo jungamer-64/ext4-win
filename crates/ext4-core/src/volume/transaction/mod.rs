@@ -1091,7 +1091,7 @@ impl MutationResolvePass<'_, '_, '_> {
     /// semantics outside the write domain.
     pub fn node(&mut self, id: NodeId) -> Result<TransactionNode> {
         self.edit(|pass| {
-            let inode = pass.mutation.raw_inode_for_policy(id.inode())?.parse()?;
+            let inode = pass.mutation.inode_for_policy(id.inode())?;
             let _metadata = inode.metadata_mutation()?;
             match (id, inode.kind()) {
                 (NodeId::File(_), InodeKind::File)
@@ -1108,7 +1108,7 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Returns an error when the inode is not a regular file or cannot be read.
     pub fn file(&mut self, id: FileNodeId) -> Result<TransactionFile> {
         self.edit(|pass| {
-            let inode = pass.mutation.raw_inode_for_policy(id.inode())?.parse()?;
+            let inode = pass.mutation.inode_for_policy(id.inode())?;
             if inode.kind() != InodeKind::File {
                 return Err(Error::WrongInodeKind);
             }
@@ -1122,7 +1122,7 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Returns an error when the inode is not a directory or cannot be read.
     pub fn directory(&mut self, id: DirectoryNodeId) -> Result<TransactionDirectory> {
         self.edit(|pass| {
-            let inode = pass.mutation.raw_inode_for_policy(id.inode())?.parse()?;
+            let inode = pass.mutation.inode_for_policy(id.inode())?;
             if inode.kind() != InodeKind::Directory {
                 return Err(Error::WrongInodeKind);
             }
@@ -1137,7 +1137,7 @@ impl MutationResolvePass<'_, '_, '_> {
     /// mutation semantics outside the write domain.
     pub fn symlink(&mut self, id: SymlinkNodeId) -> Result<TransactionSymlink> {
         self.edit(|pass| {
-            let inode = pass.mutation.raw_inode_for_policy(id.inode())?.parse()?;
+            let inode = pass.mutation.inode_for_policy(id.inode())?;
             if inode.kind() != InodeKind::Symlink {
                 return Err(Error::WrongInodeKind);
             }
@@ -1152,7 +1152,7 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Returns an error when the typed identity does not match the inode or names a directory.
     pub fn hard_link_source(&mut self, id: HardLinkNodeId) -> Result<TransactionHardLinkSource> {
         self.edit(|pass| {
-            let inode = pass.mutation.raw_inode_for_policy(id.inode())?.parse()?;
+            let inode = pass.mutation.inode_for_policy(id.inode())?;
             let _namespace = inode.namespace_mutation()?;
             match (id, inode.kind()) {
                 (HardLinkNodeId::File(_), InodeKind::File)
@@ -1572,6 +1572,16 @@ impl MetadataMutation<'_, '_> {
             return raw_inode.clone_live();
         }
         self.volume.read_live_inode_record(inode_id)
+    }
+
+    /// Parses the staged live record without cloning it, or reads the committed live record.
+    /// # Errors
+    /// Returns a non-live staged record, committed read, or inode parse failure.
+    fn inode_for_policy(&mut self, inode_id: InodeId) -> Result<Inode> {
+        if let Some(record) = self.inode_updates.find(inode_id) {
+            return record.live()?.parse();
+        }
+        self.volume.read_live_inode_record(inode_id)?.parse()
     }
 
     /// Loads a mutable extent tree for an inode selected by this transaction.

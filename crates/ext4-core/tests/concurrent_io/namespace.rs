@@ -646,6 +646,69 @@ fn append_only_inode_retains_its_names_and_link_count() -> Result<()> {
 }
 
 #[test]
+fn public_selectors_observe_new_staged_inodes_before_publication() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let committed = fixture.a;
+    let alias = Ext4Name::new(b"alias")?;
+    let target = SymlinkTarget::new(b"payload")?;
+    let (directory, file, symlink) = fixture.mutate(|pass| {
+        assert_eq!(pass.file(committed)?.id(), committed);
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let directory = pass
+            .create_directory(
+                root,
+                &Ext4Name::new(b"staged-select")?,
+                NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+            )?
+            .id();
+        let parent = pass.directory(directory)?;
+        let file = pass
+            .create_file(
+                parent,
+                &Ext4Name::new(b"payload")?,
+                NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+            )?
+            .id();
+        let writer = pass.file(file)?;
+        pass.write_file_range(writer, FileOffset::ZERO, b"contents")?;
+        let node = pass.node(NodeId::File(file))?;
+        let security = Ext4Security::new(namespace_owner(), Ext4Permissions::new(0o640)?);
+        pass.set_posix_security(node, security)?;
+        let source = pass.hard_link_source(HardLinkNodeId::File(file))?;
+        pass.create_hard_link(source, parent, &alias, NamespaceDestination::Vacant)?;
+        let snapshot = pass.staged_node_metadata(NodeId::File(file))?;
+        assert_eq!(snapshot.security(), security);
+        assert_eq!(snapshot.links_count(), Ext4LinkCount::TWO);
+        let symlink = pass
+            .create_symlink(
+                parent,
+                &Ext4Name::new(b"symlink")?,
+                &target,
+                NewSymlinkMetadata::new(namespace_owner(), Ext4Permissions::new(0o777)?),
+            )?
+            .id();
+        assert_eq!(pass.symlink(symlink)?.id(), symlink);
+        Ok((directory, file, symlink))
+    })?;
+    fixture.remount()?;
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(directory, &alias))?,
+        ChildLookup::Found(child) if *child.node() == NodeId::File(file)
+    ));
+    let mut bytes = [0; 8];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut bytes))?,
+        ReadBytes::from_usize(8)
+    );
+    assert_eq!(bytes, *b"contents");
+    assert_eq!(
+        fixture.read(|pass| pass.read_symlink(symlink))?,
+        target.bytes()
+    );
+    Ok(())
+}
+
+#[test]
 fn symlink_names_share_storage_until_the_final_unlink() -> Result<()> {
     for length in [59, 60, 61, 4095] {
         let mut fixture = Fixture::new()?;

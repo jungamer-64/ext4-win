@@ -886,17 +886,23 @@ impl StagedInodeRecord {
         }
     }
 
-    /// Returns a live record clone or rejects deleted state.
+    /// Borrows the live record without granting access to other inode typestates.
     /// # Errors
-    ///
-    /// Returns an error when the staged record has already crossed into deleted state.
-    pub(super) fn clone_live(&self) -> Result<LiveInodeRecord> {
+    /// Returns an error when the staged record is not a live namespace inode.
+    pub(super) fn live(&self) -> Result<&LiveInodeRecord> {
         match self {
-            Self::Live(record) => Ok(LiveInodeRecord {
-                raw: record.raw.try_clone_record()?,
-            }),
+            Self::Live(record) => Ok(record),
             Self::Deleted(_) | Self::Recovering(_) | Self::Attribute(_) => Err(Error::InvalidInode),
         }
+    }
+
+    /// Returns an independent copy of the live record.
+    /// # Errors
+    /// Returns an error for a non-live record or allocation failure.
+    pub(super) fn clone_live(&self) -> Result<LiveInodeRecord> {
+        Ok(LiveInodeRecord {
+            raw: self.live()?.raw.try_clone_record()?,
+        })
     }
 
     /// Recomputes the inode checksum before writing this staged image.
