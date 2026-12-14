@@ -27,6 +27,14 @@ enum OrderedHoleWrite {
     FillInitializer,
 }
 
+/// Plaintext supplied to a single encrypted block update.
+enum PlaintextUpdate<'a> {
+    /// Copy caller-owned data into the checked plaintext range.
+    Bytes(&'a [u8]),
+    /// Clear this many bytes without allocating a source buffer.
+    Zeroes(usize),
+}
+
 /// Private witness constructed only after the complete requested range has been mapped.
 struct InitializedOverwrite {
     /// Ordered source slices and physical destinations; no inode allocation state changes.
@@ -159,7 +167,7 @@ impl MutationResolvePass<'_, '_, '_> {
                     block.logical,
                     block.physical,
                     block.in_block,
-                    payload,
+                    PlaintextUpdate::Bytes(payload),
                     base,
                 )?;
             } else {
@@ -708,7 +716,6 @@ impl MutationResolvePass<'_, '_, '_> {
         len: usize,
         encrypted_contents_key: Option<&FscryptContentsKey>,
     ) -> Result<()> {
-        let zeroes = memory::repeated_vec(0_u8, len)?;
         if let Some(contents_key) = encrypted_contents_key {
             return self.stage_encrypted_file_block_update(
                 persistence,
@@ -716,10 +723,11 @@ impl MutationResolvePass<'_, '_, '_> {
                 logical_block,
                 physical,
                 in_block,
-                zeroes.as_slice(),
+                PlaintextUpdate::Zeroes(len),
                 EncryptedBlockBase::ExistingPlaintext,
             );
         }
+        let zeroes = memory::repeated_vec(0_u8, len)?;
         let write_offset = self
             .mutation
             .volume
@@ -739,10 +747,10 @@ impl MutationResolvePass<'_, '_, '_> {
         Ok(())
     }
 
-    /// Merges plaintext bytes into one encrypted file block and stages ciphertext.
+    /// Applies a plaintext range to one encrypted file block and stages ciphertext.
     /// # Errors
     ///
-    /// Returns an error when the plaintext base block cannot be obtained, `bytes` do not fit at
+    /// Returns an error when the plaintext base block cannot be obtained, the update does not fit at
     /// `in_block`, encryption fails, or the physical write offset overflows.
     #[expect(
         clippy::too_many_arguments,
@@ -755,7 +763,7 @@ impl MutationResolvePass<'_, '_, '_> {
         logical_block: LogicalBlock,
         physical: BlockAddress,
         in_block: u64,
-        bytes: &[u8],
+        update: PlaintextUpdate<'_>,
         block_base: EncryptedBlockBase,
     ) -> Result<()> {
         let mut block = match block_base {
@@ -769,10 +777,16 @@ impl MutationResolvePass<'_, '_, '_> {
             )?,
         };
         let start = usize::try_from(in_block).map_err(|_| Error::ArithmeticOverflow)?;
-        let end = start
-            .checked_add(bytes.len())
-            .ok_or(Error::ArithmeticOverflow)?;
-        memory::copy_exact(block.get_mut(start..end).ok_or(Error::DeviceRange)?, bytes)?;
+        let len = match &update {
+            PlaintextUpdate::Bytes(bytes) => bytes.len(),
+            PlaintextUpdate::Zeroes(len) => *len,
+        };
+        let end = start.checked_add(len).ok_or(Error::ArithmeticOverflow)?;
+        let target = block.get_mut(start..end).ok_or(Error::DeviceRange)?;
+        match update {
+            PlaintextUpdate::Bytes(bytes) => memory::copy_exact(target, bytes)?,
+            PlaintextUpdate::Zeroes(_) => target.fill(0),
+        }
         contents_key.encrypt_block(logical_block.as_u64(), &mut block, self.crypto)?;
         self.mutation.stage_file_write(
             persistence,
@@ -1037,7 +1051,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 logical_block,
                 physical,
                 in_block,
-                bytes.get(completed..end).ok_or(Error::DeviceRange)?,
+                PlaintextUpdate::Bytes(bytes.get(completed..end).ok_or(Error::DeviceRange)?),
                 block_base,
             )?;
             completed = end;
@@ -1451,14 +1465,13 @@ impl MutationResolvePass<'_, '_, '_> {
                 .ok_or(Error::ArithmeticOverflow)?,
         )
         .map_err(|_| Error::ArithmeticOverflow)?;
-        let zeroes = memory::repeated_vec(0_u8, zero_len)?;
         self.stage_encrypted_file_block_update(
             persistence,
             &contents_key,
             LogicalBlock::try_from(logical_block)?,
             physical,
             in_block,
-            &zeroes,
+            PlaintextUpdate::Zeroes(zero_len),
             EncryptedBlockBase::ExistingPlaintext,
         )
     }

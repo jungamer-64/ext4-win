@@ -499,6 +499,100 @@ fn encrypted_creation_uses_staged_contexts_for_names_links_and_contents() -> Res
 }
 
 #[test]
+fn encrypted_partial_zero_and_truncate_preserve_prefix_and_clear_padding() -> Result<()> {
+    let (mut fixture, parent) = encrypted_namespace_fixture()?;
+    let width = u64::from(fixture.epoch.geometry().block_size().bytes());
+    let width_usize = usize::try_from(width).map_err(|_| Error::ArithmeticOverflow)?;
+    let mut expected = vec![b'P'; width_usize];
+    let file = fixture.mutate(|pass| {
+        let parent = pass.directory(parent)?;
+        let file = pass.create_file(
+            parent,
+            &Ext4Name::new(b"partial-plaintext")?,
+            NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+        )?;
+        pass.write_file_range(file, FileOffset::ZERO, &expected)?;
+        Ok(file.id())
+    })?;
+    fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        pass.zero_file_range(
+            selected,
+            FileOffset::from_bytes(6),
+            FileOffset::from_bytes(10),
+            ext4_core::ZeroRangeAllocation::Retain,
+        )
+    })?;
+    expected.get_mut(6..10).ok_or(Error::DeviceRange)?.fill(0);
+    let mut payload = vec![0xff; width_usize];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut payload))?,
+        ReadBytes::from_usize(width_usize),
+    );
+    assert_eq!(payload, expected);
+
+    let inode = fixture_inode_offset(&fixture.disk, NodeId::File(file))?;
+    let high = fixture_u32(
+        &fixture.disk.filesystem,
+        inode.checked_add(56).ok_or(Error::ArithmeticOverflow)?,
+    )? >> 16;
+    let low = fixture_u32(
+        &fixture.disk.filesystem,
+        inode.checked_add(60).ok_or(Error::ArithmeticOverflow)?,
+    )?;
+    let physical = (u64::from(high) << 32) | u64::from(low);
+    let start = usize::try_from(
+        physical
+            .checked_mul(width)
+            .ok_or(Error::ArithmeticOverflow)?,
+    )
+    .map_err(|_| Error::ArithmeticOverflow)?;
+    let end = start
+        .checked_add(width_usize)
+        .ok_or(Error::ArithmeticOverflow)?;
+    let before = fixture
+        .disk
+        .filesystem
+        .get(start..end)
+        .ok_or(Error::DeviceRange)?
+        .to_vec();
+    fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        pass.truncate_file(selected, FileSize::from_bytes(31))
+    })?;
+    let after = fixture
+        .disk
+        .filesystem
+        .get(start..end)
+        .ok_or(Error::DeviceRange)?;
+    assert_eq!(after.get(..31), before.get(..31));
+    // ContextCrypto XORs with a fixed mask for the same key and logical unit. Verify that
+    // the encrypted suffix was rewritten from b'P' to zero before any later file growth.
+    assert!(
+        before
+            .get(31..)
+            .ok_or(Error::DeviceRange)?
+            .iter()
+            .zip(after.get(31..).ok_or(Error::DeviceRange)?)
+            .all(|(prior, new)| *prior ^ b'P' == *new)
+    );
+    payload.fill(0xff);
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut payload))?,
+        ReadBytes::from_usize(31),
+    );
+    assert_eq!(payload.get(..31), expected.get(..31));
+    assert!(
+        payload
+            .get(31..)
+            .ok_or(Error::DeviceRange)?
+            .iter()
+            .all(|byte| *byte == 0xff)
+    );
+    Ok(())
+}
+
+#[test]
 fn new_encrypted_inode_can_enable_verity_in_its_creation_transaction() -> Result<()> {
     let (mut fixture, parent) = encrypted_namespace_fixture()?;
     let enable = FsverityEnable::new(
