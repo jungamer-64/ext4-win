@@ -354,6 +354,7 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                             } else {
                                 Ok(None)
                             };
+                            drop(xattrs);
                             match ea_size.and_then(|size| {
                                 query.append_metadata(record, metadata, size.unwrap_or(0))
                             }) {
