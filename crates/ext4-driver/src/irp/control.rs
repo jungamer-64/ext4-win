@@ -238,6 +238,8 @@ pub(crate) enum FsControlCode {
     GetReparsePoint,
     /// Windows `FSCTL_SET_REPARSE_POINT`.
     SetReparsePoint,
+    /// Compare the existing reparse tag within the set transaction.
+    SetReparsePointEx,
     /// Windows `FSCTL_DELETE_REPARSE_POINT`.
     DeleteReparsePoint,
     /// ext4win private fscrypt add-key control.
@@ -300,6 +302,7 @@ impl FsControlCode {
             FSCTL_SET_ZERO_ON_DEALLOCATION => Ok(Self::SetZeroOnDeallocation),
             FSCTL_SET_PURGE_FAILURE_MODE => Ok(Self::SetPurgeFailureMode),
             FSCTL_GET_REPARSE_POINT => Ok(Self::GetReparsePoint),
+            FSCTL_SET_REPARSE_POINT_EX => Ok(Self::SetReparsePointEx),
             FSCTL_SET_REPARSE_POINT => Ok(Self::SetReparsePoint),
             FSCTL_DELETE_REPARSE_POINT => Ok(Self::DeleteReparsePoint),
             FSCTL_EXT4WIN_ADD_ENCRYPTION_KEY => Ok(Self::AddEncryptionKey),
@@ -356,6 +359,7 @@ impl FsControlCode {
             | Self::SetZeroOnDeallocation
             | Self::SetPurgeFailureMode
             | Self::GetReparsePoint
+            | Self::SetReparsePointEx
             | Self::SetReparsePoint
             | Self::DeleteReparsePoint
             | Self::AddEncryptionKey
@@ -453,6 +457,8 @@ const FSCTL_SET_PURGE_FAILURE_MODE: wdk_sys::ULONG = buffered_file_system_contro
 const FSCTL_GET_REPARSE_POINT: wdk_sys::ULONG = 589_992;
 /// `FSCTL_SET_REPARSE_POINT`, from `CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 41, METHOD_BUFFERED, FILE_ANY_ACCESS)`.
 const FSCTL_SET_REPARSE_POINT: wdk_sys::ULONG = 589_988;
+/// Extended set with an existing-tag precondition.
+const FSCTL_SET_REPARSE_POINT_EX: wdk_sys::ULONG = buffered_file_system_control(259);
 /// `FSCTL_DELETE_REPARSE_POINT`, from `CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 43, METHOD_BUFFERED, FILE_ANY_ACCESS)`.
 const FSCTL_DELETE_REPARSE_POINT: wdk_sys::ULONG = 589_996;
 

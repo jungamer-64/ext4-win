@@ -1378,7 +1378,7 @@ impl PreparedRequest {
                 };
                 return Ok((Self::OplockControl(route), key));
             }
-            FsControlCode::SetReparsePoint => {
+            FsControlCode::SetReparsePoint | FsControlCode::SetReparsePointEx => {
                 authorize_symbolic_link(target)?;
                 PreparedFsControl::SetReparsePoint
             }
