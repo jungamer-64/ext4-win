@@ -623,22 +623,28 @@ impl MutationResolvePass<'_, '_, '_> {
                 }
             }
             let kind = directory_entry_kind(child_inode.kind());
-            let renames_source = if source_parent == target_parent {
-                match pass.find_child_entry(target_parent, target_name) {
-                    Ok(target) => target.name() == source.name(),
-                    Err(Error::DirectoryEntryNotFound) => false,
+            let (renames_source, confirmed_vacant) = if source_parent == target_parent {
+                let parent = pass.mutation.inode_for_policy(target_parent)?;
+                match pass.find_child_entry_in(&parent, target_name) {
+                    Ok(target) => (target.name() == source.name(), false),
+                    // Nothing edits this directory before the vacancy check. Keep the
+                    // original repeated checks for folded or crypto-backed lookup.
+                    Err(Error::DirectoryEntryNotFound) => (
+                        false,
+                        !parent.protection().is_encrypted() && !parent.flags().has_casefold(),
+                    ),
                     Err(error) => return Err(error),
                 }
             } else {
-                false
+                (false, false)
             };
             match destination {
-                NamespaceDestination::Vacant if !renames_source => {
+                NamespaceDestination::Vacant if !renames_source && !confirmed_vacant => {
                     pass.ensure_child_absent(target_parent, target_name)?;
                 }
                 NamespaceDestination::Replace { existing_name } => {
                     reject_reserved_directory_name(existing_name)?;
-                    if existing_name != target_name && !renames_source {
+                    if existing_name != target_name && !renames_source && !confirmed_vacant {
                         pass.ensure_child_absent(target_parent, target_name)?;
                     }
                 }
@@ -824,15 +830,22 @@ impl MutationResolvePass<'_, '_, '_> {
     /// requested entry is absent.
     fn find_child_entry(&mut self, parent: InodeId, name: &Ext4Name) -> Result<RawDirectoryEntry> {
         let inode = self.mutation.inode_for_policy(parent)?;
+        self.find_child_entry_in(&inode, name)
+    }
+
+    /// Finds the name in the supplied directory observation.
+    /// # Errors
+    /// Returns the same kind, lookup, or missing-entry errors as the inode-ID lookup.
+    fn find_child_entry_in(&mut self, inode: &Inode, name: &Ext4Name) -> Result<RawDirectoryEntry> {
         if inode.kind() != InodeKind::Directory {
             return Err(Error::WrongInodeKind);
         }
         if inode.directory_storage_kind()? == DirectoryStorageKind::HTree
             && matches!(name.bytes(), b"." | b"..")
         {
-            let tree = self.mutation.mutable_extent_tree(&inode)?;
+            let tree = self.mutation.mutable_extent_tree(inode)?;
             let (_physical, block) = self.mutation.read_mutation_directory_block(
-                &inode,
+                inode,
                 &tree,
                 LogicalBlock::from_u32(0),
             )?;
@@ -846,8 +859,8 @@ impl MutationResolvePass<'_, '_, '_> {
                     .superblock
                     .directory_indexing()
                     .require_supported()?,
-                self.mutation.volume.directory_checksum(&inode),
-                DirectoryEntryEncoding::for_inode(&inode),
+                self.mutation.volume.directory_checksum(inode),
+                DirectoryEntryEncoding::for_inode(inode),
             )?;
             return root
                 .dot_entries()
@@ -858,18 +871,18 @@ impl MutationResolvePass<'_, '_, '_> {
         }
         let query = self
             .mutation
-            .prepare_directory_lookup(&inode, name, self.crypto)?;
+            .prepare_directory_lookup(inode, name, self.crypto)?;
         if let InodeStorage::InlineData(data) = inode.storage() {
             return query
                 .query()
                 .find(
                     data.directory_entries(inode.id())?,
                     self.crypto,
-                    self.mutation.volume.superblock.name_semantics(&inode)?,
+                    self.mutation.volume.superblock.name_semantics(inode)?,
                 )?
                 .ok_or(Error::DirectoryEntryNotFound);
         }
-        if let Some(location) = self.directory_entry_location(&inode, query.query())? {
+        if let Some(location) = self.directory_entry_location(inode, query.query())? {
             return Ok(location.entry);
         }
         Err(Error::DirectoryEntryNotFound)
