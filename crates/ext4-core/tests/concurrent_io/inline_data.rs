@@ -286,6 +286,66 @@ fn inline_file_updates_and_xattr_conversion_preserve_content() -> Result<()> {
 }
 
 #[test]
+fn inline_file_keeps_its_private_marker_across_the_prefix_boundary() -> Result<()> {
+    let mut fixture = inline_fixture()?;
+    let file = fixture.a;
+    let node = NodeId::File(file);
+    let offset = fixture_inode_offset(&fixture.disk, node)?;
+    let free = fixture.epoch.geometry().free_cluster_count();
+    let payload = [b'p'; 61];
+    for (len, shrink) in [
+        (0_usize, true),
+        (60, false),
+        (61, false),
+        (60, true),
+        (0, true),
+    ] {
+        let expected = payload.get(..len).ok_or(Error::DeviceRange)?;
+        let size = FileSize::from_bytes(u64::try_from(len).map_err(|_| Error::ArithmeticOverflow)?);
+        fixture.mutate(|pass| {
+            let target = pass.file(file)?;
+            if shrink {
+                pass.truncate_file(target, size)?;
+            } else {
+                pass.write_file_range(target, FileOffset::ZERO, expected)?;
+            }
+            let staged = pass.staged_node_metadata(node)?;
+            assert_eq!(staged.size(), size);
+            assert_eq!(staged.allocation_size().bytes(), 0);
+            Ok(())
+        })?;
+        fixture.remount()?;
+        assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+        // The only body entry in this fixture is the private system.data slot.
+        let field = |relative| {
+            fixture_u32(
+                &fixture.disk.filesystem,
+                offset
+                    .checked_add(relative)
+                    .ok_or(Error::ArithmeticOverflow)?,
+            )
+        };
+        assert_eq!(field(164)? & 0xffff, 0x0704);
+        assert_eq!(field(172)?, u32::from(len > 60));
+        assert_eq!(field(180)?, u32::from_le_bytes(*b"data"));
+        fixture.read(|pass| {
+            let metadata = pass.load_node_metadata(node)?;
+            assert_eq!(metadata.size(), size);
+            assert_eq!(metadata.allocation_size().bytes(), 0);
+            assert!(pass.read_xattrs(node)?.is_empty());
+            let mut actual = [0; 61];
+            assert_eq!(
+                pass.read_file(file, FileOffset::ZERO, &mut actual)?,
+                ReadBytes::from_usize(len)
+            );
+            assert_eq!(actual.get(..len), Some(expected));
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn full_inline_rewrites_keep_short_suffix_and_extent_fallback() -> Result<()> {
     let mut fixture = inline_fixture()?;
     let file = fixture.a;

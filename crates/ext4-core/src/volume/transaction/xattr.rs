@@ -645,18 +645,18 @@ impl MetadataMutation<'_, '_> {
         self.refresh_xattr_allocation_size(raw_inode)
     }
 
-    /// Stores the admitted nonempty private file tail without planning its layout again.
+    /// Applies the admitted inline file layout, including a zero-length private tail.
+    /// The caller releases the borrowed set before refreshing the allocation charge.
     /// # Errors
     /// Propagates existing reference, allocation, and encoding failures.
-    pub(super) fn store_planned_inline_file_xattrs(
+    pub(super) fn apply_planned_inline_file_xattrs(
         &mut self,
         raw_inode: &mut LiveInodeRecord,
         plan: xattr_storage::XattrStoragePlan<'_>,
         inline: InlinePayloadUpdate,
     ) -> Result<()> {
         let previous = Self::previous_xattr_storage(raw_inode)?;
-        self.apply_xattr_storage_plan(raw_inode, previous, plan, Some(inline))?;
-        self.refresh_xattr_allocation_size(raw_inode)
+        self.apply_xattr_storage_plan(raw_inode, previous, plan, Some(inline))
     }
 
     /// Validates and collects the references released after an xattr layout is bound.

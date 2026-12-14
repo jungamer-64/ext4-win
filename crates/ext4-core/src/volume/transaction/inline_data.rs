@@ -270,7 +270,8 @@ impl MetadataMutation<'_, '_> {
                 .map_err(|_| Error::ArithmeticOverflow)?,
             self.volume.superblock.attribute_value_storage(),
         ) {
-            Ok(plan) => (!tail.is_empty()).then_some(plan),
+            // Even an empty tail has a private system.data entry in this admitted layout.
+            Ok(plan) => plan,
             Err(Error::NoSpace) => return Ok(false),
             Err(error) => return Err(error),
         };
@@ -288,11 +289,9 @@ impl MetadataMutation<'_, '_> {
                 u64::try_from(payload.len()).map_err(|_| Error::ArithmeticOverflow)?,
             ))?;
         let update = InlinePayloadUpdate::new(prefix, size);
-        if let Some(plan) = plan {
-            self.store_planned_inline_file_xattrs(raw, plan, update)?;
-        } else {
-            self.store_xattr_set(raw, set, Some(update))?;
-        }
+        self.apply_planned_inline_file_xattrs(raw, plan, update)?;
+        drop(set);
+        self.refresh_xattr_allocation_size(raw)?;
         Ok(true)
     }
     /// Preserves all inline bytes before an operation requiring extent allocation.
