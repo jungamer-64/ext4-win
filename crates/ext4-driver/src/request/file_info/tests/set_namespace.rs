@@ -333,6 +333,29 @@ fn long_unicode_namespace_target_preserves_exact_leaf() {
 }
 
 #[test]
+fn namespace_parent_load_preserves_suspension_and_operational_errors() {
+    use ext4_core::Error;
+
+    for error in [
+        Error::OperationSuspended,
+        Error::OutOfMemory,
+        Error::DeviceIo,
+        Error::OperationCancelled,
+    ] {
+        assert_eq!(
+            super::namespace_parent_load_error(error),
+            DriverError::Core(error)
+        );
+    }
+    for error in [Error::InvalidInode, Error::WrongInodeKind] {
+        assert_eq!(
+            super::namespace_parent_load_error(error),
+            DriverError::ObjectPathNotFound
+        );
+    }
+}
+
+#[test]
 fn root_directory_requires_the_io_manager_resolved_parent() {
     let mut input = [0_u8; super::FILE_NAMESPACE_ROOT_DIRECTORY_OFFSET + 8];
     let Some(root_directory) = input.get_mut(

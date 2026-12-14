@@ -3197,7 +3197,7 @@ fn resolve_namespace_target(
     for component in target.parents() {
         let parent = read
             .load_directory(parent_id)
-            .map_err(|_| DriverError::ObjectPathNotFound)?;
+            .map_err(namespace_parent_load_error)?;
         let child = crate::namespace::lookup_child(
             read,
             parent.id(),
@@ -3219,6 +3219,17 @@ fn resolve_namespace_target(
         };
     }
     Ok((parent_id, target.target_name().to_ext4()?))
+}
+
+/// Distinguishes an invalid directory identity from failures of the parent read itself.
+fn namespace_parent_load_error(error: ext4_core::Error) -> DriverError {
+    match error {
+        ext4_core::Error::InvalidInode | ext4_core::Error::WrongInodeKind => {
+            DriverError::ObjectPathNotFound
+        }
+        // The mutation resolver must still see a suspended core read to submit it to storage.
+        error => DriverError::Core(error),
+    }
 }
 
 /// Returns an immutable checked input byte range.
