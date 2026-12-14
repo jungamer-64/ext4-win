@@ -32,6 +32,28 @@ fn relative_names_preserve_namespace_spelling() {
 }
 
 #[test]
+fn relative_names_preserve_long_paths_and_surrogate_pairs() {
+    let result = (|| -> DriverResult<()> {
+        let mut segments = (0..32)
+            .map(|index| alloc::format!("Level{index:02}-{}", "x".repeat(200)))
+            .collect::<alloc::vec::Vec<_>>();
+        segments.push(alloc::string::String::from("File\u{1f642}.txt"));
+        let components = segments
+            .iter()
+            .rev()
+            .map(|name| WindowsName::from_ext4(&Ext4Name::new(name.as_bytes())?))
+            .collect::<DriverResult<alloc::vec::Vec<_>>>()?;
+        let expected = alloc::format!("\\{}", segments.join("\\"))
+            .encode_utf16()
+            .collect::<alloc::vec::Vec<_>>();
+        let name = super::assemble_relative_name(components.as_slice())?;
+        assert_eq!(name.as_slice(), expected.as_slice());
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
 fn name_information_packs_specification_vectors() {
     let name = [0x005C, 0x8868, 0xD83D, 0xDE00];
     let mut output = [0xA5; 16];

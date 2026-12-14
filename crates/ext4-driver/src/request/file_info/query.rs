@@ -1354,15 +1354,24 @@ fn directory_relative_name(
 
 /// Encodes leaf-to-root components as a root-relative Windows path.
 /// # Errors
-/// Returns an error when the path cannot be allocated.
+/// Returns an error when the path length overflows or cannot be allocated.
 fn assemble_relative_name(components: &[WindowsName]) -> DriverResult<DriverVec<u16>> {
-    let mut units = DriverVec::new();
     if components.is_empty() {
-        units.try_push(UTF16_BACKSLASH)?;
+        return DriverVec::try_copied_from_slice(&[UTF16_BACKSLASH]);
     }
+    let unit_count = components
+        .iter()
+        .try_fold(components.len(), |count, component| {
+            count.checked_add(component.utf16().len())
+        })
+        .ok_or(DriverError::InvalidBufferSize)?;
+    let mut units = DriverVec::try_with_capacity(unit_count)?;
     for component in components.iter().rev() {
-        units.try_push(UTF16_BACKSLASH)?;
-        units.try_extend_from_copy_slice(component.utf16())?;
+        for unit in core::iter::once(UTF16_BACKSLASH).chain(component.utf16().iter().copied()) {
+            units
+                .push_reserved_owned(unit)
+                .map_err(|error| error.into_parts().0)?;
+        }
     }
     Ok(units)
 }
