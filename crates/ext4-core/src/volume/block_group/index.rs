@@ -1134,9 +1134,7 @@ fn read_resize_pointer_blocks(
     first: BlockAddress,
     bytes: usize,
 ) -> Result<Vec<u8>> {
-    let mut buffer = memory::repeated_vec(0_u8, bytes)?;
-    reader.read_exact_at(block_size.offset_of(first)?, &mut buffer)?;
-    Ok(buffer)
+    reader.read_copied_mount_window(block_size.offset_of(first)?, bytes)
 }
 
 #[cfg(test)]
@@ -1793,6 +1791,7 @@ mod tests {
             );
             assert_eq!(ranges.len(), before);
             let mut request = transcript.take_pending_request()?;
+            assert_eq!(request.target(), StorageTarget::Filesystem);
             assert_eq!(request.offset(), Some(ByteOffset::new(start * 1024)));
             assert_eq!(request.byte_count(), blocks * 1024);
             let StorageRequest::Read { buffer, .. } = &mut request else {
@@ -1808,6 +1807,8 @@ mod tests {
                     put_le_u32(buffer, disk_offset(offset), pointer + 1000)?;
                 }
             }
+            let lower = buffer.as_ptr();
+            let original = memory::copied_slice(buffer)?;
             let count = request.byte_count();
             transcript.complete(StorageCompletion::success(
                 CompletedStorageTransfer::from_request(request),
@@ -1820,6 +1821,15 @@ mod tests {
                 &mut ranges,
             )?;
             transcript.retire_decoded_stage(1)?;
+            // Decoding must not consume or modify the exact completed window.
+            let replay = read_resize_pointer_blocks(
+                &mut OperationDevice::new(&mut transcript),
+                superblock.block_size(),
+                BlockAddress::new(start),
+                count,
+            )?;
+            assert_ne!(replay.as_ptr(), lower);
+            assert_eq!(replay, original);
         }
         advance_inode_scan(
             &mut scan,
