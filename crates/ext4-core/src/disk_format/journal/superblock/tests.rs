@@ -54,6 +54,8 @@ fn prepared_clean_successor_keeps_independent_wire_bytes_and_versioned_heads() -
         };
         let (write, pending) = source.prepare_clean(cursor)?;
         let next = pending.into_clean().data;
+        // Pending fast commits need the same successor but no clean write.
+        assert_eq!(source.prepare_clean_successor(cursor)?.0, next);
         assert_eq!(source.superblock.raw, raw);
         assert_eq!(next.cursor, cursor);
         assert_eq!(next.location, source.location);

@@ -14,18 +14,28 @@ impl JournalData {
         &self,
         cursor: JournalCursor,
     ) -> Result<(Vec<u8>, PreparedCleanJournal)> {
+        let successor = self.prepare_clean_successor(cursor)?;
+        let write = memory::copied_slice(&successor.0.superblock.raw)?;
+        Ok((write, successor))
+    }
+
+    /// Prepares the successor without allocating a separate superblock write image.
+    /// # Errors
+    /// Returns a serialization or pre-effect allocation failure.
+    pub(super) fn prepare_clean_successor(
+        &self,
+        cursor: JournalCursor,
+    ) -> Result<PreparedCleanJournal> {
         let bytes = self
             .superblock
             .encode_clean(self.geometry.block_size, cursor)?;
         let data = Self {
             location: self.location.try_clone()?,
-            superblock: self
-                .superblock
-                .clean_successor(cursor, memory::copied_slice(&bytes)?),
+            superblock: self.superblock.clean_successor(cursor, bytes),
             cursor,
             ..*self
         };
-        Ok((bytes, PreparedCleanJournal(data)))
+        Ok(PreparedCleanJournal(data))
     }
 
     /// Serializes every commit, publish-overlay, and checkpoint allocation before the first write.

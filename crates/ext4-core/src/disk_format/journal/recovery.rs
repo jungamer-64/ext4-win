@@ -1080,8 +1080,14 @@ impl JournalRecoveryOperation {
             sequence: self.summary.next_sequence,
             head: self.summary.end_cursor,
         };
-        let (clean_write, clean_journal) = self.journal.data.prepare_clean(cursor)?;
-        self.clean_write = self.deltas.is_none().then_some(clean_write);
+        let (clean_write, clean_journal) = if self.deltas.is_some() {
+            // The delta log stays discoverable until its replacement commit is durable.
+            (None, self.journal.data.prepare_clean_successor(cursor)?)
+        } else {
+            let (write, successor) = self.journal.data.prepare_clean(cursor)?;
+            (Some(write), successor)
+        };
+        self.clean_write = clean_write;
         self.clean_journal = Some(clean_journal);
         self.tags.clear();
         self.reset_walk();
