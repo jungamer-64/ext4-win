@@ -781,9 +781,13 @@ fn append_static_ranges(
 fn finish_ranges(
     mut ranges: Vec<AllocationRange>,
     superblock: &Superblock,
-    allocation: &MountedAllocationSnapshot,
+    allocation: &mut MountedAllocationSnapshot,
 ) -> Result<AllocationInventory> {
     memory::heap_sort_by(&mut ranges, |left, right| left.start.cmp(&right.start))?;
+    let mut bitmaps = AllocationBitmapScan {
+        groups: &mut allocation.groups,
+        first_live: 0,
+    };
     let mut previous = None;
     let mut index = ClusterReferenceIndex::new();
     let mut xattrs: Vec<XattrOwnerCount> = Vec::new();
@@ -805,7 +809,7 @@ fn finish_ranges(
                 .checked_add(1)
                 .ok_or(Error::ArithmeticOverflow)?,
         );
-        allocation.require_allocated_clusters(superblock, first_cluster, end_cluster)?;
+        bitmaps.require_allocated_clusters(superblock, first_cluster, end_cluster)?;
         append_range_counts(&mut index, superblock, range, first_cluster, last_cluster)?;
         if range.ownership == BlockOwnership::SharedXattr {
             if let Some(xattr) = xattrs.last_mut()
@@ -887,19 +891,39 @@ struct MountedAllocationSnapshot {
     groups: Vec<GroupAllocationSnapshot>,
 }
 
-impl MountedAllocationSnapshot {
-    /// Returns group allocation state by its geometry-derived vector position.
+/// Only the terminal sorted ownership pass may retire block bitmaps. It cannot suspend.
+struct AllocationBitmapScan<'a> {
+    /// Group positions remain stable even after their bitmap storage is released.
+    groups: &'a mut [GroupAllocationSnapshot],
+    /// First group whose bitmap has not been released.
+    first_live: usize,
+}
+
+impl AllocationBitmapScan<'_> {
+    /// Checks one group slice before advancing past all earlier groups.
     /// # Errors
-    ///
-    /// Returns an error when `group` is outside the captured filesystem geometry.
-    fn group(&self, group: BlockGroupId) -> Result<&GroupAllocationSnapshot> {
+    /// Rejects mismatched group geometry, invalid bitmap bounds or free covered bits.
+    fn require_group_bits(&mut self, position: ClusterBitmapPosition, bit_end: u32) -> Result<()> {
+        let group = position.group();
         let index = usize::try_from(group.as_u32()).map_err(|_| Error::ArithmeticOverflow)?;
         let snapshot = self.groups.get(index).ok_or(Error::InvalidSuperblock)?;
-        if snapshot.layout.group == group {
-            Ok(snapshot)
-        } else {
-            Err(Error::InvalidSuperblock)
+        if snapshot.layout.group != group {
+            return Err(Error::InvalidSuperblock);
         }
+        require_used_bitmap_range(&snapshot.block_bitmap, position.bit(), bit_end)?;
+        // After can_follow, only a shared singleton or a partial cluster can repeat
+        // the current cluster. Neither can return to an earlier physical group.
+        if index != self.first_live {
+            let earlier = self
+                .groups
+                .get_mut(self.first_live..index)
+                .ok_or(Error::InvalidSuperblock)?;
+            for previous in earlier {
+                previous.block_bitmap = Vec::new();
+            }
+            self.first_live = index;
+        }
+        Ok(())
     }
 
     /// Checks recovered allocation in group-bounded bitmap slices, without expanding
@@ -908,7 +932,7 @@ impl MountedAllocationSnapshot {
     ///
     /// Rejects out-of-volume ranges, free bits, invalid bitmap lengths and arithmetic.
     fn require_allocated_clusters(
-        &self,
+        &mut self,
         superblock: &Superblock,
         mut start: ClusterAddress,
         end: ClusterAddress,
@@ -931,11 +955,7 @@ impl MountedAllocationSnapshot {
                 .bit()
                 .checked_add(u32::try_from(count).map_err(|_| Error::ArithmeticOverflow)?)
                 .ok_or(Error::ArithmeticOverflow)?;
-            require_used_bitmap_range(
-                &self.group(position.group())?.block_bitmap,
-                position.bit(),
-                bit_end,
-            )?;
+            self.require_group_bits(position, bit_end)?;
             start = ClusterAddress::new(
                 start
                     .get()
@@ -1908,8 +1928,74 @@ mod tests {
     }
 
     #[test]
+    fn terminal_range_scan_keeps_boundary_clusters_and_shared_owners() -> Result<()> {
+        // Four blocks per cluster, four groups, and only 128 blocks in the last group.
+        let (superblock, mut allocation) = allocation_fixture(2, 24704, 128)?;
+        for (group, start) in [(1, 8192), (2, 16384), (3, 24576)] {
+            allocation.groups.try_push(GroupAllocationSnapshot {
+                layout: GroupMetadataLayout {
+                    group: BlockGroupId::from_u32(group),
+                    block_bitmap: BlockAddress::new(start + 3),
+                    inode_bitmap: BlockAddress::new(start + 4),
+                    inode_table: BlockAddress::new(start + 5),
+                },
+                block_bitmap: memory::repeated_vec(0xff, 1024)?,
+                inode_bitmap: MountInodeBitmap::Retired,
+            })?;
+        }
+        let current = allocation
+            .groups
+            .last()
+            .ok_or(Error::InvalidSuperblock)?
+            .block_bitmap
+            .as_ptr();
+        let mut ranges = Vec::new();
+        // The first sorted range crosses a group; the next uses its last cluster again.
+        // The final ranges skip a group and share one xattr block in another cluster.
+        for (start, blocks, ownership) in [
+            (24624, 1, BlockOwnership::SharedXattr),
+            (8194, 2, BlockOwnership::Exclusive),
+            (24625, 1, BlockOwnership::Exclusive),
+            (8190, 4, BlockOwnership::Exclusive),
+            (24624, 1, BlockOwnership::SharedXattr),
+        ] {
+            ranges.try_push(AllocationRange::new(
+                BlockAddress::new(start),
+                blocks,
+                ownership,
+            )?)?;
+        }
+        let inventory = finish_ranges(ranges, &superblock, &mut allocation)?;
+        for (cluster, count) in [(2046, 0), (2047, 2), (2048, 4), (2049, 0), (6156, 3)] {
+            assert_eq!(
+                inventory.clusters.count(ClusterAddress::new(cluster)),
+                count
+            );
+        }
+        assert_eq!(
+            inventory.xattrs,
+            vec![XattrOwnerCount {
+                block: BlockAddress::new(24624),
+                owners: 2,
+            }]
+        );
+        let (last, previous) = allocation
+            .groups
+            .split_last()
+            .ok_or(Error::InvalidSuperblock)?;
+        assert!(
+            previous
+                .iter()
+                .all(|group| group.block_bitmap.capacity() == 0)
+        );
+        assert_eq!(last.block_bitmap.as_ptr(), current);
+        assert_eq!(last.block_bitmap.len(), 1024);
+        Ok(())
+    }
+
+    #[test]
     fn range_counts_preserve_cluster_boundaries_and_shared_xattr_owners() -> Result<()> {
-        let (superblock, allocation) = allocation_fixture(2, 4096, 128)?;
+        let (superblock, mut allocation) = allocation_fixture(2, 4096, 128)?;
         let mut ranges = Vec::new();
         for (start, blocks, ownership) in [
             (8, 1, BlockOwnership::SharedXattr),
@@ -1923,7 +2009,7 @@ mod tests {
                 ownership,
             )?)?;
         }
-        let inventory = finish_ranges(ranges, &superblock, &allocation)?;
+        let inventory = finish_ranges(ranges, &superblock, &mut allocation)?;
         let index = inventory.clusters;
         assert_eq!(
             inventory.xattrs,
@@ -1996,7 +2082,7 @@ mod tests {
                     memory::reverse_checked(&mut ranges)?;
                 }
                 assert!(matches!(
-                    finish_ranges(ranges, &superblock, &allocation),
+                    finish_ranges(ranges, &superblock, &mut allocation),
                     Err(Error::ClusterReferenceConflict)
                 ));
             }
@@ -2018,7 +2104,7 @@ mod tests {
                 BlockOwnership::Exclusive,
             )?)?;
             assert_eq!(
-                finish_ranges(ranges, &superblock, &allocation),
+                finish_ranges(ranges, &superblock, &mut allocation),
                 Err(expected)
             );
         }
@@ -2125,7 +2211,7 @@ mod tests {
 
     #[test]
     fn index_build_reuses_external_xattr_bytes_across_suspended_reads() -> Result<()> {
-        let (superblock, allocation) = allocation_fixture(0, 4096, 128)?;
+        let (superblock, mut allocation) = allocation_fixture(0, 4096, 128)?;
         let mut transcript = StorageTranscript::new(
             StorageTarget::Filesystem,
             DeviceLength::from_bytes(4096 * 1024),
@@ -2139,7 +2225,7 @@ mod tests {
                 BlockOwnership::SharedXattr,
             )?)?;
         }
-        let inventory = finish_ranges(ranges, &superblock, &allocation)?;
+        let inventory = finish_ranges(ranges, &superblock, &mut allocation)?;
         let mut build = AllocationIndexBuild::new();
         build.phase = IndexPhase::Xattrs {
             inventory,
