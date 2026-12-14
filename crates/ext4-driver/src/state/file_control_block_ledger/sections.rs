@@ -12,7 +12,7 @@ use crate::kernel::{
 };
 use crate::memory::DriverVec;
 use core::ptr::NonNull;
-use ext4_core::NodeId;
+use ext4_core::{InodeId, NodeId};
 
 /// One explicit FCB retention authority used while durable metadata is published outside the
 /// ledger resource.
@@ -421,6 +421,22 @@ impl PreparedStreamWriteOpen {
     }
 }
 
+/// Projects only regular-file identity for preallocation, not native gate admission.
+fn size_gate_file_identity(node: NodeId) -> Option<InodeId> {
+    matches!(node, NodeId::File(_)).then_some(node.inode())
+}
+
+/// Bounds both plan vectors by the number of updates that can select a regular-file gate.
+fn size_gate_capacity(
+    file_inodes: impl Iterator<Item = Option<InodeId>>,
+    deleted_file: Option<InodeId>,
+) -> usize {
+    file_inodes
+        .flatten()
+        .filter(|file| Some(*file) != deleted_file)
+        .count()
+}
+
 impl FileControlBlockLedger {
     /// Preallocates every live regular-file gate implied by the final size projection and reset intent.
     ///
@@ -455,7 +471,13 @@ impl FileControlBlockLedger {
         {
             return Err(DriverError::InternalInvariantViolation);
         }
-        let capacity = updates.nodes.len();
+        let capacity = size_gate_capacity(
+            updates
+                .nodes
+                .iter()
+                .map(|update| size_gate_file_identity(update.node())),
+            deletion.and_then(size_gate_file_identity),
+        );
         let mut remaining: DriverVec<StreamSizeChangeLease> =
             DriverVec::try_with_capacity(capacity)?;
         let mut prepared: DriverVec<PreparedStreamSizeChange> =
@@ -830,6 +852,23 @@ impl FileControlBlockLedger {
 mod size_gate_tests {
     use super::*;
     use ext4_core::DirectoryNodeId;
+
+    #[test]
+    fn gate_preallocation_counts_only_live_regular_file_updates() -> DriverResult<()> {
+        let directory = size_gate_file_identity(NodeId::Directory(DirectoryNodeId::ROOT));
+        assert_eq!(directory, None);
+        assert_eq!(size_gate_capacity([directory].into_iter(), None), 0);
+
+        // Typed file handles are acquired from core metadata. Exercise the preallocation
+        // bound after identity projection without manufacturing any typed handle.
+        let first_file = Some(InodeId::try_from(12)?);
+        let deleted_file = Some(InodeId::try_from(13)?);
+        let second_file = Some(InodeId::try_from(14)?);
+        let mixed = [directory, first_file, deleted_file, second_file];
+        assert_eq!(size_gate_capacity(mixed.into_iter(), None), 3);
+        assert_eq!(size_gate_capacity(mixed.into_iter(), deleted_file), 2);
+        Ok(())
+    }
 
     #[test]
     fn requester_exclusion_covers_only_its_own_growth() -> DriverResult<()> {
