@@ -788,11 +788,19 @@ struct DiskXattrKey {
 impl DiskXattrKey {
     /// Returns the ext4 disk order for xattr entries.
     fn cmp_disk(&self, other: &Self) -> Ordering {
-        self.index
-            .cmp(&other.index)
-            .then_with(|| self.local.len().cmp(&other.local.len()))
-            .then_with(|| self.local.cmp(&other.local))
+        cmp_disk_xattr_keys((self.index, &self.local), (other.index, &other.local))
     }
+}
+
+/// Compares on-disk keys by namespace index, then name length, then name bytes.
+fn cmp_disk_xattr_keys(
+    (left_index, left): (u8, &[u8]),
+    (right_index, right): (u8, &[u8]),
+) -> Ordering {
+    left_index
+        .cmp(&right_index)
+        .then_with(|| left.len().cmp(&right.len()))
+        .then_with(|| left.cmp(right))
 }
 
 /// Parses xattr entries from a complete in-inode region or external block.
@@ -808,7 +816,7 @@ fn parse_xattr_entries<'a>(
 ) -> Result<ParsedXattrs<'a>> {
     let mut cursor = entry_offset;
     let mut parsed: Vec<ParsedDiskXattr> = Vec::new();
-    let mut previous_key: Option<DiskXattrKey> = None;
+    let mut previous_key = None;
     let entries_end;
 
     loop {
@@ -857,13 +865,10 @@ fn parse_xattr_entries<'a>(
         let local = storage
             .get(name_start..name_end)
             .ok_or(Error::InvalidXattr)?;
-        let key = DiskXattrKey {
-            index,
-            local: memory::copied_slice(local)?,
-        };
+        let key = (index, local);
         if placement == XattrValuePlacement::ExternalBlock
-            && let Some(previous) = &previous_key
-            && previous.cmp_disk(&key) != Ordering::Less
+            && let Some(previous) = previous_key
+            && cmp_disk_xattr_keys(previous, key) != Ordering::Less
         {
             return Err(Error::InvalidXattr);
         }
@@ -1612,6 +1617,63 @@ mod tests {
     };
     use crate::disk::endian::{put_le_u16, put_le_u32};
     use crate::memory;
+
+    #[test]
+    fn external_xattr_names_follow_namespace_length_and_byte_order() -> crate::Result<()> {
+        use super::{
+            EXT4_XATTR_BLOCK_HEADER_BYTES, EXT4_XATTR_ENTRY_BYTES, EXT4_XATTR_INDEX_TRUSTED,
+            EXT4_XATTR_INDEX_USER, XattrValuePlacement, align_up, parse_xattr_entries,
+            serialize_xattr_entries,
+        };
+        use crate::Error;
+
+        let mut set = InodeXattrSet::empty();
+        for (namespace, name) in [
+            (XattrNamespace::User, b"zz".as_slice()),
+            (XattrNamespace::Trusted, b"x".as_slice()),
+            (XattrNamespace::User, b"aa".as_slice()),
+            (XattrNamespace::User, b"z".as_slice()),
+        ] {
+            set.public_mut()
+                .insert(XattrName::new(namespace, name)?, XattrValue::new(name)?)?;
+        }
+        let mut storage = [0_u8; 256];
+        let placement = XattrValuePlacement::ExternalBlock;
+        serialize_xattr_entries(
+            &set,
+            &mut storage,
+            EXT4_XATTR_BLOCK_HEADER_BYTES,
+            0,
+            placement,
+        )?;
+
+        let mut cursor = EXT4_XATTR_BLOCK_HEADER_BYTES;
+        for (index, name) in [
+            (EXT4_XATTR_INDEX_USER, b"z".as_slice()),
+            (EXT4_XATTR_INDEX_USER, b"aa".as_slice()),
+            (EXT4_XATTR_INDEX_USER, b"zz".as_slice()),
+            (EXT4_XATTR_INDEX_TRUSTED, b"x".as_slice()),
+        ] {
+            let (fields, tail) = storage
+                .get(cursor..)
+                .and_then(|entry| entry.split_at_checked(EXT4_XATTR_ENTRY_BYTES))
+                .ok_or(Error::InvalidXattr)?;
+            assert_eq!(fields.first().copied().map(usize::from), Some(name.len()));
+            assert_eq!(fields.get(1).copied(), Some(index));
+            assert_eq!(tail.get(..name.len()), Some(name));
+            cursor = align_up(
+                cursor
+                    .checked_add(EXT4_XATTR_ENTRY_BYTES)
+                    .and_then(|offset| offset.checked_add(name.len()))
+                    .ok_or(Error::ArithmeticOverflow)?,
+            )?;
+        }
+
+        let parsed = parse_xattr_entries(&storage, EXT4_XATTR_BLOCK_HEADER_BYTES, 0, placement)?
+            .resolve(|_| Err(Error::InvalidXattr))?;
+        assert_eq!(parsed.public(), set.public());
+        Ok(())
+    }
 
     #[test]
     fn merge_reuses_rows_preserving_order_and_private_slots() -> crate::Result<()> {
