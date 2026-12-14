@@ -1274,19 +1274,20 @@ fn volume_relative_name(
         OpenedLocation::DirectoryEntry { parent, name } => {
             let loaded = read.load_directory(*parent)?;
             let visible_name = WindowsName::from_ext4(name)?;
-            let child = match crate::namespace::lookup_child(
-                read,
-                loaded.id(),
-                crate::namespace::WindowsNameLookup::Exact(&visible_name),
-            )? {
+            let child = match read.lookup_child(loaded.id(), name)? {
                 ChildLookup::Found(child) if *child.node() == node => child,
                 ChildLookup::Found(_) | ChildLookup::Special(_) | ChildLookup::NotFound => {
                     return node_relative_name(read, node);
                 }
             };
+            let child_name = if child.name() == name {
+                visible_name
+            } else {
+                WindowsName::from_ext4(child.name())?
+            };
             let mut components = DriverVec::new();
             components
-                .try_push_owned(WindowsName::from_ext4(child.name())?)
+                .try_push_owned(child_name)
                 .map_err(|error| error.into_parts().0)?;
             directory_relative_name(read, *parent, components)
         }
