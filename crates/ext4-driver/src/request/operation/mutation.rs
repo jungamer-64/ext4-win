@@ -80,7 +80,12 @@ enum PreparedMutationRequest {
     /// Regular-file data write with handle or paging stream authority.
     DataWrite(crate::request::file_info::RegularFileDataAuthority),
     /// Data is frozen and cache coherence established before Merkle construction.
-    Verity(VerityPreparation),
+    Frozen {
+        /// Validated operation to apply to a stable, exclusively held stream.
+        operation: FrozenOperation,
+        /// Retained stream before or after blocking preparation.
+        preparation: FreezePreparation,
+    },
     /// Extended attributes use retained handle authority.
     SetEa,
     /// Each SID has already been converted through the same mounted identity snapshot.
@@ -102,9 +107,25 @@ enum PreparedMutationRequest {
     },
 }
 
-/// Exclusive stream admission progresses before the core may read data for hashing.
+/// Purpose of an exclusive, cache-drained file operation.
 #[derive(Debug)]
-enum VerityPreparation {
+enum FrozenOperation {
+    /// Compute and commit file content protection.
+    EnableVerity,
+    /// Change the persistent Windows sparse policy.
+    Sparse(bool),
+    /// Zero the selected byte interval without extending the file.
+    Zero {
+        /// First affected byte.
+        start: ext4_core::FileOffset,
+        /// First unaffected byte after the interval.
+        end: ext4_core::FileOffset,
+    },
+}
+
+/// Exclusive stream admission progresses before the core may access file data.
+#[derive(Debug)]
+enum FreezePreparation {
     /// Worker has not yet flushed/purged the exact retained stream.
     Required(crate::state::StreamVerityLease),
     /// Worker owns preparation; the logical operation can only await its result.
