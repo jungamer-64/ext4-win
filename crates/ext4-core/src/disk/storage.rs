@@ -621,6 +621,24 @@ impl<'transcript> OperationDevice<'transcript> {
         if self.overlay.is_none() && self.cache.is_none() {
             return self.transcript.read_owned_mount_window(offset, length);
         }
+        self.read_copied_mount_window(offset, length)
+    }
+
+    /// Copies an inode table window without consuming the completed read or its stamp.
+    /// A bare transcript needs only the lower buffer until the exact read completes.
+    /// # Errors
+    /// Returns storage, range, suspension, overlay, or buffer allocation failures.
+    pub(crate) fn read_copied_mount_window(
+        &mut self,
+        offset: ByteOffset,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        if self.overlay.is_none() && self.cache.is_none() {
+            let Some(read) = self.transcript.read_exact_bytes(offset, length, None)? else {
+                return Ok(Vec::new());
+            };
+            return memory::copied_slice(&read.bytes);
+        }
         let mut bytes = memory::repeated_vec(0_u8, length)?;
         self.read_exact_at(offset, &mut bytes)?;
         Ok(bytes)
@@ -832,6 +850,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn copied_mount_window_keeps_the_lower_buffer_for_replay() -> Result<()> {
+        let mut transcript =
+            StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(4096));
+        let offset = ByteOffset::new(1024);
+        assert_eq!(
+            OperationDevice::new(&mut transcript).read_copied_mount_window(offset, 1024),
+            Err(Error::OperationSuspended)
+        );
+        let mut request = transcript.take_pending_request()?;
+        assert_eq!(request.offset(), Some(offset));
+        assert_eq!(request.byte_count(), 1024);
+        let StorageRequest::Read { buffer, .. } = &mut request else {
+            return Err(Error::DeviceIo);
+        };
+        let lower = buffer.as_ptr();
+        buffer.fill(0x42);
+        transcript.complete(StorageCompletion::success(
+            CompletedStorageTransfer::from_request(request),
+            1024,
+        ))?;
+
+        let mut window =
+            OperationDevice::new(&mut transcript).read_copied_mount_window(offset, 1024)?;
+        assert_ne!(window.as_ptr(), lower);
+        assert_eq!(window.as_slice(), &[0x42; 1024]);
+        window.fill(0);
+        let patched = OperationDevice::with_overlay(&mut transcript, &DescriptorOverlay, None)
+            .read_copied_mount_window(offset, 1024)?;
+        assert_eq!(patched.get(32..64), Some([0x6b; 32].as_slice()));
+        let replay = transcript
+            .read_exact_bytes(offset, 1024, None)?
+            .ok_or(Error::DeviceIo)?;
+        assert_eq!(replay.bytes.as_ptr(), lower);
+        assert_eq!(replay.bytes.as_slice(), &[0x42; 1024]);
+        assert_eq!(replay.stamp, None);
+        Ok(())
+    }
+
+    #[test]
     fn mount_window_preserves_older_and_stamped_exact_reads() -> Result<()> {
         let mut transcript =
             StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(8192));
@@ -859,6 +916,10 @@ mod tests {
             let copied =
                 OperationDevice::new(&mut transcript).read_owned_mount_window(offset, 1024)?;
             assert_eq!(copied.as_slice(), &[byte; 1024]);
+            assert_eq!(
+                OperationDevice::new(&mut transcript).read_copied_mount_window(offset, 1024)?,
+                copied
+            );
             let mut replay = [0; 1024];
             assert_eq!(
                 transcript.read_exact_at(offset, &mut replay, None)?,

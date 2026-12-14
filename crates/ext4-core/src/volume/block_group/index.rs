@@ -175,9 +175,7 @@ impl InodeTableWindow {
         let bytes = if take_table_window {
             reader.read_owned_mount_window(offset, length)?
         } else {
-            let mut bytes = memory::repeated_vec(0_u8, length)?;
-            reader.read_exact_at(offset, &mut bytes)?;
-            bytes
+            reader.read_copied_mount_window(offset, length)?
         };
         Ok(Self { offset, bytes })
     }
