@@ -170,7 +170,7 @@ impl CreateEa {
         let input = target.buffered_input(length)?;
         let changes = FullEaList::new(input)?.decode()?;
         Ok(Self {
-            entries: update_eas(DriverVec::new(), changes.as_slice())?,
+            entries: update_eas(DriverVec::new(), changes)?,
         })
     }
 
@@ -286,16 +286,6 @@ impl WindowsEaName {
     fn len(&self) -> usize {
         self.bytes.len()
     }
-
-    /// Copies this EA name without using infallible allocation.
-    /// # Errors
-    ///
-    /// Returns an error when copying the EA name bytes cannot allocate.
-    fn try_clone(&self) -> DriverResult<Self> {
-        Ok(Self {
-            bytes: DriverVec::try_copied_from_slice(self.as_bytes())?,
-        })
-    }
 }
 
 /// Validated Windows EA value.
@@ -339,16 +329,6 @@ impl WindowsEaValue {
     fn len(&self) -> usize {
         self.bytes.len()
     }
-
-    /// Copies this EA value without using infallible allocation.
-    /// # Errors
-    ///
-    /// Returns an error when copying the EA value bytes cannot allocate.
-    fn try_clone(&self) -> DriverResult<Self> {
-        Ok(Self {
-            bytes: DriverVec::try_copied_from_slice(self.as_bytes())?,
-        })
-    }
 }
 
 /// Windows EA entry after parsing or before packing.
@@ -384,18 +364,6 @@ impl WindowsEaRecord {
             name: WindowsEaName::new(name)?,
             value: WindowsEaValue::new(value)?,
             required: flags == 0x80,
-        })
-    }
-
-    /// Copies this EA record without using infallible allocation.
-    /// # Errors
-    ///
-    /// Returns an error when copying the record name or value cannot allocate.
-    fn try_clone(&self) -> DriverResult<Self> {
-        Ok(Self {
-            name: self.name.try_clone()?,
-            value: self.value.try_clone()?,
-            required: self.required,
         })
     }
 }
@@ -503,7 +471,7 @@ fn set_ea(
     mutation: &mut DriverMutationPass<'_, '_, '_>,
 ) -> DriverResult<IrpCompletion> {
     reject_reparse_point(mutation, request.node)?;
-    apply_set_ea_entries(mutation, request.node, request.entries.as_slice())?;
+    apply_set_ea_entries(mutation, request.node, request.entries)?;
     Ok(IrpCompletion::EMPTY)
 }
 
@@ -711,12 +679,12 @@ fn store_eas(
     Ok(())
 }
 
-/// Applies ordered EA updates to the canonical set; a zero-length value removes that name.
+/// Moves ordered EA updates into the canonical set; a zero-length value removes that name.
 /// # Errors
 /// Returns allocation failure while preparing the successor set.
 fn update_eas(
     mut current: DriverVec<WindowsEaRecord>,
-    changes: &[WindowsEaRecord],
+    changes: impl IntoIterator<Item = WindowsEaRecord>,
 ) -> DriverResult<DriverVec<WindowsEaRecord>> {
     for change in changes {
         if let Some(index) = current.iter().position(|entry| entry.name == change.name) {
@@ -726,7 +694,7 @@ fn update_eas(
         }
         if !change.value.is_empty() {
             current
-                .try_push_owned(change.try_clone()?)
+                .try_push_owned(change)
                 .map_err(|error| error.into_parts().0)?;
         }
     }
@@ -739,7 +707,7 @@ fn update_eas(
 fn apply_set_ea_entries(
     transaction: &mut DriverMutationPass<'_, '_, '_>,
     node: ext4_core::NodeId,
-    entries: &[WindowsEaRecord],
+    entries: DriverVec<WindowsEaRecord>,
 ) -> DriverResult<()> {
     let successor = update_eas(stored_eas(&transaction.read_xattrs(node)?)?, entries)?;
     store_eas(transaction, node, successor.as_slice())
@@ -1523,8 +1491,8 @@ mod contracts {
             let first = WindowsEaRecord::from_wire(0, b"alpha", b"one")?;
             let replacement = WindowsEaRecord::from_wire(0x80, b"ALPHA", b"two")?;
             let deletion = WindowsEaRecord::from_wire(0, b"AlPhA", b"")?;
-            let current = update_eas(DriverVec::new(), &[first])?;
-            let current = update_eas(current, &[replacement])?;
+            let current = update_eas(DriverVec::new(), [first])?;
+            let current = update_eas(current, [replacement])?;
             assert_eq!(current.len(), 1);
             let record = current
                 .as_slice()
@@ -1532,7 +1500,59 @@ mod contracts {
                 .ok_or(DriverError::InternalInvariantViolation)?;
             assert_eq!(record.value.as_bytes(), b"two");
             assert!(record.required);
-            assert!(update_eas(current, &[deletion])?.is_empty());
+            assert!(update_eas(current, [deletion])?.is_empty());
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn ordered_ea_updates_keep_the_last_payload_without_copying() {
+        let result = (|| -> DriverResult<()> {
+            let current = update_eas(
+                DriverVec::new(),
+                [
+                    WindowsEaRecord::from_wire(0, b"alpha", b"one")?,
+                    WindowsEaRecord::from_wire(0, b"beta", b"two")?,
+                    WindowsEaRecord::from_wire(0, b"gamma", b"three")?,
+                ],
+            )?;
+            let final_alpha = WindowsEaRecord::from_wire(0x80, b"AlPhA", &[0xAB; 1024])?;
+            let name_address = final_alpha.name.as_bytes().as_ptr();
+            let value_address = final_alpha.value.as_bytes().as_ptr();
+            let mut changes = DriverVec::new();
+            for change in [
+                WindowsEaRecord::from_wire(0, b"ALPHA", b"intermediate")?,
+                WindowsEaRecord::from_wire(0, b"Beta", b"")?,
+                WindowsEaRecord::from_wire(0x80, b"delta", b"four")?,
+                final_alpha,
+            ] {
+                changes
+                    .try_push_owned(change)
+                    .map_err(|error| error.into_parts().0)?;
+            }
+            let updated = update_eas(current, changes)?;
+            let mut records = updated.iter();
+            let gamma = records
+                .next()
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            let delta = records
+                .next()
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            let alpha = records
+                .next()
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            assert!(records.next().is_none());
+            assert_eq!(gamma.name.as_bytes(), b"GAMMA");
+            assert!(!gamma.required);
+            assert_eq!(delta.name.as_bytes(), b"DELTA");
+            assert_eq!(delta.value.as_bytes(), b"four");
+            assert!(delta.required);
+            assert_eq!(alpha.name.as_bytes(), b"ALPHA");
+            assert_eq!(alpha.value.as_bytes(), &[0xAB; 1024]);
+            assert!(alpha.required);
+            assert_eq!(alpha.name.as_bytes().as_ptr(), name_address);
+            assert_eq!(alpha.value.as_bytes().as_ptr(), value_address);
             Ok(())
         })();
         assert_eq!(result, Ok(()));
