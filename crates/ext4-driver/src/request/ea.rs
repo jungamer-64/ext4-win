@@ -567,7 +567,7 @@ fn validate_enumeration_start(
 /// # Errors
 /// Rejects malformed storage, duplicate canonical names, empty stored values, or allocation failure.
 fn stored_eas(xattrs: &ext4_core::XattrSet) -> DriverResult<DriverVec<WindowsEaRecord>> {
-    let Some(value) = xattrs.get(&ea_storage_name()?) else {
+    let Some(value) = xattrs.get_by_components(XattrNamespace::User, EA_XATTR_NAME) else {
         return Ok(DriverVec::new());
     };
     let entries = FullEaList {
