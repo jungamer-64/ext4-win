@@ -256,6 +256,15 @@ impl DirectoryEntry {
         }
     }
 
+    /// Takes the raw name without copying; the caller must check directory name semantics.
+    /// Returns `None` for names stored with an encrypted casefold hash.
+    pub(crate) fn into_unhashed_name(self) -> Option<Ext4Name> {
+        match self.name {
+            DirectoryEntryName::Unhashed(name) => Some(name),
+            DirectoryEntryName::EncryptedCasefold { .. } => None,
+        }
+    }
+
     /// Directory entry file type.
     #[must_use]
     pub const fn kind(&self) -> DirectoryEntryKind {
@@ -2115,6 +2124,19 @@ mod tests {
     use alloc::vec;
 
     use super::*;
+
+    #[test]
+    fn taking_an_unhashed_name_reuses_its_allocation() -> Result<()> {
+        let name = Ext4Name::new(b"ordinary-name")?;
+        let entry = DirectoryEntry::new(inode(12)?, &name, DirectoryEntryKind::File)?;
+        let before = entry.name().bytes().as_ptr();
+        let stored = entry
+            .into_unhashed_name()
+            .ok_or(Error::InvalidDirectoryEntry)?;
+        assert_eq!(stored, name);
+        assert_eq!(stored.bytes().as_ptr(), before);
+        Ok(())
+    }
 
     #[test]
     fn keyed_index_profile_uses_stored_plaintext_hashes() -> Result<()> {

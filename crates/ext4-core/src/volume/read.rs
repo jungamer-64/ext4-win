@@ -1157,7 +1157,8 @@ impl EpochReadView<'_, '_> {
             None
         };
         let query = self.prepare_directory_lookup(parent.inode(), context, name, crypto)?;
-        let exact_entry = self.find_raw_directory_entry(parent.inode(), query.query(), crypto)?;
+        let lookup = query.query();
+        let exact_entry = self.find_raw_directory_entry(parent.inode(), lookup, crypto)?;
         if let Some(raw) = exact_entry {
             self.superblock.require_namespace_inode(raw.inode())?;
             let record = self.read_raw_inode_record(raw.inode())?;
@@ -1175,6 +1176,11 @@ impl EpochReadView<'_, '_> {
             }
             let stored = if parent.inode().flags().has_casefold() {
                 self.project_directory_name(parent, &raw, crypto)?
+            } else if lookup.plain_bytewise_name(parent.inode()).is_some() {
+                match raw.into_unhashed_name() {
+                    Some(stored) => stored,
+                    None => name.try_to_owned_name()?,
+                }
             } else {
                 name.try_to_owned_name()?
             };
