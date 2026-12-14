@@ -36,9 +36,11 @@ enum PlaintextUpdate<'a> {
 }
 
 /// Private witness constructed only after the complete requested range has been mapped.
-struct InitializedOverwrite {
+enum InitializedOverwrite {
+    /// A completely mapped range that fits one existing block.
+    Single(OverwriteBlock),
     /// Ordered source slices and physical destinations; no inode allocation state changes.
-    blocks: Vec<OverwriteBlock>,
+    Multiple(Vec<OverwriteBlock>),
 }
 
 /// One block-sized or partial-block destination within a validated overwrite.
@@ -185,15 +187,23 @@ impl MutationResolvePass<'_, '_, '_> {
             let end = completed
                 .checked_add(chunk)
                 .ok_or(Error::ArithmeticOverflow)?;
-            blocks.try_push(OverwriteBlock {
+            let block = OverwriteBlock {
                 logical,
                 physical,
                 in_block,
                 source: completed..end,
-            })?;
+            };
+            if completed == 0 && end == len {
+                return Ok(FileWritePlan::Overwrite(InitializedOverwrite::Single(
+                    block,
+                )));
+            }
+            blocks.try_push(block)?;
             completed = end;
         }
-        Ok(FileWritePlan::Overwrite(InitializedOverwrite { blocks }))
+        Ok(FileWritePlan::Overwrite(InitializedOverwrite::Multiple(
+            blocks,
+        )))
     }
 
     /// Consumes mapped destinations without modifying or serializing the inode's extent root.
@@ -216,7 +226,11 @@ impl MutationResolvePass<'_, '_, '_> {
             None
         };
         let block_size = self.mutation.volume.superblock.block_size();
-        for block in plan.blocks {
+        let (single, multiple) = match plan {
+            InitializedOverwrite::Single(block) => (Some(block), Vec::new()),
+            InitializedOverwrite::Multiple(blocks) => (None, blocks),
+        };
+        for block in single.into_iter().chain(multiple) {
             let payload = bytes.get(block.source).ok_or(Error::DeviceRange)?;
             if let Some(key) = &key {
                 let base = if block.in_block == 0

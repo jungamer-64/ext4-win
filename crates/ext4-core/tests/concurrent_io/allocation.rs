@@ -58,6 +58,57 @@ fn fragmented_truncation_keeps_early_blocks_and_releases_the_clipped_and_later_e
 }
 
 #[test]
+fn initialized_overwrites_preserve_charge_and_read_back_after_remount() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    let node = NodeId::File(file);
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.write_file_range(file, FileOffset::ZERO, &[b'A'; 8192])
+    })?;
+    let before = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(before.size().bytes(), 8192);
+    assert_eq!(before.allocation_size().bytes(), 8192);
+
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.write_file_range(file, FileOffset::from_bytes(3), b"abcde")?;
+        pass.write_file_range(file, FileOffset::from_bytes(5), b"XY")
+    })?;
+    fixture.remount()?;
+    let after = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(after.size(), before.size());
+    assert_eq!(after.allocation_size(), before.allocation_size());
+    let mut prefix = [0; 10];
+    fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut prefix))?;
+    assert_eq!(&prefix, b"AAAabXYeAA");
+
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.write_file_range(file, FileOffset::from_bytes(4095), b"12")
+    })?;
+    let after = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(after.size(), before.size());
+    assert_eq!(after.allocation_size(), before.allocation_size());
+    let mut boundary = [0; 4];
+    fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(4094), &mut boundary))?;
+    assert_eq!(&boundary, b"A12A");
+
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.write_file_range(file, FileOffset::from_bytes(8193), b"end")
+    })?;
+    fixture.remount()?;
+    let after = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(after.size().bytes(), 8196);
+    assert_eq!(after.allocation_size().bytes(), 12288);
+    let mut tail = [0; 5];
+    fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(8191), &mut tail))?;
+    assert_eq!(&tail, b"A\0end");
+    Ok(())
+}
+
+#[test]
 fn repeated_sparse_writes_publish_the_latest_external_extent_tree() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
