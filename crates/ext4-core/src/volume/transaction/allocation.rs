@@ -251,6 +251,8 @@ impl MetadataMutation<'_, '_> {
     ) -> Result<ClusterAddress> {
         let mut run = 0_u64;
         let mut first = ClusterAddress::new(0);
+        // Only static descriptor locations are shared. A suspended scan drops this snapshot.
+        let mut layouts = None;
         for group in 0..self.volume.superblock.block_group_count().as_u32() {
             let group = BlockGroupId::from_u32(group);
             let descriptor = BlockGroupDescriptor::read_from(
@@ -274,14 +276,16 @@ impl MetadataMutation<'_, '_> {
                         AllocationBitmapKind::Block,
                     )?,
                     AllocationBitmapInitialization::Uninitialized => {
-                        let layouts = read_group_metadata_layouts(
-                            &mut self.volume.device,
-                            &self.volume.superblock,
-                        )?;
+                        if layouts.is_none() {
+                            layouts = Some(read_group_metadata_layouts(
+                                &mut self.volume.device,
+                                &self.volume.superblock,
+                            )?);
+                        }
                         materialize_uninitialized_block_bitmap(
                             &self.volume.superblock,
                             group,
-                            &layouts,
+                            layouts.as_deref().ok_or(Error::InvalidSuperblock)?,
                         )?
                     }
                 }
@@ -888,6 +892,128 @@ mod tests {
     use super::*;
     use crate::disk::storage::{OperationDevice, StorageTranscript};
     use crate::{CompletedStorageTransfer, StorageCompletion, StorageRequest, StorageTarget};
+
+    /// Observe descriptor lookups even when the transcript already has the full block.
+    #[derive(Debug, Default)]
+    struct DescriptorReads(core::cell::Cell<usize>);
+
+    impl crate::disk::storage::StorageReadOverlay for DescriptorReads {
+        fn read(&self, _: StorageTarget, offset: ByteOffset, _: &mut [u8]) -> Result<bool> {
+            if offset.get() == 2048 {
+                self.0.set(self.0.get().saturating_add(1));
+            }
+            Ok(false)
+        }
+
+        fn apply(&self, _: StorageTarget, _: ByteOffset, _: &mut [u8]) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// # Errors
+    /// Returns fixture geometry, descriptor checksum or exact read failures.
+    /// # Panics
+    /// Fails if a candidate uses reserved metadata or a scan repeats the layout walk.
+    #[test]
+    fn contiguous_search_reuses_flex_layouts_only_within_one_scan() -> Result<()> {
+        let mut primary = [0_u8; 1024];
+        for (offset, value) in [
+            (0, 384),
+            (4, 24577),
+            (12, 16312),
+            (20, 1),
+            (32, 8192),
+            (36, 8192),
+            (40, 128),
+            (76, 1),
+            (84, 11),
+            (92, 4),
+            (96, 0x242),
+            (100, 0x10),
+            (224, 8),
+            (372, 2),
+        ] {
+            put_le_u32(&mut primary, disk_offset(offset), value)?;
+        }
+        for (offset, value) in [(56, 0xef53), (58, 1), (88, 256)] {
+            put_le_u16(&mut primary, disk_offset(offset), value)?;
+        }
+        let superblock = Superblock::parse_read_write(&primary)?;
+        let epoch = CommittedEpoch::initial(
+            superblock,
+            FscryptKeySet::empty(),
+            Some(
+                ext4_shared::Shared::try_new(ClusterReferenceIndex::empty_fixture())
+                    .map_err(memory::shared_failure)?,
+            ),
+            crate::MountAccess::ReadWrite,
+            super::super::super::session::MountIdentity::new()?,
+            None,
+        );
+        let mut transcript = StorageTranscript::new(
+            StorageTarget::Filesystem,
+            DeviceLength::from_bytes(24577 * 1024),
+        );
+        let reads = DescriptorReads::default();
+        let scan = |transcript: &mut StorageTranscript, count| {
+            reads.0.set(0);
+            let device = OperationDevice::with_overlay(transcript, &reads, None);
+            let mut mutation = MetadataMutation::begin(
+                EpochReadView::committed(device, &epoch),
+                AllocationExclusionSource::Discard(
+                    super::super::super::trim::AllocationExclusions::unreserved(),
+                ),
+            );
+            let result = mutation.find_free_cluster_run(crate::ClusterCount::new(count)?);
+            assert!(mutation.block_bitmap_updates.is_empty());
+            assert!(mutation.cluster_deltas.is_empty());
+            result
+        };
+        // A single descriptor block and the full initialized first group are the only I/O.
+        for expected in [2048, 3072] {
+            assert_eq!(scan(&mut transcript, 8140), Err(Error::OperationSuspended));
+            let mut request = transcript.take_pending_request()?;
+            let StorageRequest::Read { offset, buffer, .. } = &mut request else {
+                return Err(Error::DeviceIo);
+            };
+            assert_eq!(offset.get(), expected);
+            assert_eq!(buffer.len(), 1024);
+            if expected == 2048 {
+                // Both uninitialized groups' bitmaps and tables reside in group one.
+                for ((group, bitmap, inodes, table, free, flags), entry) in [
+                    (0, 3, 4, 5, 0, 0),
+                    (1, 8195, 8196, 8197, 8122, 3),
+                    (2, 8229, 8230, 8231, 8190, 3),
+                ]
+                .into_iter()
+                .zip(buffer.as_chunks_mut::<32>().0)
+                {
+                    put_le_u32(entry, disk_offset(0), bitmap)?;
+                    put_le_u32(entry, disk_offset(4), inodes)?;
+                    put_le_u32(entry, disk_offset(8), table)?;
+                    put_le_u16(entry, disk_offset(12), free)?;
+                    put_le_u16(entry, disk_offset(18), flags)?;
+                    crate::disk_format::group::write_block_group_descriptor_checksum(
+                        &superblock,
+                        BlockGroupId::from_u32(group),
+                        entry,
+                    )?;
+                }
+            } else {
+                buffer.fill(0xff);
+            }
+            transcript.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                1024,
+            ))?;
+        }
+        // Every visited group still gets its own descriptor, plus one three-group layout walk.
+        assert_eq!(scan(&mut transcript, 8140)?, ClusterAddress::new(16386));
+        assert_eq!(reads.0.get(), 6);
+        assert_eq!(scan(&mut transcript, 8122)?, ClusterAddress::new(8262));
+        assert_eq!(reads.0.get(), 5);
+        Ok(())
+    }
 
     /// # Errors
     /// Returns fixture geometry, storage replay or allocation failures.
