@@ -1512,18 +1512,34 @@ impl DirectoryBlock {
     ///
     /// Returns an error when the current block cannot be parsed before the lookup.
     pub(crate) fn contains_name(&self, name: &Ext4Name) -> Result<bool> {
+        Ok(self.find_name_view(name)?.is_some())
+    }
+
+    /// Owns only the first bytewise match after validating the complete block.
+    /// # Errors
+    /// Returns a checksum, record decoding or matched-name allocation failure.
+    pub(crate) fn find_name(&self, name: &Ext4Name) -> Result<Option<DirectoryEntry>> {
+        self.find_name_view(name)?
+            .map(DirectoryEntryView::to_owned)
+            .transpose()
+    }
+
+    /// Keeps the first exact match but still checks each later record in physical order.
+    /// # Errors
+    /// Returns a checksum or record decoding failure anywhere in the block.
+    fn find_name_view(&self, name: &Ext4Name) -> Result<Option<DirectoryEntryView<'_>>> {
         self.verify_leaf_checksum()?;
         let bytes = self
             .bytes
             .get(..self.live_limit()?)
             .ok_or(Error::InvalidDirectoryEntry)?;
         let mut offset = 0_usize;
-        let mut found = false;
+        let mut found = None;
         while offset < bytes.len() {
             let record = decode_record_at(bytes, offset, self.encoding)?;
-            found |= record
-                .entry
-                .is_some_and(|entry| entry.name() == name.bytes());
+            if found.is_none() {
+                found = record.entry.filter(|entry| entry.name() == name.bytes());
+            }
             offset = offset
                 .checked_add(record.length)
                 .ok_or(Error::ArithmeticOverflow)?;
@@ -2236,6 +2252,33 @@ mod tests {
             DirectoryBlock::new(bytes, checksum, encoding).entries(),
             Err(Error::ChecksumMismatch)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bytewise_lookup_matches_owned_entries_across_a_free_slot() -> Result<()> {
+        let checksummed = DirectoryChecksum::metadata_csum(ChecksumSeed::from_u32(7), inode(2)?, 0);
+        for checksum in [DirectoryChecksum::None, checksummed] {
+            let mut block =
+                DirectoryBlock::empty(1024, checksum, DirectoryEntryEncoding::Standard)?;
+            block.initialize_free_space()?;
+            for (id, bytes) in [(12, b"head"), (13, b"gone"), (14, b"core"), (15, b"tail")] {
+                let entry = DirectoryEntry::new(
+                    inode(id)?,
+                    &Ext4Name::new(bytes)?,
+                    DirectoryEntryKind::File,
+                )?;
+                assert!(block.insert(&entry)?);
+            }
+            assert!(block.remove(&Ext4Name::new(b"gone")?)?.is_some());
+            let entries = block.entries()?;
+            for bytes in [b"head", b"core", b"tail", b"gone", b"Head"] {
+                let name = Ext4Name::new(bytes)?;
+                let expected = entries.iter().find(|entry| entry.name() == &name);
+                assert_eq!(block.find_name(&name)?.as_ref(), expected);
+                assert_eq!(block.contains_name(&name)?, expected.is_some());
+            }
+        }
         Ok(())
     }
 

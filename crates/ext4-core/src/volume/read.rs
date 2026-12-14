@@ -692,13 +692,18 @@ impl EpochReadView<'_, '_> {
             DirectoryStorageKind::Linear => {
                 let block_count =
                     round_up_div(inode.size().bytes(), u64::from(block_size.bytes()))?;
+                let plain_name = query.plain_bytewise_name(inode);
                 for logical in 0..block_count {
                     let block = self.read_directory_logical_block(
                         inode,
                         &mut tree,
                         LogicalBlock::try_from(logical)?,
                     )?;
-                    if let Some(entry) = query.find(block.entries()?, crypto, names)? {
+                    let selected = match plain_name {
+                        Some(name) => block.find_name(name)?,
+                        None => query.find(block.entries()?, crypto, names)?,
+                    };
+                    if let Some(entry) = selected {
                         return Ok(Some(entry));
                     }
                 }

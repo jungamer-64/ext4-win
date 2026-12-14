@@ -1190,17 +1190,22 @@ impl MutationResolvePass<'_, '_, '_> {
                     inode.size().bytes(),
                     u64::from(self.mutation.volume.superblock.block_size().bytes()),
                 )?;
+                let plain_name = query.plain_bytewise_name(inode);
                 for logical in 0..block_count {
                     let (physical, block) = self.mutation.read_mutation_directory_block(
                         inode,
                         &tree,
                         LogicalBlock::try_from(logical)?,
                     )?;
-                    if let Some(entry) = query.find(
-                        block.entries()?,
-                        self.crypto,
-                        self.mutation.volume.superblock.name_semantics(inode)?,
-                    )? {
+                    let selected = match plain_name {
+                        Some(name) => block.find_name(name)?,
+                        None => query.find(
+                            block.entries()?,
+                            self.crypto,
+                            self.mutation.volume.superblock.name_semantics(inode)?,
+                        )?,
+                    };
+                    if let Some(entry) = selected {
                         return Ok(Some(DirectoryEntryLocation {
                             physical,
                             block,

@@ -271,6 +271,51 @@ fn linear_directory_resumes_each_entry_from_saved_cursor() -> Result<()> {
 }
 
 #[test]
+fn bytewise_linear_lookup_observes_staged_rename_and_remounted_bindings() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let root = DirectoryNodeId::ROOT;
+    let first = Ext4Name::new(b"linear-first")?;
+    let middle = Ext4Name::new(b"linear-middle")?;
+    let last = Ext4Name::new(b"linear-last")?;
+    let renamed = Ext4Name::new(b"linear-MIDDLE")?;
+    let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+    let (first_id, middle_id, last_id) = fixture.mutate(|pass| {
+        let directory = pass.directory(root)?;
+        let first_id = pass.create_file(directory, &first, metadata)?.id();
+        let middle_id = pass.create_file(directory, &middle, metadata)?.id();
+        let last_id = pass.create_file(directory, &last, metadata)?.id();
+        pass.rename_child(
+            directory,
+            &middle,
+            directory,
+            &renamed,
+            NamespaceDestination::Vacant,
+        )?;
+        Ok((first_id, middle_id, last_id))
+    })?;
+    fixture.remount()?;
+    for (name, file) in [(&first, first_id), (&renamed, middle_id), (&last, last_id)] {
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(root, name))?,
+            ChildLookup::Found(child) if *child.node() == NodeId::File(file)
+        ));
+    }
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(root, &middle))?,
+        ChildLookup::NotFound
+    ));
+    assert_eq!(
+        fixture.mutate(|pass| {
+            let directory = pass.directory(root)?;
+            pass.create_file(directory, &renamed, metadata)
+                .map(|_file| ())
+        }),
+        Err(Error::NameAlreadyExists)
+    );
+    Ok(())
+}
+
+#[test]
 fn indexed_leaf_split_preserves_every_staged_binding_after_remount() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let root = DirectoryNodeId::ROOT;

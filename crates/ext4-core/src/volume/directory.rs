@@ -294,6 +294,22 @@ pub(super) enum DirectoryLookup<'name> {
     NoKey(&'name crate::protection::fscrypt::FscryptNoKeyName),
 }
 impl DirectoryLookup<'_> {
+    /// Selects only ordinary, unencrypted names compared as opaque bytes.
+    /// Encrypted bytewise queries also use `Name`, but carry ciphertext instead.
+    pub(super) fn plain_bytewise_name(
+        &self,
+        inode: &crate::disk_format::inode::Inode,
+    ) -> Option<&Ext4Name> {
+        if let Self::Name(name) = self
+            && !inode.protection().is_encrypted()
+            && !inode.flags().has_casefold()
+        {
+            Some(name)
+        } else {
+            None
+        }
+    }
+
     /// Returns exact bytes when present in the query.
     pub(super) fn exact(&self) -> Option<&Ext4Name> {
         match self {
