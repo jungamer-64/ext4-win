@@ -34,6 +34,46 @@ fn verity_requires_filesystem_feature_before_mutation() -> Result<()> {
 }
 
 #[test]
+fn verity_uses_the_exact_short_tail_after_inline_conversion() -> Result<()> {
+    let mut fixture = inline_fixture()?;
+    fixture.disk.enable_verity_feature()?;
+    fixture.remount()?;
+    let file = fixture.a;
+    let node = NodeId::File(file);
+    let enable = FsverityEnable::new(
+        FsverityHashAlgorithm::Sha256,
+        FsverityBlockSize::new(4096)?,
+        FsveritySalt::empty(),
+        FsveritySignature::empty(),
+    );
+    // The last byte is in the inline xattr before conversion to a staged full block.
+    let mut payload = [b'v'; 61];
+    *payload.last_mut().ok_or(Error::DeviceRange)? = b'!';
+    fixture.mutate(|pass| {
+        let target = pass.file(file)?;
+        pass.write_file_range(target, FileOffset::ZERO, &payload)?;
+        assert_eq!(
+            pass.staged_node_metadata(node)?.allocation_size().bytes(),
+            0
+        );
+        pass.enable_verity(target, &enable)?;
+        let staged = pass.staged_node_metadata(node)?;
+        assert_eq!(staged.size().bytes(), 61);
+        assert!(staged.allocation_size().bytes() > 0);
+        Ok(())
+    })?;
+    fixture.remount()?;
+    let mut actual = [0xff; 62];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+        ReadBytes::from_usize(61)
+    );
+    assert_eq!(actual.get(..61), Some(payload.as_slice()));
+    assert_eq!(actual.last(), Some(&0xff));
+    Ok(())
+}
+
+#[test]
 fn verity_covers_staged_ordered_and_journaled_file_images() -> Result<()> {
     for flags in [0x0008_0000, 0x0008_4000] {
         let mut disk = Disk::fixture();

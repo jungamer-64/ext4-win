@@ -1497,8 +1497,12 @@ impl MutationResolvePass<'_, '_, '_> {
                     if let Some(key) = &key {
                         key.decrypt_block(logical.as_u64(), target, self.crypto)?;
                     }
-                } else {
-                    // A partial EOF still needs a full data unit for decryption.
+                } else if key.is_some()
+                    || !self
+                        .mutation
+                        .copy_staged_file_block_prefix(physical, target)?
+                {
+                    // Decryption and partial overlays still need a full EOF block.
                     let mut block = self.mutation.file_block_bytes(physical)?;
                     if let Some(key) = &key {
                         key.decrypt_block(logical.as_u64(), &mut block, self.crypto)?;
