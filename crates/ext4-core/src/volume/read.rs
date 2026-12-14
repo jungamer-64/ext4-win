@@ -1181,8 +1181,7 @@ impl EpochReadView<'_, '_> {
             {
                 return Ok(ChildLookup::Special(special));
             }
-            let record = record.into_live()?;
-            let inode = record.parse()?;
+            let (record, inode) = record.into_parsed_live()?;
             if let Some(context) = context
                 && (!inode.protection().is_encrypted()
                     || self.read_fscrypt_context(&record)?.policy() != context.policy())

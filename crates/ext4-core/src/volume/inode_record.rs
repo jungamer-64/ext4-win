@@ -201,6 +201,14 @@ impl RawInodeRecord<Vec<u8>> {
         let _inode = self.parse()?;
         Ok(LiveInodeRecord { raw: self })
     }
+
+    /// Moves the record into the live state and keeps the validated inode for the caller.
+    /// # Errors
+    /// Returns an error when the raw image is not a supported live inode.
+    pub(super) fn into_parsed_live(self) -> Result<(LiveInodeRecord, Inode)> {
+        let inode = self.parse()?;
+        Ok((LiveInodeRecord { raw: self }, inode))
+    }
 }
 
 impl AllocatedInodeRecord {

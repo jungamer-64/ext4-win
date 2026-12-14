@@ -152,8 +152,11 @@ impl EpochReadPass<'_, '_, '_> {
             return Ok(None);
         }
         self.view.superblock.require_namespace_inode(node.inode())?;
-        let raw = self.view.read_live_inode_record(node.inode())?;
-        if LoadedNode::from_inode(raw.parse()?).id() != node {
+        let (raw, inode) = self
+            .view
+            .read_raw_inode_record(node.inode())?
+            .into_parsed_live()?;
+        if LoadedNode::from_inode(inode).id() != node {
             return Err(Error::WrongInodeKind);
         }
         raw.project_attributes().map(Some)
