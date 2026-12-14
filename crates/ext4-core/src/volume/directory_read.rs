@@ -49,10 +49,37 @@ enum WalkStep {
 struct PendingEntry {
     /// Record whose validation has not completed.
     raw: RawDirectoryEntry,
-    /// Name projection survives subsequent inode validation I/O.
-    visible: Option<Ext4Name>,
+    /// Prepared name, retained across inode validation I/O.
+    visible: PendingName,
     /// Position after this record.
     position: DirectoryScanPosition,
+}
+
+/// Name publication determined before target validation.
+#[derive(Debug)]
+enum PendingName {
+    /// The name still needs to be prepared.
+    Unprojected,
+    /// The unhashed raw name is exactly the visible name.
+    ExactRaw,
+    /// An independently owned projection is ready to publish.
+    Projected(Ext4Name),
+}
+
+impl PendingEntry {
+    /// Transfers the prepared name after target validation.
+    /// # Errors
+    /// Rejects a name that was not prepared or cannot supply the admitted raw representation.
+    fn into_visible(self) -> Result<Ext4Name> {
+        match self.visible {
+            PendingName::Unprojected => Err(Error::InvalidDirectoryEntry),
+            PendingName::ExactRaw => self
+                .raw
+                .into_unhashed_name()
+                .ok_or(Error::InvalidDirectoryEntry),
+            PendingName::Projected(name) => Ok(name),
+        }
+    }
 }
 
 /// Physical-order linear directory traversal.
@@ -278,18 +305,31 @@ impl DirectoryReader {
                 walk.pending = None;
                 return Ok(ReaderStep::Progress);
             }
-            if pending.visible.is_none() {
-                pending.visible =
-                    Some(view.project_directory_name(&walk.directory, &pending.raw, crypto)?);
+            if matches!(pending.visible, PendingName::Unprojected) {
+                pending.visible = if !walk.directory.protection().is_encrypted()
+                    && !walk.directory.inode().flags().has_casefold()
+                    && pending.raw.stored_hash().is_none()
+                {
+                    PendingName::ExactRaw
+                } else {
+                    PendingName::Projected(view.project_directory_name(
+                        &walk.directory,
+                        &pending.raw,
+                        crypto,
+                    )?)
+                };
                 return Ok(ReaderStep::Progress);
             }
-            // Validation can suspend. Keep both names in the pending entry until it succeeds.
+            // Validation can suspend. Keep the raw record and prepared name until it succeeds.
             let target = view.validate_directory_target(pending.raw.inode())?;
-            let visible = pending.visible.take().ok_or(Error::InvalidDirectoryEntry)?;
+            let visible = walk
+                .pending
+                .take()
+                .ok_or(Error::InvalidDirectoryEntry)?
+                .into_visible()?;
             let entry = DirectoryEntry::new(visible, target);
             let result = ScannedDirectoryEntry::new(entry, self.cursor.ordinal, next);
             self.cursor = next;
-            walk.pending = None;
             return Ok(ReaderStep::Entry(result));
         }
         let step = match &mut walk.storage {
@@ -367,7 +407,7 @@ impl DirectoryReader {
             WalkStep::Entry(raw, position) => {
                 walk.pending = Some(PendingEntry {
                     raw,
-                    visible: None,
+                    visible: PendingName::Unprojected,
                     position,
                 });
                 Ok(ReaderStep::Progress)
@@ -927,6 +967,22 @@ impl Collision {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_exact_raw_name_keeps_its_allocation() -> Result<()> {
+        let name = Ext4Name::new(b"listed-file")?;
+        let raw = RawDirectoryEntry::new(InodeId::ROOT, &name, DirectoryEntryKind::File)?;
+        let allocation = raw.name().bytes().as_ptr();
+        let pending = PendingEntry {
+            raw,
+            visible: PendingName::ExactRaw,
+            position: DirectoryScanPosition::Ordinal(1),
+        };
+        let visible = pending.into_visible()?;
+        assert_eq!(visible, name);
+        assert_eq!(visible.bytes().as_ptr(), allocation);
+        Ok(())
+    }
 
     #[test]
     fn collision_selection_preserves_minor_hash_and_name_across_pages() -> Result<()> {
