@@ -292,9 +292,9 @@ impl DirectoryRecord {
         self.offset
     }
 
-    /// Borrows the validated live entry.
-    pub(crate) const fn entry(&self) -> &DirectoryEntry {
-        &self.entry
+    /// Consumes the record and returns its owned directory entry.
+    pub(crate) fn into_entry(self) -> DirectoryEntry {
+        self.entry
     }
 }
 

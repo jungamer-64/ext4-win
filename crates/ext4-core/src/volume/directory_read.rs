@@ -522,7 +522,7 @@ impl LinearWalk {
                     offset: 0,
                 }
             };
-            return Ok(WalkStep::Entry(record.entry().try_clone()?, position));
+            return Ok(WalkStep::Entry(record.into_entry(), position));
         }
         self.logical = self
             .logical

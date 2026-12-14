@@ -222,6 +222,55 @@ fn directory_enumeration_preserves_special_inodes_and_following_entries() -> Res
 }
 
 #[test]
+fn linear_directory_resumes_each_entry_from_saved_cursor() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let root = DirectoryNodeId::ROOT;
+    let names: [&[u8]; 3] = [b"paged-alpha", b"paged-beta", b"paged-gamma"];
+    fixture.mutate(|pass| {
+        let directory = pass.directory(root)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        for name in names {
+            pass.create_file(directory, &Ext4Name::new(name)?, metadata)?;
+        }
+        Ok(())
+    })?;
+    let root_record = fixture_inode_offset(&fixture.disk, NodeId::Directory(root))?;
+    let root_bytes = fixture
+        .disk
+        .filesystem
+        .get(root_record..)
+        .ok_or(Error::InvalidInode)?;
+    assert_eq!(fixture_u32(root_bytes, 32)? & 0x0008_1000, 0x0008_0000);
+
+    let mut cursor = DirectoryScanCursor::start();
+    let mut seen = Vec::new();
+    for _ in 0..16 {
+        let mut reader = DirectoryReader::new(root, cursor);
+        let Some(scanned) = fixture.read(|pass| pass.next_directory_entry(&mut reader))? else {
+            assert_eq!(seen, names);
+            return Ok(());
+        };
+        assert_eq!(scanned.ordinal(), cursor.ordinal());
+        let next = *scanned.next_cursor();
+        assert_eq!(
+            next.ordinal(),
+            cursor
+                .ordinal()
+                .checked_add(1)
+                .ok_or(Error::ArithmeticOverflow)?,
+        );
+        cursor = next;
+        if let Some(name) = names
+            .into_iter()
+            .find(|name| *name == scanned.entry().name().bytes())
+        {
+            seen.push(name);
+        }
+    }
+    Err(Error::InvalidDirectoryEntry)
+}
+
+#[test]
 fn exact_namespace_lookup_preserves_distinct_spellings() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let lower = Ext4Name::new("é".as_bytes())?;
