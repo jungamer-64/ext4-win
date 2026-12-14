@@ -6,6 +6,7 @@ use super::htree::HtreePath;
 use super::node::DirectoryEntryTarget;
 use super::scope::*;
 use crate::SpecialInode;
+use crate::disk_format::inode::InodeInlineData;
 
 /// Establishes the same initialized-map contract for committed and transaction-overlay readers.
 /// The caller independently excludes security.capability in its corresponding xattr view.
@@ -680,6 +681,20 @@ impl EpochReadView<'_, '_> {
     ) -> Result<Option<RawDirectoryEntry>> {
         let names = self.superblock.name_semantics(inode)?;
         if let InodeStorage::InlineData(data) = inode.storage() {
+            if let Some(name) = query.plain_bytewise_name(inode)
+                && let InodeInlineData::Directory {
+                    parent,
+                    first,
+                    second,
+                } = data
+            {
+                return RawDirectoryEntry::find_inline_name(
+                    inode.id(),
+                    *parent,
+                    [first.as_slice(), second.as_slice()],
+                    name,
+                );
+            }
             return query.find(data.directory_entries(inode.id())?, crypto, names);
         }
         let mut tree = ExtentMappingCursor::new(

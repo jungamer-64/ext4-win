@@ -491,6 +491,61 @@ fn bytewise_linear_lookup_observes_staged_rename_and_remounted_bindings() -> Res
 }
 
 #[test]
+fn bytewise_inline_lookup_finds_both_regions_and_implicit_dots_after_remount() -> Result<()> {
+    let mut fixture = inline_fixture()?;
+    let root = DirectoryNodeId::ROOT;
+    let first = Ext4Name::new(&[b'a'; 40])?;
+    let second = Ext4Name::new(b"TailChild")?;
+    let (directory, first_id, second_id) = fixture.mutate(|pass| {
+        let parent = pass.directory(root)?;
+        let directory = pass.create_directory(
+            parent,
+            &Ext4Name::new(b"inline-bytewise")?,
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+        )?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        let first_id = pass.create_file(directory, &first, metadata)?.id();
+        let second_id = pass.create_file(directory, &second, metadata)?.id();
+        Ok((directory.id(), first_id, second_id))
+    })?;
+    let dot = Ext4Name::new(b".")?;
+    let dotdot = Ext4Name::new(b"..")?;
+    let miss = Ext4Name::new(b"tailchild")?;
+    for remount in [false, true] {
+        if remount {
+            fixture.remount()?;
+        }
+        let offset = fixture_inode_offset(&fixture.disk, NodeId::Directory(directory))?;
+        let image = &fixture.disk.filesystem;
+        let at = |relative| offset.checked_add(relative).ok_or(Error::DeviceRange);
+        assert_ne!(fixture_u32(image, at(32)?)? & 0x1000_0000, 0);
+        assert!(fixture_u32(image, at(4)?)? > 60);
+        // This 48-byte dirent starts the 56-byte first region, leaving no room for TailChild.
+        assert_eq!(
+            fixture_u32(image, at(44)?)?,
+            NodeId::File(first_id).inode().as_u32()
+        );
+        assert_eq!(image.get(at(52)?..at(92)?), Some(first.bytes()));
+        for (name, expected) in [
+            (&first, NodeId::File(first_id)),
+            (&second, NodeId::File(second_id)),
+            (&dot, NodeId::Directory(directory)),
+            (&dotdot, NodeId::Directory(root)),
+        ] {
+            assert!(matches!(
+                fixture.read(|pass| pass.lookup_child(directory, name))?,
+                ChildLookup::Found(child) if *child.node() == expected && child.name() == name
+            ));
+        }
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(directory, &miss))?,
+            ChildLookup::NotFound
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn indexed_directory_resumes_before_and_after_each_dot_entry() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let root = DirectoryNodeId::ROOT;

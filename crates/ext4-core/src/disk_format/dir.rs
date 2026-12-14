@@ -241,6 +241,43 @@ impl DirectoryEntry {
         Ok(entries)
     }
 
+    /// Finds one bytewise inline directory entry after validating both regions.
+    /// # Errors
+    /// Returns invalid record or dot-entry errors, or failure to own the selected name.
+    pub(crate) fn find_inline_name(
+        id: InodeId,
+        parent: InodeId,
+        regions: [&[u8]; 2],
+        name: &Ext4Name,
+    ) -> Result<Option<Self>> {
+        let mut found = None;
+        for region in regions {
+            let mut offset = 0_usize;
+            let mut explicit_dot = false;
+            while offset < region.len() {
+                let record = decode_record_at(region, offset, DirectoryEntryEncoding::Standard)?;
+                if let Some(entry) = record.entry {
+                    explicit_dot |= matches!(entry.name(), b"." | b"..");
+                    if found.is_none() && entry.name() == name.bytes() {
+                        found = Some(entry);
+                    }
+                }
+                offset = offset
+                    .checked_add(record.length)
+                    .ok_or(Error::ArithmeticOverflow)?;
+            }
+            // The owned path decodes a complete region before rejecting its explicit dots.
+            if explicit_dot {
+                return Err(Error::InvalidDirectoryEntry);
+            }
+        }
+        match name.bytes() {
+            b"." => Self::new(id, name, DirectoryEntryKind::Directory).map(Some),
+            b".." => Self::new(parent, name, DirectoryEntryKind::Directory).map(Some),
+            _ => found.map(DirectoryEntryView::to_owned).transpose(),
+        }
+    }
+
     /// Inode referenced by this entry.
     #[must_use]
     pub const fn inode(&self) -> InodeId {
