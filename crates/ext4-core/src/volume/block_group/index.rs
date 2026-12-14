@@ -61,6 +61,8 @@ enum IndexPhase {
         inventory: AllocationInventory,
         /// First external xattr whose header has not been authenticated.
         next: usize,
+        /// One exact block, allocated only when the first external xattr is visited.
+        bytes: Vec<u8>,
     },
     /// The validated index has been consumed; this builder cannot be resumed.
     Finished,
@@ -434,7 +436,11 @@ impl AllocationIndexBuild {
                             superblock,
                             allocation,
                         )?;
-                        self.phase = IndexPhase::Xattrs { inventory, next: 0 };
+                        self.phase = IndexPhase::Xattrs {
+                            inventory,
+                            next: 0,
+                            bytes: Vec::new(),
+                        };
                         return Ok(None);
                     };
                     let count = superblock.inodes_per_group().as_u32();
@@ -469,26 +475,32 @@ impl AllocationIndexBuild {
                     advance_inode_scan(scan, reader, superblock, &mut self.ranges)?;
                 }
             }
-            IndexPhase::Xattrs { inventory, next } => {
+            IndexPhase::Xattrs {
+                inventory,
+                next,
+                bytes,
+            } => {
                 if let Some(xattr) = inventory.xattrs.get(*next) {
-                    let mut bytes = memory::repeated_vec(
-                        0_u8,
-                        usize::try_from(superblock.block_size().bytes())
-                            .map_err(|_| Error::ArithmeticOverflow)?,
-                    )?;
+                    if bytes.is_empty() {
+                        *bytes = memory::repeated_vec(
+                            0_u8,
+                            usize::try_from(superblock.block_size().bytes())
+                                .map_err(|_| Error::ArithmeticOverflow)?,
+                        )?;
+                    }
                     reader.read_metadata_exact_at(
                         superblock.block_size().offset_of(xattr.block)?,
-                        &mut bytes,
+                        bytes,
                     )?;
                     xattr_storage::validate_external_xattr_ownership(
-                        &bytes,
+                        bytes,
                         xattr.block,
                         superblock,
                         xattr.owners,
                     )?;
                     if superblock.attribute_value_storage() == AttributeValueStorage::Inodes {
                         for reference in xattr_storage::parse_external_xattr_block(
-                            &bytes,
+                            bytes,
                             xattr.block,
                             superblock,
                         )?
@@ -1924,6 +1936,68 @@ mod tests {
             assert_eq!(index.count(ClusterAddress::new(cluster)), 1);
         }
         assert_eq!(index.count(ClusterAddress::new(36)), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn index_build_reuses_external_xattr_bytes_across_suspended_reads() -> Result<()> {
+        let (superblock, allocation) = allocation_fixture(0, 4096, 128)?;
+        let mut transcript = StorageTranscript::new(
+            StorageTarget::Filesystem,
+            DeviceLength::from_bytes(4096 * 1024),
+        );
+        let orphans = ValidatedOrphanInventory::empty();
+        let mut ranges = Vec::new();
+        for block in [50, 51, 51] {
+            ranges.try_push(AllocationRange::new(
+                BlockAddress::new(block),
+                1,
+                BlockOwnership::SharedXattr,
+            )?)?;
+        }
+        let inventory = finish_ranges(ranges, &superblock, &allocation)?;
+        let mut build = AllocationIndexBuild::new();
+        build.phase = IndexPhase::Xattrs {
+            inventory,
+            next: 0,
+            bytes: Vec::new(),
+        };
+        let mut scratch = None;
+        for (position, (block, owners)) in [(50, 1), (51, 2)].into_iter().enumerate() {
+            assert!(matches!(
+                build.advance(&mut transcript, &superblock, &orphans),
+                Err(Error::OperationSuspended)
+            ));
+            let IndexPhase::Xattrs { next, bytes, .. } = &build.phase else {
+                return Err(Error::DeviceIo);
+            };
+            assert_eq!(*next, position);
+            assert_eq!(bytes.len(), 1024);
+            if let Some(first) = scratch {
+                assert_eq!(bytes.as_ptr(), first);
+                assert_eq!(xattr_storage::external_xattr_refcount(bytes)?, 1);
+            }
+            scratch = Some(bytes.as_ptr());
+
+            let mut request = transcript.take_pending_request()?;
+            let StorageRequest::Read { offset, buffer, .. } = &mut request else {
+                return Err(Error::DeviceIo);
+            };
+            assert_eq!(offset.get(), block * 1024);
+            assert_eq!(buffer.len(), 1024);
+            for (offset, value) in [(0, 0xea02_0000), (4, owners), (8, 1)] {
+                put_le_u32(buffer, disk_offset(offset), value)?;
+            }
+            let count = request.byte_count();
+            transcript.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                count,
+            ))?;
+        }
+        let index = build.advance(&mut transcript, &superblock, &orphans)?;
+        assert!(matches!(build.phase, IndexPhase::Finished));
+        assert_eq!(index.count(ClusterAddress::new(49)), 1);
+        assert_eq!(index.count(ClusterAddress::new(50)), 2);
         Ok(())
     }
 
