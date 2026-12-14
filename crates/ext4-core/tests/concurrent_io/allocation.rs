@@ -58,6 +58,45 @@ fn fragmented_truncation_keeps_early_blocks_and_releases_the_clipped_and_later_e
 }
 
 #[test]
+fn repeated_sparse_writes_publish_the_latest_external_extent_tree() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    let stride = u64::from(fixture.epoch.geometry().block_size().bytes())
+        .checked_mul(2)
+        .ok_or(Error::ArithmeticOverflow)?;
+    let markers = b"123456789";
+    fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        for (index, marker) in (1_u64..).zip(markers.iter().copied()) {
+            let offset = index.checked_mul(stride).ok_or(Error::ArithmeticOverflow)?;
+            pass.write_file_range(selected, FileOffset::from_bytes(offset), &[marker])?;
+        }
+        Ok(())
+    })?;
+    let inode = fixture_inode_offset(&fixture.disk, NodeId::File(file))?;
+    // i_block begins at byte 40; eh_depth is the 16-bit field at byte 6 of its header.
+    let depth = inode.checked_add(46).ok_or(Error::ArithmeticOverflow)?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, depth)? & 0xffff, 1);
+    for remount in [false, true] {
+        if remount {
+            fixture.remount()?;
+        }
+        for (index, marker) in (1_u64..).zip(markers.iter().copied()) {
+            let offset = index
+                .checked_mul(stride)
+                .and_then(|offset| offset.checked_sub(1))
+                .ok_or(Error::ArithmeticOverflow)?;
+            let mut bytes = [0xff; 2];
+            let read = fixture
+                .read(|pass| pass.read_file(file, FileOffset::from_bytes(offset), &mut bytes))?;
+            assert_eq!(read, ReadBytes::from_usize(2));
+            assert_eq!(bytes, [0, marker]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn inode_size_limits_survive_commit_and_guard_mount_admission() -> Result<()> {
     for (huge_file, maximum) in [(false, 2_199_023_251_456_u64), (true, 17_592_186_040_320)] {
         let mut disk = Disk::fixture();

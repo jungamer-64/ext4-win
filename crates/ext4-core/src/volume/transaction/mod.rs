@@ -1702,7 +1702,17 @@ impl MetadataMutation<'_, '_> {
         raw_inode.set_extent_root_bytes(serialized.inode_root())?;
         for image in serialized.into_external_blocks() {
             let (block, bytes) = image.into_parts();
-            self.extent_updates.try_push(BlockImage { block, bytes })?;
+            // External serialization supplies the whole block. Replacing its first staged
+            // image keeps the block's order without retaining an obsolete postimage.
+            if let Some(staged) = self
+                .extent_updates
+                .iter_mut()
+                .find(|image| image.block == block)
+            {
+                staged.bytes = bytes;
+            } else {
+                self.extent_updates.try_push(BlockImage { block, bytes })?;
+            }
         }
         Ok(())
     }
