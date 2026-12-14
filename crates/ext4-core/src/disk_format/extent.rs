@@ -557,8 +557,23 @@ impl MutableExtentTree {
     /// # Errors
     /// Returns allocation, range, or normalization failures.
     fn insert_extent(&mut self, extent: Extent) -> Result<()> {
-        // Growing the last run preserves its start and state. Check the existing runs
-        // too: a failed insertion can leave them unnormalized.
+        if self.try_extend_normalized_tail(extent) {
+            return Ok(());
+        }
+        self.extents.try_push(extent)?;
+        normalize_extents(&mut self.extents)
+    }
+
+    /// Offers an in-place extension without retaining oversized storage or changing the
+    /// extent list on a miss. The caller retains its own atomic replacement fallback.
+    pub(crate) fn try_extend_bounded_tail(&mut self, extent: Extent) -> bool {
+        self.extents.capacity() <= self.extents.len().saturating_mul(2).max(4)
+            && self.try_extend_normalized_tail(extent)
+    }
+
+    /// Growing the last run preserves its start and state, and cannot make the preceding
+    /// pair newly mergeable. A failed general insertion can leave runs unnormalized.
+    fn try_extend_normalized_tail(&mut self, extent: Extent) -> bool {
         if extent.end_logical() <= LOGICAL_BLOCK_EXCLUSIVE_END
             && let Some(&last) = self.extents.last()
             && let Ok(Some(merged)) = merge_adjacent_extents(last, extent)
@@ -566,10 +581,10 @@ impl MutableExtentTree {
             && let Some(slot) = self.extents.last_mut()
         {
             *slot = merged;
-            return Ok(());
+            true
+        } else {
+            false
         }
-        self.extents.try_push(extent)?;
-        normalize_extents(&mut self.extents)
     }
 
     /// Encodes visible initialized blocks and an unwritten allocation tail without payload I/O.
@@ -1677,6 +1692,10 @@ mod tests {
             ))?;
             let mut tree = MutableExtentTree::from_extents(extents)?;
             let storage = tree.extents().as_ptr();
+            let mut bounded =
+                MutableExtentTree::from_extents(crate::memory::copied_slice(tree.extents())?)?;
+            let bounded_storage = bounded.extents().as_ptr();
+            let bounded_capacity = bounded.extents.capacity();
             for offset in [before, limit] {
                 let logical = LogicalBlock::from_u32(u32::from(offset));
                 let physical = BlockAddress::new(
@@ -1692,10 +1711,21 @@ mod tests {
                         tree.insert_uninitialized(logical, physical)?
                     }
                 }
+                let extent = Extent::from_parts(logical, ExtentLength::new(1)?, physical, state);
                 if offset == before {
+                    assert!(bounded.try_extend_bounded_tail(extent));
                     assert_eq!(tree.extents().as_ptr(), storage);
                     assert_eq!(tree.extents().len(), 1);
+                    assert_eq!(bounded.extents(), tree.extents());
+                } else {
+                    assert!(!bounded.try_extend_bounded_tail(extent));
+                    let [merged] = bounded.extents() else {
+                        return Err(Error::InvalidExtentTree);
+                    };
+                    assert_eq!(merged.len().as_u16(), limit);
                 }
+                assert_eq!(bounded.extents().as_ptr(), bounded_storage);
+                assert_eq!(bounded.extents.capacity(), bounded_capacity);
             }
             let [first, last] = tree.extents() else {
                 return Err(Error::InvalidExtentTree);

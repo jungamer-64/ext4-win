@@ -100,6 +100,9 @@ pub(in crate::volume) fn resolve_delta_postconditions(
             }
             if let Some(extent) = replacement {
                 mutation.replay_reference_delta(extent, 1)?;
+                if !overlapped && tree.try_extend_bounded_tail(extent) {
+                    continue;
+                }
             } else if !overlapped && tree.is_normalized() {
                 // A replayed deletion in a hole leaves the validated mapping unchanged.
                 continue;
