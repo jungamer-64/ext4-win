@@ -13,7 +13,7 @@ use crate::namespace::WindowsName;
 use crate::request::DriverMutationPass;
 use ext4_core::{
     CommittedReadPass, DirectoryNodeId, DirectoryReader, DirectoryScanCursor, Ext4Name, NodeId,
-    XattrName, XattrNamespace, XattrValue,
+    XattrName, XattrNamespace, XattrSet, XattrValue,
 };
 
 /// Bounded projection budget per inode, independent from the ext4 hard-link limit.
@@ -317,17 +317,52 @@ pub(crate) fn read_alias(
     name: &Ext4Name,
     node: NodeId,
 ) -> DriverResult<Option<ShortName>> {
-    let metadata = read.load_node_metadata(NodeId::Directory(parent))?;
-    if metadata.is_encrypted() {
+    let Some(generation) = unencrypted_alias_parent(read, parent)? else {
         return Ok(None);
-    }
-    let Some(value) = read.read_xattr(node, &xattr_name()?)? else {
+    };
+    let value = read.read_xattr(node, &xattr_name()?)?;
+    alias_in_value(value.as_ref(), parent, generation, name)
+}
+
+/// Observes the parent whose incarnation authorizes aliases; encrypted parents expose none.
+/// # Errors
+/// Returns failure to observe the parent inode.
+fn unencrypted_alias_parent(
+    read: &mut impl CommittedReadPass,
+    parent: DirectoryNodeId,
+) -> DriverResult<Option<u32>> {
+    let metadata = read.load_node_metadata(NodeId::Directory(parent))?;
+    Ok((!metadata.is_encrypted()).then_some(metadata.generation().as_u32()))
+}
+
+/// Borrows the persisted linkset from a previously observed child attribute set.
+/// # Errors
+/// Returns attribute-name allocation failure or malformed persisted alias data.
+fn alias_in_xattrs(
+    xattrs: &XattrSet,
+    parent: DirectoryNodeId,
+    generation: u32,
+    name: &Ext4Name,
+) -> DriverResult<Option<ShortName>> {
+    alias_in_value(xattrs.get(&xattr_name()?), parent, generation, name)
+}
+
+/// Interprets one optional value after its parent has been observed.
+/// # Errors
+/// Returns malformed persisted alias data.
+fn alias_in_value(
+    value: Option<&XattrValue>,
+    parent: DirectoryNodeId,
+    generation: u32,
+    name: &Ext4Name,
+) -> DriverResult<Option<ShortName>> {
+    let Some(value) = value else {
         return Ok(None);
     };
     stored_alias(
         value.bytes(),
         NodeId::Directory(parent).inode().as_u32(),
-        metadata.generation().as_u32(),
+        generation,
         name.bytes(),
     )
 }
@@ -364,7 +399,36 @@ pub(crate) fn visible_alias(
     name: &Ext4Name,
     node: NodeId,
 ) -> DriverResult<Option<ShortName>> {
-    let Some(alias) = read_alias(read, parent, name, node)? else {
+    let alias = read_alias(read, parent, name, node)?;
+    visible_alias_candidate(read, parent, name, alias)
+}
+
+/// Resolves visibility using an existing child observation from the same committed pass.
+/// # Errors
+/// Returns parent, alias metadata, namespace traversal or Windows encoding failures.
+pub(crate) fn visible_alias_from_xattrs(
+    read: &mut impl CommittedReadPass,
+    parent: DirectoryNodeId,
+    name: &Ext4Name,
+    xattrs: &XattrSet,
+) -> DriverResult<Option<ShortName>> {
+    let Some(generation) = unencrypted_alias_parent(read, parent)? else {
+        return Ok(None);
+    };
+    let alias = alias_in_xattrs(xattrs, parent, generation, name)?;
+    visible_alias_candidate(read, parent, name, alias)
+}
+
+/// Checks a projected alias against all other visible long names under the same parent.
+/// # Errors
+/// Returns visibility traversal or Windows encoding failures.
+fn visible_alias_candidate(
+    read: &mut impl CommittedReadPass,
+    parent: DirectoryNodeId,
+    name: &Ext4Name,
+    alias: Option<ShortName>,
+) -> DriverResult<Option<ShortName>> {
+    let Some(alias) = alias else {
         return Ok(None);
     };
     let windows = alias.windows_name()?;
@@ -644,6 +708,33 @@ mod tests {
         assert!(ShortName::parse(b"BAD NAME.TXT").is_err());
         assert!(ShortName::parse(b"123456789.X").is_err());
         assert!(records(&[1, 0, 0, 0, 5], |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn loaded_child_xattrs_supply_the_exact_link_alias_without_consuming_the_set() {
+        let result = (|| -> DriverResult<()> {
+            let mut xattrs = XattrSet::empty();
+            let parent = DirectoryNodeId::ROOT;
+            let name = Ext4Name::new(b"long-one")?;
+            assert_eq!(alias_in_xattrs(&xattrs, parent, 7, &name)?, None);
+            let bytes = b"\x01\0\0\0\x02\0\0\0\x07\0\0\0\x08\0\x05long-oneONE~1";
+            xattrs.insert(xattr_name()?, XattrValue::new(bytes)?)?;
+            assert_eq!(
+                alias_in_xattrs(&xattrs, parent, 7, &name)?,
+                Some(ShortName::parse(b"ONE~1")?)
+            );
+            assert_eq!(alias_in_xattrs(&xattrs, parent, 8, &name)?, None);
+            assert_eq!(
+                alias_in_xattrs(&xattrs, parent, 7, &Ext4Name::new(b"LONG-ONE")?)?,
+                None
+            );
+            assert_eq!(
+                xattrs.get(&xattr_name()?).map(XattrValue::bytes),
+                Some(bytes.as_slice())
+            );
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
     }
 
     #[test]

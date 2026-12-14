@@ -298,11 +298,11 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                             let metadata =
                                 ext4_core::CommittedReadPass::load_node_metadata(pass, node)?;
                             let xattrs = ext4_core::CommittedReadPass::read_xattrs(pass, node)?;
-                            let alias = crate::short_name::visible_alias(
+                            let alias = crate::short_name::visible_alias_from_xattrs(
                                 pass,
                                 directory,
                                 record.entry().name(),
-                                node,
+                                &xattrs,
                             );
                             if let Err(DriverError::Core(error)) = alias {
                                 return Err(error);
