@@ -703,9 +703,9 @@ impl<'transcript> OperationDevice<'transcript> {
         Ok(Some(memory::copied_slice(bytes)?))
     }
 
-    /// A bare filesystem read retains the full descriptor block for adjacent groups, copying
-    /// only the selected record. Layered views still require an authorized resident range or
-    /// return `None` for the caller's ordinary whole-block read.
+    /// Copies a descriptor from resident metadata or the complete retained block. A mounted
+    /// miss requires a plain, registration-enabled view and a standard descriptor slot;
+    /// other misses return `None` for the caller's ordinary whole-block read.
     /// # Errors
     /// Returns range, allocation, or suspended lower-read failures.
     pub(crate) fn read_descriptor_range(
@@ -715,18 +715,48 @@ impl<'transcript> OperationDevice<'transcript> {
         range: core::ops::Range<usize>,
     ) -> Result<Option<Vec<u8>>> {
         let width = u64::from(block_size.bytes());
-        if self.cache.is_some()
-            || self.overlay.is_some()
-            || self.transcript.target != StorageTarget::Filesystem
+        if self.transcript.target != StorageTarget::Filesystem
             || !block_offset.get().is_multiple_of(width)
         {
-            return self.copy_resident_metadata_range(block_offset, block_size, range);
+            return Ok(None);
         }
         let width = usize::try_from(width).map_err(|_| Error::ArithmeticOverflow)?;
+        let stamp = match self.cache.as_ref() {
+            Some(cache) => {
+                let resident = self.copy_resident_metadata_range(
+                    block_offset,
+                    block_size,
+                    range.start..range.end,
+                )?;
+                if resident.is_some()
+                    || !cache.registration_enabled()
+                    || cache.block_size() != block_size
+                    || !self.overlay.is_none_or(StorageReadOverlay::is_passthrough)
+                    || !matches!(range.len(), 32 | 64)
+                    || !range.start.is_multiple_of(range.len())
+                    || range.end > width
+                {
+                    return Ok(resident);
+                }
+                Some(cache.stamp())
+            }
+            None if self.overlay.is_none() => None,
+            None => return Ok(None),
+        };
         let read = self
             .transcript
-            .read_exact_bytes(block_offset, width, None)?
+            .read_exact_bytes(block_offset, width, stamp)?
             .ok_or(Error::InvalidSuperblock)?;
+        // As for a full metadata read, offer the original image before allocating the record.
+        if let Some(cache) = self.cache.as_mut()
+            && let Some(completed_stamp) = read.stamp
+        {
+            let block = block_offset
+                .get()
+                .checked_div(u64::from(block_size.bytes()))
+                .ok_or(Error::ArithmeticOverflow)?;
+            cache.insert(BlockAddress::new(block), &read.bytes, completed_stamp);
+        }
         let bytes = read.bytes.get(range).ok_or(Error::InvalidSuperblock)?;
         Ok(Some(memory::copied_slice(bytes)?))
     }
@@ -1240,6 +1270,112 @@ mod tests {
                 None
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mounted_descriptor_misses_keep_the_whole_block_and_original_stamp() -> Result<()> {
+        use crate::disk::block_cache::{CacheReuse, CacheStorage};
+
+        let size = BlockSize::from_superblock_log(0)?;
+        let block = BlockAddress::new(2);
+        let offset = size.offset_of(block)?;
+        let length = DeviceLength::from_bytes(4096);
+        let issued = CacheReadStamp::new(1, 2, 3);
+        let successor = CacheReadStamp::new(1, 2, 4);
+        for (original, replay) in [
+            (Some(issued), issued),
+            (Some(issued), successor),
+            (None, issued),
+        ] {
+            let mut storage = CacheStorage::try_new(size, 8192)?;
+            let mut transcript = StorageTranscript::new(StorageTarget::Filesystem, length);
+            let mut device = if let Some(stamp) = original {
+                let cache = BlockCacheAccess::new(CacheReuse::Register(&mut storage), stamp, size);
+                OperationDevice::with_overlay(&mut transcript, &EmptyOverlay, Some(cache))
+            } else {
+                OperationDevice::new(&mut transcript)
+            };
+            assert_eq!(
+                device.read_descriptor_range(offset, size, 128..192),
+                Err(Error::OperationSuspended)
+            );
+            complete_metadata_table_block(&mut transcript, offset)?;
+            let pointer = transcript
+                .completed_reads
+                .first()
+                .ok_or(Error::DeviceIo)?
+                .bytes
+                .as_ptr();
+            let cache = BlockCacheAccess::new(CacheReuse::Register(&mut storage), replay, size);
+            let mut device =
+                OperationDevice::with_overlay(&mut transcript, &EmptyOverlay, Some(cache));
+            let mut selected = device
+                .read_descriptor_range(offset, size, 128..192)?
+                .ok_or(Error::DeviceIo)?;
+            assert_eq!(selected.as_slice(), &[0x53; 64]);
+            selected.fill(0);
+            assert_eq!(
+                device
+                    .read_descriptor_range(offset, size, 96..128)?
+                    .as_deref(),
+                Some([0x42; 32].as_slice())
+            );
+            let retained = transcript.completed_reads.first().ok_or(Error::DeviceIo)?;
+            assert_eq!(retained.bytes.as_ptr(), pointer);
+            assert_eq!(retained.stamp, original);
+            assert_eq!(retained.bytes.get(128..192), Some([0x53; 64].as_slice()));
+
+            let mut fresh = StorageTranscript::new(StorageTarget::Filesystem, length);
+            let lookup = BlockCacheAccess::new(CacheReuse::Lookup(&mut storage), replay, size);
+            let admitted = original == Some(replay);
+            assert_eq!(
+                lookup.resident_range(block, 0..1024),
+                admitted.then_some(retained.bytes.as_slice())
+            );
+            let mut device = OperationDevice::with_overlay(&mut fresh, &EmptyOverlay, Some(lookup));
+            assert_eq!(
+                device
+                    .read_descriptor_range(offset, size, 384..416)?
+                    .as_deref(),
+                admitted.then_some([0x64; 32].as_slice())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cold_descriptor_ranges_keep_other_cache_and_overlay_fallbacks() -> Result<()> {
+        use crate::disk::block_cache::{CacheReuse, CacheStorage};
+
+        let size = BlockSize::from_superblock_log(0)?;
+        let offset = ByteOffset::new(2048);
+        let mut storage = CacheStorage::try_new(size, 8192)?;
+        let stamp = CacheReadStamp::new(1, 2, 3);
+        let mut transcript =
+            StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(4096));
+        for reuse in [
+            CacheReuse::Lookup(&mut storage),
+            CacheReuse::Detached,
+            CacheReuse::Disabled,
+        ] {
+            let cache = BlockCacheAccess::new(reuse, stamp, size);
+            let mut device =
+                OperationDevice::with_overlay(&mut transcript, &EmptyOverlay, Some(cache));
+            assert_eq!(device.read_descriptor_range(offset, size, 32..64)?, None);
+        }
+        let cache = BlockCacheAccess::new(CacheReuse::Register(&mut storage), stamp, size);
+        let mut layered =
+            OperationDevice::with_overlay(&mut transcript, &DescriptorOverlay, Some(cache));
+        assert_eq!(layered.read_descriptor_range(offset, size, 32..64)?, None);
+        let cache = BlockCacheAccess::new(CacheReuse::Register(&mut storage), stamp, size);
+        let mut plain = OperationDevice::with_overlay(&mut transcript, &EmptyOverlay, Some(cache));
+        assert_eq!(plain.read_descriptor_range(offset, size, 128..256)?, None);
+        assert_eq!(
+            plain.read_descriptor_range(offset, BlockSize::from_superblock_log(1)?, 0..64)?,
+            None
+        );
+        assert!(matches!(transcript.read, TranscriptRead::Idle));
         Ok(())
     }
 

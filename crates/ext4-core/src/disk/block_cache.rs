@@ -94,6 +94,11 @@ impl<'cache> BlockCacheAccess<'cache> {
         !matches!(self.reuse, CacheReuse::Disabled)
     }
 
+    /// Whether this pass can offer complete reads for registration. Insert still checks provenance.
+    pub(super) const fn registration_enabled(&self) -> bool {
+        matches!(self.reuse, CacheReuse::Register(_))
+    }
+
     /// Returns the provenance for this synchronous pass.
     pub(crate) const fn stamp(&self) -> CacheReadStamp {
         self.stamp
