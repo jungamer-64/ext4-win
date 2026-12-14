@@ -238,7 +238,12 @@ impl DeltaReplayOperation {
                     orphans,
                     mut index,
                 } => match index.advance(&mut self.transcript, &candidate.superblock, &orphans) {
-                    Ok(_validated) => {
+                    Ok(validated) => {
+                        // Validation is complete; only the candidate images and journal seed
+                        // are needed to prepare the replacement commit.
+                        drop(validated);
+                        drop(index);
+                        drop(orphans);
                         let prepared = seed.prepare_commit(
                             candidate.superblock.block_size(),
                             candidate.images.into_blocks(),
