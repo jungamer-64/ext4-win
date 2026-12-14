@@ -744,6 +744,35 @@ fn allocation_preserves_committed_owners_until_the_retirement_commit() -> Result
 }
 
 #[test]
+fn temporary_file_retirement_preserves_cluster_and_inode_accounting() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let free = fixture.epoch.geometry().free_cluster_count();
+    let free_inodes = fixture_u32(&fixture.disk.filesystem, 1040)?;
+    let name = Ext4Name::new(b"transient")?;
+    fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        let file = pass.create_file(root, &name, metadata)?;
+        pass.write_file_range(file, FileOffset::ZERO, &[b't'; 8192])?;
+        let staged = pass.staged_node_metadata(NodeId::File(file.id()))?;
+        assert_eq!(staged.allocation_size().bytes(), 8192);
+        pass.unlink_file(root, &name)
+    })?;
+    for remount in [false, true] {
+        if remount {
+            fixture.remount()?;
+        }
+        assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, 1040)?, free_inodes);
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &name))?,
+            ChildLookup::NotFound
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn transaction_inode_retirement_preserves_replacement_and_next_transaction_allocation() -> Result<()>
 {
     let mut fixture = Fixture::new()?;

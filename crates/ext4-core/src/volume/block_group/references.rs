@@ -55,7 +55,12 @@ impl ClusterReferenceIndex {
         current: &Shared<Self>,
         deltas: &[ClusterReferenceDelta],
     ) -> Result<Shared<Self>> {
-        if deltas.is_empty() {
+        if deltas.iter().all(|change| change.delta == 0) {
+            // Allocation followed by retirement can leave zero entries. Validate
+            // their original keys and counts against the current commit epoch.
+            if !deltas.is_empty() {
+                current.get().validate_deltas(deltas)?;
+            }
             current.try_acquire().map_err(memory::shared_failure)
         } else {
             Shared::try_new(current.get().with_deltas(deltas)?).map_err(memory::shared_failure)
@@ -125,8 +130,8 @@ impl ClusterReferenceIndex {
         Ok(output)
     }
 
-    /// Checks resolve-time deltas without allocating a successor snapshot.
-    /// Commit still validates them and builds its own snapshot from the current epoch.
+    /// Checks deltas without allocating a successor snapshot. Commit always checks
+    /// nonempty deltas against the current epoch, even when it can share that snapshot.
     /// # Errors
     /// Rejects invalid deltas and reports failures allocating or sorting the delta scratch.
     pub(in crate::volume) fn validate_deltas(
@@ -284,6 +289,35 @@ mod tests {
         assert!(core::ptr::eq(changed.get(), checkpoint.get()));
         assert_eq!(current.get().count(cluster), 1);
         assert_eq!(checkpoint.get().count(cluster), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn only_individually_zero_deltas_preserve_the_current_snapshot() -> Result<()> {
+        let cluster = ClusterAddress::new;
+        let mut index = ClusterReferenceIndex::new();
+        index.append_owned_range(cluster(2), cluster(4), 1)?;
+        let previous = Shared::try_new(index).map_err(memory::shared_failure)?;
+
+        // A move preserves the total, but both individual counts change.
+        let moved = [(2, -1), (5, 1)].map(|(address, delta)| ClusterReferenceDelta {
+            cluster: cluster(address),
+            delta,
+        });
+        let current = ClusterReferenceIndex::successor_snapshot(&previous, &moved)?;
+        assert!(!core::ptr::eq(previous.get(), current.get()));
+        assert_eq!(previous.get().count(cluster(2)), 1);
+        assert_eq!(current.get().count(cluster(2)), 0);
+        assert_eq!(current.get().count(cluster(5)), 1);
+
+        // Unordered keys include both a released cluster and existing ownership.
+        let zero = [5, 2, 3].map(|address| ClusterReferenceDelta {
+            cluster: cluster(address),
+            delta: 0,
+        });
+        let successor = ClusterReferenceIndex::successor_snapshot(&current, &zero)?;
+        assert_eq!(successor.get(), &current.get().with_deltas(&zero)?);
+        assert!(core::ptr::eq(successor.get(), current.get()));
         Ok(())
     }
 
