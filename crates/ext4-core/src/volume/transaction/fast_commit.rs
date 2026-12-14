@@ -440,7 +440,7 @@ impl MetadataMutation<'_, '_> {
         set_inode_bitmap_bit(&mut bitmap.bytes, position, BitmapBitState::Used)?;
         self.record_group_free_inodes_delta(group, -1)?;
         let block_size = self.volume.superblock.block_size();
-        let allocation = self.empty_allocated_inode_record(id)?;
+        let allocation = self.empty_allocated_inode_record(id, position, &descriptor)?;
         let raw = image.initialize(allocation, block_size)?;
         if raw.parse()?.kind() == InodeKind::Directory {
             self.record_group_used_dirs_delta(group, 1)?;

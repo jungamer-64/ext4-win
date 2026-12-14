@@ -309,6 +309,23 @@ impl BlockGroupDescriptor {
         self.inode_table
     }
 
+    /// Reuses a verified descriptor for a slot selected by its inode bitmap.
+    /// # Errors
+    /// Rejects a group outside the geometry or a different descriptor-table entry.
+    pub(crate) fn inode_table_for_group(
+        &self,
+        superblock: &Superblock,
+        group: BlockGroupId,
+    ) -> Result<BlockAddress> {
+        if group.as_u32() >= superblock.block_group_count().as_u32()
+            || self.offset
+                != descriptor_offset(superblock.block_size(), superblock.descriptor_size(), group)?
+        {
+            return Err(Error::InvalidSuperblock);
+        }
+        Ok(self.inode_table)
+    }
+
     /// Returns whether the block allocation bitmap is authoritative on disk.
     pub(crate) const fn block_bitmap_initialization(&self) -> AllocationBitmapInitialization {
         self.block_bitmap_initialization

@@ -617,7 +617,7 @@ impl MetadataMutation<'_, '_> {
                     )?;
                     self.record_group_free_inodes_delta(group, -1)?;
                     return self
-                        .empty_allocated_inode_record(inode_id)?
+                        .empty_allocated_inode_record(inode_id, position, &descriptor)?
                         .with_next_generation(&mut self.volume.device);
                 }
             }
@@ -759,26 +759,26 @@ impl MetadataMutation<'_, '_> {
         ))
     }
 
-    /// Creates a zeroed inode record at the allocated inode's device offset.
+    /// Uses the same verified descriptor that selected the claimed inode bitmap.
     /// # Errors
     ///
-    /// Returns an error when `inode_id` cannot be mapped to an inode-table offset.
+    /// Rejects mismatched slot or group coordinates, offset overflow and allocation failure.
     pub(super) fn empty_allocated_inode_record(
-        &mut self,
+        &self,
         inode_id: InodeId,
+        position: InodeBitmapPosition,
+        descriptor: &BlockGroupDescriptor,
     ) -> Result<AllocatedInodeRecord> {
+        let superblock = &self.volume.superblock;
+        if InodeBitmapPosition::from_inode(superblock, inode_id)? != position {
+            return Err(Error::InvalidInode);
+        }
+        let table = descriptor.inode_table_for_group(superblock, position.group())?;
         Ok(RawInodeRecord {
             id: inode_id,
-            offset: inode_offset_on_device(
-                &mut self.volume.device,
-                &self.volume.superblock,
-                inode_id,
-            )?,
-            bytes: memory::repeated_vec(
-                0_u8,
-                usize::from(self.volume.superblock.inode_size().as_u16()),
-            )?,
-            encoding: self.volume.superblock.inode_data_encoding(),
+            offset: position.offset_in_table(superblock, table)?,
+            bytes: memory::repeated_vec(0_u8, usize::from(superblock.inode_size().as_u16()))?,
+            encoding: superblock.inode_data_encoding(),
         }
         .into_allocated())
     }
@@ -1016,17 +1016,14 @@ mod tests {
     }
 
     /// # Errors
-    /// Returns fixture geometry, storage replay or allocation failures.
-    /// # Panics
-    /// Fails if the allocator retains the full bitmap or loses its dependency.
-    #[test]
-    fn allocation_past_full_initialized_group_keeps_only_a_dependency() -> Result<()> {
-        const NEXT_BITMAP_OFFSET: u64 = 8195 * 1024;
+    /// Returns fixture geometry or epoch allocation failures.
+    fn two_group_epoch(free_inodes: u32) -> Result<CommittedEpoch> {
         let mut primary = [0_u8; 1024];
         for (offset, value) in [
             (0, 256),
             (4, 16385),
             (12, 8155),
+            (16, free_inodes),
             (20, 1),
             (32, 8192),
             (36, 8192),
@@ -1043,7 +1040,7 @@ mod tests {
             put_le_u16(&mut primary, disk_offset(offset), value)?;
         }
         let superblock = Superblock::parse_read_write(&primary)?;
-        let epoch = CommittedEpoch::initial(
+        Ok(CommittedEpoch::initial(
             superblock,
             FscryptKeySet::empty(),
             Some(
@@ -1053,7 +1050,104 @@ mod tests {
             crate::MountAccess::ReadWrite,
             super::super::super::session::MountIdentity::new()?,
             None,
+        ))
+    }
+
+    /// # Errors
+    /// Returns allocation, inode initialization, or storage replay failures.
+    /// # Panics
+    /// Checks descriptor lookup counts, exact generation reads and staged inode claims.
+    #[test]
+    fn consecutive_inode_allocations_use_the_selected_groups_table() -> Result<()> {
+        const BITMAP: u64 = 8196 * 1024;
+        const TABLE: u64 = 8197 * 1024;
+        let epoch = two_group_epoch(128)?;
+        let reads = DescriptorReads::default();
+        let mut transcript = StorageTranscript::new(
+            StorageTarget::Filesystem,
+            DeviceLength::from_bytes(16385 * 1024),
         );
+        let allocate = |transcript: &mut StorageTranscript| -> Result<()> {
+            reads.0.set(0);
+            let device = OperationDevice::with_overlay(transcript, &reads, None);
+            let mut mutation = MetadataMutation::begin(
+                EpochReadView::committed(device, &epoch),
+                AllocationExclusionSource::Discard(
+                    super::super::super::trim::AllocationExclusions::unreserved(),
+                ),
+            );
+            for (id, offset, generation) in [(129, TABLE, 42), (130, TABLE + 256, 82)] {
+                let record = mutation.allocate_inode()?.initialize_file(
+                    NewFileMetadata::new(
+                        Ext4Owner::new(
+                            crate::Ext4Uid::from_u32(1000),
+                            crate::Ext4Gid::from_u32(1000),
+                        ),
+                        Ext4Permissions::new(0o644)?,
+                    ),
+                    InodeFlags::from_u32(0),
+                    Ext4Timestamp::from_seconds(0),
+                    epoch.superblock.block_size(),
+                    epoch.superblock.inode_timestamp_encoding(),
+                )?;
+                assert_eq!(record.id().as_u32(), id);
+                assert_eq!(record.raw().offset().get(), offset);
+                assert_eq!(record.parse()?.generation().as_u32(), generation);
+            }
+            let [bitmap] = mutation.inode_bitmap_updates.as_slice() else {
+                return Err(Error::InvalidSuperblock);
+            };
+            assert_eq!(bitmap.block.get(), 8196);
+            assert_eq!(bitmap.bytes.first(), Some(&3));
+            assert_eq!(mutation.free_inodes_delta, -2);
+            Ok(())
+        };
+        for (expected, size) in [
+            (2048, 1024),
+            (BITMAP, 1024),
+            (TABLE, 256),
+            (TABLE + 256, 256),
+        ] {
+            assert_eq!(allocate(&mut transcript), Err(Error::OperationSuspended));
+            let mut request = transcript.take_pending_request()?;
+            let StorageRequest::Read { offset, buffer, .. } = &mut request else {
+                return Err(Error::DeviceIo);
+            };
+            assert_eq!(offset.get(), expected);
+            assert_eq!(buffer.len(), size);
+            match expected {
+                2048 => {
+                    for (at, block) in [(0, 3), (4, 4), (8, 5), (32, 8195), (36, 8196), (40, 8197)]
+                    {
+                        put_le_u32(buffer, disk_offset(at), block)?;
+                    }
+                    put_le_u16(buffer, disk_offset(44), 8155)?;
+                    put_le_u16(buffer, disk_offset(46), 128)?;
+                }
+                BITMAP => buffer.fill(0),
+                TABLE => put_le_u32(buffer, disk_offset(100), 41)?,
+                _ => put_le_u32(buffer, disk_offset(100), 81)?,
+            }
+            let count = request.byte_count();
+            transcript.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                count,
+            ))?;
+        }
+        allocate(&mut transcript)?;
+        // Each claim visits both groups; neither rereads the selected descriptor.
+        assert_eq!(reads.0.get(), 4);
+        Ok(())
+    }
+
+    /// # Errors
+    /// Returns fixture geometry, storage replay or allocation failures.
+    /// # Panics
+    /// Fails if the allocator retains the full bitmap or loses its dependency.
+    #[test]
+    fn allocation_past_full_initialized_group_keeps_only_a_dependency() -> Result<()> {
+        const NEXT_BITMAP_OFFSET: u64 = 8195 * 1024;
+        let epoch = two_group_epoch(0)?;
         let mut transcript = StorageTranscript::new(
             StorageTarget::Filesystem,
             DeviceLength::from_bytes(16385 * 1024),
