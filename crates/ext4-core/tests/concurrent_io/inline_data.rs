@@ -122,6 +122,15 @@ fn inline_file_updates_and_xattr_conversion_preserve_content() -> Result<()> {
             .read(|pass| pass.read_xattrs(NodeId::File(file)))?
             .is_empty()
     );
+    let tag = XattrName::new(XattrNamespace::User, b"tag")?;
+    fixture.mutate(|pass| {
+        let node = pass.node(NodeId::File(file))?;
+        pass.set_xattr(
+            node,
+            XattrName::new(XattrNamespace::User, b"tag")?,
+            XattrValue::new(b"kept")?,
+        )
+    })?;
     fixture.mutate(|pass| {
         let file = pass.file(file)?;
         pass.write_file_range(file, FileOffset::from_bytes(40), &[b'z'; 61])?;
@@ -149,6 +158,13 @@ fn inline_file_updates_and_xattr_conversion_preserve_content() -> Result<()> {
     );
     assert_eq!(actual, expected);
     assert_eq!(
+        fixture
+            .read(|pass| pass.read_xattr(node, &tag))?
+            .ok_or(Error::InvalidXattr)?
+            .bytes(),
+        b"kept"
+    );
+    assert_eq!(
         fixture_u32(
             &fixture.disk.filesystem,
             offset.checked_add(32).ok_or(Error::ArithmeticOverflow)?
@@ -169,6 +185,13 @@ fn inline_file_updates_and_xattr_conversion_preserve_content() -> Result<()> {
         ReadBytes::from_usize(100)
     );
     assert_eq!(actual, expected);
+    assert_eq!(
+        fixture
+            .read(|pass| pass.read_xattr(node, &tag))?
+            .ok_or(Error::InvalidXattr)?
+            .bytes(),
+        b"kept"
+    );
     assert_eq!(
         fixture_u32(
             &fixture.disk.filesystem,

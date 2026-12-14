@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Existing inode-body value references and external block checked before replacing storage.
+struct PreviousXattrStorage {
+    /// External attribute block currently named by the raw inode.
+    block: Option<BlockAddress>,
+    /// External value inodes named directly by the current body.
+    inline: Vec<xattr_storage::AttributeValueReference>,
+}
+
 /// Reads a shared attribute block through the selected metadata postimages or the epoch.
 /// # Errors
 /// Returns an invalid address, allocation failure or suspended storage read.
@@ -482,14 +490,12 @@ impl MetadataMutation<'_, '_> {
         mut set: InodeXattrSet,
         inline: Option<InlinePayloadUpdate>,
     ) -> Result<()> {
-        let old_block = raw_inode.xattr_block()?;
-        let mut old_inline = Vec::new();
-        for reference in xattr_storage::parse_inline_xattrs(raw_inode.inline_xattr_region()?)?
-            .attribute_references()
-        {
-            old_inline.try_push(reference)?;
-        }
+        let previous = Self::previous_xattr_storage(raw_inode)?;
         if set.is_empty() {
+            let PreviousXattrStorage {
+                block: old_block,
+                inline: old_inline,
+            } = previous;
             for reference in old_inline {
                 self.release_attribute_value(reference)?;
             }
@@ -498,18 +504,14 @@ impl MetadataMutation<'_, '_> {
                 self.release_xattr_block_ref(block)?;
             }
             raw_inode.set_xattr_block(None)?;
-        } else {
-            let block_size = self.volume.superblock.block_size();
-            let width =
-                usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
-            let values = self.volume.superblock.attribute_value_storage();
-            let body_capacity = raw_inode.writable_inline_xattr_region()?.len();
-            let plan = match xattr_storage::XattrStoragePlan::for_inode(
-                &set,
-                body_capacity,
-                width,
-                values,
-            ) {
+            return self.refresh_xattr_allocation_size(raw_inode);
+        }
+        let block_size = self.volume.superblock.block_size();
+        let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+        let values = self.volume.superblock.attribute_value_storage();
+        let body_capacity = raw_inode.writable_inline_xattr_region()?.len();
+        let plan =
+            match xattr_storage::XattrStoragePlan::for_inode(&set, body_capacity, width, values) {
                 Ok(plan) => plan,
                 Err(Error::NoSpace)
                     if inline.is_none() && raw_inode.parse()?.flags().has_inline_data() =>
@@ -519,59 +521,110 @@ impl MetadataMutation<'_, '_> {
                 }
                 Err(error) => return Err(error),
             };
-            let bound = plan.bind(|value| self.create_attribute_value(value))?;
-            for reference in old_inline {
-                self.release_attribute_value(reference)?;
+        self.apply_xattr_storage_plan(raw_inode, previous, plan, inline)
+    }
+
+    /// Stores the admitted nonempty private file tail without planning its layout again.
+    /// # Errors
+    /// Propagates existing reference, allocation, and encoding failures.
+    pub(super) fn store_planned_inline_file_xattrs(
+        &mut self,
+        raw_inode: &mut LiveInodeRecord,
+        plan: xattr_storage::XattrStoragePlan<'_>,
+        inline: InlinePayloadUpdate,
+    ) -> Result<()> {
+        let previous = Self::previous_xattr_storage(raw_inode)?;
+        self.apply_xattr_storage_plan(raw_inode, previous, plan, Some(inline))
+    }
+
+    /// Validates and collects the references released after an xattr layout is bound.
+    /// # Errors
+    /// Returns invalid inode storage, malformed attribute, or allocation failures.
+    fn previous_xattr_storage(raw_inode: &LiveInodeRecord) -> Result<PreviousXattrStorage> {
+        let old_block = raw_inode.xattr_block()?;
+        let mut old_inline = Vec::new();
+        for reference in xattr_storage::parse_inline_xattrs(raw_inode.inline_xattr_region()?)?
+            .attribute_references()
+        {
+            old_inline.try_push(reference)?;
+        }
+        Ok(PreviousXattrStorage {
+            block: old_block,
+            inline: old_inline,
+        })
+    }
+
+    /// Binds a layout and replaces its storage, then refreshes the inode's allocation charge.
+    /// # Errors
+    /// Returns allocation, reference, encoding, or inode storage failures.
+    fn apply_xattr_storage_plan(
+        &mut self,
+        raw_inode: &mut LiveInodeRecord,
+        previous: PreviousXattrStorage,
+        plan: xattr_storage::XattrStoragePlan<'_>,
+        inline: Option<InlinePayloadUpdate>,
+    ) -> Result<()> {
+        let PreviousXattrStorage {
+            block: old_block,
+            inline: old_inline,
+        } = previous;
+        let bound = plan.bind(|value| self.create_attribute_value(value))?;
+        for reference in old_inline {
+            self.release_attribute_value(reference)?;
+        }
+        match bound.placement() {
+            xattr_storage::XattrValuePlacement::InInode => {
+                let bytes = bound.inline_bytes()?;
+                match inline {
+                    Some(update) => raw_inode.replace_inline_payload(update, &bytes)?,
+                    None => memory::copy_exact(raw_inode.writable_inline_xattr_region()?, &bytes)?,
+                }
+                if let Some(block) = old_block {
+                    self.release_xattr_block_ref(block)?;
+                }
+                raw_inode.set_xattr_block(None)?;
             }
-            match bound.placement() {
-                xattr_storage::XattrValuePlacement::InInode => {
-                    let bytes = bound.inline_bytes()?;
-                    match inline {
-                        Some(update) => raw_inode.replace_inline_payload(update, &bytes)?,
-                        None => {
-                            memory::copy_exact(raw_inode.writable_inline_xattr_region()?, &bytes)?
+            xattr_storage::XattrValuePlacement::ExternalBlock => {
+                let block = if let Some(block) = old_block {
+                    let bytes = self.xattr_block_bytes(block)?;
+                    let refcount = xattr_storage::external_xattr_refcount(&bytes)?;
+                    if refcount == 1 {
+                        let mut references = Vec::new();
+                        for reference in xattr_storage::parse_external_xattr_block(
+                            &bytes,
+                            block,
+                            &self.volume.superblock,
+                        )?
+                        .attribute_references()
+                        {
+                            references.try_push(reference)?;
                         }
-                    }
-                    if let Some(block) = old_block {
-                        self.release_xattr_block_ref(block)?;
-                    }
-                    raw_inode.set_xattr_block(None)?;
-                }
-                xattr_storage::XattrValuePlacement::ExternalBlock => {
-                    let block = if let Some(block) = old_block {
-                        let bytes = self.xattr_block_bytes(block)?;
-                        let refcount = xattr_storage::external_xattr_refcount(&bytes)?;
-                        if refcount == 1 {
-                            let mut references = Vec::new();
-                            for reference in xattr_storage::parse_external_xattr_block(
-                                &bytes,
-                                block,
-                                &self.volume.superblock,
-                            )?
-                            .attribute_references()
-                            {
-                                references.try_push(reference)?;
-                            }
-                            for reference in references {
-                                self.release_attribute_value(reference)?;
-                            }
-                            block
-                        } else {
-                            let next = self.allocate_cluster()?;
-                            self.release_cluster_reference(block)?;
-                            self.decrement_xattr_block_ref(block, bytes, refcount)?;
-                            next
+                        for reference in references {
+                            self.release_attribute_value(reference)?;
                         }
+                        block
                     } else {
-                        self.allocate_cluster()?
-                    };
-                    let bytes = bound.external_bytes(block, &self.volume.superblock)?;
-                    self.stage_xattr_block(block, bytes)?;
-                    raw_inode.clear_inline_xattr_region()?;
-                    raw_inode.set_xattr_block(Some(block))?;
-                }
+                        let next = self.allocate_cluster()?;
+                        self.release_cluster_reference(block)?;
+                        self.decrement_xattr_block_ref(block, bytes, refcount)?;
+                        next
+                    }
+                } else {
+                    self.allocate_cluster()?
+                };
+                let bytes = bound.external_bytes(block, &self.volume.superblock)?;
+                self.stage_xattr_block(block, bytes)?;
+                raw_inode.clear_inline_xattr_region()?;
+                raw_inode.set_xattr_block(Some(block))?;
             }
         }
+        self.refresh_xattr_allocation_size(raw_inode)
+    }
+
+    /// Recounts all storage owned by the inode after replacing its xattrs.
+    /// # Errors
+    /// Propagates inode decoding, extent lookup, and allocation size failures.
+    fn refresh_xattr_allocation_size(&mut self, raw_inode: &mut LiveInodeRecord) -> Result<()> {
         let inode = raw_inode.parse()?;
         match inode.storage() {
             InodeStorage::Extents(_) => {

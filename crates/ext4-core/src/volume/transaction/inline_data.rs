@@ -246,18 +246,19 @@ impl MetadataMutation<'_, '_> {
         {
             return Ok(false);
         }
-        set.set_inline_data(XattrValue::new(payload.get(60..).unwrap_or_default())?);
-        match xattr_storage::XattrStoragePlan::for_inode(
+        let tail = payload.get(60..).unwrap_or_default();
+        set.set_inline_data(XattrValue::new(tail)?);
+        let plan = match xattr_storage::XattrStoragePlan::for_inode(
             &set,
             capacity,
             usize::try_from(self.volume.superblock.block_size().bytes())
                 .map_err(|_| Error::ArithmeticOverflow)?,
             self.volume.superblock.attribute_value_storage(),
         ) {
-            Ok(_plan) => {}
+            Ok(plan) => (!tail.is_empty()).then_some(plan),
             Err(Error::NoSpace) => return Ok(false),
             Err(error) => return Err(error),
-        }
+        };
         let mut prefix = [0; 60];
         let count = core::cmp::min(prefix.len(), payload.len());
         memory::copy_exact(
@@ -271,7 +272,12 @@ impl MetadataMutation<'_, '_> {
             .encode_file_size(FileSize::from_bytes(
                 u64::try_from(payload.len()).map_err(|_| Error::ArithmeticOverflow)?,
             ))?;
-        self.store_xattr_set(raw, set, Some(InlinePayloadUpdate::new(prefix, size)))?;
+        let update = InlinePayloadUpdate::new(prefix, size);
+        if let Some(plan) = plan {
+            self.store_planned_inline_file_xattrs(raw, plan, update)?;
+        } else {
+            self.store_xattr_set(raw, set, Some(update))?;
+        }
         Ok(true)
     }
     /// Preserves all inline bytes before an operation requiring extent allocation.
