@@ -68,6 +68,36 @@ fn directory_name_selection_preserves_cursor_on_allocation_failure() {
 }
 
 #[test]
+fn directory_match_all_keeps_the_long_name_when_an_alias_is_visible() {
+    use super::*;
+    let result = (|| -> DriverResult<()> {
+        let long_name = ext4_core::Ext4Name::new("Long caf\u{e9} document.txt".as_bytes())?;
+        let name = WindowsName::from_ext4(&long_name)?;
+        let alias_units = "LONGCA~1.TXT"
+            .encode_utf16()
+            .collect::<alloc::vec::Vec<_>>();
+        let alias = crate::short_name::ShortName::from_utf16(alias_units.as_slice())?;
+        let mut cursor = DirectoryCursor::start();
+        cursor.seek_ordinal(2);
+        let before = cursor;
+        let mut next = cursor;
+        next.seek_ordinal(3);
+
+        let selected = select_directory_name(
+            WindowsName::from_ext4(&long_name),
+            Some(alias),
+            &DirectoryPattern::All,
+            &mut cursor,
+            &next,
+        )?;
+        assert_eq!(selected, Some(name));
+        assert_eq!(cursor, before);
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
 fn directory_capacity_allows_a_prefix_only_at_the_start_of_the_output() {
     use super::*;
     let result = (|| -> DriverResult<()> {

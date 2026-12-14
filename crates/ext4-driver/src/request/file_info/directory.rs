@@ -695,6 +695,10 @@ fn select_directory_name(
 ) -> DriverResult<Option<WindowsName>> {
     match candidate {
         Ok(name) => {
+            // Match-all admits this projected name without consulting its alias.
+            if matches!(pattern, DirectoryPattern::All) {
+                return Ok(Some(name));
+            }
             let alias_matches = match short_name {
                 Some(alias) => pattern.matches_alias(&alias.windows_name()?)?,
                 None => false,
