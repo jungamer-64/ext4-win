@@ -22,6 +22,8 @@ const LINKSET_BYTES: usize = 4096;
 const VERSION: [u8; 4] = 1_u32.to_le_bytes();
 /// Fixed record prefix: parent inode, parent generation, name length, alias length.
 const RECORD_PREFIX: usize = 11;
+/// Local name of the private per-inode link alias set.
+const SHORT_NAMES_LOCAL: &[u8] = b"ext4win.shortnames";
 
 /// An admitted ASCII DOS component, with no allocation or platform encoding ambiguity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -230,7 +232,7 @@ fn append_candidate(buffer: &mut [u8; 12], used: &mut usize, byte: u8) -> Driver
 /// # Errors
 /// Returns attribute-name allocation failure.
 fn xattr_name() -> DriverResult<XattrName> {
-    Ok(XattrName::new(XattrNamespace::User, b"ext4win.shortnames")?)
+    Ok(XattrName::new(XattrNamespace::User, SHORT_NAMES_LOCAL)?)
 }
 
 /// One borrowed, fully framed linkset record.
@@ -335,16 +337,22 @@ fn unencrypted_alias_parent(
     Ok((!metadata.is_encrypted()).then_some(metadata.generation().as_u32()))
 }
 
-/// Borrows the persisted linkset from a previously observed child attribute set.
+/// Borrows the linkset from a child whose parent dependency is already retained by the walk.
 /// # Errors
-/// Returns attribute-name allocation failure or malformed persisted alias data.
+/// Returns a parent observation failure or malformed persisted alias data when a linkset exists.
 fn alias_in_xattrs(
     xattrs: &XattrSet,
     parent: DirectoryNodeId,
-    generation: u32,
     name: &Ext4Name,
+    parent_generation: impl FnOnce() -> DriverResult<Option<u32>>,
 ) -> DriverResult<Option<ShortName>> {
-    alias_in_value(xattrs.get(&xattr_name()?), parent, generation, name)
+    let Some(value) = xattrs.get_by_components(XattrNamespace::User, SHORT_NAMES_LOCAL) else {
+        return Ok(None);
+    };
+    let Some(generation) = parent_generation()? else {
+        return Ok(None);
+    };
+    alias_in_value(Some(value), parent, generation, name)
 }
 
 /// Interprets one optional value after its parent has been observed.
@@ -403,7 +411,7 @@ pub(crate) fn visible_alias(
     visible_alias_candidate(read, parent, name, alias)
 }
 
-/// Resolves visibility using an existing child observation from the same committed pass.
+/// Resolves visibility using the directory walk's retained parent and child observations.
 /// # Errors
 /// Returns parent, alias metadata, namespace traversal or Windows encoding failures.
 pub(crate) fn visible_alias_from_xattrs(
@@ -412,10 +420,9 @@ pub(crate) fn visible_alias_from_xattrs(
     name: &Ext4Name,
     xattrs: &XattrSet,
 ) -> DriverResult<Option<ShortName>> {
-    let Some(generation) = unencrypted_alias_parent(read, parent)? else {
-        return Ok(None);
-    };
-    let alias = alias_in_xattrs(xattrs, parent, generation, name)?;
+    let alias = alias_in_xattrs(xattrs, parent, name, || {
+        unencrypted_alias_parent(read, parent)
+    })?;
     visible_alias_candidate(read, parent, name, alias)
 }
 
@@ -716,16 +723,34 @@ mod tests {
             let mut xattrs = XattrSet::empty();
             let parent = DirectoryNodeId::ROOT;
             let name = Ext4Name::new(b"long-one")?;
-            assert_eq!(alias_in_xattrs(&xattrs, parent, 7, &name)?, None);
+            let unavailable = || Err(DriverError::Core(ext4_core::Error::DeviceIo));
+            assert_eq!(alias_in_xattrs(&xattrs, parent, &name, unavailable)?, None);
+
             let bytes = b"\x01\0\0\0\x02\0\0\0\x07\0\0\0\x08\0\x05long-oneONE~1";
+            xattrs.insert(
+                XattrName::new(XattrNamespace::Trusted, SHORT_NAMES_LOCAL)?,
+                XattrValue::new(bytes)?,
+            )?;
+            assert_eq!(alias_in_xattrs(&xattrs, parent, &name, unavailable)?, None);
+
             xattrs.insert(xattr_name()?, XattrValue::new(bytes)?)?;
             assert_eq!(
-                alias_in_xattrs(&xattrs, parent, 7, &name)?,
+                alias_in_xattrs(&xattrs, parent, &name, unavailable),
+                Err(DriverError::Core(ext4_core::Error::DeviceIo))
+            );
+            assert_eq!(alias_in_xattrs(&xattrs, parent, &name, || Ok(None))?, None);
+            assert_eq!(
+                alias_in_xattrs(&xattrs, parent, &name, || Ok(Some(7)))?,
                 Some(ShortName::parse(b"ONE~1")?)
             );
-            assert_eq!(alias_in_xattrs(&xattrs, parent, 8, &name)?, None);
             assert_eq!(
-                alias_in_xattrs(&xattrs, parent, 7, &Ext4Name::new(b"LONG-ONE")?)?,
+                alias_in_xattrs(&xattrs, parent, &name, || Ok(Some(8)))?,
+                None
+            );
+            assert_eq!(
+                alias_in_xattrs(&xattrs, parent, &Ext4Name::new(b"LONG-ONE")?, || Ok(Some(
+                    7
+                )))?,
                 None
             );
             assert_eq!(
