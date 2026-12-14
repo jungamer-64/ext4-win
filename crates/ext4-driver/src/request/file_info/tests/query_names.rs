@@ -7,6 +7,46 @@ use super::*;
 use crate::request::file_info::test_support::*;
 
 #[test]
+fn file_reference_uses_the_first_projectable_hard_link_path() {
+    let result = (|| -> DriverResult<()> {
+        let hidden = Ext4Name::new(b"a:b")?;
+        let visible = Ext4Name::new(b"ok")?;
+        let file = Ext4Name::new(b"file")?;
+        let other = Ext4Name::new(b"other")?;
+        let project = |parent: &Ext4Name, mut components: DriverVec<WindowsName>| {
+            components
+                .try_push_owned(WindowsName::from_ext4(parent)?)
+                .map_err(|error| error.into_parts().0)?;
+            assemble_relative_name(components.as_slice())
+        };
+        let links = [(&hidden, &file), (&visible, &file), (&visible, &other)];
+        let path = first_reachable_link(links, project)?;
+        assert!(
+            path.as_slice()
+                .iter()
+                .copied()
+                .eq("\\ok\\file".encode_utf16())
+        );
+
+        let hidden_leaf = Ext4Name::new(b"other:link")?;
+        assert_eq!(
+            first_reachable_link([(&hidden, &file), (&visible, &hidden_leaf)], project),
+            Err(DriverError::NotSupported)
+        );
+        let suspended = DriverError::Core(ext4_core::Error::OperationSuspended);
+        let pending = first_reachable_link(links, |parent, components| {
+            if parent == &hidden {
+                return Err(suspended);
+            }
+            project(parent, components)
+        });
+        assert_eq!(pending, Err(suspended));
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
 fn relative_names_preserve_namespace_spelling() {
     let empty = super::assemble_relative_name(&[]);
     assert!(empty.is_ok());

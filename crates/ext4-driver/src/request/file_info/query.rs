@@ -1309,24 +1309,42 @@ fn node_relative_name(
             let target = HardLinkNodeId::try_from(node)
                 .map_err(|_| DriverError::InternalInvariantViolation)?;
             let links = read.read_hard_links(target)?;
-            for link in links.entries() {
-                let projected = match WindowsName::from_ext4(link.name()) {
-                    Ok(name) => name,
-                    Err(DriverError::InvalidName) => continue,
-                    Err(error) => return Err(error),
-                };
-                let mut components = DriverVec::new();
-                components
-                    .try_push_owned(projected)
-                    .map_err(|error| error.into_parts().0)?;
-                match directory_relative_name(read, link.parent(), components) {
-                    Err(DriverError::Core(ext4_core::Error::InvalidName)) => continue,
-                    result => return result,
-                }
-            }
-            Err(DriverError::NotSupported)
+            first_reachable_link(
+                links
+                    .entries()
+                    .iter()
+                    .map(|link| (link.parent(), link.name())),
+                |parent, components| directory_relative_name(read, parent, components),
+            )
         }
     }
+}
+
+/// Tries one inode's links in traversal order, projecting the leaf before its ancestors.
+/// # Errors
+/// Propagates non-name failures immediately and returns not-supported if no path projects.
+fn first_reachable_link<'a, Parent>(
+    links: impl IntoIterator<Item = (Parent, &'a Ext4Name)>,
+    mut resolve_parent: impl FnMut(Parent, DriverVec<WindowsName>) -> DriverResult<DriverVec<u16>>,
+) -> DriverResult<DriverVec<u16>> {
+    for (parent, name) in links {
+        let projected = match WindowsName::from_ext4(name) {
+            Ok(name) => name,
+            Err(DriverError::InvalidName) => continue,
+            Err(error) => return Err(error),
+        };
+        let mut components = DriverVec::new();
+        components
+            .try_push_owned(projected)
+            .map_err(|error| error.into_parts().0)?;
+        match resolve_parent(parent, components) {
+            Err(DriverError::InvalidName | DriverError::Core(ext4_core::Error::InvalidName)) => {
+                continue;
+            }
+            result => return result,
+        }
+    }
+    Err(DriverError::NotSupported)
 }
 
 /// Ascends ext4's unique directory ancestry and collects components from leaf to root.
