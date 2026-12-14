@@ -226,9 +226,24 @@ impl PosixAcl {
 
     /// Serializes the ext4 reduced-width ACL payload.
     /// # Errors
-    /// Returns buffer allocation failure.
+    /// Returns an error on allocation failure or if the encoded value exceeds the xattr limit.
     pub(crate) fn value(&self) -> Result<XattrValue> {
         let mut bytes = Vec::new();
+        // Version and three base entries take 16 bytes, plus four for a mask.
+        // Reserve only for representable xattrs; keep validation after encoding.
+        let fixed = if self.mask.is_some() { 20 } else { 16 };
+        if let Some(len) = self
+            .users
+            .len()
+            .checked_add(self.groups.len())
+            .and_then(|named| named.checked_mul(8))
+            .and_then(|named| named.checked_add(fixed))
+            && len <= XattrValue::MAX_BYTES
+        {
+            bytes
+                .try_reserve_exact(len)
+                .map_err(|_| Error::OutOfMemory)?;
+        }
         bytes.try_extend_from_slice(&1_u32.to_le_bytes())?;
         append_entry(&mut bytes, 1, self.owner, None)?;
         for entry in &self.users {
@@ -242,7 +257,7 @@ impl PosixAcl {
             append_entry(&mut bytes, 16, mask, None)?;
         }
         append_entry(&mut bytes, 32, self.other, None)?;
-        XattrValue::new(&bytes)
+        XattrValue::from_owned(bytes)
     }
 }
 
@@ -426,6 +441,23 @@ fn append_entry(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acl_values_preserve_base_masked_and_named_wire_bytes() -> Result<()> {
+        let base = [1, 0, 0, 0, 1, 0, 7, 0, 4, 0, 5, 0, 32, 0, 1, 0];
+        let masked = [1, 0, 0, 0, 1, 0, 7, 0, 4, 0, 5, 0, 16, 0, 4, 0, 32, 0, 1, 0];
+        let named = [
+            1, 0, 0, 0, 1, 0, 7, 0, 2, 0, 5, 0, 233, 3, 0, 0, 4, 0, 5, 0, 8, 0, 2, 0, 211, 1, 0, 0,
+            16, 0, 4, 0, 32, 0, 1, 0,
+        ];
+        for wire in [base.as_slice(), &masked, &named] {
+            let acl = PosixAcl::parse(wire)?;
+            let value = acl.value()?;
+            assert_eq!(value.bytes(), wire);
+            assert_eq!(PosixAcl::parse(value.bytes())?, acl);
+        }
+        Ok(())
+    }
 
     #[test]
     fn disk_acl_vectors() -> Result<()> {
