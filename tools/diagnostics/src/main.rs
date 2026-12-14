@@ -321,23 +321,42 @@ fn waits(content: &str, terms: &[String], limit: usize) -> io::Result<Value> {
             "positive section limit and nonempty match terms are required",
         ));
     }
-    let mut sections = Vec::<String>::new();
-    for line in content.split_inclusive('\n') {
-        if line.trim_start().starts_with("THREAD ") || line.trim_start().starts_with("THREAD\t") {
-            sections.push(String::new());
-        }
-        if let Some(section) = sections.last_mut() {
-            section.push_str(line);
+    // Borrow whole sections so a match may span lines without copying the decoded log.
+    let mut offset = 0_usize;
+    let headers = content.split_inclusive('\n').filter_map(|line| {
+        let start = offset;
+        offset = offset.saturating_add(line.len());
+        let trimmed = line.trim_start();
+        (trimmed.starts_with("THREAD ") || trimmed.starts_with("THREAD\t")).then_some(start)
+    });
+    let mut section_start = None;
+    let mut thread_sections = 0_usize;
+    let mut matching_sections = 0_usize;
+    let mut sections = Vec::new();
+    // The first header skips the preamble; EOF closes the last section.
+    for end in headers.chain(core::iter::once(content.len())) {
+        let Some(start) = section_start.replace(end) else {
+            continue;
+        };
+        let section = content
+            .get(start..end)
+            .ok_or_else(|| invalid("invalid thread section boundary"))?;
+        thread_sections = thread_sections.saturating_add(1);
+        if terms.iter().any(|term| section.contains(term)) {
+            matching_sections = matching_sections.saturating_add(1);
+            if sections.len() < limit {
+                sections.push(section);
+            }
         }
     }
-    let matches: Vec<_> = sections
-        .iter()
-        .filter(|section| terms.iter().any(|term| section.contains(term)))
-        .collect();
-    Ok(
-        json!({"success": true, "thread_sections": sections.len(), "matching_sections": matches.len(), "truncated": matches.len() > limit,
-        "sections": matches.into_iter().take(limit).collect::<Vec<_>>(), "debugger_quit_observed": content.contains("quit:")}),
-    )
+    Ok(json!({
+        "success": true,
+        "thread_sections": thread_sections,
+        "matching_sections": matching_sections,
+        "truncated": matching_sections > limit,
+        "sections": sections,
+        "debugger_quit_observed": content.contains("quit:"),
+    }))
 }
 
 /// Inventories executables without launching them or changing the environment.
@@ -490,6 +509,11 @@ mod tests {
         assert_eq!(report.get("matching_sections"), Some(&json!(2)));
         assert_eq!(report.get("thread_sections"), Some(&json!(3)));
         assert_eq!(report.get("truncated"), Some(&json!(true)));
+        assert_eq!(
+            report.get("sections"),
+            Some(&json!([" THREAD a\n ext4win!one\n"]))
+        );
+        assert_eq!(report.get("debugger_quit_observed"), Some(&json!(true)));
         assert!(
             execute(vec![
                 "stack".into(),
@@ -500,6 +524,36 @@ mod tests {
             .is_err()
         );
         assert!(execute(vec!["volume".into()]).is_err());
+        Ok(())
+    }
+
+    /// Section boundaries retain the original bytes, including a final unterminated line.
+    #[test]
+    fn waits_preserves_complete_multiline_matches() -> io::Result<()> {
+        let content = "前文 hit\r\nTHREAD a\r\nother\r\n \tTHREAD\tb\r\nα\r\nβ\r\nTHREAD c\r\nhit";
+        let report = waits(content, &["α\r\nβ".into(), "hit".into()], usize::MAX)?;
+        assert_eq!(
+            report,
+            json!({
+                "success": true,
+                "thread_sections": 3,
+                "matching_sections": 2,
+                "truncated": false,
+                "sections": [" \tTHREAD\tb\r\nα\r\nβ\r\n", "THREAD c\r\nhit"],
+                "debugger_quit_observed": false,
+            })
+        );
+        Ok(())
+    }
+
+    /// A debugger preamble alone is not a thread section, even if it matches.
+    #[test]
+    fn waits_ignores_preamble_without_threads() -> io::Result<()> {
+        let report = waits("hit\nquit:\n", &["hit".into()], 1)?;
+        assert_eq!(report.get("sections"), Some(&json!([])));
+        assert_eq!(report.get("thread_sections"), Some(&json!(0)));
+        assert_eq!(report.get("matching_sections"), Some(&json!(0)));
+        assert_eq!(report.get("debugger_quit_observed"), Some(&json!(true)));
         Ok(())
     }
 }
