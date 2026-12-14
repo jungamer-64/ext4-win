@@ -409,14 +409,7 @@ impl ReservedMutation {
         let (journal_writes, planned_commit_write, journal_target, overlay, checkpoint) =
             prepared.into_parts();
         let commit_write = planned_commit_write.into_request();
-        let (planned_home_writes, planned_clean_write, clean_journal) = checkpoint.into_parts();
-        let mut home_writes = Vec::new();
-        home_writes
-            .try_reserve_exact(planned_home_writes.len())
-            .map_err(|_| Error::OutOfMemory)?;
-        for write in planned_home_writes {
-            home_writes.try_push(write.into_request())?;
-        }
+        let (home_writes, planned_clean_write, clean_journal) = checkpoint.into_parts();
         let durable_sequence = current_epoch.sequence().next()?;
         let checkpoint_sequence = durable_sequence.next()?;
         let durable_epoch = CommittedEpoch::prepared(

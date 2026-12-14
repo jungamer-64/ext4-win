@@ -188,7 +188,7 @@ impl PlannedStorageWrite {
 #[derive(Debug)]
 pub(crate) struct PreparedJournalCheckpoint {
     /// Preallocated filesystem home-block writes.
-    home_writes: Vec<PlannedStorageWrite>,
+    home_writes: Vec<StorageRequest>,
     /// Preallocated journal superblock write that marks the checkpoint clean.
     clean_write: PlannedStorageWrite,
     /// Clean coordinator journal state published after the clean write is durable.
@@ -200,7 +200,7 @@ impl PreparedJournalCheckpoint {
     pub(crate) fn into_parts(
         self,
     ) -> (
-        Vec<PlannedStorageWrite>,
+        Vec<StorageRequest>,
         PlannedStorageWrite,
         PreparedCleanJournal,
     ) {

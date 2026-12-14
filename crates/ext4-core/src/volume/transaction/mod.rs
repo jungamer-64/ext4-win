@@ -661,8 +661,8 @@ impl<Next> StorageRequestSequence<Next> {
         requests.try_push(crate::StorageRequest::Flush { target })?;
         requests.try_push(commit.into_request())?;
         requests.try_push(crate::StorageRequest::Flush { target })?;
-        for write in homes {
-            requests.try_push(write.into_request())?;
+        for request in homes {
+            requests.try_push(request)?;
         }
         requests.try_push(crate::StorageRequest::Flush {
             target: crate::StorageTarget::Filesystem,

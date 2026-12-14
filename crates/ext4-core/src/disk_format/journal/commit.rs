@@ -106,11 +106,11 @@ impl JournalData {
             .try_reserve_exact(journal_blocks.len())
             .map_err(|_| Error::OutOfMemory)?;
         for metadata in &journal_blocks {
-            home_writes.try_push(PlannedStorageWrite::new(
-                StorageTarget::Filesystem,
-                block_size.offset_of(metadata.block())?,
-                memory::copied_slice(metadata.bytes())?,
-            ))?;
+            home_writes.try_push(StorageRequest::Write {
+                target: StorageTarget::Filesystem,
+                offset: block_size.offset_of(metadata.block())?,
+                buffer: memory::copied_slice(metadata.bytes())?,
+            })?;
         }
 
         Ok(PreparedJournalCommit {
