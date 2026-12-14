@@ -47,26 +47,39 @@ impl MetadataMutation<'_, '_> {
     /// # Errors
     /// Returns invalid extents, storage reads, coordinate or allocation failures.
     pub(super) fn register_zero_on_deallocation(&mut self, inode: &Inode) -> Result<()> {
+        self.register_zero_on_deallocation_tree(inode, false)
+            .map(drop)
+    }
+
+    /// Registers retirement ranges and optionally keeps the tree for immediate release.
+    /// # Errors
+    /// Returns invalid extents, storage reads, coordinate or allocation failures.
+    pub(super) fn register_zero_on_deallocation_tree(
+        &mut self,
+        inode: &Inode,
+        retain_tree: bool,
+    ) -> Result<Option<MutableExtentTree>> {
         if !inode.flags().zero_on_deallocation() {
-            return Ok(());
+            return Ok(None);
         }
-        if let InodeStorage::Extents(_) = inode.storage() {
+        let tree = if let InodeStorage::Extents(_) = inode.storage() {
             let tree = self.mutable_extent_tree(inode)?;
             for extent in tree.extents().iter().copied() {
-                self.zero_retirement_ranges
-                    .try_push(InodeAllocationClusterRange::from_extent(
-                        self.volume.superblock,
-                        extent,
-                    )?)?;
+                let range =
+                    InodeAllocationClusterRange::from_extent(self.volume.superblock, extent)?;
+                self.zero_retirement_ranges.try_push(range)?;
             }
             for block in tree.metadata_blocks().iter().copied() {
                 self.protect_zero_retirement(block)?;
             }
-        }
+            retain_tree.then_some(tree)
+        } else {
+            None
+        };
         if let Some(block) = self.raw_inode_for_policy(inode.id())?.xattr_block()? {
             self.protect_zero_retirement(block)?;
         }
-        Ok(())
+        Ok(tree)
     }
 
     /// Records one policy-owned metadata block before its reference is retired.

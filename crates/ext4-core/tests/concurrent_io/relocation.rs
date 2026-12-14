@@ -351,6 +351,116 @@ fn zero_deallocation_persists_policy_and_erases_retired_home_storage() -> Result
 }
 
 #[test]
+fn zero_deallocation_unlinks_a_fragmented_file_and_checkpoints_its_leaf() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let root = DirectoryNodeId::ROOT;
+    let name = Ext4Name::new(b"fragmented-retire")?;
+    let width = u64::from(fixture.epoch.geometry().block_size().bytes());
+    let initial_free = fixture.epoch.geometry().free_cluster_count();
+    let file = fixture.mutate(|pass| {
+        let parent = pass.directory(root)?;
+        let file = pass.create_file(
+            parent,
+            &name,
+            NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o600)?),
+        )?;
+        for logical in [0, 2, 4, 6, 8] {
+            pass.write_file_range(file, FileOffset::from_bytes(logical * width), b"retire")?;
+        }
+        pass.set_zero_on_deallocation(file)?;
+        Ok(file.id())
+    })?;
+    fixture.remount()?;
+
+    let node = NodeId::File(file);
+    let inode = fixture_inode_offset(&fixture.disk, node)?;
+    // Check that the fragmented file has an external leaf, whose home image is also retired.
+    let depth = inode.checked_add(46).ok_or(Error::ArithmeticOverflow)?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, depth)? & 0xffff, 1);
+    let leaf_field = inode.checked_add(56).ok_or(Error::ArithmeticOverflow)?;
+    let leaf = u64::from(fixture_u32(&fixture.disk.filesystem, leaf_field)?);
+    let leaf_home = leaf.checked_mul(width).ok_or(Error::ArithmeticOverflow)?;
+    let mut homes = vec![leaf_home];
+    for logical in [0, 2, 4, 6, 8] {
+        let run = fixture
+            .read(|pass| pass.node_data_allocation(node, FileOffset::from_bytes(logical * width)))?
+            .ok_or(Error::InvalidExtentTree)?;
+        homes.push(run.physical().ok_or(Error::InvalidExtentTree)?.get());
+    }
+    for home in &homes {
+        let home = usize::try_from(*home).map_err(|_| Error::DeviceRange)?;
+        assert_ne!(
+            *fixture
+                .disk
+                .filesystem
+                .get(home)
+                .ok_or(Error::DeviceRange)?,
+            0
+        );
+    }
+
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let (resolved, ()) = fixture.disk.resolve(
+        &fixture.profile,
+        &fixture.epoch,
+        &fixture.coordinator,
+        ticket,
+        &mut PlainCrypto,
+        |pass| {
+            let parent = pass.directory(root)?;
+            pass.unlink_file(parent, &name)
+        },
+    )?;
+    assert_eq!(
+        resolved.completion_durability(),
+        MutationCompletionDurability::HomeCheckpoint
+    );
+    let ready = resolved
+        .reserve(
+            fixture.coordinator.grant_intent(ticket),
+            &fixture.coordinator,
+        )?
+        .prepare_commit(
+            fixture
+                .coordinator
+                .acquire_commit(ticket)?
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache,
+        )?;
+    fixture.epoch =
+        fixture
+            .disk
+            .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+    for remount in [false, true] {
+        if remount {
+            fixture.remount()?;
+        }
+        assert_eq!(fixture.epoch.geometry().free_cluster_count(), initial_free);
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(root, &name))?,
+            ChildLookup::NotFound
+        ));
+        for &home in &homes {
+            let end = home.checked_add(width).ok_or(Error::ArithmeticOverflow)?;
+            let first = usize::try_from(home).map_err(|_| Error::DeviceRange)?;
+            let stop = usize::try_from(end).map_err(|_| Error::DeviceRange)?;
+            assert!(
+                fixture
+                    .disk
+                    .filesystem
+                    .get(first..stop)
+                    .ok_or(Error::DeviceRange)?
+                    .iter()
+                    .all(|&byte| byte == 0)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn zero_policy_converts_inline_file_before_accepting_retirement() -> Result<()> {
     let mut fixture = inline_fixture()?;
     let file = fixture.mutate(|pass| {

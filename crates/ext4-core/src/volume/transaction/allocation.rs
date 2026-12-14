@@ -141,12 +141,15 @@ impl MetadataMutation<'_, '_> {
     /// # Errors
     /// Rejects unsupported storage and inconsistent allocation references.
     pub(super) fn release_inode_data(&mut self, inode: &Inode) -> Result<()> {
-        self.register_zero_on_deallocation(inode)?;
+        let retirement_tree = self.register_zero_on_deallocation_tree(inode, true)?;
         match inode.storage() {
             InodeStorage::FastSymlink(_) | InodeStorage::InlineData(_) => Ok(()),
             InodeStorage::UnsupportedBlockMap => Err(Error::UnsupportedBlockMap),
             InodeStorage::Extents(_) => {
-                let tree = self.mutable_extent_tree(inode)?;
+                let tree = match retirement_tree {
+                    Some(tree) => tree,
+                    None => self.mutable_extent_tree(inode)?,
+                };
                 for extent in tree.extents().iter().copied() {
                     self.free_extent(extent, 0)?;
                 }
