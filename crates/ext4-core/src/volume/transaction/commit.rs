@@ -225,7 +225,7 @@ impl MetadataMutation<'_, '_> {
         let mut journal_blocks = self.metadata_images(Some(now))?.into_blocks();
         let current_clusters = self.volume.committed_clusters()?;
         if !self.cluster_deltas.is_empty() {
-            let _validated_index = current_clusters.with_deltas(&self.cluster_deltas)?;
+            current_clusters.validate_deltas(&self.cluster_deltas)?;
         }
         self.committed_superblock()?;
         let mut observed = ObservedResourceVersionSet::new(ticket, &coordinator.mount());

@@ -118,9 +118,42 @@ impl ClusterReferenceIndex {
     /// Rejects negative/overflowing counts, duplicate keys, address overflow and
     /// allocation failure. Every failure leaves the source epoch unchanged.
     pub(in crate::volume) fn with_deltas(&self, deltas: &[ClusterReferenceDelta]) -> Result<Self> {
+        let mut output = Self::new();
+        self.walk_deltas(deltas, |start, end, count| {
+            output.append_disjoint(start, end, count)
+        })?;
+        Ok(output)
+    }
+
+    /// Checks resolve-time deltas without allocating a successor snapshot.
+    /// Commit still validates them and builds its own snapshot from the current epoch.
+    /// # Errors
+    /// Rejects invalid deltas and reports failures allocating or sorting the delta scratch.
+    pub(in crate::volume) fn validate_deltas(
+        &self,
+        deltas: &[ClusterReferenceDelta],
+    ) -> Result<()> {
+        let mut last = None;
+        let mut run_count = 0_usize;
+        self.walk_deltas(deltas, |start, end, count| {
+            if let Some(run) = Self::coalesce_disjoint(last.as_mut(), start, end, count)? {
+                run_count = run_count.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+                last = Some(run);
+            }
+            Ok(())
+        })
+    }
+
+    /// Emits unchanged and updated intervals through the same ordered delta walk.
+    /// # Errors
+    /// Rejects conflicting deltas, arithmetic overflow, scratch allocation, or emission failure.
+    fn walk_deltas(
+        &self,
+        deltas: &[ClusterReferenceDelta],
+        mut emit: impl FnMut(ClusterAddress, ClusterAddress, NonZeroU32) -> Result<()>,
+    ) -> Result<()> {
         let mut deltas = memory::copied_slice(deltas)?;
         memory::heap_sort_by(&mut deltas, |left, right| left.cluster.cmp(&right.cluster))?;
-        let mut output = Self::new();
         let mut remaining = self.runs.iter().copied();
         let mut current = remaining.next();
         let mut previous = None;
@@ -130,7 +163,7 @@ impl ClusterReferenceIndex {
             }
             previous = Some(delta.cluster);
             while let Some(run) = current.filter(|run| run.end <= delta.cluster) {
-                output.append_disjoint(run.start, run.end, run.count)?;
+                emit(run.start, run.end, run.count)?;
                 current = remaining.next();
             }
             let end = ClusterAddress::new(
@@ -142,7 +175,7 @@ impl ClusterReferenceIndex {
             );
             let mut count = 0;
             if let Some(run) = current.filter(|run| run.start <= delta.cluster) {
-                output.append_disjoint(run.start, delta.cluster, run.count)?;
+                emit(run.start, delta.cluster, run.count)?;
                 count = i32::try_from(run.count.get()).map_err(|_| Error::ArithmeticOverflow)?;
                 current = if end < run.end {
                     Some(ReferenceRun { start: end, ..run })
@@ -155,16 +188,16 @@ impl ClusterReferenceIndex {
                 .ok_or(Error::ArithmeticOverflow)?;
             let updated = u32::try_from(updated).map_err(|_| Error::ClusterReferenceConflict)?;
             if let Some(count) = NonZeroU32::new(updated) {
-                output.append_disjoint(delta.cluster, end, count)?;
+                emit(delta.cluster, end, count)?;
             }
         }
         if let Some(run) = current {
-            output.append_disjoint(run.start, run.end, run.count)?;
+            emit(run.start, run.end, run.count)?;
         }
         for run in remaining {
-            output.append_disjoint(run.start, run.end, run.count)?;
+            emit(run.start, run.end, run.count)?;
         }
-        Ok(output)
+        Ok(())
     }
 
     /// Coalesces an ordered interval; an empty split contributes nothing.
@@ -176,22 +209,37 @@ impl ClusterReferenceIndex {
         end: ClusterAddress,
         count: NonZeroU32,
     ) -> Result<()> {
+        if let Some(run) = Self::coalesce_disjoint(self.runs.last_mut(), start, end, count)? {
+            self.runs.try_push(run)?;
+        }
+        Ok(())
+    }
+
+    /// Validates against the last emitted run, extending it or returning a new run.
+    /// # Errors
+    /// Rejects reversed or overlapping intervals.
+    fn coalesce_disjoint(
+        last: Option<&mut ReferenceRun>,
+        start: ClusterAddress,
+        end: ClusterAddress,
+        count: NonZeroU32,
+    ) -> Result<Option<ReferenceRun>> {
         if start > end {
             return Err(Error::ClusterReferenceConflict);
         }
         if start == end {
-            return Ok(());
+            return Ok(None);
         }
-        if let Some(last) = self.runs.last_mut() {
+        if let Some(last) = last {
             if start < last.end {
                 return Err(Error::ClusterReferenceConflict);
             }
             if start == last.end && count == last.count {
                 last.end = end;
-                return Ok(());
+                return Ok(None);
             }
         }
-        self.runs.try_push(ReferenceRun { start, end, count })
+        Ok(Some(ReferenceRun { start, end, count }))
     }
 }
 
@@ -261,6 +309,8 @@ mod tests {
                 cluster: ClusterAddress::new(cluster),
                 delta,
             });
+            index.validate_deltas(&deltas)?;
+            assert_eq!(index, previous);
             let successor = index.with_deltas(&deltas)?;
             assert_eq!(index, previous);
             for (cluster, delta) in changes {
@@ -296,16 +346,20 @@ mod tests {
             cluster: ClusterAddress::new(500_000_000),
             delta: 1,
         };
+        index.validate_deltas(&[delta])?;
+        assert_eq!(index.runs.len(), 1);
+        assert_eq!(index.count(delta.cluster), 1);
         let split = index.with_deltas(&[delta])?;
         // Ownership storage is bounded by count transitions, independent of interval length.
         assert_eq!(index.runs.len(), 1);
         assert_eq!(split.runs.len(), 3);
         assert_eq!(split.count(delta.cluster), 2);
         assert_eq!(split.count(ClusterAddress::new(1_000_000_000)), 0);
-        assert_eq!(
-            split.with_deltas(&[ClusterReferenceDelta { delta: -1, ..delta }])?,
-            index
-        );
+        let coalesce = [ClusterReferenceDelta { delta: -1, ..delta }];
+        split.validate_deltas(&coalesce)?;
+        assert_eq!(split.runs.len(), 3);
+        assert_eq!(split.count(delta.cluster), 2);
+        assert_eq!(split.with_deltas(&coalesce)?, index);
         for (changes, error) in [
             (
                 alloc::vec![ClusterReferenceDelta { delta: -2, ..delta }],
