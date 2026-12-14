@@ -510,6 +510,21 @@ fn reject_reparse_point(
     Ok(())
 }
 
+/// Appends a complete named-query descriptor, keeping the first two reservations exact.
+/// # Errors
+/// Returns the required push failure even if a larger reservation was unavailable.
+fn push_named_descriptor<T>(entries: &mut DriverVec<T>, value: T) -> DriverResult<()> {
+    const MAX_BATCH: usize = 16;
+    let used = entries.len();
+    if used > 1 && (used.is_power_of_two() || used.is_multiple_of(MAX_BATCH)) {
+        // Grow from admitted rows only, with at most 15 spare slots after the push.
+        let _hint = entries.try_reserve_exact(used.min(MAX_BATCH));
+    }
+    entries
+        .try_push_owned(value)
+        .map_err(|error| error.into_parts().0)
+}
+
 /// Collects Windows EA entries in request order. Persisted canonical names are unique.
 /// # Errors
 ///
@@ -533,9 +548,7 @@ fn collect_named_query_entries(
                 .ok_or(DriverError::InternalInvariantViolation)?,
             None => WindowsEaRecord::new(requested, WindowsEaValue::new(&[])?),
         };
-        selected
-            .try_push_owned(entry)
-            .map_err(|error| error.into_parts().0)?;
+        push_named_descriptor(&mut selected, entry)?;
     }
     Ok(selected)
 }
@@ -895,9 +908,7 @@ fn parse_get_ea_list(input: &[u8]) -> DriverResult<DriverVec<WindowsEaName>> {
         if input.get(name_end).copied() != Some(0) {
             return Err(DriverError::EaListInconsistent);
         }
-        names
-            .try_push_owned(WindowsEaName::new(name)?)
-            .map_err(|error| error.into_parts().0)?;
+        push_named_descriptor(&mut names, WindowsEaName::new(name)?)?;
 
         let raw_len = get_ea_record_length(name.len())?;
         if next == 0 {
@@ -1452,6 +1463,41 @@ mod tests {
 )]
 mod contracts {
     use super::*;
+
+    #[test]
+    fn named_query_keeps_order_and_short_prefixes_across_growth_boundaries() {
+        let result = (|| -> DriverResult<()> {
+            for count in [1_usize, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33, 48, 49, 64, 81] {
+                // Request 64 distinct names in lowercase, then repeat them in uppercase.
+                let unique = (b'A'..=b'D').flat_map(|a| (b'A'..=b'P').map(move |b| [a, b]));
+                let lowercase = unique
+                    .clone()
+                    .map(|name| name.map(|byte| byte.to_ascii_lowercase()));
+                let mut input = DriverVec::new();
+                for (index, [a, b]) in (1..=count).zip(lowercase.chain(unique.clone())) {
+                    let next = if index == count { 0 } else { 8 };
+                    input.try_extend_from_copy_slice(&[next, 0, 0, 0, 2, a, b, 0])?;
+                }
+                let names = parse_get_ea_list(input.as_slice())?;
+                assert_eq!(names.len(), count);
+                let selected = collect_named_query_entries(DriverVec::new(), names)?;
+                assert_eq!(selected.len(), count.min(64));
+                for (entry, expected) in selected.iter().zip(unique) {
+                    assert_eq!(entry.name.as_bytes(), expected);
+                    assert!(entry.value.is_empty());
+                }
+                // Two-byte names with no value occupy 11 bytes, 12 if another record follows.
+                for (capacity, fitted) in [(10, 0), (11, 1), (22, 1), (23, 2)] {
+                    assert_eq!(
+                        fitting_full_ea_prefix(selected.as_slice(), capacity)?,
+                        count.min(fitted)
+                    );
+                }
+            }
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
 
     #[test]
     fn named_query_matches_windows_case_missing_and_duplicate_results() {
