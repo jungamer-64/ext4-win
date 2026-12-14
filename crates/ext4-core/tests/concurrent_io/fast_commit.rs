@@ -151,6 +151,45 @@ pub(super) fn allocated(disk: &Disk, block: u32) -> Result<bool> {
 }
 
 #[test]
+fn repeated_gap_removal_preserves_sparse_neighbors_and_accounting() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    let node = NodeId::File(file);
+    fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        pass.write_file_range(selected, FileOffset::from_bytes(3 * 4096), b"R")
+    })?;
+    let before = fixture.read(|pass| pass.load_node_metadata(node))?;
+    let free = fixture.epoch.geometry().free_cluster_count();
+    let mut del = [0; 12];
+    put(&mut del, 0, &node.inode().as_u32().to_le_bytes())?;
+    put(&mut del, 4, &1_u32.to_le_bytes())?;
+    put(&mut del, 8, &2_u32.to_le_bytes())?;
+    let image = inode_operand(&fixture.disk, node)?;
+    for _ in 0..2 {
+        install_delta(&mut fixture, &[(2, &del), (6, &image)])?;
+        fixture.remount()?;
+        let after = fixture.read(|pass| pass.load_node_metadata(node))?;
+        assert_eq!(after.size(), before.size());
+        assert_eq!(after.allocation_size(), before.allocation_size());
+        assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+        let mut bytes = vec![0xff; 3 * 4096 + 1];
+        let read = fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut bytes))?;
+        assert_eq!(read, ReadBytes::from_usize(bytes.len()));
+        assert_eq!(bytes.first(), Some(&b'a'));
+        assert!(
+            bytes
+                .get(4096..3 * 4096)
+                .ok_or(Error::DeviceRange)?
+                .iter()
+                .all(|byte| *byte == 0)
+        );
+        assert_eq!(bytes.last(), Some(&b'R'));
+    }
+    Ok(())
+}
+
+#[test]
 fn read_only_mapping_replay_has_zero_backing_effects() -> Result<()> {
     let mut fixture = Fixture::new()?;
     assert!(!allocated(&fixture.disk, 1000)?);

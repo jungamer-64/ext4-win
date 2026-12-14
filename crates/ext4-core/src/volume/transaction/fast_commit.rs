@@ -89,15 +89,20 @@ pub(in crate::volume) fn resolve_delta_postconditions(
                 ParsedDelta::RemoveRange { inode: id, range } if *id == raw.id() => (*range, None),
                 _ => continue,
             };
+            let mut overlapped = false;
             for extent in tree.extents() {
                 let first = extent.logical_start().as_u64().max(range.first().as_u64());
                 let end = extent.end_logical().min(range.end());
                 if first < end {
                     mutation.replay_reference_delta(slice_extent(*extent, first, end)?, -1)?;
+                    overlapped = true;
                 }
             }
             if let Some(extent) = replacement {
                 mutation.replay_reference_delta(extent, 1)?;
+            } else if !overlapped && tree.is_normalized() {
+                // A replayed deletion in a hole leaves the validated mapping unchanged.
+                continue;
             }
             replace_range(tree, range, replacement)?;
         }

@@ -485,6 +485,12 @@ impl MutableExtentTree {
         self.extents.as_slice()
     }
 
+    /// Checks whether the ordered leaf runs already satisfy every normalization constraint.
+    #[must_use]
+    pub(crate) fn is_normalized(&self) -> bool {
+        already_normalized(&self.extents)
+    }
+
     /// Replaces the leaf extents and restores normalized order.
     ///
     /// # Errors
