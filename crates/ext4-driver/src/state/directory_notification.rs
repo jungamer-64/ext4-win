@@ -751,8 +751,21 @@ impl DirectoryNotificationTarget {
         if components.is_empty() {
             return Err(DriverError::InvalidParameter);
         }
-        let mut units = DriverVec::new();
-        units.try_extend_from_copy_slice(&DirectoryNotificationDirectoryName::encode(anchor))?;
+        let prefix = DirectoryNotificationDirectoryName::encode(anchor);
+        let unit_count = components
+            .iter()
+            .try_fold(prefix.len(), |count, component| {
+                count
+                    .checked_add(1)
+                    .and_then(|count| count.checked_add(component.utf16().len()))
+                    .ok_or(DriverError::InvalidBufferSize)
+            })?;
+        let byte_length = unit_count
+            .checked_mul(core::mem::size_of::<u16>())
+            .and_then(|count| u16::try_from(count).ok())
+            .ok_or(DriverError::InvalidBufferSize)?;
+        let mut units = DriverVec::try_with_capacity(unit_count)?;
+        units.try_extend_from_copy_slice(&prefix)?;
         let mut name_offset_bytes = 0;
         for component in components.iter().rev() {
             units.try_push(DIRECTORY_NOTIFICATION_SEPARATOR)?;
@@ -760,8 +773,6 @@ impl DirectoryNotificationTarget {
                 .map_err(|_| DriverError::InvalidBufferSize)?;
             units.try_extend_from_copy_slice(component.utf16())?;
         }
-        let byte_length = u16::try_from(core::mem::size_of_val(units.as_slice()))
-            .map_err(|_| DriverError::InvalidBufferSize)?;
         Ok(Self {
             units,
             byte_length,
@@ -920,15 +931,22 @@ mod tests {
             let components = [
                 WindowsName::from_utf16(&[99, 104, 105, 108, 100])?,
                 WindowsName::from_utf16(&[115, 117, 98])?,
+                WindowsName::from_utf16(&[233, 0xd83d, 0xde00])?,
             ];
             let target =
                 DirectoryNotificationTarget::from_components(DirectoryNodeId::ROOT, &components)?;
             assert_eq!(
                 target.units.as_slice().get(5..),
-                Some([92_u16, 115, 117, 98, 92, 99, 104, 105, 108, 100].as_slice())
+                Some(
+                    [
+                        92_u16, 233, 0xd83d, 0xde00, 92, 115, 117, 98, 92, 99, 104, 105, 108, 100
+                    ]
+                    .as_slice()
+                )
             );
-            assert_eq!(target.name_offset_bytes, 20);
-            assert_eq!(target.unicode_string().Length, 30);
+            assert_eq!(target.name_offset_bytes, 28);
+            assert_eq!(target.unicode_string().Length, 38);
+            assert_eq!(target.unicode_string().MaximumLength, 38);
             Ok(())
         })();
         assert_eq!(result, Ok(()));
