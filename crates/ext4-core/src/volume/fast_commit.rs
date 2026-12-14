@@ -246,7 +246,7 @@ impl DeltaReplayOperation {
                         drop(validated);
                         drop(index);
                         drop(orphans);
-                        let prepared = journal.prepare_commit(
+                        let prepared = journal.prepare_checkpoint_commit(
                             candidate.superblock.block_size(),
                             candidate.images.into_blocks(),
                         )?;

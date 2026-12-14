@@ -98,15 +98,132 @@ fn semantic_recovery_obligation_survives_the_consuming_read_handoff() {
                     return Err(Error::JournalCorrupt);
                 };
                 assert_eq!(seed.program().records().len(), 1);
-                let full = seed.into_candidate_journal().prepare_commit(
+                let full = seed.into_candidate_journal().prepare_checkpoint_commit(
                     size,
                     vec![JournalBlock::new(BlockAddress::new(10), vec![0x44; 4096])],
                 )?;
+                assert!(full.overlay.is_empty());
                 assert_eq!(
                     full.checkpoint.clean_journal.0.cursor.sequence,
                     JournalSequence::new(9)
                 );
             }
+        }
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn checkpoint_only_plans_move_unescaped_images_and_preserve_requests() {
+    /// Compare transfer kind, target, offset, length, and the complete wire image.
+    fn wire(request: &StorageRequest) -> (StorageRequestIdentity, &[u8]) {
+        let bytes = match request {
+            StorageRequest::Write { buffer, .. } | StorageRequest::Read { buffer, .. } => {
+                buffer.as_slice()
+            }
+            StorageRequest::Flush { .. } => &[],
+        };
+        (StorageRequestIdentity::from_request(request), bytes)
+    }
+
+    let result = (|| -> Result<()> {
+        let journal = test_external_journal::<CleanJournal>(
+            2,
+            JBD2_FEATURE_INCOMPAT_CSUM_V3 | JBD2_FEATURE_INCOMPAT_FAST_COMMIT,
+            512,
+            7,
+            0,
+            2,
+            1000,
+        )?;
+        let size = journal.data.geometry.block_size;
+        let mut magic = vec![0x44; 4096];
+        put_be_u32(&mut magic, disk_offset(0), JBD2_MAGIC)?;
+        let source = vec![
+            JournalBlock::new(BlockAddress::new(10), magic),
+            JournalBlock::new(BlockAddress::new(14), vec![0x55; 4096]),
+        ];
+        let published = journal.prepare_commit(size, source.clone())?;
+        assert_eq!(published.overlay, source);
+        let [
+            _,
+            _,
+            StorageRequest::Write {
+                buffer: escaped, ..
+            },
+            _,
+        ] = published.precommit.as_slice()
+        else {
+            return Err(Error::DeviceIo);
+        };
+        assert_eq!(be_u32(escaped, disk_offset(0))?, 0);
+        for tail in [
+            JournalTailPublication::ActivateCleanLog,
+            JournalTailPublication::RelocateRecoveryTail,
+        ] {
+            let images = source.clone();
+            let [magic, plain] = images.as_slice() else {
+                return Err(Error::DeviceIo);
+            };
+            let originals = [magic.bytes().as_ptr(), plain.bytes().as_ptr()];
+            let plan = match tail {
+                JournalTailPublication::ActivateCleanLog => {
+                    journal.prepare_checkpoint_commit(size, images)?
+                }
+                JournalTailPublication::RelocateRecoveryTail => journal.data.prepare_full_commit(
+                    size,
+                    images,
+                    tail,
+                    JournalOverlayPolicy::CheckpointOnly,
+                )?,
+            };
+            assert!(plan.overlay.is_empty());
+            assert_eq!(plan.journal_target, published.journal_target);
+            let (dirty, mut rest) = plan.precommit.split_first().ok_or(Error::DeviceIo)?;
+            if tail == JournalTailPublication::RelocateRecoveryTail {
+                let [StorageRequest::Flush { target }, after_barrier @ ..] = rest else {
+                    return Err(Error::DeviceIo);
+                };
+                assert_eq!(*target, plan.journal_target);
+                rest = after_barrier;
+            }
+            assert!(
+                core::iter::once(dirty)
+                    .chain(rest)
+                    .map(wire)
+                    .eq(published.precommit.iter().map(wire))
+            );
+            let write = |planned: &PlannedStorageWrite| (planned.target, planned.offset);
+            assert_eq!(write(&plan.commit_write), write(&published.commit_write));
+            assert_eq!(plan.commit_write.bytes, published.commit_write.bytes);
+            let home = &plan.checkpoint;
+            let reference = &published.checkpoint;
+            assert!(
+                home.home_writes
+                    .iter()
+                    .map(wire)
+                    .eq(reference.home_writes.iter().map(wire))
+            );
+            assert_eq!(home.home_writes.len(), source.len());
+            for ((request, image), original) in home.home_writes.iter().zip(&source).zip(originals)
+            {
+                let StorageRequest::Write {
+                    target,
+                    offset,
+                    buffer,
+                } = request
+                else {
+                    return Err(Error::DeviceIo);
+                };
+                assert_eq!(*target, StorageTarget::Filesystem);
+                assert_eq!(*offset, size.offset_of(image.block())?);
+                assert_eq!(buffer.as_slice(), image.bytes());
+                assert_eq!(buffer.as_ptr(), original);
+            }
+            assert_eq!(write(&home.clean_write), write(&reference.clean_write));
+            assert_eq!(home.clean_write.bytes, reference.clean_write.bytes);
+            assert_eq!(home.clean_journal.0, reference.clean_journal.0);
         }
         Ok(())
     })();

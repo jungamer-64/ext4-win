@@ -163,7 +163,7 @@ pub(in crate::volume) fn prepare_orphan_batch(
     }
     drop(mutation);
     let sequence = if let Some(journal) = journal {
-        let prepared = journal.prepare_commit(block_size, metadata)?;
+        let prepared = journal.prepare_checkpoint_commit(block_size, metadata)?;
         StorageRequestSequence::checkpoint(prepared, &[], |journal| OrphanBatchCompletion {
             journal: Some(journal),
             clusters,

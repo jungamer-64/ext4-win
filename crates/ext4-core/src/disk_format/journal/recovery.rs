@@ -54,9 +54,10 @@ pub(crate) struct DeltaCandidateJournal {
 }
 impl DeltaCandidateJournal {
     /// Full-commit conversion preserves the original delta log until the new commit is durable.
+    /// Recovery completes the checkpoint before publishing any epoch.
     /// # Errors
     /// Returns serialization, physical target or pre-effect allocation failure; no request was sent.
-    pub(crate) fn prepare_commit(
+    pub(crate) fn prepare_checkpoint_commit(
         self,
         block_size: BlockSize,
         blocks: Vec<JournalBlock>,
@@ -65,6 +66,7 @@ impl DeltaCandidateJournal {
             block_size,
             blocks,
             JournalTailPublication::RelocateRecoveryTail,
+            JournalOverlayPolicy::CheckpointOnly,
         )
     }
 }

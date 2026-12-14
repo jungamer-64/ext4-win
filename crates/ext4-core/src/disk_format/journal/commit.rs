@@ -38,7 +38,7 @@ impl JournalData {
         Ok(PreparedCleanJournal(data))
     }
 
-    /// Serializes every commit, publish-overlay, and checkpoint allocation before the first write.
+    /// Prepares the commit, any published overlay, and the checkpoint before the first write.
     /// # Errors
     ///
     /// Returns an error when the journal is not clean, the transaction does not fit, serialization
@@ -48,6 +48,7 @@ impl JournalData {
         block_size: BlockSize,
         journal_blocks: Vec<JournalBlock>,
         tail_publication: JournalTailPublication,
+        overlay_policy: JournalOverlayPolicy,
     ) -> Result<PreparedJournalCommit> {
         if block_size != self.geometry.block_size {
             return Err(Error::InvalidWriteRange);
@@ -115,19 +116,36 @@ impl JournalData {
         home_writes
             .try_reserve_exact(journal_blocks.len())
             .map_err(|_| Error::OutOfMemory)?;
-        for metadata in &journal_blocks {
-            home_writes.try_push(StorageRequest::Write {
-                target: StorageTarget::Filesystem,
-                offset: block_size.offset_of(metadata.block())?,
-                buffer: memory::copied_slice(metadata.bytes())?,
-            })?;
-        }
+        // The log already owns its escaped payloads. Only a visible intermediate epoch
+        // needs a second owner of each unescaped image alongside the home write.
+        let overlay = match overlay_policy {
+            JournalOverlayPolicy::Publish => {
+                for metadata in &journal_blocks {
+                    home_writes.try_push(StorageRequest::Write {
+                        target: StorageTarget::Filesystem,
+                        offset: block_size.offset_of(metadata.block())?,
+                        buffer: memory::copied_slice(metadata.bytes())?,
+                    })?;
+                }
+                journal_blocks
+            }
+            JournalOverlayPolicy::CheckpointOnly => {
+                for metadata in journal_blocks {
+                    home_writes.try_push(StorageRequest::Write {
+                        target: StorageTarget::Filesystem,
+                        offset: block_size.offset_of(metadata.block())?,
+                        buffer: metadata.into_bytes(),
+                    })?;
+                }
+                Vec::new()
+            }
+        };
 
         Ok(PreparedJournalCommit {
             precommit,
             commit_write,
             journal_target,
-            overlay: journal_blocks,
+            overlay,
             checkpoint: PreparedJournalCheckpoint {
                 home_writes,
                 clean_write,

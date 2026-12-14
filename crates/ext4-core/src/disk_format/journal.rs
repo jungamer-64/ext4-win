@@ -219,10 +219,19 @@ pub(crate) struct PreparedJournalCommit {
     commit_write: PlannedStorageWrite,
     /// Journal device whose flush establishes commit durability.
     journal_target: StorageTarget,
-    /// Immutable filesystem-block overlay published at commit durability.
+    /// Immutable filesystem-block overlay, empty when no epoch precedes the checkpoint.
     overlay: Vec<JournalBlock>,
     /// Independent checkpoint work prepared before the first lower write.
     checkpoint: PreparedJournalCheckpoint,
+}
+
+/// Whether readers can observe the durable commit before home writes complete.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JournalOverlayPolicy {
+    /// Publish an immutable overlay independent of the owned home requests.
+    Publish,
+    /// No intermediate epoch: transfer the original images to the home requests.
+    CheckpointOnly,
 }
 
 /// Publication of the tail that locates a pending full commit.
@@ -646,8 +655,28 @@ impl Journal<CleanJournal> {
         block_size: BlockSize,
         blocks: Vec<JournalBlock>,
     ) -> Result<PreparedJournalCommit> {
-        self.data
-            .prepare_full_commit(block_size, blocks, JournalTailPublication::ActivateCleanLog)
+        self.data.prepare_full_commit(
+            block_size,
+            blocks,
+            JournalTailPublication::ActivateCleanLog,
+            JournalOverlayPolicy::Publish,
+        )
+    }
+
+    /// Prepares a full transaction consumed through checkpoint without an intervening epoch.
+    /// # Errors
+    /// Returns validation, serialization or allocation failures before any write.
+    pub(crate) fn prepare_checkpoint_commit(
+        &self,
+        block_size: BlockSize,
+        blocks: Vec<JournalBlock>,
+    ) -> Result<PreparedJournalCommit> {
+        self.data.prepare_full_commit(
+            block_size,
+            blocks,
+            JournalTailPublication::ActivateCleanLog,
+            JournalOverlayPolicy::CheckpointOnly,
+        )
     }
 
     /// Admits a bounded metadata operation before any of its persistent effects begin.
