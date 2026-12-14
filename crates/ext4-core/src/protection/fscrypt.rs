@@ -724,27 +724,19 @@ impl FscryptKeySet {
         self.keys.try_push(key)
     }
 
-    /// Removes a key by identifier.
+    /// Removes a key in place, preserving the insertion order of the remaining keys.
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] when the replacement bounded key snapshot cannot be
-    /// allocated.
+    /// Returns [`Error::InvalidWriteRange`] if the matched position is out of bounds.
     pub fn remove(&mut self, identifier: FscryptKeyIdentifier) -> Result<Option<FscryptMasterKey>> {
-        let previous = core::mem::take(&mut self.keys);
-        let mut retained = Vec::new();
-        retained
-            .try_reserve_exact(previous.len())
-            .map_err(|_| Error::OutOfMemory)?;
-        let mut removed = None;
-        for key in previous {
-            if removed.is_none() && key.identifier() == identifier {
-                removed = Some(key);
-            } else {
-                retained.try_push(key)?;
-            }
-        }
-        self.keys = retained;
-        Ok(removed)
+        let Some(index) = self
+            .keys
+            .iter()
+            .position(|key| key.identifier() == identifier)
+        else {
+            return Ok(None);
+        };
+        self.keys.try_remove_at(index).map(Some)
     }
 
     /// Returns whether a key with the identifier is present.
@@ -1706,6 +1698,48 @@ mod tests {
         assert!(must!(set.remove(identifier)).is_some());
         assert!(!set.contains(identifier));
         assert!(must!(set.remove(identifier)).is_none());
+    }
+
+    #[test]
+    fn fscrypt_key_set_removal_reuses_storage_and_preserves_snapshot_order() -> Result<()> {
+        let mut original = FscryptKeySet::empty();
+        for seed in 1..=4 {
+            original.insert(FscryptMasterKey::from_raw(
+                &[seed; 32],
+                &mut TestCryptographicOperation,
+            )?)?;
+        }
+        let [first, middle, third, last] = original.keys() else {
+            return Err(Error::MissingEncryptionKey);
+        };
+        let mut candidate = original.try_clone()?;
+        let storage = candidate.keys.as_ptr();
+        let capacity = candidate.keys.capacity();
+        let absent = FscryptKeyIdentifier::new([0; FSCRYPT_KEY_IDENTIFIER_BYTES]);
+        assert_eq!(candidate.remove(absent)?, None);
+        assert_eq!(candidate, original);
+        assert_eq!(candidate.keys.as_ptr(), storage);
+
+        let id = middle.identifier();
+        let bytes = candidate
+            .get(id)
+            .ok_or(Error::MissingEncryptionKey)?
+            .bytes
+            .as_ptr();
+        assert_ne!(bytes, middle.bytes.as_ptr());
+        let removed = candidate.remove(id)?.ok_or(Error::MissingEncryptionKey)?;
+        assert_eq!(&removed, middle);
+        assert_eq!(removed.bytes.as_ptr(), bytes);
+        assert!(candidate.keys().iter().eq([first, third, last]));
+        assert_eq!(candidate.keys.as_ptr(), storage);
+
+        assert_eq!(candidate.remove(last.identifier())?.as_ref(), Some(last));
+        assert!(candidate.keys().iter().eq([first, third]));
+        assert_eq!(candidate.keys.as_ptr(), storage);
+        assert_eq!(candidate.keys.capacity(), capacity);
+        assert!(original.contains(id));
+        assert!(original.contains(last.identifier()));
+        Ok(())
     }
 
     #[test]
