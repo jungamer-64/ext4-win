@@ -271,22 +271,31 @@ impl MutationResolvePass<'_, '_, '_> {
                     .checked_add(raw_inode.writable_inline_xattr_region()?.len())
                     .ok_or(Error::ArithmeticOverflow)?;
                 if total <= capacity {
-                    let mut payload = memory::repeated_vec(0, total)?;
-                    memory::copy_exact(
-                        payload
-                            .get_mut(..previous.len())
-                            .ok_or(Error::DeviceRange)?,
-                        previous,
-                    )?;
-                    let start = usize::try_from(offset.bytes()).map_err(|_| Error::DeviceRange)?;
-                    let end = start
-                        .checked_add(bytes.len())
-                        .ok_or(Error::ArithmeticOverflow)?;
-                    memory::copy_exact(
-                        payload.get_mut(start..end).ok_or(Error::DeviceRange)?,
-                        bytes,
-                    )?;
-                    if pass.mutation.store_inline_file(&mut raw_inode, &payload)? {
+                    let composed;
+                    let payload = if offset == FileOffset::ZERO && bytes.len() == total {
+                        // This write supplies the complete successor, including any extension.
+                        bytes
+                    } else {
+                        let mut payload = memory::repeated_vec(0, total)?;
+                        memory::copy_exact(
+                            payload
+                                .get_mut(..previous.len())
+                                .ok_or(Error::DeviceRange)?,
+                            previous,
+                        )?;
+                        let start =
+                            usize::try_from(offset.bytes()).map_err(|_| Error::DeviceRange)?;
+                        let end = start
+                            .checked_add(bytes.len())
+                            .ok_or(Error::ArithmeticOverflow)?;
+                        memory::copy_exact(
+                            payload.get_mut(start..end).ok_or(Error::DeviceRange)?,
+                            bytes,
+                        )?;
+                        composed = payload;
+                        composed.as_slice()
+                    };
+                    if pass.mutation.store_inline_file(&mut raw_inode, payload)? {
                         pass.mutation.retire_file_privileges(&mut raw_inode)?;
                         raw_inode.touch_contents(pass.now)?;
                         pass.mutation

@@ -215,6 +215,64 @@ fn inline_file_updates_and_xattr_conversion_preserve_content() -> Result<()> {
 }
 
 #[test]
+fn full_inline_rewrites_keep_short_suffix_and_extent_fallback() -> Result<()> {
+    let mut fixture = inline_fixture()?;
+    let file = fixture.a;
+    let node = NodeId::File(file);
+    let attr = XattrName::new(XattrNamespace::User, b"tag")?;
+    fixture.mutate(|pass| {
+        let selected = pass.node(node)?;
+        pass.set_xattr(
+            selected,
+            XattrName::new(XattrNamespace::User, b"tag")?,
+            XattrValue::new(b"kept")?,
+        )?;
+        let target = pass.file(file)?;
+        pass.write_file_range(target, FileOffset::ZERO, &[b'A'; 68])?;
+        pass.write_file_range(target, FileOffset::ZERO, &[b'R'; 96])?;
+        pass.write_file_range(target, FileOffset::ZERO, &[b'T'; 96])?;
+        pass.write_file_range(target, FileOffset::ZERO, b"head")
+    })?;
+    fixture.remount()?;
+    let mut inline = [0; 96];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut inline))?,
+        ReadBytes::from_usize(96)
+    );
+    assert_eq!(inline.get(..4), Some(b"head".as_slice()));
+    assert_eq!(inline.get(4..), Some([b'T'; 92].as_slice()));
+    assert_eq!(
+        fixture.read(|pass| Ok(pass.load_file(file)?.allocation_size().bytes()))?,
+        0
+    );
+    // Fits the raw prefix plus inode-body space, but not the actual inline xattr layout.
+    let external = [b'F'; 140];
+    fixture.mutate(|pass| {
+        let target = pass.file(file)?;
+        pass.write_file_range(target, FileOffset::ZERO, &external)
+    })?;
+    fixture.remount()?;
+    let mut actual = [0; 140];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+        ReadBytes::from_usize(140)
+    );
+    assert_eq!(actual, external);
+    assert_eq!(
+        fixture.read(|pass| Ok(pass.load_file(file)?.allocation_size().bytes()))?,
+        4096
+    );
+    assert_eq!(
+        fixture
+            .read(|pass| pass.read_xattr(node, &attr))?
+            .ok_or(Error::InvalidXattr)?
+            .bytes(),
+        b"kept"
+    );
+    Ok(())
+}
+
+#[test]
 fn inline_directories_enumerate_move_grow_and_delete() -> Result<()> {
     let mut fixture = inline_fixture()?;
     let owner = Ext4Owner::new(Ext4Uid::from_u32(1000), Ext4Gid::from_u32(1000));
