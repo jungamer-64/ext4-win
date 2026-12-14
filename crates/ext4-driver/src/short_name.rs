@@ -389,8 +389,96 @@ pub(crate) fn visible_alias(
 pub(crate) struct PreparedAlias {
     /// Parent allocation incarnation, not merely its reusable inode number.
     generation: u32,
+    /// Automatic generation may omit the alias when the xattr cannot fit.
+    storage: AliasStorage,
     /// Alias proved unused in the committed namespace.
     alias: ShortName,
+}
+
+/// Explicit changes must be durable on successful completion.
+#[derive(Clone, Copy, Debug)]
+enum AliasStorage {
+    /// Generated aliases never prevent creation of the long name.
+    Optional,
+    /// The alias is itself the requested mutation.
+    Required,
+}
+
+impl AliasStorage {
+    /// # Errors
+    /// Explicit assignments cannot report success when either layout bound is exhausted.
+    fn exhausted(self) -> DriverResult<()> {
+        match self {
+            Self::Optional => Ok(()),
+            Self::Required => Err(ext4_core::Error::NoSpace.into()),
+        }
+    }
+}
+
+/// Tests the DOS component against sibling long names and aliases regardless of case mode.
+/// # Errors
+/// Returns directory traversal, conversion or alias metadata failures.
+fn available(
+    read: &mut impl CommittedReadPass,
+    parent: DirectoryNodeId,
+    name: &Ext4Name,
+    alias: ShortName,
+) -> DriverResult<bool> {
+    let windows = alias.windows_name()?;
+    let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
+    while let Some(entry) = read.next_directory_entry(&mut reader)? {
+        if entry.entry().name() == name {
+            continue;
+        }
+        if let Ok(long) = WindowsName::from_ext4(entry.entry().name())
+            && NameCase::Insensitive.lookup(&windows).matches(&long)
+        {
+            return Ok(false);
+        }
+        if let ext4_core::DirectoryEntryTarget::Node(node) = entry.entry().target()
+            && read_alias(read, parent, entry.entry().name(), node)? == Some(alias)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Assigns exactly the requested alias to the opened live link.
+/// # Errors
+/// Rejects stale links, encrypted parents, collisions and insufficient xattr capacity.
+pub(crate) fn assign(
+    mutation: &mut DriverMutationPass<'_, '_, '_>,
+    parent: DirectoryNodeId,
+    name: &Ext4Name,
+    node: NodeId,
+    alias: Option<ShortName>,
+) -> DriverResult<()> {
+    if !matches!(mutation.lookup_child(parent, name)?, ext4_core::ChildLookup::Found(child) if *child.node() == node)
+    {
+        return Err(DriverError::ObjectNameNotFound);
+    }
+    let metadata = mutation.load_node_metadata(NodeId::Directory(parent))?;
+    if metadata.is_encrypted() {
+        return Err(DriverError::NotSupported);
+    }
+    let Some(alias) = alias else {
+        return forget(mutation, parent, name, node);
+    };
+    if !available(mutation, parent, name, alias)? {
+        return Err(DriverError::ObjectNameCollision);
+    }
+    store(
+        mutation,
+        parent,
+        name,
+        node,
+        Some(PreparedAlias {
+            generation: metadata.generation().as_u32(),
+            storage: AliasStorage::Required,
+            alias,
+        }),
+    )
 }
 
 /// Selects a collision-free alias before staging the namespace mutation.
@@ -420,29 +508,10 @@ pub(crate) fn prepare(
         } else {
             candidate(name, sequence)?
         };
-        let windows = alias.windows_name()?;
-        let mut occupied = false;
-        let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
-        while let Some(entry) = read.next_directory_entry(&mut reader)? {
-            if entry.entry().name() == name {
-                continue;
-            }
-            if let Ok(long) = WindowsName::from_ext4(entry.entry().name())
-                && NameCase::Insensitive.lookup(&windows).matches(&long)
-            {
-                occupied = true;
-                break;
-            }
-            if let ext4_core::DirectoryEntryTarget::Node(node) = entry.entry().target()
-                && read_alias(read, parent, entry.entry().name(), node)? == Some(alias)
-            {
-                occupied = true;
-                break;
-            }
-        }
-        if !occupied {
+        if available(read, parent, name, alias)? {
             return Ok(Some(PreparedAlias {
                 generation: metadata.generation().as_u32(),
+                storage: AliasStorage::Optional,
                 alias,
             }));
         }
@@ -486,7 +555,7 @@ pub(crate) fn store(
         .checked_add(record_length)
         .is_none_or(|length| length > LINKSET_BYTES)
     {
-        return Ok(());
+        return prepared.storage.exhausted();
     }
     bytes.try_extend_from_copy_slice(&NodeId::Directory(parent).inode().as_u32().to_le_bytes())?;
     bytes.try_extend_from_copy_slice(&prepared.generation.to_le_bytes())?;
@@ -501,6 +570,8 @@ pub(crate) fn store(
     if mutation.xattr_fits(node, xattr_name()?, XattrValue::new(bytes.as_slice())?)? {
         let selected = mutation.node(node)?;
         mutation.set_xattr(selected, key, XattrValue::new(bytes.as_slice())?)?;
+    } else {
+        return prepared.storage.exhausted();
     }
     Ok(())
 }

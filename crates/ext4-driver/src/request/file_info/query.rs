@@ -228,8 +228,7 @@ pub(super) fn query_file_information(
                     .ok_or(DriverError::ObjectNameNotFound)?
                     .windows_name()?;
                 return request.with_active(|active| {
-                    pack_name_information(active.buffered_output(length)?, alias.utf16())?
-                        .completion()
+                    pack_alternate_name(active.buffered_output(length)?, alias.utf16())
                 });
             }
             let name = volume_relative_name(read, node, &location)?;
@@ -1212,6 +1211,38 @@ fn pack_name_information(output: &mut [u8], units: &[u16]) -> DriverResult<FileI
     )?;
     write_utf16(output, FILE_NAME_INFORMATION_NAME_OFFSET, copied_units)?;
     Ok(completion)
+}
+
+/// FileAlternateNameInformation counts bytes actually returned, including an odd final byte.
+/// # Errors
+/// Returns a fixed-header or length failure before exposing the prefix.
+fn pack_alternate_name(output: &mut [u8], units: &[u16]) -> DriverResult<IrpCompletion> {
+    if output.len() < FILE_NAME_INFORMATION_MIN_SIZE {
+        return Err(DriverError::InfoLengthMismatch);
+    }
+    let length = utf16_byte_len(units)?;
+    let tail = output
+        .get_mut(FILE_NAME_INFORMATION_NAME_OFFSET..)
+        .ok_or(DriverError::InfoLengthMismatch)?;
+    let copied = length.min(tail.len());
+    for (byte, value) in tail
+        .iter_mut()
+        .zip(units.iter().flat_map(|unit| unit.to_le_bytes()))
+    {
+        *byte = value;
+    }
+    LittleEndianOutput::new(output).write_u32(
+        WireOffset::new(FILE_NAME_INFORMATION_NAME_LENGTH_OFFSET),
+        u32::try_from(copied).map_err(|_| DriverError::InvalidBufferSize)?,
+    )?;
+    let total = FILE_NAME_INFORMATION_NAME_OFFSET
+        .checked_add(copied)
+        .ok_or(DriverError::InvalidBufferSize)?;
+    if copied == length {
+        IrpCompletion::from_usize(total)
+    } else {
+        IrpCompletion::buffer_overflow(total)
+    }
 }
 
 /// Initialized variable-information output and its terminal query status.

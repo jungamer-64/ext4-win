@@ -289,3 +289,18 @@ fn case_sensitive_set_input_is_length_bounded_and_flag_checked() {
         );
     }
 }
+
+#[test]
+fn explicit_alias_validates_length_syntax_and_deletion() {
+    use super::decode_short_name;
+    assert_eq!(decode_short_name(&[0; 4]), Ok(None));
+    assert!(decode_short_name(&[1, 0, 0, 0, 65]).is_err());
+    assert!(decode_short_name(&[2, 0, 0, 0, 65]).is_err());
+    assert!(decode_short_name(&[2, 0, 0, 0, b'*', 0]).is_err());
+    assert_eq!(
+        decode_short_name(&[2, 0, 0, 0, b'a', 0]),
+        crate::short_name::ShortName::from_utf16(&[65]).map(Some)
+    );
+    assert!(crate::metadata::KnownFolder::decode(7).is_ok());
+    assert!(crate::metadata::KnownFolder::decode(8).is_err());
+}

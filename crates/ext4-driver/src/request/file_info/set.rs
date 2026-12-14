@@ -132,6 +132,17 @@ enum OrdinarySetFilePlan {
         /// Caller-independent hard-link domain values.
         mutation: HardLinkMutation,
     },
+    /// Exact link and validated replacement selected by the DELETE-capable open.
+    ShortName {
+        /// Parent of the opened link.
+        parent: DirectoryNodeId,
+        /// Actual ext4 component.
+        name: Ext4Name,
+        /// Expected live target.
+        node: NodeId,
+        /// Absence removes this projection.
+        alias: Option<crate::short_name::ShortName>,
+    },
     /// Set the classification on this directory only.
     KnownFolder {
         /// Directory selected by the writable attributes handle.
@@ -413,6 +424,24 @@ fn decode_set_file_plan(request: &mut PendingIrpLease<'_>) -> DriverResult<SetFi
             SetFileOperation::Position => {
                 set_position_information(active, stack, &mut opened_file)?;
                 OrdinarySetFilePlan::Complete
+            }
+            SetFileOperation::ShortName => {
+                opened_file.require_delete_access()?;
+                require_live_source_link(&opened_file)?;
+                let location = opened_file.location();
+                let OpenedLocation::DirectoryEntry { parent, name } = &*location else {
+                    return Err(DriverError::InvalidParameter);
+                };
+                OrdinarySetFilePlan::ShortName {
+                    parent: *parent,
+                    name: name.try_to_owned_name()?,
+                    node: opened_file.node(),
+                    alias: decode_file_information_input(
+                        active,
+                        stack.length(),
+                        decode_short_name,
+                    )?,
+                }
             }
             SetFileOperation::KnownFolder => {
                 if opened_file.file_attributes_write_access() != FileAttributesWriteAccess::Granted
@@ -714,6 +743,15 @@ fn apply_set_file_plan(
 ) -> DriverResult<SetFileResolution> {
     let resolution = match plan {
         OrdinarySetFilePlan::Complete => SetFileResolution::Complete(IrpCompletion::EMPTY),
+        OrdinarySetFilePlan::ShortName {
+            parent,
+            name,
+            node,
+            alias,
+        } => {
+            crate::short_name::assign(mutation, parent, &name, node, alias)?;
+            SetFileResolution::Mutation(SetFilePublication::None)
+        }
         OrdinarySetFilePlan::KnownFolder { directory, folder } => {
             folder.store(mutation, directory)?;
             SetFileResolution::Mutation(SetFilePublication::None)
@@ -2700,6 +2738,34 @@ fn decode_extended_disposition_record(bytes: &[u8]) -> DriverResult<u32> {
 /// Returns an error when the declared input is shorter than the fixed record.
 fn read_case_sensitive_input(active: &ActiveIrp<'_>, length: IrpBufferLength) -> DriverResult<u32> {
     decode_file_information_input(active, length, decode_case_sensitive_record)
+}
+
+/// Decodes an explicitly sized 8.3 component. A zero byte count deletes the alias.
+/// # Errors
+/// Rejects incomplete UTF-16, invalid DOS syntax and names outside the supported OEM subset.
+fn decode_short_name(bytes: &[u8]) -> DriverResult<Option<crate::short_name::ShortName>> {
+    let count =
+        decode_fixed_file_information(bytes, 4, |input| input.read_u32(WireOffset::new(0)))?;
+    if count == 0 {
+        return Ok(None);
+    }
+    if count > 24 || count % 2 != 0 {
+        return Err(DriverError::InvalidName);
+    }
+    let size = usize::try_from(count).map_err(|_| DriverError::InvalidName)?;
+    let encoded = bytes
+        .get(4..)
+        .and_then(|tail| tail.get(..size))
+        .ok_or(DriverError::InfoLengthMismatch)?;
+    let mut units = [0_u16; 12];
+    for (unit, pair) in units.iter_mut().zip(encoded.as_chunks::<2>().0) {
+        let value =
+            u8::try_from(u16::from_le_bytes(*pair)).map_err(|_| DriverError::InvalidName)?;
+        *unit = u16::from(value.to_ascii_uppercase());
+    }
+    crate::short_name::ShortName::from_utf16(units.get(..size / 2).ok_or(DriverError::InvalidName)?)
+        .map(Some)
+        .map_err(|_| DriverError::InvalidName)
 }
 
 /// Decodes a complete `FILE_CASE_SENSITIVE_INFORMATION` record.

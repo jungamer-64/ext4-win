@@ -339,3 +339,13 @@ fn stat_basic_uses_the_shared_file_stream_and_volume_metadata() {
     })();
     assert_eq!(result, Ok(()));
 }
+
+#[test]
+fn alternate_name_reports_exact_odd_prefix() {
+    let mut output = [0xcc; 9];
+    assert_eq!(
+        super::pack_alternate_name(&mut output, &[65, 66, 67, 68]),
+        crate::irp::IrpCompletion::buffer_overflow(9)
+    );
+    assert_eq!(output, [5, 0, 0, 0, 65, 0, 66, 0, 67]);
+}

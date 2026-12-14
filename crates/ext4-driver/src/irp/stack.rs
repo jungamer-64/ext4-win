@@ -204,6 +204,8 @@ pub(crate) enum SetFileOperation<'owner> {
     CaseSensitive,
     /// Set a directory's inheritable shell classification.
     KnownFolder,
+    /// Replace the DOS component of one selected link.
+    ShortName,
 }
 
 /// Decoded query-directory stack parameters.

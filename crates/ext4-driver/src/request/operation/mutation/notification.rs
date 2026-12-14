@@ -56,6 +56,34 @@ pub(super) fn prepare(
     let after = WindowsNodeMetadata::from_ext4(after_inode, &after_xattrs)?;
     let mut filter = metadata_filter(before, after);
     if before_xattrs != after_xattrs {
+        if let PreparedMutationRequest::SetInformation(mapping) = request {
+            let selected = owned.request().with_active(|active| {
+                let stack = active.current_stack()?;
+                match stack.set_file()?.operation() {
+                    crate::irp::SetFileOperation::ShortName => {
+                        let opened = crate::state::OpenedObject::decode(stack.file_object()?)?;
+                        opened.location().try_to_owned_location().map(Some)
+                    }
+                    crate::irp::SetFileOperation::KnownFolder => {
+                        filter |= wdk_sys::FILE_NOTIFY_CHANGE_ATTRIBUTES;
+                        Ok(None)
+                    }
+                    _ => Ok(None),
+                }
+            })?;
+            if let Some(crate::state::OpenedLocation::DirectoryEntry { parent, name }) = selected {
+                changes
+                    .try_push_owned(DirectoryChange::modified(
+                        mutation,
+                        &mapping.get().map,
+                        parent,
+                        &name,
+                        wdk_sys::FILE_NOTIFY_CHANGE_ATTRIBUTES,
+                    )?)
+                    .map_err(|error| error.into_parts().0)?;
+                return Ok(changes);
+            }
+        }
         if matches!(request, PreparedMutationRequest::SetEa) {
             filter |= wdk_sys::FILE_NOTIFY_CHANGE_EA;
         }
