@@ -1,7 +1,5 @@
 //! Reparse-point FSCTL packing and xattr-backed mutation.
 
-use alloc::vec::Vec;
-
 use crate::irp::{IrpCompletion, PendingIrpLease};
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::memory::DriverVec;
@@ -76,7 +74,7 @@ impl NodeSymlinkReparsePoint {
                 SymlinkReparseData::from_windows_reparse_point(&reparse_point)
             }
             Self::NativeSymlink(symlink) => {
-                let target = read_core_symlink(read, symlink)?;
+                let target = read.read_symlink(symlink)?;
                 SymlinkReparseData::from_native_ext4_target(target.as_slice())
             }
         }
@@ -417,18 +415,6 @@ fn delete_node_reparse_point(
         return Err(DriverError::NotAReparsePoint);
     }
     Ok(())
-}
-
-/// Reads a symlink inode through ext4-core.
-/// # Errors
-///
-/// Returns an error when `symlink_id` cannot be loaded or its target bytes cannot be read.
-fn read_core_symlink(
-    read: &mut impl CommittedReadPass,
-    symlink_id: SymlinkNodeId,
-) -> DriverResult<Vec<u8>> {
-    let symlink = read.load_symlink(symlink_id)?;
-    Ok(read.read_symlink(symlink.id())?)
 }
 
 impl SymlinkReparseData {
