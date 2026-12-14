@@ -533,25 +533,28 @@ fn reject_reparse_point(
     Ok(())
 }
 
-/// Collects Windows EA entries selected by a query request.
+/// Collects Windows EA entries in request order. Persisted canonical names are unique.
 /// # Errors
 ///
-/// Returns an error when persisted EAs or the caller's requested EA-name list cannot be parsed.
+/// Returns an allocation failure or an invariant failure if a matched entry cannot be removed.
 fn collect_named_query_entries(
-    entries: DriverVec<WindowsEaRecord>,
+    mut entries: DriverVec<WindowsEaRecord>,
     names: DriverVec<WindowsEaName>,
 ) -> DriverResult<DriverVec<WindowsEaRecord>> {
     let mut selected = DriverVec::new();
-    for requested in names.iter() {
+    for requested in names {
         if selected
             .iter()
-            .any(|entry: &WindowsEaRecord| entry.name == *requested)
+            .any(|entry: &WindowsEaRecord| entry.name == requested)
         {
             continue;
         }
-        let entry = match entries.iter().find(|entry| entry.name == *requested) {
-            Some(entry) => entry.try_clone()?,
-            None => WindowsEaRecord::new(requested.try_clone()?, WindowsEaValue::new(&[])?),
+        // Only requested order is observable; the remaining stored entries can be reordered.
+        let entry = match entries.iter().position(|entry| entry.name == requested) {
+            Some(index) => entries
+                .swap_remove(index)
+                .ok_or(DriverError::InternalInvariantViolation)?,
+            None => WindowsEaRecord::new(requested, WindowsEaValue::new(&[])?),
         };
         selected
             .try_push_owned(entry)
@@ -1413,35 +1416,45 @@ mod contracts {
     #[test]
     fn named_query_matches_windows_case_missing_and_duplicate_results() {
         let result = (|| -> DriverResult<()> {
-            let mut entries = DriverVec::new();
-            entries
-                .try_push_owned(WindowsEaRecord::from_wire(0, b"alpha", b"one")?)
-                .map_err(|error| error.into_parts().0)?;
+            let records = [
+                WindowsEaRecord::from_wire(0x80, b"alpha", b"one")?,
+                WindowsEaRecord::from_wire(0, b"bravo", b"two")?,
+                WindowsEaRecord::from_wire(0, b"charlie", b"three")?,
+            ];
+            let stored_bytes = encode_eas(&records)?;
+            let mut xattrs = ext4_core::XattrSet::empty();
+            xattrs.insert(
+                ea_storage_name()?,
+                XattrValue::new(stored_bytes.as_slice())?,
+            )?;
+            let entries = stored_eas(&xattrs)?;
             let mut names = DriverVec::new();
             for name in [
-                b"ALPHA".as_slice(),
+                b"BRAVO".as_slice(),
                 b"missing".as_slice(),
-                b"alpha".as_slice(),
+                b"AlPhA".as_slice(),
+                b"bravo".as_slice(),
+                b"CHARLIE".as_slice(),
+                b"MISSING".as_slice(),
             ] {
                 names
                     .try_push_owned(WindowsEaName::new(name)?)
                     .map_err(|error| error.into_parts().0)?;
             }
-            let result = collect_named_query_entries(entries, names)?;
-            assert_eq!(result.len(), 2);
-            let first = result
-                .as_slice()
-                .first()
-                .ok_or(DriverError::InternalInvariantViolation)?;
-            let last = result
-                .as_slice()
-                .last()
-                .ok_or(DriverError::InternalInvariantViolation)?;
-            assert_eq!(first.name.as_bytes(), b"ALPHA");
-            assert_eq!(first.value.as_bytes(), b"one");
-            assert_eq!(last.name.as_bytes(), b"MISSING");
-            assert!(last.value.is_empty());
-            assert!(!last.required);
+            let selected = collect_named_query_entries(entries, names)?;
+            let expected = [
+                WindowsEaRecord::from_wire(0, b"BRAVO", b"two")?,
+                WindowsEaRecord::from_wire(0, b"MISSING", b"")?,
+                WindowsEaRecord::from_wire(0x80, b"ALPHA", b"one")?,
+                WindowsEaRecord::from_wire(0, b"CHARLIE", b"three")?,
+            ];
+            assert_eq!(selected.as_slice(), expected.as_slice());
+            let packed = encode_eas(selected.as_slice())?;
+            let decoded = FullEaList {
+                bytes: packed.as_slice(),
+            }
+            .decode()?;
+            assert_eq!(decoded.as_slice(), expected.as_slice());
             Ok(())
         })();
         assert_eq!(result, Ok(()));
