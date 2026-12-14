@@ -725,18 +725,18 @@ impl EpochReadView<'_, '_> {
                     checksum,
                     DirectoryEntryEncoding::for_inode(inode),
                 )?;
-                if let Some(entry) = root
-                    .dot_entries()
-                    .iter()
+                let hash = root.hash_profile();
+                let depth = root.indirect_levels();
+                let (index, dots) = root.into_index_and_dots();
+                if let Some(entry) = dots
+                    .into_iter()
                     .find(|entry| query.exact() == Some(entry.name()))
                 {
-                    return Ok(Some(entry.try_clone()?));
+                    return Ok(Some(entry));
                 }
                 drop(root_block);
-                let hash = root.hash_profile();
                 let major = query.major(hash, names)?;
-                let depth = root.indirect_levels();
-                let mut path = HtreePath::new(root.into_index(), depth, major, ())?;
+                let mut path = HtreePath::new(index, depth, major, ())?;
                 self.complete_htree_descent(inode, &mut tree, &mut path)?;
                 loop {
                     let leaf = self.read_directory_logical_block(inode, &mut tree, path.leaf()?)?;

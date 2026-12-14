@@ -81,12 +81,22 @@ fn linear_directory_converts_to_one_or_two_htree_leaves_without_losing_bindings(
             (b".".as_slice(), node),
             (b"..".as_slice(), NodeId::Directory(root)),
         ] {
+            let query = Ext4Name::new(name)?;
+            assert!(matches!(
+                fixture.read(|pass| pass.lookup_child(directory, &query))?,
+                ChildLookup::Found(child) if *child.node() == target && child.name() == &query
+            ));
             let entry = fixture
                 .read(|pass| pass.next_directory_entry(&mut reader))?
                 .ok_or(Error::InvalidDirectoryEntry)?;
             assert_eq!(entry.entry().name().bytes(), name);
             assert_eq!(entry.entry().target(), DirectoryEntryTarget::Node(target));
         }
+        let dot_prefixed_miss = Ext4Name::new(b"...missing")?;
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(directory, &dot_prefixed_miss))?,
+            ChildLookup::NotFound
+        ));
         let mut seen = alloc::collections::BTreeSet::new();
         while let Some(entry) = fixture.read(|pass| pass.next_directory_entry(&mut reader))? {
             assert!(seen.insert(entry.entry().name().bytes().to_vec()));
