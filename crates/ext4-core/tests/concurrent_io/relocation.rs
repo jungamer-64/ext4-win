@@ -36,6 +36,124 @@ fn destination_run(fixture: &mut Fixture, count: u64) -> Result<ClusterAddress> 
 }
 
 #[test]
+fn ordered_relocation_writes_one_full_destination_image_before_flush() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    let mut expected = [0_u8; 4096];
+    for (byte, value) in expected.iter_mut().zip((0..=u8::MAX).cycle()) {
+        *byte = value;
+    }
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.write_file_range(file, FileOffset::ZERO, &expected)
+    })?;
+    let target = destination(&mut fixture)?;
+    let geometry = fixture.epoch.geometry();
+    let offset = geometry
+        .allocation_start()?
+        .get()
+        .checked_add(
+            target
+                .get()
+                .checked_mul(u64::from(geometry.cluster_size().bytes()))
+                .ok_or(Error::ArithmeticOverflow)?,
+        )
+        .ok_or(Error::ArithmeticOverflow)?;
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let (resolved, ()) = fixture.disk.resolve(
+        &fixture.profile,
+        &fixture.epoch,
+        &fixture.coordinator,
+        ticket,
+        &mut PlainCrypto,
+        |pass| {
+            let file = pass.file(file)?;
+            pass.move_file_clusters(file, FileOffset::ZERO, target, ClusterCount::new(1)?)
+        },
+    )?;
+    assert_eq!(
+        resolved.completion_durability(),
+        MutationCompletionDurability::HomeCheckpoint
+    );
+    let prepared = resolved
+        .reserve(
+            fixture.coordinator.grant_intent(ticket),
+            &fixture.coordinator,
+        )?
+        .prepare_commit(
+            fixture
+                .coordinator
+                .acquire_commit(ticket)?
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache,
+        )?;
+
+    let StorageRequestSequenceStep::Submit { request, suspended } = prepared.start().advance()
+    else {
+        return Err(Error::DeviceIo);
+    };
+    let StorageRequest::Write {
+        target: StorageTarget::Filesystem,
+        offset: written_offset,
+        buffer,
+    } = &request
+    else {
+        return Err(Error::DeviceIo);
+    };
+    assert_eq!(written_offset.get(), offset);
+    assert_eq!(buffer.as_slice(), expected);
+    let writes = suspended.complete(fixture.disk.complete(request)?)?;
+    let StorageRequestSequenceStep::Finished(ordered) = writes.advance() else {
+        return Err(Error::DeviceIo);
+    };
+    let (flush, pending) = ordered.submit();
+    assert!(matches!(
+        flush,
+        StorageRequest::Flush {
+            target: StorageTarget::Filesystem
+        }
+    ));
+    let next = pending.complete(fixture.disk.complete(flush)?)?;
+    let payload = fixture.disk.sequence(next)?;
+    let commit = fixture.disk.transfer(payload.submit())?;
+    let durability = fixture.disk.transfer(commit.submit())?;
+    let (flush, pending) = durability.submit();
+    let durable = pending.complete(fixture.disk.complete(flush)?)?;
+    let (epoch, checkpoint) = durable
+        .publish(
+            fixture
+                .coordinator
+                .acquire_visibility(ticket)
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+        )
+        .map_err(|(error, _)| error)?
+        .into_parts();
+    fixture.cache.publish(&epoch);
+    fixture.epoch = epoch;
+    drop(checkpoint);
+    fixture.remount()?;
+
+    let mut actual = [0; 4096];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+        ReadBytes::from_usize(expected.len())
+    );
+    assert_eq!(actual, expected);
+    let start = usize::try_from(offset).map_err(|_| Error::ArithmeticOverflow)?;
+    let end = start
+        .checked_add(expected.len())
+        .ok_or(Error::ArithmeticOverflow)?;
+    assert_eq!(
+        fixture.disk.filesystem.get(start..end),
+        Some(expected.as_slice())
+    );
+    Ok(())
+}
+
+#[test]
 fn relocation_requires_home_checkpoint_for_physical_destination_readers() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;

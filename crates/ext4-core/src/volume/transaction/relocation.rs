@@ -98,6 +98,8 @@ impl MutationResolvePass<'_, '_, '_> {
                             .checked_add(relative)
                             .ok_or(Error::ArithmeticOverflow)?,
                     );
+                    let initializer = (blocks_per_cluster == 1 && claimed != Some(target))
+                        .then_some(pass.mutation.file_writes.len());
                     let first = if claimed == Some(target) {
                         pass.mutation.record_cluster_reference_delta(target, 1)?;
                         superblock.first_block_of_cluster(target)?
@@ -114,12 +116,11 @@ impl MutationResolvePass<'_, '_, '_> {
                     let previous = physical_at(extent, logical)?;
                     if extent.initialization() == ExtentInitialization::Initialized {
                         let bytes = pass.mutation.file_block_bytes(previous)?;
-                        pass.mutation.stage_file_write(
+                        pass.mutation.stage_relocated_file_block(
                             inode.data_persistence(),
-                            RangeWrite {
-                                offset: superblock.block_size().offset_of(physical)?,
-                                bytes,
-                            },
+                            physical,
+                            initializer,
+                            bytes,
                         )?;
                     }
                     pass.mutation.release_cluster_reference(previous)?;

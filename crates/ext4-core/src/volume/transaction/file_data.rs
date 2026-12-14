@@ -64,12 +64,49 @@ impl MetadataMutation<'_, '_> {
         range: core::ops::Range<usize>,
         bytes: &[u8],
     ) -> Result<bool> {
+        let Some(initializer) = self.fresh_ordered_initializer(append_index, physical)? else {
+            return Ok(false);
+        };
+        memory::copy_exact(initializer.get_mut(range).ok_or(Error::DeviceRange)?, bytes)?;
+        Ok(true)
+    }
+
+    /// Stages a relocated block, replacing only its exact fresh Ordered initializer.
+    /// # Errors
+    /// Returns an offset, range, backing read or allocation failure.
+    pub(super) fn stage_relocated_file_block(
+        &mut self,
+        persistence: FileDataPersistence,
+        physical: BlockAddress,
+        initializer: Option<usize>,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        let offset = self.volume.superblock.block_size().offset_of(physical)?;
+        if persistence == FileDataPersistence::Ordered
+            && let Some(initializer) = initializer
+            && let Some(image) = self.fresh_ordered_initializer(initializer, physical)?
+            && image.len() == bytes.len()
+        {
+            *image = bytes;
+            return Ok(());
+        }
+        self.stage_file_write(persistence, RangeWrite { offset, bytes })
+    }
+
+    /// Finds the full block image appended at the caller's fresh allocation boundary.
+    /// # Errors
+    /// Returns a block-coordinate or byte-width conversion failure.
+    fn fresh_ordered_initializer(
+        &mut self,
+        append_index: usize,
+        physical: BlockAddress,
+    ) -> Result<Option<&mut Vec<u8>>> {
         let block_size = self.volume.superblock.block_size();
         let offset = block_size.offset_of(physical)?;
         let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
         let Some((earlier, [initializer])) = self.file_writes.split_at_mut_checked(append_index)
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if initializer.persistence != FileDataPersistence::Ordered
             || initializer.block != physical
@@ -77,17 +114,9 @@ impl MetadataMutation<'_, '_> {
             || initializer.write.bytes.len() != width
             || earlier.iter().any(|write| write.block == physical)
         {
-            return Ok(false);
+            return Ok(None);
         }
-        memory::copy_exact(
-            initializer
-                .write
-                .bytes
-                .get_mut(range)
-                .ok_or(Error::DeviceRange)?,
-            bytes,
-        )?;
-        Ok(true)
+        Ok(Some(&mut initializer.write.bytes))
     }
 }
 
