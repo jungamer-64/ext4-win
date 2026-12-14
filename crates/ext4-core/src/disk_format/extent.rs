@@ -666,6 +666,20 @@ impl MutableExtentTree {
             *slot = initialized;
             return Ok(physical);
         }
+        // A final singleton has no successor, and growing the initialized run on its
+        // left cannot enable a merge further left. Bound storage by the new length.
+        if prefix == 0
+            && suffix == 0
+            && self.extents.len().checked_sub(1) == Some(index)
+            && self.extents.capacity() <= index.saturating_mul(2).max(4)
+            && already_normalized(&self.extents)
+            && let [.., previous, _] = self.extents.as_mut_slice()
+            && let Ok(Some(extended)) = merge_adjacent_extents(*previous, initialized)
+        {
+            *previous = extended;
+            self.extents.truncate(index);
+            return Ok(physical);
+        }
         let unwritten_suffix = || -> Result<Extent> {
             let next = LogicalBlock::try_from(
                 logical
@@ -2263,6 +2277,7 @@ mod tests {
         assert_eq!(tree.map_logical(logical(7)), BlockMapping::Uninitialized);
         assert_eq!(tree.allocated_block(logical(7))?, Some(block(103)));
         assert_eq!(tree.initialize_block(logical(7))?, block(103));
+        assert_eq!(tree.extents().as_ptr(), storage);
         assert_eq!(
             tree.extents(),
             [
@@ -2270,6 +2285,39 @@ mod tests {
                 Extent::initialized(logical(4), ExtentLength::new(4)?, block(100))
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn final_singleton_merge_bounds_storage_by_the_remaining_runs() -> crate::Result<()> {
+        let logical = LogicalBlock::from_u32;
+        let block = BlockAddress::new;
+        let one = ExtentLength::new(1)?;
+        let isolated = Extent::initialized(logical(0), one, block(20));
+        let left = Extent::initialized(logical(4), ExtentLength::new(32_767)?, block(100));
+        let last = Extent::uninitialized(logical(32_771), one, block(32_867));
+        for spare in [0, 3] {
+            let mut tree = MutableExtentTree::from_extents(alloc::vec![isolated, left, last])?;
+            tree.extents
+                .try_reserve_exact(spare)
+                .map_err(|_| Error::OutOfMemory)?;
+            let storage = tree.extents().as_ptr();
+            let capacity = tree.extents.capacity();
+            assert_eq!(tree.initialize_block(logical(32_771))?, block(32_867));
+            assert_eq!(
+                tree.extents(),
+                [
+                    isolated,
+                    Extent::initialized(logical(4), ExtentLength::new(32_768)?, block(100))
+                ]
+            );
+            if spare == 0 {
+                assert_eq!(tree.extents().as_ptr(), storage);
+                assert_eq!(tree.extents.capacity(), capacity);
+            } else {
+                assert!(tree.extents.capacity() < capacity);
+            }
+        }
         Ok(())
     }
 
