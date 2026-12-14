@@ -621,15 +621,12 @@ pub struct HardLinkEntry {
 }
 
 impl HardLinkEntry {
-    /// Copies one validated namespace entry into the hard-link result domain.
-    /// # Errors
-    ///
-    /// Returns an error when the exact ext4 name cannot be copied.
-    pub(super) fn try_new(parent: DirectoryNodeId, name: &Ext4Name) -> Result<Self> {
-        Ok(Self {
+    /// Transfers the visible name from a validated directory entry into the hard-link result.
+    pub(super) fn from_directory_entry(parent: DirectoryNodeId, entry: DirectoryEntry) -> Self {
+        Self {
             parent,
-            name: name.try_to_owned_name()?,
-        })
+            name: entry.name,
+        }
     }
 
     /// Parent directory containing this link.

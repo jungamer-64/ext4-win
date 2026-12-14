@@ -1083,7 +1083,7 @@ impl EpochReadView<'_, '_> {
                         pending.try_push(child)?;
                     }
                     DirectoryEntryTarget::Node(node) if node == target_node => {
-                        links.try_push(HardLinkEntry::try_new(directory_id, entry.name())?)?;
+                        links.try_push(HardLinkEntry::from_directory_entry(directory_id, entry))?;
                     }
                     DirectoryEntryTarget::Node(_) | DirectoryEntryTarget::Special(_) => {}
                 }

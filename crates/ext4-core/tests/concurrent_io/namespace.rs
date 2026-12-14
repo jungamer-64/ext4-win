@@ -108,6 +108,23 @@ fn linear_directory_converts_to_one_or_two_htree_leaves_without_losing_bindings(
                 .chain(core::iter::once(&added))
                 .all(|name| seen.contains(name.bytes()))
         );
+
+        let alias = Ext4Name::new(b"indexed-target-alias")?;
+        let target = HardLinkNodeId::File(added_file);
+        fixture.mutate(|pass| {
+            let root = pass.directory(root)?;
+            let source = pass.hard_link_source(target)?;
+            pass.create_hard_link(source, root, &alias, NamespaceDestination::Vacant)
+        })?;
+        fixture.remount()?;
+        let links = fixture.read(|pass| pass.read_hard_links(target))?;
+        assert!(
+            links
+                .entries()
+                .iter()
+                .map(|link| (link.parent(), link.name()))
+                .eq([(root, &alias), (directory, &added)])
+        );
     }
     Ok(())
 }
