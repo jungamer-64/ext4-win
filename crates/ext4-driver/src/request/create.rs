@@ -299,6 +299,7 @@ impl<'a> PreparedCreateRequest<'a> {
                     mounted_volume,
                     parameters.name_interpretation(),
                     parameters.disposition(),
+                    parameters.target_selection(),
                 )?,
                 CreateEa::decode(active, parameters.ea_length())?,
             ))

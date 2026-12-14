@@ -94,6 +94,7 @@ impl CreateTarget {
         mounted_volume: NonNull<VolumeControlBlock>,
         interpretation: CreateNameInterpretation,
         disposition: CreateDisposition,
+        target_selection: CreateTargetSelection,
     ) -> DriverResult<Self> {
         match interpretation {
             CreateNameInterpretation::Path => {
@@ -102,7 +103,8 @@ impl CreateTarget {
                     validate_volume_open_create(disposition)?;
                     return Ok(Self::Volume);
                 }
-                let anchor = CreatePathAnchor::decode(file_object, mounted_volume, name.rooting())?;
+                let anchor =
+                    CreatePathAnchor::decode(file_object, mounted_volume, &name, target_selection)?;
                 Ok(Self::Namespace(NamespaceTarget(NamespaceName::Path {
                     name,
                     anchor,
@@ -326,6 +328,24 @@ impl CreatePathName {
         matches!(self.rooting, CreateNameRooting::Relative) && self.components.is_empty()
     }
 
+    /// Captures the related directory's own location only when lookup can return it.
+    /// # Errors
+    /// Returns an allocation failure when copying a selected directory entry.
+    fn capture_related_location(
+        &self,
+        selection: CreateTargetSelection,
+        location: &OpenedLocation,
+    ) -> DriverResult<Option<OpenedLocation>> {
+        // Each successful intermediate descent supplies its own child location.
+        match (selection, self.components()) {
+            (CreateTargetSelection::NamedObject, [])
+            | (CreateTargetSelection::ParentDirectory, [_]) => {
+                Ok(Some(location.try_to_owned_location()?))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Splits the syntactic root prefix from the component payload.
     fn split_rooting(mut units: &[u16]) -> (CreateNameRooting, &[u16]) {
         if !units.starts_with(&[UTF16_BACKSLASH]) {
@@ -368,8 +388,8 @@ enum CreatePathAnchor {
     OpenedDirectory {
         /// Related directory inode.
         id: DirectoryNodeId,
-        /// Related directory location identity.
-        location: OpenedLocation,
+        /// The related link is needed only if the anchor itself can be selected.
+        location: Option<OpenedLocation>,
     },
 }
 
@@ -382,12 +402,13 @@ impl CreatePathAnchor {
     fn decode(
         file_object: &UninitializedFileObject<'_>,
         vcb: NonNull<VolumeControlBlock>,
-        rooting: CreateNameRooting,
+        name: &CreatePathName,
+        selection: CreateTargetSelection,
     ) -> DriverResult<Self> {
         let Some(related_file) = file_object.related_file_object() else {
             return Ok(Self::VolumeRoot);
         };
-        if rooting == CreateNameRooting::Absolute {
+        if name.rooting() == CreateNameRooting::Absolute {
             return Err(DriverError::InvalidParameter);
         }
         let opened = OpenedObject::decode(related_file)?;
@@ -397,6 +418,8 @@ impl CreatePathAnchor {
             opened.node(),
             opened.node_mode(),
             &opened.location(),
+            name,
+            selection,
         )
     }
 
@@ -411,6 +434,8 @@ impl CreatePathAnchor {
         node: NodeId,
         node_mode: OpenedNodeMode,
         location: &OpenedLocation,
+        name: &CreatePathName,
+        selection: CreateTargetSelection,
     ) -> DriverResult<Self> {
         if related_volume != target_volume {
             return Err(DriverError::InvalidDeviceRequest);
@@ -423,14 +448,14 @@ impl CreatePathAnchor {
         };
         Ok(Self::OpenedDirectory {
             id,
-            location: location.try_to_owned_location()?,
+            location: name.capture_related_location(selection, location)?,
         })
     }
 
-    /// Consumes the anchor into its directory identity and stable namespace location.
-    fn into_directory_location(self) -> (DirectoryNodeId, OpenedLocation) {
+    /// Consumes the anchor into its directory identity and any retained namespace location.
+    fn into_directory_location(self) -> (DirectoryNodeId, Option<OpenedLocation>) {
         match self {
-            Self::VolumeRoot => (DirectoryNodeId::ROOT, OpenedLocation::Root),
+            Self::VolumeRoot => (DirectoryNodeId::ROOT, Some(OpenedLocation::Root)),
             Self::OpenedDirectory { id, location } => (id, location),
         }
     }
@@ -540,7 +565,7 @@ fn resolve_path<R: CommittedReadPass>(
                 return Ok(CreateTargetLookup::ParentDirectory(
                     ResolvedParentDirectory {
                         directory: parent_id,
-                        location: parent_location,
+                        location: parent_location.ok_or(DriverError::InternalInvariantViolation)?,
                         leaf: TargetDirectoryLeaf::Missing,
                     },
                 ));
@@ -558,7 +583,7 @@ fn resolve_path<R: CommittedReadPass>(
                 return Ok(CreateTargetLookup::ParentDirectory(
                     ResolvedParentDirectory {
                         directory: parent_id,
-                        location: parent_location,
+                        location: parent_location.ok_or(DriverError::InternalInvariantViolation)?,
                         leaf: TargetDirectoryLeaf::Existing,
                     },
                 ));
@@ -580,7 +605,7 @@ fn resolve_path<R: CommittedReadPass>(
             return Ok(CreateTargetLookup::ParentDirectory(
                 ResolvedParentDirectory {
                     directory: parent_id,
-                    location: parent_location,
+                    location: parent_location.ok_or(DriverError::InternalInvariantViolation)?,
                     leaf: TargetDirectoryLeaf::Existing,
                 },
             ));
@@ -613,14 +638,14 @@ fn resolve_path<R: CommittedReadPass>(
         let NodeId::Directory(directory_id) = child_node else {
             return Err(DriverError::ObjectPathNotFound);
         };
-        parent_location = child_location;
+        parent_location = Some(child_location);
         parent_id = directory_id;
     }
 
     Ok(CreateTargetLookup::Existing(ResolvedNode {
         node: NodeId::Directory(parent_id),
         node_mode: OpenedNodeMode::Direct,
-        location: parent_location,
+        location: parent_location.ok_or(DriverError::InternalInvariantViolation)?,
     }))
 }
 
@@ -1172,7 +1197,7 @@ mod tests {
     }
 
     #[test]
-    fn create_path_anchor_accepts_opened_relative_directory() {
+    fn create_path_anchor_accepts_opened_relative_directory() -> DriverResult<()> {
         let vcb = NonNull::<VolumeControlBlock>::dangling();
         let anchor = CreatePathAnchor::from_related_opened_directory(
             vcb,
@@ -1180,14 +1205,43 @@ mod tests {
             NodeId::Directory(DirectoryNodeId::ROOT),
             OpenedNodeMode::Direct,
             &OpenedLocation::Root,
+            &CreatePathName::decode(&[])?,
+            CreateTargetSelection::NamedObject,
         );
         assert_eq!(
             anchor,
             Ok(CreatePathAnchor::OpenedDirectory {
                 id: DirectoryNodeId::ROOT,
-                location: OpenedLocation::Root,
+                location: Some(OpenedLocation::Root),
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn related_link_capture_follows_the_selected_path_component() -> DriverResult<()> {
+        use CreateTargetSelection::{NamedObject, ParentDirectory};
+
+        let link = OpenedLocation::DirectoryEntry {
+            parent: DirectoryNodeId::ROOT,
+            name: Ext4Name::new(b"Related")?,
+        };
+        let a = u16::from(b'a');
+        let b = u16::from(b'b');
+        for (units, named, parent) in [
+            (&[][..], true, false),
+            (&[a][..], false, true),
+            (&[a, UTF16_BACKSLASH][..], false, true),
+            (&[a, UTF16_BACKSLASH, b][..], false, false),
+            (&[a, UTF16_BACKSLASH, b, UTF16_BACKSLASH][..], false, false),
+        ] {
+            let path = CreatePathName::decode(units)?;
+            for (selection, retain) in [(NamedObject, named), (ParentDirectory, parent)] {
+                let captured = path.capture_related_location(selection, &link)?;
+                assert_eq!(captured.as_ref(), retain.then_some(&link));
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1226,7 +1280,13 @@ mod tests {
             received.with_active(|active| {
                 let file_object =
                     UninitializedFileObject::decode(active.current_stack()?.file_object()?)?;
-                CreatePathAnchor::decode(&file_object, vcb, CreateNameRooting::Absolute)
+                let name = CreatePathName::decode(&[UTF16_BACKSLASH])?;
+                CreatePathAnchor::decode(
+                    &file_object,
+                    vcb,
+                    &name,
+                    CreateTargetSelection::NamedObject,
+                )
             })
         });
 
