@@ -486,7 +486,7 @@ impl WindowsSymlinkReparsePoint {
                 .ok_or(DriverError::InvalidWindowsMetadata)?,
             target,
         )?;
-        Ok(XattrValue::new(&bytes)?)
+        Ok(XattrValue::from_owned(bytes)?)
     }
 
     /// Parses the private `user.ext4win.reparse.symlink` xattr value.
