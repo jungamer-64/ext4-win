@@ -618,6 +618,46 @@ mod tests {
     }
 
     #[test]
+    fn mapping_reuses_the_decoded_branch_and_only_reads_each_selected_leaf_once() -> Result<()> {
+        let mut root = [0; 60];
+        write_header(&mut root, 1, 4, 2)?;
+        put_le_u32(&mut root, disk_offset(16), 1)?;
+        let mut cursor = ExtentMappingCursor::new(
+            &InodeExtentRoot::from_bytes(root),
+            BlockSize::from_superblock_log(0)?,
+            ExtentTreeContext::none(),
+        )?;
+        let mut branch = memory::repeated_vec(0, 1024)?;
+        write_header(&mut branch, 2, 84, 1)?;
+        put_le_u32(&mut branch, disk_offset(16), 2)?;
+        put_le_u32(&mut branch, disk_offset(24), 8)?;
+        put_le_u32(&mut branch, disk_offset(28), 3)?;
+        let mut images = Vec::new();
+        images.try_push(branch)?;
+        for (logical, physical) in [(0, 100), (8, 200)] {
+            let mut leaf = memory::repeated_vec(0, 1024)?;
+            write_header(&mut leaf, 1, 84, 0)?;
+            put_le_u32(&mut leaf, disk_offset(12), logical)?;
+            put_le_u16(&mut leaf, disk_offset(16), 4)?;
+            put_le_u32(&mut leaf, disk_offset(20), physical)?;
+            images.try_push(leaf)?;
+        }
+        let mut reader = NodeImages {
+            images,
+            reads: Vec::new(),
+        };
+        for (logical, physical) in [(1, 101), (2, 102), (8, 200), (11, 203)] {
+            assert_eq!(
+                cursor.map(LogicalBlock::from_u32(logical), &mut reader)?,
+                BlockMapping::Physical(BlockAddress::new(physical))
+            );
+        }
+        assert_eq!(cursor.allocation_end(&mut reader)?, 12);
+        assert_eq!(reader.reads, [1, 2, 3]);
+        Ok(())
+    }
+
+    #[test]
     fn prune_right_edge_retains_left_subtree_and_collapses_empty_ancestors() {
         let result = (|| -> Result<()> {
             let mut root = [0; 60];
@@ -711,25 +751,30 @@ enum MappingEntries {
     Leaf(Vec<Extent>),
 }
 impl MappingNode {
-    /// Establishes interval validity before discarding the raw image.
+    /// Validates a borrowed image and retains only its decoded mapping entries.
     /// # Errors
     /// Returns malformed-node, parent-range, or allocation failures.
-    fn decode(node: PathNode, depth: Option<u16>) -> Result<Self> {
+    fn decode(
+        bytes: &[u8],
+        block: Option<BlockAddress>,
+        route: NodeRoute,
+        expected_depth: Option<u16>,
+    ) -> Result<Self> {
         let mut leaves = Vec::new();
-        let depth = parse_node(&node.bytes, depth, node.route, |extent| {
+        let depth = parse_node(bytes, expected_depth, route, |extent| {
             leaves.try_push(extent)
         })?;
         let mut branches = Vec::new();
         if depth != 0 {
-            for index in 0..header_entries(&node.bytes)? {
-                let key = le_u32(&node.bytes, disk_offset(entry_offset(index)?))?;
-                branches.try_push((key, node.child(index)?))?;
+            for index in 0..header_entries(bytes)? {
+                let key = le_u32(bytes, disk_offset(entry_offset(index)?))?;
+                branches.try_push((key, index_child(bytes, index)?))?;
             }
         }
         Ok(Self {
-            block: node.block,
+            block,
             depth,
-            upper: node.route.end(),
+            upper: route.end(),
             entries: if depth == 0 {
                 MappingEntries::Leaf(leaves)
             } else {
@@ -759,15 +804,7 @@ impl ExtentMappingCursor {
         block_size: BlockSize,
         context: ExtentTreeContext,
     ) -> Result<Self> {
-        let root = MappingNode::decode(
-            PathNode {
-                block: None,
-                bytes: memory::copied_slice(root.bytes())?,
-                route: NodeRoute::ROOT,
-                next: 0,
-            },
-            None,
-        )?;
+        let root = MappingNode::decode(root.bytes(), None, NodeRoute::ROOT, None)?;
         let mut path = Vec::new();
         path.try_push(root)?;
         Ok(Self {
@@ -917,14 +954,12 @@ impl ExtentMappingCursor {
                 reader.read_extent_bytes(self.block_size.offset_of(block)?, &mut bytes)?;
                 verify_external_extent_block_checksum(self.context, &bytes)?;
                 let child = MappingNode::decode(
-                    PathNode {
-                        block: Some(block),
-                        bytes,
-                        route: NodeRoute::indexed(lower, upper),
-                        next: 0,
-                    },
+                    &bytes,
+                    Some(block),
+                    NodeRoute::indexed(lower, upper),
                     Some(depth),
                 )?;
+                drop(bytes);
                 self.path.try_push(child)?;
             }
             level = child_level;
