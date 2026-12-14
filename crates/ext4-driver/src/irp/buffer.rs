@@ -505,6 +505,7 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         };
         let operation = match set.FileInformationClass {
             wdk_sys::_FILE_INFORMATION_CLASS::FileBasicInformation => SetFileOperation::Basic,
+            76 => SetFileOperation::KnownFolder,
             wdk_sys::_FILE_INFORMATION_CLASS::FileCaseSensitiveInformation => {
                 SetFileOperation::CaseSensitive
             }

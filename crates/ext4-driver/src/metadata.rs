@@ -669,6 +669,86 @@ impl WindowsCaseSensitiveDirectory {
     }
 }
 
+/// A missing private DWORD projects to zero. Zero is never persisted.
+fn private_word(xattrs: &XattrSet, key: &XattrName) -> DriverResult<u32> {
+    let Some(value) = xattrs.get(key) else {
+        return Ok(0);
+    };
+    let bytes = value
+        .bytes()
+        .try_into()
+        .map_err(|_| DriverError::InvalidWindowsMetadata)?;
+    let raw = u32::from_le_bytes(bytes);
+    if raw == 0 {
+        return Err(DriverError::InvalidWindowsMetadata);
+    }
+    Ok(raw)
+}
+
+/// Avoids issuing a remove for an absent marker and preserves the original change time on no-op.
+fn set_private_word(
+    mutation: &mut DriverMutationPass<'_, '_, '_>,
+    node: NodeId,
+    key: XattrName,
+    value: u32,
+) -> DriverResult<()> {
+    if private_word(&mutation.staged_xattrs(node)?, &key)? == value {
+        return Ok(());
+    }
+    let selected = mutation.node(node)?;
+    if value == 0 {
+        mutation.remove_xattr(selected, &key)?;
+    } else {
+        mutation.set_xattr(selected, key, XattrValue::new(&value.to_le_bytes())?)?;
+    }
+    Ok(())
+}
+
+/// Checked Windows folder classification. Zero removes the inheritance source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct KnownFolder(u32);
+
+impl KnownFolder {
+    /// Rejects reserved values before staging metadata.
+    pub(crate) fn decode(value: u32) -> DriverResult<Self> {
+        if value > 7 {
+            return Err(DriverError::InvalidParameter);
+        }
+        Ok(Self(value))
+    }
+
+    /// Native FILE_KNOWN_FOLDER_TYPE value.
+    pub(crate) const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Directory-local classification, copied only at creation.
+    fn key() -> DriverResult<XattrName> {
+        Ok(XattrName::new(
+            XattrNamespace::User,
+            b"ext4win.known_folder",
+        )?)
+    }
+
+    /// Non-directories never participate in directory inheritance.
+    pub(crate) fn load(read: &mut impl CommittedReadPass, node: NodeId) -> DriverResult<Self> {
+        if !matches!(node, NodeId::Directory(_)) {
+            return Ok(Self(0));
+        }
+        let value = private_word(&read.read_xattrs(node)?, &Self::key()?)?;
+        Self::decode(value).map_err(|_| DriverError::InvalidWindowsMetadata)
+    }
+
+    /// Stores the classification alongside the directory's other creation or metadata edits.
+    pub(crate) fn store(
+        self,
+        mutation: &mut DriverMutationPass<'_, '_, '_>,
+        directory: DirectoryNodeId,
+    ) -> DriverResult<()> {
+        set_private_word(mutation, NodeId::Directory(directory), Self::key()?, self.0)
+    }
+}
+
 /// Decodes one fixed-width little-endian field from a reparse xattr payload.
 /// # Errors
 ///

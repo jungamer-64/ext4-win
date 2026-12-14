@@ -512,6 +512,8 @@ pub(crate) enum QueryVolumeInformationClass {
     Device,
     /// Windows `FileFsAttributeInformation`.
     Attribute,
+    /// Number of data copies maintained by the filesystem.
+    DataCopy,
     /// Windows `FileFsFullSizeInformation`.
     FullSize,
     /// Windows `FileFsFullSizeInformationEx`.
@@ -533,6 +535,7 @@ impl QueryVolumeInformationClass {
             FILE_FS_SIZE_INFORMATION_CLASS => Ok(Self::Size),
             FILE_FS_DEVICE_INFORMATION_CLASS => Ok(Self::Device),
             FILE_FS_ATTRIBUTE_INFORMATION_CLASS => Ok(Self::Attribute),
+            12 => Ok(Self::DataCopy),
             FILE_FS_FULL_SIZE_INFORMATION_CLASS => Ok(Self::FullSize),
             wdk_sys::_FSINFOCLASS::FileFsFullSizeInformationEx => Ok(Self::FullSizeEx),
             FILE_FS_SECTOR_SIZE_INFORMATION_CLASS => Ok(Self::SectorSize),
@@ -615,6 +618,8 @@ pub(crate) enum QueryFileInformationClass {
     Id,
     /// Windows `FileStatBasicInformation`.
     StatBasic,
+    /// Directory classification inherited on child creation.
+    KnownFolder,
     /// Windows `FileCaseSensitiveInformation`, for directory handles.
     CaseSensitive,
 }
@@ -645,6 +650,7 @@ impl QueryFileInformationClass {
             }
             wdk_sys::_FILE_INFORMATION_CLASS::FileAttributeTagInformation => Ok(Self::AttributeTag),
             wdk_sys::_FILE_INFORMATION_CLASS::FileIdInformation => Ok(Self::Id),
+            76 => Ok(Self::KnownFolder),
             wdk_sys::_FILE_INFORMATION_CLASS::FileStatBasicInformation => Ok(Self::StatBasic),
             wdk_sys::_FILE_INFORMATION_CLASS::FileCaseSensitiveInformation => {
                 Ok(Self::CaseSensitive)

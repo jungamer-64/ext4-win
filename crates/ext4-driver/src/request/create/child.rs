@@ -190,6 +190,12 @@ impl<'a> AuthorizedChildCreation<'a> {
             },
         )?;
         crate::short_name::store(mutation, parent, name, node, alias)?;
+        if let NodeId::Directory(directory) = node {
+            let folder = crate::metadata::KnownFolder::load(mutation, NodeId::Directory(parent))?;
+            if folder.raw() != 0 {
+                folder.store(mutation, directory)?;
+            }
+        }
         if matches!(node, NodeId::Directory(_))
             && parent_comparison == crate::metadata::DirectoryNameComparison::CaseSensitive
         {

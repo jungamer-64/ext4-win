@@ -229,6 +229,10 @@ fn prepare_query(
             let identity = operations.volume_identity();
             let geometry = operations.volume_geometry();
             match stack.information_class() {
+                QueryVolumeInformationClass::DataCopy => {
+                    fixed_record_writer(output, 4)?.write_u32(WireOffset::new(0), 1)?;
+                    IrpCompletion::from_usize(4)
+                }
                 QueryVolumeInformationClass::Volume => pack_volume_information(
                     VolumeSerialNumber::from_uuid(identity.uuid()),
                     identity.label(),

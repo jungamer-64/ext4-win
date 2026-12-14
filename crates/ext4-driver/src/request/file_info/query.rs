@@ -162,6 +162,7 @@ pub(super) fn query_file_information(
             }
             QueryFileInformationClass::Basic
             | QueryFileInformationClass::Stream
+            | QueryFileInformationClass::KnownFolder
             | QueryFileInformationClass::Ea
             | QueryFileInformationClass::Standard
             | QueryFileInformationClass::StandardLink
@@ -267,6 +268,14 @@ pub(super) fn query_file_information(
             return packed.completion();
         }
     };
+    if information_class == QueryFileInformationClass::KnownFolder {
+        let folder = crate::metadata::KnownFolder::load(read, node)?;
+        return request.with_active(|active| {
+            fixed_record_writer(active.buffered_output(length)?, 4)?
+                .write_u32(WireOffset::new(0), folder.raw())?;
+            IrpCompletion::from_usize(4)
+        });
+    }
     if information_class == QueryFileInformationClass::Ea {
         let size = crate::request::ea::information_size(read, node)?;
         return request.with_active(|active| {
@@ -306,6 +315,7 @@ pub(super) fn query_file_information(
             ),
             QueryFileInformationClass::Position
             | QueryFileInformationClass::All
+            | QueryFileInformationClass::KnownFolder
             | QueryFileInformationClass::Ea
             | QueryFileInformationClass::Name
             | QueryFileInformationClass::NormalizedName

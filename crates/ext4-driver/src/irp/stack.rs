@@ -202,6 +202,8 @@ pub(crate) enum SetFileOperation<'owner> {
     RenameEx(NamespaceParent<'owner>),
     /// Directory case-sensitivity marker change.
     CaseSensitive,
+    /// Set a directory's inheritable shell classification.
+    KnownFolder,
 }
 
 /// Decoded query-directory stack parameters.

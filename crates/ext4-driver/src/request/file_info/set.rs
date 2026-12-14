@@ -132,6 +132,13 @@ enum OrdinarySetFilePlan {
         /// Caller-independent hard-link domain values.
         mutation: HardLinkMutation,
     },
+    /// Set the classification on this directory only.
+    KnownFolder {
+        /// Directory selected by the writable attributes handle.
+        directory: DirectoryNodeId,
+        /// Validated classification.
+        folder: crate::metadata::KnownFolder,
+    },
     /// Mark or unmark one empty directory as case-sensitive for Windows lookups.
     CaseSensitivity {
         /// Directory selected by the handle.
@@ -406,6 +413,24 @@ fn decode_set_file_plan(request: &mut PendingIrpLease<'_>) -> DriverResult<SetFi
             SetFileOperation::Position => {
                 set_position_information(active, stack, &mut opened_file)?;
                 OrdinarySetFilePlan::Complete
+            }
+            SetFileOperation::KnownFolder => {
+                if opened_file.file_attributes_write_access() != FileAttributesWriteAccess::Granted
+                {
+                    return Err(DriverError::AccessDenied);
+                }
+                let NodeId::Directory(directory) = opened_file.node() else {
+                    return Err(DriverError::InvalidParameter);
+                };
+                let folder = decode_file_information_input(active, stack.length(), |bytes| {
+                    decode_fixed_file_information(bytes, 4, |input| {
+                        input.read_u32(WireOffset::new(0))
+                    })
+                })?;
+                OrdinarySetFilePlan::KnownFolder {
+                    directory,
+                    folder: crate::metadata::KnownFolder::decode(folder)?,
+                }
             }
             SetFileOperation::CaseSensitive => {
                 if opened_file.file_attributes_write_access() != FileAttributesWriteAccess::Granted
@@ -689,6 +714,10 @@ fn apply_set_file_plan(
 ) -> DriverResult<SetFileResolution> {
     let resolution = match plan {
         OrdinarySetFilePlan::Complete => SetFileResolution::Complete(IrpCompletion::EMPTY),
+        OrdinarySetFilePlan::KnownFolder { directory, folder } => {
+            folder.store(mutation, directory)?;
+            SetFileResolution::Mutation(SetFilePublication::None)
+        }
         OrdinarySetFilePlan::CaseSensitivity { directory, marker } => {
             set_directory_case_sensitivity(mutation, directory, marker)?
         }
