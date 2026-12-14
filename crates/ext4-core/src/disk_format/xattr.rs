@@ -1327,9 +1327,8 @@ impl BoundXattrs<'_> {
             return Err(Error::NoSpace);
         }
 
-        let mut value_offsets = memory::repeated_vec(0_usize, entries.len())?;
         let mut value_cursor = storage.len();
-        for (index, entry) in entries.iter().enumerate().rev() {
+        for entry in entries.iter().rev() {
             let Some(value) = entry.value.local() else {
                 continue;
             };
@@ -1352,16 +1351,12 @@ impl BoundXattrs<'_> {
                     .ok_or(Error::NoSpace)?,
                 value,
             )?;
-            *value_offsets
-                .get_mut(index)
-                .ok_or(Error::ArithmeticOverflow)? = value_start
-                .checked_sub(value_base)
-                .ok_or(Error::ArithmeticOverflow)?;
             value_cursor = value_start;
         }
 
         let mut cursor = entry_offset;
-        for (index, entry) in entries.iter().enumerate() {
+        let mut previous_local_len = 0;
+        for entry in entries {
             let name_len = entry.key.local.len();
             if name_len > usize::from(u8::MAX) {
                 return Err(Error::InvalidXattr);
@@ -1371,11 +1366,25 @@ impl BoundXattrs<'_> {
             *storage
                 .get_mut(cursor.checked_add(1).ok_or(Error::ArithmeticOverflow)?)
                 .ok_or(Error::NoSpace)? = entry.key.index;
+            let offset_field = disk_offset(cursor).checked_add_bytes(2)?;
+            let value_offset =
+                if let Some(value) = entry.value.local().filter(|value| !value.is_empty()) {
+                    // The reverse pass found the lowest local start. Each following start is one
+                    // aligned previous value away; do not advance past the final, possibly unaligned tail.
+                    value_cursor = value_cursor
+                        .checked_add(align_up(previous_local_len)?)
+                        .ok_or(Error::ArithmeticOverflow)?;
+                    previous_local_len = value.len();
+                    value_cursor
+                        .checked_sub(value_base)
+                        .ok_or(Error::ArithmeticOverflow)?
+                } else {
+                    0
+                };
             put_le_u16(
                 storage,
-                disk_offset(cursor).checked_add_bytes(2)?,
-                u16::try_from(*value_offsets.get(index).ok_or(Error::ArithmeticOverflow)?)
-                    .map_err(|_| Error::NoSpace)?,
+                offset_field,
+                u16::try_from(value_offset).map_err(|_| Error::NoSpace)?,
             )?;
             put_le_u32(
                 storage,
@@ -1691,6 +1700,130 @@ mod tests {
         );
         assert_eq!(set.get_by_components(XattrNamespace::User, b"TAG"), None);
         assert_eq!(set.get_by_components(XattrNamespace::System, b"tag"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_xattr_wire_offsets_match_fixed_inline_and_external_images() -> crate::Result<()> {
+        use super::{
+            AttributeValueLocation, AttributeValueStorage, XattrStoragePlan, XattrValuePlacement,
+        };
+        use crate::{Error, InodeId};
+
+        let set = InodeXattrSet::from_parts(
+            XattrSet::from_entries(vec![
+                (
+                    XattrName::new(XattrNamespace::User, b"a")?,
+                    XattrValue::new(b"abcde")?,
+                ),
+                (
+                    XattrName::new(XattrNamespace::User, b"b")?,
+                    XattrValue::new(b"")?,
+                ),
+                (
+                    XattrName::new(XattrNamespace::User, b"c")?,
+                    XattrValue::new(&[0xcc; 8192])?,
+                ),
+                (
+                    XattrName::new(XattrNamespace::User, b"d")?,
+                    XattrValue::new(b"XYZ")?,
+                ),
+                (
+                    XattrName::new(XattrNamespace::User, b"e")?,
+                    XattrValue::new(b"!")?,
+                ),
+            ])?,
+            None,
+        );
+        for (placement, capacity, offsets) in [
+            (XattrValuePlacement::InInode, 128, [108_u16, 0, 0, 116, 120]),
+            (XattrValuePlacement::InInode, 129, [112, 0, 0, 120, 124]),
+            (
+                XattrValuePlacement::ExternalBlock,
+                4096,
+                [4080, 0, 0, 4088, 4092],
+            ),
+        ] {
+            let bound = XattrStoragePlan::prepare(
+                &set,
+                capacity,
+                placement,
+                AttributeValueStorage::Inodes,
+            )?
+            .bind(|value| {
+                assert_eq!(value, &[0xcc; 8192]);
+                Ok(AttributeValueLocation {
+                    inode: InodeId::try_from(42)?,
+                    size: 8192,
+                    checksum: 0x1122_3344,
+                })
+            })?;
+            let (entry_offset, base, hashes) = match placement {
+                XattrValuePlacement::InInode => (4_usize, 4_usize, [0, 0, 0x1141_3344, 0, 0]),
+                XattrValuePlacement::ExternalBlock => (
+                    32,
+                    0,
+                    [0x6261_6467, 0x62, 0x1141_3344, 0x003e_5958, 0x0065_0021],
+                ),
+            };
+            let mut expected = memory::repeated_vec(0_u8, capacity)?;
+            put_le_u32(&mut expected, disk_offset(0), EXT4_XATTR_MAGIC)?;
+            if placement == XattrValuePlacement::ExternalBlock {
+                put_le_u32(&mut expected, disk_offset(4), 1)?;
+                put_le_u32(&mut expected, disk_offset(8), 1)?;
+            }
+            let actual = match placement {
+                XattrValuePlacement::InInode => bound.inline_bytes()?,
+                XattrValuePlacement::ExternalBlock => {
+                    let mut image = memory::copied_slice(&expected)?;
+                    bound.write_into(&mut image, entry_offset, base)?;
+                    image
+                }
+            };
+            let mut cursor = entry_offset;
+            let contents = [b"abcde".as_slice(), b"", b"", b"XYZ", b"!"];
+            for (((name, inode, size), (offset, hash)), value) in [
+                (b'a', 0, 5),
+                (b'b', 0, 0),
+                (b'c', 42, 8192),
+                (b'd', 0, 3),
+                (b'e', 0, 1),
+            ]
+            .into_iter()
+            .zip(offsets.into_iter().zip(hashes))
+            .zip(contents)
+            {
+                let mut entry = [0_u8; 20];
+                *entry.first_mut().ok_or(Error::InvalidXattr)? = 1;
+                *entry.get_mut(1).ok_or(Error::InvalidXattr)? = 1;
+                put_le_u16(&mut entry, disk_offset(2), offset)?;
+                put_le_u32(&mut entry, disk_offset(4), inode)?;
+                put_le_u32(&mut entry, disk_offset(8), size)?;
+                put_le_u32(&mut entry, disk_offset(12), hash)?;
+                *entry.get_mut(16).ok_or(Error::InvalidXattr)? = name;
+                let end = cursor
+                    .checked_add(entry.len())
+                    .ok_or(Error::ArithmeticOverflow)?;
+                memory::copy_exact(
+                    expected.get_mut(cursor..end).ok_or(Error::InvalidXattr)?,
+                    &entry,
+                )?;
+                cursor = end;
+                if !value.is_empty() {
+                    let start = base
+                        .checked_add(usize::from(offset))
+                        .ok_or(Error::ArithmeticOverflow)?;
+                    let end = start
+                        .checked_add(value.len())
+                        .ok_or(Error::ArithmeticOverflow)?;
+                    memory::copy_exact(
+                        expected.get_mut(start..end).ok_or(Error::InvalidXattr)?,
+                        value,
+                    )?;
+                }
+            }
+            assert_eq!(actual, expected);
+        }
         Ok(())
     }
 
