@@ -626,6 +626,34 @@ impl MutableExtentTree {
             .checked_sub(prefix)
             .and_then(|value| value.checked_sub(1))
             .ok_or(Error::InvalidExtentTree)?;
+        let initialized = Extent::initialized(logical, ExtentLength::new(1)?, physical);
+        let unwritten_suffix = || -> Result<Extent> {
+            let next = LogicalBlock::try_from(
+                logical
+                    .as_u64()
+                    .checked_add(1)
+                    .ok_or(Error::ArithmeticOverflow)?,
+            )?;
+            Ok(Extent::uninitialized(
+                next,
+                ExtentLength::new(u16::try_from(suffix).map_err(|_| Error::ArithmeticOverflow)?)?,
+                extent.physical_at(next)?,
+            ))
+        };
+        // Only move the boundary between the last two runs. Shortening an earlier
+        // unwritten run could allow it to merge with its right neighbor.
+        if prefix == 0
+            && suffix != 0
+            && self.extents.last() == Some(&extent)
+            && already_normalized(&self.extents)
+            && let [.., previous, tail] = self.extents.as_mut_slice()
+            && let Ok(Some(extended)) = merge_adjacent_extents(*previous, initialized)
+            && let Ok(remaining) = unwritten_suffix()
+        {
+            *previous = extended;
+            *tail = remaining;
+            return Ok(physical);
+        }
         let mut replacement = memory::copied_slice(&self.extents)?;
         replacement.retain(|candidate| *candidate != extent);
         if prefix != 0 {
@@ -635,23 +663,9 @@ impl MutableExtentTree {
                 extent.physical_start,
             ))?;
         }
-        replacement.try_push(Extent::initialized(
-            logical,
-            ExtentLength::new(1)?,
-            physical,
-        ))?;
+        replacement.try_push(initialized)?;
         if suffix != 0 {
-            let next = LogicalBlock::try_from(
-                logical
-                    .as_u64()
-                    .checked_add(1)
-                    .ok_or(Error::ArithmeticOverflow)?,
-            )?;
-            replacement.try_push(Extent::uninitialized(
-                next,
-                ExtentLength::new(u16::try_from(suffix).map_err(|_| Error::ArithmeticOverflow)?)?,
-                extent.physical_at(next)?,
-            ))?;
+            replacement.try_push(unwritten_suffix()?)?;
         }
         self.replace_extents(replacement)?;
         Ok(physical)
@@ -2152,6 +2166,65 @@ mod tests {
             Err(Error::InvalidExtentTree)
         );
     }
+
+    #[test]
+    fn sequential_initialization_advances_a_sparse_tail_in_place() -> crate::Result<()> {
+        use super::BlockMapping;
+
+        let logical = LogicalBlock::from_u32;
+        let block = BlockAddress::new;
+        let one = ExtentLength::new(1)?;
+        let isolated = Extent::initialized(logical(0), one, block(20));
+        let mut tree = MutableExtentTree::from_extents(alloc::vec![
+            isolated,
+            Extent::initialized(logical(4), one, block(100)),
+            Extent::uninitialized(logical(5), ExtentLength::new(3)?, block(101)),
+        ])?;
+        let storage = tree.extents().as_ptr();
+        for (index, physical) in [(5, 101), (6, 102)] {
+            assert_eq!(tree.initialize_block(logical(index))?, block(physical));
+            assert_eq!(tree.extents().as_ptr(), storage);
+            assert_eq!(
+                tree.map_logical(logical(index)),
+                BlockMapping::Physical(block(physical))
+            );
+        }
+        assert_eq!(tree.map_logical(logical(3)), BlockMapping::Hole);
+        assert_eq!(tree.map_logical(logical(7)), BlockMapping::Uninitialized);
+        assert_eq!(tree.allocated_block(logical(7))?, Some(block(103)));
+        assert_eq!(tree.initialize_block(logical(7))?, block(103));
+        assert_eq!(
+            tree.extents(),
+            [
+                isolated,
+                Extent::initialized(logical(4), ExtentLength::new(4)?, block(100))
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shortening_a_nonfinal_unwritten_run_can_allow_a_right_merge() -> crate::Result<()> {
+        let logical = LogicalBlock::from_u32;
+        let block = BlockAddress::new;
+        let one = ExtentLength::new(1)?;
+        let max = ExtentLength::new(32_767)?;
+        let mut tree = MutableExtentTree::from_extents(alloc::vec![
+            Extent::initialized(logical(0), one, block(100)),
+            Extent::uninitialized(logical(1), max, block(101)),
+            Extent::uninitialized(logical(32_768), one, block(32_868)),
+        ])?;
+        assert_eq!(tree.initialize_block(logical(1))?, block(101));
+        assert_eq!(
+            tree.extents(),
+            [
+                Extent::initialized(logical(0), ExtentLength::new(2)?, block(100)),
+                Extent::uninitialized(logical(2), max, block(102)),
+            ]
+        );
+        Ok(())
+    }
+
     #[test]
     fn reserved_block_initialization_preserves_zero_read_neighbors() {
         let result = (|| -> crate::Result<()> {
