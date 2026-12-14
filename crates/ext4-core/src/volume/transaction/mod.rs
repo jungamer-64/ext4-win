@@ -1785,7 +1785,9 @@ impl MetadataMutation<'_, '_> {
     fn stage_live_inode(&mut self, id: InodeId) -> Result<()> {
         if self.inode_updates.find(id).is_none() {
             let record = self.volume.read_live_inode_record(id)?;
-            self.register_zero_on_deallocation(&record.parse()?)?;
+            if record.raw().flags()?.zero_on_deallocation() {
+                self.register_zero_on_deallocation(&record.parse()?)?;
+            }
             self.inode_updates.insert(record.into())?;
         }
         Ok(())
