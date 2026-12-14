@@ -511,6 +511,7 @@ impl MetadataMutation<'_, '_> {
         let external =
             xattr_storage::parse_external_xattr_block(&bytes, block, &self.volume.superblock)?
                 .resolve(|reference| self.read_attribute_value(reference))?;
+        drop(bytes);
         xattr_storage::merge_xattr_sets(inline, external)
     }
 
