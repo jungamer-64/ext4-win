@@ -489,11 +489,12 @@ impl AliasStorage {
 /// Tests the DOS component against sibling long names and aliases regardless of case mode.
 /// # Errors
 /// Returns directory traversal, conversion or alias metadata failures.
-fn available(
-    read: &mut impl CommittedReadPass,
+fn available<R: CommittedReadPass>(
+    read: &mut R,
     parent: DirectoryNodeId,
     name: &Ext4Name,
     alias: ShortName,
+    mut sibling_alias: impl FnMut(&mut R, &Ext4Name, NodeId) -> DriverResult<Option<ShortName>>,
 ) -> DriverResult<bool> {
     let windows = alias.windows_name()?;
     let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
@@ -507,7 +508,7 @@ fn available(
             return Ok(false);
         }
         if let ext4_core::DirectoryEntryTarget::Node(node) = entry.entry().target()
-            && read_alias(read, parent, entry.entry().name(), node)? == Some(alias)
+            && sibling_alias(read, entry.entry().name(), node)? == Some(alias)
         {
             return Ok(false);
         }
@@ -536,7 +537,9 @@ pub(crate) fn assign(
     let Some(alias) = alias else {
         return forget(mutation, parent, name, node);
     };
-    if !available(mutation, parent, name, alias)? {
+    if !available(mutation, parent, name, alias, |read, name, node| {
+        read_alias(read, parent, name, node)
+    })? {
         return Err(DriverError::ObjectNameCollision);
     }
     store(
@@ -570,6 +573,9 @@ pub(crate) fn prepare(
         Err(DriverError::InvalidName) => return Ok(None),
         Err(error) => return Err(error),
     }
+    let generation = metadata.generation().as_u32();
+    // Keep the key lazy: a conflicting long name can end a scan before the first alias read.
+    let mut key = None;
     for sequence in 0..=999_999 {
         let alias = if sequence == 0 {
             let Some(alias) = preferred else {
@@ -579,15 +585,37 @@ pub(crate) fn prepare(
         } else {
             candidate(name, sequence)?
         };
-        if available(read, parent, name, alias)? {
+        if available(read, parent, name, alias, |read, sibling, node| {
+            prepared_sibling_alias(&mut key, parent, generation, sibling, |key| {
+                Ok(read.read_xattr(node, key)?)
+            })
+        })? {
             return Ok(Some(PreparedAlias {
-                generation: metadata.generation().as_u32(),
+                generation,
                 storage: AliasStorage::Optional,
                 alias,
             }));
         }
     }
     Ok(None)
+}
+
+/// Reads one sibling alias using the already authenticated parent incarnation.
+/// # Errors
+/// Returns key allocation, xattr read or persisted alias errors.
+fn prepared_sibling_alias(
+    key: &mut Option<XattrName>,
+    parent: DirectoryNodeId,
+    generation: u32,
+    name: &Ext4Name,
+    read_value: impl FnOnce(&XattrName) -> DriverResult<Option<XattrValue>>,
+) -> DriverResult<Option<ShortName>> {
+    let key = match key {
+        Some(key) => key,
+        empty @ None => empty.insert(xattr_name()?),
+    };
+    let value = read_value(key)?;
+    alias_in_value(value.as_ref(), parent, generation, name)
 }
 
 /// Publishes the projection in the same journal mutation as its namespace link.
@@ -756,6 +784,52 @@ mod tests {
             assert_eq!(
                 xattrs.get(&xattr_name()?).map(XattrValue::bytes),
                 Some(bytes.as_slice())
+            );
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn prepared_sibling_alias_reuses_key_and_checks_each_link() {
+        let result = (|| -> DriverResult<()> {
+            let parent = DirectoryNodeId::ROOT;
+            let name = Ext4Name::new(b"long-one")?;
+            let different_spelling = Ext4Name::new(b"LONG-ONE")?;
+            let mut key = None;
+            let mut key_addresses = alloc::vec::Vec::new();
+            let mut read_value = |key: &XattrName| {
+                assert_eq!(key.namespace(), XattrNamespace::User);
+                assert_eq!(key.local(), SHORT_NAMES_LOCAL);
+                key_addresses.push(key.local().as_ptr());
+                Ok(Some(XattrValue::new(
+                    b"\x01\0\0\0\x02\0\0\0\x07\0\0\0\x08\0\x05long-oneONE~1",
+                )?))
+            };
+            assert_eq!(
+                prepared_sibling_alias(&mut key, parent, 7, &name, &mut read_value)?,
+                Some(ShortName::parse(b"ONE~1")?)
+            );
+            assert_eq!(
+                prepared_sibling_alias(&mut key, parent, 8, &name, &mut read_value)?,
+                None
+            );
+            assert_eq!(
+                prepared_sibling_alias(&mut key, parent, 7, &different_spelling, &mut read_value)?,
+                None
+            );
+            assert_eq!(key_addresses.len(), 3);
+            let saved_key = key
+                .as_ref()
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            assert!(
+                key_addresses
+                    .iter()
+                    .all(|address| *address == saved_key.local().as_ptr())
+            );
+            assert_eq!(
+                prepared_sibling_alias(&mut key, parent, 7, &name, |_| Ok(None))?,
+                None
             );
             Ok(())
         })();
