@@ -197,6 +197,29 @@ impl InodeAllocationClusterRange {
         }
         Ok(blocks)
     }
+
+    /// Sorts coverage by start and charges each merged cluster interval once.
+    /// # Errors
+    /// Returns an invalid cluster charge or an arithmetic overflow while sorting or summing.
+    fn charged_union_blocks(ranges: &mut [Self], superblock: Superblock) -> Result<u64> {
+        memory::heap_sort_by(ranges, |left, right| left.start.cmp(&right.start))?;
+        let Some((&first, remaining)) = ranges.split_first() else {
+            return Ok(0);
+        };
+        let mut pending = first;
+        let mut blocks = 0_u64;
+        for range in remaining.iter().copied() {
+            if !pending.merge_sorted(range) {
+                blocks = blocks
+                    .checked_add(pending.charged_blocks(superblock)?)
+                    .ok_or(Error::ArithmeticOverflow)?;
+                pending = range;
+            }
+        }
+        blocks
+            .checked_add(pending.charged_blocks(superblock)?)
+            .ok_or(Error::ArithmeticOverflow)
+    }
 }
 
 /// Regular file selected for mutation inside a write transaction.
@@ -1659,23 +1682,7 @@ impl MetadataMutation<'_, '_> {
                     .ok_or(Error::ArithmeticOverflow)?;
             }
         }
-        memory::heap_sort_by(&mut ranges, |left, right| left.start.cmp(&right.start))?;
-
-        let mut merged_ranges: Vec<InodeAllocationClusterRange> = Vec::new();
-        for range in ranges {
-            if let Some(previous) = merged_ranges.last_mut()
-                && previous.merge_sorted(range)
-            {
-                continue;
-            }
-            merged_ranges.try_push(range)?;
-        }
-        let mut blocks = 0_u64;
-        for range in merged_ranges {
-            blocks = blocks
-                .checked_add(range.charged_blocks(superblock)?)
-                .ok_or(Error::ArithmeticOverflow)?;
-        }
+        let blocks = InodeAllocationClusterRange::charged_union_blocks(&mut ranges, superblock)?;
         let bytes = blocks
             .checked_mul(u64::from(superblock.block_size().bytes()))
             .and_then(|bytes| bytes.checked_add(attribute_bytes))
@@ -1744,5 +1751,81 @@ impl MetadataMutation<'_, '_> {
     fn edit_live_inode(&mut self, id: InodeId) -> Result<(inodes::InodeEdit, LiveInodeRecord)> {
         self.stage_live_inode(id)?;
         self.inode_updates.edit_live(id)
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fixture errors propagate"
+)]
+mod allocation_range_tests {
+    use super::*;
+
+    /// # Errors
+    /// Returns an error if the fixture cannot be encoded or mounted geometry cannot be parsed.
+    fn bigalloc_geometry() -> Result<Superblock> {
+        let mut primary = [0_u8; 1024];
+        for (offset, value) in [
+            (0, 128),
+            (4, 4095),
+            (28, 2),
+            (32, 8192),
+            (36, 2048),
+            (40, 128),
+            (76, 1),
+            (84, 11),
+            (92, 4),
+            (96, 0x42),
+            (100, 0x200),
+            (224, 8),
+        ] {
+            put_le_u32(&mut primary, disk_offset(offset), value)?;
+        }
+        for (offset, value) in [(56, 0xef53), (58, 1), (88, 256)] {
+            put_le_u16(&mut primary, disk_offset(offset), value)?;
+        }
+        Superblock::parse_read_write(&primary)
+    }
+
+    /// # Errors
+    /// Returns an error if fixture setup or any allocation charge fails.
+    /// # Panics
+    /// Fails when overlapping coverage is charged twice or a physical gap or tail is mischarged.
+    #[test]
+    fn merged_allocation_charges_only_covered_clusters_and_the_partial_tail() -> Result<()> {
+        let superblock = bigalloc_geometry()?;
+        let range = |start, end| {
+            InodeAllocationClusterRange::from_inclusive_clusters(
+                ClusterAddress::new(start),
+                ClusterAddress::new(end),
+            )
+        };
+        let mut ranges = [
+            range(19, 19)?,
+            range(3, 6)?,
+            range(1022, 1023)?,
+            range(2, 4)?,
+            range(7, 9)?,
+            range(3, 3)?,
+            range(20, 22)?,
+        ];
+        // [2, 10) and [19, 23) contribute 48 blocks; the two tail clusters contribute 7.
+        assert_eq!(
+            InodeAllocationClusterRange::charged_union_blocks(&mut ranges, superblock)?,
+            55
+        );
+        assert_eq!(
+            InodeAllocationClusterRange::charged_union_blocks(&mut [], superblock)?,
+            0
+        );
+        assert_eq!(
+            InodeAllocationClusterRange::charged_union_blocks(
+                &mut [range(1023, 1023)?],
+                superblock,
+            )?,
+            3
+        );
+        Ok(())
     }
 }
