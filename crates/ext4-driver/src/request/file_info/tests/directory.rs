@@ -227,3 +227,71 @@ fn directory_staging_allocates_only_after_a_match() {
     })();
     assert_eq!(result, Ok(()));
 }
+
+#[test]
+fn directory_multiple_staging_grows_across_records_and_stops_at_capacity() {
+    use super::*;
+    let result = (|| -> DriverResult<()> {
+        let name = WindowsName::from_utf16(&[u16::from(b'f'), u16::from(b'o'), u16::from(b'o')])?;
+        let layout = DirectoryRecordLayout::new(DirectoryInformationClass::Names, &name)?;
+        assert_eq!((layout.unpadded_size, layout.padded_size), (18, 24));
+        // 410 records need 9834 bytes without the last six bytes of alignment padding.
+        for capacity in [64 * 1024, 9834] {
+            let mut packed = DriverVec::new();
+            let mut previous = None;
+            for (index, start) in (0_u32..410).zip((0..capacity).step_by(layout.padded_size)) {
+                let extent = layout
+                    .admit(start, capacity, previous.is_none())?
+                    .ok_or(DriverError::InternalInvariantViolation)?;
+                assert_eq!(extent, DirectoryRecordExtent::Complete);
+                let old_len = packed.len();
+                let backing = packed.as_slice().as_ptr();
+                pack_staged_directory_record(
+                    &mut packed,
+                    start,
+                    capacity,
+                    DirectoryEntryEmission::Multiple,
+                    extent,
+                    layout,
+                    |output, offset| pack_name_record(output, offset, index, &name),
+                )?;
+                // The first sparse result uses 4 KiB even for a 64 KiB caller. Records
+                // 170 and 341 straddle the old allocation rather than starting beyond it.
+                let expected = match index {
+                    0..=169 => 4096,
+                    170..=340 => 8192,
+                    _ => capacity.min(16384),
+                };
+                assert_eq!(packed.len(), expected);
+                if old_len == expected {
+                    assert_eq!(packed.as_slice().as_ptr(), backing);
+                }
+                if let Some(offset) = previous {
+                    LittleEndianOutput::new(packed.as_mut_slice()).write_u32(
+                        record_field_offset(offset, DIRECTORY_NEXT_ENTRY_OFFSET)?,
+                        24,
+                    )?;
+                }
+                previous = Some(start);
+            }
+            let bytes = packed
+                .as_slice()
+                .get(..9834)
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            let (records, last) = bytes.as_chunks::<24>();
+            assert_eq!(records.len(), 409);
+            for (index, record) in (0_u32..).zip(records) {
+                let mut expected = [0_u8; 24];
+                pack_name_record(&mut expected, 0, index, &name)?;
+                LittleEndianOutput::new(&mut expected).write_u32(wire_offset(0), 24)?;
+                assert_eq!(record, &expected);
+            }
+            let mut expected = [0_u8; 18];
+            pack_name_record(&mut expected, 0, 409, &name)?;
+            assert_eq!(last, expected);
+        }
+        assert_eq!(layout.admit(9840, 9834, false)?, None);
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}

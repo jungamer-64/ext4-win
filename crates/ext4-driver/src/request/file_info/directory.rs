@@ -643,7 +643,7 @@ pub(crate) struct DirectoryQuery {
     kind: DirectoryScanKind,
     /// Private progress; publishing it requires successful output copy.
     cursor: DirectoryCursor,
-    /// Output allocated only on the first emitted match and kept private through publication.
+    /// Output grown only for admitted matches and kept private through publication.
     packed: DriverVec<u8>,
     /// Aligned start of the next complete record.
     written: usize,
@@ -732,7 +732,7 @@ pub(crate) enum DirectoryQueryStart {
     },
 }
 
-/// Allocates private staging on the first admitted record, then assembles that record in place.
+/// Grows private staging before packing a record, without publishing earlier matches.
 /// # Errors
 /// Returns an allocation or record-serialization failure before publication.
 fn pack_staged_directory_record(
@@ -744,15 +744,31 @@ fn pack_staged_directory_record(
     layout: DirectoryRecordLayout,
     pack: impl FnOnce(&mut [u8], usize) -> DriverResult<()>,
 ) -> DriverResult<()> {
-    if packed.is_empty() {
-        let staging = if matches!(extent, DirectoryRecordExtent::Prefix(_))
-            || matches!(emission, DirectoryEntryEmission::Single)
-        {
-            layout.unpadded_size
-        } else {
-            capacity
-        };
-        *packed = DriverVec::try_repeated_copy(0, staging)?;
+    const INITIAL_MULTIPLE_BYTES: usize = 4096;
+    if matches!(emission, DirectoryEntryEmission::Multiple)
+        && matches!(extent, DirectoryRecordExtent::Complete)
+    {
+        // Admission and the final copy both exclude the last record's alignment padding.
+        let required = start
+            .checked_add(layout.unpadded_size)
+            .ok_or(DriverError::InvalidParameter)?;
+        if required > capacity {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        if packed.len() < required {
+            let staging = packed
+                .len()
+                .checked_mul(2)
+                .unwrap_or(capacity)
+                .max(INITIAL_MULTIPLE_BYTES)
+                .max(required)
+                .min(capacity);
+            // Preserve prior links and zero every new gap before the next entry is written.
+            packed.try_resize_copy(staging, 0)?;
+        }
+    } else if packed.is_empty() {
+        // A leading prefix still needs a complete private record for the bounded final copy.
+        *packed = DriverVec::try_repeated_copy(0, layout.unpadded_size)?;
     }
     pack(packed.as_mut_slice(), start)
 }
