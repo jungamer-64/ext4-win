@@ -436,3 +436,120 @@ fn read_only_discard_still_reads_the_nonempty_log_start() -> Result<()> {
     assert!(operation.buffer.is_none());
     Ok(())
 }
+
+#[test]
+fn terminal_recovery_releases_scan_storage_before_durability_requests() -> Result<()> {
+    use crate::{CompletedStorageTransfer, StorageCompletion};
+
+    for discard in [false, true] {
+        let journal = test_external_journal::<CleanJournal>(
+            2,
+            JBD2_FEATURE_INCOMPAT_CSUM_V3,
+            64,
+            16,
+            0,
+            3,
+            100,
+        )?;
+        let block_size = journal.data.geometry.block_size;
+        let full = journal.prepare_commit(
+            block_size,
+            vec![JournalBlock::new(BlockAddress::new(10), vec![0x44; 4096])],
+        )?;
+        let loaded = test_external_journal::<LoadedJournal>(
+            2,
+            JBD2_FEATURE_INCOMPAT_CSUM_V3,
+            64,
+            17,
+            3,
+            3,
+            100,
+        )?;
+        let mut recovery = if discard {
+            JournalRecoveryOperation::read_only_mount(loaded, RecoveryState::Clean)?
+        } else {
+            JournalRecoveryOperation::new(loaded, RecoveryState::NeedsRecovery)?
+        };
+        // Model retained spare workspace even when this transaction has no revokes.
+        recovery
+            .revokes
+            .try_reserve_exact(1)
+            .map_err(|_| Error::OutOfMemory)?;
+        let mut terminal = Vec::new();
+        while let Some(mut request) = recovery.next_request()? {
+            match &mut request {
+                StorageRequest::Read { offset, buffer, .. } => {
+                    assert!(terminal.is_empty() || terminal == ["home write"]);
+                    buffer.fill(0);
+                    if *offset == full.commit_write.offset {
+                        memory::copy_exact(buffer, &full.commit_write.bytes)?;
+                    } else if let Some(bytes) =
+                        full.precommit.iter().find_map(|request| match request {
+                            StorageRequest::Write {
+                                offset: write,
+                                buffer,
+                                ..
+                            } if *write == *offset => Some(buffer),
+                            _ => None,
+                        })
+                    {
+                        memory::copy_exact(buffer, bytes)?;
+                    }
+                }
+                StorageRequest::Write {
+                    target: StorageTarget::Filesystem,
+                    offset,
+                    buffer,
+                } => {
+                    assert!(!discard);
+                    assert!(terminal.is_empty());
+                    assert_eq!(offset.get(), 10 * 4096);
+                    assert!(buffer.iter().all(|byte| *byte == 0x44));
+                    assert!(recovery.tags.capacity() > 0);
+                    assert!(recovery.revokes.capacity() > 0);
+                    terminal.push("home write");
+                }
+                StorageRequest::Flush {
+                    target: StorageTarget::Filesystem,
+                } => {
+                    assert_eq!(terminal, ["home write"]);
+                    assert!(recovery.buffer.is_none());
+                    assert_eq!(recovery.tags.capacity(), 0);
+                    assert_eq!(recovery.revokes.capacity(), 0);
+                    terminal.push("home flush");
+                }
+                StorageRequest::Write {
+                    target: StorageTarget::ExternalJournal,
+                    ..
+                } => {
+                    assert!(recovery.buffer.is_none());
+                    assert_eq!(recovery.tags.capacity(), 0);
+                    assert_eq!(recovery.revokes.capacity(), 0);
+                    terminal.push("journal write");
+                }
+                StorageRequest::Flush {
+                    target: StorageTarget::ExternalJournal,
+                } => {
+                    terminal.push("journal flush");
+                }
+            }
+            let length = request.byte_count();
+            recovery.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                length,
+            ))?;
+        }
+        let expected: &[_] = if discard {
+            &["journal write", "journal flush"]
+        } else {
+            &["home write", "home flush", "journal write", "journal flush"]
+        };
+        assert_eq!(terminal, expected);
+        let JournalRecoveryCompletion::Clean(clean) = recovery.into_recovered()? else {
+            return Err(Error::JournalCorrupt);
+        };
+        assert_eq!(clean.data.cursor.sequence, JournalSequence::new(18));
+        assert_eq!(clean.data.superblock.start(), 0);
+    }
+    Ok(())
+}

@@ -730,6 +730,7 @@ impl JournalRecoveryOperation {
             match self.phase {
                 RecoveryPhase::Validate => self.prepare_replay_and_clean()?,
                 RecoveryPhase::Replay => {
+                    self.release_pass_storage();
                     self.phase = if self.wrote_home {
                         RecoveryPhase::FlushFilesystem
                     } else {
@@ -739,6 +740,13 @@ impl JournalRecoveryOperation {
                 _ => return Ok(()),
             }
         }
+    }
+
+    /// Releases scan and replay allocations once only durability requests remain.
+    fn release_pass_storage(&mut self) {
+        drop(self.buffer.take());
+        drop(core::mem::take(&mut self.tags));
+        drop(core::mem::take(&mut self.revokes));
     }
 
     /// Keep the on-disk log discoverable while its fast commits still own recovery.
@@ -1080,6 +1088,7 @@ impl JournalRecoveryOperation {
         self.phase = if self.policy == RecoveryPolicy::Replay && self.summary.transactions != 0 {
             RecoveryPhase::Replay
         } else {
+            self.release_pass_storage();
             self.after_home_checkpoint()
         };
         Ok(())
