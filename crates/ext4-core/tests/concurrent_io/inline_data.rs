@@ -129,6 +129,11 @@ fn inline_file_updates_and_xattr_conversion_preserve_content() -> Result<()> {
         pass.extend_file(file, FileSize::from_bytes(100))
     })?;
     fixture.remount()?;
+    let node = NodeId::File(file);
+    let metadata = fixture.read(|pass| pass.load_inode_metadata(node.inode()))?;
+    assert_eq!(metadata.node(), node);
+    assert_eq!(metadata.size().bytes(), 100);
+    assert_eq!(metadata.allocation_size().bytes(), 0);
     let mut expected = [0; 100];
     if let Some(first) = expected.first_mut() {
         *first = b'a';

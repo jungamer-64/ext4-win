@@ -1520,12 +1520,12 @@ impl EpochReadView<'_, '_> {
         Ok(record)
     }
 
-    /// Reads and parses a typed inode record.
+    /// Decodes a live inode once without retaining a writable record.
     /// # Errors
     ///
     /// Returns an error when the live inode record cannot be read or parsed as a supported inode.
     pub(super) fn read_inode_record(&mut self, inode_id: InodeId) -> Result<Inode> {
-        self.read_live_inode_record(inode_id)?.parse()
+        self.read_raw_inode_record(inode_id)?.parse()
     }
 
     /// Reads a live inode record for mutation or metadata interpretation.
