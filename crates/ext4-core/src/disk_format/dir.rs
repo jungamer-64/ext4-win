@@ -961,22 +961,17 @@ impl DxIndex {
             .len()
             .checked_div(2)
             .ok_or(Error::ArithmeticOverflow)?;
-        let right_len = self
-            .entries
-            .len()
-            .checked_sub(median)
-            .ok_or(Error::ArithmeticOverflow)?;
-        let mut right_entries = Vec::new();
-        right_entries
-            .try_reserve_exact(right_len)
-            .map_err(|_| Error::OutOfMemory)?;
-        while self.entries.len() > median {
-            right_entries.try_push(self.entries.try_remove_at(median)?)?;
-        }
+        // Copy the suffix once instead of shifting every remaining route at each removal.
+        let mut right_entries = memory::copied_slice(
+            self.entries
+                .get(median..)
+                .ok_or(Error::ArithmeticOverflow)?,
+        )?;
         let boundary = right_entries
             .first()
             .map(|entry| entry.hash)
             .ok_or(Error::InvalidDirectoryEntry)?;
+        self.entries.truncate(median);
         if let Some(first) = right_entries.first_mut() {
             first.hash = 0;
         }
@@ -2635,6 +2630,43 @@ mod tests {
             ordered.insert_after(0, disordered),
             Err(Error::InvalidDirectoryEntry)
         );
+    }
+
+    #[test]
+    fn index_split_preserves_a_continued_boundary_and_sibling_order() -> Result<()> {
+        let mut index = DxIndex::from_routes(
+            5,
+            vec![
+                DxEntry::new(0, 1)?,
+                DxEntry::new(20, 3)?,
+                DxEntry::new(21, 4)?,
+                DxEntry::new(21, 5)?,
+                DxEntry::new(30, 6)?,
+            ],
+        )?;
+        let split = index
+            .insert_after(0, DxEntry::new(10, 2)?)?
+            .ok_or(Error::InvalidDirectoryEntry)?;
+        assert_eq!(split.boundary(), 21);
+        assert_eq!(
+            index.entries,
+            [
+                DxEntry::new(0, 1)?,
+                DxEntry::new(10, 2)?,
+                DxEntry::new(20, 3)?
+            ]
+        );
+        let right = split.into_right();
+        assert_eq!(right.limit, index.limit);
+        assert_eq!(
+            right.entries,
+            [
+                DxEntry::new(0, 4)?,
+                DxEntry::new(21, 5)?,
+                DxEntry::new(30, 6)?
+            ]
+        );
+        Ok(())
     }
 
     #[test]
