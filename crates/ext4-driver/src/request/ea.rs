@@ -87,11 +87,17 @@ pub(crate) fn query(
     let prepared = request_irp.prepared_query_ea()?;
     let stack = prepared.stack();
     let prepared_selection = prepared.selection();
-    let selection = requested_eas(prepared_selection, stack.cursor_position(), current_cursor)?;
+    let entry_emission = stack.entry_emission();
+    let selection = requested_eas(
+        prepared_selection,
+        stack.cursor_position(),
+        current_cursor,
+        entry_emission,
+    )?;
     let request = QueryEaRequest {
         request: request_irp,
         length: stack.length(),
-        entry_emission: stack.entry_emission(),
+        entry_emission,
         selection,
         node,
     };
@@ -789,6 +795,7 @@ fn requested_eas(
     selection: &PreparedEaSelection,
     position: EaCursorPosition,
     current: EaCursor,
+    entry_emission: EaEntryEmission,
 ) -> DriverResult<WindowsEaSelection> {
     match selection {
         PreparedEaSelection::Enumerate => match position {
@@ -813,7 +820,7 @@ fn requested_eas(
             }
         },
         PreparedEaSelection::Names(bytes) => {
-            parse_get_ea_list(bytes.as_slice()).map(WindowsEaSelection::Names)
+            parse_get_ea_list(bytes.as_slice(), entry_emission).map(WindowsEaSelection::Names)
         }
     }
 }
@@ -878,12 +885,15 @@ impl<'a> FullEaList<'a> {
     }
 }
 
-/// Parses a FILE_GET_EA_INFORMATION list.
+/// Validates the full FILE_GET_EA_INFORMATION list and owns the names needed for emission.
 /// # Errors
 ///
 /// Returns an error when record offsets, name terminators, name ranges, or alignment are
 /// inconsistent.
-fn parse_get_ea_list(input: &[u8]) -> DriverResult<DriverVec<WindowsEaName>> {
+fn parse_get_ea_list(
+    input: &[u8],
+    entry_emission: EaEntryEmission,
+) -> DriverResult<DriverVec<WindowsEaName>> {
     let fields = LittleEndianInput::new(input);
     let mut offset = 0;
     let mut names = DriverVec::new();
@@ -908,7 +918,12 @@ fn parse_get_ea_list(input: &[u8]) -> DriverResult<DriverVec<WindowsEaName>> {
         if input.get(name_end).copied() != Some(0) {
             return Err(DriverError::EaListInconsistent);
         }
-        push_named_descriptor(&mut names, WindowsEaName::new(name)?)?;
+        if entry_emission == EaEntryEmission::Single && !names.is_empty() {
+            // A missing first name still produces a record. Later names cannot replace it.
+            WindowsEaName::validate(name)?;
+        } else {
+            push_named_descriptor(&mut names, WindowsEaName::new(name)?)?;
+        }
 
         let raw_len = get_ea_record_length(name.len())?;
         if next == 0 {
@@ -1158,7 +1173,7 @@ mod tests {
     use core::ffi::c_void;
 
     use crate::{
-        irp::ReceivedIrp,
+        irp::{EaEntryEmission, ReceivedIrp},
         kernel::status::DriverError,
         memory::DriverVec,
         state::EaCursor,
@@ -1298,6 +1313,7 @@ mod tests {
                 &crate::irp::PreparedEaSelection::Enumerate,
                 crate::irp::EaCursorPosition::Current,
                 EaCursor::at(2),
+                EaEntryEmission::Single,
             ),
             Ok(super::WindowsEaSelection::Enumerate {
                 cursor: EaCursor::at(2),
@@ -1309,6 +1325,7 @@ mod tests {
                 &crate::irp::PreparedEaSelection::Enumerate,
                 crate::irp::EaCursorPosition::Restart,
                 EaCursor::at(2),
+                EaEntryEmission::Multiple,
             ),
             Ok(super::WindowsEaSelection::Enumerate {
                 cursor: EaCursor::START,
@@ -1324,6 +1341,7 @@ mod tests {
                 &crate::irp::PreparedEaSelection::Enumerate,
                 crate::irp::EaCursorPosition::Index(crate::irp::EaEntryIndex::from_u32(0)),
                 EaCursor::START,
+                EaEntryEmission::Multiple,
             ),
             Err(DriverError::NonexistentEaEntry)
         );
@@ -1401,7 +1419,7 @@ mod tests {
             return;
         };
 
-        let parsed = parse_get_ea_list(input.get(..22).unwrap_or(&[]));
+        let parsed = parse_get_ea_list(input.get(..22).unwrap_or(&[]), EaEntryEmission::Multiple);
         assert!(parsed.is_ok());
         if let Ok(parsed) = parsed {
             let expected = [alpha, beta];
@@ -1478,7 +1496,7 @@ mod contracts {
                     let next = if index == count { 0 } else { 8 };
                     input.try_extend_from_copy_slice(&[next, 0, 0, 0, 2, a, b, 0])?;
                 }
-                let names = parse_get_ea_list(input.as_slice())?;
+                let names = parse_get_ea_list(input.as_slice(), EaEntryEmission::Multiple)?;
                 assert_eq!(names.len(), count);
                 let selected = collect_named_query_entries(DriverVec::new(), names)?;
                 assert_eq!(selected.len(), count.min(64));
@@ -1492,6 +1510,53 @@ mod contracts {
                         fitting_full_ea_prefix(selected.as_slice(), capacity)?,
                         count.min(fitted)
                     );
+                }
+            }
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn single_named_query_retains_the_first_name_even_when_missing() {
+        let result = (|| -> DriverResult<()> {
+            let present = WindowsEaRecord::from_wire(0x80, b"AB", b"v")?;
+            let missing = WindowsEaRecord::from_wire(0, b"XX", b"")?;
+            let stored = encode_eas(core::slice::from_ref(&present))?;
+            let mut xattrs = ext4_core::XattrSet::empty();
+            xattrs.insert(ea_storage_name()?, XattrValue::new(stored.as_slice())?)?;
+
+            for (query, first, second, short, exact) in [
+                ([*b"xX", *b"aB", *b"XX"], &missing, &present, 10, 11),
+                ([*b"aB", *b"xX", *b"AB"], &present, &missing, 11, 12),
+            ] {
+                let mut bytes = DriverVec::new();
+                for (next, [a, b]) in [8, 8, 0].into_iter().zip(query) {
+                    bytes.try_extend_from_copy_slice(&[next, 0, 0, 0, 2, a, b, 0])?;
+                }
+                let prepared = PreparedEaSelection::Names(bytes);
+                for emission in [EaEntryEmission::Single, EaEntryEmission::Multiple] {
+                    let selection = requested_eas(
+                        &prepared,
+                        EaCursorPosition::Current,
+                        EaCursor::at(2),
+                        emission,
+                    )?;
+                    let WindowsEaSelection::Names(names) = selection else {
+                        return Err(DriverError::InternalInvariantViolation);
+                    };
+                    let single = emission == EaEntryEmission::Single;
+                    assert_eq!(names.len(), if single { 1 } else { 3 });
+                    let selected = collect_named_query_entries(stored_eas(&xattrs)?, names)?;
+                    let entries = selected.as_slice();
+                    assert_eq!(entries.len(), if single { 1 } else { 2 });
+                    assert_eq!(entries.first(), Some(first));
+                    assert_eq!(entries.get(1), (!single).then_some(second));
+                    assert_eq!(fitting_full_ea_prefix(entries, short)?, 0);
+                    assert_eq!(fitting_full_ea_prefix(entries, exact)?, 1);
+                    if single {
+                        assert_eq!(encode_eas(entries)?.len(), exact);
+                    }
                 }
             }
             Ok(())
