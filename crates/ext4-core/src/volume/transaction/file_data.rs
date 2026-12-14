@@ -583,8 +583,23 @@ impl MutationResolvePass<'_, '_, '_> {
         stop: u64,
         allocation: ZeroRangeAllocation,
     ) -> Result<()> {
+        // The loaded tree is normalized. Only the last extent starting before
+        // the interval's end can decide whether this is an already sparse span.
+        let extents = tree.extents();
+        let preceding = extents.partition_point(|extent| extent.logical_start().as_u64() < stop);
+        if extents.get(..preceding).is_some_and(|earlier| {
+            earlier.last().is_none_or(|extent| {
+                extent
+                    .logical_start()
+                    .as_u64()
+                    .checked_add(extent.len().as_u64())
+                    .is_some_and(|end| end <= first)
+            })
+        }) {
+            return Ok(());
+        }
         let mut kept = Vec::new();
-        for extent in tree.extents().iter().copied() {
+        for extent in extents.iter().copied() {
             let start = extent.logical_start().as_u64();
             let end = extent.end_logical();
             let left = first.max(start);
