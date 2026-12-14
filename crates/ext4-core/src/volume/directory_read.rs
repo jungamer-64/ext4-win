@@ -511,7 +511,7 @@ impl LinearWalk {
                     offset: next.offset(),
                 }
             } else {
-                DirectoryScanPosition::Linear {
+                let position = DirectoryScanPosition::Linear {
                     logical: u32::try_from(
                         self.logical
                             .checked_add(1)
@@ -519,7 +519,10 @@ impl LinearWalk {
                     )
                     .map_err(|_| Error::ArithmeticOverflow)?,
                     offset: 0,
-                }
+                };
+                // Keep the exhausted marker so the next step advances this block.
+                *records = Vec::new().into_iter();
+                position
             };
             return Ok(WalkStep::Entry(record.into_entry(), position));
         }
@@ -614,7 +617,13 @@ impl HashWalk {
                     return Ok(WalkStep::Progress);
                 }
                 if let Some(candidate) = leaf.pop() {
-                    return self.yield_candidate(candidate);
+                    let drained = leaf.is_empty();
+                    let step = self.yield_candidate(candidate)?;
+                    if drained {
+                        // A loaded empty leaf still drives routing and collision boundaries.
+                        self.leaf = Some(Vec::new());
+                    }
+                    return Ok(step);
                 }
                 self.next_leaf()?;
             }
@@ -638,6 +647,9 @@ impl HashWalk {
                     else {
                         return Err(Error::InvalidDirectoryEntry);
                     };
+                    if leaf.is_empty() {
+                        drop(core::mem::take(leaf));
+                    }
                     self.phase = HashPhase::Emit(collision);
                 }
             }
@@ -1006,6 +1018,8 @@ mod tests {
             phase: HashPhase::Ordinary,
         };
         let mut actual = Vec::new();
+        let mut drained_ordinary = false;
+        let mut drained_collision = false;
         for _stage in 0..1000 {
             if matches!(walk.phase, HashPhase::End) {
                 break;
@@ -1041,11 +1055,17 @@ mod tests {
             if let WalkStep::Entry(raw, _) = walk.consume_leaf()? {
                 actual.try_push(raw.name().try_to_owned_name()?)?;
             }
+            if let Some(leaf) = walk.leaf.as_ref().filter(|leaf| leaf.is_empty()) {
+                assert_eq!(leaf.capacity(), 0);
+                drained_ordinary |= matches!(walk.phase, HashPhase::Ordinary);
+                drained_collision |= matches!(walk.phase, HashPhase::Emit(_));
+            }
             if let HashPhase::Collect(collision) | HashPhase::Emit(collision) = &walk.phase {
                 assert!(collision.candidates.len() <= COLLISION_CAPACITY);
             }
         }
         assert!(matches!(walk.phase, HashPhase::End));
+        assert!(drained_ordinary && drained_collision);
         let mut expected = Vec::new();
         for minor in 0..7 {
             for index in 0..300 {
