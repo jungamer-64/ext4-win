@@ -36,7 +36,9 @@ mod tests;
 use backing::{JournalLocation, JournalRing};
 pub(crate) use overlay::JournalOverlay;
 pub(crate) use record::Jbd2Header;
-pub(crate) use recovery::{DeltaRecoverySeed, JournalRecoveryCompletion, JournalRecoveryOperation};
+pub(crate) use recovery::{
+    DeltaCandidateJournal, DeltaRecoverySeed, JournalRecoveryCompletion, JournalRecoveryOperation,
+};
 pub(crate) use superblock::JournalSuperblock;
 use superblock::JournalSuperblockVersion;
 pub(crate) mod fast_commit;

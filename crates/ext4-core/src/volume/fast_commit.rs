@@ -5,7 +5,7 @@ use super::orphan::ValidatedOrphanInventory;
 use super::scope::*;
 use super::transaction::StorageRequestSequence;
 use crate::disk::storage::{StorageTarget, StorageTranscript};
-use crate::disk_format::journal::DeltaRecoverySeed;
+use crate::disk_format::journal::{DeltaCandidateJournal, DeltaRecoverySeed};
 
 /// Effect-free postimages carry no journal or mount-publication authority.
 #[derive(Debug)]
@@ -50,15 +50,15 @@ enum DeltaReplayPhase {
     },
     /// Validate tracking in the prospective images, before any persistence operation.
     CandidateOrphans {
-        /// Conversion remains unavailable until the prospective allocation graph is checked.
-        seed: DeltaRecoverySeed,
+        /// The original journal remains authoritative until candidate validation succeeds.
+        journal: DeltaCandidateJournal,
         /// These exact immutable bytes must feed both validation and subsequent persistence.
         candidate: ResolvedDeltaImages,
     },
     /// Detect physical overlap and bitmap disagreement in the complete prospective graph.
     IndexCandidate {
-        /// Retained delta authority is consumed only after this complete scan succeeds.
-        seed: DeltaRecoverySeed,
+        /// Retained journal authority is consumed only after this complete scan succeeds.
+        journal: DeltaCandidateJournal,
         /// No mutable alias can change a validated block before full-commit serialization.
         candidate: ResolvedDeltaImages,
         /// Prospective trackers admit zero-link records in the same immutable image set.
@@ -194,7 +194,10 @@ impl DeltaReplayOperation {
                                 StorageTarget::Filesystem,
                                 self.transcript.len(),
                             );
-                            self.phase = DeltaReplayPhase::CandidateOrphans { seed, candidate };
+                            self.phase = DeltaReplayPhase::CandidateOrphans {
+                                journal: seed.into_candidate_journal(),
+                                candidate,
+                            };
                             Ok(())
                         }
                         Err(error) => {
@@ -208,7 +211,7 @@ impl DeltaReplayOperation {
                         }
                     }
                 }
-                DeltaReplayPhase::CandidateOrphans { seed, candidate } => {
+                DeltaReplayPhase::CandidateOrphans { journal, candidate } => {
                     let device = OperationDevice::with_overlay(
                         &mut self.transcript,
                         &candidate.images,
@@ -219,7 +222,7 @@ impl DeltaReplayOperation {
                     match ValidatedOrphanInventory::load(&mut view) {
                         Ok(orphans) => {
                             self.phase = DeltaReplayPhase::IndexCandidate {
-                                seed,
+                                journal,
                                 candidate,
                                 orphans,
                                 index: memory::try_box(AllocationIndexBuild::new())?,
@@ -227,24 +230,23 @@ impl DeltaReplayOperation {
                             Ok(())
                         }
                         Err(error) => {
-                            self.phase = DeltaReplayPhase::CandidateOrphans { seed, candidate };
+                            self.phase = DeltaReplayPhase::CandidateOrphans { journal, candidate };
                             Err(error)
                         }
                     }
                 }
                 DeltaReplayPhase::IndexCandidate {
-                    seed,
+                    journal,
                     candidate,
                     orphans,
                     mut index,
                 } => match index.advance(&mut self.transcript, &candidate.superblock, &orphans) {
                     Ok(validated) => {
-                        // Validation is complete; only the candidate images and journal seed
-                        // are needed to prepare the replacement commit.
+                        // Only the candidate images and original journal are needed now.
                         drop(validated);
                         drop(index);
                         drop(orphans);
-                        let prepared = seed.prepare_commit(
+                        let prepared = journal.prepare_commit(
                             candidate.superblock.block_size(),
                             candidate.images.into_blocks(),
                         )?;
@@ -257,7 +259,7 @@ impl DeltaReplayOperation {
                     }
                     Err(error) => {
                         self.phase = DeltaReplayPhase::IndexCandidate {
-                            seed,
+                            journal,
                             candidate,
                             orphans,
                             index,

@@ -98,7 +98,7 @@ fn semantic_recovery_obligation_survives_the_consuming_read_handoff() {
                     return Err(Error::JournalCorrupt);
                 };
                 assert_eq!(seed.program().records().len(), 1);
-                let full = seed.prepare_commit(
+                let full = seed.into_candidate_journal().prepare_commit(
                     size,
                     vec![JournalBlock::new(BlockAddress::new(10), vec![0x44; 4096])],
                 )?;

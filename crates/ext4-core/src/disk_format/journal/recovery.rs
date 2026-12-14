@@ -37,6 +37,22 @@ impl DeltaRecoverySeed {
     pub(crate) fn program(&self) -> &DeltaProgram {
         &self.program
     }
+
+    /// Releases decoded operands after they have produced complete prospective images.
+    pub(crate) fn into_candidate_journal(self) -> DeltaCandidateJournal {
+        let Self { base, program } = self;
+        drop(program);
+        DeltaCandidateJournal { base }
+    }
+}
+
+/// The original journal remains authoritative while the prospective images are validated.
+#[derive(Debug)]
+pub(crate) struct DeltaCandidateJournal {
+    /// The checkpointed journal and its unchanged pending-delta cursor.
+    base: JournalData,
+}
+impl DeltaCandidateJournal {
     /// Full-commit conversion preserves the original delta log until the new commit is durable.
     /// # Errors
     /// Returns serialization, physical target or pre-effect allocation failure; no request was sent.
