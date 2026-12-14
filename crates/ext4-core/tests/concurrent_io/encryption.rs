@@ -76,6 +76,69 @@ fn encrypted_namespace_fixture_from(mut fixture: Fixture) -> Result<(Fixture, Di
 }
 
 #[test]
+fn directory_projection_resumes_before_publishing_plain_and_encrypted_names() -> Result<()> {
+    let (mut fixture, encrypted) = encrypted_namespace_fixture()?;
+    let plain = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        pass.create_directory(
+            root,
+            &Ext4Name::new(b"plain")?,
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+        )
+        .map(|directory| directory.id())
+    })?;
+    let name = Ext4Name::new(b"listed-child")?;
+    for parent in [plain, encrypted] {
+        let file = fixture.mutate(|pass| {
+            let directory = pass.directory(parent)?;
+            pass.create_file(
+                directory,
+                &name,
+                NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+            )
+            .map(|file| file.id())
+        })?;
+        let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
+        for dot in [b".".as_slice(), b".."] {
+            let entry = fixture
+                .read(|pass| pass.next_directory_entry(&mut reader))?
+                .ok_or(Error::DirectoryEntryNotFound)?;
+            assert_eq!(entry.entry().name().bytes(), dot);
+        }
+        // Keep the decoded leaf resident but require fresh I/O for projection or validation.
+        fixture.cache = MetadataCache::try_new(&fixture.epoch)?;
+        let before = *reader.cursor();
+        let mut suspended = false;
+        let scanned = fixture
+            .read(|pass| {
+                assert_eq!(reader.cursor(), &before);
+                let result = pass.next_directory_entry(&mut reader);
+                if matches!(result, Err(Error::OperationSuspended)) {
+                    assert_eq!(reader.cursor(), &before);
+                    suspended = true;
+                }
+                result
+            })?
+            .ok_or(Error::DirectoryEntryNotFound)?;
+        assert!(suspended);
+        assert_eq!(scanned.ordinal(), before.ordinal());
+        assert_eq!(scanned.entry().name(), &name);
+        assert_eq!(
+            scanned.entry().target(),
+            DirectoryEntryTarget::Node(NodeId::File(file))
+        );
+        assert_eq!(reader.cursor(), scanned.next_cursor());
+        assert_eq!(reader.cursor().ordinal(), 3);
+        assert!(
+            fixture
+                .read(|pass| pass.next_directory_entry(&mut reader))?
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn encrypted_lookup_checks_child_policy_even_without_a_key() -> Result<()> {
     let (mut fixture, parent) = encrypted_namespace_fixture()?;
     let name = Ext4Name::new(b"payload")?;

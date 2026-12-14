@@ -590,21 +590,21 @@ impl EpochReadView<'_, '_> {
         Ok(target)
     }
 
-    /// Converts one raw on-disk dirent into its caller-visible validated entry.
+    /// Projects the caller-visible name without consuming the raw directory entry.
     /// # Errors
     ///
-    /// Returns an error when encrypted-name projection or referenced-inode validation fails.
+    /// Returns a name allocation, context read or encrypted-name projection failure.
     pub(super) fn project_directory_name(
         &mut self,
         directory: &DirectoryNode,
-        raw: RawDirectoryEntry,
+        raw: &RawDirectoryEntry,
         crypto: &mut dyn CryptographicOperation,
     ) -> Result<Ext4Name> {
         if directory.protection().is_encrypted() {
             match self.decrypt_directory_child_name(directory.inode(), raw.name(), crypto) {
                 Ok(name) => Ok(name),
                 Err(Error::MissingEncryptionKey) => {
-                    self.project_locked_directory_name(directory.inode(), &raw, crypto)
+                    self.project_locked_directory_name(directory.inode(), raw, crypto)
                 }
                 Err(error) => Err(error),
             }
@@ -1160,7 +1160,7 @@ impl EpochReadView<'_, '_> {
                 return Err(Error::InvalidEncryptionContext);
             }
             let stored = if parent.inode().flags().has_casefold() {
-                self.project_directory_name(parent, raw, crypto)?
+                self.project_directory_name(parent, &raw, crypto)?
             } else {
                 name.try_to_owned_name()?
             };
@@ -1173,27 +1173,23 @@ impl EpochReadView<'_, '_> {
         Ok(ChildLookup::NotFound)
     }
 
-    /// Converts one raw directory entry into a public entry using an explicit visible name.
+    /// Validates the referenced inode before the reader publishes the projected name.
     /// # Errors
     ///
-    /// Returns an error when `entry` references an inode that cannot be loaded and classified.
-    pub(super) fn validate_directory_entry(
+    /// Returns an error when the inode cannot be loaded and classified.
+    pub(super) fn validate_directory_target(
         &mut self,
         inode: InodeId,
-        visible_name: &Ext4Name,
-    ) -> Result<DirectoryEntry> {
+    ) -> Result<DirectoryEntryTarget> {
         self.superblock.require_namespace_inode(inode)?;
         let record = self.read_raw_inode_record(inode)?;
-        let target =
-            if let Some(special) = SpecialInode::parse(inode, &record.bytes, record.encoding)? {
-                DirectoryEntryTarget::Special(special)
-            } else {
-                DirectoryEntryTarget::Node(LoadedNode::from_inode(record.parse()?).id())
-            };
-        Ok(DirectoryEntry::new(
-            visible_name.try_to_owned_name()?,
-            target,
-        ))
+        if let Some(special) = SpecialInode::parse(inode, &record.bytes, record.encoding)? {
+            Ok(DirectoryEntryTarget::Special(special))
+        } else {
+            Ok(DirectoryEntryTarget::Node(
+                LoadedNode::from_inode(record.parse()?).id(),
+            ))
+        }
     }
 
     /// Reads plaintext file data, decrypting fscrypt contents when needed.

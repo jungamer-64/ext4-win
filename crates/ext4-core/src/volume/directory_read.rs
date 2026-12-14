@@ -278,15 +278,15 @@ impl DirectoryReader {
                 walk.pending = None;
                 return Ok(ReaderStep::Progress);
             }
-            let Some(visible) = &pending.visible else {
-                pending.visible = Some(view.project_directory_name(
-                    &walk.directory,
-                    pending.raw.try_clone()?,
-                    crypto,
-                )?);
+            if pending.visible.is_none() {
+                pending.visible =
+                    Some(view.project_directory_name(&walk.directory, &pending.raw, crypto)?);
                 return Ok(ReaderStep::Progress);
-            };
-            let entry = view.validate_directory_entry(pending.raw.inode(), visible)?;
+            }
+            // Validation can suspend. Keep both names in the pending entry until it succeeds.
+            let target = view.validate_directory_target(pending.raw.inode())?;
+            let visible = pending.visible.take().ok_or(Error::InvalidDirectoryEntry)?;
+            let entry = DirectoryEntry::new(visible, target);
             let result = ScannedDirectoryEntry::new(entry, self.cursor.ordinal, next);
             self.cursor = next;
             walk.pending = None;
