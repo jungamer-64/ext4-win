@@ -918,15 +918,19 @@ fn load_external_extent_nodes(
     }
     let mut pending = Vec::new();
     push_index_children(raw, depth, NodeRoute::ROOT, &mut pending)?;
+    let mut bytes = Vec::new();
     while let Some(child) = pending.pop() {
         if metadata_blocks.contains(&child.block) {
             return Err(Error::InvalidExtentTree);
         }
         metadata_blocks.try_push(child.block)?;
-        let mut bytes = memory::repeated_vec(
-            0_u8,
-            usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
-        )?;
+        // Each exact read replaces the whole block; only decoded entries survive it.
+        if bytes.is_empty() {
+            bytes = memory::repeated_vec(
+                0_u8,
+                usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
+            )?;
+        }
         reader.read_extent_bytes(block_size.offset_of(child.block)?, &mut bytes)?;
         verify_external_extent_block_checksum(context, bytes.as_slice())?;
         let child_depth = parse_node(
@@ -1650,15 +1654,26 @@ mod tests {
     }
 
     /// Read the freshly serialized external blocks by their physical addresses.
-    struct SerializedExtentReader<'a>(&'a [SerializedExtentBlock]);
+    struct SerializedExtentReader<'a> {
+        /// Independently owned source images for exact reads.
+        images: &'a [SerializedExtentBlock],
+        /// Last destination address and source image, never a borrow of the scratch buffer.
+        previous: Option<(usize, &'a [u8])>,
+    }
 
     impl super::ExtentNodeReader for SerializedExtentReader<'_> {
         fn read_extent_bytes(&mut self, offset: ByteOffset, out: &mut [u8]) -> crate::Result<()> {
             let image = self
-                .0
+                .images
                 .iter()
                 .find(|image| image.block().get().checked_mul(1024) == Some(offset.get()))
                 .ok_or(Error::DeviceIo)?;
+            if let Some((address, previous)) = self.previous {
+                assert_eq!(out.as_ptr().addr(), address);
+                // Reallocating a zeroed block could return the same address.
+                assert!(out == previous);
+            }
+            self.previous = Some((out.as_ptr().addr(), image.bytes()));
             crate::memory::copy_exact(out, image.bytes())
         }
     }
@@ -1695,7 +1710,10 @@ mod tests {
                 .eq(100..106)
         );
         let root = InodeExtentRoot::from_bytes(*serialized.inode_root());
-        let mut reader = SerializedExtentReader(serialized.external_blocks());
+        let mut reader = SerializedExtentReader {
+            images: serialized.external_blocks(),
+            previous: None,
+        };
         let parsed = ExtentTree::load_inode_tree(&root, block_size, &mut reader, context)?;
         assert_eq!(parsed.extents(), tree.extents());
         assert!(
