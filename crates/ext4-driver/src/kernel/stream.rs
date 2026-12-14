@@ -2548,6 +2548,16 @@ unsafe extern "system" {
         resident_out: *mut wdk_sys::BOOLEAN,
     ) -> NTSTATUS;
 
+    /// Tears down the native allocation that owns this stream header.
+    ///
+    /// A rejection before teardown does not consume the header. Once teardown begins, the
+    /// header is consumed even if native resource deletion returns an error. Do not retry
+    /// destruction based on the returned status.
+    /// # Safety
+    /// Call at or below `APC_LEVEL` with exclusive teardown authority for a live header
+    /// returned by `ext4win_stream_create`, after its FILE_OBJECT and stream leases and
+    /// native cache and section users have drained. Keep the Rust state borrowed by the
+    /// header live through this call.
     fn ext4win_stream_destroy(stream_header: wdk_sys::PVOID) -> NTSTATUS;
     fn ext4win_register_section_callbacks(driver: wdk_sys::PDRIVER_OBJECT) -> NTSTATUS;
     fn ext4win_fast_io_dispatch() -> *mut wdk_sys::FAST_IO_DISPATCH;

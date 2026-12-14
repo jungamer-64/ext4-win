@@ -406,6 +406,12 @@ unsafe extern "system" {
         destination: *mut u8,
         length: wdk_sys::ULONG,
     ) -> wdk_sys::NTSTATUS;
+    /// Snapshots the I/O Manager's quota selectors before the IRP is queued.
+    /// # Safety
+    /// Call during the initiating QueryQuota dispatch at `PASSIVE_LEVEL`. Keep the live IRP,
+    /// its current stack location, and any I/O Manager selector storage valid for the call.
+    /// Provide `capacity` writable bytes at `destination` and one aligned, writable `ULONG`
+    /// at `copied`, disjoint from each other and the selector source. No pointer is retained.
     pub(crate) fn ext4win_copy_quota_selectors(
         irp: wdk_sys::PIRP,
         destination: *mut u8,

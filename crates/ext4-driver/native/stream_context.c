@@ -1126,6 +1126,9 @@ ext4win_fast_io_dispatch(VOID)
     return &ext4win_fast_io_dispatch_table;
 }
 
+/* Early rejection does not consume the stream. Once teardown begins, this call
+ * consumes the header even if resource deletion reports an error. The status
+ * is not a retry contract. */
 _IRQL_requires_max_(APC_LEVEL)
 _Must_inspect_result_
 NTSTATUS
