@@ -136,13 +136,19 @@ impl RecoveryOverlay {
             Ok(())
         }
     }
-}
 
-impl StorageReadOverlay for RecoveryOverlay {
-    fn read(&self, target: StorageTarget, offset: ByteOffset, out: &mut [u8]) -> Result<bool> {
+    /// Checks whether one image on the selected device covers the entire read.
+    /// # Errors
+    /// Returns arithmetic overflow for an unrepresentable read or image range.
+    pub(super) fn covers_read(
+        &self,
+        target: StorageTarget,
+        offset: ByteOffset,
+        length: usize,
+    ) -> Result<bool> {
         let end = offset
             .get()
-            .checked_add(u64::try_from(out.len()).map_err(|_| Error::ArithmeticOverflow)?)
+            .checked_add(u64::try_from(length).map_err(|_| Error::ArithmeticOverflow)?)
             .ok_or(Error::ArithmeticOverflow)?;
         let mut covered = false;
         for image in &self.images {
@@ -156,6 +162,13 @@ impl StorageReadOverlay for RecoveryOverlay {
             covered |=
                 image.target == target && image.offset.get() <= offset.get() && image_end >= end;
         }
+        Ok(covered)
+    }
+}
+
+impl StorageReadOverlay for RecoveryOverlay {
+    fn read(&self, target: StorageTarget, offset: ByteOffset, out: &mut [u8]) -> Result<bool> {
+        let covered = self.covers_read(target, offset, out.len())?;
         if covered {
             self.apply(target, offset, out)?;
         }
@@ -228,6 +241,49 @@ impl StorageReadOverlay for RecoveryOverlay {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mount_coverage_requires_one_image_and_completion_applies_later_overlaps() -> Result<()> {
+        let mut images = RecoveryOverlay::new(RecoveryMemoryLimit::DEFAULT);
+        let target = StorageTarget::Filesystem;
+        let base = ByteOffset::new(4);
+        images.write(target, base, b"abcd")?;
+        images.write(target, ByteOffset::new(8), b"efgh")?;
+        images.write(StorageTarget::ExternalJournal, base, b"journal!")?;
+        let mut physical = *b"original";
+        assert!(!images.covers_read(target, base, physical.len())?);
+        assert!(images.covers_read(StorageTarget::ExternalJournal, base, physical.len())?);
+        assert!(!images.read(target, base, &mut physical)?);
+        assert_eq!(&physical, b"original");
+        images.apply(target, base, &mut physical)?;
+        assert_eq!(&physical, b"abcdefgh");
+
+        // A subrange covered by the first image also receives the more recent partial write.
+        images.write(target, ByteOffset::new(6), b"XY")?;
+        let offset = ByteOffset::new(5);
+        let mut direct = [0; 3];
+        assert!(images.read(target, offset, &mut direct)?);
+        assert_eq!(&direct, b"bXY");
+        let request = crate::StorageRequest::Read {
+            target,
+            offset,
+            buffer: memory::repeated_vec(0, direct.len())?,
+        };
+        let count = request.byte_count();
+        assert!(images.covers_read(target, offset, count)?);
+        let completion = crate::StorageCompletion::success(
+            crate::CompletedStorageTransfer::from_request(request),
+            count,
+        );
+        let (transfer, information, result) = completion.apply_overlay(&images)?.into_parts();
+        result?;
+        let crate::CompletedStorageTransfer::Read { buffer, .. } = transfer else {
+            return Err(Error::DeviceIo);
+        };
+        assert_eq!(information, direct.len());
+        assert_eq!(buffer.as_slice(), direct);
+        Ok(())
+    }
 
     #[test]
     fn overlapping_writes_keep_order_and_device_identity() -> Result<()> {

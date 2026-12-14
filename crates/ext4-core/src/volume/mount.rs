@@ -10,7 +10,7 @@ use super::session_marker::prepare_session_checkpoint;
 use super::transaction::{
     OrphanBatchCompletion, StorageRequestSequence, StorageRequestSequenceStep, prepare_orphan_batch,
 };
-use crate::disk::storage::{OperationDevice, StorageReadOverlay, StorageTarget, StorageTranscript};
+use crate::disk::storage::{OperationDevice, StorageTarget, StorageTranscript};
 use crate::disk_format::journal::{
     CleanJournal, ExternalJournalLoad, FilesystemHomeSpace, Journal, JournalRecoveryCompletion,
     JournalRecoveryOperation, LoadedJournal, PreparedCleanJournal,
@@ -1040,7 +1040,7 @@ impl MountOperation {
                 MountStep::Yield(transition) => transition,
             };
             let MountTransition::SubmitLower {
-                mut request,
+                request,
                 mut suspended,
             } = transition
             else {
@@ -1052,12 +1052,14 @@ impl MountOperation {
                 }
                 return MountTransition::SubmitLower { request, suspended };
             };
-            let result = match &mut request {
+            let result = match &request {
+                // Covered reads complete here without lower I/O. The common completion path
+                // applies the replay images before any phase can consume the buffer.
                 crate::StorageRequest::Read {
                     target,
                     offset,
                     buffer,
-                } => match recovery.read(*target, *offset, buffer) {
+                } => match recovery.covers_read(*target, *offset, buffer.len()) {
                     Ok(true) => Ok(()),
                     Ok(false) => return MountTransition::SubmitLower { request, suspended },
                     Err(error) => Err(error),
