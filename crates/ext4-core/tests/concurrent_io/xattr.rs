@@ -583,6 +583,84 @@ fn inline_file_access_matches_creation_without_a_default_acl() -> Result<()> {
 }
 
 #[test]
+fn access_acl_growth_converts_the_current_inline_payload_and_keeps_its_new_mode() -> Result<()> {
+    let mut fixture = inline_fixture()?;
+    let file = fixture.a;
+    let node = NodeId::File(file);
+    let free = fixture.epoch.geometry().free_cluster_count().as_u64();
+    let mut payload = [b'p'; 100];
+    payload.get_mut(60..).ok_or(Error::DeviceRange)?.fill(b't');
+    fixture.mutate(|pass| {
+        let selected = pass.node(node)?;
+        pass.set_xattr(
+            selected,
+            XattrName::new(XattrNamespace::User, b"tag")?,
+            XattrValue::new(b"kept")?,
+        )?;
+        let target = pass.file(file)?;
+        pass.write_file_range(target, FileOffset::ZERO, &payload)?;
+        let before = pass.staged_node_metadata(node)?;
+        assert_eq!(before.allocation_size().bytes(), 0);
+        assert_eq!(before.security().permissions().as_u16(), 0o644);
+        // The ACL fits with the public tag, but not with the private 40-byte tail.
+        pass.set_xattr(
+            selected,
+            XattrName::new(XattrNamespace::System, b"posix_acl_access")?,
+            XattrValue::new(&NAMED_ACL)?,
+        )?;
+        let after = pass.staged_node_metadata(node)?;
+        assert_eq!(after.allocation_size().bytes(), 4096);
+        assert_eq!(after.security().permissions().as_u16(), 0o660);
+        Ok(())
+    })?;
+    fixture.remount()?;
+    assert_eq!(
+        fixture
+            .epoch
+            .geometry()
+            .free_cluster_count()
+            .as_u64()
+            .checked_add(1),
+        Some(free)
+    );
+    let mut actual = [0; 100];
+    fixture.read(|pass| {
+        let access = pass.load_access(node)?;
+        assert_eq!(access.security().permissions().as_u16(), 0o660);
+        assert_eq!(
+            access
+                .acl()
+                .ok_or(Error::InvalidAcl)?
+                .mask()
+                .ok_or(Error::InvalidAcl)?
+                .bits(),
+            6
+        );
+        let acl = XattrName::new(XattrNamespace::System, b"posix_acl_access")?;
+        let tag = XattrName::new(XattrNamespace::User, b"tag")?;
+        assert_eq!(
+            pass.read_xattr(node, &acl)?
+                .ok_or(Error::InvalidXattr)?
+                .bytes(),
+            &NAMED_ACL
+        );
+        assert_eq!(
+            pass.read_xattr(node, &tag)?
+                .ok_or(Error::InvalidXattr)?
+                .bytes(),
+            b"kept"
+        );
+        assert_eq!(
+            pass.read_file(file, FileOffset::ZERO, &mut actual)?,
+            ReadBytes::from_usize(payload.len())
+        );
+        Ok(())
+    })?;
+    assert_eq!(actual, payload);
+    Ok(())
+}
+
+#[test]
 fn posix_acl_mode_and_inheritance() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;

@@ -632,10 +632,8 @@ impl MetadataMutation<'_, '_> {
         let plan =
             match xattr_storage::XattrStoragePlan::for_inode(&set, body_capacity, width, values) {
                 Ok(plan) => plan,
-                Err(Error::NoSpace)
-                    if inline.is_none() && raw_inode.parse()?.flags().has_inline_data() =>
-                {
-                    self.convert_inline_data(raw_inode, &mut set)?;
+                Err(Error::NoSpace) if inline.is_none() => {
+                    self.convert_inline_for_xattr_growth(raw_inode, &mut set)?;
                     xattr_storage::XattrStoragePlan::for_inode(&set, body_capacity, width, values)?
                 }
                 Err(error) => return Err(error),

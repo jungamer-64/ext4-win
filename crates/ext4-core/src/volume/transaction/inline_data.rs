@@ -136,6 +136,21 @@ impl MetadataMutation<'_, '_> {
         self.convert_parsed_inline_data(raw, set, &inode)
     }
 
+    /// Converts the current inode, including staged mode edits, before retrying xattr layout.
+    /// # Errors
+    /// Preserves no-space for non-inline records and propagates parse or conversion failures.
+    pub(super) fn convert_inline_for_xattr_growth(
+        &mut self,
+        raw: &mut LiveInodeRecord,
+        set: &mut InodeXattrSet,
+    ) -> Result<()> {
+        let inode = raw.parse()?;
+        if !inode.flags().has_inline_data() {
+            return Err(Error::NoSpace);
+        }
+        self.convert_parsed_inline_data(raw, set, &inode)
+    }
+
     /// Converts the inline payload parsed from this same, still unmodified raw record.
     /// # Errors
     /// Propagates malformed storage, allocation, encoding or journal staging failure.
