@@ -97,6 +97,43 @@ fn attribute_value_inodes_replace_delete_and_preserve_inline_payload() -> Result
 }
 
 #[test]
+fn staged_attribute_value_tail_matches_committed_and_replaced_values() -> Result<()> {
+    let mut fixture = fixture_with_incompatible_features(0x400)?;
+    let node = NodeId::File(fixture.a);
+    let name = || XattrName::new(XattrNamespace::User, b"tail-value");
+    let mut initial = vec![0x71; 4097];
+    *initial.last_mut().ok_or(Error::DeviceRange)? = 0x29;
+    let mut replacement = initial.clone();
+    *replacement.last_mut().ok_or(Error::DeviceRange)? = 0xb4;
+
+    for (previous, expected) in [(None, &initial), (Some(&initial), &replacement)] {
+        fixture.mutate(|pass| {
+            if let Some(previous) = previous {
+                let committed = pass.staged_xattrs(node)?;
+                assert_eq!(
+                    committed.get(&name()?).ok_or(Error::InvalidXattr)?.bytes(),
+                    previous.as_slice()
+                );
+            }
+            let target = pass.node(node)?;
+            pass.set_xattr(target, name()?, XattrValue::new(expected)?)?;
+            let staged = pass.staged_xattrs(node)?;
+            assert_eq!(
+                staged.get(&name()?).ok_or(Error::InvalidXattr)?.bytes(),
+                expected.as_slice()
+            );
+            Ok(())
+        })?;
+        fixture.remount()?;
+        let value = fixture
+            .read(|pass| pass.read_xattr(node, &name()?))?
+            .ok_or(Error::InvalidXattr)?;
+        assert_eq!(value.bytes(), expected.as_slice());
+    }
+    Ok(())
+}
+
+#[test]
 fn attribute_value_initializers_write_each_block_once_and_zero_the_tail() -> Result<()> {
     let mut fixture = fixture_with_incompatible_features(0x400)?;
     let node = NodeId::File(fixture.a);

@@ -424,13 +424,15 @@ impl MetadataMutation<'_, '_> {
         &mut self,
         reference: xattr_storage::AttributeValueReference,
     ) -> Result<XattrValue> {
-        let header = match self.inode_updates.find(reference.inode) {
-            Some(StagedInodeRecord::Attribute(record)) => record.parse()?,
+        let (header, staged) = match self.inode_updates.find(reference.inode) {
+            Some(StagedInodeRecord::Attribute(record)) => (record.parse()?, true),
             Some(_) => return Err(Error::InvalidXattr),
-            None => self
-                .volume
-                .read_raw_inode_record(reference.inode)?
-                .attribute_header()?,
+            None => (
+                self.volume
+                    .read_raw_inode_record(reference.inode)?
+                    .attribute_header()?,
+                false,
+            ),
         };
         let data = header.data();
         if data.size().to_usize()? != reference.size {
@@ -464,7 +466,12 @@ impl MetadataMutation<'_, '_> {
                         block,
                         bytes.get_mut(start..end).ok_or(Error::DeviceRange)?,
                     )?;
-                } else {
+                } else if !staged
+                    || !self.copy_staged_file_block_prefix(
+                        block,
+                        bytes.get_mut(start..end).ok_or(Error::DeviceRange)?,
+                    )?
+                {
                     let payload = self.file_block_bytes(block)?;
                     let count = end.checked_sub(start).ok_or(Error::ArithmeticOverflow)?;
                     memory::copy_exact(

@@ -171,6 +171,43 @@ impl MetadataMutation<'_, '_> {
         )
     }
 
+    /// Copies a prefix only when the newest overlapping write is the exact full block.
+    /// Otherwise the caller must use the ordinary full-block read and overlay path.
+    /// # Errors
+    /// Returns a checked-copy failure.
+    pub(super) fn copy_staged_file_block_prefix(
+        &self,
+        physical: BlockAddress,
+        bytes: &mut [u8],
+    ) -> Result<bool> {
+        let Ok((offset, end, width)) = self.file_block_span(physical) else {
+            return Ok(false);
+        };
+        let start = offset.get();
+        for write in self.file_writes.iter().rev() {
+            let write_start = write.write.offset.get();
+            let payload = &write.write.bytes;
+            let Some(write_end) = u64::try_from(payload.len())
+                .ok()
+                .and_then(|length| write_start.checked_add(length))
+            else {
+                return Ok(false);
+            };
+            if start.max(write_start) >= end.min(write_end) {
+                continue;
+            }
+            if write.block != physical || write_start != start || payload.len() != width {
+                return Ok(false);
+            }
+            let Some(prefix) = payload.get(..bytes.len()) else {
+                return Ok(false);
+            };
+            memory::copy_exact(bytes, prefix)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Computes a complete physical block's byte bounds and exact output width.
     /// # Errors
     /// Returns an error when the block address or output width cannot be represented.
