@@ -82,10 +82,8 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
                     bitmap.bytes.as_slice(),
                 )?;
             }
-            writes.try_push(RangeWrite {
-                offset: descriptor.offset(),
-                bytes: memory::copied_slice(descriptor.bytes())?,
-            })?;
+            let (offset, bytes) = descriptor.into_write_parts();
+            writes.try_push(RangeWrite { offset, bytes })?;
         }
         if !self.free_clusters_delta.is_zero()
             || self.free_inodes_delta != 0
@@ -100,10 +98,8 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
         for inode in self.inode_updates.resolved()? {
             let mut inode = inode.try_clone()?;
             inode.refresh_checksum(&self.volume.superblock)?;
-            writes.try_push(RangeWrite {
-                offset: inode.offset(),
-                bytes: memory::copied_slice(inode.bytes())?,
-            })?;
+            let (offset, bytes) = inode.into_write_parts();
+            writes.try_push(RangeWrite { offset, bytes })?;
         }
         Ok(writes)
     }

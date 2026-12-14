@@ -279,12 +279,19 @@ impl BlockGroupDescriptor {
         })
     }
 
+    /// Moves the descriptor-table offset and mutated bytes into the write plan.
+    pub(crate) fn into_write_parts(self) -> (ByteOffset, Vec<u8>) {
+        (self.offset, self.bytes)
+    }
+
     /// Returns the descriptor-table offset that must be rewritten after mutation.
+    #[cfg(test)]
     pub(crate) const fn offset(&self) -> ByteOffset {
         self.offset
     }
 
     /// Returns raw descriptor bytes with all in-memory mutations applied.
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
     }

@@ -912,24 +912,16 @@ impl StagedInodeRecord {
         }
     }
 
-    /// Returns this staged image's device offset.
-    pub(super) const fn offset(&self) -> ByteOffset {
-        match self {
-            Self::Live(record) => record.raw.offset(),
-            Self::Attribute(record) => record.raw.offset(),
-            Self::Deleted(record) => record.raw.offset(),
-            Self::Recovering(record) => record.raw().offset(),
-        }
-    }
-
-    /// Returns the serialized staged inode bytes.
-    pub(super) fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Live(record) => record.raw.bytes(),
-            Self::Attribute(record) => record.raw.bytes(),
-            Self::Deleted(record) => record.raw.bytes(),
-            Self::Recovering(record) => record.raw().bytes(),
-        }
+    /// Moves this record's device offset and owned serialized bytes into the write plan.
+    pub(super) fn into_write_parts(self) -> (ByteOffset, Vec<u8>) {
+        let raw = match self {
+            Self::Live(record) => record.raw,
+            Self::Attribute(record) => record.raw,
+            Self::Deleted(record) => record.raw,
+            Self::Recovering(RecoverableOrphanInode::Unlinked(raw)) => raw,
+            Self::Recovering(RecoverableOrphanInode::Truncating(record)) => record.raw,
+        };
+        (raw.offset(), raw.bytes)
     }
 }
 
@@ -1737,6 +1729,25 @@ impl<Bytes: AsRef<[u8]>> RawInodeRecord<Bytes> {
     reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
 )]
 mod tests {
+    #[test]
+    fn staged_inode_commit_parts_move_the_independent_copy() -> Result<()> {
+        let mut source = initialized_file(12)?;
+        source.raw.offset = ByteOffset::new(0x123400);
+        let source = StagedInodeRecord::Live(source);
+        let copied = source.try_clone()?;
+        let (StagedInodeRecord::Live(original), StagedInodeRecord::Live(copy)) = (&source, &copied)
+        else {
+            return Err(Error::InvalidInode);
+        };
+        let copied_bytes = copy.raw.bytes().as_ptr();
+        let (offset, bytes) = copied.into_write_parts();
+        assert_eq!(offset, ByteOffset::new(0x123400));
+        assert_eq!(bytes.as_ptr(), copied_bytes);
+        assert_ne!(bytes.as_ptr(), original.raw.bytes().as_ptr());
+        assert_eq!(bytes, original.raw.bytes());
+        Ok(())
+    }
+
     #[test]
     fn extent_delta_metadata_preserves_mapping_and_derived_block_charge() {
         let result = (|| -> Result<()> {
