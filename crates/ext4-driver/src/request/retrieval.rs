@@ -151,17 +151,6 @@ enum EnumerationEnd {
     More,
 }
 
-/// Owned page assembled before any requestor-output publication.
-#[derive(Debug)]
-struct RetrievalPage {
-    /// Actual first VCN represented by this page.
-    start: VirtualCluster,
-    /// Ordered records, bounded by captured output capacity.
-    runs: DriverVec<RetrievalRun>,
-    /// Determines success or overflow while retaining the same returned-byte contract.
-    end: EnumerationEnd,
-}
-
 /// Observes one or more complete allocation units, inspecting fragments only at BIGALLOC edges.
 /// # Errors
 /// Returns backing I/O, malformed projection, or checked-coordinate failures.
@@ -279,71 +268,78 @@ fn count_runs(
     Ok(count)
 }
 
-impl RetrievalPage {
-    /// Collects only records fitting the output page, with one lookahead to classify overflow.
-    /// # Errors
-    /// Returns short-buffer, end-of-file, allocation, malformed extent, or observation failures.
-    fn collect(
-        start: VirtualCluster,
-        geometry: ClusterGeometry,
-        capacity: usize,
-        mut observe: impl FnMut(FileOffset) -> DriverResult<Option<AllocationSegment>>,
-    ) -> DriverResult<Self> {
-        let maximum = capacity
-            .checked_sub(HEADER_BYTES)
-            .ok_or(DriverError::BufferTooSmall)?
-            / EXTENT_BYTES;
-        if maximum == 0 {
-            return Err(DriverError::BufferTooSmall);
+/// Appends one complete wire record with bounded, opportunistic spare capacity.
+/// # Errors
+/// Returns the required record's allocation failure. Failure to reserve extra space is harmless.
+fn append_wire_record(
+    bytes: &mut DriverVec<u8>,
+    capacity: usize,
+    fields: [[u8; 8]; 2],
+) -> DriverResult<()> {
+    const MAX_SPARE: usize = 4096;
+    let used = bytes.len();
+    if used.is_power_of_two() || used.is_multiple_of(MAX_SPARE) {
+        let extra = used.min(MAX_SPARE).min(capacity.saturating_sub(used));
+        if extra > EXTENT_BYTES && bytes.try_reserve_exact(extra).is_err() {
+            bytes.try_reserve_exact(EXTENT_BYTES)?;
         }
-        let mut runs = DriverVec::new();
-        let end = walk_runs(start, geometry, &mut observe, |run| {
-            runs.try_push(run)?;
-            Ok(runs.len() < maximum)
-        })?;
-        Ok(Self { start, runs, end })
     }
+    bytes.try_extend_from_copy_slice(fields.as_flattened())
+}
 
-    /// Encodes only initialized returned bytes; alignment padding is zero and tail is untouched.
-    /// # Errors
-    /// Returns allocation or signed-wire representability failures before publication.
-    fn encode(&self) -> DriverResult<(DriverVec<u8>, IrpCompletion)> {
-        let length = self
-            .runs
-            .len()
-            .checked_mul(EXTENT_BYTES)
-            .and_then(|bytes| bytes.checked_add(HEADER_BYTES))
-            .ok_or(DriverError::InvalidParameter)?;
-        let mut bytes = DriverVec::try_repeated_copy(0, length)?;
-        let mut output = LittleEndianOutput::new(bytes.as_mut_slice());
-        output.write_u32(
-            WireOffset::new(0),
-            u32::try_from(self.runs.len()).map_err(|_| DriverError::InvalidParameter)?,
-        )?;
-        output.write_i64(
-            WireOffset::new(8),
-            i64::try_from(self.start.0).map_err(|_| DriverError::InvalidParameter)?,
-        )?;
-        for (index, run) in self.runs.iter().enumerate() {
-            let offset = index
-                .checked_mul(EXTENT_BYTES)
-                .and_then(|bytes| bytes.checked_add(HEADER_BYTES))
-                .ok_or(DriverError::InvalidParameter)?;
-            output.write_i64(
-                WireOffset::new(offset),
-                i64::try_from(run.end.0).map_err(|_| DriverError::InvalidParameter)?,
-            )?;
-            output.write_i64(
-                WireOffset::new(offset.checked_add(8).ok_or(DriverError::InvalidParameter)?),
-                run.physical.map_or(-1, |cluster| cluster.0),
-            )?;
-        }
-        let completion = match self.end {
-            EnumerationEnd::Complete => IrpCompletion::from_usize(length)?,
-            EnumerationEnd::More => IrpCompletion::buffer_overflow(length)?,
-        };
-        Ok((bytes, completion))
+/// Encodes only completed runs fitting the output page, with the original overflow lookahead.
+/// # Errors
+/// Returns short-buffer, end-of-file, allocation, signed-wire, extent, or observation failures.
+fn retrieval_pointers(
+    start: VirtualCluster,
+    geometry: ClusterGeometry,
+    capacity: usize,
+    observe: impl FnMut(FileOffset) -> DriverResult<Option<AllocationSegment>>,
+) -> DriverResult<(DriverVec<u8>, IrpCompletion)> {
+    let maximum = capacity
+        .checked_sub(HEADER_BYTES)
+        .ok_or(DriverError::BufferTooSmall)?
+        / EXTENT_BYTES;
+    if maximum == 0 {
+        return Err(DriverError::BufferTooSmall);
     }
+    let mut bytes = DriverVec::new();
+    let mut count = 0_usize;
+    let mut last_end = start;
+    let end = walk_runs(start, geometry, observe, |run| {
+        if count == 0 {
+            bytes.try_extend_from_copy_slice(&[0; HEADER_BYTES])?;
+        }
+        append_wire_record(
+            &mut bytes,
+            capacity,
+            [
+                run.end.0.to_le_bytes(),
+                run.physical.map_or(-1, |cluster| cluster.0).to_le_bytes(),
+            ],
+        )?;
+        last_end = run.end;
+        count = count.checked_add(1).ok_or(DriverError::InvalidParameter)?;
+        Ok(count < maximum)
+    })?;
+    // NextVcn advances monotonically. A representable last VCN makes all previously
+    // written unsigned byte patterns the correct signed Windows wire representation.
+    i64::try_from(last_end.0).map_err(|_| DriverError::InvalidParameter)?;
+    let length = bytes.len();
+    let mut output = LittleEndianOutput::new(bytes.as_mut_slice());
+    output.write_u32(
+        WireOffset::new(0),
+        u32::try_from(count).map_err(|_| DriverError::InvalidParameter)?,
+    )?;
+    output.write_i64(
+        WireOffset::new(8),
+        i64::try_from(start.0).map_err(|_| DriverError::InvalidParameter)?,
+    )?;
+    let completion = match end {
+        EnumerationEnd::Complete => IrpCompletion::from_usize(length)?,
+        EnumerationEnd::More => IrpCompletion::buffer_overflow(length)?,
+    };
+    Ok((bytes, completion))
 }
 
 /// Handles a file/directory allocation query using the operation's immutable epoch and transcript.
@@ -374,8 +370,7 @@ pub(crate) fn query(
     };
     let (bytes, completion) = match start {
         AllocationStart::Pointers(vcn) => {
-            RetrievalPage::collect(VirtualCluster(vcn), clusters, target.capacity(), observe)?
-                .encode()?
+            retrieval_pointers(VirtualCluster(vcn), clusters, target.capacity(), observe)?
         }
         AllocationStart::Count(vcn) => {
             let count = count_runs(VirtualCluster(vcn), clusters, observe)?;
@@ -441,7 +436,7 @@ fn allocated_ranges(
             return Err(ext4_core::Error::InvalidExtentTree.into());
         }
         if allocated && first.is_none() {
-            if bytes.len() / 16 >= capacity / 16 {
+            if bytes.len() / EXTENT_BYTES >= capacity / EXTENT_BYTES {
                 let completion = IrpCompletion::buffer_overflow(bytes.len())?;
                 return Ok((bytes, completion));
             }
@@ -454,8 +449,11 @@ fn allocated_ranges(
             let length = stop
                 .checked_sub(offset)
                 .ok_or(DriverError::InvalidParameter)?;
-            bytes.try_extend_from_copy_slice(&offset.to_le_bytes())?;
-            bytes.try_extend_from_copy_slice(&length.to_le_bytes())?;
+            append_wire_record(
+                &mut bytes,
+                capacity,
+                [offset.to_le_bytes(), length.to_le_bytes()],
+            )?;
         }
         cursor = next;
     }
@@ -820,11 +818,10 @@ mod tests {
             (5, 7, 200, EnumerationEnd::Complete),
             (1, 2, 101, EnumerationEnd::More),
         ] {
-            let page = RetrievalPage::collect(VirtualCluster(start), geometry, 47, |offset| {
-                observe(offset, &intervals)
-            })?;
-            assert_eq!(page.end, end);
-            let (bytes, completion) = page.encode()?;
+            let (bytes, completion) =
+                retrieval_pointers(VirtualCluster(start), geometry, 47, |offset| {
+                    observe(offset, &intervals)
+                })?;
             let mut expected = [0_u8; 32];
             for (chunk, field) in expected.as_chunks_mut::<8>().0.iter_mut().zip([
                 1_u64.to_le_bytes(),
@@ -850,6 +847,48 @@ mod tests {
     }
 
     #[test]
+    fn fragmented_controls_fill_only_complete_wire_records() -> DriverResult<()> {
+        let geometry = ClusterGeometry {
+            origin: 0,
+            bytes: 4096,
+            count: 1000,
+        };
+        let intervals = [
+            (0, 4096, Some(40960)),
+            (4096, 8192, None),
+            (8192, 12288, Some(81920)),
+            (12288, 16384, None),
+            (16384, 20480, Some(122880)),
+            (20480, 24576, None),
+            (24576, 28672, Some(163840)),
+        ];
+        let map = |offset| observe(offset, &intervals);
+        let (bytes, completion) = retrieval_pointers(VirtualCluster(0), geometry, 101, map)?;
+        assert_eq!(completion, IrpCompletion::buffer_overflow(96)?);
+        assert_eq!(
+            bytes.as_slice(),
+            [5_i64, 0, 1, 10, 2, -1, 3, 20, 4, -1, 5, 30]
+                .map(i64::to_le_bytes)
+                .concat()
+        );
+        let (bytes, completion) = retrieval_pointers(VirtualCluster(5), geometry, 48, map)?;
+        assert_eq!(completion, IrpCompletion::from_usize(48)?);
+        assert_eq!(
+            bytes.as_slice(),
+            [2_i64, 5, 6, -1, 7, 40].map(i64::to_le_bytes).concat()
+        );
+        let (bytes, completion) = allocated_ranges(FileOffset::ZERO, 28672, 4096, 55, map)?;
+        assert_eq!(completion, IrpCompletion::buffer_overflow(48)?);
+        assert_eq!(
+            bytes.as_slice(),
+            [0_u64, 4096, 8192, 4096, 16384, 4096]
+                .map(u64::to_le_bytes)
+                .concat()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn bigalloc_fragments_and_partial_final_cluster_report_physical_allocation() -> DriverResult<()>
     {
         let geometry = ClusterGeometry {
@@ -863,17 +902,13 @@ mod tests {
             (8192, 16384, None),
             (16384, 24576, Some(344064)),
         ];
-        let page = RetrievalPage::collect(VirtualCluster(0), geometry, 32, |offset| {
+        let (bytes, completion) = retrieval_pointers(VirtualCluster(0), geometry, 32, |offset| {
             observe(offset, &intervals)
         })?;
-        assert_eq!(page.end, EnumerationEnd::Complete);
+        assert_eq!(completion, IrpCompletion::from_usize(32)?);
         assert_eq!(
-            page.runs.as_slice(),
-            [RetrievalRun {
-                start: VirtualCluster(0),
-                end: VirtualCluster(2),
-                physical: Some(VolumeCluster(20))
-            }]
+            bytes.as_slice(),
+            [1_u64, 0, 2, 20].map(u64::to_le_bytes).concat()
         );
         Ok(())
     }
@@ -886,15 +921,15 @@ mod tests {
             count: 1000,
         };
         assert_eq!(
-            RetrievalPage::collect(VirtualCluster(0), geometry, 31, |_| Ok(None)).err(),
+            retrieval_pointers(VirtualCluster(0), geometry, 31, |_| Ok(None)).err(),
             Some(DriverError::BufferTooSmall)
         );
         assert_eq!(
-            RetrievalPage::collect(VirtualCluster(0), geometry, 32, |_| Ok(None)).err(),
+            retrieval_pointers(VirtualCluster(0), geometry, 32, |_| Ok(None)).err(),
             Some(DriverError::EndOfFile)
         );
         assert_eq!(
-            RetrievalPage::collect(
+            retrieval_pointers(
                 VirtualCluster(u64::try_from(i64::MAX).map_err(|_| DriverError::InvalidParameter)?),
                 geometry,
                 32,
@@ -904,7 +939,7 @@ mod tests {
             Some(DriverError::InvalidParameter)
         );
         assert_eq!(
-            RetrievalPage::collect(VirtualCluster(0), geometry, 32, |_| Err(
+            retrieval_pointers(VirtualCluster(0), geometry, 32, |_| Err(
                 ext4_core::Error::DeviceIo.into()
             ))
             .err(),
@@ -912,7 +947,7 @@ mod tests {
         );
         let bad = [(0, 4096, Some(4097))];
         assert_eq!(
-            RetrievalPage::collect(VirtualCluster(0), geometry, 32, |offset| observe(
+            retrieval_pointers(VirtualCluster(0), geometry, 32, |offset| observe(
                 offset, &bad
             ))
             .err(),
@@ -920,7 +955,7 @@ mod tests {
         );
         let outside = [(0, 8192, Some(4091904))];
         assert_eq!(
-            RetrievalPage::collect(VirtualCluster(0), geometry, 32, |offset| observe(
+            retrieval_pointers(VirtualCluster(0), geometry, 32, |offset| observe(
                 offset, &outside
             ))
             .err(),
@@ -928,7 +963,7 @@ mod tests {
         );
         let conflict = [(0, 4096, Some(0)), (4096, 8192, Some(20480))];
         assert_eq!(
-            RetrievalPage::collect(
+            retrieval_pointers(
                 VirtualCluster(0),
                 ClusterGeometry {
                     origin: 0,
