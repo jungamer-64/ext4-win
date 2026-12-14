@@ -17,6 +17,8 @@ use wdk_sys::FILE_QUOTA_INFORMATION;
 const SID_OFFSET: usize = core::mem::offset_of!(FILE_QUOTA_INFORMATION, Sid);
 /// Subsequent FILE_QUOTA_INFORMATION records begin on an eight-byte boundary.
 const ALIGNMENT: usize = 8;
+/// Byte windows for optional private reply growth; never preallocate the whole caller buffer.
+const REPLY_RESERVE_WINDOW: usize = 1024;
 /// UID at which a restarted scan begins.
 const FIRST_USER: Ext4Uid = Ext4Uid::from_u32(0);
 
@@ -98,9 +100,8 @@ impl Reply {
         let length = SID_OFFSET
             .checked_add(sid.bytes().len())
             .ok_or(DriverError::InvalidBufferSize)?;
-        let offset = self
-            .bytes
-            .len()
+        let old_len = self.bytes.len();
+        let offset = old_len
             .checked_next_multiple_of(ALIGNMENT)
             .ok_or(DriverError::InvalidBufferSize)?;
         let end = offset
@@ -148,7 +149,17 @@ impl Reply {
             record.limit,
         )?;
         output.write_bytes(WireOffset::new(SID_OFFSET), sid.bytes())?;
+        let second_record = self.last == Some(0);
         self.last = Some(offset);
+        // Only reserve ahead after a complete record is admitted; the next resize still
+        // owns required allocation and zeroes only the bytes actually published.
+        if (second_record || old_len / REPLY_RESERVE_WINDOW != end / REPLY_RESERVE_WINDOW)
+            && let Some(boundary) = end.checked_next_multiple_of(REPLY_RESERVE_WINDOW)
+            && let Some(spare) = boundary.min(self.capacity).checked_sub(end)
+            && spare != 0
+        {
+            let _hint = self.bytes.try_reserve_exact(spare);
+        }
         Ok(None)
     }
 
@@ -381,6 +392,81 @@ mod tests {
             0
         );
         assert_eq!(tail.get(40..), Some(next.bytes()));
+        Ok(())
+    }
+
+    /// Exercises a multi-window quota reply and both empty and nonempty short pages.
+    /// # Errors
+    /// Returns fixture SID, allocation, or wire decoding failures.
+    /// # Panics
+    /// Panics if record limits, padding, terminal offsets or completion information change.
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "the assertions distinguish wire layout defects from fallible fixture setup"
+    )]
+    #[test]
+    fn quota_reply_preserves_large_aligned_pages_and_first_unfitted_sid() -> DriverResult<()> {
+        const COUNT: usize = 1024;
+        const LENGTH: usize = 68;
+        const STRIDE: usize = 72;
+        let sid = |user| alloc::format!("S-1-5-21-1-2-3-{user}").parse::<Sid>();
+        let accounting = NativeAccounting {
+            used: 4096,
+            threshold: 8192,
+            limit: -1,
+        };
+        let mut reply = Reply {
+            bytes: DriverVec::new(),
+            last: None,
+            capacity: LENGTH - 1,
+        };
+        let required = reply.append(sid(1000)?, accounting)?;
+        assert_eq!(required, Some(LENGTH));
+        assert_eq!(reply.last, None);
+        assert!(reply.bytes.is_empty());
+        assert_eq!(
+            reply.completion(required, wdk_sys::STATUS_NO_MORE_ENTRIES)?,
+            IrpCompletion::buffer_too_small(LENGTH)?
+        );
+
+        reply.capacity = (COUNT - 1) * STRIDE + LENGTH;
+        for user in 1000..1000 + COUNT {
+            assert_eq!(reply.append(sid(user)?, accounting)?, None);
+        }
+        let required = reply.append(sid(1000 + COUNT)?, accounting)?;
+        assert_eq!(required, Some(LENGTH));
+        assert_eq!(reply.last, Some((COUNT - 1) * STRIDE));
+        assert_eq!(reply.bytes.len(), reply.capacity);
+        assert_eq!(
+            reply.completion(required, wdk_sys::STATUS_NO_MORE_ENTRIES)?,
+            IrpCompletion::from_usize(reply.capacity)?
+        );
+        let (full, tail) = reply.bytes.as_slice().as_chunks::<STRIDE>();
+        assert_eq!(full.len(), COUNT - 1);
+        assert_eq!(tail.len(), LENGTH);
+        for (index, wire) in full
+            .iter()
+            .map(|row| row.as_slice())
+            .chain(core::iter::once(tail))
+            .enumerate()
+        {
+            let terminal = index + 1 == COUNT;
+            let record = LittleEndianInput::new(wire);
+            assert_eq!(
+                record.read_u32(WireOffset::new(0))?,
+                if terminal { 0 } else { 72 }
+            );
+            assert_eq!(record.read_u32(WireOffset::new(4))?, 28);
+            assert_eq!(record.read_i64(WireOffset::new(16))?, 4096);
+            let expected = sid(1000 + index)?;
+            assert_eq!(wire.get(SID_OFFSET..LENGTH), Some(expected.bytes()));
+            let padding = if terminal {
+                &[][..]
+            } else {
+                &[0; STRIDE - LENGTH][..]
+            };
+            assert_eq!(wire.get(LENGTH..), Some(padding));
+        }
         Ok(())
     }
 
