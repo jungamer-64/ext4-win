@@ -1,6 +1,7 @@
 //! Read admission and epoch validation until a top-level read can complete.
 
 use super::*;
+use crate::request::file_info::DirectReadScratch;
 
 /// Read-only request retaining handle authority through current committed read admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -159,6 +160,8 @@ struct ReadRequestOperation {
     request: PreparedReadRequest,
     /// Mutable CNG objects and work buffers owned across every read suspension.
     crypto: CngOperation,
+    /// Lazily allocated direct-read window retained across lower completions.
+    direct_scratch: DirectReadScratch,
     /// Explicit operation phase.
     state: ReadOperationState,
 }
@@ -231,6 +234,7 @@ impl ReadRequestOperation {
                     devices,
                     request,
                     crypto,
+                    direct_scratch: DirectReadScratch::new(),
                     state,
                 }
             },
@@ -262,10 +266,11 @@ impl ReadRequestOperation {
         owned: &mut OwnedIrp,
         access: &MountedVolumeAccess<'_>,
         read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
+        direct_scratch: &mut DirectReadScratch,
     ) -> DriverResult<IrpCompletion> {
         match request {
             PreparedReadRequest::Data(authority) => {
-                crate::request::file_info::read(owned.request(), read, authority)
+                crate::request::file_info::read(owned.request(), read, authority, direct_scratch)
             }
             PreparedReadRequest::Stat(mapping) => {
                 crate::request::file_info::query_stat(owned.request(), read, &mapping.get().map)
@@ -539,6 +544,7 @@ impl MountedVolumeOperation for ReadRequestOperation {
                         start,
                         requested,
                     } => {
+                        self.direct_scratch.release();
                         self.state = ReadOperationState::Cached { start, requested };
                         return OperationTransition::SubmitPassiveWork {
                             work: crate::irp::PassiveWork::Read {
@@ -561,6 +567,7 @@ impl MountedVolumeOperation for ReadRequestOperation {
                 }
             }
             let request = &self.request;
+            let direct_scratch = &mut self.direct_scratch;
             let transition = access.with_metadata_cache(|cache, access| {
                 read.run(
                     core_event,
@@ -569,7 +576,13 @@ impl MountedVolumeOperation for ReadRequestOperation {
                         Err(error) => return ReadTransition::Complete(Ok(Err(error))),
                     },
                     &mut self.crypto,
-                    |pass| match Self::execute_pass(request, &mut owned, access, pass) {
+                    |pass| match Self::execute_pass(
+                        request,
+                        &mut owned,
+                        access,
+                        pass,
+                        direct_scratch,
+                    ) {
                         Err(DriverError::Core(Error::OperationSuspended)) => {
                             Err(Error::OperationSuspended)
                         }

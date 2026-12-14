@@ -51,3 +51,49 @@ fn data_transfer_windows_partition_the_exact_request() {
     );
     assert_eq!(minimum.next_window(), Ok(None));
 }
+
+#[test]
+fn direct_read_scratch_keeps_one_bounded_zeroed_replay_window() {
+    let Some(total) = core::num::NonZeroUsize::new(
+        super::MAX_DATA_TRANSFER_WINDOW_BYTES
+            .saturating_mul(2)
+            .saturating_add(17),
+    ) else {
+        return;
+    };
+    let mut scratch = super::DirectReadScratch::new();
+    assert!(scratch.bytes.is_empty());
+    let windows = super::DataTransferWindows::new(total);
+    let first = scratch.prepare_pass(&windows);
+    assert!(first.is_ok());
+    let Ok(first) = first else {
+        return;
+    };
+    assert_eq!(first.len(), super::MAX_DATA_TRANSFER_WINDOW_BYTES);
+    assert!(first.iter().all(|byte| *byte == 0));
+    let address = first.as_ptr();
+    first.fill(0xa5);
+
+    // Simulate restarting an interrupted pass with the same sealed request length.
+    let restarted = super::DataTransferWindows::new(total);
+    let replay = scratch.prepare_pass(&restarted);
+    assert!(replay.is_ok());
+    let Ok(replay) = replay else {
+        return;
+    };
+    assert_eq!(replay.as_ptr(), address);
+    assert_eq!(replay.len(), super::MAX_DATA_TRANSFER_WINDOW_BYTES);
+    assert!(replay.iter().all(|byte| *byte == 0));
+
+    scratch.release();
+    assert!(scratch.bytes.is_empty());
+    let Some(short) = core::num::NonZeroUsize::new(17) else {
+        return;
+    };
+    assert_eq!(
+        scratch
+            .prepare_pass(&super::DataTransferWindows::new(short))
+            .as_deref(),
+        Ok([0_u8; 17].as_slice()),
+    );
+}

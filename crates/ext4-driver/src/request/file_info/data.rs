@@ -337,6 +337,51 @@ struct DataTransferWindows {
     completed: usize,
 }
 
+/// Lazily allocated window owned by the direct-read operation across lower completions.
+pub(crate) struct DirectReadScratch {
+    /// Driver-owned storage; the caller's output is never used as scratch.
+    bytes: DriverVec<u8>,
+}
+
+impl core::fmt::Debug for DirectReadScratch {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("DirectReadScratch")
+            .field("len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DirectReadScratch {
+    /// Starts without a data allocation.
+    pub(crate) const fn new() -> Self {
+        Self {
+            bytes: DriverVec::new(),
+        }
+    }
+
+    /// Discards unused direct-read storage before handing a read to the cache path.
+    pub(crate) fn release(&mut self) {
+        self.bytes = DriverVec::new();
+    }
+
+    /// Prepares the same zeroed bounded window for a fresh, replayable read pass.
+    /// # Errors
+    /// Returns allocation failure on first use or an invariant error if the captured size changes.
+    fn prepare_pass(&mut self, windows: &DataTransferWindows) -> DriverResult<&mut [u8]> {
+        let capacity = windows.snapshot_capacity();
+        if self.bytes.is_empty() {
+            self.bytes = DriverVec::try_repeated_copy(0_u8, capacity)?;
+        } else {
+            if self.bytes.len() != capacity {
+                return Err(DriverError::InternalInvariantViolation);
+            }
+            self.bytes.as_mut_slice().fill(0);
+        }
+        Ok(self.bytes.as_mut_slice())
+    }
+}
+
 /// Driver-visible values prepared before a write mutation issues lower I/O.
 #[derive(Debug)]
 pub(crate) struct PreparedWritePublication {
@@ -421,8 +466,9 @@ pub(crate) fn read(
     request: PendingIrpLease<'_>,
     read: &mut impl CommittedReadPass,
     authority: &RegularFileDataAuthority,
+    scratch: &mut DirectReadScratch,
 ) -> DriverResult<IrpCompletion> {
-    read_regular_file_by_transfer_mode(request, read, authority)
+    read_regular_file_by_transfer_mode(request, read, authority, scratch)
 }
 
 /// Executes regular file data writes.
@@ -803,8 +849,9 @@ fn read_regular_file_by_transfer_mode(
     request: PendingIrpLease<'_>,
     read: &mut impl CommittedReadPass,
     authority: &RegularFileDataAuthority,
+    scratch: &mut DirectReadScratch,
 ) -> DriverResult<IrpCompletion> {
-    read_regular_file_direct(request, read, authority)
+    read_regular_file_direct(request, read, authority, scratch)
 }
 
 /// Executes the actor-owned journal mutation after top-level cache dispatch declined the write.
@@ -831,6 +878,7 @@ fn read_regular_file_direct(
     mut request: PendingIrpLease<'_>,
     read: &mut impl CommittedReadPass,
     authority: &RegularFileDataAuthority,
+    scratch: &mut DirectReadScratch,
 ) -> DriverResult<IrpCompletion> {
     let stack = request.prepared_read()?.stack();
     let cache_policy = request.prepared_read()?.cache_policy();
@@ -897,11 +945,10 @@ fn read_regular_file_direct(
 
     let total = NonZeroUsize::new(range.length()).ok_or(DriverError::InternalInvariantViolation)?;
     let mut windows = DataTransferWindows::new(total);
-    let mut snapshot = DriverVec::try_repeated_copy(0_u8, windows.snapshot_capacity())?;
+    let snapshot = scratch.prepare_pass(&windows)?;
     let mut bytes_read = 0_usize;
     while let Some(window) = windows.next_window()? {
         let chunk = snapshot
-            .as_mut_slice()
             .get_mut(..window.length())
             .ok_or(DriverError::InternalInvariantViolation)?;
         let chunk_offset = range.start().checked_add_len(window.offset())?;
