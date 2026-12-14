@@ -78,6 +78,17 @@ impl RecoveryOverlay {
             .and_then(|value| value.checked_add(bytes.len()))
             .ok_or(Error::ArithmeticOverflow)?;
         self.require_budget(payload, count.max(self.images.capacity()))?;
+        if let Some(index) = replaced
+            && previous == bytes.len()
+        {
+            // This admission already charges the existing exact payload and index capacities.
+            // Keep the fresh-allocation path for an oversized buffer, which might cost less.
+            let image = self.images.get_mut(index).ok_or(Error::InvalidWriteRange)?;
+            memory::copy_exact(&mut image.bytes, bytes)?;
+            // Like the allocating path, this replacement must come after partial overlaps.
+            let image = self.images.try_remove_at(index)?;
+            return self.images.try_push(image);
+        }
         let replacement = memory::copied_slice(bytes)?;
         let payload = self
             .payload_bytes
@@ -221,21 +232,52 @@ mod tests {
         images.write(
             StorageTarget::ExternalJournal,
             ByteOffset::new(4),
-            b"journal",
+            b"jrnlog",
         )?;
+        let first = images.images.first().ok_or(Error::InvalidWriteRange)?;
+        let pointer = first.bytes.as_ptr();
+        let exact_capacity = first.bytes.capacity() == first.bytes.len();
+        let count = images.images.len();
+        let index_capacity = images.images.capacity();
+        let payload = images.payload_bytes;
+        if exact_capacity {
+            // Use only the charge for the already accepted replay images.
+            let budget = index_capacity
+                .checked_mul(size_of::<RecoveryImage>())
+                .and_then(|index| index.checked_add(payload))
+                .and_then(|bytes| {
+                    bytes.checked_add(ext4_shared::Shared::<RecoveryOverlay>::allocation_size())
+                })
+                .ok_or(Error::ArithmeticOverflow)?;
+            images.limit = RecoveryMemoryLimit::new(budget)?;
+        }
         let mut out = [0; 6];
         assert!(images.read(StorageTarget::Filesystem, ByteOffset::new(4), &mut out)?);
         assert_eq!(&out, b"abXYZf");
         images.write(StorageTarget::Filesystem, ByteOffset::new(4), b"ABCDEF")?;
         assert!(images.read(StorageTarget::Filesystem, ByteOffset::new(4), &mut out)?);
         assert_eq!(&out, b"ABCDEF");
-        let mut other = [0; 7];
+        assert_eq!(images.images.len(), count);
+        assert_eq!(images.images.capacity(), index_capacity);
+        if exact_capacity {
+            let latest = images.images.last().ok_or(Error::InvalidWriteRange)?;
+            assert_eq!(latest.bytes.as_ptr(), pointer);
+            assert_eq!(images.payload_bytes, payload);
+        }
+        let mut extends_into_device = [0; 8];
+        assert!(!images.read(
+            StorageTarget::Filesystem,
+            ByteOffset::new(4),
+            &mut extends_into_device
+        )?);
+        assert_eq!(extends_into_device, [0; 8]);
+        let mut other = [0; 6];
         assert!(images.read(
             StorageTarget::ExternalJournal,
             ByteOffset::new(4),
             &mut other
         )?);
-        assert_eq!(&other, b"journal");
+        assert_eq!(&other, b"jrnlog");
         Ok(())
     }
 }
