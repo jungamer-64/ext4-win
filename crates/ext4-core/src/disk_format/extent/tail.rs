@@ -618,6 +618,57 @@ mod tests {
     }
 
     #[test]
+    fn mapping_decodes_full_leaf_and_branch_images_and_keeps_empty_roots_empty() -> Result<()> {
+        let root = serialize_extent_root(&[])?;
+        let MappingEntries::Leaf(empty) =
+            MappingNode::decode(&root, None, NodeRoute::ROOT, None)?.entries
+        else {
+            return Err(Error::InvalidExtentTree);
+        };
+        assert_eq!(empty.capacity(), 0);
+
+        let size = BlockSize::from_superblock_log(0)?;
+        let context = ExtentTreeContext::none();
+        let mut extents = Vec::new();
+        let mut children = Vec::new();
+        for logical in (0_u32..168).step_by(2) {
+            let start = LogicalBlock::from_u32(logical);
+            let block = BlockAddress::new(
+                u64::from(logical)
+                    .checked_add(200)
+                    .ok_or(Error::ArithmeticOverflow)?,
+            );
+            extents.try_push(Extent::initialized(start, ExtentLength::new(1)?, block))?;
+            children.try_push(SerializedNode {
+                first_logical: start,
+                depth: 0,
+                block,
+            })?;
+        }
+        assert_eq!(extents.len(), external_entry_capacity(size)?);
+        let route = NodeRoute::indexed(0, 168);
+        let leaf = serialize_external_extent_node(size, 0, &extents, context)?;
+        let MappingEntries::Leaf(decoded) =
+            MappingNode::decode(&leaf, Some(BlockAddress::new(1)), route, Some(0))?.entries
+        else {
+            return Err(Error::InvalidExtentTree);
+        };
+        assert_eq!(decoded, extents);
+        let branch = serialize_external_index_node(size, 1, &children, context)?;
+        let MappingEntries::Branch(decoded) =
+            MappingNode::decode(&branch, Some(BlockAddress::new(2)), route, Some(1))?.entries
+        else {
+            return Err(Error::InvalidExtentTree);
+        };
+        assert!(
+            decoded.into_iter().eq(children
+                .iter()
+                .map(|node| (node.first_logical.as_u32(), node.block)))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn mapping_reuses_the_decoded_branch_and_only_reads_each_selected_leaf_once() -> Result<()> {
         let mut root = [0; 60];
         write_header(&mut root, 1, 4, 2)?;
@@ -751,6 +802,18 @@ enum MappingEntries {
     Leaf(Vec<Extent>),
 }
 impl MappingNode {
+    /// Hints at the validated count only after the first complete entry is decoded.
+    /// # Errors
+    /// Returns header or ordinary fallible insertion errors.
+    fn push_entry<T>(bytes: &[u8], entries: &mut Vec<T>, entry: T) -> Result<()> {
+        if entries.is_empty() {
+            // A failed hint must not preempt validation of later entries. Fall back to
+            // the same checked growth as a node without a reservation.
+            let _hint = entries.try_reserve_exact(header_entries(bytes)?);
+        }
+        entries.try_push(entry)
+    }
+
     /// Validates a borrowed image and retains only its decoded mapping entries.
     /// # Errors
     /// Returns malformed-node, parent-range, or allocation failures.
@@ -762,13 +825,13 @@ impl MappingNode {
     ) -> Result<Self> {
         let mut leaves = Vec::new();
         let depth = parse_node(bytes, expected_depth, route, |extent| {
-            leaves.try_push(extent)
+            Self::push_entry(bytes, &mut leaves, extent)
         })?;
         let mut branches = Vec::new();
         if depth != 0 {
             for index in 0..header_entries(bytes)? {
                 let key = le_u32(bytes, disk_offset(entry_offset(index)?))?;
-                branches.try_push((key, index_child(bytes, index)?))?;
+                Self::push_entry(bytes, &mut branches, (key, index_child(bytes, index)?))?;
             }
         }
         Ok(Self {
