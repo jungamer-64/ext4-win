@@ -411,6 +411,9 @@ impl QuotaFileEdit {
             self.store(info)?;
         }
         let growing = self.stream.header.end() != self.header.end();
+        // Postimages own their bytes and offsets. Release the old mapping path
+        // and routing page before loading a growth tree or staging any writes.
+        drop(self.stream);
         let mut growth = if growing {
             let raw = mutation.volume.read_live_inode_record(id)?;
             let inode = raw.parse()?;

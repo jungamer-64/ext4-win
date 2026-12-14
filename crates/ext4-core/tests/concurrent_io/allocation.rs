@@ -296,6 +296,71 @@ fn inode_size_limits_survive_commit_and_guard_mount_admission() -> Result<()> {
 }
 
 #[test]
+fn user_quota_growth_and_limit_update_reopen_the_same_ledger() -> Result<()> {
+    use core::num::NonZeroU64;
+    use ext4_core::{QuotaBlocks, QuotaSpaceLimits, QuotaSubject};
+
+    // An empty vfsv1 user ledger has only the info page and the radix root.
+    let mut fixture = Fixture::new()?;
+    let ledger = fixture.a;
+    let mut bytes = vec![0; 2048];
+    for (offset, value) in [(0, 0xd9c0_1f11_u32), (4, 1), (20, 2)] {
+        for (target, byte) in bytes.iter_mut().skip(offset).zip(value.to_le_bytes()) {
+            *target = byte;
+        }
+    }
+    fixture.mutate(|pass| {
+        let file = pass.file(ledger)?;
+        pass.write_file_range(file, FileOffset::ZERO, &bytes)
+    })?;
+    let node = NodeId::File(ledger);
+    let size = fixture_inode_offset(&fixture.disk, node)?
+        .checked_add(4)
+        .ok_or(Error::ArithmeticOverflow)?;
+    // Declare the allocated stream in s_usr_quota_inum and reseal the superblock.
+    for (target, byte) in fixture
+        .disk
+        .filesystem
+        .iter_mut()
+        .skip(1024 + 0x240)
+        .zip(node.inode().as_u32().to_le_bytes())
+    {
+        *target = byte;
+    }
+    fixture.disk.enable_ro_compatible_feature(0x0100)?;
+    fixture.remount()?;
+    let subject = QuotaSubject::User(Ext4Uid::from_u32(2000));
+    assert_eq!(fixture.read(|pass| pass.quota_record(subject))?, None);
+    let free = fixture.epoch.geometry().free_cluster_count().as_u64();
+    for limit in [32, 64] {
+        let hard = NonZeroU64::new(limit).map(QuotaBlocks::from_nonzero_kib);
+        fixture.mutate(|pass| {
+            pass.set_quota_space_limits(subject, QuotaSpaceLimits { soft: None, hard })
+        })?;
+        fixture.remount()?;
+        let record = fixture
+            .read(|pass| pass.quota_record(subject))?
+            .ok_or(Error::InvalidQuota)?;
+        assert_eq!(record.space_hard_limit, hard);
+        assert_eq!(record.space_used.as_u64(), 0);
+        assert_eq!(record.inodes_used.as_u64(), 0);
+        // Three new radix pages and one data page grow the file once, across
+        // a 4 KiB block boundary. Updating the same record needs no new block.
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, size)?, 6 * 1024);
+        assert_eq!(
+            fixture
+                .epoch
+                .geometry()
+                .free_cluster_count()
+                .as_u64()
+                .checked_add(1),
+            Some(free)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn allocation_reservation_and_release_preserve_empty_file_attributes() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let id = fixture.a;
