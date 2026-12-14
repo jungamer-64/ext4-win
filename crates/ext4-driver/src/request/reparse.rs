@@ -524,9 +524,10 @@ impl SymlinkReparseData {
     /// The prefix retains the full `ReparseDataLength`. A smaller output is left unchanged.
     /// # Errors
     ///
-    /// Returns an error when a derived length is not representable or allocation fails.
+    /// Returns an error when a derived length or header range is not representable.
     pub(crate) fn pack_fsctl(&self, output: &mut [u8]) -> DriverResult<ReparseQueryOutput> {
-        let required = self.required_length()?;
+        let layout = self.layout()?;
+        let required = layout.total_length;
         if output.len() >= required {
             return self
                 .pack(UnparsedPathLength::ZERO, output)
@@ -535,14 +536,24 @@ impl SymlinkReparseData {
         if output.len() < MINIMUM_REPARSE_QUERY_OUTPUT_SIZE {
             return Ok(ReparseQueryOutput::TooSmall { required });
         }
-        let mut complete = DriverVec::try_repeated_copy(0_u8, required)?;
-        self.pack(UnparsedPathLength::ZERO, complete.as_mut_slice())?;
-        let prefix = complete
-            .as_slice()
-            .get(..output.len())
+        let written = output.len();
+        let (header, tail) = output
+            .split_at_mut_checked(SYMLINK_PATH_BUFFER_OFFSET)
             .ok_or(DriverError::InternalInvariantViolation)?;
-        crate::memory::copy_exact(output, prefix)?;
-        Ok(ReparseQueryOutput::Truncated(output.len()))
+        self.pack_header(
+            layout,
+            UnparsedPathLength::ZERO,
+            &mut LittleEndianOutput::new(header),
+        )?;
+        for (byte, value) in tail.iter_mut().zip(
+            self.path
+                .as_slice()
+                .iter()
+                .flat_map(|unit| unit.to_le_bytes()),
+        ) {
+            *byte = value;
+        }
+        Ok(ReparseQueryOutput::Truncated(written))
     }
 
     /// Packs a create redirect carrying the checked byte length of the unparsed UTF-16 suffix.
@@ -594,13 +605,31 @@ impl SymlinkReparseData {
         if output.len() < layout.total_length {
             return Err(DriverError::BufferTooSmall);
         }
+        let mut output = LittleEndianOutput::new(output);
+        self.pack_header(layout, unparsed_path_length, &mut output)?;
+        write_utf16(
+            &mut output,
+            SYMLINK_PATH_BUFFER_OFFSET,
+            self.path.as_slice(),
+        )?;
+        Ok(layout.total_length)
+    }
+
+    /// Writes the fixed fields of a complete or truncated symbolic-link record.
+    /// # Errors
+    /// Returns an error if an output field does not fit.
+    fn pack_header(
+        &self,
+        layout: SymlinkReparseLayout,
+        unparsed_path_length: UnparsedPathLength,
+        output: &mut LittleEndianOutput<'_>,
+    ) -> DriverResult<()> {
         let flags = if self.relative {
             wdk_sys::SYMLINK_FLAG_RELATIVE
         } else {
             0
         };
 
-        let mut output = LittleEndianOutput::new(output);
         output.write_u32(wire_offset(0), wdk_sys::IO_REPARSE_TAG_SYMLINK)?;
         output.write_u16(wire_offset(4), layout.reparse_data_length)?;
         output.write_u16(wire_offset(6), unparsed_path_length.wire_value())?;
@@ -608,13 +637,7 @@ impl SymlinkReparseData {
         output.write_u16(wire_offset(10), layout.path_bytes)?;
         output.write_u16(wire_offset(12), 0)?;
         output.write_u16(wire_offset(14), layout.path_bytes)?;
-        output.write_u32(wire_offset(16), flags)?;
-        write_utf16(
-            &mut output,
-            SYMLINK_PATH_BUFFER_OFFSET,
-            self.path.as_slice(),
-        )?;
-        Ok(layout.total_length)
+        output.write_u32(wire_offset(16), flags)
     }
 }
 
@@ -984,6 +1007,41 @@ mod tests {
                 Ok(24)
             );
         }
+    }
+
+    #[test]
+    fn long_unicode_symlink_truncation_preserves_the_exact_odd_wire_prefix() {
+        let mut target = alloc::string::String::from("dir\\é😀\\");
+        target.push_str(&"quarterly-".repeat(18));
+        target.push_str("report.txt");
+        let data = windows_symlink_data(target.as_bytes(), true);
+        assert!(data.is_ok());
+        let Ok(data) = data else {
+            return;
+        };
+        let required = data.required_length();
+        assert!(required.is_ok());
+        let Ok(required) = required else {
+            return;
+        };
+        let mut complete = vec![0xA5; required];
+        assert_eq!(
+            data.pack_fsctl(&mut complete),
+            Ok(ReparseQueryOutput::Complete(required))
+        );
+        let mut partial = [0xA5; 34];
+        let prefix = partial.get_mut(..31);
+        assert!(prefix.is_some());
+        let Some(prefix) = prefix else {
+            return;
+        };
+        assert_eq!(
+            data.pack_fsctl(prefix),
+            Ok(ReparseQueryOutput::Truncated(31))
+        );
+        assert_eq!(partial.get(..31), complete.get(..31));
+        assert_eq!(partial.get(30), Some(&0x3D));
+        assert_eq!(partial.get(31..), Some([0xA5; 3].as_slice()));
     }
 
     #[test]
