@@ -1075,6 +1075,7 @@ fn read_resize_pointer_blocks(
 )]
 mod tests {
     use super::*;
+    use crate::disk::storage::StorageReadOverlay;
 
     /// Drives raw metadata through the production device boundary and counts actual lower reads.
     /// # Errors
@@ -1113,6 +1114,64 @@ mod tests {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    #[test]
+    fn only_empty_sealed_recovery_allows_resident_metadata_ranges() -> Result<()> {
+        let (superblock, _allocation) = allocation_fixture(0, 4096, 128)?;
+        let limit = crate::RecoveryMemoryLimit::DEFAULT;
+        let offset = ByteOffset::new(3072);
+        for target in [
+            None,
+            Some(StorageTarget::Filesystem),
+            Some(StorageTarget::ExternalJournal),
+        ] {
+            let mut recovery = crate::volume::recovery::RecoveryOverlay::new(limit);
+            if let Some(target) = target {
+                recovery.write(target, offset, b"abc")?;
+            }
+            let epoch = crate::CommittedEpoch::initial(
+                superblock,
+                crate::FscryptKeySet::empty(),
+                None,
+                crate::MountAccess::ReadOnly {
+                    recovery: crate::ReadOnlyRecovery::Memory { limit },
+                },
+                crate::volume::session::MountIdentity::new()?,
+                Some(recovery.seal()?),
+            );
+            assert_eq!(epoch.is_passthrough(), target.is_none());
+            let mut cache = crate::MetadataCache::try_new(&epoch)?;
+            let mut transcript = StorageTranscript::new(
+                StorageTarget::Filesystem,
+                DeviceLength::from_bytes(4096 * 1024),
+            );
+            let mut out = [0; 8];
+            assert_eq!(
+                cached_metadata_read(&mut transcript, &epoch, &mut cache, offset, &mut out, b'x')?,
+                1
+            );
+            let expected = match target {
+                Some(StorageTarget::Filesystem) => b"abcxxxxx",
+                _ => b"xxxxxxxx",
+            };
+            assert_eq!(&out, expected);
+            let resident = OperationDevice::with_overlay(
+                &mut transcript,
+                &epoch,
+                Some(cache.access(&epoch).into_block_access()),
+            )
+            .copy_resident_metadata_range(
+                offset,
+                superblock.block_size(),
+                0..out.len(),
+            )?;
+            assert_eq!(
+                resident.as_deref(),
+                target.is_none().then_some(out.as_slice())
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -1199,6 +1258,8 @@ mod tests {
             ),
             alloc::vec![changed],
         )?;
+        assert!(initial.is_passthrough());
+        assert!(!durable.is_passthrough());
         let writes = [
             StorageRequest::Write {
                 target: StorageTarget::Filesystem,

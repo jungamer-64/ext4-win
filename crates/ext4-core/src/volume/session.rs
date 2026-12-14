@@ -705,7 +705,12 @@ impl CommittedEpoch {
 
 impl StorageReadOverlay for CommittedEpoch {
     fn is_passthrough(&self) -> bool {
-        self.overlay.is_empty() && self.recovery.is_none()
+        // A clean read-only memory mount still seals its empty recovery sink.
+        self.overlay.is_empty()
+            && self
+                .recovery
+                .as_ref()
+                .is_none_or(|recovery| recovery.get().is_empty())
     }
 
     fn read(&self, target: StorageTarget, offset: ByteOffset, out: &mut [u8]) -> Result<bool> {

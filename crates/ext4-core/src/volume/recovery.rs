@@ -40,6 +40,11 @@ impl RecoveryOverlay {
         }
     }
 
+    /// True only when neither the filesystem nor the external journal has replay images.
+    pub(super) const fn is_empty(&self) -> bool {
+        self.images.is_empty()
+    }
+
     /// Seals replay storage before it becomes a shared, immutable read source.
     /// # Errors
     /// Returns budget exhaustion or physical allocation failure before mount publication.
