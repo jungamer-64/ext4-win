@@ -7,6 +7,15 @@ use crate::volume::fast_commit::ResolvedDeltaImages;
 use crate::volume::inode_record::DeltaInodeImage;
 use crate::volume::orphan::ValidatedOrphanInventory;
 
+/// The directory visitor borrows the whole mutation, so staged bytes are addressed by index.
+#[derive(Debug)]
+enum CensusBitmap {
+    /// A preexisting edit or a bitmap still needed for final metadata refresh.
+    Staged(usize),
+    /// An authenticated observation owned only until this group's census completes.
+    Observed(Vec<u8>),
+}
+
 /// A changed inode owns its original tree until final data accounting is known for the whole log.
 #[derive(Debug)]
 enum ReplayInode {
@@ -467,6 +476,47 @@ impl MetadataMutation<'_, '_> {
         )
     }
 
+    /// Observes a group without adding an unchanged bitmap to the checkpoint.
+    /// # Errors
+    /// Returns descriptor-authorized bitmap reads, initialization or allocation failures.
+    fn census_inode_bitmap(
+        &mut self,
+        group: BlockGroupId,
+        descriptor: &BlockGroupDescriptor,
+    ) -> Result<CensusBitmap> {
+        let superblock = &self.volume.superblock;
+        // Target groups are already staged. Value inodes can be retired in other groups later.
+        if descriptor.inode_bitmap_initialization() == AllocationBitmapInitialization::Uninitialized
+            || superblock.attribute_value_storage() == xattr_storage::AttributeValueStorage::Inodes
+        {
+            return self
+                .ensure_inode_bitmap_update(group, descriptor)
+                .map(CensusBitmap::Staged);
+        }
+        let block = descriptor.inode_bitmap();
+        if let Some(index) = self
+            .inode_bitmap_updates
+            .iter()
+            .position(|image| image.block == block)
+        {
+            return Ok(CensusBitmap::Staged(index));
+        }
+        let bytes = descriptor.read_bitmap(
+            &mut self.volume.device,
+            superblock,
+            AllocationBitmapKind::Inode,
+        )?;
+        // Even a late block-only delta refreshes bg_itable_unused if a bitmap is staged.
+        // Its checksum is already verified; omit the image only if the tail also matches.
+        if descriptor.inode_bitmap_tail_matches(superblock, &bytes) {
+            return Ok(CensusBitmap::Observed(bytes));
+        }
+        let index = self.inode_bitmap_updates.len();
+        self.inode_bitmap_updates
+            .try_push(BlockImage { block, bytes })?;
+        Ok(CensusBitmap::Staged(index))
+    }
+
     /// Unlink operands can follow an earlier batch's inode image. Count final bindings before retirement.
     /// The census is an observation of immutable staged namespace bytes; subsequent edits affect only
     /// inode counts and allocation. Dot entries do not confer external namespace ownership.
@@ -487,22 +537,24 @@ impl MetadataMutation<'_, '_> {
             let group = BlockGroupId::from_u32(group);
             let descriptor =
                 BlockGroupDescriptor::read_from(&mut self.volume.device, &superblock, group)?;
-            let bitmap = self.ensure_inode_bitmap_update(group, &descriptor)?;
+            let bitmap = self.census_inode_bitmap(group, &descriptor)?;
             for bit in 0..superblock.inodes_per_group().as_u32() {
                 let position = InodeBitmapPosition::new(group, bit);
                 let id = position.inode_id(&superblock)?;
                 if superblock.require_namespace_inode(id).is_err() || orphans.contains(id) {
                     continue;
                 }
-                if inode_bitmap_bit_state(
-                    &self
-                        .inode_bitmap_updates
-                        .get(bitmap)
-                        .ok_or(Error::InvalidInode)?
-                        .bytes,
-                    position,
-                )? == BitmapBitState::Free
-                {
+                let bytes = match &bitmap {
+                    CensusBitmap::Observed(bytes) => bytes,
+                    CensusBitmap::Staged(index) => {
+                        &self
+                            .inode_bitmap_updates
+                            .get(*index)
+                            .ok_or(Error::InvalidInode)?
+                            .bytes
+                    }
+                };
+                if inode_bitmap_bit_state(bytes, position)? == BitmapBitState::Free {
                     continue;
                 }
                 let inode = if let Some(record) = self.inode_updates.find(id) {
@@ -646,6 +698,207 @@ impl MetadataMutation<'_, '_> {
 )]
 mod tests {
     use super::*;
+    use crate::disk::storage::{OperationDevice, StorageTranscript};
+    use crate::{CompletedStorageTransfer, StorageCompletion, StorageRequest, StorageTarget};
+
+    /// A previously bound file has no remaining name in the root after replay.
+    /// # Errors
+    /// Returns invalid fixture offsets or descriptor checksum failures.
+    fn fill_unlink_read(
+        offset: u64,
+        buffer: &mut [u8],
+        primary: &[u8],
+        superblock: &Superblock,
+    ) -> Result<()> {
+        const MATCHING: u64 = 8196 * 1024;
+        const CONSERVATIVE: u64 = 16388 * 1024;
+        const IMPLICIT: u64 = 24580 * 1024;
+        buffer.fill(0);
+        match offset {
+            1024 => memory::copy_exact(buffer, primary)?,
+            2048 => {
+                // Group two's conservative unused tail must still be refreshed on a late delta.
+                for ((group, blocks, inodes, table, free, unused, flags), entry) in [
+                    (0, 3, 4, 5, 117, 117, 4),
+                    (1, 8195, 8196, 8197, 128, 128, 4),
+                    (2, 16387, 16388, 16389, 128, 0, 4),
+                    (3, 24579, 24580, 24581, 128, 128, 1),
+                ]
+                .into_iter()
+                .zip(buffer.as_chunks_mut::<32>().0)
+                {
+                    put_le_u32(entry, disk_offset(0), blocks)?;
+                    put_le_u32(entry, disk_offset(4), inodes)?;
+                    put_le_u32(entry, disk_offset(8), table)?;
+                    put_le_u16(entry, disk_offset(12), if group == 0 { 8155 } else { 8156 })?;
+                    put_le_u16(entry, disk_offset(14), free)?;
+                    put_le_u16(entry, disk_offset(16), u16::from(group == 0))?;
+                    put_le_u16(entry, disk_offset(18), flags)?;
+                    put_le_u16(entry, disk_offset(28), unused)?;
+                    crate::disk_format::group::write_block_group_descriptor_checksum(
+                        superblock,
+                        BlockGroupId::from_u32(group),
+                        entry,
+                    )?;
+                }
+            }
+            4096 | MATCHING | CONSERVATIVE => {
+                buffer.get_mut(16..).ok_or(Error::DeviceRange)?.fill(0xff);
+                if offset == 4096 {
+                    put_le_u16(buffer, disk_offset(0), 0x07ff)?;
+                }
+            }
+            5376 | 7680 | 7168 => {
+                let inode = if offset == 7168 {
+                    buffer.get_mut(512..768).ok_or(Error::DeviceRange)?
+                } else {
+                    buffer
+                };
+                let root = offset == 5376;
+                put_le_u16(inode, disk_offset(0), if root { 0x41ed } else { 0x81a4 })?;
+                put_le_u16(inode, disk_offset(26), if root { 2 } else { 1 })?;
+                put_le_u32(inode, disk_offset(32), 0x80000)?;
+                put_le_u16(inode, disk_offset(40), 0xf30a)?;
+                put_le_u16(inode, disk_offset(44), 4)?;
+                if root {
+                    put_le_u32(inode, disk_offset(4), 1024)?;
+                    put_le_u32(inode, disk_offset(28), 2)?;
+                    put_le_u16(inode, disk_offset(42), 1)?;
+                    put_le_u16(inode, disk_offset(56), 1)?;
+                    put_le_u32(inode, disk_offset(60), 37)?;
+                }
+            }
+            37888 => {
+                // A single linear block holding only "." and "..".
+                for (at, value) in [
+                    (0, 2),
+                    (4, 12),
+                    (6, 0x201),
+                    (8, 0x2e),
+                    (12, 2),
+                    (16, 1012),
+                    (18, 0x202),
+                    (20, 0x2e2e),
+                ] {
+                    put_le_u16(buffer, disk_offset(at), value)?;
+                }
+            }
+            IMPLICIT => {}
+            _ => return Err(Error::DeviceRange),
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Returns recovery view, checksum, census, or candidate image failures.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "fixture assertions are reported by the test harness"
+    )]
+    fn unlink_census_preserves_updates_and_late_group_descriptor_refresh() -> Result<()> {
+        let mut primary = [0_u8; 1024];
+        for (offset, value) in [
+            (0, 512),
+            (4, 32769),
+            (12, 32623),
+            (16, 501),
+            (20, 1),
+            (32, 8192),
+            (36, 8192),
+            (40, 128),
+            (76, 1),
+            (84, 11),
+            (92, 4),
+            (96, 0x42),
+            (100, 0x10),
+            (224, 8),
+        ] {
+            put_le_u32(&mut primary, disk_offset(offset), value)?;
+        }
+        for (offset, value) in [(56, 0xef53), (58, 1), (88, 256)] {
+            put_le_u16(&mut primary, disk_offset(offset), value)?;
+        }
+        let superblock = Superblock::parse_read_write(&primary)?;
+        let mut transcript = StorageTranscript::new(
+            StorageTarget::Filesystem,
+            DeviceLength::from_bytes(32769 * 1024),
+        );
+        let keys = FscryptKeySet::empty();
+        let clusters = ClusterReferenceIndex::empty_fixture();
+        let resolve = |transcript: &mut StorageTranscript, stage_all: bool| {
+            let view = EpochReadView::recovery(
+                OperationDevice::new(transcript),
+                superblock,
+                &keys,
+                Some(&clusters),
+            );
+            let mut mutation =
+                MetadataMutation::begin(view, AllocationExclusionSource::Recovery(Vec::new()));
+            let target = InodeId::try_from(11_u32)?;
+            assert_eq!(mutation.replay_inode_bit(target)?, BitmapBitState::Used);
+            if stage_all {
+                // Model the former full set of staged bitmaps on the same completed transcript.
+                for group in 1..4 {
+                    let group = BlockGroupId::from_u32(group);
+                    let descriptor = BlockGroupDescriptor::read_from(
+                        &mut mutation.volume.device,
+                        &superblock,
+                        group,
+                    )?;
+                    mutation.ensure_inode_bitmap_update(group, &descriptor)?;
+                }
+            }
+            mutation.reconcile_unlinked_inodes(&[target], &ValidatedOrphanInventory::empty())?;
+            assert_eq!(mutation.replay_inode_bit(target)?, BitmapBitState::Free);
+            assert_eq!(mutation.free_inodes_delta, 1);
+            // Later block accounting can require either descriptor even without an inode change.
+            for group in [1, 2] {
+                mutation.group_delta_mut(BlockGroupId::from_u32(group))?;
+            }
+            Ok::<_, Error>(mutation.recovery_images()?.into_blocks())
+        };
+        for expected in [
+            2048,
+            4096,
+            5376,
+            37888,
+            7680,
+            8196 * 1024,
+            16388 * 1024,
+            1024,
+            24580 * 1024,
+            7168,
+        ] {
+            assert_eq!(
+                resolve(&mut transcript, false),
+                Err(Error::OperationSuspended)
+            );
+            let mut request = transcript.take_pending_request()?;
+            let StorageRequest::Read { offset, buffer, .. } = &mut request else {
+                return Err(Error::DeviceIo);
+            };
+            assert_eq!(offset.get(), expected);
+            fill_unlink_read(expected, buffer, &primary, &superblock)?;
+            let size = request.byte_count();
+            transcript.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                size,
+            ))?;
+        }
+        let actual = resolve(&mut transcript, false)?;
+        let mut reference = resolve(&mut transcript, true)?;
+        assert_eq!(reference.len(), 7);
+        reference.retain(|image| image.block().get() != 8196);
+        assert_eq!(reference.len(), 6);
+        let descriptors = actual
+            .iter()
+            .find(|image| image.block().get() == 2)
+            .ok_or(Error::DeviceIo)?;
+        assert_eq!(le_u16(descriptors.bytes(), disk_offset(92))?, 128);
+        assert_eq!(actual, reference);
+        Ok(())
+    }
 
     #[test]
     fn range_assignments_preserve_fragments_initialization_and_idempotence() {

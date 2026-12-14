@@ -424,6 +424,13 @@ impl BlockGroupDescriptor {
         )
     }
 
+    /// Whether a verified, unchanged inode bitmap would preserve the descriptor's unused tail.
+    /// Keep the ordinary refresh path if the comparison cannot be established.
+    pub(crate) fn inode_bitmap_tail_matches(&self, superblock: &Superblock, bitmap: &[u8]) -> bool {
+        trailing_unused_inode_count(bitmap, superblock.inodes_per_group().as_u32())
+            .is_ok_and(|unused| unused == self.itable_unused_count)
+    }
+
     /// Recomputes inode-bitmap-derived descriptor metadata for this group.
     /// # Errors
     ///
