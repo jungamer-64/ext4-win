@@ -61,15 +61,10 @@ fn validate_pathname_buffer(input: &[u8]) -> DriverResult<()> {
                 .ok_or(DriverError::InvalidParameter)?,
         )
         .ok_or(DriverError::InvalidParameter)?;
-    let mut path = DriverVec::try_with_capacity(length / 2)?;
-    for pair in bytes.as_chunks::<2>().0 {
-        path.try_push(u16::from_le_bytes(*pair))?;
-    }
-    let mut components = path
-        .as_slice()
-        .split(|unit| *unit == u16::from(b'\\'))
-        .peekable();
-    if path.as_slice().first() == Some(&u16::from(b'\\')) {
+    let path = bytes.as_chunks::<2>().0;
+    let separator = u16::from(b'\\').to_le_bytes();
+    let mut components = path.split(|unit| *unit == separator).peekable();
+    if path.first() == Some(&separator) {
         components.next();
     }
     while let Some(component) = components.next() {
@@ -79,7 +74,7 @@ fn validate_pathname_buffer(input: &[u8]) -> DriverResult<()> {
             }
             return Err(DriverError::InvalidName);
         }
-        crate::namespace::WindowsName::from_utf16(component)?.to_ext4()?;
+        crate::namespace::WindowsName::validate_le_component(component)?;
     }
     Ok(())
 }
@@ -95,12 +90,16 @@ mod pathname_tests {
     #[test]
     fn counted_pathname_validation_uses_the_real_component_codec() {
         let result = (|| -> DriverResult<()> {
+            let boundary = alloc::format!("{}é📁", "界".repeat(83));
+            assert_eq!(boundary.len(), 255);
             for name in [
                 "\\",
                 "\\directory\\file.txt",
                 "relative\\file.txt",
                 "\\日本語",
                 "\\directory\\",
+                "a\\日本語\\📁\\",
+                boundary.as_str(),
             ] {
                 let units = name.encode_utf16().collect::<alloc::vec::Vec<_>>();
                 let mut bytes = DriverVec::try_copied_from_slice(
@@ -111,6 +110,9 @@ mod pathname_tests {
                 for unit in units {
                     bytes.try_extend_from_copy_slice(&unit.to_le_bytes())?;
                 }
+                assert_eq!(validate_pathname_buffer(bytes.as_slice()), Ok(()));
+                // The name is counted; a following terminator is outside the component.
+                bytes.try_extend_from_copy_slice(&0_u16.to_le_bytes())?;
                 assert_eq!(validate_pathname_buffer(bytes.as_slice()), Ok(()));
             }
             for bytes in [

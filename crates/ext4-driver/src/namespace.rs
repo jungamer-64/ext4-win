@@ -79,10 +79,20 @@ impl WindowsName {
     /// Returns an error when the requested component is empty or contains a
     /// separator or wildcard character that is not a file-name component.
     pub(crate) fn from_utf16(utf16: &[u16]) -> DriverResult<Self> {
-        if utf16.is_empty()
-            || utf16.iter().any(|unit| {
+        Self::validate_units(utf16.iter().copied())?;
+        Ok(Self {
+            utf16: DriverVec::try_copied_from_slice(utf16)?,
+        })
+    }
+
+    /// Checks Windows component syntax before any Unicode decoding.
+    /// # Errors
+    /// Rejects empty components and forbidden Windows code units.
+    fn validate_units(mut units: impl ExactSizeIterator<Item = u16>) -> DriverResult<()> {
+        if units.len() == 0
+            || units.any(|unit| {
                 matches!(
-                    *unit,
+                    unit,
                     0x0000
                         | 0x0022
                         | 0x002A
@@ -98,9 +108,7 @@ impl WindowsName {
         {
             return Err(DriverError::InvalidName);
         }
-        Ok(Self {
-            utf16: DriverVec::try_copied_from_slice(utf16)?,
-        })
+        Ok(())
     }
 
     /// Borrows a representable component and counts its Windows code units.
@@ -139,20 +147,43 @@ impl WindowsName {
         Ok(Self { utf16 })
     }
 
+    /// Counts all UTF-8 bytes while retaining the same decoder for optional serialization.
+    /// # Errors
+    /// Returns an unpaired surrogate or a byte count overflow before any ext4 length error.
+    fn ext4_chars(
+        units: impl Iterator<Item = u16> + Clone,
+    ) -> DriverResult<(usize, impl Iterator<Item = DriverResult<char>>)> {
+        // Decode the whole component before applying ext4's byte limit, even for long names.
+        let chars =
+            char::decode_utf16(units).map(|item| item.map_err(|_| DriverError::InvalidName));
+        let length = chars.clone().try_fold(0_usize, |length, item| {
+            length
+                .checked_add(item?.len_utf8())
+                .ok_or(DriverError::InvalidBufferSize)
+        })?;
+        Ok((length, chars))
+    }
+
+    /// Checks a borrowed little-endian component without materializing either encoding.
+    /// # Errors
+    /// Returns the same Windows syntax, Unicode and ext4 length errors as conversion.
+    pub(crate) fn validate_le_component(component: &[[u8; 2]]) -> DriverResult<()> {
+        let units = component.iter().copied().map(u16::from_le_bytes);
+        Self::validate_units(units.clone())?;
+        let (length, _) = Self::ext4_chars(units)?;
+        // Nonempty UTF-16 without NUL or slash cannot encode either byte in UTF-8.
+        // Only ext4's one-byte component length remains to be checked.
+        u8::try_from(length).map_err(|_| ext4_core::Error::InvalidName)?;
+        Ok(())
+    }
+
     /// Converts this Windows name to the ext4 UTF-8 name stored on disk.
     ///
     /// # Errors
     /// Returns an error when the Windows UTF-16 contains an unpaired surrogate
     /// or the encoded ext4 name violates ext4 component limits.
     pub(crate) fn to_ext4(&self) -> DriverResult<Ext4Name> {
-        // Decode the whole component before applying ext4's byte limit, even for long names.
-        let chars = char::decode_utf16(self.utf16.iter().copied())
-            .map(|item| item.map_err(|_| DriverError::InvalidName));
-        let length = chars.clone().try_fold(0_usize, |length, item| {
-            length
-                .checked_add(item?.len_utf8())
-                .ok_or(DriverError::InvalidBufferSize)
-        })?;
+        let (length, chars) = Self::ext4_chars(self.utf16.iter().copied())?;
         let mut bytes = DriverVec::try_with_capacity(length)?;
         for item in chars {
             let mut encoded = [0_u8; 4];
