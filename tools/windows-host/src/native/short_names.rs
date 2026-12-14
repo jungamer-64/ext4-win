@@ -101,6 +101,42 @@ fn lifecycle(directory: &Path) -> io::Result<()> {
                 "hard-link aliases do not preserve link identity",
             ));
         }
+        let link = FileHandle::open(hardlink, FILE_READ_ATTRIBUTES | 0x0001_0000, 0)?;
+        let assignment = (|| {
+            use windows_sys::Win32::Foundation::{STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS};
+            for (value, expected) in [
+                (&*second_alias, STATUS_OBJECT_NAME_COLLISION),
+                ("MYLINK.TXT", STATUS_SUCCESS),
+                ("NEXT.TXT", STATUS_SUCCESS),
+                ("", STATUS_SUCCESS),
+                (&*hard_alias, STATUS_SUCCESS),
+            ] {
+                let bytes: Vec<_> = value.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                let mut input = u32::try_from(bytes.len())
+                    .map_err(io::Error::other)?
+                    .to_le_bytes()
+                    .to_vec();
+                input.extend_from_slice(&bytes);
+                input.resize(input.len().max(8), 0);
+                super::file_controls::set_information(&link, 40, &input, expected)?;
+                if value.is_empty() {
+                    file_information_query(&link, 21, 64, 0xc000_0034)?;
+                } else if expected == STATUS_SUCCESS && alternate_name(hardlink)? != value {
+                    return Err(io::Error::other("assigned alias differs on reopen"));
+                }
+                if alternate_name(first)? != first_alias {
+                    return Err(io::Error::other("short name escaped its selected link"));
+                }
+            }
+            let prefix = file_information_query(&link, 21, 9, 0x8000_0005)?;
+            if prefix.len() != 9 || u32::from_le_bytes(field(&prefix, 0)?) != 5 {
+                return Err(io::Error::other(
+                    "alternate name did not count the exact prefix",
+                ));
+            }
+            Ok(())
+        })();
+        completed(assignment, link.close())?;
         std::fs::rename(first, renamed)?;
         let renamed_alias = alternate_name(renamed)?;
         if std::fs::read(directory.join(&renamed_alias))? != b"original inode"

@@ -1,10 +1,11 @@
 //! Reparse point and extended attribute observations on a disposable volume.
 
+use super::file_controls::fsctl;
 use super::{FileHandle, completed, identity::with_create_symbolic_link_privilege};
 use core::ptr;
 use std::{fs::File, io, path::Path};
 use windows_sys::{
-    Wdk::Storage::FileSystem::{NtFsControlFile, NtQueryEaFile, NtSetEaFile},
+    Wdk::Storage::FileSystem::{NtQueryEaFile, NtSetEaFile},
     Win32::{
         Foundation::{
             NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_EAS_NOT_SUPPORTED,
@@ -98,6 +99,23 @@ fn lifecycle(file: &FileHandle) -> io::Result<()> {
         &mut [],
         STATUS_SUCCESS,
     )?;
+    let mut extended = vec![0; 32];
+    extended.extend_from_slice(&symlink);
+    fsctl(
+        file,
+        0x0009_040c,
+        &extended,
+        &mut [],
+        windows_sys::Win32::Foundation::STATUS_IO_REPARSE_TAG_MISMATCH,
+    )?;
+    let extended = [
+        &[0; 4][..],
+        &IO_REPARSE_TAG_SYMLINK.to_le_bytes(),
+        &[0; 24],
+        &symlink,
+    ]
+    .concat();
+    fsctl(file, 0x0009_040c, &extended, &mut [], STATUS_SUCCESS)?;
     set_ea(file, ea.as_bytes(), STATUS_EAS_NOT_SUPPORTED)?;
 
     let mut short = [0xA5; 27];
@@ -156,58 +174,6 @@ fn lifecycle(file: &FileHandle) -> io::Result<()> {
     )?;
     set_ea(file, ea.as_bytes(), STATUS_SUCCESS)?;
     require_ea(file, ea.as_bytes())
-}
-
-/// Returns the information published to user mode with the exact expected status.
-/// # Errors
-/// Returns argument conversion, native handle, or unexpected completion errors.
-fn fsctl(
-    file: &FileHandle,
-    code: u32,
-    input: &[u8],
-    output: &mut [u8],
-    expected: NTSTATUS,
-) -> io::Result<Option<usize>> {
-    let mut iosb = IO_STATUS_BLOCK {
-        Information: usize::MAX,
-        ..IO_STATUS_BLOCK::default()
-    };
-    let input_bytes = u32::try_from(input.len()).map_err(io::Error::other)?;
-    let output_bytes = u32::try_from(output.len()).map_err(io::Error::other)?;
-    let input = if input.is_empty() {
-        ptr::null()
-    } else {
-        input.as_ptr().cast()
-    };
-    let output = if output.is_empty() {
-        ptr::null_mut()
-    } else {
-        output.as_mut_ptr().cast()
-    };
-    let raw = file.raw()?;
-    let status = unsafe {
-        // SAFETY: The file was opened synchronously. The status block and supplied buffers
-        // remain valid for the call, each with its exact length, and there is no APC.
-        NtFsControlFile(
-            raw,
-            ptr::null_mut(),
-            None,
-            ptr::null(),
-            &mut iosb,
-            code,
-            input,
-            input_bytes,
-            output,
-            output_bytes,
-        )
-    };
-    if status != expected {
-        return Err(io::Error::other(format!(
-            "reparse FSCTL {code:#x}: NTSTATUS {status:#010x}, expected {expected:#010x}"
-        )));
-    }
-    // Windows may leave the user-mode status block untouched for error-severity results.
-    Ok((iosb.Information != usize::MAX).then_some(iosb.Information))
 }
 
 /// Sets or removes one EA via the native handle and preserves the returned status.

@@ -2348,9 +2348,19 @@ pub fn verify_extended_information(directory: &Path) -> io::Result<()> {
     const FILE_ID_ALL_EXTD_BOTH_DIRECTORY_INFORMATION_CLASS: i32 = 81;
 
     let name = "entry-000000";
+    file_controls::verify_access(directory, name)?;
+    file_controls::verify_directory_policy(directory)?;
+    file_controls::verify_sparse(directory)?;
     let file = FileHandle::open(&directory.join(name), FILE_READ_ATTRIBUTES, 0)?;
     let observation = (|| {
         let stat = file_information_query(&file, FILE_STAT_BASIC_INFORMATION_CLASS, 104, 0)?;
+        let ordinary = file_information_query(&file, 68, 72, 0)?;
+        let copies = volume_information_query(&file, 12, 4, 0)?;
+        if copies != 1_u32.to_le_bytes() || ordinary.get(..68) != stat.get(..68) {
+            return Err(io::Error::other(
+                "stat prefix or filesystem data copy count mismatch",
+            ));
+        }
         let internal = file_information_query(&file, FileInternalInformation, 8, 0)?;
         let id = file_information_query(&file, FileIdInformation, 24, 0)?;
         let standard = file_information_query(&file, FileStandardInformation, 24, 0)?;
@@ -2846,6 +2856,7 @@ pub use directory::{
     DirectoryControlError, DirectoryControlState, query_directory_case_sensitivity,
     query_directory_casefold, set_directory_case_sensitivity, set_directory_casefold,
 };
+mod file_controls;
 mod short_names;
 pub use short_names::verify_short_name_lifecycle;
 
