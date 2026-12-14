@@ -749,7 +749,8 @@ fn zero_range_preserves_edges_and_only_releases_whole_sparse_blocks() -> Result<
     for policy in [ZeroRangeAllocation::Retain, ZeroRangeAllocation::Release] {
         let mut fixture = Fixture::new()?;
         let id = fixture.a;
-        let width = fixture.epoch.geometry().block_size().bytes() as usize;
+        let width = usize::try_from(fixture.epoch.geometry().block_size().bytes())
+            .map_err(|_| Error::ArithmeticOverflow)?;
         let mut bytes = vec![0xab; width * 4];
         fixture.mutate(|pass| {
             let file = pass.file(id)?;
@@ -761,7 +762,9 @@ fn zero_range_preserves_edges_and_only_releases_whole_sparse_blocks() -> Result<
             pass.zero_file_range(
                 file,
                 FileOffset::from_bytes(7),
-                FileOffset::from_bytes((width * 4 - 3) as u64),
+                FileOffset::from_bytes(
+                    u64::try_from(width * 4 - 3).map_err(|_| Error::ArithmeticOverflow)?,
+                ),
                 policy,
             )
         })?;
@@ -773,9 +776,14 @@ fn zero_range_preserves_edges_and_only_releases_whole_sparse_blocks() -> Result<
             policy == ZeroRangeAllocation::Release
         );
         fixture.read(|pass| pass.read_file(id, FileOffset::ZERO, &mut bytes))?;
-        assert_eq!(&bytes[..7], &[0xab; 7]);
-        assert!(bytes[7..width * 4 - 3].iter().all(|&b| b == 0));
-        assert_eq!(&bytes[width * 4 - 3..], &[0xab; 3]);
+        for (index, byte) in bytes.iter().enumerate() {
+            let expected = if (7..width * 4 - 3).contains(&index) {
+                0
+            } else {
+                0xab
+            };
+            assert_eq!(*byte, expected, "byte {index}");
+        }
         fixture.mutate(|pass| {
             let file = pass.file(id)?;
             pass.zero_file_range(
