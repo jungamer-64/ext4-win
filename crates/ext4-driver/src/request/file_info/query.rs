@@ -253,8 +253,7 @@ pub(super) fn query_file_information(
             position,
         } => {
             let (metadata, ea_size) = {
-                let inode = read.load_node_metadata(node)?;
-                let xattrs = read.read_xattrs(node)?;
+                let (inode, xattrs) = read.load_node_metadata_and_xattrs(node)?;
                 let metadata = WindowsNodeMetadata::from_ext4(inode, &xattrs)?.into();
                 let ea_size = crate::request::ea::information_size_from_xattrs(&xattrs)?;
                 (metadata, ea_size)
@@ -294,7 +293,10 @@ pub(super) fn query_file_information(
             pack_ea_information(buffer, size)
         });
     }
-    let metadata = metadata_from_node(read, node)?;
+    let metadata = {
+        let (inode, xattrs) = read.load_node_metadata_and_xattrs(node)?;
+        WindowsNodeMetadata::from_ext4(inode, &xattrs)?.into()
+    };
     if information_class == QueryFileInformationClass::Compression {
         let bytes = compression_size(read, node, metadata, stream_sizes.file_size())?;
         return request
