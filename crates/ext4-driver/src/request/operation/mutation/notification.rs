@@ -52,12 +52,17 @@ pub(super) fn prepare(
     let (mut filter, xattrs_changed) = {
         let before_xattrs = mutation.read_xattrs(node)?;
         let before = WindowsNodeMetadata::from_ext4(before_inode, &before_xattrs)?;
+        // The projection owns no xattrs. Release them before reading the staged set unless
+        // this request uses the full comparison to select an additional notification.
+        let before_xattrs = compares_xattrs(request).then_some(before_xattrs);
         let after_inode = mutation.staged_node_metadata(node)?;
         let after_xattrs = mutation.staged_xattrs(node)?;
         let after = WindowsNodeMetadata::from_ext4(after_inode, &after_xattrs)?;
         (
             metadata_filter(before, after),
-            before_xattrs != after_xattrs,
+            before_xattrs
+                .as_ref()
+                .is_some_and(|before| before != &after_xattrs),
         )
     };
     if xattrs_changed {
@@ -174,6 +179,16 @@ pub(super) fn prepare(
     Ok(changes)
 }
 
+/// Selects requests whose extra notification filter depends on exact xattr equality.
+const fn compares_xattrs(request: &PreparedMutationRequest) -> bool {
+    matches!(
+        request,
+        PreparedMutationRequest::SetInformation(_)
+            | PreparedMutationRequest::SetEa
+            | PreparedMutationRequest::Security(_)
+    )
+}
+
 /// Selects independent Windows notification kinds from two complete metadata observations.
 fn metadata_filter(before: WindowsNodeMetadata, after: WindowsNodeMetadata) -> u32 {
     let mut filter = 0;
@@ -196,4 +211,51 @@ fn metadata_filter(before: WindowsNodeMetadata, after: WindowsNodeMetadata) -> u
         filter |= wdk_sys::FILE_NOTIFY_CHANGE_ATTRIBUTES;
     }
     filter
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test setup failures propagate to the harness"
+)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "test assertion failures are reported by the harness"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "test assertion failures are reported by the harness"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_xattr_comparison_is_reserved_for_metadata_notifications() -> DriverResult<()> {
+        let mapping = ext4_shared::Shared::try_new(ext4_security::MappingSnapshot {
+            uuid: ext4_core::FilesystemUuid::from_bytes([7; 16]),
+            generation: 0,
+            map: ext4_security::IdentityMap::empty(),
+        })?;
+        for request in [
+            PreparedMutationRequest::SetInformation(mapping.try_acquire()?),
+            PreparedMutationRequest::SetEa,
+            PreparedMutationRequest::Security(mapping),
+        ] {
+            assert!(compares_xattrs(&request));
+        }
+        for request in [
+            PreparedMutationRequest::DataWrite(
+                crate::request::file_info::RegularFileDataAuthority::Handle,
+            ),
+            PreparedMutationRequest::SetReparsePoint,
+            PreparedMutationRequest::DeleteReparsePoint,
+            PreparedMutationRequest::DirectoryCasefold {
+                directory: ext4_core::DirectoryNodeId::ROOT,
+                state: ext4_core::DirectoryCasefold::Enabled,
+            },
+        ] {
+            assert!(!compares_xattrs(&request));
+        }
+        Ok(())
+    }
 }
