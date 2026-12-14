@@ -1283,6 +1283,11 @@ fn exercise_io(
         operation,
         windows_host::close_file(file).map_err(Into::into),
     )?;
+    println!("live filesystem I/O: verify directory classification and sparse file controls");
+    windows_host::verify_mutable_file_controls(
+        &root,
+        windows_host::NamespaceAccess::RestorePrivilege,
+    )?;
     let directory = root.join("large-directory");
     println!("live filesystem I/O: verify native directory cursor contracts");
     windows_host::verify_directory(&directory)?;

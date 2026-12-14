@@ -101,7 +101,9 @@ fn lifecycle(directory: &Path) -> io::Result<()> {
                 "hard-link aliases do not preserve link identity",
             ));
         }
-        let link = FileHandle::open(hardlink, FILE_READ_ATTRIBUTES | 0x0001_0000, 0)?;
+        let link = FileHandle::open_namespace_link(hardlink).inspect_err(|error| {
+            eprintln!("short names: open hard link for alias assignment: {error}");
+        })?;
         let assignment = (|| {
             use windows_sys::Win32::Foundation::{STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS};
             for (value, expected) in [

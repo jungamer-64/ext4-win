@@ -139,6 +139,17 @@ impl FileHandle {
             Ok(Self { raw: Some(raw) })
         }
     }
+    /// Requests DELETE with backup intent so an enabled restore privilege can authorize
+    /// namespace changes even when the inode's mode alone does not grant DELETE.
+    /// # Errors
+    /// Returns invalid paths or Windows open errors.
+    fn open_namespace_link(path: &Path) -> io::Result<Self> {
+        Self::open(
+            path,
+            DELETE | FILE_READ_ATTRIBUTES,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        )
+    }
     /// Opens the filesystem root with attribute access, forcing filesystem routing without raw I/O authority.
     /// A direct volume open with only attribute access can bypass the filesystem entirely.
     /// # Errors
@@ -1377,11 +1388,19 @@ pub fn verify_hard_link_lifecycle(directory: &Path, access: NamespaceAccess) -> 
     }
 }
 
+/// Renames `source` to `target` through a fresh DELETE handle.
+/// # Errors
+/// Returns open, rename or close failure.
+fn rename_with_handle(source: &Path, target: &Path, replace: bool) -> io::Result<()> {
+    let file = FileHandle::open_namespace_link(source)?;
+    completed(rename_file_link(&file, target, replace), file.close())
+}
+
 /// Removes one namespace link with explicitly requested backup-intent deletion authority.
 /// # Errors
 /// Returns open, disposition or explicit close failure.
 fn remove_namespace_link(path: &Path) -> io::Result<()> {
-    let file = FileHandle::open(path, 0x0001_0080, FILE_FLAG_BACKUP_SEMANTICS)?;
+    let file = FileHandle::open_namespace_link(path)?;
     completed(delete_file_link(&file), file.close())
 }
 
@@ -1398,7 +1417,7 @@ fn hard_link_lifecycle(directory: &Path) -> io::Result<()> {
         println!("hard-link lifecycle: create links for independent cleanup");
         std::fs::write(&a, b"surviving link")?;
         std::fs::hard_link(&a, &b)?;
-        let first = FileHandle::open(&a, 0x0001_0080, FILE_FLAG_BACKUP_SEMANTICS)?;
+        let first = FileHandle::open_namespace_link(&a)?;
         let second = FileHandle::open(&b, 0x80, 0)?;
         println!("hard-link lifecycle: delete one link with another handle retained");
         let result = completed(delete_file_link(&first), first.close());
@@ -1416,9 +1435,9 @@ fn hard_link_lifecycle(directory: &Path) -> io::Result<()> {
         println!("hard-link lifecycle: verify independent pending dispositions");
         std::fs::write(&a, b"retained hard link")?;
         std::fs::hard_link(&a, &b)?;
-        let first = FileHandle::open(&a, 0x0001_0080, FILE_FLAG_BACKUP_SEMANTICS)?;
+        let first = FileHandle::open_namespace_link(&a)?;
         let result = (|| {
-            let second = FileHandle::open(&b, 0x0001_0080, FILE_FLAG_BACKUP_SEMANTICS)?;
+            let second = FileHandle::open_namespace_link(&b)?;
             let result = (|| {
                 delete_file_link(&first)?;
                 let other = FileHandle::open(&b, 0x80, 0)?;
@@ -1468,9 +1487,9 @@ fn hard_link_lifecycle(directory: &Path) -> io::Result<()> {
             println!("hard-link lifecycle: coalesce and rename shared handles, replace={replace}");
             std::fs::write(&a, b"retained hard link")?;
             std::fs::hard_link(&a, &b)?;
-            let first = FileHandle::open(&a, 0x0001_0080, FILE_FLAG_BACKUP_SEMANTICS)?;
+            let first = FileHandle::open_namespace_link(&a)?;
             let result = (|| {
-                let second = FileHandle::open(&b, 0x0001_0080, FILE_FLAG_BACKUP_SEMANTICS)?;
+                let second = FileHandle::open_namespace_link(&b)?;
                 let result = (|| {
                     rename_file_link(&first, &b, replace)?;
                     if a.try_exists()? || !b.try_exists()? {
@@ -2349,8 +2368,6 @@ pub fn verify_extended_information(directory: &Path) -> io::Result<()> {
 
     let name = "entry-000000";
     file_controls::verify_access(directory, name)?;
-    file_controls::verify_directory_policy(directory)?;
-    file_controls::verify_sparse(directory)?;
     let file = FileHandle::open(&directory.join(name), FILE_READ_ATTRIBUTES, 0)?;
     let observation = (|| {
         let stat = file_information_query(&file, FILE_STAT_BASIC_INFORMATION_CLASS, 104, 0)?;
@@ -2857,6 +2874,7 @@ pub use directory::{
     query_directory_casefold, set_directory_case_sensitivity, set_directory_casefold,
 };
 mod file_controls;
+pub use file_controls::verify_mutable_file_controls;
 mod short_names;
 pub use short_names::verify_short_name_lifecycle;
 

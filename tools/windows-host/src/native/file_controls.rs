@@ -1,6 +1,9 @@
 //! Synchronous file controls on disposable filesystem fixtures.
 
-use super::{FileHandle, completed, field, file_information_query};
+use super::{
+    FileHandle, NamespaceAccess, completed, field, file_information_query, identity,
+    remove_namespace_link, rename_with_handle,
+};
 use core::ptr;
 use std::{io, path::Path};
 use windows_sys::{
@@ -212,10 +215,25 @@ fn folder(path: &Path) -> io::Result<u32> {
     completed(result, file.close())
 }
 
+/// Exercises directory policy and sparse storage in a writable disposable directory.
+/// Keep namespace authority separate from the exact-grant stat probes.
+/// # Errors
+/// Returns privilege admission, control, data, namespace or cleanup failures.
+pub fn verify_mutable_file_controls(directory: &Path, access: NamespaceAccess) -> io::Result<()> {
+    let verify = || {
+        verify_directory_policy(directory)?;
+        verify_sparse(directory)
+    };
+    match access {
+        NamespaceAccess::Descriptor => verify(),
+        NamespaceAccess::RestorePrivilege => identity::with_restore_privilege(verify),
+    }
+}
+
 /// New directories inherit exactly once. Updates and renames cannot reclassify existing children.
 /// # Errors
 /// Returns unexpected status, inherited value or cleanup failures.
-pub(super) fn verify_directory_policy(directory: &Path) -> io::Result<()> {
+fn verify_directory_policy(directory: &Path) -> io::Result<()> {
     let root = directory.join("known-folder-probe");
     std::fs::create_dir(&root)?;
     let first = root.join("first");
@@ -234,7 +252,7 @@ pub(super) fn verify_directory_policy(directory: &Path) -> io::Result<()> {
             set_information(&file, 76, &4_u32.to_le_bytes(), STATUS_SUCCESS)?;
             std::fs::create_dir(&next)?;
             set_information(&file, 76, &[0; 4], STATUS_SUCCESS)?;
-            std::fs::rename(&first, &moved)?;
+            rename_with_handle(&first, &moved, false)?;
             if folder(&root)? != 0 || folder(&moved)? != 2 || folder(&next)? != 4 {
                 return Err(io::Error::other(
                     "directory classification changed after creation",
@@ -246,7 +264,7 @@ pub(super) fn verify_directory_policy(directory: &Path) -> io::Result<()> {
     })();
     let mut cleanup = Ok(());
     for path in [&moved, &first, &next, &root] {
-        if let Err(error) = std::fs::remove_dir(path)
+        if let Err(error) = remove_namespace_link(path)
             && error.kind() != io::ErrorKind::NotFound
             && cleanup.is_ok()
         {
@@ -259,7 +277,7 @@ pub(super) fn verify_directory_policy(directory: &Path) -> io::Result<()> {
 /// Tests a file whose middle 64 KiB becomes a hole, retaining the two data edges.
 /// # Errors
 /// Returns a file control, range, data, attribute or cleanup failure.
-pub(super) fn verify_sparse(directory: &Path) -> io::Result<()> {
+fn verify_sparse(directory: &Path) -> io::Result<()> {
     let path = directory.join("sparse-probe");
     let mut payload = vec![0x5a; 196_608];
     let mut stream = std::fs::File::create_new(&path)?;
@@ -346,5 +364,5 @@ pub(super) fn verify_sparse(directory: &Path) -> io::Result<()> {
         })();
         completed(check, file.close())
     })();
-    completed(result, std::fs::remove_file(path))
+    completed(result, remove_namespace_link(&path))
 }

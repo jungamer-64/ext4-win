@@ -2,7 +2,7 @@
 
 use super::{
     FileHandle, NamespaceAccess, completed, delete_file_link, identity, remove_namespace_link,
-    rename_file_link,
+    rename_file_link, rename_with_handle,
 };
 use core::{cell::UnsafeCell, marker::PhantomData, ptr};
 use std::{io, path::Path, sync::mpsc, thread};
@@ -18,8 +18,6 @@ use windows_sys::Win32::{
     },
 };
 
-/// DELETE plus FILE_READ_ATTRIBUTES, the access a rename source needs.
-const RENAME_ACCESS: u32 = 0x0001_0080;
 /// FILE_READ_DATA plus FILE_READ_ATTRIBUTES, enough to hold a batch oplock.
 const OPLOCK_HOLDER_ACCESS: u32 = 0x0000_0081;
 /// Longest wait for the oplock break that a rename must request.
@@ -55,7 +53,7 @@ fn scenario(directory: &Path) -> io::Result<()> {
         println!("open namespace: replace a target that another handle keeps open");
         std::fs::write(&source, b"source")?;
         std::fs::write(&target, b"target")?;
-        let file = FileHandle::open(&source, RENAME_ACCESS, FILE_FLAG_BACKUP_SEMANTICS)?;
+        let file = FileHandle::open_namespace_link(&source)?;
         let replacement = (|| {
             let holder = FileHandle::open(&target, FILE_READ_ATTRIBUTES, 0)?;
             let denied = require_access_denied(
@@ -72,7 +70,7 @@ fn scenario(directory: &Path) -> io::Result<()> {
 
         println!("open namespace: rename through a delete-pending link");
         std::fs::write(&source, b"pending")?;
-        let file = FileHandle::open(&source, RENAME_ACCESS, FILE_FLAG_BACKUP_SEMANTICS)?;
+        let file = FileHandle::open_namespace_link(&source)?;
         let result = delete_file_link(&file).and_then(|()| {
             require_access_denied(
                 rename_file_link(&file, &root.join("renamed.bin"), false),
@@ -131,14 +129,6 @@ fn scenario(directory: &Path) -> io::Result<()> {
         Ok(())
     })();
     completed(operation, cleanup)
-}
-
-/// Renames `source` to `target` through a fresh DELETE handle.
-/// # Errors
-/// Returns open, rename or close failure.
-fn rename_with_handle(source: &Path, target: &Path, replace: bool) -> io::Result<()> {
-    let file = FileHandle::open(source, RENAME_ACCESS, FILE_FLAG_BACKUP_SEMANTICS)?;
-    completed(rename_file_link(&file, target, replace), file.close())
 }
 
 /// Requires a namespace operation to fail with the Windows access-denied error.
