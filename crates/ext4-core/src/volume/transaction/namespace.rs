@@ -12,12 +12,12 @@ enum ExistingRenameTarget {
     SameInode,
 }
 
-/// Root bytes, hash profile and the selected mutation route.
-struct HtreeMutationContext {
+/// Hash profile and the selected mutation route, with a root image only for insertion.
+struct HtreeMutationContext<Root> {
     /// Root-selected directory name hashing rules.
     hash: DirectoryIndexHash,
-    /// Mutable serialized root image staged only after routing changes succeed.
-    root_bytes: Vec<u8>,
+    /// Serialized bytes for split propagation, or unit when visiting leaves only.
+    root_bytes: Root,
     /// Active staged-aware route selected for this mutation.
     path: HtreePath<BlockAddress>,
 }
@@ -1246,6 +1246,7 @@ impl MutationResolvePass<'_, '_, '_> {
                     inode,
                     &tree,
                     HtreePathTarget::Query(query),
+                    drop,
                 )?;
                 let major = query.major(
                     context.hash,
@@ -1516,6 +1517,7 @@ impl MetadataMutation<'_, '_> {
             parent_inode,
             &tree,
             HtreePathTarget::Query(DirectoryLookup::Stored(&entry)),
+            DirectoryBlock::into_bytes,
         )?;
         let leaf_logical = context.path.leaf()?;
         let (leaf_physical, mut leaf) =
@@ -1653,7 +1655,7 @@ impl MetadataMutation<'_, '_> {
         inode: &Inode,
         tree: &mut MutableExtentTree,
         next_logical: &mut u64,
-        mut context: HtreeMutationContext,
+        mut context: HtreeMutationContext<Vec<u8>>,
         mut route: DxEntry,
     ) -> Result<()> {
         let checksum = self.volume.directory_checksum(inode);
@@ -1989,8 +1991,12 @@ impl MetadataMutation<'_, '_> {
             }
             DirectoryStorageKind::HTree => {
                 let query = DirectoryLookup::Name(binding.name());
-                let mut context =
-                    self.mutation_htree_context(&parent, &tree, HtreePathTarget::Query(query))?;
+                let mut context = self.mutation_htree_context(
+                    &parent,
+                    &tree,
+                    HtreePathTarget::Query(query),
+                    drop,
+                )?;
                 let major = query.major(context.hash, names)?;
                 loop {
                     let logical = context.path.leaf()?;
@@ -2101,7 +2107,7 @@ impl MetadataMutation<'_, '_> {
             }
             DirectoryStorageKind::HTree => {
                 let mut context =
-                    self.mutation_htree_context(inode, &tree, HtreePathTarget::First)?;
+                    self.mutation_htree_context(inode, &tree, HtreePathTarget::First, drop)?;
                 loop {
                     let (_, block) =
                         self.read_mutation_directory_block(inode, &tree, context.path.leaf()?)?;
@@ -2311,16 +2317,18 @@ impl MetadataMutation<'_, '_> {
     }
 
     /// Builds one staged-aware HTree path for a primary hash.
+    /// Only callers that may split the index keep the serialized root during descent.
     /// # Errors
     ///
     /// Returns an error when the root or an interior node is malformed, the configured depth is
     /// unsupported, a route cycles, or a selected block cannot be read.
-    fn mutation_htree_context(
+    fn mutation_htree_context<Root>(
         &mut self,
         inode: &Inode,
         tree: &MutableExtentTree,
         target: HtreePathTarget<'_>,
-    ) -> Result<HtreeMutationContext> {
+        root_image: impl FnOnce(DirectoryBlock) -> Root,
+    ) -> Result<HtreeMutationContext<Root>> {
         let checksum = self.volume.directory_checksum(inode);
         let (root_physical, root_block) =
             self.read_mutation_directory_block(inode, tree, LogicalBlock::try_from(0_u64)?)?;
@@ -2346,10 +2354,11 @@ impl MetadataMutation<'_, '_> {
         let hash = root.hash_profile();
         let depth = root.indirect_levels();
         let mut path = HtreePath::new(root.into_index(), depth, major, root_physical)?;
+        let root_bytes = root_image(root_block);
         self.complete_mutation_htree_descent(inode, tree, &mut path)?;
         Ok(HtreeMutationContext {
             hash,
-            root_bytes: root_block.into_bytes(),
+            root_bytes,
             path,
         })
     }
