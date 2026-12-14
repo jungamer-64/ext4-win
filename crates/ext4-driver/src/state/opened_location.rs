@@ -178,6 +178,34 @@ impl LinkTable {
             }
         }
     }
+    /// Reclaims one intermediate redirect only when the table would otherwise need to grow.
+    fn reclaim_redirect_slot(&mut self) -> Option<usize> {
+        let (predecessor, intermediate, successor) =
+            self.slots
+                .iter()
+                .enumerate()
+                .find_map(|(predecessor, slot)| {
+                    let LinkIdentity::Redirect(intermediate) = &slot.as_ref()?.identity else {
+                        return None;
+                    };
+                    let slot = self.slot(*intermediate);
+                    let LinkIdentity::Redirect(successor) = &slot.identity else {
+                        return None;
+                    };
+                    // The witnessed edge accounts for the sole reference to the intermediate.
+                    // In particular no handle or prepared publication can still name its slot.
+                    (slot.references == 1).then_some((predecessor, *intermediate, *successor))
+                })?;
+        // Transfer the intermediate's outgoing reference, leaving the successor count intact.
+        self.slot_mut(predecessor).identity = LinkIdentity::Redirect(successor);
+        *self
+            .slots
+            .as_mut_slice()
+            .get_mut(intermediate)
+            .unwrap_or_else(corruption) = None;
+        Some(intermediate)
+    }
+
     /// # Errors
     /// Returns deletion, allocation or counter exhaustion before admitting a handle.
     fn open(&mut self, location: OpenedLocation) -> DriverResult<usize> {
@@ -202,7 +230,8 @@ impl LinkTable {
                 deletion: LinkDeletion::Live,
             }),
         });
-        if let Some(index) = self.slots.iter().position(Option::is_none) {
+        let vacant = self.slots.iter().position(Option::is_none);
+        if let Some(index) = vacant.or_else(|| self.reclaim_redirect_slot()) {
             *self
                 .slots
                 .as_mut_slice()
@@ -848,6 +877,79 @@ mod tests {
         links.finish_deletion(first, LinkDeletionOutcome::Removed);
         links.finish_deletion(second, LinkDeletionOutcome::Removed);
         assert_eq!(links.pending_links(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_coalescence_reuses_redirect_slots_with_the_first_handle_open() -> DriverResult<()> {
+        let mut links = OpenedLocations::new();
+        let first = links.acquire(location(b"first")?)?;
+        let mut current = links.acquire(location(b"initial")?)?;
+        first
+            .prepare_merge(&location(b"initial")?, location(b"initial")?)?
+            .publish();
+        for index in 0..64_u8 {
+            let name = [b'n', b'A' + index / 16, b'A' + index % 16];
+            let next = links.acquire(location(&name)?)?;
+            current
+                .prepare_merge(&location(&name)?, location(&name)?)?
+                .publish();
+            current = next;
+            assert_eq!(*first.location(), location(&name)?);
+        }
+        assert_eq!(
+            borrow(links.table.as_ref().unwrap_or_else(corruption).get())
+                .slots
+                .len(),
+            3
+        );
+
+        let reopened = links.acquire(location(b"first")?)?;
+        let pending = PendingFileDeletion::try_from_disposition(&first.location())?;
+        let target = pending.target();
+        links.set_pending(pending);
+        assert!(current.delete_pending());
+        assert!(!reopened.delete_pending());
+        first.cleanup();
+        assert_eq!(links.claim_deletion(), FileCleanupDisposition::Retained);
+        current.cleanup();
+        assert_eq!(
+            links.claim_deletion(),
+            FileCleanupDisposition::Delete(target)
+        );
+        links.finish_deletion(target, LinkDeletionOutcome::Removed);
+        assert_eq!(*reopened.location(), location(b"first")?);
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_rename_keeps_its_intermediate_slot_until_abort() -> DriverResult<()> {
+        let mut links = OpenedLocations::new();
+        let first = links.acquire(location(b"first")?)?;
+        let middle = links.acquire(location(b"middle")?)?;
+        let successor = links.acquire(location(b"successor")?)?;
+        let index = middle.identity.index();
+        first
+            .prepare_merge(&location(b"middle")?, location(b"middle")?)?
+            .publish();
+        let aborted = middle.prepare_rename(location(b"never published")?)?;
+        middle
+            .prepare_merge(&location(b"successor")?, location(b"successor")?)?
+            .publish();
+        drop(middle);
+
+        let filler = links.acquire(location(b"filler")?)?;
+        assert_ne!(filler.identity.index(), index);
+        assert_eq!(*first.location(), location(b"successor")?);
+        assert_eq!(aborted.source.index(), index);
+        drop(aborted);
+
+        let reused = links.acquire(location(b"middle")?)?;
+        assert_eq!(reused.identity.index(), index);
+        assert_eq!(*reused.location(), location(b"middle")?);
+        assert_eq!(*first.location(), location(b"successor")?);
+        assert_eq!(*successor.location(), location(b"successor")?);
+        assert_eq!(*filler.location(), location(b"filler")?);
         Ok(())
     }
 
