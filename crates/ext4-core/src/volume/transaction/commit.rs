@@ -223,6 +223,11 @@ impl MetadataMutation<'_, '_> {
         }
         self.stage_quota_usage(now)?;
         let mut journal_blocks = self.metadata_images(Some(now))?.into_blocks();
+        // These postimages no longer need their staging buffers. Keep staged xattr
+        // and extent blocks for the live inode metadata projection below.
+        drop(core::mem::take(&mut self.directory_updates));
+        drop(core::mem::take(&mut self.block_bitmap_updates));
+        drop(core::mem::take(&mut self.inode_bitmap_updates));
         let current_clusters = self.volume.committed_clusters()?;
         if !self.cluster_deltas.is_empty() {
             current_clusters.validate_deltas(&self.cluster_deltas)?;
