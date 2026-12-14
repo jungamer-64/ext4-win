@@ -49,13 +49,18 @@ pub(super) fn prepare(
         return Ok(changes);
     };
     let before_inode = mutation.load_node_metadata(node)?;
-    let before_xattrs = mutation.read_xattrs(node)?;
-    let before = WindowsNodeMetadata::from_ext4(before_inode, &before_xattrs)?;
-    let after_inode = mutation.staged_node_metadata(node)?;
-    let after_xattrs = mutation.staged_xattrs(node)?;
-    let after = WindowsNodeMetadata::from_ext4(after_inode, &after_xattrs)?;
-    let mut filter = metadata_filter(before, after);
-    if before_xattrs != after_xattrs {
+    let (mut filter, xattrs_changed) = {
+        let before_xattrs = mutation.read_xattrs(node)?;
+        let before = WindowsNodeMetadata::from_ext4(before_inode, &before_xattrs)?;
+        let after_inode = mutation.staged_node_metadata(node)?;
+        let after_xattrs = mutation.staged_xattrs(node)?;
+        let after = WindowsNodeMetadata::from_ext4(after_inode, &after_xattrs)?;
+        (
+            metadata_filter(before, after),
+            before_xattrs != after_xattrs,
+        )
+    };
+    if xattrs_changed {
         if let PreparedMutationRequest::SetInformation(mapping) = request {
             let selected = owned.request().with_active(|active| {
                 let stack = active.current_stack()?;
