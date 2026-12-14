@@ -428,7 +428,7 @@ impl AllocationIndexBuild {
                 table,
             } => {
                 if matches!(scan, InodeAllocationScan::Next) {
-                    let Some(snapshot) = allocation.groups.get(*group) else {
+                    let Some(snapshot) = allocation.groups.get_mut(*group) else {
                         let inventory = finish_ranges(
                             core::mem::take(&mut self.ranges),
                             superblock,
@@ -459,7 +459,11 @@ impl AllocationIndexBuild {
                         }
                         *bit = bit.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
                     }
-                    *group = group.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+                    let next_group = group.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+                    // No inode scan or table-window retry can revisit this group.
+                    // Final range validation still needs its block bitmap.
+                    drop(core::mem::take(&mut snapshot.inode_bitmap));
+                    *group = next_group;
                     *bit = 0;
                 } else {
                     advance_inode_scan(scan, reader, superblock, &mut self.ranges)?;
@@ -1920,6 +1924,99 @@ mod tests {
             assert_eq!(index.count(ClusterAddress::new(cluster)), 1);
         }
         assert_eq!(index.count(ClusterAddress::new(36)), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn index_build_releases_only_completed_group_inode_bitmaps() -> Result<()> {
+        let (superblock, _) = allocation_fixture(0, 16385, 128)?;
+        let mut transcript = StorageTranscript::new(
+            StorageTarget::Filesystem,
+            DeviceLength::from_bytes(16385 * 1024),
+        );
+        let mut build = AllocationIndexBuild::new();
+        let orphans = ValidatedOrphanInventory::empty();
+        let mut table_reads = 0;
+        let index = loop {
+            match build.advance(&mut transcript, &superblock, &orphans) {
+                Ok(index) => break index,
+                Err(Error::OperationSuspended) => {}
+                Err(error) => return Err(error),
+            }
+            let mut request = transcript.take_pending_request()?;
+            let StorageRequest::Read { offset, buffer, .. } = &mut request else {
+                return Err(Error::DeviceIo);
+            };
+            let block = offset.get() / 1024;
+            match block {
+                2 => {
+                    for (offset, value) in
+                        [(0, 3), (4, 4), (8, 5), (32, 8195), (36, 8196), (40, 8197)]
+                    {
+                        put_le_u32(buffer, disk_offset(offset), value)?;
+                    }
+                }
+                3 | 8195 => {
+                    for bit in (0..37).chain([49]) {
+                        set_bitmap_bit(buffer, bit, BitmapBitState::Used)?;
+                    }
+                }
+                4 | 8196 => {
+                    let bit = if block == 4 { 12 } else { 0 };
+                    *buffer.get_mut(bit / 8).ok_or(Error::DeviceIo)? = 1 << (bit % 8);
+                }
+                8 | 8197 => {
+                    let IndexPhase::Inodes {
+                        allocation,
+                        group,
+                        bit,
+                        scan: InodeAllocationScan::Next,
+                        ..
+                    } = &build.phase
+                    else {
+                        return Err(Error::DeviceIo);
+                    };
+                    let second = block == 8197;
+                    assert_eq!(*group, usize::from(second));
+                    assert_eq!(*bit, if second { 0 } else { 12 });
+                    let [first, current] = allocation.groups.as_slice() else {
+                        return Err(Error::DeviceIo);
+                    };
+                    assert_eq!(first.inode_bitmap.capacity(), if second { 0 } else { 1024 });
+                    assert_eq!(current.inode_bitmap.len(), 1024);
+                    assert_eq!(first.block_bitmap.len(), 1024);
+                    assert_eq!(current.block_bitmap.len(), 1024);
+                    assert_eq!(buffer.len(), 1024);
+                    let data_block = if second { 8242 } else { 50 };
+                    for (offset, value) in [
+                        (0, 0x81a4),
+                        (26, 1),
+                        (40, 0xf30a),
+                        (42, 1),
+                        (44, 4),
+                        (56, 1),
+                    ] {
+                        put_le_u16(buffer, disk_offset(offset), value)?;
+                    }
+                    for (offset, value) in [(4, 1024), (28, 2), (32, 0x0008_0000), (60, data_block)]
+                    {
+                        put_le_u32(buffer, disk_offset(offset), value)?;
+                    }
+                    table_reads += 1;
+                }
+                _ => return Err(Error::DeviceIo),
+            }
+            let count = request.byte_count();
+            transcript.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                count,
+            ))?;
+        };
+        assert_eq!(table_reads, 2);
+        for cluster in [49, 8241] {
+            assert_eq!(index.count(ClusterAddress::new(cluster)), 1);
+            assert_eq!(index.count(ClusterAddress::new(cluster + 1)), 0);
+        }
         Ok(())
     }
 
