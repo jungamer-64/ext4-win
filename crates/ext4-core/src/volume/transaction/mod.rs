@@ -1795,7 +1795,7 @@ impl MetadataMutation<'_, '_> {
         if self.inode_updates.find(id).is_none() {
             let record = self.volume.read_live_inode_record(id)?;
             if record.raw().flags()?.zero_on_deallocation() {
-                self.register_zero_on_deallocation(&record.parse()?)?;
+                self.register_zero_on_deallocation_for_staging(&record)?;
             }
             self.inode_updates.insert(record.into())?;
         }

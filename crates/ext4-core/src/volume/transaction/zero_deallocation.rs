@@ -51,6 +51,17 @@ impl MetadataMutation<'_, '_> {
             .map(drop)
     }
 
+    /// Registers initial retirement ranges from the just-admitted committed record.
+    /// # Errors
+    /// Returns inode validation, storage, coordinate or allocation failures.
+    pub(super) fn register_zero_on_deallocation_for_staging(
+        &mut self,
+        record: &LiveInodeRecord,
+    ) -> Result<()> {
+        self.project_zero_retirement_ranges(&record.parse()?, false, Some(record))
+            .map(drop)
+    }
+
     /// Registers retirement ranges and optionally keeps the tree for immediate release.
     /// # Errors
     /// Returns invalid extents, storage reads, coordinate or allocation failures.
@@ -58,6 +69,18 @@ impl MetadataMutation<'_, '_> {
         &mut self,
         inode: &Inode,
         retain_tree: bool,
+    ) -> Result<Option<MutableExtentTree>> {
+        self.project_zero_retirement_ranges(inode, retain_tree, None)
+    }
+
+    /// Registers data and extent-node ranges before validating the xattr block pointer.
+    /// # Errors
+    /// Returns invalid extents, storage reads, coordinate or allocation failures.
+    fn project_zero_retirement_ranges(
+        &mut self,
+        inode: &Inode,
+        retain_tree: bool,
+        admitted_record: Option<&LiveInodeRecord>,
     ) -> Result<Option<MutableExtentTree>> {
         if !inode.flags().zero_on_deallocation() {
             return Ok(None);
@@ -76,7 +99,11 @@ impl MetadataMutation<'_, '_> {
         } else {
             None
         };
-        if let Some(block) = self.raw_inode_for_policy(inode.id())?.xattr_block()? {
+        let xattr_block = match admitted_record {
+            Some(record) => record.xattr_block()?,
+            None => self.raw_inode_for_policy(inode.id())?.xattr_block()?,
+        };
+        if let Some(block) = xattr_block {
             self.protect_zero_retirement(block)?;
         }
         Ok(tree)

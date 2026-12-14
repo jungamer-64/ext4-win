@@ -367,6 +367,12 @@ fn zero_deallocation_unlinks_a_fragmented_file_and_checkpoints_its_leaf() -> Res
         for logical in [0, 2, 4, 6, 8] {
             pass.write_file_range(file, FileOffset::from_bytes(logical * width), b"retire")?;
         }
+        let target = pass.node(NodeId::File(file.id()))?;
+        pass.set_xattr(
+            target,
+            XattrName::new(XattrNamespace::User, b"retired-attr")?,
+            XattrValue::new(&[0x63; 1024])?,
+        )?;
         pass.set_zero_on_deallocation(file)?;
         Ok(file.id())
     })?;
@@ -380,6 +386,16 @@ fn zero_deallocation_unlinks_a_fragmented_file_and_checkpoints_its_leaf() -> Res
     let leaf_field = inode.checked_add(56).ok_or(Error::ArithmeticOverflow)?;
     let leaf = u64::from(fixture_u32(&fixture.disk.filesystem, leaf_field)?);
     let leaf_home = leaf.checked_mul(width).ok_or(Error::ArithmeticOverflow)?;
+    // The fixture stores an ordinary external xattr block in i_file_acl.
+    let xattr_field = inode.checked_add(104).ok_or(Error::ArithmeticOverflow)?;
+    let xattr = u64::from(fixture_u32(&fixture.disk.filesystem, xattr_field)?);
+    assert_ne!(xattr, 0);
+    let xattr_home = xattr.checked_mul(width).ok_or(Error::ArithmeticOverflow)?;
+    let xattr_offset = usize::try_from(xattr_home).map_err(|_| Error::DeviceRange)?;
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, xattr_offset)?,
+        0xea02_0000
+    );
     let mut homes = vec![leaf_home];
     for logical in [0, 2, 4, 6, 8] {
         let run = fixture
@@ -399,6 +415,7 @@ fn zero_deallocation_unlinks_a_fragmented_file_and_checkpoints_its_leaf() -> Res
         );
     }
 
+    homes.push(xattr_home);
     let ticket = fixture.coordinator.admit_mutation()?;
     let (resolved, ()) = fixture.disk.resolve(
         &fixture.profile,
