@@ -90,16 +90,67 @@ impl MetadataMutation<'_, '_> {
     /// # Errors
     /// Returns allocation, device read, arithmetic or invalid staged-range failures.
     pub(super) fn file_block_bytes(&mut self, physical: BlockAddress) -> Result<Vec<u8>> {
+        let (offset, end, width) = self.file_block_span(physical)?;
+        let mut bytes = memory::repeated_vec(0_u8, width)?;
+        Self::read_file_block_span(
+            &mut self.volume.device,
+            &self.file_writes,
+            offset,
+            end,
+            &mut bytes,
+        )?;
+        Ok(bytes)
+    }
+
+    /// Reads a complete transaction-visible block into an existing exact-width buffer.
+    /// # Errors
+    /// Returns device read, arithmetic, invalid destination-width, or staged-range failures.
+    pub(super) fn read_file_block_into(
+        &mut self,
+        physical: BlockAddress,
+        bytes: &mut [u8],
+    ) -> Result<()> {
+        let (offset, end, width) = self.file_block_span(physical)?;
+        if bytes.len() != width {
+            return Err(Error::DeviceRange);
+        }
+        Self::read_file_block_span(
+            &mut self.volume.device,
+            &self.file_writes,
+            offset,
+            end,
+            bytes,
+        )
+    }
+
+    /// Computes a complete physical block's byte bounds and exact output width.
+    /// # Errors
+    /// Returns an error when the block address or output width cannot be represented.
+    fn file_block_span(&self, physical: BlockAddress) -> Result<(ByteOffset, u64, usize)> {
         let block_size = self.volume.superblock.block_size();
         let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
         let offset = block_size.offset_of(physical)?;
-        let start = offset.get();
-        let end = start
+        let end = offset
+            .get()
             .checked_add(u64::from(block_size.bytes()))
             .ok_or(Error::ArithmeticOverflow)?;
-        let mut bytes = memory::repeated_vec(0_u8, width)?;
+        Ok((offset, end, width))
+    }
+
+    /// Applies the newest complete staged base (or a device read) and subsequent overlapping writes.
+    /// # Errors
+    /// Returns device read, arithmetic, or staged-range failures.
+    fn read_file_block_span(
+        device: &mut OperationDevice<'_>,
+        file_writes: &[StagedFileWrite],
+        offset: ByteOffset,
+        end: u64,
+        bytes: &mut [u8],
+    ) -> Result<()> {
+        let start = offset.get();
+        let width = bytes.len();
         let mut after_base = None;
-        for (index, write) in self.file_writes.iter().enumerate().rev() {
+        for (index, write) in file_writes.iter().enumerate().rev() {
             let (write_offset, payload) = (write.write.offset, &write.write.bytes);
             let write_start = write_offset.get();
             let write_end = write_start
@@ -114,7 +165,7 @@ impl MetadataMutation<'_, '_> {
                 .map_err(|_| Error::ArithmeticOverflow)?;
                 let to = from.checked_add(width).ok_or(Error::ArithmeticOverflow)?;
                 memory::copy_exact(
-                    &mut bytes,
+                    bytes,
                     payload.get(from..to).ok_or(Error::InvalidWriteRange)?,
                 )?;
                 after_base = Some(index.checked_add(1).ok_or(Error::ArithmeticOverflow)?);
@@ -122,9 +173,9 @@ impl MetadataMutation<'_, '_> {
             }
         }
         if after_base.is_none() {
-            self.volume.device.read_exact_at(offset, &mut bytes)?;
+            device.read_exact_at(offset, bytes)?;
         }
-        for write in self.file_writes.iter().skip(after_base.unwrap_or(0)) {
+        for write in file_writes.iter().skip(after_base.unwrap_or(0)) {
             let (write_offset, payload) = (write.write.offset, &write.write.bytes);
             let write_start = write_offset.get();
             let write_end = write_start
@@ -168,7 +219,7 @@ impl MetadataMutation<'_, '_> {
                     .ok_or(Error::InvalidWriteRange)?,
             )?;
         }
-        Ok(bytes)
+        Ok(())
     }
 
     /// Stages one block-owned range at its inode's persistence boundary.
@@ -250,5 +301,90 @@ impl MetadataMutation<'_, '_> {
         self.directory_updates.retain(|image| image.block != block);
         self.extent_updates.retain(|image| image.block != block);
         self.xattr_updates.retain(|image| image.block != block);
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fixture failures propagate"
+)]
+mod tests {
+    use super::*;
+    use crate::disk::storage::StorageTranscript;
+    use crate::{CompletedStorageTransfer, StorageCompletion, StorageRequest, StorageTarget};
+
+    /// # Errors
+    /// Returns fixture allocation, storage replay, or block-overlay failures.
+    /// # Panics
+    /// Fails if the selected base, padding, or order of overlapping writes is wrong.
+    #[test]
+    fn transaction_block_reads_replay_only_writes_after_the_newest_complete_base() -> Result<()> {
+        for staged_base in [false, true] {
+            let mut writes = Vec::new();
+            let mut add = |block, offset, byte, len| {
+                writes.try_push(StagedFileWrite {
+                    block: BlockAddress::new(block),
+                    persistence: FileDataPersistence::Ordered,
+                    write: RangeWrite {
+                        offset: ByteOffset::new(offset),
+                        bytes: memory::repeated_vec(byte, len)?,
+                    },
+                })
+            };
+            if staged_base {
+                add(1, 1024, 0x30, 1024)?;
+                add(1, 1031, 0x31, 2)?;
+                add(1, 1024, 0x42, 1024)?;
+            }
+            add(1, 1025, 0x62, 3)?;
+            add(1, 1026, 0x63, 3)?;
+            add(2, 2048, 0x77, 1)?;
+
+            let mut transcript =
+                StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(4096));
+            let offset = ByteOffset::new(1024);
+            let mut out = memory::repeated_vec(0xa5_u8, 1024)?;
+            let read = |transcript: &mut StorageTranscript, out: &mut [u8]| {
+                MetadataMutation::read_file_block_span(
+                    &mut OperationDevice::new(transcript),
+                    &writes,
+                    offset,
+                    2048,
+                    out,
+                )
+            };
+            if !staged_base {
+                assert_eq!(
+                    read(&mut transcript, &mut out),
+                    Err(Error::OperationSuspended)
+                );
+                assert!(out.iter().all(|byte| *byte == 0xa5));
+                let mut request = transcript.take_pending_request()?;
+                assert_eq!(request.offset(), Some(offset));
+                assert_eq!(request.byte_count(), 1024);
+                let StorageRequest::Read { buffer, .. } = &mut request else {
+                    return Err(Error::DeviceIo);
+                };
+                buffer.fill(0x11);
+                transcript.complete(StorageCompletion::success(
+                    CompletedStorageTransfer::from_request(request),
+                    1024,
+                ))?;
+            }
+            read(&mut transcript, &mut out)?;
+            assert!(matches!(
+                transcript.take_pending_request(),
+                Err(Error::DeviceIo)
+            ));
+            let base = if staged_base { 0x42 } else { 0x11 };
+            let mut expected = memory::repeated_vec(base, 1024)?;
+            memory::copy_exact(
+                expected.get_mut(1..5).ok_or(Error::DeviceRange)?,
+                &[0x62, 0x63, 0x63, 0x63],
+            )?;
+            assert_eq!(out, expected);
+        }
+        Ok(())
     }
 }

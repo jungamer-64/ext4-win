@@ -389,12 +389,19 @@ impl MetadataMutation<'_, '_> {
             if let BlockMapping::Physical(block) =
                 tree.map_logical(LogicalBlock::try_from(logical)?)
             {
-                let payload = self.file_block_bytes(block)?;
-                let count = end.checked_sub(start).ok_or(Error::ArithmeticOverflow)?;
-                memory::copy_exact(
-                    bytes.get_mut(start..end).ok_or(Error::DeviceRange)?,
-                    payload.get(..count).ok_or(Error::DeviceRange)?,
-                )?;
+                if end.checked_sub(start) == Some(width) {
+                    self.read_file_block_into(
+                        block,
+                        bytes.get_mut(start..end).ok_or(Error::DeviceRange)?,
+                    )?;
+                } else {
+                    let payload = self.file_block_bytes(block)?;
+                    let count = end.checked_sub(start).ok_or(Error::ArithmeticOverflow)?;
+                    memory::copy_exact(
+                        bytes.get_mut(start..end).ok_or(Error::DeviceRange)?,
+                        payload.get(..count).ok_or(Error::DeviceRange)?,
+                    )?;
+                }
             }
             start = end;
             logical = logical.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
