@@ -116,7 +116,7 @@ impl MutationResolvePass<'_, '_, '_> {
                     let previous = physical_at(extent, logical)?;
                     if extent.initialization() == ExtentInitialization::Initialized {
                         let bytes = pass.mutation.file_block_bytes(previous)?;
-                        pass.mutation.stage_relocated_file_block(
+                        pass.mutation.stage_complete_file_block(
                             inode.data_persistence(),
                             physical,
                             initializer,

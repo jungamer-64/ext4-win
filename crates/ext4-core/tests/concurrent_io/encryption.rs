@@ -722,6 +722,212 @@ fn encrypted_allocation_writes_read_only_partial_mapped_edges() -> Result<()> {
     Ok(())
 }
 
+/// Records the ordered filesystem sequence, then completes the normal barriers and checkpoint.
+fn checkpoint_encrypted_writes(
+    fixture: &mut Fixture,
+    ticket: u64,
+    prepared: CommitReadyMutation,
+) -> Result<Vec<(usize, Vec<u8>)>> {
+    let mut writes = Vec::new();
+    let mut sequence = prepared.start();
+    let ordered = loop {
+        match sequence.advance() {
+            StorageRequestSequenceStep::Submit { request, suspended } => {
+                let StorageRequest::Write {
+                    target: StorageTarget::Filesystem,
+                    offset,
+                    buffer,
+                } = &request
+                else {
+                    return Err(Error::DeviceIo);
+                };
+                assert_eq!(buffer.len(), 4096);
+                writes.push((
+                    usize::try_from(offset.get()).map_err(|_| Error::DeviceRange)?,
+                    buffer.to_vec(),
+                ));
+                sequence = suspended.complete(fixture.disk.complete(request)?)?;
+            }
+            StorageRequestSequenceStep::Finished(ordered) => break ordered,
+        }
+    };
+    let (flush, pending) = ordered.submit();
+    assert!(matches!(
+        flush,
+        StorageRequest::Flush {
+            target: StorageTarget::Filesystem
+        }
+    ));
+    let next = pending.complete(fixture.disk.complete(flush)?)?;
+    let payload = fixture.disk.sequence(next)?;
+    let commit = fixture.disk.transfer(payload.submit())?;
+    let durability = fixture.disk.transfer(commit.submit())?;
+    let (flush, pending) = durability.submit();
+    let durable = pending.complete(fixture.disk.complete(flush)?)?;
+    let (epoch, checkpoint) = durable
+        .publish(
+            fixture
+                .coordinator
+                .acquire_visibility(ticket)
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+        )
+        .map_err(|(error, _)| error)?
+        .into_parts();
+    fixture.cache.publish(&epoch);
+    let home = fixture.disk.sequence(
+        checkpoint
+            .start(
+                fixture
+                    .coordinator
+                    .acquire_checkpoint(epoch.sequence())
+                    .ok_or(Error::ClusterReferenceConflict)?,
+                &fixture.coordinator,
+            )
+            .map_err(|(error, _)| error)?,
+    )?;
+    let record = fixture.disk.transfer(home.submit())?;
+    let durability = fixture.disk.transfer(record.submit())?;
+    let (flush, pending) = durability.submit();
+    let clean = pending.complete(fixture.disk.complete(flush)?)?;
+    fixture.epoch = clean
+        .publish(&mut fixture.coordinator)
+        .map_err(|(error, _)| error)?;
+    fixture.cache.publish(&fixture.epoch);
+    Ok(writes)
+}
+
+#[test]
+fn encrypted_holes_publish_only_complete_ordered_ciphertext_for_fresh_claims() -> Result<()> {
+    let mut expected = vec![0; 12288];
+    expected
+        .get_mut(13..4096)
+        .ok_or(Error::DeviceRange)?
+        .fill(b'a');
+    expected
+        .get_mut(4096..8192)
+        .ok_or(Error::DeviceRange)?
+        .fill(b'b');
+    expected
+        .get_mut(8192..12259)
+        .ok_or(Error::DeviceRange)?
+        .fill(b'c');
+    let payload = expected.get(13..12259).ok_or(Error::DeviceRange)?;
+    for (reserved, journaled) in [(false, false), (true, false), (false, true)] {
+        let (mut fixture, parent) = encrypted_namespace_fixture()?;
+        let file = fixture.mutate(|pass| {
+            let parent = pass.directory(parent)?;
+            let file = pass.create_file(
+                parent,
+                &Ext4Name::new(b"fresh-hole")?,
+                NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+            )?;
+            pass.extend_file(file, FileSize::from_bytes(12288))?;
+            Ok(file.id())
+        })?;
+        let inode = fixture_inode_offset(&fixture.disk, NodeId::File(file))?;
+        if journaled {
+            let flags = fixture_u32(
+                &fixture.disk.filesystem,
+                inode.checked_add(32).ok_or(Error::DeviceRange)?,
+            )?;
+            fixture
+                .disk
+                .encode_inode(NodeId::File(file), flags | 0x4000, None)?;
+            fixture.cache = MetadataCache::try_new(&fixture.epoch)?;
+        }
+        let ticket = fixture.coordinator.admit_mutation()?;
+        let (resolved, ()) = fixture.disk.resolve(
+            &fixture.profile,
+            &fixture.epoch,
+            &fixture.coordinator,
+            ticket,
+            fixture.crypto.as_mut(),
+            |pass| {
+                let selected = pass.file(file)?;
+                if reserved {
+                    pass.reserve_file_allocation(selected, FileAllocationSize::from_bytes(12288))?;
+                }
+                pass.write_file_range(selected, FileOffset::from_bytes(13), payload)
+            },
+        )?;
+        let prepared = resolved
+            .reserve(
+                fixture.coordinator.grant_intent(ticket),
+                &fixture.coordinator,
+            )?
+            .prepare_commit(
+                fixture
+                    .coordinator
+                    .acquire_commit(ticket)?
+                    .ok_or(Error::ClusterReferenceConflict)?,
+                &mut fixture.coordinator,
+                &fixture.epoch,
+                &mut fixture.cache,
+            )?;
+        let writes = checkpoint_encrypted_writes(&mut fixture, ticket, prepared)?;
+        // Compare the ordered writes with the actual contiguous mapping and checkpoint bytes.
+        let length = fixture_u32(
+            &fixture.disk.filesystem,
+            inode.checked_add(56).ok_or(Error::DeviceRange)?,
+        )?;
+        assert_eq!(length, 3);
+        let first = fixture_u32(
+            &fixture.disk.filesystem,
+            inode.checked_add(60).ok_or(Error::DeviceRange)?,
+        )?;
+        let first = usize::try_from(first)
+            .map_err(|_| Error::DeviceRange)?
+            .checked_mul(4096)
+            .ok_or(Error::DeviceRange)?;
+        let order: &[(usize, bool)] = if journaled {
+            &[(0, true), (1, true), (2, true)]
+        } else if reserved {
+            &[
+                (0, true),
+                (1, true),
+                (2, true),
+                (0, false),
+                (1, false),
+                (2, false),
+            ]
+        } else {
+            &[(0, false), (1, false), (2, false)]
+        };
+        assert_eq!(writes.len(), order.len());
+        for ((offset, bytes), &(unit, zero)) in writes.iter().zip(order) {
+            let relative = unit.checked_mul(4096).ok_or(Error::DeviceRange)?;
+            assert_eq!(
+                *offset,
+                first.checked_add(relative).ok_or(Error::DeviceRange)?
+            );
+            let end = offset.checked_add(4096).ok_or(Error::DeviceRange)?;
+            let home = fixture
+                .disk
+                .filesystem
+                .get(*offset..end)
+                .ok_or(Error::DeviceRange)?;
+            let plain = expected
+                .get(relative..)
+                .and_then(|tail| tail.get(..4096))
+                .ok_or(Error::DeviceRange)?;
+            assert_ne!(home, plain);
+            if zero {
+                assert!(bytes.iter().all(|byte| *byte == 0));
+            } else {
+                assert_eq!(bytes.as_slice(), home);
+            }
+        }
+        let mut readback = vec![0xff; expected.len()];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut readback))?,
+            ReadBytes::from_usize(expected.len())
+        );
+        assert_eq!(readback, expected);
+    }
+    Ok(())
+}
+
 #[test]
 fn encrypted_partial_zero_and_truncate_preserve_prefix_and_clear_padding() -> Result<()> {
     let (mut fixture, parent) = encrypted_namespace_fixture()?;

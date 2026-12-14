@@ -19,7 +19,7 @@ enum FileWritePlan {
     AllocationChange(MutableExtentTree),
 }
 
-/// Whether a plain stream write may fill its own freshly staged allocation initializer.
+/// Whether a stream write may fill its own freshly staged allocation initializer.
 enum OrderedHoleWrite {
     /// Keep separate writes for streams other than ordinary file content.
     Separate,
@@ -27,10 +27,24 @@ enum OrderedHoleWrite {
     FillInitializer,
 }
 
+impl OrderedHoleWrite {
+    /// Only ordinary Ordered streams with one block per cluster have a sole initializer.
+    fn may_fill(self, persistence: FileDataPersistence, superblock: &Superblock) -> bool {
+        matches!(self, Self::FillInitializer)
+            && persistence == FileDataPersistence::Ordered
+            && superblock.blocks_per_cluster().as_u32() == 1
+    }
+}
+
 /// Plaintext supplied to a single encrypted block update.
 enum PlaintextUpdate<'a> {
     /// Copy caller-owned data into the checked plaintext range.
-    Bytes(&'a [u8]),
+    Bytes {
+        /// Plaintext used only while constructing a complete encryption unit.
+        bytes: &'a [u8],
+        /// Ordered write boundary immediately before the current hole was allocated.
+        initializer: Option<usize>,
+    },
     /// Clear this many bytes without allocating a source buffer.
     Zeroes(usize),
 }
@@ -81,10 +95,10 @@ impl MetadataMutation<'_, '_> {
         Ok(true)
     }
 
-    /// Stages a relocated block, replacing only its exact fresh Ordered initializer.
+    /// Stages a complete block image, replacing only its exact fresh Ordered initializer.
     /// # Errors
     /// Returns an offset, range, backing read or allocation failure.
-    pub(super) fn stage_relocated_file_block(
+    pub(super) fn stage_complete_file_block(
         &mut self,
         persistence: FileDataPersistence,
         physical: BlockAddress,
@@ -252,7 +266,10 @@ impl MutationResolvePass<'_, '_, '_> {
                     block.logical,
                     block.physical,
                     block.in_block,
-                    PlaintextUpdate::Bytes(payload),
+                    PlaintextUpdate::Bytes {
+                        bytes: payload,
+                        initializer: None,
+                    },
                     base,
                 )?;
             } else {
@@ -381,6 +398,7 @@ impl MutationResolvePass<'_, '_, '_> {
                             &mut tree,
                             offset.bytes(),
                             bytes,
+                            OrderedHoleWrite::FillInitializer,
                         )?;
                     } else {
                         pass.stage_inode_stream_write(
@@ -914,29 +932,25 @@ impl MutationResolvePass<'_, '_, '_> {
         };
         let start = usize::try_from(in_block).map_err(|_| Error::ArithmeticOverflow)?;
         let len = match &update {
-            PlaintextUpdate::Bytes(bytes) => bytes.len(),
+            PlaintextUpdate::Bytes { bytes, .. } => bytes.len(),
             PlaintextUpdate::Zeroes(len) => *len,
         };
         let end = start.checked_add(len).ok_or(Error::ArithmeticOverflow)?;
         let target = block.get_mut(start..end).ok_or(Error::DeviceRange)?;
-        match update {
-            PlaintextUpdate::Bytes(bytes) => memory::copy_exact(target, bytes)?,
-            PlaintextUpdate::Zeroes(_) => target.fill(0),
-        }
+        let initializer = match update {
+            PlaintextUpdate::Bytes { bytes, initializer } => {
+                memory::copy_exact(target, bytes)?;
+                initializer
+            }
+            PlaintextUpdate::Zeroes(_) => {
+                target.fill(0);
+                None
+            }
+        };
+        // Never construct plaintext in a staged write, even for a newly claimed block.
         contents_key.encrypt_block(logical_block.as_u64(), &mut block, self.crypto)?;
-        self.mutation.stage_file_write(
-            persistence,
-            RangeWrite {
-                offset: self
-                    .mutation
-                    .volume
-                    .superblock
-                    .block_size()
-                    .offset_of(physical)?,
-                bytes: block,
-            },
-        )?;
-        Ok(())
+        self.mutation
+            .stage_complete_file_block(persistence, physical, initializer, block)
     }
 
     /// Returns the latest plaintext image of one file block for encrypted updates.
@@ -972,15 +986,8 @@ impl MutationResolvePass<'_, '_, '_> {
         }
         let block_size_u64 = u64::from(self.mutation.volume.superblock.block_size().bytes());
         let block_size = usize::try_from(block_size_u64).map_err(|_| Error::ArithmeticOverflow)?;
-        let may_fill_initializer = matches!(ordered_holes, OrderedHoleWrite::FillInitializer)
-            && persistence == FileDataPersistence::Ordered
-            && self
-                .mutation
-                .volume
-                .superblock
-                .blocks_per_cluster()
-                .as_u32()
-                == 1;
+        let may_fill_initializer =
+            ordered_holes.may_fill(persistence, &self.mutation.volume.superblock);
         let mut completed = 0_usize;
         while completed < bytes.len() {
             let position = offset
@@ -1088,6 +1095,7 @@ impl MutationResolvePass<'_, '_, '_> {
         tree: &mut MutableExtentTree,
         offset: u64,
         bytes: &[u8],
+        ordered_holes: OrderedHoleWrite,
     ) -> Result<()> {
         let persistence = inode.data_persistence();
         if bytes.is_empty() {
@@ -1099,6 +1107,8 @@ impl MutationResolvePass<'_, '_, '_> {
             .contents_key(self.crypto)?;
         let block_size = self.mutation.volume.superblock.block_size();
         let block_size_u64 = u64::from(block_size.bytes());
+        let may_fill_initializer =
+            ordered_holes.may_fill(persistence, &self.mutation.volume.superblock);
         let mut completed = 0_usize;
         while completed < bytes.len() {
             let position = offset
@@ -1127,6 +1137,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 .ok_or(Error::ArithmeticOverflow)?;
 
             let logical_block = LogicalBlock::try_from(logical_block)?;
+            let mut initializer = None;
             let (physical, block_base) = match tree.map_logical(logical_block) {
                 // A complete replacement supersedes even the newest staged image.
                 // Keep the ordinary base path unless the full device span is known.
@@ -1150,6 +1161,7 @@ impl MutationResolvePass<'_, '_, '_> {
                     EncryptedBlockBase::ZeroedPlaintext,
                 ),
                 BlockMapping::Hole => {
+                    initializer = may_fill_initializer.then_some(self.mutation.file_writes.len());
                     let physical = self.mutation.allocate_extent_block(tree, logical_block)?;
                     tree.insert_or_extend_initialized(logical_block, physical)?;
                     (physical, EncryptedBlockBase::ZeroedPlaintext)
@@ -1161,7 +1173,10 @@ impl MutationResolvePass<'_, '_, '_> {
                 logical_block,
                 physical,
                 in_block,
-                PlaintextUpdate::Bytes(bytes.get(completed..end).ok_or(Error::DeviceRange)?),
+                PlaintextUpdate::Bytes {
+                    bytes: bytes.get(completed..end).ok_or(Error::DeviceRange)?,
+                    initializer,
+                },
                 block_base,
             )?;
             completed = end;
@@ -1386,6 +1401,7 @@ impl MutationResolvePass<'_, '_, '_> {
                     &mut tree,
                     layout.merkle_tree_offset(),
                     &metadata,
+                    OrderedHoleWrite::Separate,
                 )?;
             } else {
                 pass.stage_inode_stream_write(
