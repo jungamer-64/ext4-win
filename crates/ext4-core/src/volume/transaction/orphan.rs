@@ -219,11 +219,11 @@ fn release_orphan_tail(
             inode
                 .raw_mut()
                 .set_extent_root_bytes(serialized.inode_root())?;
-            for image in serialized.external_blocks() {
-                mutation.extent_updates.try_push(BlockImage {
-                    block: image.block(),
-                    bytes: memory::copied_slice(image.bytes())?,
-                })?;
+            for image in serialized.into_external_blocks() {
+                let (block, bytes) = image.into_parts();
+                mutation
+                    .extent_updates
+                    .try_push(BlockImage { block, bytes })?;
             }
         }
     }

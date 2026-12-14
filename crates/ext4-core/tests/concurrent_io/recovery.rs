@@ -265,6 +265,14 @@ fn read_only_home_view_needs_no_journal_or_global_inode_scan() -> Result<()> {
 /// Returns fixture construction and raw-format access failures.
 fn truncating_orphan_fixture() -> Result<Fixture> {
     let mut fixture = Fixture::new()?;
+    track_truncation_to_zero(&mut fixture)?;
+    Ok(fixture)
+}
+
+/// Marks the fixture's second file for ordinary orphan cleanup, retaining its extent tree.
+/// # Errors
+/// Returns fixture offset or inode checksum update failures.
+fn track_truncation_to_zero(fixture: &mut Fixture) -> Result<()> {
     let node = NodeId::File(fixture.b);
     let inode = fixture_inode_offset(&fixture.disk, node)?;
     let disk = &mut fixture.disk;
@@ -301,7 +309,45 @@ fn truncating_orphan_fixture() -> Result<Fixture> {
     {
         *target = byte;
     }
-    Ok(fixture)
+    Ok(())
+}
+
+#[test]
+fn orphan_recovery_rewrites_the_surviving_external_leaf_until_empty() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let file = fixture.b;
+    let block_size = u64::from(fixture.epoch.geometry().block_size().bytes());
+    fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        // The file already has block zero. Four sparse writes force an external extent leaf.
+        for logical in [2_u64, 4, 6, 8] {
+            let offset = logical
+                .checked_mul(block_size)
+                .ok_or(Error::ArithmeticOverflow)?;
+            pass.write_file_range(selected, FileOffset::from_bytes(offset), b"b")?;
+        }
+        Ok(())
+    })?;
+    let inode = fixture_inode_offset(&fixture.disk, NodeId::File(file))?;
+    let depth = inode.checked_add(46).ok_or(Error::ArithmeticOverflow)?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, depth)? & 0xffff, 1);
+    let free = fixture.epoch.geometry().free_cluster_count().as_u64();
+    // Five payload blocks and the leaf itself must each be returned exactly once.
+    let expected = free.checked_add(6).ok_or(Error::ArithmeticOverflow)?;
+    track_truncation_to_zero(&mut fixture)?;
+    for _ in 0..2 {
+        fixture.remount()?;
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, 1256)?, 0);
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, depth)? & 0xffff, 0);
+        assert_eq!(
+            fixture.epoch.geometry().free_cluster_count().as_u64(),
+            expected
+        );
+        let metadata = fixture.read(|pass| pass.load_node_metadata(NodeId::File(file)))?;
+        assert_eq!(metadata.size().bytes(), 0);
+        assert_eq!(metadata.allocation_size().bytes(), 0);
+    }
+    Ok(())
 }
 
 #[test]

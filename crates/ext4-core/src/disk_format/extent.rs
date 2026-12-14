@@ -777,6 +777,7 @@ impl SerializedExtentTree {
     }
 
     /// External extent metadata block images.
+    #[cfg(test)]
     #[must_use]
     pub fn external_blocks(&self) -> &[SerializedExtentBlock] {
         self.external_blocks.as_slice()
@@ -799,12 +800,14 @@ pub struct SerializedExtentBlock {
 
 impl SerializedExtentBlock {
     /// Physical block that stores this extent metadata node.
+    #[cfg(test)]
     #[must_use]
     pub const fn block(&self) -> BlockAddress {
         self.block
     }
 
     /// Full block image.
+    #[cfg(test)]
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         self.bytes.as_slice()
