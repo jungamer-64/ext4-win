@@ -348,6 +348,51 @@ fn allocation_reservation_and_release_preserve_empty_file_attributes() -> Result
 }
 
 #[test]
+fn allocation_growth_and_in_block_truncation_keep_the_reserved_tail() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let id = fixture.a;
+    let node = NodeId::File(id);
+    let original = fixture.read(|pass| pass.load_node_metadata(node))?;
+    for (bound, rounded) in [(4097, 8192), (8193, 12288)] {
+        fixture.mutate(|pass| {
+            let file = pass.file(id)?;
+            pass.set_file_allocation(file, FileAllocationSize::from_bytes(bound))
+        })?;
+        let grown = fixture.read(|pass| pass.load_node_metadata(node))?;
+        assert_eq!(grown.size(), original.size());
+        assert_eq!(grown.allocation_size().bytes(), rounded);
+    }
+    let tail = FileOffset::from_bytes(8192);
+    let reserved = fixture
+        .read(|pass| pass.node_data_allocation(node, tail))?
+        .ok_or(Error::InvalidExtentTree)?;
+    let home = usize::try_from(reserved.physical().ok_or(Error::InvalidExtentTree)?.get())
+        .map_err(|_| Error::ArithmeticOverflow)?;
+    fixture.mutate(|pass| {
+        let file = pass.file(id)?;
+        pass.write_file_range(file, tail, b"suffix")?;
+        pass.truncate_file(file, FileSize::from_bytes(8194))
+    })?;
+    fixture.remount()?;
+    let after = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(after.size().bytes(), 8194);
+    assert_eq!(after.allocation_size().bytes(), 12288);
+    assert_eq!(
+        fixture.read(|pass| pass.node_data_allocation(node, tail))?,
+        Some(reserved)
+    );
+    let mut boundary = [0xff; 3];
+    fixture.read(|pass| pass.read_file(id, FileOffset::from_bytes(8191), &mut boundary))?;
+    assert_eq!(&boundary, b"\0su");
+    let end = home.checked_add(6).ok_or(Error::ArithmeticOverflow)?;
+    assert_eq!(
+        fixture.disk.filesystem.get(home..end),
+        Some(b"su\0\0\0\0".as_slice())
+    );
+    Ok(())
+}
+
+#[test]
 fn allocation_tail_release_preserves_payload_and_metadata() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let id = fixture.a;

@@ -577,6 +577,16 @@ impl MutationResolvePass<'_, '_, '_> {
     ) -> Result<()> {
         let block_size = u64::from(self.mutation.volume.superblock.block_size().bytes());
         let keep_blocks = round_up_div(bound.bytes(), block_size)?;
+        // Normalized runs cannot overlap or merge. If the last run fits, we
+        // would only copy and sort the same entries without freeing any blocks.
+        if tree
+            .extents()
+            .last()
+            .is_none_or(|last| last.end_logical() <= keep_blocks)
+            && tree.is_normalized()
+        {
+            return Ok(());
+        }
         let mut updated = Vec::new();
         for extent in tree.extents().iter().copied() {
             let start = extent.logical_start().as_u64();
@@ -1648,5 +1658,68 @@ impl MutationResolvePass<'_, '_, '_> {
             PlaintextUpdate::Zeroes(zero_len),
             EncryptedBlockBase::ExistingPlaintext,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::storage::StorageTranscript;
+    use crate::protection::TestCryptographicOperation;
+
+    /// # Errors
+    /// Returns fixture geometry, extent or allocation failures.
+    /// # Panics
+    /// Fails if retaining every run replaces storage or stages any release.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "assertions report failures to the test harness"
+    )]
+    fn retaining_a_sparse_unwritten_tail_keeps_the_extent_storage() -> Result<()> {
+        let geometry = super::super::allocation_range_tests::bigalloc_geometry()?;
+        let mut transcript = StorageTranscript::new(
+            crate::StorageTarget::Filesystem,
+            DeviceLength::from_bytes(4095 * 1024),
+        );
+        let keys = FscryptKeySet::empty();
+        let clusters = ClusterReferenceIndex::empty_fixture();
+        let view = EpochReadView::recovery(
+            OperationDevice::new(&mut transcript),
+            geometry,
+            &keys,
+            Some(&clusters),
+        );
+        let mut crypto = TestCryptographicOperation;
+        let mut pass = MutationResolvePass::begin(
+            view,
+            Ext4Timestamp::from_seconds(0),
+            &mut crypto,
+            crate::volume::trim::AllocationExclusions::unreserved(),
+        );
+        let expected = [
+            Extent::initialized(
+                LogicalBlock::from_u32(0),
+                ExtentLength::new(1)?,
+                BlockAddress::new(100),
+            ),
+            Extent::uninitialized(
+                LogicalBlock::from_u32(4),
+                ExtentLength::new(2)?,
+                BlockAddress::new(200),
+            ),
+        ];
+        let mut tree = MutableExtentTree::from_extents(memory::copied_slice(&expected)?)?;
+        let storage = tree.extents().as_ptr();
+        // The fixture has 1 KiB blocks in 4 KiB clusters. Keep the final block
+        // by one byte, by its exact end, and by growing the reservation.
+        for bound in [5121, 6144, 8192] {
+            pass.retain_file_allocation(&mut tree, FileAllocationSize::from_bytes(bound))?;
+            assert_eq!(tree.extents().as_ptr(), storage);
+            assert_eq!(tree.extents(), expected);
+        }
+        assert!(pass.mutation.cluster_deltas.is_empty());
+        assert!(pass.mutation.block_bitmap_updates.is_empty());
+        Ok(())
     }
 }

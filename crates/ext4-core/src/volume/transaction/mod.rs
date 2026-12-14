@@ -1821,7 +1821,7 @@ mod allocation_range_tests {
 
     /// # Errors
     /// Returns an error if the fixture cannot be encoded or mounted geometry cannot be parsed.
-    fn bigalloc_geometry() -> Result<Superblock> {
+    pub(super) fn bigalloc_geometry() -> Result<Superblock> {
         let mut primary = [0_u8; 1024];
         for (offset, value) in [
             (0, 128),
