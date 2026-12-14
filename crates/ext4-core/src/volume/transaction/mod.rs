@@ -1580,7 +1580,7 @@ impl MetadataMutation<'_, '_> {
         if let Some(record) = self.inode_updates.find(inode_id) {
             return record.live()?.parse();
         }
-        self.volume.read_live_inode_record(inode_id)?.parse()
+        self.volume.read_inode_record(inode_id)
     }
 
     /// Loads a mutable extent tree for an inode selected by this transaction.
