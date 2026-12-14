@@ -856,6 +856,96 @@ fn symlink_names_share_storage_until_the_final_unlink() -> Result<()> {
 }
 
 #[test]
+fn long_symlink_orders_one_zero_terminated_block_before_publication() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let target = SymlinkTarget::new(&[b'x'; 4095])?;
+    let name = Ext4Name::new(b"long-link")?;
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let (resolved, link) = fixture.disk.resolve(
+        &fixture.profile,
+        &fixture.epoch,
+        &fixture.coordinator,
+        ticket,
+        &mut PlainCrypto,
+        |pass| {
+            let root = pass.directory(DirectoryNodeId::ROOT)?;
+            Ok(pass
+                .create_symlink(
+                    root,
+                    &name,
+                    &target,
+                    NewSymlinkMetadata::new(namespace_owner(), Ext4Permissions::new(0o777)?),
+                )?
+                .id())
+        },
+    )?;
+    let prepared = resolved
+        .reserve(
+            fixture.coordinator.grant_intent(ticket),
+            &fixture.coordinator,
+        )?
+        .prepare_commit(
+            fixture
+                .coordinator
+                .acquire_commit(ticket)?
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache,
+        )?;
+    let StorageRequestSequenceStep::Submit { request, suspended } = prepared.start().advance()
+    else {
+        return Err(Error::DeviceIo);
+    };
+    let StorageRequest::Write {
+        target: StorageTarget::Filesystem,
+        offset,
+        buffer,
+    } = &request
+    else {
+        return Err(Error::DeviceIo);
+    };
+    assert!(offset.get().is_multiple_of(4096));
+    assert_eq!(buffer.split_last(), Some((&0, target.bytes())));
+    let writes = suspended.complete(fixture.disk.complete(request)?)?;
+    let StorageRequestSequenceStep::Finished(ordered) = writes.advance() else {
+        return Err(Error::DeviceIo);
+    };
+    let (flush, pending) = ordered.submit();
+    assert!(matches!(
+        flush,
+        StorageRequest::Flush {
+            target: StorageTarget::Filesystem
+        }
+    ));
+    let payloads = pending.complete(fixture.disk.complete(flush)?)?;
+    let payloads = fixture.disk.sequence(payloads)?;
+    let commit = fixture.disk.transfer(payloads.submit())?;
+    let durability = fixture.disk.transfer(commit.submit())?;
+    let (commit_flush, pending) = durability.submit();
+    let durable = pending.complete(fixture.disk.complete(commit_flush)?)?;
+    let (epoch, checkpoint) = durable
+        .publish(
+            fixture
+                .coordinator
+                .acquire_visibility(ticket)
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+        )
+        .map_err(|(error, _)| error)?
+        .into_parts();
+    fixture.cache.publish(&epoch);
+    fixture.epoch = epoch;
+    drop(checkpoint);
+    fixture.remount()?;
+    assert_eq!(
+        fixture.read(|pass| pass.read_symlink(link))?,
+        target.bytes()
+    );
+    Ok(())
+}
+
+#[test]
 fn native_symlink_target_reserves_its_terminator_inside_one_block() -> Result<()> {
     let mut fixture = Fixture::new()?;
     for length in [4096, 4097] {

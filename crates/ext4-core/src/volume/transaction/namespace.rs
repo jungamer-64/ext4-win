@@ -491,21 +491,41 @@ impl MutationResolvePass<'_, '_, '_> {
                     let (chunk, remainder) = remaining
                         .split_at_checked(chunk_len)
                         .ok_or(Error::InvalidWriteRange)?;
+                    let initializer = (pass
+                        .mutation
+                        .volume
+                        .superblock
+                        .blocks_per_cluster()
+                        .as_u32()
+                        == 1)
+                        .then_some(pass.mutation.file_writes.len());
                     let block = pass
                         .mutation
                         .allocate_extent_block(&tree, LogicalBlock::try_from(logical)?)?;
-                    let mut bytes = memory::repeated_vec(0_u8, block_bytes)?;
-                    memory::copy_exact(
-                        bytes.get_mut(..chunk.len()).ok_or(Error::DeviceRange)?,
-                        chunk,
-                    )?;
-                    pass.mutation.stage_file_write(
-                        FileDataPersistence::Ordered,
-                        RangeWrite {
-                            offset: block_size.offset_of(block)?,
-                            bytes,
-                        },
-                    )?;
+                    let reused_initializer = if let Some(initializer) = initializer {
+                        pass.mutation.fill_fresh_ordered_initializer(
+                            initializer,
+                            block,
+                            0..chunk.len(),
+                            chunk,
+                        )?
+                    } else {
+                        false
+                    };
+                    if !reused_initializer {
+                        let mut bytes = memory::repeated_vec(0_u8, block_bytes)?;
+                        memory::copy_exact(
+                            bytes.get_mut(..chunk.len()).ok_or(Error::DeviceRange)?,
+                            chunk,
+                        )?;
+                        pass.mutation.stage_file_write(
+                            FileDataPersistence::Ordered,
+                            RangeWrite {
+                                offset: block_size.offset_of(block)?,
+                                bytes,
+                            },
+                        )?;
+                    }
                     tree.insert_or_extend_initialized(LogicalBlock::try_from(logical)?, block)?;
                     remaining = remainder;
                     if !remaining.is_empty() {
