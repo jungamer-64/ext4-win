@@ -916,6 +916,67 @@ fn zero_range_preserves_edges_and_only_releases_whole_sparse_blocks() -> Result<
 }
 
 #[test]
+fn repeated_retained_zero_range_preserves_preallocated_mappings() -> Result<()> {
+    use ext4_core::ZeroRangeAllocation;
+
+    let mut fixture = Fixture::new()?;
+    let id = fixture.a;
+    let node = NodeId::File(id);
+    let width = usize::try_from(fixture.epoch.geometry().block_size().bytes())
+        .map_err(|_| Error::ArithmeticOverflow)?;
+    let offset = |bytes| {
+        u64::try_from(bytes)
+            .map(FileOffset::from_bytes)
+            .map_err(|_| Error::ArithmeticOverflow)
+    };
+    let first = offset(width)?;
+    let stop = offset(5 * width)?;
+    fixture.mutate(|pass| {
+        let file = pass.file(id)?;
+        pass.reserve_file_allocation(
+            file,
+            FileAllocationSize::from_bytes(offset(6 * width)?.bytes()),
+        )?;
+        pass.write_file_range(file, FileOffset::ZERO, &vec![b'L'; width])?;
+        pass.write_file_range(file, stop, &vec![b'R'; width])
+    })?;
+    let before = fixture.read(|pass| pass.load_node_metadata(node))?;
+    let run = fixture
+        .read(|pass| pass.node_data_allocation(node, first))?
+        .ok_or(Error::InvalidExtentTree)?;
+    assert!(run.physical().is_some());
+    assert_eq!(run.end(), stop);
+
+    for _ in 0..2 {
+        fixture.mutate(|pass| {
+            let file = pass.file(id)?;
+            pass.zero_file_range(file, first, stop, ZeroRangeAllocation::Retain)
+        })?;
+        fixture.remount()?;
+        let after = fixture.read(|pass| pass.load_node_metadata(node))?;
+        assert_eq!(after.size(), before.size());
+        assert_eq!(after.allocation_size(), before.allocation_size());
+        assert_eq!(
+            fixture.read(|pass| pass.node_data_allocation(node, first))?,
+            Some(run)
+        );
+        let mut expected = vec![0; 6 * width];
+        expected
+            .get_mut(..width)
+            .ok_or(Error::DeviceRange)?
+            .fill(b'L');
+        expected
+            .get_mut(5 * width..)
+            .ok_or(Error::DeviceRange)?
+            .fill(b'R');
+        let mut actual = vec![0xff; 6 * width];
+        fixture.read(|pass| pass.read_file(id, FileOffset::ZERO, &mut actual))?;
+        assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn zero_range_inside_a_sparse_gap_preserves_allocation_and_partial_edges() -> Result<()> {
     use ext4_core::ZeroRangeAllocation;
 

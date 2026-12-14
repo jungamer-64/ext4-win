@@ -607,6 +607,26 @@ impl MutationResolvePass<'_, '_, '_> {
         }) {
             return Ok(());
         }
+        // Replacing whole, already unwritten runs in a normalized tree would
+        // reproduce the same entries. Keep the existing tree and staging path.
+        if allocation == ZeroRangeAllocation::Retain
+            && extents.get(..preceding).is_some_and(|earlier| {
+                earlier
+                    .iter()
+                    .rev()
+                    .take_while(|extent| extent.end_logical() > first)
+                    .all(|extent| {
+                        extent.logical_start().as_u64() >= first
+                            && extent.end_logical() <= stop
+                            && extent.initialization() == ExtentInitialization::Uninitialized
+                            && extent.len().as_u32()
+                                <= ExtentInitialization::Uninitialized.maximum_length()
+                    })
+            })
+            && tree.is_normalized()
+        {
+            return Ok(());
+        }
         let mut kept = Vec::new();
         for extent in extents.iter().copied() {
             let start = extent.logical_start().as_u64();
