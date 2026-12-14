@@ -365,17 +365,19 @@ impl JournalRecoveryOperation {
     ) -> Result<Self> {
         let block_bytes = usize::try_from(journal.data.geometry.block_size.bytes())
             .map_err(|_| Error::ArithmeticOverflow)?;
-        let buffer = memory::repeated_vec(0_u8, block_bytes)?;
         let start_cursor = journal.data.cursor.head;
         let start_sequence = journal.data.cursor.sequence;
         let already_clean = journal.data.superblock.start() == 0;
         if already_clean && primary_repair != PrimaryRepairValidation::NotRequired {
             return Err(Error::ChecksumMismatch);
         }
-        let phase = if already_clean {
-            RecoveryPhase::Complete
+        let (phase, buffer) = if already_clean {
+            (RecoveryPhase::Complete, None)
         } else {
-            RecoveryPhase::Scan(RecoveryScan::FollowRecords)
+            (
+                RecoveryPhase::Scan(RecoveryScan::FollowRecords),
+                Some(memory::repeated_vec(0_u8, block_bytes)?),
+            )
         };
         Ok(Self {
             journal,
@@ -400,7 +402,7 @@ impl JournalRecoveryOperation {
             },
             tags: Vec::new(),
             revokes: Vec::new(),
-            buffer: Some(buffer),
+            buffer,
             clean_write: None,
             clean_journal: None,
             deltas: None,

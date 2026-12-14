@@ -369,3 +369,70 @@ fn recovery_reserves_bounded_address_memory_before_validation() {
     })();
     assert_eq!(outcome, Ok(()));
 }
+
+#[test]
+fn empty_journal_completes_without_a_transfer_buffer() -> Result<()> {
+    for read_only in [false, true] {
+        for state in [RecoveryState::Clean, RecoveryState::NeedsRecovery] {
+            let journal = test_external_journal::<LoadedJournal>(
+                2,
+                JBD2_FEATURE_INCOMPAT_CSUM_V3,
+                64,
+                17,
+                0,
+                3,
+                100,
+            )?;
+            let cursor = journal.data.cursor;
+            let raw = journal.data.superblock.raw.as_ptr();
+            let mut operation = if read_only {
+                JournalRecoveryOperation::read_only_mount(journal, state)?
+            } else {
+                JournalRecoveryOperation::new(journal, state)?
+            };
+            assert!(matches!(operation.phase, RecoveryPhase::Complete));
+            assert!(operation.buffer.is_none());
+            assert!(operation.next_request()?.is_none());
+            assert!(operation.next_request()?.is_none());
+            let JournalRecoveryCompletion::Clean(clean) = operation.into_recovered()? else {
+                return Err(Error::JournalCorrupt);
+            };
+            assert_eq!(clean.data.cursor, cursor);
+            assert_eq!(clean.data.superblock.raw.as_ptr(), raw);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn read_only_discard_still_reads_the_nonempty_log_start() -> Result<()> {
+    let journal = test_external_journal::<LoadedJournal>(
+        2,
+        JBD2_FEATURE_INCOMPAT_CSUM_V3,
+        64,
+        17,
+        3,
+        3,
+        100,
+    )?;
+    let block_size = journal.data.geometry.block_size;
+    let offset_expected = journal
+        .data
+        .offset_of(journal.data.cursor.head, block_size)?;
+    let mut operation = JournalRecoveryOperation::read_only_mount(journal, RecoveryState::Clean)?;
+    assert!(matches!(operation.phase, RecoveryPhase::Scan(_)));
+    assert_eq!(operation.policy, RecoveryPolicy::Discard);
+    let Some(StorageRequest::Read {
+        target,
+        offset,
+        buffer,
+    }) = operation.next_request()?
+    else {
+        return Err(Error::DeviceIo);
+    };
+    assert_eq!(target, StorageTarget::ExternalJournal);
+    assert_eq!(offset, offset_expected);
+    assert_eq!(buffer.len(), 4096);
+    assert!(operation.buffer.is_none());
+    Ok(())
+}
