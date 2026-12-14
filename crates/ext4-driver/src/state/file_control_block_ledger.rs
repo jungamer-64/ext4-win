@@ -324,7 +324,7 @@ pub(crate) struct CompletedStreamCacheDrain {
 pub(crate) struct StreamFreezeLease {
     /// Retains stream allocation independently from the requesting handle.
     stream: StreamCacheLease,
-    /// Hashing may address only this file.
+    /// Only this file can consume the frozen stream.
     node: ext4_core::FileNodeId,
 }
 

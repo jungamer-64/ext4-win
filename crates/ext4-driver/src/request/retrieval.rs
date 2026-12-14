@@ -405,7 +405,9 @@ pub(crate) fn query(
         }
         AllocationStart::VolumeCluster(_) => return Err(DriverError::InvalidDeviceRequest),
     };
-    target.copy_from_owned(bytes.as_slice())?;
+    if !bytes.is_empty() {
+        target.copy_from_owned(bytes.as_slice())?;
+    }
     Ok(completion)
 }
 
@@ -483,15 +485,7 @@ pub(crate) fn regions(mut request: PendingIrpLease<'_>) -> DriverResult<IrpCompl
             let start = input.read_i64(WireOffset::new(0))?;
             let length = input.read_i64(WireOffset::new(8))?;
             let usage = input.read_u32(WireOffset::new(16))?;
-            if start < 0 || length <= 0 || usage & 1 == 0 {
-                return Err(DriverError::InvalidParameter);
-            }
-            (
-                start,
-                start
-                    .checked_add(length)
-                    .ok_or(DriverError::InvalidParameter)?,
-            )
+            region_window(start, length, usage)?
         };
         pack_regions(
             active.buffered_output(stack.output_buffer_length())?,
@@ -502,13 +496,33 @@ pub(crate) fn regions(mut request: PendingIrpLease<'_>) -> DriverResult<IrpCompl
     })
 }
 
+/// Valid-data usage and DAX alignment are independent request modes.
+/// # Errors
+/// Rejects absent or mixed modes, nonpositive length, overflow and DAX-only queries.
+fn region_window(start: i64, length: i64, usage: u32) -> DriverResult<(i64, i64)> {
+    if length <= 0 {
+        return Err(DriverError::InvalidParameter);
+    }
+    match (usage & 1 != 0, usage & 0x18 != 0) {
+        (false, true) => Err(DriverError::NotADaxVolume),
+        (true, false) => Ok((
+            start,
+            start
+                .checked_add(length)
+                .ok_or(DriverError::IntegerOverflow)?,
+        )),
+        _ => Err(DriverError::InvalidParameter),
+    }
+}
+
 /// Every byte below EOF has defined contents including sparse holes and unwritten blocks.
 /// # Errors
 /// Requires a complete header and one record even for an empty intersection.
 fn pack_regions(output: &mut [u8], start: i64, end: i64, eof: i64) -> DriverResult<IrpCompletion> {
     let record = output.get_mut(..40).ok_or(DriverError::BufferTooSmall)?;
     let stop = end.min(eof);
-    if start >= stop {
+    // A query at the origin of an empty stream still describes its valid, zero-byte region.
+    if start >= stop && !(start == 0 && eof == 0) {
         record
             .get_mut(..16)
             .ok_or(DriverError::BufferTooSmall)?
@@ -736,6 +750,9 @@ mod tests {
         assert_eq!(done, IrpCompletion::from_usize(32)?);
         let (_, partial) = allocated_ranges(FileOffset::ZERO, 12345, 4096, 16, map)?;
         assert_eq!(partial, IrpCompletion::buffer_overflow(16)?);
+        let (empty, completion) = allocated_ranges(FileOffset::from_bytes(10), 10, 4096, 0, map)?;
+        assert!(empty.is_empty());
+        assert_eq!(completion, IrpCompletion::EMPTY);
         let (inline, _) = allocated_ranges(FileOffset::ZERO, 37, 4096, 16, |_| Ok(None))?;
         assert_eq!(
             inline.as_slice(),
@@ -757,6 +774,31 @@ mod tests {
             pack_regions(&mut [0; 39], 0, 1, 1),
             Err(DriverError::BufferTooSmall)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn region_windows_distinguish_empty_streams_and_dax_alignment() -> DriverResult<()> {
+        assert_eq!(region_window(2, 3, 3)?, (2, 5));
+        assert_eq!(region_window(0, 3, 8), Err(DriverError::NotADaxVolume));
+        assert_eq!(region_window(0, 3, 9), Err(DriverError::InvalidParameter));
+        assert_eq!(
+            region_window(1, i64::MAX, 1),
+            Err(DriverError::IntegerOverflow)
+        );
+        assert_eq!(region_window(0, 0, 1), Err(DriverError::InvalidParameter));
+        let mut bytes = [0xcc; 40];
+        assert_eq!(
+            pack_regions(&mut bytes, 0, 1, 0)?,
+            IrpCompletion::from_usize(40)?
+        );
+        assert_eq!(bytes[8], 1);
+        assert_eq!(bytes[24..32], [0; 8]);
+        assert_eq!(
+            pack_regions(&mut bytes, 1, 2, 1)?,
+            IrpCompletion::from_usize(16)?
+        );
+        assert_eq!(bytes[..16], [0; 16]);
         Ok(())
     }
 

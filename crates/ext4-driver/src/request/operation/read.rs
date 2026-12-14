@@ -132,6 +132,13 @@ enum ReadOperationState {
         /// Maximum Cache Manager transfer selected before submission.
         requested: usize,
     },
+    /// Dirty in-EOF writes can occupy an ext4 hole before paging writeback creates its extent.
+    FlushingRanges {
+        /// Retained range input and pinned output.
+        owned: OwnedIrp,
+        /// No mapping read may precede writeback.
+        read: EpochReadOperation,
+    },
     /// Direct read waits for Cache Manager coherency before entering the ext4 read path.
     Purging {
         /// Unique top-level completion authority.
@@ -459,6 +466,9 @@ impl MountedVolumeOperation for ReadRequestOperation {
                 (
                     ReadOperationState::Purging { owned, read },
                     CompletionEvent::PassiveCompleted(PassiveWorkCompletion::Purge(result)),
+                ) | (
+                    ReadOperationState::FlushingRanges { owned, read },
+                    CompletionEvent::PassiveCompleted(PassiveWorkCompletion::Flush(result)),
                 ) => match result {
                     Ok(()) => (owned, read, OperationEvent::Admitted, true),
                     Err(DriverError::PlanRevalidationRequired) => {
@@ -478,6 +488,34 @@ impl MountedVolumeOperation for ReadRequestOperation {
                         .bugcheck()
                 }
             };
+            if !cache_prepared
+                && matches!(core_event, OperationEvent::Admitted)
+                && matches!(owned.actor_request(), crate::irp::ActorRequest::Captured(
+                    crate::irp::PreparedRequest::AllocationQuery {
+                        start: crate::irp::AllocationStart::Ranges { start, end }, ..
+                    }) if start < end)
+            {
+                let mut request = owned.request();
+                if let Err(error) =
+                    crate::request::file_system_control::authorize_path_handle(&mut request, access)
+                {
+                    return Self::complete(owned, Err(error));
+                }
+                let lease = request.with_active(|active| {
+                    let object = active.current_stack()?.file_object()?;
+                    let _file = crate::state::OpenedRegularFile::decode(object)?;
+                    access.acquire_file_object_cache_lease(object)
+                });
+                let stream = match lease {
+                    Ok(file) => file.into_stream(),
+                    Err(error) => return Self::complete(owned, Err(error)),
+                };
+                self.state = ReadOperationState::FlushingRanges { owned, read };
+                return OperationTransition::SubmitPassiveWork {
+                    work: crate::irp::PassiveWork::flush(stream),
+                    suspended: self,
+                };
+            }
             if !cache_prepared
                 && matches!(core_event, OperationEvent::Admitted)
                 && matches!(self.request, PreparedReadRequest::Data(_))
