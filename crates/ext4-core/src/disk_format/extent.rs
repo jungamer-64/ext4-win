@@ -678,6 +678,22 @@ impl MutableExtentTree {
             *tail = remaining;
             return Ok(physical);
         }
+        // Extending the left run and shortening a nonfinal unwritten run keeps both
+        // slots only when the shortened run still cannot merge with its right neighbor.
+        if prefix == 0
+            && suffix != 0
+            && self.extents.capacity() <= self.extents.len().saturating_mul(2).max(4)
+            && let Some(([.., previous], [_, right, ..])) = self.extents.split_at_checked(index)
+            && let Ok(Some(extended)) = merge_adjacent_extents(*previous, initialized)
+            && let Ok(remaining) = unwritten_suffix()
+            && matches!(merge_adjacent_extents(remaining, *right), Ok(None))
+            && already_normalized(&self.extents)
+            && let Some(([.., previous], [current, ..])) = self.extents.split_at_mut_checked(index)
+        {
+            *previous = extended;
+            *current = remaining;
+            return Ok(physical);
+        }
         let mut replacement = memory::copied_slice(&self.extents)?;
         replacement.retain(|candidate| *candidate != extent);
         if prefix != 0 {
@@ -2299,6 +2315,52 @@ mod tests {
                 Extent::initialized(logical(32_768), one, block(32_868))
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn nonfinal_unwritten_run_reuses_storage_when_shortened() -> crate::Result<()> {
+        use super::BlockMapping;
+
+        let logical = LogicalBlock::from_u32;
+        let block = BlockAddress::new;
+        let one = ExtentLength::new(1)?;
+        let right = Extent::uninitialized(logical(5), ExtentLength::new(2)?, block(200));
+        let mut tree = MutableExtentTree::from_extents(alloc::vec![
+            Extent::initialized(logical(0), one, block(100)),
+            Extent::uninitialized(logical(1), ExtentLength::new(4)?, block(101)),
+            right,
+        ])?;
+        let storage = tree.extents().as_ptr();
+        let capacity = tree.extents.capacity();
+        for filled in 1_u16..=3 {
+            let index = u32::from(filled);
+            let physical = block(100 + u64::from(filled));
+            assert_eq!(tree.initialize_block(logical(index))?, physical);
+            assert_eq!(tree.extents().as_ptr(), storage);
+            assert_eq!(tree.extents.capacity(), capacity);
+            assert_eq!(
+                tree.extents(),
+                [
+                    Extent::initialized(logical(0), ExtentLength::new(filled + 1)?, block(100)),
+                    Extent::uninitialized(
+                        logical(index + 1),
+                        ExtentLength::new(4 - filled)?,
+                        block(101 + u64::from(filled))
+                    ),
+                    right
+                ]
+            );
+            assert_eq!(
+                tree.map_logical(logical(index)),
+                BlockMapping::Physical(physical)
+            );
+            assert_eq!(
+                tree.map_logical(logical(index + 1)),
+                BlockMapping::Uninitialized
+            );
+            assert_eq!(tree.allocated_block(logical(5))?, Some(block(200)));
+        }
         Ok(())
     }
 
