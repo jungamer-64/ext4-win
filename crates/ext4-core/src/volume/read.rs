@@ -1310,7 +1310,14 @@ impl EpochReadView<'_, '_> {
         let block_size = u64::from(self.superblock.block_size().bytes());
         let block_bytes = usize::try_from(self.superblock.block_size().bytes())
             .map_err(|_| Error::ArithmeticOverflow)?;
-        let mut block = memory::repeated_vec(0_u8, block_bytes)?;
+        // Whole blocks are read and decrypted directly into the caller's buffer. Reserve scratch
+        // before issuing any reads only when the span can contain a partial block.
+        let mut scratch =
+            if offset.is_multiple_of(block_size) && out.len().is_multiple_of(block_bytes) {
+                None
+            } else {
+                Some(memory::repeated_vec(0_u8, block_bytes)?)
+            };
         let mut completed = 0_usize;
 
         while completed < out.len() {
@@ -1348,11 +1355,12 @@ impl EpochReadView<'_, '_> {
                         )?;
                         contents_key.decrypt_block(logical_block, target, crypto)?;
                     } else {
+                        let block = scratch.as_deref_mut().ok_or(Error::DeviceRange)?;
                         self.device.read_exact_at(
                             self.superblock.block_size().offset_of(physical_block)?,
-                            &mut block,
+                            block,
                         )?;
-                        contents_key.decrypt_block(logical_block, &mut block, crypto)?;
+                        contents_key.decrypt_block(logical_block, block, crypto)?;
                         let start =
                             usize::try_from(in_block).map_err(|_| Error::ArithmeticOverflow)?;
                         let block_end =

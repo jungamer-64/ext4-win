@@ -2194,7 +2194,7 @@ mod tests {
         }
 
         #[test]
-        fn encrypted_partial_read_uses_only_its_extent_route_and_logical_data_unit() -> Result<()> {
+        fn encrypted_ranges_use_only_their_extent_routes_and_logical_data_units() -> Result<()> {
             let StreamFixture {
                 epoch,
                 root,
@@ -2219,30 +2219,49 @@ mod tests {
             let key = keys
                 .unlock(FscryptContextV2::parse(&context)?)?
                 .contents_key(&mut crypto)?;
-            let bytes = &mut images
-                .iter_mut()
-                .find(|(block, _)| *block == 41)
-                .ok_or(Error::DeviceIo)?
-                .1;
-            key.encrypt_block(1, bytes, &mut crypto)?;
-            let mut out = [0_u8; 64];
-            let (_, requests) = drive_stream(&epoch, &images, |view| {
-                let mut cursor = ExtentMappingCursor::new(
-                    &root,
-                    epoch.superblock.block_size(),
-                    ExtentTreeContext::none(),
-                )?;
-                view.read_encrypted_inode_stream_range(
-                    &key,
-                    &mut cursor,
-                    1031,
-                    &mut out,
-                    &mut crypto,
-                )
-            })?;
-            assert_eq!(out, [2; 64]);
-            assert_eq!(requests, vec![7, 41]);
-            assert_eq!(crypto.units, vec![1]);
+            for (physical, logical) in [(40, 0), (41, 1)] {
+                let bytes = &mut images
+                    .iter_mut()
+                    .find(|(block, _)| *block == physical)
+                    .ok_or(Error::DeviceIo)?
+                    .1;
+                key.encrypt_block(logical, bytes, &mut crypto)?;
+            }
+            for (offset, len, first_block_bytes, first_data_unit) in [
+                (0, 2048, 1024, 0),
+                (0, 1030, 1024, 0),
+                (7, 1024, 1017, 0),
+                (1031, 64, 0, 1),
+            ] {
+                crypto.units.clear();
+                let mut out = memory::repeated_vec(0_u8, len)?;
+                let (_, requests) = drive_stream(&epoch, &images, |view| {
+                    let mut cursor = ExtentMappingCursor::new(
+                        &root,
+                        epoch.superblock.block_size(),
+                        ExtentTreeContext::none(),
+                    )?;
+                    view.read_encrypted_inode_stream_range(
+                        &key,
+                        &mut cursor,
+                        offset,
+                        &mut out,
+                        &mut crypto,
+                    )
+                })?;
+                let (first, last) = out
+                    .split_at_checked(first_block_bytes)
+                    .ok_or(Error::DeviceRange)?;
+                assert!(first.iter().all(|byte| *byte == 1));
+                assert!(last.iter().all(|byte| *byte == 2));
+                if first_data_unit == 0 {
+                    assert_eq!(requests, vec![7, 40, 41]);
+                    assert_eq!(crypto.units, vec![0, 0, 1]);
+                } else {
+                    assert_eq!(requests, vec![7, 41]);
+                    assert_eq!(crypto.units, vec![1]);
+                }
+            }
             Ok(())
         }
 
