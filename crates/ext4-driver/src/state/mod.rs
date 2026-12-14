@@ -82,13 +82,13 @@ use file_control_block::NativeFileByteRange;
 pub(crate) use file_control_block::*;
 pub(crate) use file_control_block_ledger::{
     CompletedStreamCacheDrain, CompletedVolumeLockStreamDrain, ExistingNodeOpenPolicy,
-    ExistingStreamResidency, FileObjectCacheLease, NewFileControlBlockAdmission, OpenNamespaceLink,
-    OplockMutationLease, OplockStreamLease, PagingFileSetupLease, PagingStreamLease,
-    PreparedStreamCacheDrain, PreparedStreamDeletion, PreparedStreamPublication,
+    ExistingStreamResidency, FileObjectCacheLease, FrozenStream, NewFileControlBlockAdmission,
+    OpenNamespaceLink, OplockMutationLease, OplockStreamLease, PagingFileSetupLease,
+    PagingStreamLease, PreparedStreamCacheDrain, PreparedStreamDeletion, PreparedStreamPublication,
     PreparedStreamRelocation, PreparedStreamSizeChange, PreparedStreamSizeChanges,
-    PreparedStreamVerity, PreparedStreamWriteOpen, StreamCacheLease, StreamDeletionLease,
+    PreparedStreamWriteOpen, StreamCacheLease, StreamDeletionLease, StreamFreezeLease,
     StreamPublicationPreparation, StreamRelocationLease, StreamSizeChangeLease,
-    StreamSizeChangePlan, StreamVerityLease, StreamWriteOpenLease, VolumeLockStreamDrainLease,
+    StreamSizeChangePlan, StreamWriteOpenLease, VolumeLockStreamDrainLease,
 };
 use file_control_block_ledger::{FileControlBlockLedger, FileControlBlockShareCheck};
 use file_object_shares::{FileObjectShares, HandleRelease};

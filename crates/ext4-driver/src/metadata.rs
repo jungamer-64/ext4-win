@@ -72,6 +72,8 @@ pub(crate) struct WindowsNodeMetadata {
     cached_write: bool,
     /// Validated Windows attribute overlay.
     attributes: WindowsAttributes,
+    /// Explicit Windows sparse policy, independent of holes in the ext4 data map.
+    sparse: bool,
     /// Interpretation of the inode kind and validated private reparse xattr.
     reparse: WindowsReparsePoint,
 }
@@ -117,6 +119,7 @@ impl WindowsNodeMetadata {
         Ok(Self {
             inode,
             cached_write: inode.permits_cached_write(xattrs),
+            sparse: matches!(inode.node(), NodeId::File(_)) && sparse_marker(xattrs)?,
             attributes,
             reparse,
         })
@@ -174,6 +177,9 @@ impl WindowsNodeMetadata {
         }
         if matches!(self.inode.node(), NodeId::Directory(_)) {
             attributes |= wdk_sys::FILE_ATTRIBUTE_DIRECTORY;
+        }
+        if self.sparse {
+            attributes |= wdk_sys::FILE_ATTRIBUTE_SPARSE_FILE;
         }
         if self.reparse == WindowsReparsePoint::SymbolicLink {
             attributes |= wdk_sys::FILE_ATTRIBUTE_REPARSE_POINT;
@@ -747,6 +753,34 @@ impl KnownFolder {
     ) -> DriverResult<()> {
         set_private_word(mutation, NodeId::Directory(directory), Self::key()?, self.0)
     }
+}
+
+/// File-local sparse policy cannot be changed through the ordinary attribute mask.
+fn sparse_key() -> DriverResult<XattrName> {
+    Ok(XattrName::new(XattrNamespace::User, b"ext4win.sparse")?)
+}
+
+/// Rejects unknown sparse encodings before they can authorize releasing file blocks.
+fn sparse_marker(xattrs: &XattrSet) -> DriverResult<bool> {
+    match private_word(xattrs, &sparse_key()?)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(DriverError::InvalidWindowsMetadata),
+    }
+}
+
+/// Publishes the marker with the corresponding allocation changes.
+pub(crate) fn set_sparse(
+    mutation: &mut DriverMutationPass<'_, '_, '_>,
+    file: ext4_core::FileNodeId,
+    enabled: bool,
+) -> DriverResult<()> {
+    set_private_word(
+        mutation,
+        NodeId::File(file),
+        sparse_key()?,
+        u32::from(enabled),
+    )
 }
 
 /// Decodes one fixed-width little-endian field from a reparse xattr payload.

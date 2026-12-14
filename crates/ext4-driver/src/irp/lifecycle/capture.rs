@@ -1148,6 +1148,10 @@ pub(crate) enum PreparedFsControl {
     SetDirectoryCasefold,
     IsVolumeDirty,
     SetZeroOnDeallocation,
+    /// Persist sparse allocation policy.
+    SetSparse,
+    /// Clear a bounded file interval.
+    SetZeroData,
     GetReparsePoint,
     SetReparsePoint,
     DeleteReparsePoint,
@@ -1387,6 +1391,8 @@ impl PreparedRequest {
             FsControlCode::QueryDirectoryCasefold => PreparedFsControl::QueryDirectoryCasefold,
             FsControlCode::SetDirectoryCasefold => PreparedFsControl::SetDirectoryCasefold,
             FsControlCode::IsVolumeDirty => PreparedFsControl::IsVolumeDirty,
+            FsControlCode::SetSparse => PreparedFsControl::SetSparse,
+            FsControlCode::SetZeroData => PreparedFsControl::SetZeroData,
             FsControlCode::SetZeroOnDeallocation => PreparedFsControl::SetZeroOnDeallocation,
             FsControlCode::GetReparsePoint => PreparedFsControl::GetReparsePoint,
             FsControlCode::DeleteReparsePoint => PreparedFsControl::DeleteReparsePoint,

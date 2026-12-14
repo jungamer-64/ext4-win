@@ -145,10 +145,10 @@ pub(crate) enum PassiveWork {
         /// Exact resident stream retained independently from the pending create handle.
         stream: StreamWriteOpenLease,
     },
-    /// Flush/purge and freeze one regular file before constructing a verity tree.
-    PrepareVerity {
+    /// Flush/purge and freeze one regular file for an exclusive file operation.
+    FreezeStream {
         /// Exact stream allocation retained independently from its requesting handle.
-        stream: crate::state::StreamVerityLease,
+        stream: crate::state::StreamFreezeLease,
     },
     /// Flush/purge and exclude mappings while a physical allocation map is replaced.
     PrepareRelocation {
@@ -243,7 +243,7 @@ pub(crate) enum PassiveWorkCompletion {
     /// Native write-open gate acquisition status and release authority.
     PrepareWriteOpen(DriverResult<PreparedStreamWriteOpen>),
     /// Frozen data and cache invalidation result, retained through protection publication.
-    PrepareVerity(DriverResult<crate::state::PreparedStreamVerity>),
+    FreezeStream(DriverResult<crate::state::FrozenStream>),
     /// Frozen physical-map mutation authority retained through committed publication.
     PrepareRelocation(DriverResult<crate::state::PreparedStreamRelocation>),
     /// Synchronous handle-oplock release status; driver completion ownership remains retained.
@@ -329,7 +329,7 @@ impl PassiveWork {
             | Self::PrepareSizeChange { .. }
             | Self::PrepareDeletion { .. }
             | Self::PrepareWriteOpen { .. }
-            | Self::PrepareVerity { .. }
+            | Self::FreezeStream { .. }
             | Self::PrepareRelocation { .. } => authorize(),
         }
     }
@@ -541,9 +541,7 @@ impl PassiveWork {
             Self::PrepareWriteOpen { stream } => {
                 PassiveWorkCompletion::PrepareWriteOpen(stream.execute())
             }
-            Self::PrepareVerity { stream } => {
-                PassiveWorkCompletion::PrepareVerity(stream.execute())
-            }
+            Self::FreezeStream { stream } => PassiveWorkCompletion::FreezeStream(stream.execute()),
             Self::PrepareRelocation { stream } => {
                 PassiveWorkCompletion::PrepareRelocation(stream.execute())
             }
@@ -600,7 +598,7 @@ impl PassiveWork {
             Self::PrepareSizeChange { .. } => PassiveWorkCompletion::PrepareSizeChange(Err(error)),
             Self::PrepareDeletion { .. } => PassiveWorkCompletion::PrepareDeletion(Err(error)),
             Self::PrepareWriteOpen { .. } => PassiveWorkCompletion::PrepareWriteOpen(Err(error)),
-            Self::PrepareVerity { .. } => PassiveWorkCompletion::PrepareVerity(Err(error)),
+            Self::FreezeStream { .. } => PassiveWorkCompletion::FreezeStream(Err(error)),
             Self::PrepareRelocation { .. } => PassiveWorkCompletion::PrepareRelocation(Err(error)),
             Self::CleanupOplock { .. } => PassiveWorkCompletion::CleanupOplock(Err(error)),
             Self::Uninitialize { owned, .. } => PassiveWorkCompletion::Uninitialize {

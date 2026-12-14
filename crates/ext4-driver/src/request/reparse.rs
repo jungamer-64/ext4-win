@@ -206,26 +206,44 @@ impl ExistingTag {
     /// # Errors
     /// Rejects short headers, unknown flags, reserved data and invalid third-party identities.
     fn parse(input: &[u8]) -> DriverResult<(Self, &[u8])> {
-        let (prefix, body) = input.split_at_checked(32).ok_or(DriverError::InvalidReparseData)?;
+        let (prefix, body) = input
+            .split_at_checked(32)
+            .ok_or(DriverError::InvalidReparseData)?;
         let reader = LittleEndianInput::new(prefix);
         let flags = reader.read_u32(wire_offset(0))?;
         let tag = reader.read_u32(wire_offset(4))?;
         if reader.read_u64(wire_offset(24))? != 0 || flags > 1 {
             return Err(DriverError::InvalidParameter);
         }
-        if tag == 1 { return Err(DriverError::ReparseTagInvalid); }
-        if tag != 0 && tag & MICROSOFT_REPARSE_TAG_BIT == 0
-            && reader.read_u64(wire_offset(8))? == 0 && reader.read_u64(wire_offset(16))? == 0 {
+        if tag == 1 {
+            return Err(DriverError::ReparseTagInvalid);
+        }
+        if tag != 0
+            && tag & MICROSOFT_REPARSE_TAG_BIT == 0
+            && reader.read_u64(wire_offset(8))? == 0
+            && reader.read_u64(wire_offset(16))? == 0
+        {
             return Err(DriverError::InvalidReparseData);
         }
-        Ok((if flags == 1 { Self::TagOrNone(tag) } else { Self::Exact(tag) }, body))
+        Ok((
+            if flags == 1 {
+                Self::TagOrNone(tag)
+            } else {
+                Self::Exact(tag)
+            },
+            body,
+        ))
     }
 
     /// Only Microsoft symlinks can be resident, so no third-party GUID can match.
     /// # Errors
     /// A stale compare condition fails before any xattr mutation.
     fn check(self, present: bool) -> DriverResult<()> {
-        let current = if present { wdk_sys::IO_REPARSE_TAG_SYMLINK } else { 0 };
+        let current = if present {
+            wdk_sys::IO_REPARSE_TAG_SYMLINK
+        } else {
+            0
+        };
         match self {
             Self::Any => Ok(()),
             Self::TagOrNone(_) if !present => Ok(()),
@@ -250,9 +268,12 @@ pub(crate) fn set_reparse_point(
             let file_object = current.file_object()?;
             let stack = current.file_system_control()?;
             let input = active.buffered_input(stack.input_buffer_length())?;
-            let (expected, body) = if stack.fs_control_code() == crate::irp::FsControlCode::SetReparsePointEx {
-                ExistingTag::parse(input)?
-            } else { (ExistingTag::Any, input) };
+            let (expected, body) =
+                if stack.fs_control_code() == crate::irp::FsControlCode::SetReparsePointEx {
+                    ExistingTag::parse(input)?
+                } else {
+                    (ExistingTag::Any, input)
+                };
             let reparse_point = ReparseInput::new(body)?.into_symlink()?;
             let opened = OpenedObject::decode(file_object)?;
             opened.require_reparse_write_access()?;
@@ -364,8 +385,7 @@ fn set_node_reparse_point(
     }
     let existing = crate::metadata::read_symlink(transaction, node)?.is_some();
     expected.check(existing)?;
-    if !existing && crate::request::ea::has_eas(transaction, node)?
-    {
+    if !existing && crate::request::ea::has_eas(transaction, node)? {
         return Err(DriverError::EasNotSupported);
     }
     let node = transaction.node(node)?;
@@ -1156,7 +1176,10 @@ mod tests {
 fn extended_set_checks_tag_or_absence_before_replacement() -> DriverResult<()> {
     let mut bytes = [0_u8; 40];
     assert!(ExistingTag::parse(&bytes[..31]).is_err());
-    assert_eq!(ExistingTag::parse(&bytes)?.0.check(true), Err(DriverError::ReparseTagMismatch));
+    assert_eq!(
+        ExistingTag::parse(&bytes)?.0.check(true),
+        Err(DriverError::ReparseTagMismatch)
+    );
     bytes[4..8].copy_from_slice(&wdk_sys::IO_REPARSE_TAG_SYMLINK.to_le_bytes());
     let (expected, body) = ExistingTag::parse(&bytes)?;
     assert_eq!(body.len(), 8);

@@ -298,8 +298,8 @@ pub(crate) enum SectionMutationOperation {
     Delete,
     /// Executable image residency must admit a writable handle.
     WriteOpen,
-    /// Dirty data must reach disk and all data mappings must drain before Merkle construction.
-    EnableVerity,
+    /// Dirty data must reach disk and all data mappings must drain before accessing file data.
+    Freeze,
     /// Raw block copies require the same frozen logical data while its physical map changes.
     Relocate,
 }

@@ -4,6 +4,7 @@ use super::*;
 use crate::request::create::CreateQuotaAdmission;
 
 mod commit;
+mod file_range;
 mod notification;
 mod publication;
 mod resolve;
@@ -23,6 +24,10 @@ pub(crate) enum MutationRequestKind {
     MoveFile,
     /// Persistent physical retirement policy.
     SetZeroOnDeallocation,
+    /// Persist sparse allocation policy.
+    SetSparse,
+    /// Clear a bounded file interval.
+    SetZeroData,
     /// Create/open, including missing-child creation.
     Create,
     /// Regular-file data write.
@@ -79,7 +84,7 @@ enum PreparedMutationRequest {
     SetInformation(crate::identity::IdentitySnapshot),
     /// Regular-file data write with handle or paging stream authority.
     DataWrite(crate::request::file_info::RegularFileDataAuthority),
-    /// Data is frozen and cache coherence established before Merkle construction.
+    /// Data is frozen and cache coherence established before accessing file data.
     Frozen {
         /// Validated operation to apply to a stable, exclusively held stream.
         operation: FrozenOperation,
@@ -127,11 +132,11 @@ enum FrozenOperation {
 #[derive(Debug)]
 enum FreezePreparation {
     /// Worker has not yet flushed/purged the exact retained stream.
-    Required(crate::state::StreamVerityLease),
+    Required(crate::state::StreamFreezeLease),
     /// Worker owns preparation; the logical operation can only await its result.
     Preparing,
     /// Data and sections remain excluded through durable publication.
-    Sealed(crate::state::PreparedStreamVerity),
+    Sealed(crate::state::FrozenStream),
     /// Durable protection is published; this request retains no native exclusion.
     Published,
 }
@@ -165,9 +170,16 @@ impl PreparedMutationRequest {
                 }
             }
             MutationRequestKind::SetZeroOnDeallocation => Ok(Self::ZeroOnDeallocation),
+            MutationRequestKind::SetSparse | MutationRequestKind::SetZeroData => {
+                file_range::prepare(owned.request(), access)
+            }
             MutationRequestKind::EnableVerity => {
-                crate::request::fsctl::prepare_verity(&mut owned.request(), access)
-                    .map(|stream| Self::Verity(VerityPreparation::Required(stream)))
+                crate::request::fsctl::prepare_verity(&mut owned.request(), access).map(|stream| {
+                    Self::Frozen {
+                        operation: FrozenOperation::EnableVerity,
+                        preparation: FreezePreparation::Required(stream),
+                    }
+                })
             }
             MutationRequestKind::RemoveEncryptionKey | MutationRequestKind::AddEncryptionKey => {
                 Err(DriverError::InvalidDeviceRequest)
@@ -232,7 +244,11 @@ impl PreparedMutationRequest {
             Self::MarkVolumeDirty => MutationRequestKind::MarkVolumeDirty,
             Self::ZeroOnDeallocation => MutationRequestKind::SetZeroOnDeallocation,
             Self::DataWrite(_) => MutationRequestKind::Write,
-            Self::Verity(_) => MutationRequestKind::EnableVerity,
+            Self::Frozen { operation, .. } => match operation {
+                FrozenOperation::EnableVerity => MutationRequestKind::EnableVerity,
+                FrozenOperation::Sparse(_) => MutationRequestKind::SetSparse,
+                FrozenOperation::Zero { .. } => MutationRequestKind::SetZeroData,
+            },
             Self::Create { .. } => MutationRequestKind::Create,
             Self::Security(_) => MutationRequestKind::SetSecurity,
             Self::SetInformation(_) => MutationRequestKind::SetInformation,
@@ -654,8 +670,8 @@ enum MutationOperationState {
         /// Unique top-level create completion authority.
         owned: OwnedIrp,
     },
-    /// Dirty pages and mappings drain before resolve may begin Merkle construction.
-    PreparingVerity {
+    /// Dirty pages and mappings drain before resolution may access the file.
+    FreezingStream {
         /// Completion authority retained while the passive worker owns the stream preparation.
         owned: OwnedIrp,
     },
@@ -921,7 +937,7 @@ impl MutationRequestOperation {
                         .is_empty()
             }
             PreparedMutationRequest::Create { .. } => false,
-            PreparedMutationRequest::Verity(_) => true,
+            PreparedMutationRequest::Frozen { .. } => true,
             PreparedMutationRequest::Security(_) => true,
             PreparedMutationRequest::SetInformation(_) => {
                 owned.request().with_active(|active| {
@@ -1436,18 +1452,20 @@ impl MutationRequestOperation {
                 }
             },
             (
-                MutationOperationState::PreparingVerity { owned },
-                crate::irp::PassiveWorkCompletion::PrepareVerity(result),
+                MutationOperationState::FreezingStream { owned },
+                crate::irp::PassiveWorkCompletion::FreezeStream(result),
             ) => match result {
                 Ok(prepared) => {
-                    let PreparedMutationRequest::Verity(preparation @ VerityPreparation::Preparing) =
-                        &mut self.request
+                    let PreparedMutationRequest::Frozen {
+                        preparation: preparation @ FreezePreparation::Preparing,
+                        ..
+                    } = &mut self.request
                     else {
                         return MutationStep::Transition(
                             self.complete_error(owned, DriverError::InternalInvariantViolation),
                         );
                     };
-                    *preparation = VerityPreparation::Sealed(prepared);
+                    *preparation = FreezePreparation::Sealed(prepared);
                     self.restart_resolution(owned, None, None, access)
                 }
                 Err(error) => {
@@ -1644,7 +1662,7 @@ impl MutationRequestOperation {
             | MutationOperationState::PreparingDeletion { owned, .. }
             | MutationOperationState::PreparingWriteOpen { owned }
             | MutationOperationState::PreparingRelocation { owned }
-            | MutationOperationState::PreparingVerity { owned } => match event {
+            | MutationOperationState::FreezingStream { owned } => match event {
                 OperationEvent::CancelRequested => MutationStep::Transition(
                     self.complete_error(owned, DriverError::from(Error::OperationCancelled)),
                 ),
@@ -1906,7 +1924,7 @@ impl MountedVolumeOperation for MutationRequestOperation {
                 | MutationOperationState::PreparingDeletion { .. }
                 | MutationOperationState::PreparingWriteOpen { .. }
                 | MutationOperationState::PreparingRelocation { .. }
-                | MutationOperationState::PreparingVerity { .. }
+                | MutationOperationState::FreezingStream { .. }
                 | MutationOperationState::AwaitingHandleRelease { .. }
                 | MutationOperationState::CacheWriting { .. }
                 | MutationOperationState::CachePurging { .. }

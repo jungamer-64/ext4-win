@@ -29,6 +29,7 @@ pub(super) fn prepare(
         | PreparedMutationRequest::SetInformation(_)
         | PreparedMutationRequest::SetEa
         | PreparedMutationRequest::Security(_)
+        | PreparedMutationRequest::Frozen { .. }
         | PreparedMutationRequest::SetReparsePoint
         | PreparedMutationRequest::DeleteReparsePoint => {
             Some(owned.request().with_active(|active| {

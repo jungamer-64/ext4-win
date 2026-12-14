@@ -1028,6 +1028,8 @@ fn classify_captured(owned: &OwnedIrp, target: &ReactorTarget) -> DriverResult<A
             PreparedFsControl::IsVolumeDirty => {
                 Admission::Immediate(ImmediateRequestKind::IsVolumeDirty)
             }
+            PreparedFsControl::SetSparse => Admission::Mutation(MutationRequestKind::SetSparse),
+            PreparedFsControl::SetZeroData => Admission::Mutation(MutationRequestKind::SetZeroData),
             PreparedFsControl::SetZeroOnDeallocation => {
                 Admission::Mutation(MutationRequestKind::SetZeroOnDeallocation)
             }

@@ -217,7 +217,7 @@ impl PreparedPublication for MutationRequestOperation {
             | MutationOperationState::PreparingDeletion { .. }
             | MutationOperationState::PreparingWriteOpen { .. }
             | MutationOperationState::PreparingRelocation { .. }
-            | MutationOperationState::PreparingVerity { .. }
+            | MutationOperationState::FreezingStream { .. }
             | MutationOperationState::AwaitingHandleRelease { .. }
             | MutationOperationState::Resolving { .. }
             | MutationOperationState::AwaitingIntent { .. }
@@ -367,10 +367,10 @@ impl PreparedPublication for MutationRequestOperation {
                 drop(self.namespace_oplocks.take());
                 drop(self.descendant_oplocks.take());
                 while self.metadata_oplocks.pop().is_some() {}
-                if let PreparedMutationRequest::Verity(preparation) = &mut self.request {
+                if let PreparedMutationRequest::Frozen { preparation, .. } = &mut self.request {
                     drop(core::mem::replace(
                         preparation,
-                        VerityPreparation::Published,
+                        FreezePreparation::Published,
                     ));
                 }
                 if let PreparedMutationRequest::Relocation(relocation) = &mut self.request {
@@ -449,7 +449,7 @@ impl PreparedPublication for MutationRequestOperation {
             | MutationOperationState::PreparingDeletion { .. }
             | MutationOperationState::PreparingWriteOpen { .. }
             | MutationOperationState::PreparingRelocation { .. }
-            | MutationOperationState::PreparingVerity { .. }
+            | MutationOperationState::FreezingStream { .. }
             | MutationOperationState::AwaitingHandleRelease { .. }
             | MutationOperationState::Resolving { .. }
             | MutationOperationState::AwaitingIntent { .. }

@@ -354,6 +354,9 @@ impl WriteStartingPoint {
 pub(crate) struct ByteRangeLockKey(wdk_sys::ULONG);
 
 impl ByteRangeLockKey {
+    /// Filesystem controls have no caller-supplied byte lock key.
+    pub(crate) const UNKEYED: Self = Self(0);
+
     /// Wraps the key decoded from an IRP stack location.
     pub(super) const fn from_ulong(value: wdk_sys::ULONG) -> Self {
         Self(value)

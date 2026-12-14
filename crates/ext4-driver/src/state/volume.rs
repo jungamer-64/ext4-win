@@ -1609,17 +1609,17 @@ impl MountedVolumeAccess<'_> {
             .prepare_stream_write_open(fcb, node)
     }
 
-    /// Retains the exact file for the native verity preparation boundary.
+    /// Retains the exact file for the native stream freeze boundary.
     /// # Errors
     /// Returns retention or malformed stream identity before freezing data for hashing.
-    pub(crate) fn prepare_stream_verity(
+    pub(crate) fn prepare_stream_freeze(
         &self,
         fcb: NonNull<FileControlBlock>,
         file: ext4_core::FileNodeId,
-    ) -> DriverResult<StreamVerityLease> {
+    ) -> DriverResult<StreamFreezeLease> {
         self.volume
             .file_control_blocks
-            .prepare_stream_verity(fcb, file)
+            .prepare_stream_freeze(fcb, file)
     }
 
     /// Grants exclusive physical-map mutation over the exact retained stream.

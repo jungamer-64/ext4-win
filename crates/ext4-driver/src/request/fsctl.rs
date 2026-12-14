@@ -311,7 +311,7 @@ fn wire_range(offset: usize, length: usize) -> DriverResult<WireRange> {
 pub(crate) fn enable_verity(
     mut request: PendingIrpLease<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
-    prepared: &crate::state::PreparedStreamVerity,
+    prepared: &crate::state::FrozenStream,
 ) -> DriverResult<IrpCompletion> {
     let (enable, file_id) = {
         request.with_active(|active| {
@@ -338,7 +338,7 @@ pub(crate) fn enable_verity(
 pub(crate) fn prepare_verity(
     request: &mut PendingIrpLease<'_>,
     operations: &MountedVolumeAccess<'_>,
-) -> DriverResult<crate::state::StreamVerityLease> {
+) -> DriverResult<crate::state::StreamFreezeLease> {
     request.with_active(|active| {
         let file = active.current_stack()?.file_object()?;
         file.require_exclusive_data_read()?;
@@ -348,7 +348,7 @@ pub(crate) fn prepare_verity(
         }
         operations.authorize_handle(opened.file_object())?;
         let regular = OpenedRegularFile::decode(file)?;
-        operations.prepare_stream_verity(NonNull::from(regular.file_control_block()), regular.id())
+        operations.prepare_stream_freeze(NonNull::from(regular.file_control_block()), regular.id())
     })
 }
 

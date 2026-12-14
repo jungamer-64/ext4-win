@@ -859,6 +859,7 @@ fn pack_attribute_information(
         FILE_CASE_SENSITIVE_SEARCH
             | FILE_CASE_PRESERVED_NAMES
             | FILE_UNICODE_ON_DISK
+            | wdk_sys::FILE_SUPPORTS_SPARSE_FILES
             | FILE_SUPPORTS_REPARSE_POINTS
             | FILE_SUPPORTS_EXTENDED_ATTRIBUTES
             | FILE_SUPPORTS_HARD_LINKS

@@ -232,6 +232,10 @@ pub(crate) enum FsControlCode {
     MarkVolumeDirty,
     /// Persistent zeroing of retired file allocation.
     SetZeroOnDeallocation,
+    /// Persist sparse allocation policy.
+    SetSparse,
+    /// Clear a bounded file interval.
+    SetZeroData,
     /// Kernel Filter Manager data-scan section lifetime.
     SetPurgeFailureMode,
     /// Windows `FSCTL_GET_REPARSE_POINT`.
@@ -299,6 +303,8 @@ impl FsControlCode {
             FSCTL_MARK_HANDLE => Ok(Self::MarkHandle),
             FSCTL_IS_VOLUME_DIRTY => Ok(Self::IsVolumeDirty),
             FSCTL_MARK_VOLUME_DIRTY => Ok(Self::MarkVolumeDirty),
+            FSCTL_SET_SPARSE => Ok(Self::SetSparse),
+            FSCTL_SET_ZERO_DATA => Ok(Self::SetZeroData),
             FSCTL_SET_ZERO_ON_DEALLOCATION => Ok(Self::SetZeroOnDeallocation),
             FSCTL_SET_PURGE_FAILURE_MODE => Ok(Self::SetPurgeFailureMode),
             FSCTL_GET_REPARSE_POINT => Ok(Self::GetReparsePoint),
@@ -356,6 +362,8 @@ impl FsControlCode {
             | Self::MarkHandle
             | Self::IsVolumeDirty
             | Self::MarkVolumeDirty
+            | Self::SetSparse
+            | Self::SetZeroData
             | Self::SetZeroOnDeallocation
             | Self::SetPurgeFailureMode
             | Self::GetReparsePoint
@@ -451,6 +459,11 @@ const FSCTL_IS_VOLUME_DIRTY: wdk_sys::ULONG = buffered_file_system_control(30);
 const FSCTL_MARK_VOLUME_DIRTY: wdk_sys::ULONG = buffered_file_system_control(12);
 /// Standard buffered physical zero-retirement control.
 const FSCTL_SET_ZERO_ON_DEALLOCATION: wdk_sys::ULONG = buffered_file_system_control(101);
+/// Buffered sparse marker, with access checked against the open.
+const FSCTL_SET_SPARSE: wdk_sys::ULONG = buffered_file_system_control(49);
+/// Zeroing also requires FILE_WRITE_DATA in the control code.
+const FSCTL_SET_ZERO_DATA: wdk_sys::ULONG =
+    buffered_file_system_control(50) | (wdk_sys::FILE_WRITE_DATA << 14);
 /// `FSCTL_SET_PURGE_FAILURE_MODE`.
 const FSCTL_SET_PURGE_FAILURE_MODE: wdk_sys::ULONG = buffered_file_system_control(156);
 /// `FSCTL_GET_REPARSE_POINT`, from `CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 42, METHOD_BUFFERED, FILE_ANY_ACCESS)`.
@@ -745,6 +758,9 @@ mod mdl_tests {
             (0x0009_0074, FsControlCode::MoveFile),
             (0x0009_0078, FsControlCode::IsVolumeDirty),
             (0x0009_00fc, FsControlCode::MarkHandle),
+            (0x0009_00c4, FsControlCode::SetSparse),
+            (0x0009_80c8, FsControlCode::SetZeroData),
+            (0x0009_040c, FsControlCode::SetReparsePointEx),
             (0x0009_0194, FsControlCode::SetZeroOnDeallocation),
         ] {
             assert_eq!(FsControlCode::from_raw(code), Ok(expected));

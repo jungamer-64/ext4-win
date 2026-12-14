@@ -32,8 +32,8 @@ enum DriverResolveDisposition {
     Attach(crate::request::create::PreparedOpen),
     /// Raw source reads require cache/paging exclusion established outside the actor.
     PrepareRelocation,
-    /// Merkle construction must wait for stream-wide data and section exclusion.
-    PrepareVerity,
+    /// File data access must wait for stream-wide data and section exclusion.
+    FreezeStream,
     /// Request completed without staging a filesystem mutation.
     Complete(TopLevelCompletion),
     /// A regular-file disposition must establish a native deletion gate outside the actor.
@@ -175,6 +175,10 @@ impl MutationRequestOperation {
             | PreparedMutationRequest::Security(_)
             | PreparedMutationRequest::SetInformation(_)
             | PreparedMutationRequest::SetEa
+            | PreparedMutationRequest::Frozen {
+                operation: FrozenOperation::Zero { .. } | FrozenOperation::Sparse(_),
+                ..
+            }
             | PreparedMutationRequest::SetReparsePoint
             | PreparedMutationRequest::DeleteReparsePoint => {
                 crate::request::file_info::PreservedHandleTimes::capture(
@@ -365,23 +369,33 @@ impl MutationRequestOperation {
                     PendingDriverPublication::new(PendingDriverEffect::Normal(completion)),
                 ))
             }
-            PreparedMutationRequest::Verity(VerityPreparation::Sealed(prepared)) => {
+            PreparedMutationRequest::Frozen {
+                operation,
+                preparation: FreezePreparation::Sealed(prepared),
+            } => {
                 let mut request = owned.request();
                 crate::request::file_system_control::authorize_path_handle(
                     &mut request,
                     operations,
                 )?;
-                let completion = crate::request::fsctl::enable_verity(request, mutation, prepared)?;
+                let completion = match operation {
+                    FrozenOperation::EnableVerity => {
+                        crate::request::fsctl::enable_verity(request, mutation, prepared)?
+                    }
+                    _ => file_range::apply(request, mutation, operation, prepared)?,
+                };
                 Ok(DriverResolveDisposition::Mutation(
                     PendingDriverPublication::new(PendingDriverEffect::Normal(completion)),
                 ))
             }
-            PreparedMutationRequest::Verity(VerityPreparation::Required(_)) => {
-                Ok(DriverResolveDisposition::PrepareVerity)
-            }
-            PreparedMutationRequest::Verity(
-                VerityPreparation::Preparing | VerityPreparation::Published,
-            ) => Err(DriverError::InternalInvariantViolation),
+            PreparedMutationRequest::Frozen {
+                preparation: FreezePreparation::Required(_),
+                ..
+            } => Ok(DriverResolveDisposition::FreezeStream),
+            PreparedMutationRequest::Frozen {
+                preparation: FreezePreparation::Preparing | FreezePreparation::Published,
+                ..
+            } => Err(DriverError::InternalInvariantViolation),
             PreparedMutationRequest::CleanupDeletion => {
                 let Some(deletion) = state.cleanup_deletion.as_mut() else {
                     return Err(DriverError::InternalInvariantViolation);
@@ -901,23 +915,24 @@ impl MutationRequestOperation {
                         suspended: self,
                     });
                 }
-                Ok(DriverResolveDisposition::PrepareVerity) => {
+                Ok(DriverResolveDisposition::FreezeStream) => {
                     drop(pass);
-                    let PreparedMutationRequest::Verity(preparation) = &mut self.request else {
-                        return MutationStep::Transition(
-                            self.complete_error(owned, DriverError::InternalInvariantViolation),
-                        );
-                    };
-                    let VerityPreparation::Required(stream) =
-                        core::mem::replace(preparation, VerityPreparation::Preparing)
+                    let PreparedMutationRequest::Frozen { preparation, .. } = &mut self.request
                     else {
                         return MutationStep::Transition(
                             self.complete_error(owned, DriverError::InternalInvariantViolation),
                         );
                     };
-                    self.state = MutationOperationState::PreparingVerity { owned };
+                    let FreezePreparation::Required(stream) =
+                        core::mem::replace(preparation, FreezePreparation::Preparing)
+                    else {
+                        return MutationStep::Transition(
+                            self.complete_error(owned, DriverError::InternalInvariantViolation),
+                        );
+                    };
+                    self.state = MutationOperationState::FreezingStream { owned };
                     return MutationStep::Transition(OperationTransition::SubmitPassiveWork {
-                        work: crate::irp::PassiveWork::PrepareVerity { stream },
+                        work: crate::irp::PassiveWork::FreezeStream { stream },
                         suspended: self,
                     });
                 }

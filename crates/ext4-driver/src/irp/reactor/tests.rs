@@ -694,7 +694,7 @@ fn consume_transition(transition: OperationTransition) {
                 crate::irp::PassiveWorkCompletion::PrepareWriteOpen(result) => {
                     let _result = result;
                 }
-                crate::irp::PassiveWorkCompletion::PrepareVerity(result) => {
+                crate::irp::PassiveWorkCompletion::FreezeStream(result) => {
                     let _result = result;
                 }
                 crate::irp::PassiveWorkCompletion::PrepareRelocation(result) => {

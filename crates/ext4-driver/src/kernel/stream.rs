@@ -1700,7 +1700,7 @@ impl NodeStream {
                             return Err(DriverError::ShareAccessConflict);
                         }
                     }
-                    SectionMutationOperation::EnableVerity | SectionMutationOperation::Relocate => {
+                    SectionMutationOperation::Freeze | SectionMutationOperation::Relocate => {
                         // Hashing or physical relocation may observe data only after writeback
                         // and invalidation succeed; paging is sealed only after this flush.
                         if !self.truncation_allowed(0)?
@@ -1735,7 +1735,7 @@ impl NodeStream {
                     SectionMutationOperation::Delete
                     | SectionMutationOperation::WriteOpen
                     | SectionMutationOperation::Relocate
-                    | SectionMutationOperation::EnableVerity => {}
+                    | SectionMutationOperation::Freeze => {}
                 }
                 preparation.seal()
             }

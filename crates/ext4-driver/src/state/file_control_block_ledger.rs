@@ -319,9 +319,9 @@ pub(crate) struct CompletedStreamCacheDrain {
     owner: NonNull<FileControlBlockLedger>,
 }
 
-/// Regular-file retention before any potentially blocking verity coherence work.
+/// Regular-file retention before any potentially blocking cache coherence work.
 #[derive(Debug)]
-pub(crate) struct StreamVerityLease {
+pub(crate) struct StreamFreezeLease {
     /// Retains stream allocation independently from the requesting handle.
     stream: StreamCacheLease,
     /// Hashing may address only this file.
@@ -409,20 +409,20 @@ impl PreparedStreamRelocation {
     }
 }
 
-impl StreamVerityLease {
+impl StreamFreezeLease {
     /// Flushes and purges old data, excludes mappings and returns frozen-data authority.
     /// # Errors
-    /// Returns mapped-file conflict or exact cache/writeback failure before hashing.
-    pub(crate) fn execute(self) -> DriverResult<PreparedStreamVerity> {
+    /// Returns mapped-file conflict or exact cache/writeback failure before accessing file data.
+    pub(crate) fn execute(self) -> DriverResult<FrozenStream> {
         let section = self
             .stream
             .stream()
             .stream_context
             .prepare_section_mutation(
-                crate::kernel::section::SectionMutationOperation::EnableVerity,
+                crate::kernel::section::SectionMutationOperation::Freeze,
                 crate::kernel::section::PurgeFailurePolicy::WaitForScans,
             )?;
-        Ok(PreparedStreamVerity {
+        Ok(FrozenStream {
             _section: section,
             stream: self.stream,
             node: self.node,
@@ -430,19 +430,19 @@ impl StreamVerityLease {
     }
 }
 
-/// Frozen data survives resolve retries and is released after committed protection publication.
+/// Frozen data survives resolve retries and is released after committed file publication.
 #[derive(Debug)]
-pub(crate) struct PreparedStreamVerity {
+pub(crate) struct FrozenStream {
     /// Release before stream retention, so no callback can outlive its synchronization allocation.
     _section: crate::kernel::section::SealedSectionMutation,
     /// Keeps the frozen stream alive independently from cleanup of the requesting handle.
     stream: StreamCacheLease,
-    /// Exact file whose disk payload may be hashed.
+    /// Exact file whose data is frozen.
     node: ext4_core::FileNodeId,
 }
 
-impl PreparedStreamVerity {
-    /// Confirms hashing addresses the retained frozen stream.
+impl FrozenStream {
+    /// Confirms the operation addresses the retained frozen stream.
     pub(crate) fn authorizes(&self, file: ext4_core::FileNodeId) -> bool {
         self.node == file && self.stream.stream().node == NodeId::File(file)
     }
@@ -1420,12 +1420,12 @@ impl FileControlBlockLedger {
     /// Retains the exact file while native preparation excludes every data-changing route.
     /// # Errors
     /// Returns foreign stream or finite deferred-retention failure before preparation.
-    pub(super) fn prepare_stream_verity(
+    pub(super) fn prepare_stream_freeze(
         &self,
         fcb: NonNull<FileControlBlock>,
         file: ext4_core::FileNodeId,
-    ) -> DriverResult<StreamVerityLease> {
-        Ok(StreamVerityLease {
+    ) -> DriverResult<StreamFreezeLease> {
+        Ok(StreamFreezeLease {
             stream: self.retain_regular_stream(fcb, NodeId::File(file))?,
             node: file,
         })
