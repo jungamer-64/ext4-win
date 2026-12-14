@@ -1272,8 +1272,7 @@ impl MutationResolvePass<'_, '_, '_> {
         &mut self,
         inode_id: InodeId,
     ) -> Result<DirectoryEntryMutationCapability> {
-        let raw_inode = self.mutation.raw_inode_for_policy(inode_id)?;
-        let inode = raw_inode.parse()?;
+        let inode = self.mutation.inode_for_policy(inode_id)?;
         self.require_directory_entry_create_mutation_for_inode(&inode)
     }
 

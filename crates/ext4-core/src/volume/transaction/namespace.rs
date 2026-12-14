@@ -830,7 +830,7 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Returns an error when `parent` is not a directory, its lookup name cannot be derived, or the
     /// requested entry is absent.
     fn find_child_entry(&mut self, parent: InodeId, name: &Ext4Name) -> Result<RawDirectoryEntry> {
-        let inode = self.mutation.raw_inode_for_policy(parent)?.parse()?;
+        let inode = self.mutation.inode_for_policy(parent)?;
         if inode.kind() != InodeKind::Directory {
             return Err(Error::WrongInodeKind);
         }
