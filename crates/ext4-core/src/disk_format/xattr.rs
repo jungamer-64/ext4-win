@@ -825,24 +825,24 @@ enum ParsedDiskXattrSlot {
 #[derive(Debug)]
 struct PreparedDiskXattr<'value> {
     /// Sort key encoded in the ext4 entry.
-    key: DiskXattrKey,
+    key: DiskXattrKey<'value>,
     /// Original value, borrowed until serialization.
     value: &'value XattrValue,
 }
 
 /// ext4 entry sort key.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct DiskXattrKey {
+struct DiskXattrKey<'name> {
     /// On-disk xattr namespace index.
     index: u8,
-    /// On-disk local name bytes.
-    local: Vec<u8>,
+    /// Borrowed public name or a static private/ACL spelling.
+    local: &'name [u8],
 }
 
-impl DiskXattrKey {
+impl DiskXattrKey<'_> {
     /// Returns the ext4 disk order for xattr entries.
     fn cmp_disk(&self, other: &Self) -> Ordering {
-        cmp_disk_xattr_keys((self.index, &self.local), (other.index, &other.local))
+        cmp_disk_xattr_keys((self.index, self.local), (other.index, other.local))
     }
 }
 
@@ -1022,7 +1022,7 @@ fn disk_entries(
     let mut entries = Vec::new();
     for entry in &set.public.entries {
         entries.try_push(PreparedDiskXattr {
-            key: disk_key(&entry.name)?,
+            key: disk_key(&entry.name),
             value: &entry.value,
         })?;
     }
@@ -1030,7 +1030,7 @@ fn disk_entries(
         entries.try_push(PreparedDiskXattr {
             key: DiskXattrKey {
                 index: EXT4_XATTR_INDEX_ENCRYPTION,
-                local: memory::copied_slice(ENCRYPTION_CONTEXT_NAME)?,
+                local: ENCRYPTION_CONTEXT_NAME,
             },
             value,
         })?;
@@ -1042,7 +1042,7 @@ fn disk_entries(
         entries.try_push(PreparedDiskXattr {
             key: DiskXattrKey {
                 index: EXT4_XATTR_INDEX_SYSTEM,
-                local: memory::copied_slice(b"data")?,
+                local: b"data",
             },
             value,
         })?;
@@ -1158,7 +1158,7 @@ impl EncodedValue<'_> {
 #[derive(Debug)]
 struct EncodedAttribute<'value> {
     /// Complete key.
-    key: DiskXattrKey,
+    key: DiskXattrKey<'value>,
     /// Complete local payload or external location.
     value: EncodedValue<'value>,
 }
@@ -1422,11 +1422,11 @@ impl BoundXattrs<'_> {
                 EncodedValue::Local(value) => match placement {
                     XattrValuePlacement::InInode => 0,
                     XattrValuePlacement::ExternalBlock => {
-                        external_entry_fingerprint(&entry.key.local, value.bytes())
+                        external_entry_fingerprint(entry.key.local, value.bytes())
                     }
                 },
                 EncodedValue::Inode(location) => {
-                    EntryFingerprint::new(0, &entry.key.local)
+                    EntryFingerprint::new(0, entry.key.local)
                         .name
                         .rotate_left(16)
                         ^ location.checksum
@@ -1447,7 +1447,7 @@ impl BoundXattrs<'_> {
                 storage
                     .get_mut(name_start..name_end)
                     .ok_or(Error::NoSpace)?,
-                &entry.key.local,
+                entry.key.local,
             )?;
             cursor = align_up(name_end)?;
         }
@@ -1507,9 +1507,9 @@ fn value_fingerprint(named: u32, value: &[u8]) -> u32 {
 /// # Errors
 ///
 /// Returns an error when entry-header, name-length, terminator, or alignment arithmetic overflows.
-fn serialized_entries_end<'a>(
+fn serialized_entries_end<'a, 'name: 'a>(
     entry_offset: usize,
-    keys: impl Iterator<Item = &'a DiskXattrKey>,
+    keys: impl Iterator<Item = &'a DiskXattrKey<'name>>,
 ) -> Result<usize> {
     let mut cursor = entry_offset;
     for key in keys {
@@ -1527,11 +1527,8 @@ fn serialized_entries_end<'a>(
     )
 }
 
-/// Converts a logical xattr name to its on-disk key.
-/// # Errors
-///
-/// Returns an error when the logical name cannot be represented by an ext4 xattr disk key.
-fn disk_key(name: &XattrName) -> Result<DiskXattrKey> {
+/// Borrows a validated logical name, using empty disk names for the two ACL slots.
+fn disk_key(name: &XattrName) -> DiskXattrKey<'_> {
     let (index, local) = match name.namespace() {
         XattrNamespace::User => (EXT4_XATTR_INDEX_USER, name.local()),
         XattrNamespace::Trusted => (EXT4_XATTR_INDEX_TRUSTED, name.local()),
@@ -1544,10 +1541,7 @@ fn disk_key(name: &XattrName) -> Result<DiskXattrKey> {
         }
         XattrNamespace::System => (EXT4_XATTR_INDEX_SYSTEM, name.local()),
     };
-    Ok(DiskXattrKey {
-        index,
-        local: memory::copied_slice(local)?,
-    })
+    DiskXattrKey { index, local }
 }
 
 /// Converts an on-disk xattr key to the logical inode xattr slot.
@@ -1875,6 +1869,79 @@ mod tests {
     }
 
     #[test]
+    fn acl_and_private_keys_match_fixed_body_and_block_images() -> crate::Result<()> {
+        use super::{AttributeValueStorage, XattrStoragePlan, XattrValuePlacement};
+        use crate::Error;
+
+        let acl = [1, 0, 0, 0, 1, 0, 7, 0, 4, 0, 5, 0, 32, 0, 5, 0];
+        let mut set = InodeXattrSet::empty();
+        for name in [b"posix_acl_default".as_slice(), b"posix_acl_access"] {
+            set.public_mut().insert(
+                XattrName::new(XattrNamespace::System, name)?,
+                XattrValue::new(&acl)?,
+            )?;
+        }
+        set.set_inline_data(XattrValue::new(b"tail")?);
+
+        // The first entry word packs name length, namespace and little-endian value offset.
+        // Both ACLs use empty disk names. Body offsets exclude the four-byte header.
+        let mut body = [0_u8; 128];
+        for (at, word) in [
+            (0, EXT4_XATTR_MAGIC),
+            (4, 0x0058_0200),
+            (12, 16),
+            (20, 0x0068_0300),
+            (28, 16),
+            (36, 0x0078_0704),
+            (44, 4),
+            (52, u32::from_le_bytes(*b"data")),
+            (124, u32::from_le_bytes(*b"tail")),
+        ] {
+            put_le_u32(&mut body, disk_offset(at), word)?;
+        }
+        for range in [92..108, 108..124] {
+            memory::copy_exact(body.get_mut(range).ok_or(Error::InvalidXattr)?, &acl)?;
+        }
+        assert_eq!(serialize_inline_xattrs(&set, body.len())?, body);
+
+        // An undersized body falls back to a block with absolute offsets and entry hashes.
+        set.remove_inline_data();
+        set.set_encryption_context(XattrValue::new(&[0xa5; 40])?);
+        let bound = XattrStoragePlan::for_inode(&set, 32, 1024, AttributeValueStorage::LocalOnly)?
+            .bind(|_| Err(Error::InvalidXattr))?;
+        assert_eq!(bound.placement(), XattrValuePlacement::ExternalBlock);
+        let mut expected = memory::repeated_vec(0_u8, 1024)?;
+        put_le_u32(&mut expected, disk_offset(0), EXT4_XATTR_MAGIC)?;
+        put_le_u32(&mut expected, disk_offset(4), 1)?;
+        put_le_u32(&mut expected, disk_offset(8), 1)?;
+        let mut actual = memory::copied_slice(&expected)?;
+        bound.write_into(&mut actual, 32, 0)?;
+        for (at, word) in [
+            (32, 0x03b8_0200),
+            (40, 16),
+            (44, 0x0007_0024),
+            (48, 0x03c8_0300),
+            (56, 16),
+            (60, 0x0007_0024),
+            (64, 0x03d8_0901),
+            (72, 40),
+            (76, 0x63),
+            (80, u32::from(b'c')),
+        ] {
+            put_le_u32(&mut expected, disk_offset(at), word)?;
+        }
+        for range in [952..968, 968..984] {
+            memory::copy_exact(expected.get_mut(range).ok_or(Error::InvalidXattr)?, &acl)?;
+        }
+        expected
+            .get_mut(984..)
+            .ok_or(Error::InvalidXattr)?
+            .fill(0xa5);
+        assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    #[test]
     fn owned_xattr_value_retains_its_buffer_at_the_value_limit() -> crate::Result<()> {
         let bytes = memory::repeated_vec(0xA5_u8, XattrValue::MAX_BYTES)?;
         let address = bytes.as_ptr();
@@ -2094,11 +2161,18 @@ mod tests {
         };
 
         let plan = XattrStoragePlan::for_inode(&set, 128, 4096, AttributeValueStorage::Inodes)?;
+        // Equal-length user names have the same order in this set and on disk.
+        for (entry, (name, _)) in plan.entries.iter().zip(set.public().entries()) {
+            assert!(core::ptr::eq(entry.prepared.key.local, name.local()));
+        }
         let bound = plan.bind(|bytes| {
             assert!(core::ptr::eq(bytes, large));
             Ok(location)
         })?;
         assert_eq!(bound.placement(), XattrValuePlacement::InInode);
+        for (entry, (name, _)) in bound.entries.iter().zip(set.public().entries()) {
+            assert!(core::ptr::eq(entry.key.local, name.local()));
+        }
         let local = bound
             .entries
             .iter()
