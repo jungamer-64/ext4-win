@@ -82,13 +82,20 @@ pub struct XattrName {
     local: Vec<u8>,
 }
 
-impl XattrName {
-    /// Creates a validated xattr name.
-    ///
+/// A checked public name, borrowed from the entry or a canonical ACL spelling.
+#[derive(Debug, Eq, PartialEq)]
+struct ValidatedXattrName<'a> {
+    /// Logical namespace after decoding private disk indices.
+    namespace: XattrNamespace,
+    /// Validated local bytes without the namespace prefix.
+    local: &'a [u8],
+}
+
+impl<'a> ValidatedXattrName<'a> {
+    /// Validates the public name even for callers that only enumerate references.
     /// # Errors
-    /// Returns an error when the local name is empty, contains NUL, or the
-    /// fully qualified name is longer than ext4's 255-byte limit.
-    pub fn new(namespace: XattrNamespace, local: &[u8]) -> Result<Self> {
+    /// Rejects an empty, reserved, NUL-containing or oversized name.
+    fn new(namespace: XattrNamespace, local: &'a [u8]) -> Result<Self> {
         let full_len = namespace
             .prefix()
             .len()
@@ -102,10 +109,28 @@ impl XattrName {
         {
             return Err(Error::InvalidXattr);
         }
-        Ok(Self {
-            namespace,
-            local: memory::copied_slice(local)?,
+        Ok(Self { namespace, local })
+    }
+
+    /// Materializes the name when an owned public attribute is required.
+    /// # Errors
+    /// Propagates allocation failure.
+    fn into_owned(self) -> Result<XattrName> {
+        Ok(XattrName {
+            namespace: self.namespace,
+            local: memory::copied_slice(self.local)?,
         })
+    }
+}
+
+impl XattrName {
+    /// Creates a validated xattr name.
+    ///
+    /// # Errors
+    /// Returns an error when the local name is empty, contains NUL, or the
+    /// fully qualified name is longer than ext4's 255-byte limit.
+    pub fn new(namespace: XattrNamespace, local: &[u8]) -> Result<Self> {
+        ValidatedXattrName::new(namespace, local)?.into_owned()
     }
 
     /// Namespace component.
@@ -679,7 +704,7 @@ enum ParsedValue<'a> {
 #[derive(Debug, Eq, PartialEq)]
 struct ParsedAttribute<'a> {
     /// Logical namespace or filesystem-private slot.
-    slot: ParsedDiskXattrSlot,
+    slot: ParsedDiskXattrSlot<'a>,
     /// Local bytes or a typed reference requiring I/O validation.
     value: ParsedValue<'a>,
 }
@@ -766,7 +791,10 @@ impl ParsedXattrs<'_> {
                 }
             };
             match entry.slot {
-                ParsedDiskXattrSlot::Public(name) => public.try_push(XattrEntry { name, value })?,
+                ParsedDiskXattrSlot::Public(name) => public.try_push(XattrEntry {
+                    name: name.into_owned()?,
+                    value,
+                })?,
                 ParsedDiskXattrSlot::EncryptionContext => {
                     if encryption_context.replace(value).is_some() {
                         return Err(Error::InvalidXattr);
@@ -787,9 +815,9 @@ impl ParsedXattrs<'_> {
 }
 /// Temporary entry coordinates, not exposed until the complete table boundary is known.
 #[derive(Debug)]
-struct ParsedDiskXattr {
+struct ParsedDiskXattr<'a> {
     /// Validated logical slot.
-    slot: ParsedDiskXattrSlot,
+    slot: ParsedDiskXattrSlot<'a>,
     /// Local value position or an external inode identity.
     value: ParsedDiskValue,
 }
@@ -812,9 +840,9 @@ enum ParsedDiskValue {
 
 /// Parsed xattr slot before values have been copied into owned sets.
 #[derive(Debug, Eq, PartialEq)]
-enum ParsedDiskXattrSlot {
-    /// User-visible xattr.
-    Public(XattrName),
+enum ParsedDiskXattrSlot<'a> {
+    /// User-visible xattr, validated before any value resolution.
+    Public(ValidatedXattrName<'a>),
     /// ext4 private fscrypt context.
     EncryptionContext,
     /// Payload tail required by the inline-data flag.
@@ -869,7 +897,7 @@ fn parse_xattr_entries<'a>(
     placement: XattrValuePlacement,
 ) -> Result<ParsedXattrs<'a>> {
     let mut cursor = entry_offset;
-    let mut parsed: Vec<ParsedDiskXattr> = Vec::new();
+    let mut parsed: Vec<ParsedDiskXattr<'a>> = Vec::new();
     let mut previous_key = None;
     let entries_end;
 
@@ -1543,36 +1571,27 @@ fn disk_key(name: &XattrName) -> DiskXattrKey<'_> {
 ///
 /// Returns an error when the namespace/local-name pair is not part of the supported public or
 /// private xattr slots.
-fn logical_slot(index: u8, local: &[u8]) -> Result<ParsedDiskXattrSlot> {
-    match index {
-        EXT4_XATTR_INDEX_SYSTEM if local == b"data" => Ok(ParsedDiskXattrSlot::InlineData),
-        EXT4_XATTR_INDEX_USER => Ok(ParsedDiskXattrSlot::Public(XattrName::new(
-            XattrNamespace::User,
-            local,
-        )?)),
-        EXT4_XATTR_INDEX_TRUSTED => Ok(ParsedDiskXattrSlot::Public(XattrName::new(
-            XattrNamespace::Trusted,
-            local,
-        )?)),
-        EXT4_XATTR_INDEX_SECURITY => Ok(ParsedDiskXattrSlot::Public(XattrName::new(
-            XattrNamespace::Security,
-            local,
-        )?)),
-        EXT4_XATTR_INDEX_SYSTEM => Ok(ParsedDiskXattrSlot::Public(XattrName::new(
-            XattrNamespace::System,
-            local,
-        )?)),
-        EXT4_XATTR_INDEX_POSIX_ACL_ACCESS if local.is_empty() => Ok(ParsedDiskXattrSlot::Public(
-            XattrName::new(XattrNamespace::System, POSIX_ACL_ACCESS_NAME)?,
-        )),
-        EXT4_XATTR_INDEX_POSIX_ACL_DEFAULT if local.is_empty() => Ok(ParsedDiskXattrSlot::Public(
-            XattrName::new(XattrNamespace::System, POSIX_ACL_DEFAULT_NAME)?,
-        )),
-        EXT4_XATTR_INDEX_ENCRYPTION if local == ENCRYPTION_CONTEXT_NAME => {
-            Ok(ParsedDiskXattrSlot::EncryptionContext)
+fn logical_slot(index: u8, local: &[u8]) -> Result<ParsedDiskXattrSlot<'_>> {
+    let (namespace, local) = match index {
+        EXT4_XATTR_INDEX_SYSTEM if local == b"data" => return Ok(ParsedDiskXattrSlot::InlineData),
+        EXT4_XATTR_INDEX_USER => (XattrNamespace::User, local),
+        EXT4_XATTR_INDEX_TRUSTED => (XattrNamespace::Trusted, local),
+        EXT4_XATTR_INDEX_SECURITY => (XattrNamespace::Security, local),
+        EXT4_XATTR_INDEX_SYSTEM => (XattrNamespace::System, local),
+        EXT4_XATTR_INDEX_POSIX_ACL_ACCESS if local.is_empty() => {
+            (XattrNamespace::System, POSIX_ACL_ACCESS_NAME)
         }
-        _ => Err(Error::InvalidXattr),
-    }
+        EXT4_XATTR_INDEX_POSIX_ACL_DEFAULT if local.is_empty() => {
+            (XattrNamespace::System, POSIX_ACL_DEFAULT_NAME)
+        }
+        EXT4_XATTR_INDEX_ENCRYPTION if local == ENCRYPTION_CONTEXT_NAME => {
+            return Ok(ParsedDiskXattrSlot::EncryptionContext);
+        }
+        _ => return Err(Error::InvalidXattr),
+    };
+    Ok(ParsedDiskXattrSlot::Public(ValidatedXattrName::new(
+        namespace, local,
+    )?))
 }
 
 /// Validates the external xattr block header and checksum.
@@ -1943,6 +1962,10 @@ mod tests {
             memory::copy_exact(body.get_mut(range).ok_or(Error::InvalidXattr)?, &acl)?;
         }
         assert_eq!(serialize_inline_xattrs(&set, body.len())?, body);
+        let parsed = parse_inline_xattrs(&body)?;
+        assert_eq!(parsed.inline_data(), Some(b"tail".as_slice()));
+        assert_eq!(parsed.attribute_references().count(), 0);
+        assert_eq!(parsed.resolve(|_| Err(Error::InvalidXattr))?, set);
 
         // An undersized body falls back to a block with absolute offsets and entry hashes.
         set.remove_inline_data();
@@ -1978,6 +2001,10 @@ mod tests {
             .ok_or(Error::InvalidXattr)?
             .fill(0xa5);
         assert_eq!(actual, expected);
+        let parsed =
+            super::parse_xattr_entries(&actual, 32, 0, XattrValuePlacement::ExternalBlock)?;
+        assert_eq!(parsed.attribute_references().count(), 0);
+        assert_eq!(parsed.resolve(|_| Err(Error::InvalidXattr))?, set);
         Ok(())
     }
 
@@ -2221,12 +2248,31 @@ mod tests {
         assert!(core::ptr::eq(local, small));
 
         let encoded = bound.inline_bytes()?;
-        let parsed = parse_inline_xattrs(&encoded)?.resolve(|entry| {
+        let census = parse_inline_xattrs(&encoded)?;
+        assert_eq!(census.entries.len(), 2);
+        for (entry, range) in census.entries.iter().zip([20..25, 44..49]) {
+            let super::ParsedDiskXattrSlot::Public(name) = &entry.slot else {
+                return Err(Error::InvalidXattr);
+            };
+            assert!(core::ptr::eq(
+                name.local,
+                encoded.get(range).ok_or(Error::InvalidXattr)?
+            ));
+        }
+        {
+            let mut references = census.attribute_references();
+            let reference = references.next().ok_or(Error::InvalidXattr)?;
+            assert_eq!(reference.inode, location.inode);
+            assert_eq!(reference.size, location.size);
+            assert!(references.next().is_none());
+        }
+        let parsed = census.resolve(|entry| {
             assert_eq!(entry.inode, location.inode);
             assert_eq!(entry.size, location.size);
             entry.verify_checksum(location.checksum)?;
             XattrValue::new(large)
         })?;
+        drop(encoded);
         assert_eq!(parsed.public(), set.public());
         Ok(())
     }
