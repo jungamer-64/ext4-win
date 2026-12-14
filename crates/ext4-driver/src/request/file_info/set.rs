@@ -1833,6 +1833,22 @@ impl PreparedHardLinkMutation {
     }
 }
 
+/// Checks the installed link, then returns its exact spelling for the replacement plan.
+/// # Errors
+/// Propagates the location check failure before any replacement is prepared.
+fn checked_destination_name(
+    parent: DirectoryNodeId,
+    name: Ext4Name,
+    check: impl FnOnce(&OpenedLocation) -> DriverResult<()>,
+) -> DriverResult<Ext4Name> {
+    let location = OpenedLocation::DirectoryEntry { parent, name };
+    check(&location)?;
+    let OpenedLocation::DirectoryEntry { name, .. } = location else {
+        return Err(DriverError::InternalInvariantViolation);
+    };
+    Ok(name)
+}
+
 /// Resolves collision policy into one exact hard-link destination and notification plan.
 /// # Errors
 ///
@@ -1887,14 +1903,13 @@ fn prepare_hard_link_destination(
         ChildLookup::Special(_) => return Err(DriverError::CannotDelete),
         ChildLookup::Found(target) => target,
     };
-    let target_node = *target.node();
+    let (_, installed_name, target_node) = target.into_parts();
     if matches!(target_node, NodeId::Directory(_)) {
         return Err(DriverError::CannotDelete);
     }
-    operations.ensure_location_openable(
-        target_node,
-        &OpenedLocation::try_directory_entry(target_parent, target.name())?,
-    )?;
+    let existing_name = checked_destination_name(target_parent, installed_name, |location| {
+        operations.ensure_location_openable(target_node, location)
+    })?;
     let replaced = if target_node == source_node {
         ReplacedInode::Source
     } else {
@@ -1915,11 +1930,10 @@ fn prepare_hard_link_destination(
         return Err(DriverError::CannotDelete);
     }
 
-    let existing_name = target.name().try_to_owned_name()?;
-    let changes = if target.name() == target_name {
+    let changes = if &existing_name == target_name {
         HardLinkDirectoryChanges {
             first: DirectoryChange::hard_link_replaced(read, mapping, target_parent, target_name)?
-                .with_tunnel(read, target_parent, target.name(), target_node)?,
+                .with_tunnel(read, target_parent, &existing_name, target_node)?,
             second: None,
         }
     } else {
@@ -1928,11 +1942,11 @@ fn prepare_hard_link_destination(
                 read,
                 mapping,
                 target_parent,
-                target.name(),
+                &existing_name,
                 target_node,
                 DirectoryChangeAction::Removed,
             )?
-            .with_tunnel(read, target_parent, target.name(), target_node)?,
+            .with_tunnel(read, target_parent, &existing_name, target_node)?,
             second: Some(DirectoryChange::new(
                 read,
                 mapping,

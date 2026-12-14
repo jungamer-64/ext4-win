@@ -191,6 +191,46 @@ fn hard_link_count_and_archive_boundaries_are_explicit() {
 }
 
 #[test]
+fn hard_link_openability_checks_keep_the_installed_spelling_and_allocation() {
+    let result = (|| -> DriverResult<()> {
+        let parent = DirectoryNodeId::ROOT;
+        for (stored, requested) in [
+            ("Report.txt", "Report.txt"),
+            ("Report.txt", "REPORT.TXT"),
+            ("Caf\u{e9} notes.txt", "CAFNOT~1.TXT"),
+        ] {
+            let installed = Ext4Name::new(stored.as_bytes())?;
+            let target = Ext4Name::new(requested.as_bytes())?;
+            let address = installed.bytes().as_ptr();
+            let mut checked = None;
+            let existing = checked_destination_name(parent, installed, |location| {
+                let OpenedLocation::DirectoryEntry {
+                    parent: actual,
+                    name,
+                } = location
+                else {
+                    return Err(DriverError::InternalInvariantViolation);
+                };
+                assert_eq!(*actual, parent);
+                assert_eq!(name.bytes(), stored.as_bytes());
+                checked = Some(name.bytes().as_ptr());
+                Ok(())
+            })?;
+            assert_eq!(checked, Some(address));
+            assert_eq!(existing.bytes().as_ptr(), address);
+            assert_eq!(existing == target, stored == requested);
+        }
+        let installed = Ext4Name::new(b"pending")?;
+        assert_eq!(
+            checked_destination_name(parent, installed, |_| Err(DriverError::DeletePending)),
+            Err(DriverError::DeletePending)
+        );
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
 fn hard_link_destinations_preserve_parent_oplock_effects() {
     let vacant = super::PreparedNamespaceDestination::Vacant;
     assert_eq!(vacant.oplock_effect(), NamespaceParentOplockEffect::Change);
