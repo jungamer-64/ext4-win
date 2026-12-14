@@ -182,13 +182,16 @@ fn generate_mappings(properties: &Properties) -> GenerationResult<GeneratedMappi
     let mut records = Vec::new();
     let mut payload = Vec::new();
     let mut count = 0_u32;
+    let mut scratch = NormalizationScratch::default();
+    let mut mapping = String::new();
     for cp in 1..=0x10ffff {
         let Some(scalar) = char::from_u32(cp) else {
             continue;
         };
-        let normalized = properties.normalize_stage(&[cp], NormalizationStage::Folded)?;
-        let mut mapping = String::new();
-        for cp in normalized {
+        let normalized =
+            properties.normalize_stage(&[cp], NormalizationStage::Folded, &mut scratch)?;
+        mapping.clear();
+        for &cp in normalized {
             mapping
                 .push(char::from_u32(cp).ok_or_else(|| io::Error::other("invalid mapped scalar"))?);
         }
@@ -217,13 +220,16 @@ fn generate_mappings(properties: &Properties) -> GenerationResult<GeneratedMappi
 /// # Errors
 /// Returns a normalization conformance failure.
 fn validate_normalization(properties: &Properties, source: &str) -> GenerationResult<()> {
+    let mut scratch = NormalizationScratch::default();
     for line in source.lines() {
         let fields = property_fields(line);
         if fields.is_empty() || field(&fields, 0)?.starts_with('@') {
             continue;
         }
         let expected = sequence(field(&fields, 2)?)?;
-        if properties.normalize_stage(&expected, NormalizationStage::Canonical)? != expected {
+        if properties.normalize_stage(&expected, NormalizationStage::Canonical, &mut scratch)?
+            != expected
+        {
             return Err(
                 io::Error::other("canonical normalization column is not idempotent").into(),
             );
@@ -232,6 +238,7 @@ fn validate_normalization(properties: &Properties, source: &str) -> GenerationRe
             if properties.normalize_stage(
                 &sequence(field(&fields, index)?)?,
                 NormalizationStage::Canonical,
+                &mut scratch,
             )? != expected
             {
                 return Err(io::Error::other(format!(
@@ -245,6 +252,7 @@ fn validate_normalization(properties: &Properties, source: &str) -> GenerationRe
             if properties.normalize_stage(
                 &sequence(field(&fields, index)?)?,
                 NormalizationStage::Canonical,
+                &mut scratch,
             )? != compatibility_decomposed
             {
                 return Err(io::Error::other(
@@ -280,25 +288,37 @@ enum NormalizationStage {
     /// Closes scalar casefold/decomposition mappings before ordering the complete name.
     Folded,
 }
+
+/// Reusable storage for the per-scalar and conformance-corpus normalization loops.
+#[derive(Default)]
+struct NormalizationScratch {
+    /// Recursively expanded scalars before canonical ordering.
+    expanded: Vec<u32>,
+    /// Ordered output, borrowed until the next normalization.
+    ordered: Vec<u32>,
+}
+
 impl Properties {
     /// Applies one phase and canonical ordering without crossing its mapping boundary.
     /// # Errors
     /// Returns malformed source mappings or invalid Unicode scalars.
-    fn normalize_stage(
+    fn normalize_stage<'a>(
         &self,
         input: &[u32],
         stage: NormalizationStage,
-    ) -> GenerationResult<Vec<u32>> {
-        let mut expanded = Vec::new();
+        scratch: &'a mut NormalizationScratch,
+    ) -> GenerationResult<&'a [u32]> {
+        let NormalizationScratch { expanded, ordered } = scratch;
+        expanded.clear();
+        ordered.clear();
         for cp in input {
-            self.expand(*cp, stage, 0, &mut expanded)?;
+            self.expand(*cp, stage, 0, expanded)?;
         }
-        let mut result = Vec::new();
-        for cp in expanded {
+        for &cp in expanded.iter() {
             let class = self.combining.get(&cp).copied().unwrap_or(0);
-            let mut index = result.len();
+            let mut index = ordered.len();
             if class != 0 {
-                while let Some(prior) = index.checked_sub(1).and_then(|at| result.get(at)) {
+                while let Some(prior) = index.checked_sub(1).and_then(|at| ordered.get(at)) {
                     let previous = self.combining.get(prior).copied().unwrap_or(0);
                     if previous == 0 || previous <= class {
                         break;
@@ -312,9 +332,9 @@ impl Properties {
                 clippy::disallowed_methods,
                 reason = "the insertion index starts at length and only decreases; host generator allocation failure terminates the task"
             )]
-            result.insert(index, cp);
+            ordered.insert(index, cp);
         }
-        Ok(result)
+        Ok(ordered.as_slice())
     }
     /// Closes full casefold and canonical decomposition, with normative Hangul decomposition.
     /// # Errors
@@ -411,4 +431,55 @@ fn range(value: &str) -> GenerationResult<(u32, u32)> {
         return Err(io::Error::other("reversed Unicode range").into());
     }
     Ok(range)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scratch storage retains capacity but does not leak earlier mappings into later inputs.
+    /// # Errors
+    /// Returns any error encountered while applying the fixture's normalization properties.
+    /// # Panics
+    /// Panics if normalization or scratch reuse differs from the expected result.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "assertion failures belong to the test harness while normalization errors propagate through `?`"
+    )]
+    fn reused_scratch_separates_mappings_and_normalization_stages() -> GenerationResult<()> {
+        let mut properties = Properties::default();
+        properties.folding.insert(0xdf, vec![0x73, 0x73]);
+        properties.ignored.push((0xad, 0xad));
+        properties.combining.insert(0x315, 232);
+        properties.combining.insert(0x300, 230);
+        let mut scratch = NormalizationScratch::default();
+        assert_eq!(
+            properties.normalize_stage(
+                &[0xdf, 0x315, 0x300],
+                NormalizationStage::Folded,
+                &mut scratch
+            )?,
+            &[0x73, 0x73, 0x300, 0x315]
+        );
+        let capacity = (scratch.expanded.capacity(), scratch.ordered.capacity());
+        assert!(
+            properties
+                .normalize_stage(&[0xad], NormalizationStage::Folded, &mut scratch)?
+                .is_empty()
+        );
+        assert_eq!(
+            properties.normalize_stage(
+                &[0xdf, 0xad],
+                NormalizationStage::Canonical,
+                &mut scratch
+            )?,
+            &[0xdf, 0xad]
+        );
+        assert_eq!(
+            (scratch.expanded.capacity(), scratch.ordered.capacity()),
+            capacity
+        );
+        Ok(())
+    }
 }
