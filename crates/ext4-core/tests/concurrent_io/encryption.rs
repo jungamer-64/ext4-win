@@ -561,6 +561,76 @@ fn encrypted_creation_uses_staged_contexts_for_names_links_and_contents() -> Res
     Ok(())
 }
 
+#[test]
+fn encrypted_append_preserves_staged_and_committed_attributes_and_requires_fresh_keys() -> Result<()>
+{
+    // Exercise a local value in an external xattr block and the separate value-inode path.
+    for (features, length) in [(0, 512), (0x400, 8192)] {
+        let (mut fixture, parent) =
+            encrypted_namespace_fixture_from(fixture_with_incompatible_features(features)?)?;
+        assert_eq!(
+            fixture_u32(&fixture.disk.filesystem, 1120)? & 0x400,
+            features
+        );
+        let value = vec![b'v'; length];
+        let file = fixture.mutate(|pass| {
+            let parent = pass.directory(parent)?;
+            let file = pass.create_file(
+                parent,
+                &Ext4Name::new(b"append")?,
+                NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+            )?;
+            let node = pass.node(NodeId::File(file.id()))?;
+            pass.set_xattr(
+                node,
+                XattrName::new(XattrNamespace::User, b"label")?,
+                XattrValue::new(&value)?,
+            )?;
+            pass.write_file_range(file, FileOffset::ZERO, b"pre")?;
+            pass.write_file_range(file, FileOffset::from_bytes(3), b"fix")?;
+            Ok(file.id())
+        })?;
+        fixture.mutate(|pass| {
+            let file = pass.file(file)?;
+            pass.write_file_range(file, FileOffset::from_bytes(8), b"end")
+        })?;
+        let mut readback = [0xff; 11];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut readback))?,
+            ReadBytes::from_usize(11)
+        );
+        assert_eq!(&readback, b"prefix\0\0end");
+        let name = XattrName::new(XattrNamespace::User, b"label")?;
+        let after = fixture.read(|pass| pass.read_xattr(NodeId::File(file), &name))?;
+        assert_eq!(
+            after.as_ref().map(XattrValue::bytes),
+            Some(value.as_slice())
+        );
+        let effects = fixture.disk.storage_effects;
+        assert_eq!(
+            fixture
+                .mutate(|pass| {
+                    let file = pass.file(file)?;
+                    pass.initialize_contiguous_file_tail(file, FileSize::from_bytes(4096), None)
+                })
+                .err(),
+            Some(Error::UnsupportedInodeMutation)
+        );
+        assert_eq!(fixture.disk.storage_effects, effects);
+        fixture.remount()?;
+        let effects = fixture.disk.storage_effects;
+        assert_eq!(
+            fixture.mutate(|pass| {
+                let file = pass.file(file)?;
+                pass.write_file_range(file, FileOffset::from_bytes(11), b"!")
+            }),
+            Err(Error::MissingEncryptionKey)
+        );
+        assert_eq!(fixture.disk.storage_effects, effects);
+    }
+    Ok(())
+}
+
 /// Drives a real resolve and commit, counting only lower reads of the supplied data blocks.
 fn encrypted_write_reads(
     fixture: &mut Fixture,

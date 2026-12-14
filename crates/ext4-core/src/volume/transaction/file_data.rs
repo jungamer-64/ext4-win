@@ -334,7 +334,18 @@ impl MutationResolvePass<'_, '_, '_> {
             pass.require_file_data_mutation(&inode)?;
             let extends_file = new_size > inode.size();
             let encoded_new_size = if extends_file {
-                pass.require_file_size_mutation(&inode)?;
+                // The payload gate just checked this staged inode and observed the
+                // same mount keys. Local values can touch at most one xattr block.
+                // Keep the full lookup for value inodes, which can revisit other
+                // metadata blocks, and always require the distinct size capability.
+                if inode.protection().is_encrypted()
+                    && pass.mutation.volume.superblock.attribute_value_storage()
+                        == xattr_storage::AttributeValueStorage::LocalOnly
+                {
+                    inode.file_size_mutation()?;
+                } else {
+                    pass.require_file_size_mutation(&inode)?;
+                }
                 Some(encoded_size)
             } else {
                 None
