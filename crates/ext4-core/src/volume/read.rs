@@ -1584,10 +1584,9 @@ impl EpochReadView<'_, '_> {
         &mut self,
         reference: xattr_storage::AttributeValueReference,
     ) -> Result<XattrValue> {
-        let raw = self
+        let header = self
             .read_raw_inode_record(reference.inode)?
-            .into_attribute()?;
-        let header = raw.parse()?;
+            .attribute_header()?;
         let data = header.data();
         if data.size().to_usize()? != reference.size {
             return Err(Error::InvalidXattr);

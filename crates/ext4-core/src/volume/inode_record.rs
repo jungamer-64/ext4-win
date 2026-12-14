@@ -179,6 +179,13 @@ impl RawInodeRecord<Vec<u8>> {
         AllocatedInodeRecord { raw: self }
     }
 
+    /// Decodes an owned attribute header without retaining the raw inode image.
+    /// # Errors
+    /// Rejects malformed or namespace inode headers.
+    pub(super) fn attribute_header(&self) -> Result<AttributeInode> {
+        AttributeInode::parse(self.id, &self.bytes, self.encoding)
+    }
+
     /// Establishes attribute-value ownership without constructing a namespace record.
     /// # Errors
     /// Rejects malformed or namespace inode headers.

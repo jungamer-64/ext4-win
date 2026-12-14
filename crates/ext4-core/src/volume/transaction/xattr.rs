@@ -424,8 +424,14 @@ impl MetadataMutation<'_, '_> {
         &mut self,
         reference: xattr_storage::AttributeValueReference,
     ) -> Result<XattrValue> {
-        let raw = self.attribute_record(reference.inode)?;
-        let header = raw.parse()?;
+        let header = match self.inode_updates.find(reference.inode) {
+            Some(StagedInodeRecord::Attribute(record)) => record.parse()?,
+            Some(_) => return Err(Error::InvalidXattr),
+            None => self
+                .volume
+                .read_raw_inode_record(reference.inode)?
+                .attribute_header()?,
+        };
         let data = header.data();
         if data.size().to_usize()? != reference.size {
             return Err(Error::InvalidXattr);
