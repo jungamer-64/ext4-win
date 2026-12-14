@@ -370,6 +370,8 @@ impl ReservedMutation {
         }
         let version_publication =
             coordinator.prepare_version_publication(&self.resolved.observed)?;
+        // Publication owns the slot increments; snapshot preparation no longer needs the inputs.
+        drop(self.resolved.observed);
         let journal = coordinator.journal_for_commit(current_epoch)?;
 
         let current_clusters = current_epoch
@@ -380,6 +382,8 @@ impl ReservedMutation {
             current_clusters,
             &self.resolved.cluster_deltas,
         )?;
+        // The successor owns or shares its runs independently of the resolved deltas.
+        drop(self.resolved.cluster_deltas);
         let checkpoint_clusters = durable_clusters
             .try_acquire()
             .map_err(memory::shared_failure)?;
