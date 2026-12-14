@@ -4,6 +4,103 @@ use super::{xattr::NAMED_ACL, *};
 use ext4_core::{Ext4ProjectId, ProjectAttributes};
 
 #[test]
+fn linear_directory_converts_to_one_or_two_htree_leaves_without_losing_bindings() -> Result<()> {
+    for (added_len, expected_size) in [(95, 8192), (255, 12288)] {
+        let mut fixture = Fixture::new()?;
+        let root = DirectoryNodeId::ROOT;
+        let directory = fixture.mutate(|pass| {
+            let root = pass.directory(root)?;
+            pass.create_directory(
+                root,
+                &Ext4Name::new(b"convert-index")?,
+                NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+            )
+            .map(|directory| directory.id())
+        })?;
+        let names = (b'a'..=b'o')
+            .map(|byte| Ext4Name::new(&[byte; 255]))
+            .collect::<Result<Vec<_>>>()?;
+        let files = fixture.mutate(|pass| {
+            let directory = pass.directory(directory)?;
+            let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+            let mut files = Vec::new();
+            for name in &names {
+                files.push(pass.create_file(directory, name, metadata)?.id());
+            }
+            Ok(files)
+        })?;
+        let node = NodeId::Directory(directory);
+        let inode = fixture_inode_offset(&fixture.disk, node)?;
+        let flags = inode.checked_add(32).ok_or(Error::ArithmeticOverflow)?;
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, flags)? & 0x1000, 0);
+        assert_eq!(
+            fixture
+                .read(|pass| pass.load_node_metadata(node))?
+                .size()
+                .bytes(),
+            4096
+        );
+
+        let added = Ext4Name::new(&vec![b'z'; added_len])?;
+        let added_file = fixture.mutate(|pass| {
+            let directory = pass.directory(directory)?;
+            pass.create_file(
+                directory,
+                &added,
+                NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+            )
+            .map(|file| file.id())
+        })?;
+        fixture.remount()?;
+        assert_eq!(
+            fixture_u32(&fixture.disk.filesystem, flags)? & 0x1000,
+            0x1000
+        );
+        assert_eq!(
+            fixture
+                .read(|pass| pass.load_node_metadata(node))?
+                .size()
+                .bytes(),
+            expected_size
+        );
+
+        for (name, file) in names
+            .iter()
+            .zip(files.iter().copied())
+            .chain(core::iter::once((&added, added_file)))
+        {
+            assert!(matches!(
+                fixture.read(|pass| pass.lookup_child(directory, name))?,
+                ChildLookup::Found(child) if *child.node() == NodeId::File(file)
+            ));
+        }
+        let mut reader = DirectoryReader::new(directory, DirectoryScanCursor::start());
+        for (name, target) in [
+            (b".".as_slice(), node),
+            (b"..".as_slice(), NodeId::Directory(root)),
+        ] {
+            let entry = fixture
+                .read(|pass| pass.next_directory_entry(&mut reader))?
+                .ok_or(Error::InvalidDirectoryEntry)?;
+            assert_eq!(entry.entry().name().bytes(), name);
+            assert_eq!(entry.entry().target(), DirectoryEntryTarget::Node(target));
+        }
+        let mut seen = alloc::collections::BTreeSet::new();
+        while let Some(entry) = fixture.read(|pass| pass.next_directory_entry(&mut reader))? {
+            assert!(seen.insert(entry.entry().name().bytes().to_vec()));
+        }
+        assert_eq!(seen.len(), 16);
+        assert!(
+            names
+                .iter()
+                .chain(core::iter::once(&added))
+                .all(|name| seen.contains(name.bytes()))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn project_boundaries_inherit_and_survive_remount() -> Result<()> {
     let mut fixture = Fixture::new()?;
     fixture.disk.enable_ro_compatible_feature(0x2000)?;

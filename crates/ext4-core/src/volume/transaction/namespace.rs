@@ -1718,13 +1718,15 @@ impl MetadataMutation<'_, '_> {
             &tree,
             LogicalBlock::try_from(0_u64)?,
         )?;
-        let entries = block.entries()?;
-        let dot_inode = entries
+        let mut children = block.entries()?;
+        // The parser owns every name; the old raw block is no longer used.
+        drop(block);
+        let dot_inode = children
             .iter()
             .find(|candidate| candidate.name().bytes() == b".")
             .map(RawDirectoryEntry::inode)
             .ok_or(Error::InvalidDirectoryEntry)?;
-        let parent_inode_id = entries
+        let parent_inode_id = children
             .iter()
             .find(|candidate| candidate.name().bytes() == b"..")
             .map(RawDirectoryEntry::inode)
@@ -1743,12 +1745,7 @@ impl MetadataMutation<'_, '_> {
                 self.volume.superblock.directory_hash_signedness(),
             ))
         };
-        let mut children = Vec::new();
-        for child in entries {
-            if !matches!(child.name().bytes(), b"." | b"..") {
-                children.try_push(child)?;
-            }
-        }
+        children.retain(|child| !matches!(child.name().bytes(), b"." | b".."));
         children.try_push(entry)?;
         let names = self.volume.superblock.name_semantics(parent_inode)?;
         let children = ordered_directory_entries(children, hash, names)?;
