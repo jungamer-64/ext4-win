@@ -1235,24 +1235,18 @@ impl<'value> XattrStoragePlan<'value> {
         block: usize,
         values: AttributeValueStorage,
     ) -> Result<Self> {
-        for (capacity, placement, storage) in [
-            (
-                body,
-                XattrValuePlacement::InInode,
-                AttributeValueStorage::LocalOnly,
-            ),
-            (
-                block,
-                XattrValuePlacement::ExternalBlock,
-                AttributeValueStorage::LocalOnly,
-            ),
-            (body, XattrValuePlacement::InInode, values),
-            (block, XattrValuePlacement::ExternalBlock, values),
-        ] {
-            match Self::prepare(set, capacity, placement, storage) {
-                Ok(plan) => return Ok(plan),
-                Err(Error::NoSpace) => {}
-                Err(error) => return Err(error),
+        // Only a different storage policy can make either rejected region fit.
+        let local = AttributeValueStorage::LocalOnly;
+        for storage in core::iter::once(local).chain((values != local).then_some(values)) {
+            for (capacity, placement) in [
+                (body, XattrValuePlacement::InInode),
+                (block, XattrValuePlacement::ExternalBlock),
+            ] {
+                match Self::prepare(set, capacity, placement, storage) {
+                    Ok(plan) => return Ok(plan),
+                    Err(Error::NoSpace) => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         Err(Error::NoSpace)
@@ -1864,6 +1858,52 @@ mod tests {
                 }
             }
             assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn xattr_layout_tries_both_local_regions_before_value_inodes() -> crate::Result<()> {
+        use super::{
+            AttributeValueStorage::{Inodes, LocalOnly},
+            PlannedValueStorage::{Inode, Local},
+            XattrStoragePlan,
+            XattrValuePlacement::{ExternalBlock, InInode},
+        };
+        use crate::Error;
+
+        let mut set = InodeXattrSet::empty();
+        let name = XattrName::new(XattrNamespace::User, b"a")?;
+        set.public_mut()
+            .insert(name.clone(), XattrValue::new(b"note")?)?;
+        // The entry and terminator need 28 body bytes, plus four for the local value.
+        for (body, policy, placement) in [
+            (32, LocalOnly, InInode),
+            (28, LocalOnly, ExternalBlock),
+            (28, Inodes, ExternalBlock),
+        ] {
+            let plan = XattrStoragePlan::for_inode(&set, body, 1024, policy)?;
+            assert_eq!(plan.placement, placement);
+            assert_eq!(
+                plan.entries.first().ok_or(Error::InvalidXattr)?.storage,
+                Local
+            );
+        }
+
+        // The larger value no longer fits either region without a separate value inode.
+        set.public_mut()
+            .insert(name, XattrValue::new(&[0x5a; 1024])?)?;
+        assert!(matches!(
+            XattrStoragePlan::for_inode(&set, 28, 1024, LocalOnly),
+            Err(Error::NoSpace)
+        ));
+        for (body, placement) in [(28, InInode), (24, ExternalBlock)] {
+            let plan = XattrStoragePlan::for_inode(&set, body, 1024, Inodes)?;
+            assert_eq!(plan.placement, placement);
+            assert_eq!(
+                plan.entries.first().ok_or(Error::InvalidXattr)?.storage,
+                Inode
+            );
         }
         Ok(())
     }
