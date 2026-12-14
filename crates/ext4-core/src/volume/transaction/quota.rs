@@ -136,6 +136,40 @@ struct PageImage {
     bytes: Vec<u8>,
 }
 
+/// An existing radix link needs no owned parent; a missing link requires a postimage.
+enum RouteStep {
+    /// Descend into the named child.
+    Follow(QuotaPage),
+    /// Retain the parent across allocation of the new child.
+    Extend(PageImage),
+}
+
+/// Reads the latest route with the successor header, snapshotting only a parent to be edited.
+/// # Errors
+/// Propagates page I/O, route validation, and allocation for a missing link.
+fn route_step<'a>(
+    header: QuotaHeader,
+    staged: &[PageImage],
+    node: QuotaPage,
+    digit: u8,
+    read: impl FnOnce() -> Result<(ByteOffset, &'a [u8])>,
+) -> Result<RouteStep> {
+    let (physical, bytes) = if let Some(image) = staged.iter().find(|image| image.page == node) {
+        (image.physical, image.bytes.as_slice())
+    } else {
+        let (physical, bytes) = read()?;
+        (Some(physical), bytes)
+    };
+    if let Some(child) = header.route(bytes, digit)? {
+        return Ok(RouteStep::Follow(child));
+    }
+    Ok(RouteStep::Extend(PageImage {
+        page: node,
+        physical,
+        bytes: memory::copied_slice(bytes)?,
+    }))
+}
+
 /// Private logical edits to one ledger, including allocator links and the radix path.
 struct QuotaFileEdit {
     /// The predecessor mapping and header remain authoritative for existing-page reads.
@@ -292,34 +326,39 @@ impl QuotaFileEdit {
         for (depth, digit) in digits.into_iter().enumerate() {
             let terminal = depth == digits.len().saturating_sub(1);
             *route.get_mut(depth).ok_or(Error::InvalidQuota)? = Some(node);
-            let mut current = self.load(view, node)?;
-            node = if let Some(child) = self.header.route(&current.bytes, digit)? {
-                if route.contains(&Some(child)) {
-                    return Err(Error::InvalidQuota);
+            let step = route_step(self.header, &self.pages, node, digit, || {
+                self.stream.buffered_page(view, node)
+            })?;
+            node = match step {
+                RouteStep::Follow(child) => {
+                    if route.contains(&Some(child)) {
+                        return Err(Error::InvalidQuota);
+                    }
+                    if terminal {
+                        let mut page = self.load(view, child)?;
+                        let crossings = self.header.edit_record(&mut page.bytes, key, edit, now)?;
+                        self.store(page)?;
+                        return Ok(crossings);
+                    }
+                    child
                 }
-                if terminal {
-                    let mut page = self.load(view, child)?;
-                    let crossings = self.header.edit_record(&mut page.bytes, key, edit, now)?;
+                RouteStep::Extend(mut current) => {
+                    if terminal {
+                        let (child, crossings) = self.insert(view, &route, key, edit, now)?;
+                        self.header.insert_route(&mut current.bytes, digit, child)?;
+                        self.store(current)?;
+                        return Ok(crossings);
+                    }
+                    let page = self.allocate_page(view)?;
+                    let child = page.page;
+                    if route.contains(&Some(child)) {
+                        return Err(Error::InvalidQuota);
+                    }
                     self.store(page)?;
-                    return Ok(crossings);
-                }
-                child
-            } else {
-                if terminal {
-                    let (child, crossings) = self.insert(view, &route, key, edit, now)?;
                     self.header.insert_route(&mut current.bytes, digit, child)?;
                     self.store(current)?;
-                    return Ok(crossings);
+                    child
                 }
-                let page = self.allocate_page(view)?;
-                let child = page.page;
-                if route.contains(&Some(child)) {
-                    return Err(Error::InvalidQuota);
-                }
-                self.store(page)?;
-                self.header.insert_route(&mut current.bytes, digit, child)?;
-                self.store(current)?;
-                child
             };
         }
         Err(Error::InvalidQuota)
@@ -596,5 +635,68 @@ impl InodeCharge {
                 ),
             ),
         })
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertions report failures to the harness while fixture setup propagates errors"
+)]
+mod tests {
+    use super::*;
+
+    /// # Errors
+    /// Returns quota fixture encoding, page allocation or routing failures.
+    /// # Panics
+    /// Fails if an existing child is lost or a new link changes the original page.
+    #[test]
+    fn quota_route_borrows_existing_links_and_snapshots_only_missing_parents() -> Result<()> {
+        let mut info = [0_u8; 32];
+        put_le_u32(&mut info, disk_offset(0), 0xd9c0_1f11)?;
+        put_le_u32(&mut info, disk_offset(4), 1)?;
+        put_le_u32(&mut info, disk_offset(20), 3)?;
+        let mut header = QuotaHeader::parse(QuotaKind::User, &info, 3072)?;
+        let root = QuotaPage::ROOT;
+        let offset = ByteOffset::new(8192);
+        let mut scratch = memory::repeated_vec(0, QUOTA_PAGE_BYTES)?;
+        put_le_u32(&mut scratch, disk_offset(4), 2)?;
+        let route = route_step(header, &[], root, 1, || Ok((offset, &scratch)))?;
+        assert!(matches!(route, RouteStep::Follow(child) if child.index() == 2));
+
+        let RouteStep::Extend(mut parent) =
+            route_step(header, &[], root, 2, || Ok((offset, &scratch)))?
+        else {
+            return Err(Error::InvalidQuota);
+        };
+        scratch.fill(0);
+        assert_eq!(parent.physical, Some(offset));
+        let added = header.append_page()?;
+        header.insert_route(&mut parent.bytes, 2, added)?;
+        let staged = [parent];
+        let route = route_step(header, &staged, root, 2, || Err(Error::DeviceIo))?;
+        assert!(matches!(route, RouteStep::Follow(child) if child == added));
+        let RouteStep::Extend(next) =
+            route_step(header, &staged, root, 3, || Err(Error::DeviceIo))?
+        else {
+            return Err(Error::InvalidQuota);
+        };
+        assert_eq!(next.physical, Some(offset));
+        assert_eq!(header.route(&next.bytes, 1)?.map(QuotaPage::index), Some(2));
+        assert_eq!(header.route(&next.bytes, 2)?, Some(added));
+
+        let appended = PageImage {
+            page: added,
+            physical: None,
+            bytes: scratch,
+        };
+        let RouteStep::Extend(new_parent) =
+            route_step(header, &[appended], added, 0, || Err(Error::DeviceIo))?
+        else {
+            return Err(Error::InvalidQuota);
+        };
+        assert_eq!(new_parent.page, added);
+        assert_eq!(new_parent.physical, None);
+        Ok(())
     }
 }

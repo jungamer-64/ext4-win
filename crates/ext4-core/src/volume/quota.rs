@@ -104,6 +104,18 @@ impl QuotaStream {
         read_page(view, &mut self.mapping, page, bytes)
     }
 
+    /// Borrows a committed routing page until the stream's next read.
+    /// # Errors
+    /// Propagates mapping, observation and metadata I/O failures.
+    pub(super) fn buffered_page(
+        &mut self,
+        view: &mut EpochReadView<'_, '_>,
+        page: QuotaPage,
+    ) -> Result<(ByteOffset, &[u8])> {
+        let physical = read_page(view, &mut self.mapping, page, &mut self.page)?;
+        Ok((physical, &self.page))
+    }
+
     /// Looks up exactly one record by the four radix bytes of its 32-bit identity.
     ///
     /// # Errors
