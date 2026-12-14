@@ -10,6 +10,9 @@ use alloc::boxed::Box;
 use core::{pin::Pin, ptr::NonNull};
 use ext4_core::{InodeId, NodeId};
 
+/// Keeps reservations for up to sixteen owners warm in the half-full indexes.
+const WARM_INDEX_SLOTS: usize = 32;
+
 /// Owning pinned storage and its two projections mutate under the ledger resource.
 /// Reserving all three allocations precedes insertion; deletion repairs swapped positions.
 pub(in crate::state) struct FcbRegistry {
@@ -257,6 +260,14 @@ impl FcbRegistry {
             }
             self.pointers.set(pointer, index);
         }
+        // The returned owner is already detached; an empty registry can release all backing
+        // storage without reclaiming a stream or allocating while the ledger is locked.
+        if self.is_empty()
+            && (self.nodes.slots.len() > WARM_INDEX_SLOTS
+                || self.pointers.slots.len() > WARM_INDEX_SLOTS)
+        {
+            *self = Self::new();
+        }
         removed
     }
 }
@@ -363,6 +374,90 @@ mod index_tests {
         );
         drop(table.swap_remove(0));
         assert!(table.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_registry_releases_oversized_storage_but_keeps_small_reservations() -> DriverResult<()>
+    {
+        let volume_stream = VolumeStream::try_new_volume(
+            StreamSizes::EMPTY,
+            OperationalTrace::host_test(),
+            crate::kernel::io_reliability::IoReliabilityOwner::try_new()?.observe()?,
+        )?;
+        let ledger = FileControlBlockLedger::try_new()?;
+        let node = NodeId::Directory(DirectoryNodeId::ROOT);
+        let allocate = || {
+            ledger.staged_file_control_block(
+                NonNull::dangling(),
+                &volume_stream,
+                StagedNodeStreamMetadata {
+                    node,
+                    sizes: StreamSizes::EMPTY,
+                },
+                OperationalTrace::host_test(),
+            )
+        };
+
+        let mut table = FcbRegistry::new();
+        for _ in 0..16 {
+            table
+                .try_push_owned(allocate()?)
+                .map_err(|failure| failure.into_parts().0)?;
+            table.retire_inode(node.inode());
+        }
+        let active = allocate()?;
+        let active_pointer = NonNull::from(active.as_ref().get_ref());
+        table
+            .try_push_owned(active)
+            .map_err(|failure| failure.into_parts().0)?;
+        assert!(table.nodes.slots.len() > WARM_INDEX_SLOTS);
+        assert!(table.pointers.slots.len() > WARM_INDEX_SLOTS);
+
+        drop(
+            table
+                .swap_remove(0)
+                .ok_or(DriverError::InternalInvariantViolation)?,
+        );
+        for _ in 0..15 {
+            drop(
+                table
+                    .swap_remove(1)
+                    .ok_or(DriverError::InternalInvariantViolation)?,
+            );
+        }
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.current_node(active_pointer), Ok(node));
+        assert!(table.nodes.slots.len() > WARM_INDEX_SLOTS);
+        assert!(table.pointers.slots.len() > WARM_INDEX_SLOTS);
+
+        let removed = table
+            .swap_remove(0)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        assert_eq!(NonNull::from(removed.as_ref().get_ref()), active_pointer);
+        assert!(table.is_empty());
+        assert!(table.nodes.slots.is_empty());
+        assert!(table.pointers.slots.is_empty());
+        assert_eq!(table.pointer_index(active_pointer), None);
+        drop(removed);
+
+        let reopened = allocate()?;
+        let reopened_pointer = NonNull::from(reopened.as_ref().get_ref());
+        table
+            .try_push_owned(reopened)
+            .map_err(|failure| failure.into_parts().0)?;
+        assert_eq!(table.current_node(reopened_pointer), Ok(node));
+        let node_slots = table.nodes.slots.len();
+        let pointer_slots = table.pointers.slots.len();
+        assert!(node_slots > 0 && node_slots <= WARM_INDEX_SLOTS);
+        assert!(pointer_slots > 0 && pointer_slots <= WARM_INDEX_SLOTS);
+        drop(
+            table
+                .swap_remove(0)
+                .ok_or(DriverError::InternalInvariantViolation)?,
+        );
+        assert_eq!(table.nodes.slots.len(), node_slots);
+        assert_eq!(table.pointers.slots.len(), pointer_slots);
         Ok(())
     }
 
