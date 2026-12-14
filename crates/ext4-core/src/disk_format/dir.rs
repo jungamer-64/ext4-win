@@ -738,6 +738,11 @@ impl HtreeRoot {
     pub(crate) fn into_index(self) -> DxIndex {
         self.index
     }
+
+    /// Transfers the root table and validated dot entries to a directory walk.
+    pub(crate) fn into_index_and_dots(self) -> (DxIndex, Vec<DirectoryEntry>) {
+        (self.index, self.dot_entries)
+    }
 }
 
 /// Validates the two ordinary records shared by every root hash profile.

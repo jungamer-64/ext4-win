@@ -339,17 +339,19 @@ impl DirectoryReader {
                         _ => None,
                     };
                     let major = after.map_or(0, |key| key.0.major);
-                    let mut dots = Vec::new();
-                    for raw in root.dot_entries().iter().skip(dot_start) {
-                        dots.try_push(raw.try_clone()?)?;
-                    }
                     let hash = root.hash_profile();
                     let depth = root.indirect_levels();
-                    let path = HtreePath::new(root.into_index(), depth, major, ())?;
+                    let (index, dot_entries) = root.into_index_and_dots();
+                    let mut dots = dot_entries.into_iter();
+                    dots.by_ref().take(dot_start).for_each(drop);
+                    if dots.len() == 0 {
+                        dots = Vec::new().into_iter();
+                    }
+                    let path = HtreePath::new(index, depth, major, ())?;
                     *layout = DirectoryLayout::Hash(memory::try_box(HashWalk {
                         hash,
                         path,
-                        dots: dots.into_iter(),
+                        dots,
                         leaf: None,
                         after,
                         phase: HashPhase::Ordinary,
@@ -542,6 +544,9 @@ impl HashWalk {
         mapping: &mut ExtentMappingCursor,
     ) -> Result<WalkStep> {
         if let Some(dot) = self.dots.next() {
+            if self.dots.len() == 0 {
+                self.dots = Vec::new().into_iter();
+            }
             let position = if dot.name().bytes() == b"." {
                 DirectoryScanPosition::AfterDot
             } else {

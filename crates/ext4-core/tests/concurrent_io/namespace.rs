@@ -481,6 +481,79 @@ fn bytewise_linear_lookup_observes_staged_rename_and_remounted_bindings() -> Res
 }
 
 #[test]
+fn indexed_directory_resumes_before_and_after_each_dot_entry() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let root = DirectoryNodeId::ROOT;
+    let directory = fixture.mutate(|pass| {
+        let parent = pass.directory(root)?;
+        pass.create_directory(
+            parent,
+            &Ext4Name::new(b"indexed-cursor")?,
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+        )
+        .map(|directory| directory.id())
+    })?;
+    fixture.mutate(|pass| {
+        let parent = pass.directory(directory)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        for byte in b'a'..=b'p' {
+            pass.create_file(parent, &Ext4Name::new(&[byte; 255])?, metadata)?;
+        }
+        Ok(())
+    })?;
+    fixture.remount()?;
+    let inode = fixture_inode_offset(&fixture.disk, NodeId::Directory(directory))?;
+    let flags = inode.checked_add(32).ok_or(Error::ArithmeticOverflow)?;
+    assert_ne!(fixture_u32(&fixture.disk.filesystem, flags)? & 0x1000, 0);
+
+    let mut cursor = DirectoryScanCursor::start();
+    let mut control = DirectoryReader::new(directory, cursor);
+    for ordinal in 0..3 {
+        let expected = fixture
+            .read(|pass| pass.next_directory_entry(&mut control))?
+            .ok_or(Error::InvalidDirectoryEntry)?;
+        assert_eq!(expected.ordinal(), ordinal);
+        assert_eq!(cursor.ordinal(), ordinal);
+
+        let mut resumed = DirectoryReader::new(directory, cursor);
+        let entry = fixture
+            .read(|pass| pass.next_directory_entry(&mut resumed))?
+            .ok_or(Error::InvalidDirectoryEntry)?;
+        assert_eq!(entry, expected);
+
+        let mut ordinal_cursor = DirectoryScanCursor::start();
+        ordinal_cursor.seek_ordinal(ordinal);
+        let mut sought = DirectoryReader::new(directory, ordinal_cursor);
+        assert_eq!(
+            fixture.read(|pass| pass.next_directory_entry(&mut sought))?,
+            Some(entry)
+        );
+        match ordinal {
+            0 => {
+                assert_eq!(expected.entry().name().bytes(), b".");
+                assert_eq!(
+                    expected.entry().target(),
+                    DirectoryEntryTarget::Node(NodeId::Directory(directory))
+                );
+            }
+            1 => {
+                assert_eq!(expected.entry().name().bytes(), b"..");
+                assert_eq!(
+                    expected.entry().target(),
+                    DirectoryEntryTarget::Node(NodeId::Directory(root))
+                );
+            }
+            _ => assert!(matches!(
+                expected.entry().target(),
+                DirectoryEntryTarget::Node(NodeId::File(_))
+            )),
+        }
+        cursor = *expected.next_cursor();
+    }
+    Ok(())
+}
+
+#[test]
 fn indexed_leaf_split_preserves_every_staged_binding_after_remount() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let root = DirectoryNodeId::ROOT;
