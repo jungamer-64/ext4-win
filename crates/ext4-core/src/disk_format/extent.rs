@@ -1170,48 +1170,76 @@ fn normalize_extents(extents: &mut Vec<Extent>) -> Result<()> {
     memory::heap_sort_by(extents, |left, right| {
         left.logical_start().cmp(&right.logical_start())
     })?;
+    // Keep a reasonably sized allocation only when no entries need merging. Otherwise the
+    // existing owned pass preserves both its validation order and its ability to release capacity.
+    if !extents.is_empty()
+        && extents.capacity() <= extents.len().saturating_mul(2).max(4)
+        && already_normalized(extents)
+    {
+        return Ok(());
+    }
     let mut normalized: Vec<Extent> = Vec::new();
     for extent in extents.iter().copied() {
         if extent.end_logical() > LOGICAL_BLOCK_EXCLUSIVE_END {
             return Err(Error::InvalidExtentTree);
         }
-        if let Some(last) = normalized.last_mut() {
-            let last_end = last.end_logical();
-            if extent.logical_start().as_u64() < last_end {
-                return Err(Error::InvalidExtentTree);
-            }
-            if extent.logical_start().as_u64() == last_end
-                && extent.initialization() == last.initialization()
-                && last
-                    .physical_start()
-                    .get()
-                    .checked_add(last.len().as_u64())
-                    .ok_or(Error::ArithmeticOverflow)?
-                    == extent.physical_start().get()
-            {
-                let combined = last
-                    .len()
-                    .as_u32()
-                    .checked_add(extent.len().as_u32())
-                    .ok_or(Error::ArithmeticOverflow)?;
-                if combined <= last.initialization().maximum_length() {
-                    let len = ExtentLength::new(
-                        u16::try_from(combined).map_err(|_| Error::ArithmeticOverflow)?,
-                    )?;
-                    *last = Extent::from_parts(
-                        last.logical_start(),
-                        len,
-                        last.physical_start(),
-                        last.initialization(),
-                    );
-                    continue;
-                }
-            }
+        if let Some(last) = normalized.last_mut()
+            && let Some(merged) = merge_adjacent_extents(*last, extent)?
+        {
+            *last = merged;
+            continue;
         }
         normalized.try_push(extent)?;
     }
     *extents = normalized;
     Ok(())
+}
+
+/// Recognizes sorted runs that pass normalization without merging or changing any entry.
+fn already_normalized(extents: &[Extent]) -> bool {
+    let mut previous = None;
+    extents.iter().copied().all(|extent| {
+        let valid = extent.end_logical() <= LOGICAL_BLOCK_EXCLUSIVE_END
+            && previous.is_none_or(|last| matches!(merge_adjacent_extents(last, extent), Ok(None)));
+        previous = Some(extent);
+        valid
+    })
+}
+
+/// Checks overlap and computes a merge only for adjacent runs with the same initialization state.
+/// # Errors
+/// Returns an error for overlap, physical offset overflow or a length calculation failure.
+fn merge_adjacent_extents(last: Extent, extent: Extent) -> Result<Option<Extent>> {
+    let last_end = last.end_logical();
+    if extent.logical_start().as_u64() < last_end {
+        return Err(Error::InvalidExtentTree);
+    }
+    if extent.logical_start().as_u64() == last_end
+        && extent.initialization() == last.initialization()
+        && last
+            .physical_start()
+            .get()
+            .checked_add(last.len().as_u64())
+            .ok_or(Error::ArithmeticOverflow)?
+            == extent.physical_start().get()
+    {
+        let combined = last
+            .len()
+            .as_u32()
+            .checked_add(extent.len().as_u32())
+            .ok_or(Error::ArithmeticOverflow)?;
+        if combined <= last.initialization().maximum_length() {
+            let len =
+                ExtentLength::new(u16::try_from(combined).map_err(|_| Error::ArithmeticOverflow)?)?;
+            return Ok(Some(Extent::from_parts(
+                last.logical_start(),
+                len,
+                last.physical_start(),
+                last.initialization(),
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// Computes external extent metadata block count for a normalized leaf count.
@@ -1546,6 +1574,77 @@ mod tests {
     use crate::error::Error;
     use crate::memory::FallibleVec;
     use alloc::vec::Vec;
+
+    #[test]
+    fn fragmented_normalization_reuses_storage_at_extent_length_limits() -> crate::Result<()> {
+        let one = ExtentLength::new(1)?;
+        let expected = [
+            Extent::initialized(
+                LogicalBlock::from_u32(0),
+                ExtentLength::new(EXTENT_LEN_INITIALIZED_MAX)?,
+                BlockAddress::new(1_000),
+            ),
+            Extent::initialized(
+                LogicalBlock::from_u32(32_768),
+                one,
+                BlockAddress::new(33_768),
+            ),
+            Extent::uninitialized(
+                LogicalBlock::from_u32(32_769),
+                ExtentLength::new(32_767)?,
+                BlockAddress::new(33_769),
+            ),
+            Extent::uninitialized(
+                LogicalBlock::from_u32(65_536),
+                one,
+                BlockAddress::new(66_536),
+            ),
+            Extent::initialized(
+                LogicalBlock::from_u32(65_539),
+                one,
+                BlockAddress::new(80_000),
+            ),
+        ];
+        let [first, second, third, fourth, fifth] = expected;
+        let mut extents = alloc::vec![third, first, fifth, fourth, second];
+        let allocation = extents.as_ptr();
+
+        super::normalize_extents(&mut extents)?;
+
+        assert_eq!(extents.as_ptr(), allocation);
+        assert_eq!(extents, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn normalization_still_merges_and_releases_oversized_storage() -> crate::Result<()> {
+        let one = ExtentLength::new(1)?;
+        let first = Extent::initialized(LogicalBlock::from_u32(2), one, BlockAddress::new(100));
+        let adjacent = Extent::initialized(LogicalBlock::from_u32(3), one, BlockAddress::new(101));
+        let isolated = Extent::initialized(LogicalBlock::from_u32(7), one, BlockAddress::new(102));
+
+        let mut needs_merge = alloc::vec![adjacent, first];
+        super::normalize_extents(&mut needs_merge)?;
+        assert_eq!(
+            needs_merge,
+            [Extent::initialized(
+                first.logical_start(),
+                ExtentLength::new(2)?,
+                first.physical_start()
+            )]
+        );
+        let mut oversized = Vec::new();
+        oversized
+            .try_reserve_exact(64)
+            .map_err(|_| Error::OutOfMemory)?;
+        oversized.try_push(isolated)?;
+        oversized.try_push(first)?;
+        let capacity = oversized.capacity();
+        super::normalize_extents(&mut oversized)?;
+        assert_eq!(oversized, [first, isolated]);
+        assert!(oversized.capacity() < capacity);
+        Ok(())
+    }
 
     /// Read the freshly serialized external blocks by their physical addresses.
     struct SerializedExtentReader<'a>(&'a [SerializedExtentBlock]);
