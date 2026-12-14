@@ -526,6 +526,7 @@ impl MetadataMutation<'_, '_> {
             && matches!(inode.storage(), InodeStorage::Extents(_))
             && self.can_keep_large_values(&raw_inode, &set)?
         {
+            drop(set);
             self.refresh_xattr_allocation_size(&mut raw_inode)?;
         } else {
             self.store_xattr_set(&mut raw_inode, set, None)?;
@@ -616,7 +617,9 @@ impl MetadataMutation<'_, '_> {
                 }
                 Err(error) => return Err(error),
             };
-        self.apply_xattr_storage_plan(raw_inode, previous, plan, inline)
+        self.apply_xattr_storage_plan(raw_inode, previous, plan, inline)?;
+        drop(set);
+        self.refresh_xattr_allocation_size(raw_inode)
     }
 
     /// Stores the admitted nonempty private file tail without planning its layout again.
@@ -629,7 +632,8 @@ impl MetadataMutation<'_, '_> {
         inline: InlinePayloadUpdate,
     ) -> Result<()> {
         let previous = Self::previous_xattr_storage(raw_inode)?;
-        self.apply_xattr_storage_plan(raw_inode, previous, plan, Some(inline))
+        self.apply_xattr_storage_plan(raw_inode, previous, plan, Some(inline))?;
+        self.refresh_xattr_allocation_size(raw_inode)
     }
 
     /// Validates and collects the references released after an xattr layout is bound.
@@ -649,7 +653,7 @@ impl MetadataMutation<'_, '_> {
         })
     }
 
-    /// Binds a layout and replaces its storage, then refreshes the inode's allocation charge.
+    /// Binds a layout and replaces its storage without refreshing the allocation charge.
     /// # Errors
     /// Returns allocation, reference, encoding, or inode storage failures.
     fn apply_xattr_storage_plan(
@@ -713,7 +717,7 @@ impl MetadataMutation<'_, '_> {
                 raw_inode.set_xattr_block(Some(block))?;
             }
         }
-        self.refresh_xattr_allocation_size(raw_inode)
+        Ok(())
     }
 
     /// Recounts all storage owned by the inode after replacing its xattrs.
