@@ -214,7 +214,7 @@ impl CreateEa {
     /// Returns an error when any EA name cannot be mapped to an ext4 xattr or the pending child
     /// rejects the xattr mutation.
     pub(crate) fn apply_to_pending_child(
-        &self,
+        self,
         creation: &mut PendingChildCreation,
         mutation: &mut DriverMutationPass<'_, '_, '_>,
     ) -> DriverResult<()> {
@@ -222,6 +222,7 @@ impl CreateEa {
             return Ok(());
         }
         let encoded = encode_owned_ea_bytes(self.entries.as_slice())?;
+        drop(self);
         creation.set_xattr(
             mutation,
             ea_storage_name()?,
