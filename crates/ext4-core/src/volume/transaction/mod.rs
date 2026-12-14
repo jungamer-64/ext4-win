@@ -1671,6 +1671,20 @@ impl MetadataMutation<'_, '_> {
         };
         // The xattr address comes from the in-memory inode. Defer its error until after tree validation.
         let xattr_block = raw_inode.xattr_block();
+        let allocation_size_from_blocks = |blocks: u64, attribute_bytes| {
+            let bytes = blocks
+                .checked_mul(u64::from(superblock.block_size().bytes()))
+                .and_then(|bytes| bytes.checked_add(attribute_bytes))
+                .ok_or(Error::ArithmeticOverflow)?;
+            Ok(FileAllocationSize::from_bytes(bytes))
+        };
+        if let (Some(tree), Ok(None)) = (tree, xattr_block)
+            && tree.metadata_blocks().is_empty()
+            && let [extent] = tree.extents()
+        {
+            let range = InodeAllocationClusterRange::from_extent(superblock, *extent)?;
+            return allocation_size_from_blocks(range.charged_blocks(superblock)?, attribute_bytes);
+        }
         let mut ranges = Vec::new();
         let mut push_range = |range| {
             if ranges.is_empty()
@@ -1718,11 +1732,7 @@ impl MetadataMutation<'_, '_> {
             }
         }
         let blocks = InodeAllocationClusterRange::charged_union_blocks(&mut ranges, superblock)?;
-        let bytes = blocks
-            .checked_mul(u64::from(superblock.block_size().bytes()))
-            .and_then(|bytes| bytes.checked_add(attribute_bytes))
-            .ok_or(Error::ArithmeticOverflow)?;
-        Ok(FileAllocationSize::from_bytes(bytes))
+        allocation_size_from_blocks(blocks, attribute_bytes)
     }
 
     /// Writes the serialized inode root, then transfers external blocks into staging.
