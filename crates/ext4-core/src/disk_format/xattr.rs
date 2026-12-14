@@ -183,16 +183,6 @@ impl XattrValue {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
-
-    /// Copies this xattr value without using infallible allocation.
-    /// # Errors
-    ///
-    /// Returns an error when copying the xattr value bytes cannot allocate.
-    pub(crate) fn try_clone(&self) -> Result<Self> {
-        Ok(Self {
-            bytes: memory::copied_slice(&self.bytes)?,
-        })
-    }
 }
 
 /// Sorted unique xattr set for one inode.
@@ -784,11 +774,11 @@ enum ParsedDiskXattrSlot {
 
 /// Serialized entry paired with its disk-order key.
 #[derive(Debug)]
-struct PreparedDiskXattr {
+struct PreparedDiskXattr<'value> {
     /// Sort key encoded in the ext4 entry.
     key: DiskXattrKey,
-    /// Value bytes.
-    value: XattrValue,
+    /// Original value, borrowed until serialization.
+    value: &'value XattrValue,
 }
 
 /// ext4 entry sort key.
@@ -974,12 +964,12 @@ fn parse_xattr_entries<'a>(
 fn disk_entries(
     set: &InodeXattrSet,
     placement: XattrValuePlacement,
-) -> Result<Vec<PreparedDiskXattr>> {
+) -> Result<Vec<PreparedDiskXattr<'_>>> {
     let mut entries = Vec::new();
     for entry in &set.public.entries {
         entries.try_push(PreparedDiskXattr {
             key: disk_key(&entry.name)?,
-            value: entry.value.try_clone()?,
+            value: &entry.value,
         })?;
     }
     if let Some(value) = &set.encryption_context {
@@ -988,7 +978,7 @@ fn disk_entries(
                 index: EXT4_XATTR_INDEX_ENCRYPTION,
                 local: memory::copied_slice(ENCRYPTION_CONTEXT_NAME)?,
             },
-            value: value.try_clone()?,
+            value,
         })?;
     }
     if let Some(value) = &set.inline_data {
@@ -1000,7 +990,7 @@ fn disk_entries(
                 index: EXT4_XATTR_INDEX_SYSTEM,
                 local: memory::copied_slice(b"data")?,
             },
-            value: value.try_clone()?,
+            value,
         })?;
     }
     memory::heap_sort_by(&mut entries, |left, right| left.key.cmp_disk(&right.key))?;
@@ -1063,17 +1053,17 @@ enum PlannedValueStorage {
 }
 /// One prepared immutable value and its selected physical representation.
 #[derive(Debug)]
-struct PlannedAttribute {
+struct PlannedAttribute<'value> {
     /// The exact format key to encode.
-    prepared: PreparedDiskXattr,
+    prepared: PreparedDiskXattr<'value>,
     /// Selected by the pure layout admission pass.
     storage: PlannedValueStorage,
 }
 /// Complete layout admission, consumed before any allocation-bearing value preparation.
 #[derive(Debug)]
-pub(crate) struct XattrStoragePlan {
+pub(crate) struct XattrStoragePlan<'value> {
     /// Entry identities and placement have one owner and cannot change during binding.
-    entries: Vec<PlannedAttribute>,
+    entries: Vec<PlannedAttribute<'value>>,
     /// Local offset origin selected by the containing format.
     placement: XattrValuePlacement,
     /// Exact region capacity that layout admission proved sufficient.
@@ -1081,13 +1071,13 @@ pub(crate) struct XattrStoragePlan {
 }
 /// Resolved wire value whose representation no longer includes pending allocation.
 #[derive(Debug)]
-enum EncodedValue {
-    /// Complete local value bytes.
-    Local(XattrValue),
+enum EncodedValue<'value> {
+    /// Complete local value, borrowed until copied into the owned output region.
+    Local(&'value XattrValue),
     /// Complete staged external-value identity and checksum.
     Inode(AttributeValueLocation),
 }
-impl EncodedValue {
+impl EncodedValue<'_> {
     /// Local bytes participate in the containing region's offset allocation.
     fn local(&self) -> Option<&[u8]> {
         match self {
@@ -1112,28 +1102,28 @@ impl EncodedValue {
 }
 /// One fully resolved entry available to the format encoder.
 #[derive(Debug)]
-struct EncodedAttribute {
+struct EncodedAttribute<'value> {
     /// Complete key.
     key: DiskXattrKey,
     /// Complete local payload or external location.
-    value: EncodedValue,
+    value: EncodedValue<'value>,
 }
 /// Every external value has been staged; encoding cannot start another value allocation.
 #[derive(Debug)]
-pub(crate) struct BoundXattrs {
+pub(crate) struct BoundXattrs<'value> {
     /// Disk-order entries with no pending allocation variant.
-    entries: Vec<EncodedAttribute>,
+    entries: Vec<EncodedAttribute<'value>>,
     /// The selected containing format.
     placement: XattrValuePlacement,
     /// Admitted local region size.
     capacity: usize,
 }
-impl XattrStoragePlan {
+impl<'value> XattrStoragePlan<'value> {
     /// Computes entry and payload charges without staging any persistent resource.
     /// # Errors
     /// Rejects exhausted layout capacity or allocation failure.
     fn prepare(
-        set: &InodeXattrSet,
+        set: &'value InodeXattrSet,
         capacity: usize,
         placement: XattrValuePlacement,
         values: AttributeValueStorage,
@@ -1186,7 +1176,7 @@ impl XattrStoragePlan {
     /// # Errors
     /// Returns no-space only after all admitted physical representations have been considered.
     pub(crate) fn for_inode(
-        set: &InodeXattrSet,
+        set: &'value InodeXattrSet,
         body: usize,
         block: usize,
         values: AttributeValueStorage,
@@ -1219,7 +1209,7 @@ impl XattrStoragePlan {
     pub(crate) fn bind(
         self,
         mut allocate: impl FnMut(&[u8]) -> Result<AttributeValueLocation>,
-    ) -> Result<BoundXattrs> {
+    ) -> Result<BoundXattrs<'value>> {
         let mut entries = Vec::new();
         entries
             .try_reserve_exact(self.entries.len())
@@ -1247,7 +1237,7 @@ impl XattrStoragePlan {
         })
     }
 }
-impl BoundXattrs {
+impl BoundXattrs<'_> {
     /// The containing region fixed by layout admission.
     pub(crate) const fn placement(&self) -> XattrValuePlacement {
         self.placement
@@ -1627,6 +1617,67 @@ mod tests {
     };
     use crate::disk::endian::{put_le_u16, put_le_u32};
     use crate::memory;
+
+    #[test]
+    fn xattr_layout_and_binding_borrow_values_until_encoding() -> crate::Result<()> {
+        use super::{
+            AttributeValueLocation, AttributeValueStorage, XattrStoragePlan, XattrValuePlacement,
+        };
+        use crate::{Error, InodeId};
+
+        let large_name = XattrName::new(XattrNamespace::User, b"large")?;
+        let small_name = XattrName::new(XattrNamespace::User, b"small")?;
+        let set = InodeXattrSet::from_parts(
+            XattrSet::from_entries(vec![
+                (
+                    large_name.clone(),
+                    XattrValue {
+                        bytes: memory::repeated_vec(0x7d_u8, 16_385)?,
+                    },
+                ),
+                (small_name.clone(), XattrValue::new(b"note")?),
+            ])?,
+            None,
+        );
+        let large = set
+            .public()
+            .get(&large_name)
+            .ok_or(Error::InvalidXattr)?
+            .bytes();
+        let small = set
+            .public()
+            .get(&small_name)
+            .ok_or(Error::InvalidXattr)?
+            .bytes();
+        let location = AttributeValueLocation {
+            inode: InodeId::try_from(42)?,
+            size: large.len(),
+            checksum: super::ext4_crc32c(0, large),
+        };
+
+        let plan = XattrStoragePlan::for_inode(&set, 128, 4096, AttributeValueStorage::Inodes)?;
+        let bound = plan.bind(|bytes| {
+            assert!(core::ptr::eq(bytes, large));
+            Ok(location)
+        })?;
+        assert_eq!(bound.placement(), XattrValuePlacement::InInode);
+        let local = bound
+            .entries
+            .iter()
+            .find_map(|entry| entry.value.local())
+            .ok_or(Error::InvalidXattr)?;
+        assert!(core::ptr::eq(local, small));
+
+        let encoded = bound.inline_bytes()?;
+        let parsed = parse_inline_xattrs(&encoded)?.resolve(|entry| {
+            assert_eq!(entry.inode, location.inode);
+            assert_eq!(entry.size, location.size);
+            entry.verify_checksum(location.checksum)?;
+            XattrValue::new(large)
+        })?;
+        assert_eq!(parsed.public(), set.public());
+        Ok(())
+    }
 
     /// Fixed vectors from an independent ext4 encoder include unsigned names and padded values.
     #[test]
