@@ -230,7 +230,7 @@ struct AllocationInventory {
 struct AttributeOwnership {
     /// Allocated value identity, ordered by inode bitmap traversal.
     inode: InodeId,
-    /// Exact count declared by the attribute inode header.
+    /// Exact count declared by the header, consumed during final validation.
     references: u64,
     /// Expected size shared by all of its entries.
     size: usize,
@@ -241,26 +241,28 @@ struct AttributeOwnership {
 /// # Errors
 /// Rejects dangling values, wrong size/hash relations and inconsistent shared reference counts.
 fn validate_attribute_ownership(
-    attributes: &[AttributeOwnership],
+    mut attributes: Vec<AttributeOwnership>,
     entries: &[AttributeValueReference],
 ) -> Result<()> {
-    let mut counts = memory::repeated_vec(0_u64, attributes.len())?;
+    let mut excess = false;
     for entry in entries {
         let index = attributes
             .binary_search_by_key(&entry.inode, |attribute| attribute.inode)
             .map_err(|_| Error::InvalidXattr)?;
-        let header = attributes.get(index).ok_or(Error::InvalidXattr)?;
+        let header = attributes.get_mut(index).ok_or(Error::InvalidXattr)?;
         if header.size != entry.size {
             return Err(Error::InvalidXattr);
         }
         entry.verify_checksum(header.checksum)?;
-        let count = counts.get_mut(index).ok_or(Error::InvalidXattr)?;
-        *count = count.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
-    }
-    for (header, count) in attributes.iter().zip(counts) {
-        if header.references != count {
-            return Err(Error::InvalidXattr);
+        if let Some(remaining) = header.references.checked_sub(1) {
+            header.references = remaining;
+        } else {
+            // Defer count mismatches until all entries pass validation.
+            excess = true;
         }
+    }
+    if excess || attributes.iter().any(|header| header.references != 0) {
+        return Err(Error::InvalidXattr);
     }
     Ok(())
 }
@@ -533,7 +535,9 @@ impl AllocationIndexBuild {
                     }
                     *next = next.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
                 } else {
-                    validate_attribute_ownership(&self.attributes, &self.attribute_references)?;
+                    // The final validation performs no I/O and cannot suspend.
+                    let attributes = core::mem::take(&mut self.attributes);
+                    validate_attribute_ownership(attributes, &self.attribute_references)?;
                     let index =
                         core::mem::replace(&mut inventory.clusters, ClusterReferenceIndex::new());
                     self.phase = IndexPhase::Finished;
