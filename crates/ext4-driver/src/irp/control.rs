@@ -637,6 +637,12 @@ pub(crate) enum QueryFileInformationClass {
     Id,
     /// Windows `FileStatBasicInformation`.
     StatBasic,
+    /// Basic stat fields plus requestor effective access.
+    Stat,
+    /// Stat fields including Linux metadata.
+    StatLx,
+    /// File compression format and storage consumed.
+    Compression,
     /// Directory classification inherited on child creation.
     KnownFolder,
     /// Windows `FileCaseSensitiveInformation`, for directory handles.
@@ -669,6 +675,9 @@ impl QueryFileInformationClass {
             }
             wdk_sys::_FILE_INFORMATION_CLASS::FileAttributeTagInformation => Ok(Self::AttributeTag),
             wdk_sys::_FILE_INFORMATION_CLASS::FileIdInformation => Ok(Self::Id),
+            28 => Ok(Self::Compression),
+            68 => Ok(Self::Stat),
+            70 => Ok(Self::StatLx),
             76 => Ok(Self::KnownFolder),
             wdk_sys::_FILE_INFORMATION_CLASS::FileStatBasicInformation => Ok(Self::StatBasic),
             wdk_sys::_FILE_INFORMATION_CLASS::FileCaseSensitiveInformation => {

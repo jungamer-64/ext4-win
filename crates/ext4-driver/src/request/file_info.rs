@@ -60,6 +60,7 @@ pub(crate) use data::*;
 pub(crate) use directory::*;
 pub(crate) use dispatch::*;
 pub(crate) use lifecycle::*;
+pub(crate) use query::query_stat;
 pub(crate) use set::*;
 
 #[cfg(test)]

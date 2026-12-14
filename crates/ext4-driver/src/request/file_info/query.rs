@@ -95,7 +95,7 @@ mod query_all_tests;
 /// information class cannot be packed into its Windows layout.
 pub(super) fn query_file_information(
     mut request: PendingIrpLease<'_>,
-    read: &mut impl CommittedReadPass,
+    read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
     serial: crate::state::VolumeSerialNumber,
     device_information: impl FnOnce() -> wdk_sys::FILE_FS_DEVICE_INFORMATION,
 ) -> DriverResult<IrpCompletion> {
@@ -160,7 +160,11 @@ pub(super) fn query_file_information(
                 };
                 return Ok(QueryFilePlan::CaseSensitive { length, directory });
             }
-            QueryFileInformationClass::Basic
+            QueryFileInformationClass::Stat | QueryFileInformationClass::StatLx => {
+                return Err(DriverError::InternalInvariantViolation);
+            }
+            QueryFileInformationClass::Compression
+            | QueryFileInformationClass::Basic
             | QueryFileInformationClass::Stream
             | QueryFileInformationClass::KnownFolder
             | QueryFileInformationClass::Ea
@@ -283,6 +287,11 @@ pub(super) fn query_file_information(
         });
     }
     let metadata = metadata_from_node(read, node)?;
+    if information_class == QueryFileInformationClass::Compression {
+        let bytes = compression_size(read, node, metadata, stream_sizes.file_size())?;
+        return request
+            .with_active(|active| pack_compression(active.buffered_output(length)?, bytes));
+    }
     request.with_active(|active| {
         let buffer = active.buffered_output(length)?;
         match information_class {
@@ -312,7 +321,10 @@ pub(super) fn query_file_information(
                 stream_sizes,
                 device_information(),
             ),
-            QueryFileInformationClass::Position
+            QueryFileInformationClass::Stat
+            | QueryFileInformationClass::StatLx
+            | QueryFileInformationClass::Compression
+            | QueryFileInformationClass::Position
             | QueryFileInformationClass::All
             | QueryFileInformationClass::KnownFolder
             | QueryFileInformationClass::Ea
@@ -888,22 +900,165 @@ fn pack_id_information(
     IrpCompletion::from_usize(size)
 }
 
-/// Packs the handle's stream and namespace observations with the mounted volume identity.
+/// Uncompressed files report EOF. Sparse storage excludes holes and inode metadata,
+/// while unwritten reservations still consume data blocks.
 /// # Errors
-/// Returns inconsistent link accounting or a short output buffer.
-fn pack_stat_basic_information(
+/// Reports invalid extent progress, allocation charge overflow or a failed mapping read.
+fn compression_size(
+    read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
+    node: NodeId,
+    metadata: FileMetadata,
+    eof: i64,
+) -> DriverResult<i64> {
+    if metadata.kind == FileMetadataKind::Directory {
+        return Ok(0);
+    }
+    if metadata.file_attributes & wdk_sys::FILE_ATTRIBUTE_SPARSE_FILE == 0 {
+        return Ok(eof);
+    }
+    let mut offset = FileOffset::ZERO;
+    let mut charge = 0_u64;
+    while let Some(run) = read.node_data_allocation(node, offset)? {
+        let length = run
+            .end()
+            .bytes()
+            .checked_sub(offset.bytes())
+            .filter(|n| *n > 0)
+            .ok_or(ext4_core::Error::InvalidExtentTree)?;
+        if run.physical().is_some() {
+            charge = charge
+                .checked_add(length)
+                .ok_or(DriverError::InvalidBufferSize)?;
+        }
+        offset = run.end();
+    }
+    i64::try_from(charge).map_err(|_| DriverError::InvalidBufferSize)
+}
+
+/// All format, unit, chunk, cluster and reserved fields are zero for this filesystem.
+/// # Errors
+/// No partial fixed-size compression record is published.
+fn pack_compression(output: &mut [u8], bytes: i64) -> DriverResult<IrpCompletion> {
+    let size = 16;
+    fixed_record_writer(output, size)?.write_i64(WireOffset::new(0), bytes)?;
+    IrpCompletion::from_usize(size)
+}
+
+/// Resolves identity, effective access and stat metadata in one read epoch.
+/// # Errors
+/// Propagates token, descriptor, mapping, metadata and output capacity failures.
+pub(crate) fn query_stat(
+    mut request: PendingIrpLease<'_>,
+    read: &mut impl CommittedReadPass,
+    mapping: &ext4_security::IdentityMap,
+) -> DriverResult<IrpCompletion> {
+    let (length, lx, node, deletion, sizes) = request.with_active(|active| {
+        let current = active.current_stack()?;
+        let query = current.query_file()?;
+        let opened = OpenedObject::decode(current.file_object()?)?;
+        let lx = match query.information_class() {
+            QueryFileInformationClass::Stat => false,
+            QueryFileInformationClass::StatLx => true,
+            _ => return Err(DriverError::InternalInvariantViolation),
+        };
+        Ok((
+            query.length(),
+            lx,
+            opened.node(),
+            opened.link_deletion_information(),
+            opened.file_control_block().stream_sizes()?,
+        ))
+    })?;
+    let metadata = metadata_from_node(read, node)?;
+    let descriptor =
+        crate::request::security::CreateSecurityDescriptor::for_node(read, node, mapping)?;
+    let rights = request.stat_access(descriptor.as_native())?;
+    let linux = if lx {
+        let case_sensitive = if let NodeId::Directory(directory) = node {
+            crate::metadata::DirectoryNameComparison::load(read, directory)?
+                == crate::metadata::DirectoryNameComparison::CaseSensitive
+        } else {
+            false
+        };
+        Some(LinuxStat::from_metadata(metadata, case_sensitive))
+    } else {
+        None
+    };
+    request.with_active(|active| {
+        pack_stat(
+            active.buffered_output(length)?,
+            metadata,
+            deletion,
+            sizes,
+            rights,
+            linux,
+        )
+    })
+}
+
+/// Linux identity and type bits share the same inode snapshot as the common stat fields.
+struct LinuxStat {
+    /// Presence flags and directory comparison mode.
+    flags: u32,
+    /// Original numeric ext4 owner.
+    uid: u32,
+    /// Original numeric ext4 group.
+    gid: u32,
+    /// POSIX type, permission and special bits.
+    mode: u32,
+}
+
+impl LinuxStat {
+    /// Device numbers are absent for all supported handle kinds.
+    fn from_metadata(metadata: FileMetadata, case_sensitive: bool) -> Self {
+        let kind = match metadata.kind {
+            FileMetadataKind::File => 0o100_000,
+            FileMetadataKind::Directory => 0o040_000,
+            FileMetadataKind::Symlink => 0o120_000,
+        };
+        let owner = metadata.security.owner();
+        Self {
+            flags: if case_sensitive { 0x17 } else { 7 },
+            uid: owner.uid().as_u32(),
+            gid: owner.gid().as_u32(),
+            mode: kind | u32::from(metadata.security.permissions().as_u16()),
+        }
+    }
+}
+
+/// # Errors
+/// Validates the entire record capacity before exposing any identity or access fields.
+fn pack_stat(
     output: &mut [u8],
-    serial: crate::state::VolumeSerialNumber,
+    metadata: FileMetadata,
+    deletion: LinkDeletionInformation,
+    sizes: crate::kernel::stream::StreamSizes,
+    rights: u32,
+    linux: Option<LinuxStat>,
+) -> DriverResult<IrpCompletion> {
+    let size = if linux.is_some() { 96 } else { 72 };
+    let mut writer = fixed_record_writer(output, size)?;
+    write_stat_prefix(&mut writer, metadata, deletion, sizes)?;
+    writer.write_u32(WireOffset::new(68), rights)?;
+    if let Some(lx) = linux {
+        for (offset, value) in [(72, lx.flags), (76, lx.uid), (80, lx.gid), (84, lx.mode)] {
+            writer.write_u32(WireOffset::new(offset), value)?;
+        }
+    }
+    IrpCompletion::from_usize(size)
+}
+
+/// Writes the shared prefix through NumberOfLinks without touching the class-specific tail.
+/// # Errors
+/// Returns inconsistent live-link accounting or an undersized native field.
+fn write_stat_prefix(
+    writer: &mut LittleEndianOutput<'_>,
     metadata: FileMetadata,
     deletion: LinkDeletionInformation,
     stream_sizes: crate::kernel::stream::StreamSizes,
-    device: wdk_sys::FILE_FS_DEVICE_INFORMATION,
-) -> DriverResult<IrpCompletion> {
+) -> DriverResult<()> {
     use wdk_sys::FILE_STAT_BASIC_INFORMATION as Stat;
-
     let links = WindowsLinkInformation::from_metadata(metadata, deletion)?;
-    let size = core::mem::size_of::<Stat>();
-    let mut writer = fixed_record_writer(output, size)?;
     for (offset, value) in [
         (
             core::mem::offset_of!(Stat, CreationTime),
@@ -945,6 +1100,33 @@ fn pack_stat_basic_information(
             core::mem::offset_of!(Stat, NumberOfLinks),
             links.accessible_links,
         ),
+    ] {
+        writer.write_u32(WireOffset::new(offset), value)?;
+    }
+    writer.write_u64(
+        WireOffset::new(core::mem::offset_of!(Stat, FileId)),
+        metadata.file_id.as_u64(),
+    )?;
+    Ok(())
+}
+
+/// Packs the handle's stream and namespace observations with the mounted volume identity.
+/// # Errors
+/// Returns inconsistent link accounting or a short output buffer.
+fn pack_stat_basic_information(
+    output: &mut [u8],
+    serial: crate::state::VolumeSerialNumber,
+    metadata: FileMetadata,
+    deletion: LinkDeletionInformation,
+    stream_sizes: crate::kernel::stream::StreamSizes,
+    device: wdk_sys::FILE_FS_DEVICE_INFORMATION,
+) -> DriverResult<IrpCompletion> {
+    use wdk_sys::FILE_STAT_BASIC_INFORMATION as Stat;
+
+    let size = core::mem::size_of::<Stat>();
+    let mut writer = fixed_record_writer(output, size)?;
+    write_stat_prefix(&mut writer, metadata, deletion, stream_sizes)?;
+    for (offset, value) in [
         (core::mem::offset_of!(Stat, DeviceType), device.DeviceType),
         (
             core::mem::offset_of!(Stat, DeviceCharacteristics),
@@ -953,10 +1135,6 @@ fn pack_stat_basic_information(
     ] {
         writer.write_u32(WireOffset::new(offset), value)?;
     }
-    writer.write_u64(
-        WireOffset::new(core::mem::offset_of!(Stat, FileId)),
-        metadata.file_id.as_u64(),
-    )?;
     writer.write_u64(
         WireOffset::new(core::mem::offset_of!(Stat, VolumeSerialNumber)),
         u64::from(serial.as_u32()),

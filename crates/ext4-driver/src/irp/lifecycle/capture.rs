@@ -1216,6 +1216,13 @@ pub(crate) enum PreparedRequest {
     /// File information query. A paging query is a Memory Manager size query whose
     /// synchronous requester may own the stream's section synchronization.
     QueryInformation(DataIoKind),
+    /// Effective access depends on the token at dispatch, including impersonation.
+    StatInformation {
+        /// Original paging classification for queue ordering.
+        kind: DataIoKind,
+        /// Retained independently of the actor thread.
+        subject: crate::kernel::requestor_subject::RequestorSubject,
+    },
     /// File information mutation.
     SetInformation(PreparedSetInformation),
     /// Memory Manager end-of-file extension from a synchronous paging requester, with the
@@ -1302,7 +1309,9 @@ impl PreparedRequest {
         match self {
             Self::Read(read) => read.kind() == DataIoKind::Paging,
             Self::Write(write) => write.kind() == DataIoKind::Paging,
-            Self::QueryInformation(kind) => *kind == DataIoKind::Paging,
+            Self::QueryInformation(kind) | Self::StatInformation { kind, .. } => {
+                *kind == DataIoKind::Paging
+            }
             Self::SectionEndOfFile(_) => true,
             _ => false,
         }
@@ -1469,7 +1478,28 @@ impl PreparedRequest {
                 generic_key(),
             )),
             DispatchMajor::QueryInformation => {
-                Ok((Self::QueryInformation(target.data_io_kind()), generic_key()))
+                use crate::irp::QueryFileInformationClass as Class;
+                let kind = target.data_io_kind();
+                if matches!(
+                    stack.query_file().map(|query| query.information_class()),
+                    Ok(Class::Stat | Class::StatLx)
+                ) {
+                    #[expect(
+                        unsafe_code,
+                        reason = "stat captures the effective token while the issuing IRP and its device are still active"
+                    )]
+                    let subject = unsafe {
+                        // SAFETY: The dispatch view borrows both objects through synchronous capture.
+                        crate::kernel::requestor_subject::RequestorSubject::capture(
+                            target.device(),
+                            target.irp,
+                        )
+                    }
+                    .map_err(IrpCompletion::from_error)?;
+                    Ok((Self::StatInformation { kind, subject }, generic_key()))
+                } else {
+                    Ok((Self::QueryInformation(kind), generic_key()))
+                }
             }
             DispatchMajor::SetInformation => Self::capture_set_information(target, stack),
             DispatchMajor::QueryVolumeInformation => quota::capacity_subject(target)

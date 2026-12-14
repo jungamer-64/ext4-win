@@ -926,9 +926,9 @@ fn classify_captured(owned: &OwnedIrp, target: &ReactorTarget) -> DriverResult<A
         }
         ActorRequest::Captured(PreparedRequest::Mdl(action)) => Admission::Mdl(*action),
         ActorRequest::Captured(PreparedRequest::Read(_)) => Admission::Read(ReadRequestKind::Read),
-        ActorRequest::Captured(PreparedRequest::QueryInformation(_)) => {
-            Admission::Read(ReadRequestKind::QueryInformation)
-        }
+        ActorRequest::Captured(
+            PreparedRequest::QueryInformation(_) | PreparedRequest::StatInformation { .. },
+        ) => Admission::Read(ReadRequestKind::QueryInformation),
         ActorRequest::Captured(PreparedRequest::DirectoryControl(
             PreparedDirectoryControl::QueryDirectory(_),
         )) => Admission::Directory,
@@ -1101,7 +1101,9 @@ fn classify_request(
     let data_io_kind = match owned.actor_request() {
         ActorRequest::Captured(PreparedRequest::Read(read)) => Some(read.kind()),
         ActorRequest::Captured(PreparedRequest::Write(write)) => Some(write.kind()),
-        ActorRequest::Captured(PreparedRequest::QueryInformation(kind)) => Some(*kind),
+        ActorRequest::Captured(
+            PreparedRequest::QueryInformation(kind) | PreparedRequest::StatInformation { kind, .. },
+        ) => Some(*kind),
         ActorRequest::Captured(PreparedRequest::SectionEndOfFile(_)) => Some(DataIoKind::Paging),
         _ => None,
     };

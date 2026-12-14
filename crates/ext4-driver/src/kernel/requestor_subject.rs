@@ -133,6 +133,94 @@ impl RequestorSubject {
         Err(DriverError::NotSupported)
     }
 
+    /// Evaluates the captured token as a user, independently of the rights requested at open.
+    /// # Errors
+    /// Ordinary denials remove candidates. Descriptor, token and monitor errors fail the query.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the captured native context owns a SECURITY_SUBJECT_CONTEXT prefix for the entire locked probe sequence"
+        )
+    )]
+    pub(crate) fn effective_access(
+        &self,
+        _descriptor: SecurityDescriptorRef<'_>,
+    ) -> DriverResult<u32> {
+        #[cfg(test)]
+        {
+            Err(DriverError::NotSupported)
+        }
+        #[cfg(not(test))]
+        {
+            use super::ffi;
+            use ext4_security::AccessDecision;
+            let user = wdk_sys::KPROCESSOR_MODE::try_from(wdk_sys::_MODE::UserMode)
+                .map_err(|_| DriverError::InternalInvariantViolation)?;
+            let context = self
+                .native
+                .as_ptr()
+                .cast::<wdk_sys::SECURITY_SUBJECT_CONTEXT>();
+            unsafe {
+                // SAFETY: The native subject begins with this context, retained until this request drops.
+                ffi::SeLockSubjectContext(context);
+            }
+            let result = ext4_security::evaluate_access(
+                ext4_security::MAXIMUM_ALLOWED,
+                0,
+                |wanted, previous| {
+                    let prepared = _descriptor.prepare(wanted)?;
+                    let mut granted = 0;
+                    let mut status = wdk_sys::STATUS_ACCESS_DENIED;
+                    let mut privileges = core::ptr::null_mut();
+                    let allowed = unsafe {
+                        // SAFETY: The descriptor owner, locked subject and private outputs remain live for this probe.
+                        ffi::SeAccessCheck(
+                            prepared.as_ptr(),
+                            context,
+                            1,
+                            wanted,
+                            previous,
+                            &raw mut privileges,
+                            ffi::IoGetFileObjectGenericMapping(),
+                            user,
+                            &raw mut granted,
+                            &raw mut status,
+                        )
+                    };
+                    if !privileges.is_null() {
+                        unsafe {
+                            // SAFETY: SeAccessCheck returned this set. A query never transfers privileges to a handle.
+                            ffi::SeFreePrivileges(privileges);
+                        }
+                    }
+                    if allowed != 0 && granted & wanted == wanted {
+                        Ok(AccessDecision::Granted(granted))
+                    } else if allowed == 0
+                        && matches!(
+                            status,
+                            wdk_sys::STATUS_ACCESS_DENIED | wdk_sys::STATUS_PRIVILEGE_NOT_HELD
+                        )
+                    {
+                        Ok(AccessDecision::Denied(status))
+                    } else if status < 0 {
+                        Err(DriverError::SecurityCheckFailed(status))
+                    } else {
+                        Err(DriverError::InternalInvariantViolation)
+                    }
+                },
+            );
+            unsafe {
+                // SAFETY: All candidate paths converge here while the retained subject is still owned.
+                ffi::SeUnlockSubjectContext(context);
+            }
+            Ok(match result? {
+                AccessDecision::Granted(mask) => mask,
+                AccessDecision::Denied(_) => 0,
+            })
+        }
+    }
+
     /// Requires attribute-write access to the exact replacement descriptor using the captured subject.
     /// # Errors
     /// Returns the Security Reference Monitor's denial; no namespace mutation has been staged.

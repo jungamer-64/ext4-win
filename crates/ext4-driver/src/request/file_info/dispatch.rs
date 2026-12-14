@@ -35,7 +35,7 @@ pub(crate) fn set_purge_failure_mode(active: &mut ActiveIrp<'_>) -> DriverResult
 /// Returns an error when query stack decoding or information packing fails.
 pub(crate) fn query(
     request: PendingIrpLease<'_>,
-    read: &mut impl CommittedReadPass,
+    read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
     serial: crate::state::VolumeSerialNumber,
     device_information: impl FnOnce() -> wdk_sys::FILE_FS_DEVICE_INFORMATION,
 ) -> DriverResult<IrpCompletion> {

@@ -34,6 +34,8 @@ pub(crate) enum ReadRequestKind {
 enum PreparedReadRequest {
     /// Descriptor query pins one immutable UUID mapping before metadata reads can suspend.
     Security(crate::identity::IdentitySnapshot),
+    /// Ownership and access checks share a mapping across suspended metadata reads.
+    Stat(crate::identity::IdentitySnapshot),
     /// Quota selectors and emitted SIDs share this immutable mapping across I/O.
     Quota(crate::identity::IdentitySnapshot),
     /// UID resolved once from the issuing token, when its SID has an ext4 identity.
@@ -57,6 +59,11 @@ impl PreparedReadRequest {
         if kind == ReadRequestKind::Read {
             crate::request::file_info::prepare_regular_file_data_authority(owned.request(), access)
                 .map(Self::Data)
+        } else if matches!(
+            owned.actor_request(),
+            crate::irp::ActorRequest::Captured(crate::irp::PreparedRequest::StatInformation { .. })
+        ) {
+            access.identity_snapshot().map(Self::Stat)
         } else if kind == ReadRequestKind::QuerySecurity {
             access.identity_snapshot().map(Self::Security)
         } else if kind == ReadRequestKind::QueryQuota {
@@ -175,6 +182,7 @@ impl ReadRequestOperation {
             | PreparedReadRequest::Other(_)
             | PreparedReadRequest::Quota(_)
             | PreparedReadRequest::Capacity(_)
+            | PreparedReadRequest::Stat(_)
             | PreparedReadRequest::Security(_) => Ok(None),
         }
     }
@@ -251,6 +259,9 @@ impl ReadRequestOperation {
         match request {
             PreparedReadRequest::Data(authority) => {
                 crate::request::file_info::read(owned.request(), read, authority)
+            }
+            PreparedReadRequest::Stat(mapping) => {
+                crate::request::file_info::query_stat(owned.request(), read, &mapping.get().map)
             }
             PreparedReadRequest::Other(ReadRequestKind::QueryInformation) => {
                 crate::request::file_info::query(

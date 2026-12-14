@@ -1278,6 +1278,21 @@ impl<'a> PendingIrpLease<'a> {
         }
     }
 
+    /// Computes stat rights without lending the subject to namespace mutation code.
+    /// # Errors
+    /// Rejects ordinary queries and propagates monitor failures on the retained subject.
+    pub(crate) fn stat_access(
+        &self,
+        descriptor: crate::security_descriptor::SecurityDescriptorRef<'_>,
+    ) -> DriverResult<u32> {
+        match self.owner.actor_request() {
+            ActorRequest::Captured(PreparedRequest::StatInformation { subject, .. }) => {
+                subject.effective_access(descriptor)
+            }
+            _ => Err(DriverError::InternalInvariantViolation),
+        }
+    }
+
     /// Retains original-thread authorization while resolving a namespace replacement.
     /// # Errors
     /// Returns access denied for a request without a captured namespace subject.

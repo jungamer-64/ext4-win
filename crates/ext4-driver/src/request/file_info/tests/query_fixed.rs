@@ -295,6 +295,22 @@ fn stat_basic_uses_the_shared_file_stream_and_volume_metadata() {
             DeviceType: wdk_sys::FILE_DEVICE_DISK,
             Characteristics: wdk_sys::FILE_REMOVABLE_MEDIA,
         };
+        let mut stat = [0xcc; 72];
+        let mut lx = [0xcc; 96];
+        let access = 0x0012_0089;
+        super::pack_stat(&mut stat, metadata, deletion, sizes, access, None)?;
+        super::pack_stat(
+            &mut lx,
+            metadata,
+            deletion,
+            sizes,
+            access,
+            Some(super::LinuxStat::from_metadata(metadata, false)),
+        )?;
+        assert_eq!(lx.get(..72), Some(stat.as_slice()));
+        assert_eq!(stat.get(68..), Some(access.to_le_bytes().as_slice()));
+        assert_eq!(lx.get(72..76), Some(7_u32.to_le_bytes().as_slice()));
+        assert_eq!(lx.get(88..), Some([0_u8; 8].as_slice()));
         let mut output = [0xa5; 112];
         assert_eq!(
             super::pack_stat_basic_information(
@@ -348,4 +364,19 @@ fn alternate_name_reports_exact_odd_prefix() {
         crate::irp::IrpCompletion::buffer_overflow(9)
     );
     assert_eq!(output, [5, 0, 0, 0, 65, 0, 66, 0, 67]);
+}
+
+#[test]
+fn compression_has_no_format_and_no_partial_output() {
+    let mut buffer = [0xcc; 16];
+    assert_eq!(
+        super::pack_compression(&mut buffer[..15], 427),
+        Err(DriverError::BufferTooSmall)
+    );
+    assert_eq!(buffer, [0xcc; 16]);
+    assert_eq!(
+        super::pack_compression(&mut buffer, 427),
+        crate::irp::IrpCompletion::from_usize(16)
+    );
+    assert_eq!(buffer, [0xab, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 }
