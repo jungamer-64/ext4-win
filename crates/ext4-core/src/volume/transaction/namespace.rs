@@ -1427,15 +1427,21 @@ impl MetadataMutation<'_, '_> {
                 self.stage_directory_block(physical, block.into_bytes())?;
                 return Ok(());
             }
-        }
-
-        if block_count == 1
-            && !matches!(
-                self.volume.superblock.directory_indexing(),
-                DirectoryIndexing::Disabled
-            )
-        {
-            return self.convert_linear_directory_to_htree(raw_parent, &parent_inode, tree, entry);
+            if block_count == 1
+                && !matches!(
+                    self.volume.superblock.directory_indexing(),
+                    DirectoryIndexing::Disabled
+                )
+            {
+                // A no-space result leaves the sole linear block unchanged.
+                return self.convert_linear_directory_to_htree(
+                    raw_parent,
+                    &parent_inode,
+                    tree,
+                    entry,
+                    (physical, block),
+                );
+            }
         }
 
         let logical_block = LogicalBlock::try_from(block_count)?;
@@ -1718,13 +1724,9 @@ impl MetadataMutation<'_, '_> {
         parent_inode: &Inode,
         mut tree: MutableExtentTree,
         entry: RawDirectoryEntry,
+        (root_physical, block): (BlockAddress, DirectoryBlock),
     ) -> Result<()> {
         let checksum = self.volume.directory_checksum(parent_inode);
-        let (root_physical, block) = self.read_mutation_directory_block(
-            parent_inode,
-            &tree,
-            LogicalBlock::try_from(0_u64)?,
-        )?;
         let mut children = block.entries()?;
         // The parser owns every name; the old raw block is no longer used.
         drop(block);
