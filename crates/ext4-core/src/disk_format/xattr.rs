@@ -591,24 +591,28 @@ impl EntryFingerprint {
     }
 }
 impl AttributeValueReference {
-    /// Admits complete value bytes only after inode-size, value CRC and entry relation agree.
+    /// Takes ownership of complete value bytes only after validating the inode size, value CRC
+    /// and entry relation.
     /// # Errors
     /// Rejects malformed length or either checksum mismatch.
     pub(crate) fn admit_value(
         self,
         header: &crate::disk_format::inode::AttributeInode,
-        bytes: &[u8],
+        bytes: Vec<u8>,
         seed: u32,
     ) -> Result<XattrValue> {
         if header.data().size().to_usize()? != self.size || bytes.len() != self.size {
             return Err(Error::InvalidXattr);
         }
-        let checksum = ext4_crc32c(seed, bytes);
+        let checksum = ext4_crc32c(seed, &bytes);
         if checksum != header.value_checksum() {
             return Err(Error::ChecksumMismatch);
         }
         self.verify_checksum(checksum)?;
-        XattrValue::new(bytes)
+        if bytes.len() > XattrValue::MAX_BYTES {
+            return Err(Error::InvalidXattr);
+        }
+        Ok(XattrValue { bytes })
     }
     /// Checks the entry's name/value relation after validating the complete value checksum.
     /// # Errors
@@ -1549,13 +1553,15 @@ fn validate_external_xattr_block(
     }
     if superblock.metadata_checksum() == MetadataChecksum::Crc32c {
         let expected = le_u32(bytes, disk_offset(16))?;
-        let mut checksum_bytes = memory::copied_slice(bytes)?;
-        put_le_u32(&mut checksum_bytes, disk_offset(16), 0)?;
+        let prefix = bytes.get(..16).ok_or(Error::InvalidXattr)?;
+        let suffix = bytes.get(20..).ok_or(Error::InvalidXattr)?;
         let seed = ext4_crc32c(
             superblock.checksum_seed().as_u32(),
             &block.get().to_le_bytes(),
         );
-        if ext4_crc32c(seed, &checksum_bytes) != expected {
+        let checksum = ext4_crc32c(seed, prefix);
+        let checksum = ext4_crc32c(checksum, &[0; 4]);
+        if ext4_crc32c(checksum, suffix) != expected {
             return Err(Error::ChecksumMismatch);
         }
     }

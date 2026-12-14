@@ -1563,7 +1563,7 @@ impl EpochReadView<'_, '_> {
         )?;
         let mut bytes = memory::repeated_vec(0, reference.size)?;
         self.read_inode_stream_range(&mut mapping, 0, &mut bytes)?;
-        reference.admit_value(&header, &bytes, self.superblock.checksum_seed().as_u32())
+        reference.admit_value(&header, bytes, self.superblock.checksum_seed().as_u32())
     }
     /// Reads all xattr storage locations referenced by a live inode.
     /// # Errors

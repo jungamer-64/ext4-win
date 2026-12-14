@@ -401,7 +401,7 @@ impl MetadataMutation<'_, '_> {
         }
         reference.admit_value(
             &header,
-            &bytes,
+            bytes,
             self.volume.superblock.checksum_seed().as_u32(),
         )
     }
