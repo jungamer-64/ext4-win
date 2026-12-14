@@ -39,11 +39,9 @@ fn prepare_primary_images(
     block_size: BlockSize,
 ) -> Result<Vec<JournalBlock>> {
     let block = Superblock::primary_block(block_size);
-    let mut bytes = memory::repeated_vec(
-        0,
-        usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
-    )?;
-    device.read_exact_at(block_size.offset_of(block)?, &mut bytes)?;
+    let length = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+    // Keep the original read replayable, but allocate the private image only on completion.
+    let mut bytes = device.read_copied_mount_window(block_size.offset_of(block)?, length)?;
     let offset = usize::try_from(
         1024_u64
             .checked_sub(block_size.offset_of(block)?.get())

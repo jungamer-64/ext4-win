@@ -192,6 +192,50 @@ fn close(
 }
 
 #[test]
+fn session_checkpoints_preserve_block_zero_outside_the_primary() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let home = fixture
+        .disk
+        .filesystem
+        .first_chunk_mut::<4096>()
+        .ok_or(Error::DeviceRange)?;
+    home.get_mut(..1024).ok_or(Error::DeviceRange)?.fill(0x35);
+    home.get_mut(2048..).ok_or(Error::DeviceRange)?.fill(0x79);
+    let check = |disk: &Disk, time| -> Result<()> {
+        let home = disk
+            .filesystem
+            .first_chunk::<4096>()
+            .ok_or(Error::DeviceRange)?;
+        assert!(
+            home.get(..1024)
+                .is_some_and(|boot| boot.iter().all(|byte| *byte == 0x35))
+        );
+        assert!(
+            home.get(2048..)
+                .is_some_and(|tail| tail.iter().all(|byte| *byte == 0x79))
+        );
+        assert_eq!(disk_time(disk, 0x30, 0x274)?, time);
+        assert_eq!(fixture_u32(home, 2044)?, primary_checksum(disk)?);
+        // This fixture's unescaped journal payload is the complete checkpoint image.
+        assert!(disk.journal.as_chunks::<4096>().0.contains(home));
+        Ok(())
+    };
+    let (profile, _epoch, coordinator, _mmp) = fixture
+        .disk
+        .mount_at(MountAccess::ReadWrite, 37, |_, _, _| Ok(()))?
+        .into_parts();
+    check(&fixture.disk, 37)?;
+    close(
+        &mut fixture.disk,
+        &profile,
+        &coordinator,
+        Ext4Timestamp::from_seconds(41),
+        None,
+    )?;
+    check(&fixture.disk, 41)
+}
+
+#[test]
 fn writable_mount_and_close_persist_session_clocks() -> Result<()> {
     let mut fixture = Fixture::new()?;
     seed_count(&mut fixture.disk, u16::MAX)?;
