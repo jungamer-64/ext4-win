@@ -22,18 +22,27 @@ pub struct Ext4Name {
 }
 
 impl Ext4Name {
-    /// Validates and stores an ext4 name.
+    /// Checks a plaintext ext4 path component without allocating or copying it.
     ///
     /// # Errors
-    /// Returns an error when the name is empty, too long, or contains bytes
-    /// forbidden by ext4 path components.
-    pub fn new(bytes: &[u8]) -> Result<Self> {
+    /// Returns [`Error::InvalidName`] for an empty name, more than 255 bytes,
+    /// or a name containing NUL or a slash.
+    pub fn validate_bytes(bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() || bytes.len() > 255 {
             return Err(Error::InvalidName);
         }
         if bytes.iter().any(|byte| *byte == 0 || *byte == b'/') {
             return Err(Error::InvalidName);
         }
+        Ok(())
+    }
+
+    /// Validates and stores an ext4 name.
+    ///
+    /// # Errors
+    /// Returns an error if [`Self::validate_bytes`] rejects the name or copying it fails.
+    pub fn new(bytes: &[u8]) -> Result<Self> {
+        Self::validate_bytes(bytes)?;
         Ok(Self {
             bytes: memory::copied_slice(bytes)?,
         })
@@ -171,6 +180,17 @@ impl NameSemantics {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_and_owned_components_preserve_exact_name_bytes() -> Result<()> {
+        let longest = [b'y'; 255];
+        for bytes in [b"x".as_slice(), "caf\u{e9}".as_bytes(), longest.as_slice()] {
+            Ext4Name::validate_bytes(bytes)?;
+            assert_eq!(Ext4Name::new(bytes)?.bytes(), bytes);
+        }
+        Ok(())
+    }
+
     #[test]
     fn unicode_name_keys_preserve_filesystem_semantics() -> Result<()> {
         let names = NameSemantics::from_encoding(1, 1)?;

@@ -290,7 +290,7 @@ fn records(
         let name = encoded
             .get(RECORD_PREFIX..name_end)
             .ok_or(DriverError::InvalidWindowsMetadata)?;
-        Ext4Name::new(name).map_err(|_| DriverError::InvalidWindowsMetadata)?;
+        Ext4Name::validate_bytes(name).map_err(|_| DriverError::InvalidWindowsMetadata)?;
         let alias = ShortName::parse(
             encoded
                 .get(name_end..)
@@ -843,6 +843,45 @@ mod tests {
                 prepared_sibling_alias(&mut key, parent, 7, &name, |_| Ok(None))?,
                 None
             );
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn stored_aliases_borrow_exact_short_and_long_components() {
+        let result = (|| -> DriverResult<()> {
+            let first = b"\x01\0\0\0\x02\0\0\0\x07\0\0\0\x01\0\x05xONE~1";
+            let longest = [b'y'; 255];
+            let mut bytes = DriverVec::try_copied_from_slice(first)?;
+            bytes.try_extend_from_copy_slice(b"\x03\0\0\0\x09\0\0\0\xff\0\x05")?;
+            bytes.try_extend_from_copy_slice(&longest)?;
+            bytes.try_extend_from_copy_slice(b"TWO~2")?;
+            let bytes = bytes.as_slice();
+            let mut remaining = bytes
+                .get(VERSION.len()..)
+                .ok_or(DriverError::InvalidParameter)?;
+            records(bytes, |record| {
+                assert_eq!(record.encoded.as_ptr(), remaining.as_ptr());
+                let payload = remaining
+                    .get(RECORD_PREFIX..)
+                    .ok_or(DriverError::InvalidParameter)?;
+                assert_eq!(record.name.as_ptr(), payload.as_ptr());
+                remaining = remaining
+                    .get(record.encoded.len()..)
+                    .ok_or(DriverError::InvalidParameter)?;
+                Ok(())
+            })?;
+            assert!(remaining.is_empty());
+            assert_eq!(
+                stored_alias(bytes, 2, 7, b"x")?,
+                Some(ShortName::parse(b"ONE~1")?)
+            );
+            assert_eq!(
+                stored_alias(bytes, 3, 9, &longest)?,
+                Some(ShortName::parse(b"TWO~2")?)
+            );
+            assert_eq!(stored_alias(bytes, 3, 7, &longest)?, None);
             Ok(())
         })();
         assert_eq!(result, Ok(()));
