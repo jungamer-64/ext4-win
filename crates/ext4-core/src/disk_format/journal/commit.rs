@@ -17,10 +17,14 @@ impl JournalData {
         let bytes = self
             .superblock
             .encode_clean(self.geometry.block_size, cursor)?;
-        let mut data = self.try_clone()?;
-        data.cursor = cursor;
-        data.superblock
-            .apply_clean(cursor, memory::copied_slice(&bytes)?);
+        let data = Self {
+            location: self.location.try_clone()?,
+            superblock: self
+                .superblock
+                .clean_successor(cursor, memory::copied_slice(&bytes)?),
+            cursor,
+            ..*self
+        };
         Ok((bytes, PreparedCleanJournal(data)))
     }
 

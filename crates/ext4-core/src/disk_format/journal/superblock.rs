@@ -61,22 +61,7 @@ impl JournalSuperblock {
     pub(super) fn try_clone(&self) -> Result<Self> {
         Ok(Self {
             raw: memory::copied_slice(&self.raw)?,
-            version: self.version,
-            block_size: self.block_size,
-            maxlen: self.maxlen,
-            first: self.first,
-            sequence: self.sequence,
-            start: self.start,
-            errno: self.errno,
-            compat: self.compat,
-            incompat: self.incompat,
-            ro_compat: self.ro_compat,
-            uuid: self.uuid,
-            checksum_type: self.checksum_type,
-            fast_commit_blocks: self.fast_commit_blocks,
-            head: self.head,
-            nr_users: self.nr_users,
-            first_user: self.first_user,
+            ..*self
         })
     }
 
@@ -186,12 +171,15 @@ impl JournalSuperblock {
         self.encode_with_state(block_size, sequence, start, start)
     }
 
-    /// Applies the clean superblock state after it has been written.
-    pub(super) fn apply_clean(&mut self, cursor: JournalCursor, raw: Vec<u8>) {
-        self.sequence = cursor.sequence.previous();
-        self.start = 0;
-        self.head = cursor.head;
-        self.raw = raw;
+    /// Retains the prepared clean image without copying the superseded raw block.
+    pub(super) fn clean_successor(&self, cursor: JournalCursor, raw: Vec<u8>) -> Self {
+        Self {
+            raw,
+            sequence: cursor.sequence.previous(),
+            start: 0,
+            head: cursor.head,
+            ..*self
+        }
     }
 
     /// Returns the total logical block count recorded by the superblock.
