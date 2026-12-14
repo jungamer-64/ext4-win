@@ -1337,7 +1337,20 @@ impl LoggedBinding<'_> {
         block: &mut DirectoryBlock,
         names: crate::disk_format::name::NameSemantics,
     ) -> Result<LoggedLeafResult> {
-        for existing in block.entries()? {
+        let entries = block.entries()?;
+        self.apply_entries(block, names, entries)
+    }
+
+    /// Edits the same leaf image whose complete entries the caller already owns.
+    /// # Errors
+    /// Returns comparison, leaf mutation or serialization failure.
+    fn apply_entries(
+        &self,
+        block: &mut DirectoryBlock,
+        names: crate::disk_format::name::NameSemantics,
+        entries: Vec<RawDirectoryEntry>,
+    ) -> Result<LoggedLeafResult> {
+        for existing in entries {
             if !names.equivalent(existing.name(), self.name())? {
                 continue;
             }
@@ -2002,12 +2015,10 @@ impl MetadataMutation<'_, '_> {
                     let logical = context.path.leaf()?;
                     let (physical, mut block) =
                         self.read_mutation_directory_block(&parent, &tree, logical)?;
-                    context.path.hash_range()?.validate_leaf(
-                        &block.entries()?,
-                        context.hash,
-                        names,
-                    )?;
-                    match binding.apply(&mut block, names)? {
+                    let range = context.path.hash_range()?;
+                    let entries = block.entries()?;
+                    range.validate_leaf(&entries, context.hash, names)?;
+                    match binding.apply_entries(&mut block, names, entries)? {
                         LoggedLeafResult::FoundUnchanged => return Ok(()),
                         LoggedLeafResult::FoundChanged => {
                             return self.stage_directory_block(physical, block.into_bytes());
