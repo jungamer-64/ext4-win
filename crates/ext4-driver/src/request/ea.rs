@@ -410,7 +410,8 @@ fn query_ea(
     mut request: QueryEaRequest<'_>,
     read: &mut impl CommittedReadPass,
 ) -> DriverResult<IrpCompletion> {
-    let entries = stored_eas(&read.read_xattrs(request.node)?)?;
+    let xattrs = read.read_xattrs(request.node)?;
+    let entries = stored_eas(&xattrs)?;
     let (entries, start, cursor) = match request.selection {
         WindowsEaSelection::Names(names) => (collect_named_query_entries(entries, names)?, 0, None),
         WindowsEaSelection::Enumerate { cursor, origin } => {
@@ -444,8 +445,22 @@ fn query_ea(
         .ok_or(DriverError::InternalInvariantViolation)?;
     let length = request.length;
     let required = packed_full_ea_length(output_entries)?;
-    let mut packed = DriverVec::try_repeated_copy(0_u8, required)?;
-    let written = pack_full_ea_entries(output_entries, packed.as_mut_slice())?;
+    let packed;
+    let (bytes, written) = if let Some(stored) = full_enumeration_bytes(
+        &xattrs,
+        cursor,
+        request.entry_emission,
+        emitted,
+        remaining.len(),
+        required,
+    ) {
+        (stored, required)
+    } else {
+        let mut output = DriverVec::try_repeated_copy(0_u8, required)?;
+        let written = pack_full_ea_entries(output_entries, output.as_mut_slice())?;
+        packed = output;
+        (packed.as_slice(), written)
+    };
     let completion = if matches!(request.entry_emission, EaEntryEmission::Multiple)
         && emitted < remaining.len()
     {
@@ -453,8 +468,7 @@ fn query_ea(
     } else {
         IrpCompletion::from_usize(written)?
     };
-    let source = packed
-        .as_slice()
+    let source = bytes
         .get(..written)
         .ok_or(DriverError::InternalInvariantViolation)?;
     let next_cursor = cursor.map(|cursor| cursor.advanced(emitted)).transpose()?;
@@ -468,6 +482,29 @@ fn query_ea(
         Ok::<_, DriverError>(())
     })?;
     Ok(completion)
+}
+
+/// Borrows the complete wire image only after `stored_eas` validated the same snapshot and the
+/// ordinary sizing pass selected the entire list. Other selections need their own terminator.
+fn full_enumeration_bytes(
+    xattrs: &ext4_core::XattrSet,
+    cursor: Option<EaCursor>,
+    emission: EaEntryEmission,
+    emitted: usize,
+    remaining: usize,
+    required: usize,
+) -> Option<&[u8]> {
+    if !cursor.is_some_and(|cursor| cursor == EaCursor::START)
+        || !matches!(emission, EaEntryEmission::Multiple)
+        || emitted != remaining
+        || emitted == 0
+    {
+        return None;
+    }
+    xattrs
+        .get_by_components(XattrNamespace::User, EA_XATTR_NAME)
+        .map(XattrValue::bytes)
+        .filter(|bytes| bytes.len() == required)
 }
 
 /// Applies set-EA records to the Windows-owned EA set.
@@ -1760,6 +1797,7 @@ mod contracts {
                 WindowsEaRecord::from_wire(0, b"b", payload.as_slice())?,
             ];
             let bytes = encode_owned_ea_bytes(&records)?;
+            let address = bytes.as_ptr();
             assert_eq!(bytes.len(), 65_535);
             assert_eq!(bytes.get(13..16), Some([0; 3].as_slice()));
             let fields = LittleEndianInput::new(bytes.as_slice());
@@ -1767,8 +1805,77 @@ mod contracts {
             assert_eq!(fields.read_u32(wire_offset(16)), Ok(0));
             let mut xattrs = ext4_core::XattrSet::empty();
             xattrs.insert(ea_storage_name()?, XattrValue::from_owned(bytes)?)?;
-            assert_eq!(stored_eas(&xattrs)?.as_slice(), records.as_slice());
+            let decoded = stored_eas(&xattrs)?;
+            assert_eq!(decoded.as_slice(), records.as_slice());
+            let emitted = fitting_full_ea_prefix(decoded.as_slice(), 65_535)?;
+            let stored = super::full_enumeration_bytes(
+                &xattrs,
+                Some(EaCursor::START),
+                EaEntryEmission::Multiple,
+                emitted,
+                decoded.len(),
+                65_535,
+            )
+            .ok_or(DriverError::InternalInvariantViolation)?;
+            assert_eq!(emitted, 2);
+            assert_eq!(stored.as_ptr(), address);
+            assert_eq!(stored, encode_eas(decoded.as_slice())?.as_slice());
             assert_eq!(information_size_from_xattrs(&xattrs), Ok(65_528));
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn other_ea_selections_keep_their_repacked_terminator() {
+        let result = (|| -> DriverResult<()> {
+            let mut xattrs = ext4_core::XattrSet::empty();
+            let records = [
+                WindowsEaRecord::from_wire(0, b"alpha", b"one")?,
+                WindowsEaRecord::from_wire(0, b"beta", b"two")?,
+                WindowsEaRecord::from_wire(0x80, b"gamma", b"three")?,
+            ];
+            let storage = encode_owned_ea_bytes(&records)?;
+            xattrs.insert(ea_storage_name()?, XattrValue::from_owned(storage)?)?;
+            let decoded = stored_eas(&xattrs)?;
+            let entries = decoded.as_slice();
+            for (cursor, emission, selection, capacity) in [
+                (Some(EaCursor::START), EaEntryEmission::Multiple, 0..2, 36),
+                (Some(EaCursor::at(1)), EaEntryEmission::Multiple, 1..3, 35),
+                (Some(EaCursor::START), EaEntryEmission::Single, 0..1, 17),
+                (None, EaEntryEmission::Multiple, 0..3, 55),
+            ] {
+                let selected = entries
+                    .get(selection)
+                    .ok_or(DriverError::InternalInvariantViolation)?;
+                let emitted = fitting_full_ea_prefix(selected, capacity)?;
+                assert_eq!(emitted, selected.len());
+                let remaining = match cursor {
+                    Some(cursor) => entries.len().saturating_sub(cursor.next_entry()),
+                    None => entries.len(),
+                };
+                let packed = encode_eas(selected)?;
+                assert_eq!(packed.len(), capacity);
+                assert!(
+                    super::full_enumeration_bytes(
+                        &xattrs,
+                        cursor,
+                        emission,
+                        emitted,
+                        remaining,
+                        packed.len(),
+                    )
+                    .is_none()
+                );
+                assert_eq!(
+                    (FullEaList {
+                        bytes: packed.as_slice()
+                    })
+                    .decode()?
+                    .as_slice(),
+                    selected
+                );
+            }
             Ok(())
         })();
         assert_eq!(result, Ok(()));
