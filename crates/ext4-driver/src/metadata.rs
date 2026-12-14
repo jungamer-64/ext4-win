@@ -423,6 +423,7 @@ impl WindowsSymlinkReparsePoint {
         let name = Self::xattr_name()?;
         let xattrs = mutation.staged_xattrs(node.id())?;
         let point = xattrs.get(&name).map(Self::parse).transpose()?;
+        drop(xattrs);
         if point.is_some() {
             mutation.remove_xattr(node, &name)?;
         }
