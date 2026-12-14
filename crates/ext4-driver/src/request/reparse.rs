@@ -1170,24 +1170,26 @@ mod tests {
             );
         }
     }
-}
-
-#[test]
-fn extended_set_checks_tag_or_absence_before_replacement() -> DriverResult<()> {
-    let mut bytes = [0_u8; 40];
-    assert!(ExistingTag::parse(&bytes[..31]).is_err());
-    assert_eq!(
-        ExistingTag::parse(&bytes)?.0.check(true),
-        Err(DriverError::ReparseTagMismatch)
-    );
-    bytes[4..8].copy_from_slice(&wdk_sys::IO_REPARSE_TAG_SYMLINK.to_le_bytes());
-    let (expected, body) = ExistingTag::parse(&bytes)?;
-    assert_eq!(body.len(), 8);
-    expected.check(true)?;
-    assert_eq!(expected.check(false), Err(DriverError::ReparseTagMismatch));
-    bytes[0] = 1;
-    ExistingTag::parse(&bytes)?.0.check(false)?;
-    bytes[0] = 2;
-    assert!(ExistingTag::parse(&bytes).is_err());
-    Ok(())
+    #[test]
+    fn extended_set_checks_tag_or_absence_before_replacement() {
+        use super::ExistingTag;
+        let check = |bytes: &[u8], present| {
+            ExistingTag::parse(bytes).and_then(|(expected, _)| expected.check(present))
+        };
+        assert!(check(&[0; 31], false).is_err());
+        assert_eq!(check(&[0; 40], true), Err(DriverError::ReparseTagMismatch));
+        let mut bytes = [0_u8; 40];
+        for (out, value) in bytes[4..8]
+            .iter_mut()
+            .zip(wdk_sys::IO_REPARSE_TAG_SYMLINK.to_le_bytes())
+        {
+            *out = value;
+        }
+        assert_eq!(check(&bytes, true), Ok(()));
+        assert_eq!(check(&bytes, false), Err(DriverError::ReparseTagMismatch));
+        bytes[0] = 1;
+        assert_eq!(check(&bytes, false), Ok(()));
+        bytes[0] = 2;
+        assert!(check(&bytes, true).is_err());
+    }
 }

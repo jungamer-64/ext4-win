@@ -676,6 +676,8 @@ impl WindowsCaseSensitiveDirectory {
 }
 
 /// A missing private DWORD projects to zero. Zero is never persisted.
+/// # Errors
+/// A persisted word must be nonzero and exactly four bytes.
 fn private_word(xattrs: &XattrSet, key: &XattrName) -> DriverResult<u32> {
     let Some(value) = xattrs.get(key) else {
         return Ok(0);
@@ -692,6 +694,8 @@ fn private_word(xattrs: &XattrSet, key: &XattrName) -> DriverResult<u32> {
 }
 
 /// Avoids issuing a remove for an absent marker and preserves the original change time on no-op.
+/// # Errors
+/// Fails if the current record is malformed or the xattr edit cannot be staged.
 fn set_private_word(
     mutation: &mut DriverMutationPass<'_, '_, '_>,
     node: NodeId,
@@ -716,6 +720,8 @@ pub(crate) struct KnownFolder(u32);
 
 impl KnownFolder {
     /// Rejects reserved values before staging metadata.
+    /// # Errors
+    /// Only the native classification range 0 through 7 is accepted.
     pub(crate) fn decode(value: u32) -> DriverResult<Self> {
         if value > 7 {
             return Err(DriverError::InvalidParameter);
@@ -729,6 +735,8 @@ impl KnownFolder {
     }
 
     /// Directory-local classification, copied only at creation.
+    /// # Errors
+    /// Propagates ext4 name construction failure for the private directory key.
     fn key() -> DriverResult<XattrName> {
         Ok(XattrName::new(
             XattrNamespace::User,
@@ -737,6 +745,8 @@ impl KnownFolder {
     }
 
     /// Non-directories never participate in directory inheritance.
+    /// # Errors
+    /// An unreadable or out-of-range directory classification prevents inheritance.
     pub(crate) fn load(read: &mut impl CommittedReadPass, node: NodeId) -> DriverResult<Self> {
         if !matches!(node, NodeId::Directory(_)) {
             return Ok(Self(0));
@@ -746,6 +756,8 @@ impl KnownFolder {
     }
 
     /// Stores the classification alongside the directory's other creation or metadata edits.
+    /// # Errors
+    /// Propagates xattr capacity and directory edit failures.
     pub(crate) fn store(
         self,
         mutation: &mut DriverMutationPass<'_, '_, '_>,
@@ -756,11 +768,15 @@ impl KnownFolder {
 }
 
 /// File-local sparse policy cannot be changed through the ordinary attribute mask.
+/// # Errors
+/// Returns name construction failure for the private allocation policy key.
 fn sparse_key() -> DriverResult<XattrName> {
     Ok(XattrName::new(XattrNamespace::User, b"ext4win.sparse")?)
 }
 
 /// Rejects unknown sparse encodings before they can authorize releasing file blocks.
+/// # Errors
+/// Only absence and the four-byte marker value one are valid.
 fn sparse_marker(xattrs: &XattrSet) -> DriverResult<bool> {
     match private_word(xattrs, &sparse_key()?)? {
         0 => Ok(false),
@@ -770,6 +786,8 @@ fn sparse_marker(xattrs: &XattrSet) -> DriverResult<bool> {
 }
 
 /// Publishes the marker with the corresponding allocation changes.
+/// # Errors
+/// Propagates allocation-policy xattr admission and removal failures.
 pub(crate) fn set_sparse(
     mutation: &mut DriverMutationPass<'_, '_, '_>,
     file: ext4_core::FileNodeId,

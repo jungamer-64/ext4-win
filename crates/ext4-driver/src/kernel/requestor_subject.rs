@@ -157,6 +157,10 @@ impl RequestorSubject {
             use ext4_security::AccessDecision;
             let user = wdk_sys::KPROCESSOR_MODE::try_from(wdk_sys::_MODE::UserMode)
                 .map_err(|_| DriverError::InternalInvariantViolation)?;
+            let mapping = unsafe {
+                // SAFETY: The kernel owns this immutable file mapping throughout stat evaluation.
+                ffi::IoGetFileObjectGenericMapping()
+            };
             let context = self
                 .native
                 .as_ptr()
@@ -182,7 +186,7 @@ impl RequestorSubject {
                             wanted,
                             previous,
                             &raw mut privileges,
-                            ffi::IoGetFileObjectGenericMapping(),
+                            mapping,
                             user,
                             &raw mut granted,
                             &raw mut status,

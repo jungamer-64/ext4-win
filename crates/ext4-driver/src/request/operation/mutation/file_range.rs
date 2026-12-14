@@ -146,6 +146,8 @@ pub(super) fn apply(
     Ok(IrpCompletion::EMPTY)
 }
 
+/// # Panics
+/// Fails if an invalid signed interval or unsupported extended flag is admitted.
 #[test]
 fn zero_data_rejects_negative_reversed_and_partial_coordinates() {
     assert!(zero_interval(&[0; 15]).is_err());
