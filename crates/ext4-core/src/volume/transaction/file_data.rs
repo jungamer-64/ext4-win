@@ -1339,6 +1339,8 @@ impl MutationResolvePass<'_, '_, '_> {
                 enable.salt(),
                 pass.crypto,
             )?;
+            // The tree owns its blocks. Do not retain the file image while staging metadata.
+            drop(plaintext);
             let descriptor = FsverityDescriptor::new(
                 enable.algorithm(),
                 enable.block_size(),
@@ -1347,6 +1349,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 enable.salt().try_clone()?,
             )?;
             let descriptor_image = descriptor.to_bytes(enable.signature())?;
+            drop(descriptor);
             let descriptor_bytes =
                 u32::try_from(descriptor_image.len()).map_err(|_| Error::ArithmeticOverflow)?;
             let layout = Ext4VerityMetadataLayout::new(
@@ -1356,6 +1359,8 @@ impl MutationResolvePass<'_, '_, '_> {
                 descriptor_bytes,
             )?;
             let metadata = verity_metadata_image(layout, merkle_tree.blocks(), &descriptor_image)?;
+            drop(merkle_tree);
+            drop(descriptor_image);
             if inode.protection().is_encrypted() {
                 pass.stage_encrypted_inode_stream_write(
                     &inode,
@@ -1372,6 +1377,7 @@ impl MutationResolvePass<'_, '_, '_> {
                     OrderedHoleWrite::Separate,
                 )?;
             }
+            drop(metadata);
             raw_inode.touch_metadata(pass.now)?;
             pass.mutation.stage_extent_tree(&mut raw_inode, tree)?;
             pass.mutation
