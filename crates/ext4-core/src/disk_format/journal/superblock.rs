@@ -70,7 +70,30 @@ impl JournalSuperblock {
     ///
     /// Returns an error when the image is truncated, lacks a JBD2 superblock header, has an invalid
     /// superblock checksum, or required fields are missing.
+    #[cfg(test)]
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
+        Self::parse_with_raw(bytes, memory::copied_slice)
+    }
+
+    /// Parses and verifies a complete owned JBD2 superblock block without copying its bytes.
+    /// # Errors
+    ///
+    /// Returns the same structural and checksum errors as the borrowed parser.
+    pub(super) fn parse_owned(raw: Vec<u8>) -> Result<Self> {
+        let mut parsed = Self::parse_with_raw(&raw, |_| Ok(Vec::new()))?;
+        parsed.raw = raw;
+        Ok(parsed)
+    }
+
+    /// Keeps the borrowed parser's original retention point while checking fields and CRC.
+    /// Only the owning entry point may defer retention until the validation borrow ends.
+    /// # Errors
+    ///
+    /// Propagates layout, retention, and checksum errors in decode order.
+    fn parse_with_raw(
+        bytes: &[u8],
+        retain_raw: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
         if bytes.len() < JOURNAL_SUPERBLOCK_BYTES {
             return Err(Error::TruncatedStructure);
         }
@@ -91,7 +114,7 @@ impl JournalSuperblock {
             bytes.get(0x100..0x110).ok_or(Error::TruncatedStructure)?,
         )?;
         let superblock = Self {
-            raw: memory::copied_slice(bytes)?,
+            raw: retain_raw(bytes)?,
             version,
             block_size: be_u32(bytes, disk_offset(0x0C))?,
             maxlen: be_u32(bytes, disk_offset(0x10))?,
@@ -247,4 +270,45 @@ fn journal_superblock_checksum(block: &[u8]) -> Result<u32> {
     let seed = ext4_crc32c(u32::MAX, prefix);
     let seed = ext4_crc32c(seed, &[0_u8; 4]);
     Ok(ext4_crc32c(seed, suffix))
+}
+
+#[cfg(test)]
+mod owned_image_tests {
+    use super::*;
+
+    /// # Errors
+    /// Propagates fixture range, parse, allocation or encoding failures.
+    /// # Panics
+    /// Panics when retention or clean encoding changes the validated full block.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "assertion failures belong to the test harness"
+    )]
+    fn owned_journal_superblock_retains_the_full_validated_block() -> Result<()> {
+        let v2 = include_bytes!(
+            "../../../../../tools/xtask/fixtures/journal/external-1k-v2-32.journal.img"
+        );
+        let v3 = include_bytes!(
+            "../../../../../tools/xtask/fixtures/journal/external-4k-v3-64.journal.img"
+        );
+        for (image, range, block_log) in [(&v2[..], 2048..3072, 0), (&v3[..], 4096..8192, 2)] {
+            let source = image.get(range).ok_or(Error::TruncatedStructure)?;
+            let borrowed = JournalSuperblock::parse(source)?;
+            let raw = memory::copied_slice(source)?;
+            let pointer = raw.as_ptr();
+            let owned = JournalSuperblock::parse_owned(raw)?;
+            assert_eq!(owned.raw.as_ptr(), pointer);
+            assert_eq!(owned, borrowed);
+            let block_size = BlockSize::from_superblock_log(block_log)?;
+            let sequence = JournalSequence::new(100);
+            let rewritten = owned.encode_with_state(block_size, sequence, 0, owned.first)?;
+            assert_eq!(
+                rewritten.get(JOURNAL_SUPERBLOCK_BYTES..),
+                source.get(JOURNAL_SUPERBLOCK_BYTES..)
+            );
+            assert_eq!(JournalSuperblock::parse(&rewritten)?.sequence, sequence);
+        }
+        Ok(())
+    }
 }

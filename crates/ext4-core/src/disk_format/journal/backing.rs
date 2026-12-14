@@ -52,7 +52,7 @@ impl Journal<LoadedJournal> {
             usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
         )?;
         read_journal_block(reader, &location, block_size, 0, &mut raw)?;
-        let superblock = JournalSuperblock::parse(&raw)?;
+        let superblock = JournalSuperblock::parse_owned(raw)?;
         let profile = JournalProfile::from_superblock(&superblock)?;
         let geometry = JournalGeometry::from_superblock(
             &superblock,
@@ -112,7 +112,7 @@ impl Journal<LoadedJournal> {
             usize::try_from(ext.block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
         )?;
         reader.read_exact_at(layout.superblock_offset(ext.block_size)?, &mut journal_raw)?;
-        let superblock = JournalSuperblock::parse(&journal_raw)?;
+        let superblock = JournalSuperblock::parse_owned(journal_raw)?;
         if superblock.uuid != expected_uuid.bytes()
             || superblock.nr_users != 1
             || superblock.first_user != filesystem_uuid.bytes()
