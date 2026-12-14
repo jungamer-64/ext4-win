@@ -249,8 +249,13 @@ pub(super) fn query_file_information(
             stream_sizes,
             position,
         } => {
-            let metadata = metadata_from_node(read, node)?;
-            let ea_size = crate::request::ea::information_size(read, node)?;
+            let (metadata, ea_size) = {
+                let inode = read.load_node_metadata(node)?;
+                let xattrs = read.read_xattrs(node)?;
+                let metadata = WindowsNodeMetadata::from_ext4(inode, &xattrs)?.into();
+                let ea_size = crate::request::ea::information_size_from_xattrs(&xattrs)?;
+                (metadata, ea_size)
+            };
             let name = volume_relative_name(read, node, &location)?;
             let snapshot = AllFileInformation {
                 metadata,
