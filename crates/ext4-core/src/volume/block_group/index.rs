@@ -397,15 +397,22 @@ impl AllocationIndexBuild {
                 read,
             } => {
                 if bitmaps.len() == descriptors.len() {
+                    if layouts.len() != bitmaps.len() {
+                        return Err(Error::InvalidSuperblock);
+                    }
+                    // All bitmap pairs are verified. Only their immutable layout coordinates
+                    // are needed for static ranges and the forward inode scan.
+                    drop(core::mem::take(descriptors));
                     let mut groups = Vec::new();
-                    for ((group, descriptor), (block_bitmap, inode_bitmap)) in
-                        core::mem::take(descriptors)
-                            .into_iter()
-                            .zip(core::mem::take(bitmaps))
+                    groups
+                        .try_reserve_exact(bitmaps.len())
+                        .map_err(|_| Error::OutOfMemory)?;
+                    for (layout, (block_bitmap, inode_bitmap)) in core::mem::take(layouts)
+                        .into_iter()
+                        .zip(core::mem::take(bitmaps))
                     {
                         groups.try_push(GroupAllocationSnapshot {
-                            group,
-                            descriptor,
+                            layout,
                             block_bitmap,
                             inode_bitmap,
                         })?;
@@ -492,7 +499,7 @@ impl AllocationIndexBuild {
                     while let Some(bitmap) = bitmap
                         && *bit < count
                     {
-                        let position = InodeBitmapPosition::new(snapshot.group, *bit);
+                        let position = InodeBitmapPosition::new(snapshot.layout.group, *bit);
                         if inode_bitmap_bit_state(bitmap, position)? == BitmapBitState::Used {
                             let raw = read_group_inode_record(
                                 reader,
@@ -725,24 +732,22 @@ fn append_static_ranges(
         )?)?;
     }
     let descriptor_blocks = descriptor_table_blocks(superblock)?;
-    for group in &allocation.groups {
-        if group_has_superblock(superblock, group.group) {
+    for snapshot in &allocation.groups {
+        let layout = snapshot.layout;
+        if group_has_superblock(superblock, layout.group) {
             ranges.try_push(AllocationRange::new(
-                group_start_block(superblock, group.group)?,
+                group_start_block(superblock, layout.group)?,
                 descriptor_blocks
                     .checked_add(1)
                     .ok_or(Error::ArithmeticOverflow)?,
                 BlockOwnership::Exclusive,
             )?)?;
         }
-        for block in [
-            group.descriptor.block_bitmap(),
-            group.descriptor.inode_bitmap(),
-        ] {
+        for block in [layout.block_bitmap, layout.inode_bitmap] {
             ranges.try_push(AllocationRange::new(block, 1, BlockOwnership::Exclusive)?)?;
         }
         ranges.try_push(AllocationRange::new(
-            group.descriptor.inode_table(),
+            layout.inode_table,
             inode_table_blocks(superblock)?,
             BlockOwnership::Exclusive,
         )?)?;
@@ -859,7 +864,7 @@ fn append_range_counts(
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Allocation bitmaps captured once after journal recovery for mount validation.
 struct MountedAllocationSnapshot {
-    /// Per-group descriptors and allocation bitmap images, ordered by group id.
+    /// Per-group layouts and allocation bitmap images, ordered by group id.
     groups: Vec<GroupAllocationSnapshot>,
 }
 
@@ -871,7 +876,7 @@ impl MountedAllocationSnapshot {
     fn group(&self, group: BlockGroupId) -> Result<&GroupAllocationSnapshot> {
         let index = usize::try_from(group.as_u32()).map_err(|_| Error::ArithmeticOverflow)?;
         let snapshot = self.groups.get(index).ok_or(Error::InvalidSuperblock)?;
-        if snapshot.group == group {
+        if snapshot.layout.group == group {
             Ok(snapshot)
         } else {
             Err(Error::InvalidSuperblock)
@@ -959,12 +964,10 @@ fn require_used_bitmap_range(bytes: &[u8], first: u32, end: u32) -> Result<()> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-/// One block group's validated descriptor and allocation bitmap images.
+/// One block group's verified layout and allocation bitmap images.
 struct GroupAllocationSnapshot {
-    /// Group represented by this snapshot.
-    group: BlockGroupId,
-    /// Descriptor selecting the bitmap and inode-table locations.
-    descriptor: BlockGroupDescriptor,
+    /// Group identity and metadata locations projected from its validated descriptor.
+    layout: GroupMetadataLayout,
     /// Allocation-cluster bitmap block.
     block_bitmap: Vec<u8>,
     /// Inode scan authority; static metadata ownership is always derived from the descriptor.
@@ -987,7 +990,7 @@ fn read_group_inode_record<'table>(
     take_table_window: bool,
 ) -> Result<RawInodeRecord<&'table [u8]>> {
     let count = superblock.inodes_per_group().as_u32();
-    if position.group() != group.group || position.bit() >= count {
+    if position.group() != group.layout.group || position.bit() >= count {
         return Err(Error::InvalidInode);
     }
     let MountInodeBitmap::Image(bitmap) = &group.inode_bitmap else {
@@ -997,7 +1000,7 @@ fn read_group_inode_record<'table>(
     let inode_size = u64::from(superblock.inode_size().as_u16());
     let table_offset = superblock
         .block_size()
-        .offset_of(group.descriptor.inode_table())?
+        .offset_of(group.layout.inode_table)?
         .get();
     let relative = u64::from(position.bit())
         .checked_mul(inode_size)
@@ -1672,8 +1675,7 @@ mod tests {
         )?;
         let mut groups = Vec::new();
         groups.try_push(GroupAllocationSnapshot {
-            group,
-            descriptor,
+            layout: GroupMetadataLayout::from_descriptor(group, &descriptor),
             block_bitmap: memory::repeated_vec(0xff, 1024)?,
             inode_bitmap: MountInodeBitmap::Image(memory::repeated_vec(0, 1024)?),
         })?;
@@ -1811,7 +1813,7 @@ mod tests {
         let mut reads = 0;
         let mut transfer_buffer = None;
         for bit in [0, 4095, 4096, 8191] {
-            let position = InodeBitmapPosition::new(group.group, bit);
+            let position = InodeBitmapPosition::new(group.layout.group, bit);
             let result = read_group_inode_record(
                 &mut OperationDevice::new(&mut transcript),
                 &superblock,
@@ -2186,7 +2188,7 @@ mod tests {
         let mut build = AllocationIndexBuild::new_for_plain_mount();
         let orphans = ValidatedOrphanInventory::empty();
         let mut saw_implicit = false;
-        let mut read_second_block_bitmap = false;
+        let mut verified = None;
         let index = loop {
             match build.advance(&mut transcript, &superblock, &orphans) {
                 Ok(index) => break index,
@@ -2203,7 +2205,29 @@ mod tests {
                 .ok_or(Error::ArithmeticOverflow)?;
             assert!(end <= 69 * 1024 || start >= 70 * 1024);
             assert!(end <= 582 * 1024 || start >= 1094 * 1024);
-            read_second_block_bitmap |= start == 67 * 1024;
+            if start == 67 * 1024 {
+                // Both descriptors are still owned at the last bitmap suspension.
+                let IndexPhase::Bitmaps {
+                    descriptors,
+                    bitmaps,
+                    read: BitmapRead::Block,
+                    ..
+                } = &build.phase
+                else {
+                    return Err(Error::DeviceIo);
+                };
+                let [(id0, d0), (id1, d1)] = descriptors.as_slice() else {
+                    return Err(Error::InvalidSuperblock);
+                };
+                let [(bitmap, _)] = bitmaps.as_slice() else {
+                    return Err(Error::InvalidSuperblock);
+                };
+                verified = Some((
+                    GroupMetadataLayout::from_descriptor(*id0, d0),
+                    GroupMetadataLayout::from_descriptor(*id1, d1),
+                    bitmap.as_ptr(),
+                ));
+            }
             if start == 70 * 1024 {
                 let IndexPhase::Inodes {
                     allocation,
@@ -2216,6 +2240,10 @@ mod tests {
                 let [first, second] = allocation.groups.as_slice() else {
                     return Err(Error::InvalidSuperblock);
                 };
+                let (layout0, layout1, bitmap) = verified.ok_or(Error::DeviceIo)?;
+                assert_eq!(first.layout, layout0);
+                assert_eq!(second.layout, layout1);
+                assert_eq!(first.block_bitmap.as_ptr(), bitmap);
                 assert!(matches!(first.inode_bitmap, MountInodeBitmap::Image(_)));
                 assert_eq!(second.inode_bitmap, MountInodeBitmap::ImplicitlyEmpty);
                 saw_implicit = true;
@@ -2230,7 +2258,7 @@ mod tests {
                 count,
             ))?;
         };
-        assert!(saw_implicit && read_second_block_bitmap);
+        assert!(saw_implicit);
         for block in [67, 69, 8193, 8194].into_iter().chain(582..1094) {
             assert_eq!(
                 index.count(superblock.cluster_of_block(BlockAddress::new(block))?),
@@ -2362,7 +2390,7 @@ mod tests {
         for bit in allocated {
             set_inode_bitmap_bit(
                 bitmap,
-                InodeBitmapPosition::new(group.group, bit),
+                InodeBitmapPosition::new(group.layout.group, bit),
                 BitmapBitState::Used,
             )?;
         }
@@ -2376,7 +2404,7 @@ mod tests {
                 &mut OperationDevice::new(&mut transcript),
                 &superblock,
                 group,
-                InodeBitmapPosition::new(group.group, 105),
+                InodeBitmapPosition::new(group.layout.group, 105),
                 &mut table,
                 false,
             ),
@@ -2402,7 +2430,7 @@ mod tests {
                 &mut OperationDevice::new(&mut transcript),
                 &superblock,
                 group,
-                InodeBitmapPosition::new(group.group, bit),
+                InodeBitmapPosition::new(group.layout.group, bit),
                 &mut table,
                 false,
             )?;
@@ -2417,7 +2445,7 @@ mod tests {
                 &mut OperationDevice::new(&mut transcript),
                 &superblock,
                 group,
-                InodeBitmapPosition::new(group.group, 128),
+                InodeBitmapPosition::new(group.layout.group, 128),
                 &mut table,
                 false,
             ),
