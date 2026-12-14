@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::request::file_info::DirectReadScratch;
-use crate::request::retrieval::VolumeBitmapScratch;
+use crate::request::retrieval::AllocationQueryScratch;
 
 /// Read-only request retaining handle authority through current committed read admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -163,8 +163,8 @@ struct ReadRequestOperation {
     crypto: CngOperation,
     /// Lazily allocated direct-read window retained across lower completions.
     direct_scratch: DirectReadScratch,
-    /// Lazily allocated bitmap output retained only by this read operation.
-    bitmap_scratch: VolumeBitmapScratch,
+    /// One lazy output buffer for this operation's bitmap, retrieval, or range query.
+    allocation_scratch: AllocationQueryScratch,
     /// Explicit operation phase.
     state: ReadOperationState,
 }
@@ -238,7 +238,7 @@ impl ReadRequestOperation {
                     request,
                     crypto,
                     direct_scratch: DirectReadScratch::new(),
-                    bitmap_scratch: VolumeBitmapScratch::new(),
+                    allocation_scratch: AllocationQueryScratch::new(),
                     state,
                 }
             },
@@ -271,7 +271,7 @@ impl ReadRequestOperation {
         access: &MountedVolumeAccess<'_>,
         read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
         direct_scratch: &mut DirectReadScratch,
-        bitmap_scratch: &mut VolumeBitmapScratch,
+        allocation_scratch: &mut AllocationQueryScratch,
     ) -> DriverResult<IrpCompletion> {
         match request {
             PreparedReadRequest::Data(authority) => {
@@ -318,7 +318,12 @@ impl ReadRequestOperation {
             PreparedReadRequest::Other(ReadRequestKind::FileAllocation) => {
                 let mut request = owned.request();
                 crate::request::file_system_control::authorize_path_handle(&mut request, access)?;
-                crate::request::retrieval::query(request, read, access.volume_geometry())
+                crate::request::retrieval::query(
+                    request,
+                    read,
+                    access.volume_geometry(),
+                    allocation_scratch,
+                )
             }
             PreparedReadRequest::Other(ReadRequestKind::GetVolumeBitmap) => {
                 let mut request = owned.request();
@@ -334,7 +339,7 @@ impl ReadRequestOperation {
                     request,
                     read,
                     access.volume_geometry(),
-                    bitmap_scratch,
+                    allocation_scratch,
                 )
             }
             PreparedReadRequest::Other(ReadRequestKind::QueryFileRegions) => {
@@ -578,7 +583,7 @@ impl MountedVolumeOperation for ReadRequestOperation {
             }
             let request = &self.request;
             let direct_scratch = &mut self.direct_scratch;
-            let bitmap_scratch = &mut self.bitmap_scratch;
+            let allocation_scratch = &mut self.allocation_scratch;
             let transition = access.with_metadata_cache(|cache, access| {
                 read.run(
                     core_event,
@@ -593,7 +598,7 @@ impl MountedVolumeOperation for ReadRequestOperation {
                         access,
                         pass,
                         direct_scratch,
-                        bitmap_scratch,
+                        allocation_scratch,
                     ) {
                         Err(DriverError::Core(Error::OperationSuspended)) => {
                             Err(Error::OperationSuspended)

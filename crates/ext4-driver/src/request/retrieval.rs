@@ -290,12 +290,13 @@ fn append_wire_record(
 /// Encodes only completed runs fitting the output page, with the original overflow lookahead.
 /// # Errors
 /// Returns short-buffer, end-of-file, allocation, signed-wire, extent, or observation failures.
-fn retrieval_pointers(
+fn retrieval_pointers_into(
+    scratch: &mut AllocationQueryScratch,
     start: VirtualCluster,
     geometry: ClusterGeometry,
     capacity: usize,
     observe: impl FnMut(FileOffset) -> DriverResult<Option<AllocationSegment>>,
-) -> DriverResult<(DriverVec<u8>, IrpCompletion)> {
+) -> DriverResult<IrpCompletion> {
     let maximum = capacity
         .checked_sub(HEADER_BYTES)
         .ok_or(DriverError::BufferTooSmall)?
@@ -303,7 +304,7 @@ fn retrieval_pointers(
     if maximum == 0 {
         return Err(DriverError::BufferTooSmall);
     }
-    let mut bytes = DriverVec::new();
+    let bytes = scratch.begin_records()?;
     let mut count = 0_usize;
     let mut last_end = start;
     let end = walk_runs(start, geometry, observe, |run| {
@@ -311,7 +312,7 @@ fn retrieval_pointers(
             bytes.try_extend_from_copy_slice(&[0; HEADER_BYTES])?;
         }
         append_wire_record(
-            &mut bytes,
+            bytes,
             capacity,
             [
                 run.end.0.to_le_bytes(),
@@ -339,7 +340,7 @@ fn retrieval_pointers(
         EnumerationEnd::Complete => IrpCompletion::from_usize(length)?,
         EnumerationEnd::More => IrpCompletion::buffer_overflow(length)?,
     };
-    Ok((bytes, completion))
+    Ok(completion)
 }
 
 /// Handles a file/directory allocation query using the operation's immutable epoch and transcript.
@@ -349,6 +350,7 @@ pub(crate) fn query(
     mut request: PendingIrpLease<'_>,
     read: &mut EpochReadPass<'_, '_, '_>,
     geometry: VolumeGeometry,
+    scratch: &mut AllocationQueryScratch,
 ) -> DriverResult<IrpCompletion> {
     let node: NodeId = request.with_active(|active| {
         match OpenedFileObject::decode(active.current_stack()?.file_object()?)? {
@@ -368,10 +370,14 @@ pub(crate) fn query(
                 physical: run.physical(),
             }))
     };
-    let (bytes, completion) = match start {
-        AllocationStart::Pointers(vcn) => {
-            retrieval_pointers(VirtualCluster(vcn), clusters, target.capacity(), observe)?
-        }
+    let completion = match start {
+        AllocationStart::Pointers(vcn) => retrieval_pointers_into(
+            scratch,
+            VirtualCluster(vcn),
+            clusters,
+            target.capacity(),
+            observe,
+        )?,
         AllocationStart::Count(vcn) => {
             let count = count_runs(VirtualCluster(vcn), clusters, observe)?;
             target.copy_from_owned(&count.to_le_bytes())?;
@@ -390,7 +396,8 @@ pub(crate) fn query(
                         physical: run.physical(),
                     }))
             };
-            allocated_ranges(
+            allocated_ranges_into(
+                scratch,
                 start,
                 end.bytes().min(eof),
                 u64::from(geometry.block_size().bytes()),
@@ -400,8 +407,8 @@ pub(crate) fn query(
         }
         AllocationStart::VolumeCluster(_) => return Err(DriverError::InvalidDeviceRequest),
     };
-    if !bytes.is_empty() {
-        target.copy_from_owned(bytes.as_slice())?;
+    if !scratch.bytes.is_empty() {
+        target.copy_from_owned(scratch.bytes.as_slice())?;
     }
     Ok(completion)
 }
@@ -410,14 +417,15 @@ pub(crate) fn query(
 /// record, but its bytes below EOF must remain visible to a sparse-aware copier.
 /// # Errors
 /// Rejects non-progressing maps and preserves a complete record prefix on output exhaustion.
-fn allocated_ranges(
+fn allocated_ranges_into(
+    scratch: &mut AllocationQueryScratch,
     start: FileOffset,
     end: u64,
     block: u64,
     capacity: usize,
     mut observe: impl FnMut(FileOffset) -> DriverResult<Option<AllocationSegment>>,
-) -> DriverResult<(DriverVec<u8>, IrpCompletion)> {
-    let mut bytes = DriverVec::new();
+) -> DriverResult<IrpCompletion> {
+    let bytes = scratch.begin_records()?;
     let mut cursor = start.bytes();
     let mut first = None;
     while cursor < end {
@@ -437,8 +445,7 @@ fn allocated_ranges(
         }
         if allocated && first.is_none() {
             if bytes.len() / EXTENT_BYTES >= capacity / EXTENT_BYTES {
-                let completion = IrpCompletion::buffer_overflow(bytes.len())?;
-                return Ok((bytes, completion));
+                return IrpCompletion::buffer_overflow(bytes.len());
             }
             first = Some(cursor);
         }
@@ -450,15 +457,14 @@ fn allocated_ranges(
                 .checked_sub(offset)
                 .ok_or(DriverError::InvalidParameter)?;
             append_wire_record(
-                &mut bytes,
+                bytes,
                 capacity,
                 [offset.to_le_bytes(), length.to_le_bytes()],
             )?;
         }
         cursor = next;
     }
-    let completion = IrpCompletion::from_usize(bytes.len())?;
-    Ok((bytes, completion))
+    IrpCompletion::from_usize(bytes.len())
 }
 
 /// Resolves buffered input before borrowing the same system buffer for output.
@@ -598,27 +604,35 @@ impl BitmapLayout {
     }
 }
 
-/// Driver-owned output staging for one bitmap request, retained across lower completions.
-pub(crate) struct VolumeBitmapScratch {
+/// Driver-owned output staging for one allocation query, retained across lower completions.
+pub(crate) struct AllocationQueryScratch {
     /// Only this operation owns the bytes; the requestor mapping is not scratch.
     bytes: DriverVec<u8>,
 }
 
-impl core::fmt::Debug for VolumeBitmapScratch {
+impl core::fmt::Debug for AllocationQueryScratch {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
-            .debug_struct("VolumeBitmapScratch")
+            .debug_struct("AllocationQueryScratch")
             .field("len", &self.bytes.len())
             .finish_non_exhaustive()
     }
 }
 
-impl VolumeBitmapScratch {
-    /// Starts without a bitmap allocation.
+impl AllocationQueryScratch {
+    /// Starts without an output allocation.
     pub(crate) const fn new() -> Self {
         Self {
             bytes: DriverVec::new(),
         }
+    }
+
+    /// Discards prior wire records, keeping only capacity. The next pass appends every byte.
+    /// # Errors
+    /// Propagates the vector resize result; shrinking to zero never allocates.
+    fn begin_records(&mut self) -> DriverResult<&mut DriverVec<u8>> {
+        self.bytes.try_resize_copy(0, 0)?;
+        Ok(&mut self.bytes)
     }
 
     /// Clears exactly the initialized prefix for the next replay of the bitmap read.
@@ -639,7 +653,7 @@ pub(crate) fn volume_bitmap(
     request: PendingIrpLease<'_>,
     read: &mut EpochReadPass<'_, '_, '_>,
     geometry: VolumeGeometry,
-    scratch: &mut VolumeBitmapScratch,
+    scratch: &mut AllocationQueryScratch,
 ) -> DriverResult<IrpCompletion> {
     let (start, target) = request.allocation_parts()?;
     let crate::irp::AllocationStart::VolumeCluster(start) = start else {
@@ -679,13 +693,38 @@ pub(crate) fn volume_bitmap(
 mod tests {
     use super::*;
 
+    /// Runs a single retrieval pass and transfers its completed bytes to the fixture.
+    fn retrieval_pointers(
+        start: VirtualCluster,
+        geometry: ClusterGeometry,
+        capacity: usize,
+        observe: impl FnMut(FileOffset) -> DriverResult<Option<AllocationSegment>>,
+    ) -> DriverResult<(DriverVec<u8>, IrpCompletion)> {
+        let mut scratch = AllocationQueryScratch::new();
+        let done = retrieval_pointers_into(&mut scratch, start, geometry, capacity, observe)?;
+        Ok((scratch.bytes, done))
+    }
+
+    /// Runs a single range pass and transfers its completed bytes to the fixture.
+    fn allocated_ranges(
+        start: FileOffset,
+        end: u64,
+        block: u64,
+        capacity: usize,
+        observe: impl FnMut(FileOffset) -> DriverResult<Option<AllocationSegment>>,
+    ) -> DriverResult<(DriverVec<u8>, IrpCompletion)> {
+        let mut scratch = AllocationQueryScratch::new();
+        let done = allocated_ranges_into(&mut scratch, start, end, block, capacity, observe)?;
+        Ok((scratch.bytes, done))
+    }
+
     #[test]
     fn bitmap_scratch_reuses_and_clears_the_exact_replayed_prefix() -> DriverResult<()> {
         let start = ext4_core::ClusterAddress::new(13);
         let total = ext4_core::ClusterCount::new(103)?;
         let complete = BitmapLayout::new(start, total, 256)?;
         let partial = BitmapLayout::new(start, total, 18)?;
-        let mut scratch = VolumeBitmapScratch::new();
+        let mut scratch = AllocationQueryScratch::new();
         assert!(scratch.bytes.is_empty());
 
         let bytes = scratch.prepare_pass(&complete)?;
@@ -790,6 +829,69 @@ mod tests {
                 })
                 .transpose()?,
         }))
+    }
+
+    #[test]
+    fn allocation_query_replays_private_wire_prefixes_after_suspension() -> DriverResult<()> {
+        let geometry = ClusterGeometry {
+            origin: 0,
+            bytes: 4096,
+            count: 100,
+        };
+        let intervals = [
+            (0, 4096, Some(8192)),
+            (4096, 8192, None),
+            (8192, 12288, Some(40960)),
+        ];
+        let resume = |offset| observe(offset, &intervals);
+        let pause = |offset: FileOffset| {
+            if offset.bytes() == 8192 {
+                return Err(DriverError::Core(ext4_core::Error::OperationSuspended));
+            }
+            resume(offset)
+        };
+
+        // Two lower reads at the same observation must not append the prefix twice.
+        let mut pointers = AllocationQueryScratch::new();
+        let mut previous = None;
+        for _ in 0..2 {
+            assert_eq!(
+                retrieval_pointers_into(&mut pointers, VirtualCluster(0), geometry, 64, pause),
+                Err(DriverError::Core(ext4_core::Error::OperationSuspended))
+            );
+            let bytes = pointers.bytes.as_mut_slice();
+            assert_eq!(bytes, [0_i64, 0, 1, 2].map(i64::to_le_bytes).concat());
+            if let Some(address) = previous.replace(bytes.as_ptr()) {
+                assert_eq!(bytes.as_ptr(), address);
+            }
+            bytes.fill(0xA5);
+        }
+        let done = retrieval_pointers_into(&mut pointers, VirtualCluster(0), geometry, 64, resume)?;
+        assert_eq!(done, IrpCompletion::from_usize(64)?);
+        assert_eq!(
+            pointers.bytes.as_slice(),
+            [3_i64, 0, 1, 2, 2, -1, 3, 10]
+                .map(i64::to_le_bytes)
+                .concat()
+        );
+
+        // The next logical allocation triggers overflow, not a duplicate of the first range.
+        let mut ranges = AllocationQueryScratch::new();
+        assert_eq!(
+            allocated_ranges_into(&mut ranges, FileOffset::ZERO, 12288, 4096, 16, pause),
+            Err(DriverError::Core(ext4_core::Error::OperationSuspended))
+        );
+        let address = ranges.bytes.as_slice().as_ptr();
+        assert_eq!(ranges.bytes.len(), 16);
+        ranges.bytes.as_mut_slice().fill(0xA5);
+        let done = allocated_ranges_into(&mut ranges, FileOffset::ZERO, 12288, 4096, 16, resume)?;
+        assert_eq!(done, IrpCompletion::buffer_overflow(16)?);
+        assert_eq!(ranges.bytes.as_slice().as_ptr(), address);
+        assert_eq!(
+            ranges.bytes.as_slice(),
+            [0_u64, 4096].map(u64::to_le_bytes).concat()
+        );
+        Ok(())
     }
 
     #[test]
