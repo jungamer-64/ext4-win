@@ -205,7 +205,13 @@ impl XattrSet {
         for (name, value) in entries {
             converted.try_push(XattrEntry { name, value })?;
         }
-        let mut entries = converted;
+        Self::from_owned_entries(converted)
+    }
+
+    /// Sorts prepared rows and admits only unique names without copying the row allocation.
+    /// # Errors
+    /// Returns an error for duplicate names or checked sort arithmetic failure.
+    fn from_owned_entries(mut entries: Vec<XattrEntry>) -> Result<Self> {
         memory::heap_sort_by(&mut entries, |left, right| left.name.cmp(&right.name))?;
         if entries
             .iter()
@@ -274,21 +280,6 @@ impl XattrSet {
     /// Returns entries in stable xattr name order.
     pub fn entries(&self) -> impl ExactSizeIterator<Item = (&XattrName, &XattrValue)> {
         self.entries.iter().map(|entry| (&entry.name, &entry.value))
-    }
-
-    /// Consumes the set into owned entries.
-    /// # Errors
-    ///
-    /// Returns an error when reserving the output entry vector fails.
-    pub(crate) fn into_entries(self) -> Result<Vec<(XattrName, XattrValue)>> {
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(self.entries.len())
-            .map_err(|_| Error::OutOfMemory)?;
-        for entry in self.entries {
-            entries.try_push((entry.name, entry.value))?;
-        }
-        Ok(entries)
     }
 }
 
@@ -505,15 +496,19 @@ pub(crate) fn set_external_xattr_refcount(
 ///
 /// Returns an error when public xattr names collide or both sets contain a private fscrypt context.
 pub(crate) fn merge_xattr_sets(left: InodeXattrSet, right: InodeXattrSet) -> Result<InodeXattrSet> {
-    let mut entries = left.public.into_entries()?;
-    let right_entries = right.public.into_entries()?;
-    entries
-        .try_reserve_exact(right_entries.len())
-        .map_err(|_| Error::OutOfMemory)?;
-    for entry in right_entries {
-        entries.try_push(entry)?;
+    let mut entries = left.public.entries;
+    let right_entries = right.public.entries;
+    if entries.is_empty() {
+        entries = right_entries;
+    } else {
+        entries
+            .try_reserve_exact(right_entries.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        for entry in right_entries {
+            entries.try_push(entry)?;
+        }
     }
-    let public = XattrSet::from_entries(entries)?;
+    let public = XattrSet::from_owned_entries(entries)?;
     let encryption_context = match (left.encryption_context, right.encryption_context) {
         (None, None) => None,
         (Some(value), None) | (None, Some(value)) => Some(value),
@@ -717,7 +712,7 @@ impl ParsedXattrs<'_> {
                 }
             };
             match entry.slot {
-                ParsedDiskXattrSlot::Public(name) => public.try_push((name, value))?,
+                ParsedDiskXattrSlot::Public(name) => public.try_push(XattrEntry { name, value })?,
                 ParsedDiskXattrSlot::EncryptionContext => {
                     if encryption_context.replace(value).is_some() {
                         return Err(Error::InvalidXattr);
@@ -731,7 +726,7 @@ impl ParsedXattrs<'_> {
             }
         }
         let mut set =
-            InodeXattrSet::from_parts(XattrSet::from_entries(public)?, encryption_context);
+            InodeXattrSet::from_parts(XattrSet::from_owned_entries(public)?, encryption_context);
         set.inline_data = inline_data;
         Ok(set)
     }
@@ -1617,6 +1612,54 @@ mod tests {
     };
     use crate::disk::endian::{put_le_u16, put_le_u32};
     use crate::memory;
+
+    #[test]
+    fn merge_reuses_rows_preserving_order_and_private_slots() -> crate::Result<()> {
+        let mut left = InodeXattrSet::from_parts(
+            XattrSet::from_entries(vec![(
+                XattrName::new(XattrNamespace::User, b"z")?,
+                XattrValue::new(b"last")?,
+            )])?,
+            Some(XattrValue::new(&[0xA5; 40])?),
+        );
+        let mut right = InodeXattrSet::from_parts(
+            XattrSet::from_entries(vec![(
+                XattrName::new(XattrNamespace::User, b"a")?,
+                XattrValue::new(b"first")?,
+            )])?,
+            None,
+        );
+        right.set_inline_data(XattrValue::new(b"tail")?);
+        left.public
+            .entries
+            .try_reserve_exact(1)
+            .map_err(|_| crate::Error::OutOfMemory)?;
+        let rows = left.public.entries.as_ptr();
+
+        let merged = merge_xattr_sets(left, right)?;
+        assert_eq!(merged.public.entries.as_ptr(), rows);
+        let merged = merge_xattr_sets(InodeXattrSet::empty(), merged)?;
+        assert_eq!(merged.public.entries.as_ptr(), rows);
+        assert!(
+            merged
+                .public()
+                .entries()
+                .map(|(name, value)| (name.local(), value.bytes()))
+                .eq([
+                    (b"a".as_slice(), b"first".as_slice()),
+                    (b"z".as_slice(), b"last".as_slice()),
+                ])
+        );
+        assert_eq!(
+            merged.encryption_context().map(XattrValue::bytes),
+            Some([0xA5; 40].as_slice())
+        );
+        assert_eq!(
+            merged.inline_data.as_ref().map(XattrValue::bytes),
+            Some(b"tail".as_slice())
+        );
+        Ok(())
+    }
 
     #[test]
     fn xattr_layout_and_binding_borrow_values_until_encoding() -> crate::Result<()> {
