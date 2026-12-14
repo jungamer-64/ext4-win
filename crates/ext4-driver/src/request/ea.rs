@@ -530,7 +530,7 @@ fn set_ea(
         stored_eas_for_set(&xattrs, &reparse_key)?
     };
     let successor = update_eas(current, request.entries)?;
-    store_eas(mutation, request.node, successor.as_slice())?;
+    store_eas_with(mutation, request.node, || encode_ea_successor(successor))?;
     Ok(IrpCompletion::EMPTY)
 }
 
@@ -745,7 +745,7 @@ fn ea_storage_length(entries: &[WindowsEaRecord]) -> DriverResult<usize> {
     Ok(size)
 }
 
-/// Replaces or removes the single storage authority within the caller's ext4 transaction.
+/// Borrows a create-time set that must remain available across retries.
 /// # Errors
 /// Returns encoding, allocation or ext4 mutation failures before transaction publication.
 fn store_eas(
@@ -753,13 +753,44 @@ fn store_eas(
     node: ext4_core::NodeId,
     entries: &[WindowsEaRecord],
 ) -> DriverResult<()> {
+    store_eas_with(transaction, node, || ea_storage_value(entries))
+}
+
+/// SET owns its decoded names, values and record capacity, even on final deletion.
+/// Release them before staging the independent xattr value or removing the key.
+/// # Errors
+/// Returns encoding, allocation or xattr value validation failures.
+fn encode_ea_successor(successor: DriverVec<WindowsEaRecord>) -> DriverResult<Option<XattrValue>> {
+    let value = ea_storage_value(successor.as_slice());
+    drop(successor);
+    value
+}
+
+/// Produces independent canonical storage, or no value when removing the last EA.
+/// # Errors
+/// Returns encoding, allocation or xattr value validation failures.
+fn ea_storage_value(entries: &[WindowsEaRecord]) -> DriverResult<Option<XattrValue>> {
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let bytes = encode_owned_ea_bytes(entries)?;
+    Ok(Some(XattrValue::from_owned(bytes)?))
+}
+
+/// Selects the mutation target before encoding, then stages only the owned result.
+/// # Errors
+/// Returns encoding, allocation or ext4 mutation failures before transaction publication.
+fn store_eas_with(
+    transaction: &mut DriverMutationPass<'_, '_, '_>,
+    node: ext4_core::NodeId,
+    prepare: impl FnOnce() -> DriverResult<Option<XattrValue>>,
+) -> DriverResult<()> {
     let name = ea_storage_name()?;
     let node = transaction.node(node)?;
-    if entries.is_empty() {
-        transaction.remove_xattr(node, &name)?;
+    if let Some(value) = prepare()? {
+        transaction.set_xattr(node, name, value)?;
     } else {
-        let bytes = encode_owned_ea_bytes(entries)?;
-        transaction.set_xattr(node, name, XattrValue::from_owned(bytes)?)?;
+        transaction.remove_xattr(node, &name)?;
     }
     Ok(())
 }
@@ -1703,6 +1734,31 @@ mod contracts {
             assert_eq!(record.value.as_bytes(), b"two");
             assert!(record.required);
             assert!(update_eas(current, [deletion])?.is_empty());
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn set_ea_stages_independent_values_until_the_last_name_is_removed() {
+        let result = (|| -> DriverResult<()> {
+            let mut xattrs = ext4_core::XattrSet::empty();
+            let reparse = WindowsSymlinkReparsePoint::xattr_name()?;
+            for (flags, spelling, payload) in [(0, b"alpha", b"one"), (0x80, b"AlPhA", b"two")] {
+                let current = stored_eas_for_set(&xattrs, &reparse)?;
+                let change = WindowsEaRecord::from_wire(flags, spelling, payload)?;
+                let successor = update_eas(current, [change])?;
+                let value = encode_ea_successor(successor)?
+                    .ok_or(DriverError::InternalInvariantViolation)?;
+                let expected = [WindowsEaRecord::from_wire(flags, b"ALPHA", payload)?];
+                assert_eq!(value.bytes(), encode_eas(&expected)?.as_slice());
+                xattrs.insert(ea_storage_name()?, value)?;
+                assert_eq!(stored_eas(&xattrs)?.as_slice(), expected.as_slice());
+            }
+            let current = stored_eas_for_set(&xattrs, &reparse)?;
+            let deletion = WindowsEaRecord::from_wire(0, b"Alpha", b"")?;
+            let successor = update_eas(current, [deletion])?;
+            assert_eq!(encode_ea_successor(successor)?, None);
             Ok(())
         })();
         assert_eq!(result, Ok(()));
