@@ -320,6 +320,88 @@ fn track_legacy_chain_head(disk: &mut Disk, node: NodeId) -> Result<()> {
 }
 
 #[test]
+fn orphan_recovery_releases_a_reserved_tail_in_two_batches() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let width = u64::from(fixture.epoch.geometry().block_size().bytes());
+    assert_eq!(width, 4096);
+    assert_eq!(fixture.epoch.geometry().cluster_size().bytes(), 4096);
+    let reserved = 2048 * width;
+    let retained = 1023 * width;
+    let file = fixture.mutate(|pass| {
+        let directory = pass.directory(DirectoryNodeId::ROOT)?;
+        let file = pass.create_file(
+            directory,
+            &Ext4Name::new(b"wide-orphan-tail")?,
+            NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+        )?;
+        pass.reserve_file_allocation(file, FileAllocationSize::from_bytes(reserved))?;
+        pass.write_file_range(file, FileOffset::ZERO, b"t")?;
+        pass.extend_file(file, FileSize::from_bytes(retained))?;
+        Ok(file.id())
+    })?;
+    let node = NodeId::File(file);
+    let first_released = FileOffset::from_bytes(retained);
+    let run = fixture
+        .read(|pass| pass.node_data_allocation(node, first_released))?
+        .ok_or(Error::InvalidExtentTree)?;
+    assert!(run.physical().is_some());
+    assert_eq!(run.end().bytes(), reserved);
+    let inode = fixture_inode_offset(&fixture.disk, node)?;
+    let depth = inode.checked_add(46).ok_or(Error::DeviceRange)?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, depth)? & 0xffff, 0);
+    let free = fixture.epoch.geometry().free_cluster_count().as_u64();
+    track_legacy_chain_head(&mut fixture.disk, node)?;
+
+    let mut checkpointed = Vec::new();
+    let blocks_field = inode.checked_add(28).ok_or(Error::DeviceRange)?;
+    fixture
+        .disk
+        .mount_observing(MountAccess::ReadWrite, |disk, boundary, _| {
+            if matches!(
+                boundary,
+                MountBoundary::Lower(StorageRequest::Flush {
+                    target: StorageTarget::Filesystem,
+                })
+            ) && fixture_u32(&disk.filesystem, 1256)? == node.inode().as_u32()
+            {
+                let sectors = u64::from(fixture_u32(&disk.filesystem, blocks_field)?);
+                let allocated = sectors.checked_mul(512).ok_or(Error::ArithmeticOverflow)?;
+                if allocated != reserved && checkpointed.last() != Some(&allocated) {
+                    checkpointed.push(allocated);
+                }
+            }
+            Ok(())
+        })?;
+    assert_eq!(checkpointed, [1024 * width, retained]);
+
+    fixture.remount()?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, 1256)?, 0);
+    assert_eq!(
+        fixture.epoch.geometry().free_cluster_count().as_u64(),
+        free + 1025
+    );
+    let metadata = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(metadata.size().bytes(), retained);
+    assert_eq!(metadata.allocation_size().bytes(), retained);
+    let mut actual = [0];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+        ReadBytes::from_usize(1)
+    );
+    assert_eq!(&actual, b"t");
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.write_file_range(file, first_released, b"n")
+    })?;
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, first_released, &mut actual))?,
+        ReadBytes::from_usize(1)
+    );
+    assert_eq!(&actual, b"n");
+    Ok(())
+}
+
+#[test]
 fn orphan_recovery_preserves_linked_extent_when_no_tail_needs_truncation() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.b;

@@ -103,8 +103,15 @@ pub(in crate::volume) fn prepare_orphan_batch(
         mutation.inode_updates.insert(inode.finish()?)?;
         OrphanProgress::Complete
     } else {
-        let allocation = target.allocation.releasing(superblock, &released)?;
-        let remaining = allocation.size(superblock)?;
+        let (progress, remaining) = if let Some((suffix, remaining)) =
+            target.allocation.releasing_suffix(superblock, &released)?
+        {
+            (OrphanProgress::RemainingSuffix(suffix), remaining)
+        } else {
+            let allocation = target.allocation.releasing(superblock, &released)?;
+            let remaining = allocation.size(superblock)?;
+            (OrphanProgress::Remaining(allocation), remaining)
+        };
         if quotas {
             retired_space = target
                 .allocation
@@ -120,7 +127,7 @@ pub(in crate::volume) fn prepare_orphan_batch(
         mutation
             .inode_updates
             .insert(StagedInodeRecord::Recovering(inode))?;
-        OrphanProgress::Remaining(allocation)
+        progress
     };
     drop(released);
     if let Some((owner, project)) = ownership {
