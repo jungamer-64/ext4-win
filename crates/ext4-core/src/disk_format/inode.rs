@@ -1714,15 +1714,19 @@ impl InodeInlineData {
             .ok_or(Error::ArithmeticOverflow)?;
         match kind {
             InodeKind::File => {
-                if size.to_usize()? > capacity {
+                let visible = size.to_usize()?;
+                if visible > capacity {
                     return Err(Error::InvalidInode);
                 }
-                let mut bytes = memory::copied_slice(&block)?;
+                let mut bytes = Vec::new();
                 bytes
-                    .try_reserve_exact(tail.len())
+                    .try_reserve_exact(visible)
                     .map_err(|_| Error::OutOfMemory)?;
-                crate::memory::FallibleVec::try_extend_from_slice(&mut bytes, tail)?;
-                bytes.truncate(size.to_usize()?);
+                for &byte in block.iter().chain(tail).take(visible) {
+                    bytes
+                        .push_within_capacity(byte)
+                        .map_err(|_| Error::OutOfMemory)?;
+                }
                 Ok(Self::File(bytes))
             }
             InodeKind::Directory => {
@@ -2379,6 +2383,38 @@ mod tests {
     use crate::disk::block::BlockSize;
     use crate::disk::endian::{put_le_u16, put_le_u32};
     use crate::error::{Error, Result};
+
+    #[test]
+    fn inline_file_owns_only_the_visible_prefix_and_tail() -> Result<()> {
+        use super::InodeInlineData;
+        use crate::disk_format::xattr::{InodeXattrSet, XattrValue, serialize_inline_xattrs};
+
+        let expected = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234567tail";
+        let (block, tail) = expected
+            .split_first_chunk::<60>()
+            .ok_or(Error::InvalidInode)?;
+        let mut attributes = InodeXattrSet::empty();
+        attributes.set_inline_data(XattrValue::new(tail)?);
+        let mut raw = [0_u8; 256];
+        put_le_u16(&mut raw, super::disk_offset(128), 32)?;
+        let region = raw.get_mut(160..).ok_or(Error::InvalidInode)?;
+        let body = serialize_inline_xattrs(&attributes, region.len())?;
+        crate::memory::copy_exact(region, &body)?;
+
+        for visible in [0_u8, 1, 60, 61, 64] {
+            let size = FileSize::from_bytes(u64::from(visible));
+            let InodeInlineData::File(bytes) =
+                InodeInlineData::parse(InodeKind::File, size, *block, &raw)?
+            else {
+                return Err(Error::WrongInodeKind);
+            };
+            assert_eq!(Some(bytes.as_slice()), expected.get(..usize::from(visible)));
+            if visible == 0 {
+                assert_eq!(bytes.capacity(), 0);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn extra_field_span_is_word_aligned_within_the_record() -> Result<()> {
