@@ -418,7 +418,7 @@ impl MutationResolvePass<'_, '_, '_> {
 
     /// Releases extent tails beyond a block-rounded byte bound, preserving initialization state.
     /// # Errors
-    /// Returns extent arithmetic, allocation-accounting, or fallible tree-copy failures.
+    /// Returns extent arithmetic, allocation-accounting, or extent staging failures.
     fn retain_file_allocation(
         &mut self,
         tree: &mut MutableExtentTree,
@@ -426,9 +426,8 @@ impl MutationResolvePass<'_, '_, '_> {
     ) -> Result<()> {
         let block_size = u64::from(self.mutation.volume.superblock.block_size().bytes());
         let keep_blocks = round_up_div(bound.bytes(), block_size)?;
-        let extents = memory::copied_slice(tree.extents())?;
         let mut updated = Vec::new();
-        for extent in extents {
+        for extent in tree.extents().iter().copied() {
             let start = extent.logical_start().as_u64();
             let end = extent.end_logical();
             if start >= keep_blocks {
@@ -1068,13 +1067,8 @@ impl MutationResolvePass<'_, '_, '_> {
                     .checked_add(raw_inode.writable_inline_xattr_region()?.len())
                     .ok_or(Error::ArithmeticOverflow)?;
                 if requested <= capacity {
-                    let mut payload = memory::repeated_vec(0, requested)?;
-                    let count = core::cmp::min(previous.len(), requested);
-                    memory::copy_exact(
-                        payload.get_mut(..count).ok_or(Error::DeviceRange)?,
-                        previous.get(..count).ok_or(Error::DeviceRange)?,
-                    )?;
-                    if pass.mutation.store_inline_file(&mut raw_inode, &payload)? {
+                    let payload = previous.get(..requested).ok_or(Error::DeviceRange)?;
+                    if pass.mutation.store_inline_file(&mut raw_inode, payload)? {
                         pass.mutation.retire_file_privileges(&mut raw_inode)?;
                         raw_inode.touch_contents(pass.now)?;
                         pass.mutation

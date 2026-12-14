@@ -3,6 +3,61 @@
 use super::*;
 
 #[test]
+fn fragmented_truncation_keeps_early_blocks_and_releases_the_clipped_and_later_extents()
+-> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        pass.write_file_range(selected, FileOffset::from_bytes(8192), &[b'M'; 8192])?;
+        pass.write_file_range(selected, FileOffset::from_bytes(20480), b"later")
+    })?;
+    let node = NodeId::File(file);
+    let before = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(before.allocation_size().bytes(), 16384);
+    let inode = fixture_inode_offset(&fixture.disk, node)?;
+    let entry_count = inode.checked_add(42).ok_or(Error::ArithmeticOverflow)?;
+    let middle_length = inode.checked_add(68).ok_or(Error::ArithmeticOverflow)?;
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, entry_count)? & 0xffff,
+        3
+    );
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, middle_length)? & 0xffff,
+        2
+    );
+
+    fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        pass.truncate_file(selected, FileSize::from_bytes(8209))
+    })?;
+    fixture.remount()?;
+    let after = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(after.size().bytes(), 8209);
+    assert_eq!(after.allocation_size().bytes(), 8192);
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, entry_count)? & 0xffff,
+        2
+    );
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, middle_length)? & 0xffff,
+        1
+    );
+    let mut early = [0; 1];
+    fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut early))?;
+    assert_eq!(early, *b"a");
+    let mut boundary = [0xff; 18];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(8191), &mut boundary))?,
+        ReadBytes::from_usize(18),
+    );
+    let (hole, retained) = boundary.split_first().ok_or(Error::DeviceRange)?;
+    assert_eq!(*hole, 0);
+    assert_eq!(retained, &[b'M'; 17]);
+    Ok(())
+}
+
+#[test]
 fn inode_size_limits_survive_commit_and_guard_mount_admission() -> Result<()> {
     for (huge_file, maximum) in [(false, 2_199_023_251_456_u64), (true, 17_592_186_040_320)] {
         let mut disk = Disk::fixture();
