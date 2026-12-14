@@ -246,6 +246,12 @@ impl DeltaReplayOperation {
                         drop(validated);
                         drop(index);
                         drop(orphans);
+                        // The terminal index step leaves no outstanding I/O. Release its
+                        // last completed read before allocating the checkpoint sequence.
+                        self.transcript = StorageTranscript::new(
+                            StorageTarget::Filesystem,
+                            self.transcript.len(),
+                        );
                         let prepared = journal.prepare_checkpoint_commit(
                             candidate.superblock.block_size(),
                             candidate.images.into_blocks(),
