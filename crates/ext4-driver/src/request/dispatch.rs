@@ -996,7 +996,9 @@ fn classify_captured(owned: &OwnedIrp, target: &ReactorTarget) -> DriverResult<A
         ActorRequest::Captured(PreparedRequest::LockControl { .. }) => Admission::ByteRangeLock,
         ActorRequest::Captured(PreparedRequest::AllocationQuery { start, .. }) => {
             Admission::Read(match start {
-                crate::irp::AllocationStart::FileVcn(_) => ReadRequestKind::GetRetrievalPointers,
+                crate::irp::AllocationStart::Pointers(_)
+                | crate::irp::AllocationStart::Count(_)
+                | crate::irp::AllocationStart::Ranges { .. } => ReadRequestKind::FileAllocation,
                 crate::irp::AllocationStart::VolumeCluster(_) => ReadRequestKind::GetVolumeBitmap,
             })
         }
@@ -1013,6 +1015,9 @@ fn classify_captured(owned: &OwnedIrp, target: &ReactorTarget) -> DriverResult<A
             }
             PreparedFsControl::QueryFeatures => {
                 Admission::Immediate(ImmediateRequestKind::QueryFeatures)
+            }
+            PreparedFsControl::QueryFileRegions => {
+                Admission::Read(ReadRequestKind::QueryFileRegions)
             }
             PreparedFsControl::QueryDirectoryCasefold => {
                 Admission::Read(ReadRequestKind::QueryDirectoryCasefold)

@@ -288,6 +288,9 @@ impl FsControlCode {
             FSCTL_IS_PATHNAME_VALID => Ok(Self::IsPathnameValid),
             FSCTL_ALLOW_EXTENDED_DASD_IO => Ok(Self::AllowExtendedDasdIo),
             FSCTL_GET_RETRIEVAL_POINTERS => Ok(Self::GetRetrievalPointers),
+            FSCTL_GET_RETRIEVAL_POINTER_COUNT => Ok(Self::GetRetrievalPointerCount),
+            FSCTL_QUERY_ALLOCATED_RANGES => Ok(Self::QueryAllocatedRanges),
+            FSCTL_QUERY_FILE_REGIONS => Ok(Self::QueryFileRegions),
             FSCTL_GET_VOLUME_BITMAP => Ok(Self::GetVolumeBitmap),
             FSCTL_GET_RETRIEVAL_POINTER_BASE => Ok(Self::GetRetrievalPointerBase),
             FSCTL_MOVE_FILE => Ok(Self::MoveFile),
@@ -341,6 +344,9 @@ impl FsControlCode {
             | Self::IsPathnameValid
             | Self::AllowExtendedDasdIo
             | Self::GetRetrievalPointers
+            | Self::GetRetrievalPointerCount
+            | Self::QueryAllocatedRanges
+            | Self::QueryFileRegions
             | Self::GetVolumeBitmap
             | Self::GetRetrievalPointerBase
             | Self::MoveFile
@@ -420,6 +426,13 @@ const FSCTL_IS_PATHNAME_VALID: wdk_sys::ULONG = buffered_file_system_control(11)
 const FSCTL_ALLOW_EXTENDED_DASD_IO: wdk_sys::ULONG = neither_file_system_control(32);
 /// `CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 28, METHOD_NEITHER, FILE_ANY_ACCESS)`.
 const FSCTL_GET_RETRIEVAL_POINTERS: wdk_sys::ULONG = neither_file_system_control(28);
+/// STARTING_VCN_INPUT_BUFFER with a fixed ULONG reply.
+const FSCTL_GET_RETRIEVAL_POINTER_COUNT: u32 = neither_file_system_control(266);
+/// Both FILE_ALLOCATED_RANGE_BUFFER arrays are in requestor memory.
+const FSCTL_QUERY_ALLOCATED_RANGES: u32 =
+    neither_file_system_control(51) | (FILE_READ_ACCESS << 14);
+/// Optional FILE_REGION_INPUT and buffered FILE_REGION_OUTPUT.
+const FSCTL_QUERY_FILE_REGIONS: u32 = buffered_file_system_control(161);
 /// `FSCTL_GET_VOLUME_BITMAP`.
 const FSCTL_GET_VOLUME_BITMAP: wdk_sys::ULONG = neither_file_system_control(27);
 /// `FSCTL_GET_RETRIEVAL_POINTER_BASE`.

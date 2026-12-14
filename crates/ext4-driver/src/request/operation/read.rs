@@ -18,13 +18,15 @@ pub(crate) enum ReadRequestKind {
     /// Security descriptor query.
     QuerySecurity,
     /// Committed payload allocation query.
-    GetRetrievalPointers,
+    FileAllocation,
     /// Committed volume allocation bitmap.
     GetVolumeBitmap,
     /// Reparse-point FSCTL query.
     GetReparsePoint,
     /// Committed directory comparison-state query.
     QueryDirectoryCasefold,
+    /// Buffered file data usage query.
+    QueryFileRegions,
 }
 
 /// Read request after data-stream authority has been fixed at actor admission.
@@ -285,7 +287,7 @@ impl ReadRequestOperation {
             PreparedReadRequest::Security(mapping) => {
                 crate::request::security::query(owned.request(), read, &mapping.get().map)
             }
-            PreparedReadRequest::Other(ReadRequestKind::GetRetrievalPointers) => {
+            PreparedReadRequest::Other(ReadRequestKind::FileAllocation) => {
                 let mut request = owned.request();
                 crate::request::file_system_control::authorize_path_handle(&mut request, access)?;
                 crate::request::retrieval::query(request, read, access.volume_geometry())
@@ -301,6 +303,11 @@ impl ReadRequestOperation {
                     access.authorize_handle(opened.file_object())
                 })?;
                 crate::request::retrieval::volume_bitmap(request, read, access.volume_geometry())
+            }
+            PreparedReadRequest::Other(ReadRequestKind::QueryFileRegions) => {
+                let mut request = owned.request();
+                crate::request::file_system_control::authorize_path_handle(&mut request, access)?;
+                crate::request::retrieval::regions(request)
             }
             PreparedReadRequest::Other(ReadRequestKind::QueryDirectoryCasefold) => {
                 let mut request = owned.request();

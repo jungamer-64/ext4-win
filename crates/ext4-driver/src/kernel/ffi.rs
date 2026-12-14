@@ -428,6 +428,12 @@ unsafe extern "system" {
         flags: *mut u32,
     ) -> wdk_sys::NTSTATUS;
 
+    /// Writes the two signed FILE_ALLOCATED_RANGE_BUFFER fields under SEH.
+    pub(crate) fn ext4win_capture_allocated_range(
+        irp: wdk_sys::PIRP,
+        pair: *mut i64,
+    ) -> wdk_sys::NTSTATUS;
+
     /// Returns the non-null output address after checking the dispatch process.
     pub(crate) fn ext4win_requestor_output_address(
         irp: wdk_sys::PIRP,

@@ -33,6 +33,7 @@ NTSTATUS NTAPI ext4win_capture_allocation_start(
     if ((value == NULL) || (flags == NULL) ||
         (stack->MajorFunction != IRP_MJ_FILE_SYSTEM_CONTROL) ||
         ((stack->Parameters.FileSystemControl.FsControlCode != FSCTL_GET_RETRIEVAL_POINTERS) &&
+         (stack->Parameters.FileSystemControl.FsControlCode != FSCTL_GET_RETRIEVAL_POINTER_COUNT) &&
          (stack->Parameters.FileSystemControl.FsControlCode != FSCTL_GET_VOLUME_BITMAP)) ||
         (stack->Parameters.FileSystemControl.InputBufferLength < sizeof(*value))) {
         return STATUS_INVALID_PARAMETER;
@@ -58,4 +59,22 @@ NTSTATUS NTAPI ext4win_capture_allocation_start(
     }
     if (*value < 0) { return STATUS_INVALID_PARAMETER; }
     return STATUS_SUCCESS;
+}
+
+_IRQL_requires_max_(APC_LEVEL)
+NTSTATUS NTAPI ext4win_capture_allocated_range(_In_ PIRP irp, _Out_writes_bytes_(2 * sizeof(LONGLONG)) PLONGLONG pair)
+{
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+    NTSTATUS status;
+    if (KeGetCurrentIrql() > APC_LEVEL) { return STATUS_INVALID_DEVICE_STATE; }
+    if ((stack->MajorFunction != IRP_MJ_FILE_SYSTEM_CONTROL) ||
+        (stack->Parameters.FileSystemControl.FsControlCode != FSCTL_QUERY_ALLOCATED_RANGES) ||
+        (stack->Parameters.FileSystemControl.InputBufferLength < 2 * sizeof(*pair))) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    status = ext4win_require_requestor_process(irp);
+    if (!NT_SUCCESS(status)) { return status; }
+    return ext4win_requestor_read(irp->RequestorMode,
+        stack->Parameters.FileSystemControl.Type3InputBuffer, pair,
+        2 * sizeof(*pair), TYPE_ALIGNMENT(LONGLONG));
 }

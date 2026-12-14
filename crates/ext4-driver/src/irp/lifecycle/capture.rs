@@ -1143,6 +1143,8 @@ pub(crate) enum PreparedFsControl {
     QueryVolumeIdentity,
     QueryFeatures,
     QueryDirectoryCasefold,
+    /// Buffered logical data usage.
+    QueryFileRegions,
     SetDirectoryCasefold,
     IsVolumeDirty,
     SetZeroOnDeallocation,
@@ -1326,7 +1328,11 @@ impl PreparedRequest {
                 }
                 return Ok((Self::ClusterControl(captured), key));
             }
-            FsControlCode::GetRetrievalPointers | FsControlCode::GetVolumeBitmap => {
+            FsControlCode::QueryFileRegions => PreparedFsControl::QueryFileRegions,
+            FsControlCode::GetRetrievalPointers
+            | FsControlCode::GetRetrievalPointerCount
+            | FsControlCode::QueryAllocatedRanges
+            | FsControlCode::GetVolumeBitmap => {
                 return capture_allocation_query(target, control, key);
             }
             FsControlCode::TrimVolume => {
@@ -1868,6 +1874,61 @@ impl QueueFileObjectAddress {
     }
 }
 
+/// Captures both range coordinates together before pinning the writable result prefix.
+/// # Errors
+/// Rejects malformed or overflowing signed intervals and requestor copy failures.
+fn capture_ranges(
+    target: &ActiveIrp<'_>,
+    stack: super::FileSystemControlStack,
+    key: QueueCancellationKey,
+) -> Result<(PreparedRequest, QueueCancellationKey), IrpCompletion> {
+    if stack.input_buffer_length().as_usize() < 16 {
+        return Err(IrpCompletion::from_error(DriverError::InvalidParameter));
+    }
+    #[cfg(not(test))]
+    let pair = {
+        let mut pair = [0_i64; 2];
+        #[expect(
+            unsafe_code,
+            reason = "Type3 input is copied into an aligned local pair by the SEH boundary in the issuing process"
+        )]
+        let status = unsafe {
+            // SAFETY: The active dispatch owns this IRP and the native copy writes exactly two signed values.
+            ffi::ext4win_capture_allocated_range(target.irp.as_ptr(), pair.as_mut_ptr())
+        };
+        ensure_native_success(status)?;
+        pair
+    };
+    #[cfg(test)]
+    let pair = [0_i64; 2];
+    let [offset, length] = pair;
+    let bad = || IrpCompletion::from_error(DriverError::InvalidParameter);
+    let start = u64::try_from(offset).map_err(|_| bad())?;
+    let end = offset
+        .checked_add(length)
+        .filter(|end| *end >= offset)
+        .and_then(|end| u64::try_from(end).ok())
+        .ok_or_else(bad)?;
+    let capacity = if end == start {
+        0
+    } else {
+        let capacity = stack
+            .output_buffer_length()
+            .as_usize()
+            .min(ALLOCATION_OUTPUT_MAXIMUM);
+        if capacity < 16 {
+            return Err(IrpCompletion::from_error(DriverError::BufferTooSmall));
+        }
+        capacity
+    };
+    let output = CapturedRequestorOutput::capture(target, capacity)?;
+    let start = AllocationStart::Ranges {
+        start: ext4_core::FileOffset::from_bytes(start),
+        end: ext4_core::FileOffset::from_bytes(end),
+    };
+    Ok((PreparedRequest::AllocationQuery { start, output }, key))
+}
+
 /// Seals the signed input and a bounded output prefix before leaving requestor context.
 /// The limit bounds pinned pages per IRP; larger declared buffers use continuation semantics.
 /// A volume-bitmap request may use `STARTING_LCN_INPUT_BUFFER_EX`; this filesystem reports
@@ -1886,11 +1947,15 @@ fn capture_allocation_query(
     stack: super::FileSystemControlStack,
     key: QueueCancellationKey,
 ) -> Result<(PreparedRequest, QueueCancellationKey), IrpCompletion> {
+    if stack.fs_control_code() == FsControlCode::QueryAllocatedRanges {
+        return capture_ranges(target, stack, key);
+    }
     if stack.input_buffer_length().as_usize() < 8 {
         return Err(IrpCompletion::from_error(DriverError::InvalidParameter));
     }
     let minimum = match stack.fs_control_code() {
         super::FsControlCode::GetRetrievalPointers => 32,
+        FsControlCode::GetRetrievalPointerCount => 4,
         super::FsControlCode::GetVolumeBitmap => 17,
         _ => return Err(IrpCompletion::from_error(DriverError::InvalidDeviceRequest)),
     };
@@ -1919,7 +1984,8 @@ fn capture_allocation_query(
     #[cfg(test)]
     let (starting, flags) = (0_u64, 0_u32);
     let start = match stack.fs_control_code() {
-        super::FsControlCode::GetRetrievalPointers => AllocationStart::FileVcn(starting),
+        super::FsControlCode::GetRetrievalPointers => AllocationStart::Pointers(starting),
+        FsControlCode::GetRetrievalPointerCount => AllocationStart::Count(starting),
         super::FsControlCode::GetVolumeBitmap if flags == 0 => {
             AllocationStart::VolumeCluster(ext4_core::ClusterAddress::new(starting))
         }
@@ -1928,10 +1994,13 @@ fn capture_allocation_query(
         }
         _ => return Err(IrpCompletion::from_error(DriverError::InvalidDeviceRequest)),
     };
-    let capacity = stack
-        .output_buffer_length()
-        .as_usize()
-        .min(ALLOCATION_OUTPUT_MAXIMUM);
+    let capacity = stack.output_buffer_length().as_usize().min(
+        if matches!(start, AllocationStart::Count(_)) {
+            4
+        } else {
+            ALLOCATION_OUTPUT_MAXIMUM
+        },
+    );
     let output = CapturedRequestorOutput::capture(target, capacity)?;
     Ok((PreparedRequest::AllocationQuery { start, output }, key))
 }

@@ -19,6 +19,8 @@ __declspec(dllimport) void __stdcall RaiseException(unsigned long, unsigned long
 #define TYPE_ALIGNMENT(type) _Alignof(type)
 #define IRP_MJ_FILE_SYSTEM_CONTROL 13
 #define FSCTL_GET_RETRIEVAL_POINTERS 0x90073
+#define FSCTL_GET_RETRIEVAL_POINTER_COUNT 0x9042b
+#define FSCTL_QUERY_ALLOCATED_RANGES 0x940cf
 #define FSCTL_GET_VOLUME_BITMAP 0x9006f
 #define EXCEPTION_EXECUTE_HANDLER 1
 #define EXCEPTION_CONTINUE_SEARCH 0
@@ -206,6 +208,17 @@ static void volume_bitmap_flags_require_the_extended_record(void)
     assert(ext4win_capture_allocation_start(&irp, &value, &flags) == STATUS_SUCCESS);
     assert(value == 24 && flags == 0 && probed_length == sizeof(LONGLONG));
 
+    irp.stack.Parameters.FileSystemControl.FsControlCode = FSCTL_GET_RETRIEVAL_POINTER_COUNT;
+    assert(ext4win_capture_allocation_start(&irp, &value, &flags) == STATUS_SUCCESS);
+    assert(value == 24 && flags == 0 && probed_length == sizeof(LONGLONG));
+    {
+        LONGLONG source[] = { 7, 12345 }, pair[2] = { 0 };
+        irp.stack.Parameters.FileSystemControl.FsControlCode = FSCTL_QUERY_ALLOCATED_RANGES;
+        irp.stack.Parameters.FileSystemControl.Type3InputBuffer = source;
+        assert(ext4win_capture_allocated_range(&irp, pair) == STATUS_SUCCESS);
+        assert(pair[0] == 7 && pair[1] == 12345 && probed_length == sizeof(pair));
+        irp.stack.Parameters.FileSystemControl.Type3InputBuffer = &input;
+    }
     input.StartingLcn.QuadPart = -1;
     irp.stack.Parameters.FileSystemControl.FsControlCode = FSCTL_GET_VOLUME_BITMAP;
     assert(ext4win_capture_allocation_start(&irp, &value, &flags) == STATUS_INVALID_PARAMETER);

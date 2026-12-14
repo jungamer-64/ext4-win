@@ -239,6 +239,46 @@ fn cluster_run(
     }))
 }
 
+/// Delivers only completed runs. A full page needs one distinct successor to report overflow.
+/// # Errors
+/// Propagates mapping failures and rejects a start outside the allocated stream.
+fn walk_runs(
+    start: VirtualCluster,
+    geometry: ClusterGeometry,
+    mut observe: impl FnMut(FileOffset) -> DriverResult<Option<AllocationSegment>>,
+    mut emit: impl FnMut(RetrievalRun) -> DriverResult<bool>,
+) -> DriverResult<EnumerationEnd> {
+    let mut run = cluster_run(geometry, start, &mut observe)?.ok_or(DriverError::EndOfFile)?;
+    while let Some(next) = cluster_run(geometry, run.end, &mut observe)? {
+        if run.joins(next) {
+            run.end = next.end;
+        } else {
+            if !emit(run)? {
+                return Ok(EnumerationEnd::More);
+            }
+            run = next;
+        }
+    }
+    emit(run)?;
+    Ok(EnumerationEnd::Complete)
+}
+
+/// Counts the same coalesced runs as the retrieval page without retaining their coordinates.
+/// # Errors
+/// Reports invalid maps and counts exceeding the Windows ULONG field.
+fn count_runs(
+    start: VirtualCluster,
+    geometry: ClusterGeometry,
+    observe: impl FnMut(FileOffset) -> DriverResult<Option<AllocationSegment>>,
+) -> DriverResult<u32> {
+    let mut count = 0_u32;
+    walk_runs(start, geometry, observe, |_| {
+        count = count.checked_add(1).ok_or(DriverError::InvalidBufferSize)?;
+        Ok(true)
+    })?;
+    Ok(count)
+}
+
 impl RetrievalPage {
     /// Collects only records fitting the output page, with one lookahead to classify overflow.
     /// # Errors
@@ -256,37 +296,12 @@ impl RetrievalPage {
         if maximum == 0 {
             return Err(DriverError::BufferTooSmall);
         }
-        let mut runs: DriverVec<RetrievalRun> = DriverVec::new();
-        let mut cursor = start;
-        loop {
-            let Some(next) = cluster_run(geometry, cursor, &mut observe)? else {
-                if runs.is_empty() {
-                    return Err(DriverError::EndOfFile);
-                }
-                return Ok(Self {
-                    start,
-                    runs,
-                    end: EnumerationEnd::Complete,
-                });
-            };
-            if let Some(last) = runs
-                .as_mut_slice()
-                .last_mut()
-                .filter(|last| last.joins(next))
-            {
-                last.end = next.end;
-            } else {
-                if runs.len() == maximum {
-                    return Ok(Self {
-                        start,
-                        runs,
-                        end: EnumerationEnd::More,
-                    });
-                }
-                runs.try_push(next)?;
-            }
-            cursor = next.end;
-        }
+        let mut runs = DriverVec::new();
+        let end = walk_runs(start, geometry, &mut observe, |run| {
+            runs.try_push(run)?;
+            Ok(runs.len() < maximum)
+        })?;
+        Ok(Self { start, runs, end })
     }
 
     /// Encodes only initialized returned bytes; alignment padding is zero and tail is untouched.
@@ -347,24 +362,171 @@ pub(crate) fn query(
         }
     })?;
     let (start, target) = request.allocation_parts()?;
-    let crate::irp::AllocationStart::FileVcn(starting_vcn) = start else {
-        return Err(DriverError::InvalidDeviceRequest);
-    };
-    let page = RetrievalPage::collect(
-        VirtualCluster(starting_vcn),
-        ClusterGeometry::from_volume(geometry)?,
-        target.capacity(),
-        |offset| {
-            let run = read.node_data_allocation(node, offset)?;
-            Ok(run.map(|run| AllocationSegment {
+    use crate::irp::AllocationStart;
+    let clusters = ClusterGeometry::from_volume(geometry)?;
+    let observe = |offset| -> DriverResult<Option<AllocationSegment>> {
+        Ok(read
+            .node_data_allocation(node, offset)?
+            .map(|run| AllocationSegment {
                 end: run.end(),
                 physical: run.physical(),
             }))
-        },
-    )?;
-    let (bytes, completion) = page.encode()?;
+    };
+    let (bytes, completion) = match start {
+        AllocationStart::Pointers(vcn) => {
+            RetrievalPage::collect(VirtualCluster(vcn), clusters, target.capacity(), observe)?
+                .encode()?
+        }
+        AllocationStart::Count(vcn) => {
+            let count = count_runs(VirtualCluster(vcn), clusters, observe)?;
+            target.copy_from_owned(&count.to_le_bytes())?;
+            return IrpCompletion::from_usize(4);
+        }
+        AllocationStart::Ranges { start, end } => {
+            let NodeId::File(file) = node else {
+                return Err(DriverError::InvalidParameter);
+            };
+            let eof = read.load_file(file)?.size().bytes();
+            let observe = |offset| -> DriverResult<Option<AllocationSegment>> {
+                Ok(read
+                    .node_data_allocation(node, offset)?
+                    .map(|run| AllocationSegment {
+                        end: run.end(),
+                        physical: run.physical(),
+                    }))
+            };
+            allocated_ranges(
+                start,
+                end.bytes().min(eof),
+                u64::from(geometry.block_size().bytes()),
+                target.capacity(),
+                observe,
+            )?
+        }
+        AllocationStart::VolumeCluster(_) => return Err(DriverError::InvalidDeviceRequest),
+    };
     target.copy_from_owned(bytes.as_slice())?;
     Ok(completion)
+}
+
+/// Physical discontinuities do not split a logical data range. Inline data has no extent
+/// record, but its bytes below EOF must remain visible to a sparse-aware copier.
+/// # Errors
+/// Rejects non-progressing maps and preserves a complete record prefix on output exhaustion.
+fn allocated_ranges(
+    start: FileOffset,
+    end: u64,
+    block: u64,
+    capacity: usize,
+    mut observe: impl FnMut(FileOffset) -> DriverResult<Option<AllocationSegment>>,
+) -> DriverResult<(DriverVec<u8>, IrpCompletion)> {
+    let mut bytes = DriverVec::new();
+    let mut cursor = start.bytes();
+    let mut first = None;
+    while cursor < end {
+        let aligned = cursor
+            .checked_sub(
+                cursor
+                    .checked_rem(block)
+                    .ok_or(DriverError::InvalidParameter)?,
+            )
+            .ok_or(DriverError::InvalidParameter)?;
+        let (next, allocated) = match observe(FileOffset::from_bytes(aligned))? {
+            Some(segment) => (segment.end.bytes().min(end), segment.physical.is_some()),
+            None => (end, true),
+        };
+        if next <= cursor {
+            return Err(ext4_core::Error::InvalidExtentTree.into());
+        }
+        if allocated && first.is_none() {
+            if bytes.len() / 16 >= capacity / 16 {
+                let completion = IrpCompletion::buffer_overflow(bytes.len())?;
+                return Ok((bytes, completion));
+            }
+            first = Some(cursor);
+        }
+        if (!allocated || next == end)
+            && let Some(offset) = first.take()
+        {
+            let stop = if allocated { next } else { cursor };
+            let length = stop
+                .checked_sub(offset)
+                .ok_or(DriverError::InvalidParameter)?;
+            bytes.try_extend_from_copy_slice(&offset.to_le_bytes())?;
+            bytes.try_extend_from_copy_slice(&length.to_le_bytes())?;
+        }
+        cursor = next;
+    }
+    let completion = IrpCompletion::from_usize(bytes.len())?;
+    Ok((bytes, completion))
+}
+
+/// Resolves buffered input before borrowing the same system buffer for output.
+/// # Errors
+/// Rejects non-data handles, invalid usage selections and short buffers.
+pub(crate) fn regions(mut request: PendingIrpLease<'_>) -> DriverResult<IrpCompletion> {
+    request.with_active(|active| {
+        let current = active.current_stack()?;
+        let stack = current.file_system_control()?;
+        let file = crate::state::OpenedRegularFile::decode(current.file_object()?)?;
+        let sizes = file.file_control_block().stream_sizes()?;
+        let (start, end) = if stack.input_buffer_length().is_empty() {
+            (0, i64::MAX)
+        } else {
+            let input = crate::wire::LittleEndianInput::new(
+                active.buffered_input(
+                    stack
+                        .input_buffer_length()
+                        .prefix(core::mem::size_of::<wdk_sys::FILE_REGION_INPUT>())?,
+                )?,
+            );
+            let start = input.read_i64(WireOffset::new(0))?;
+            let length = input.read_i64(WireOffset::new(8))?;
+            let usage = input.read_u32(WireOffset::new(16))?;
+            if start < 0 || length <= 0 || usage & 1 == 0 {
+                return Err(DriverError::InvalidParameter);
+            }
+            (
+                start,
+                start
+                    .checked_add(length)
+                    .ok_or(DriverError::InvalidParameter)?,
+            )
+        };
+        pack_regions(
+            active.buffered_output(stack.output_buffer_length())?,
+            start,
+            end,
+            sizes.file_size(),
+        )
+    })
+}
+
+/// Every byte below EOF has defined contents including sparse holes and unwritten blocks.
+/// # Errors
+/// Requires a complete header and one record even for an empty intersection.
+fn pack_regions(output: &mut [u8], start: i64, end: i64, eof: i64) -> DriverResult<IrpCompletion> {
+    let record = output.get_mut(..40).ok_or(DriverError::BufferTooSmall)?;
+    let stop = end.min(eof);
+    if start >= stop {
+        record
+            .get_mut(..16)
+            .ok_or(DriverError::BufferTooSmall)?
+            .fill(0);
+        return IrpCompletion::from_usize(16);
+    }
+    record.fill(0);
+    let mut writer = LittleEndianOutput::new(record);
+    writer.write_u32(WireOffset::new(4), 1)?;
+    writer.write_u32(WireOffset::new(8), 1)?;
+    writer.write_i64(WireOffset::new(16), start)?;
+    writer.write_i64(
+        WireOffset::new(24),
+        stop.checked_sub(start)
+            .ok_or(DriverError::InvalidParameter)?,
+    )?;
+    writer.write_u32(WireOffset::new(32), 1)?;
+    IrpCompletion::from_usize(40)
 }
 
 /// Bounded allocation observation: the header reports all remaining bits even on overflow.
@@ -543,6 +705,59 @@ mod tests {
                 })
                 .transpose()?,
         }))
+    }
+
+    #[test]
+    fn sparse_controls_distinguish_physical_runs_logical_ranges_and_valid_data() -> DriverResult<()>
+    {
+        let intervals = [
+            (0, 4096, Some(8192)),
+            (4096, 8192, Some(20480)),
+            (8192, 12288, None),
+            (12288, 16384, Some(40960)),
+        ];
+        let map = |offset| observe(offset, &intervals);
+        let geometry = ClusterGeometry {
+            origin: 0,
+            bytes: 4096,
+            count: 100,
+        };
+        assert_eq!(count_runs(VirtualCluster(0), geometry, map)?, 4);
+        assert_eq!(count_runs(VirtualCluster(2), geometry, map)?, 2);
+        assert_eq!(
+            count_runs(VirtualCluster(4), geometry, map),
+            Err(DriverError::EndOfFile)
+        );
+        let (bytes, done) = allocated_ranges(FileOffset::from_bytes(7), 12345, 4096, 32, map)?;
+        assert_eq!(
+            bytes.as_slice(),
+            [7_u64, 8185, 12288, 57].map(u64::to_le_bytes).concat()
+        );
+        assert_eq!(done, IrpCompletion::from_usize(32)?);
+        let (_, partial) = allocated_ranges(FileOffset::ZERO, 12345, 4096, 16, map)?;
+        assert_eq!(partial, IrpCompletion::buffer_overflow(16)?);
+        let (inline, _) = allocated_ranges(FileOffset::ZERO, 37, 4096, 16, |_| Ok(None))?;
+        assert_eq!(
+            inline.as_slice(),
+            [0_u64, 37].map(u64::to_le_bytes).concat()
+        );
+        let mut record = [0xff; 40];
+        assert_eq!(
+            pack_regions(&mut record, 0, i64::MAX, 12345)?,
+            IrpCompletion::from_usize(40)?
+        );
+        assert_eq!(
+            record,
+            [0_u32, 1, 1, 0, 0, 0, 12345, 0, 1, 0]
+                .map(u32::to_le_bytes)
+                .concat()
+                .as_slice()
+        );
+        assert_eq!(
+            pack_regions(&mut [0; 39], 0, 1, 1),
+            Err(DriverError::BufferTooSmall)
+        );
+        Ok(())
     }
 
     #[test]
