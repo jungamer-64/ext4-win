@@ -3097,16 +3097,19 @@ impl NonEmptyWindowsPath {
         {
             return Err(DriverError::InvalidParameter);
         }
-        let mut components = DriverVec::new();
-        for component in units.split(|unit| *unit == UTF16_BACKSLASH) {
-            components
+        let mut components = units.split(|unit| *unit == UTF16_BACKSLASH);
+        let leaf = components
+            .next_back()
+            .ok_or(DriverError::InvalidParameter)?;
+        let mut parents = DriverVec::new();
+        for component in components {
+            parents
                 .try_push_owned(WindowsName::from_utf16(component)?)
                 .map_err(|error| error.into_parts().0)?;
         }
-        let target_name = components.pop().ok_or(DriverError::InvalidParameter)?;
         Ok(Self {
-            parents: components,
-            target_name,
+            parents,
+            target_name: WindowsName::from_utf16(leaf)?,
         })
     }
 
