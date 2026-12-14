@@ -502,14 +502,14 @@ impl MetadataMutation<'_, '_> {
                 {
                     continue;
                 }
-                let inode = if self.inode_updates.find(id).is_some() {
-                    self.raw_inode_for_policy(id)?.parse()?
+                let inode = if let Some(record) = self.inode_updates.find(id) {
+                    record.live()?.parse()?
                 } else {
                     let raw = self.volume.read_raw_inode_record(id)?;
                     if raw.mode()? & 0xf000 != 0x4000 {
                         continue;
                     }
-                    raw.into_live()?.parse()?
+                    raw.parse()?
                 };
                 if inode.kind() != InodeKind::Directory {
                     continue;
