@@ -773,6 +773,48 @@ fn attribute_value_entries_in_shared_blocks_have_one_reference() -> Result<()> {
 }
 
 #[test]
+fn shared_external_value_inodes_survive_until_the_last_owner_unlinks() -> Result<()> {
+    let mut fixture = shared_xattr_fixture_values(2, 0x400, 5, 8192)?;
+    fixture.remount()?;
+    let file = fixture.b;
+    let before = fixture.epoch.geometry().free_cluster_count().as_u64();
+    fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        pass.unlink_file(root, &Ext4Name::new(b"concurrent-a")?)
+    })?;
+    fixture.remount()?;
+    // The first owner's file block is free, but the shared block and all EA data remain.
+    assert_eq!(
+        fixture.epoch.geometry().free_cluster_count().as_u64(),
+        before.checked_add(1).ok_or(Error::ArithmeticOverflow)?
+    );
+    let value = fixture
+        .read(|pass| {
+            pass.read_xattr(
+                NodeId::File(file),
+                &XattrName::new(XattrNamespace::User, b"shared")?,
+            )
+        })?
+        .ok_or(Error::InvalidXattr)?;
+    assert_eq!(value.bytes(), &[b'A'; 8192]);
+    assert_eq!(
+        fixture.read(|pass| Ok(pass.load_file(file)?.allocation_size().bytes()))?,
+        4096 + 4096 + 5 * 8192
+    );
+    fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        pass.unlink_file(root, &Ext4Name::new(b"concurrent-b")?)
+    })?;
+    fixture.remount()?;
+    // Two original file blocks, the shared xattr block, and ten EA value data blocks.
+    assert_eq!(
+        fixture.epoch.geometry().free_cluster_count().as_u64(),
+        before.checked_add(13).ok_or(Error::ArithmeticOverflow)?
+    );
+    Ok(())
+}
+
+#[test]
 fn external_xattr_counts_match_exact_inode_ownership_before_mount() -> Result<()> {
     for count in [0, 1, 3] {
         let mut fixture = shared_xattr_fixture(count)?;

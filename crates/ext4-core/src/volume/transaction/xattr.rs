@@ -742,11 +742,13 @@ impl MetadataMutation<'_, '_> {
         let bytes = self.xattr_block_bytes(block)?;
         let parsed =
             xattr_storage::parse_external_xattr_block(&bytes, block, &self.volume.superblock)?;
-        let mut references = Vec::new();
-        for reference in parsed.attribute_references() {
-            references.try_push(reference)?;
-        }
         let refcount = xattr_storage::external_xattr_refcount(&bytes)?;
+        let mut references = Vec::new();
+        if refcount == 1 {
+            for reference in parsed.attribute_references() {
+                references.try_push(reference)?;
+            }
+        }
         self.release_cluster_reference(block)?;
         if refcount > 1 {
             self.decrement_xattr_block_ref(block, bytes, refcount)
