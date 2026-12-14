@@ -518,6 +518,11 @@ pub(crate) struct OperationDevice<'transcript> {
 
 /// Immutable overlay capable of patching an exact backing-device read.
 pub(crate) trait StorageReadOverlay: core::fmt::Debug {
+    /// True only when no read is covered and applying the overlay is an infallible no-op.
+    fn is_passthrough(&self) -> bool {
+        false
+    }
+
     /// Supplies a fully covered exact read without consulting mutable backing storage.
     /// # Errors
     /// Returns overlay range or copy failures.
@@ -644,8 +649,22 @@ impl<'transcript> OperationDevice<'transcript> {
                 completed = end;
                 continue;
             }
-            let mut bytes = memory::repeated_vec(0_u8, width)?;
             let stamp = cache.stamp();
+            // A suspended transcript read owns its lower buffer and leaves the target alone.
+            // Replay may fill the caller's whole block when no fallible overlay work remains.
+            if start == 0
+                && chunk == width
+                && self.overlay.is_none_or(StorageReadOverlay::is_passthrough)
+            {
+                if let Some(completed_stamp) =
+                    self.transcript.read_exact_at(offset, target, Some(stamp))?
+                {
+                    cache.insert(block, target, completed_stamp);
+                }
+                completed = end;
+                continue;
+            }
+            let mut bytes = memory::repeated_vec(0_u8, width)?;
             let completed_stamp = if self
                 .overlay
                 .map(|overlay| overlay.read(self.transcript.target, offset, &mut bytes))
@@ -756,6 +775,10 @@ mod tests {
     struct EmptyOverlay;
 
     impl StorageReadOverlay for EmptyOverlay {
+        fn is_passthrough(&self) -> bool {
+            true
+        }
+
         fn read(
             &self,
             _target: StorageTarget,
@@ -773,6 +796,55 @@ mod tests {
         ) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn whole_metadata_block_replays_directly_and_registers_only_its_original_stamp() -> Result<()> {
+        use crate::disk::block::{BlockAddress, BlockSize};
+        use crate::disk::block_cache::{CacheReuse, CacheStorage};
+
+        let block_size = BlockSize::from_superblock_log(0)?;
+        let block = BlockAddress::new(1);
+        let offset = block_size.offset_of(block)?;
+        let issued = CacheReadStamp::new(1, 2, 3);
+        let successor = CacheReadStamp::new(1, 2, 4);
+        for replay in [issued, successor] {
+            let mut storage = CacheStorage::try_new(block_size, 8192)?;
+            let mut transcript =
+                StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(4096));
+            let mut out = memory::repeated_vec(0xa5_u8, 1024)?;
+            let mut read = |transcript: &mut StorageTranscript, stamp, out: &mut [u8]| {
+                let cache =
+                    BlockCacheAccess::new(CacheReuse::Register(&mut storage), stamp, block_size);
+                OperationDevice::with_overlay(transcript, &EmptyOverlay, Some(cache))
+                    .read_metadata_exact_at(offset, out)
+            };
+            assert_eq!(
+                read(&mut transcript, issued, &mut out),
+                Err(Error::OperationSuspended)
+            );
+            assert!(out.iter().all(|byte| *byte == 0xa5));
+            let mut request = transcript.take_pending_request()?;
+            assert_eq!(request.offset(), Some(offset));
+            assert_eq!(request.byte_count(), out.len());
+            let StorageRequest::Read { buffer, .. } = &mut request else {
+                return Err(Error::DeviceIo);
+            };
+            buffer.fill(0x42);
+            transcript.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                out.len(),
+            ))?;
+            read(&mut transcript, replay, &mut out)?;
+            assert!(out.iter().all(|byte| *byte == 0x42));
+            out.fill(0);
+            let cache = BlockCacheAccess::new(CacheReuse::Lookup(&mut storage), replay, block_size);
+            assert_eq!(cache.read(block, 0..out.len(), &mut out), issued == replay);
+            if issued == replay {
+                assert!(out.iter().all(|byte| *byte == 0x42));
+            }
+        }
+        Ok(())
     }
 
     #[test]

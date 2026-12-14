@@ -678,6 +678,10 @@ impl CommittedEpoch {
 }
 
 impl StorageReadOverlay for CommittedEpoch {
+    fn is_passthrough(&self) -> bool {
+        self.overlay.is_empty() && self.recovery.is_none()
+    }
+
     fn read(&self, target: StorageTarget, offset: ByteOffset, out: &mut [u8]) -> Result<bool> {
         let overlay = crate::disk_format::journal::JournalOverlay::new(
             self.superblock.block_size(),
