@@ -451,7 +451,7 @@ fn query_ea(
         cursor,
         request.entry_emission,
         emitted,
-        remaining.len(),
+        entries.len(),
         required,
     ) {
         (stored, required)
@@ -484,27 +484,33 @@ fn query_ea(
     Ok(completion)
 }
 
-/// Borrows the complete wire image only after `stored_eas` validated the same snapshot and the
-/// ordinary sizing pass selected the entire list. Other selections need their own terminator.
+/// Borrows a complete enumerated suffix of the image validated by `stored_eas`. Every next
+/// offset is record-relative, and only the original final entry has no padding or successor.
 fn full_enumeration_bytes(
     xattrs: &ext4_core::XattrSet,
     cursor: Option<EaCursor>,
     emission: EaEntryEmission,
     emitted: usize,
-    remaining: usize,
+    entry_count: usize,
     required: usize,
 ) -> Option<&[u8]> {
-    if !cursor.is_some_and(|cursor| cursor == EaCursor::START)
-        || !matches!(emission, EaEntryEmission::Multiple)
-        || emitted != remaining
-        || emitted == 0
+    let first = cursor?.next_entry();
+    if emitted == 0
+        || required == 0
+        || first.checked_add(emitted)? != entry_count
+        || (emission == EaEntryEmission::Single && emitted != 1)
     {
         return None;
     }
-    xattrs
-        .get_by_components(XattrNamespace::User, EA_XATTR_NAME)
-        .map(XattrValue::bytes)
-        .filter(|bytes| bytes.len() == required)
+    let bytes = xattrs
+        .get_by_components(XattrNamespace::User, EA_XATTR_NAME)?
+        .bytes();
+    // The sizing pass counted this exact suffix, so no second walk of the prefix is needed.
+    let start = bytes.len().checked_sub(required)?;
+    if (first == 0) != (start == 0) || !start.is_multiple_of(EA_RECORD_ALIGNMENT) {
+        return None;
+    }
+    bytes.get(start..)
 }
 
 /// Applies set-EA records to the Windows-owned EA set.
@@ -1827,7 +1833,9 @@ mod contracts {
     }
 
     #[test]
-    fn other_ea_selections_keep_their_repacked_terminator() {
+    fn complete_ea_suffixes_borrow_storage_and_other_selections_repack() {
+        use EaEntryEmission::{Multiple, Single};
+
         let result = (|| -> DriverResult<()> {
             let mut xattrs = ext4_core::XattrSet::empty();
             let records = [
@@ -1839,34 +1847,54 @@ mod contracts {
             xattrs.insert(ea_storage_name()?, XattrValue::from_owned(storage)?)?;
             let decoded = stored_eas(&xattrs)?;
             let entries = decoded.as_slice();
-            for (cursor, emission, selection, capacity) in [
-                (Some(EaCursor::START), EaEntryEmission::Multiple, 0..2, 36),
-                (Some(EaCursor::at(1)), EaEntryEmission::Multiple, 1..3, 35),
-                (Some(EaCursor::START), EaEntryEmission::Single, 0..1, 17),
-                (None, EaEntryEmission::Multiple, 0..3, 55),
+            let image = xattrs
+                .get_by_components(XattrNamespace::User, EA_XATTR_NAME)
+                .ok_or(DriverError::InternalInvariantViolation)?
+                .bytes();
+            // The first two records have strides 20 and 16; the final record is 19 bytes.
+            for (cursor, emission, selection, capacity, offset) in [
+                (Some(EaCursor::START), Multiple, 0..2, 36, None),
+                (Some(EaCursor::at(1)), Multiple, 1..3, 35, Some(20)),
+                (Some(EaCursor::at(1)), Multiple, 1..2, 16, None),
+                (Some(EaCursor::START), Single, 0..1, 17, None),
+                (Some(EaCursor::at(2)), Single, 2..3, 19, Some(36)),
+                (None, Multiple, 0..3, 55, None),
             ] {
+                let remaining = entries
+                    .get(cursor.map_or(0, EaCursor::next_entry)..)
+                    .ok_or(DriverError::InternalInvariantViolation)?;
+                let candidates = if emission == Single {
+                    remaining
+                        .get(..1)
+                        .ok_or(DriverError::InternalInvariantViolation)?
+                } else {
+                    remaining
+                };
                 let selected = entries
                     .get(selection)
                     .ok_or(DriverError::InternalInvariantViolation)?;
-                let emitted = fitting_full_ea_prefix(selected, capacity)?;
+                let emitted = fitting_full_ea_prefix(candidates, capacity)?;
                 assert_eq!(emitted, selected.len());
-                let remaining = match cursor {
-                    Some(cursor) => entries.len().saturating_sub(cursor.next_entry()),
-                    None => entries.len(),
-                };
                 let packed = encode_eas(selected)?;
                 assert_eq!(packed.len(), capacity);
-                assert!(
-                    super::full_enumeration_bytes(
-                        &xattrs,
-                        cursor,
-                        emission,
-                        emitted,
-                        remaining,
-                        packed.len(),
-                    )
-                    .is_none()
+                let borrowed = super::full_enumeration_bytes(
+                    &xattrs,
+                    cursor,
+                    emission,
+                    emitted,
+                    entries.len(),
+                    packed.len(),
                 );
+                if let Some(offset) = offset {
+                    let suffix = image
+                        .get(offset..)
+                        .ok_or(DriverError::InternalInvariantViolation)?;
+                    let actual = borrowed.ok_or(DriverError::InternalInvariantViolation)?;
+                    assert_eq!(actual.as_ptr(), suffix.as_ptr());
+                    assert_eq!(actual, packed.as_slice());
+                } else {
+                    assert!(borrowed.is_none());
+                }
                 assert_eq!(
                     (FullEaList {
                         bytes: packed.as_slice()
