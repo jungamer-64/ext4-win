@@ -1,6 +1,7 @@
 //! Bounded directory walks with owned continuation across lower-I/O completions.
 
 use super::htree::HtreePath;
+use super::read::raw_directory_name_is_visible;
 use super::scope::*;
 use crate::disk::storage::{StorageTarget, StorageTranscript};
 use crate::disk_format::dir::DirectoryRecord;
@@ -306,10 +307,7 @@ impl DirectoryReader {
                 return Ok(ReaderStep::Progress);
             }
             if matches!(pending.visible, PendingName::Unprojected) {
-                pending.visible = if !walk.directory.protection().is_encrypted()
-                    && !walk.directory.inode().flags().has_casefold()
-                    && pending.raw.stored_hash().is_none()
-                {
+                pending.visible = if raw_directory_name_is_visible(&walk.directory, &pending.raw) {
                     PendingName::ExactRaw
                 } else {
                     PendingName::Projected(view.project_directory_name(

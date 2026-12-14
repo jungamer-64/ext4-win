@@ -164,6 +164,67 @@ fn casefold_namespace_mutations_preserve_spelling_and_inheritance() -> Result<()
 }
 
 #[test]
+fn folded_lookup_and_resumed_htree_enumeration_publish_the_stored_spelling() -> Result<()> {
+    let mut fixture = casefold_fixture(0, 1)?;
+    let directory = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let directory = pass.create_directory(
+            root,
+            &Ext4Name::new(b"folded-cursor")?,
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+        )?;
+        pass.set_directory_casefold(directory, DirectoryCasefold::Enabled)?;
+        Ok(directory.id())
+    })?;
+    let stored = Ext4Name::new("Straße".as_bytes())?;
+    let file = fixture.mutate(|pass| {
+        let parent = pass.directory(directory)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        let file = pass.create_file(parent, &stored, metadata)?;
+        for byte in b'a'..=b'p' {
+            pass.create_file(parent, &Ext4Name::new(&[byte; 255])?, metadata)?;
+        }
+        Ok(file.id())
+    })?;
+    fixture.remount()?;
+    let inode = fixture_inode_offset(&fixture.disk, NodeId::Directory(directory))?;
+    let flags = inode.checked_add(32).ok_or(Error::ArithmeticOverflow)?;
+    assert_ne!(fixture_u32(&fixture.disk.filesystem, flags)? & 0x1000, 0);
+    let alias = Ext4Name::new(b"strasse")?;
+    assert!(
+        matches!(fixture.read(|pass| pass.lookup_child(directory, &alias))?,
+        ChildLookup::Found(child) if child.name() == &stored && *child.node() == NodeId::File(file))
+    );
+
+    let mut walk = DirectoryReader::new(directory, DirectoryScanCursor::start());
+    let (before, expected) = loop {
+        let cursor = *walk.cursor();
+        let entry = fixture
+            .read(|pass| pass.next_directory_entry(&mut walk))?
+            .ok_or(Error::DirectoryEntryNotFound)?;
+        if entry.entry().target() == DirectoryEntryTarget::Node(NodeId::File(file)) {
+            break (cursor, entry);
+        }
+    };
+    assert_eq!(expected.entry().name(), &stored);
+    fixture.cache = MetadataCache::try_new(&fixture.epoch)?;
+    let mut resumed = DirectoryReader::new(directory, before);
+    let mut suspended = false;
+    let replay = fixture.read(|pass| {
+        let next = pass.next_directory_entry(&mut resumed);
+        if matches!(next, Err(Error::OperationSuspended)) {
+            suspended = true;
+            assert_eq!(resumed.cursor(), &before);
+        }
+        next
+    })?;
+    assert!(suspended);
+    assert_eq!(resumed.cursor(), expected.next_cursor());
+    assert_eq!(replay, Some(expected));
+    Ok(())
+}
+
+#[test]
 fn casefold_htree_routes_aliases_and_preserves_invalid_encoding_policy() -> Result<()> {
     let mut fixture = casefold_fixture(0x8000, 0)?;
     let directory = fixture.mutate(|pass| {

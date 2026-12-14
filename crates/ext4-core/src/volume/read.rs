@@ -8,6 +8,15 @@ use super::scope::*;
 use crate::SpecialInode;
 use crate::disk_format::inode::InodeInlineData;
 
+/// Casefold affects comparison and routing, not the spelling published after selection.
+/// Never use this projection check to choose a bytewise lookup.
+pub(super) const fn raw_directory_name_is_visible(
+    directory: &DirectoryNode,
+    raw: &RawDirectoryEntry,
+) -> bool {
+    !directory.protection().is_encrypted() && raw.stored_hash().is_none()
+}
+
 /// Establishes the same initialized-map contract for committed and transaction-overlay readers.
 /// The caller independently excludes security.capability in its corresponding xattr view.
 /// # Errors
@@ -1239,9 +1248,10 @@ impl EpochReadView<'_, '_> {
             {
                 return Err(Error::InvalidEncryptionContext);
             }
-            let stored = if parent.inode().flags().has_casefold() {
+            let folded = parent.inode().flags().has_casefold();
+            let stored = if folded && !raw_directory_name_is_visible(parent, &raw) {
                 self.project_directory_name(parent, &raw, crypto)?
-            } else if lookup.plain_bytewise_name(parent.inode()).is_some() {
+            } else if folded || lookup.plain_bytewise_name(parent.inode()).is_some() {
                 match raw.into_unhashed_name() {
                     Some(stored) => stored,
                     None => name.try_to_owned_name()?,
