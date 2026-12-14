@@ -346,6 +346,66 @@ fn inline_file_keeps_its_private_marker_across_the_prefix_boundary() -> Result<(
 }
 
 #[test]
+fn inline_extension_touches_equal_eof_and_preserves_the_prefix_on_conversion() -> Result<()> {
+    // 140 bytes fit the raw inode budget but not its xattr headers. 200 exceed the budget.
+    for conversion in [140_usize, 200] {
+        let mut fixture = inline_fixture()?;
+        let file = fixture.a;
+        let node = NodeId::File(file);
+        let free = fixture.epoch.geometry().free_cluster_count().as_u64();
+        let mut expected = [0_u8; 200];
+        let original = expected.get_mut(..61).ok_or(Error::DeviceRange)?;
+        original.fill(b'p');
+        *original.last_mut().ok_or(Error::DeviceRange)? = b't';
+        let before = Ext4Timestamp::from_seconds(100);
+        fixture.mutate(|pass| {
+            let target = pass.file(file)?;
+            pass.write_file_range(target, FileOffset::ZERO, original)?;
+            let selected = pass.node(node)?;
+            pass.set_times(
+                selected,
+                Ext4Times::new(before, before, before, Some(before)),
+            )
+        })?;
+        assert_eq!(
+            fixture.read(|pass| Ok(pass.load_file(file)?.times().modified()))?,
+            before
+        );
+        for len in [61, 73, conversion] {
+            let size =
+                FileSize::from_bytes(u64::try_from(len).map_err(|_| Error::ArithmeticOverflow)?);
+            let allocation = if len == conversion { 4096 } else { 0 };
+            fixture.mutate(|pass| {
+                let target = pass.file(file)?;
+                pass.extend_file(target, size)?;
+                let staged = pass.staged_node_metadata(node)?;
+                assert_eq!(staged.size(), size);
+                assert_eq!(staged.allocation_size().bytes(), allocation);
+                Ok(())
+            })?;
+            fixture.remount()?;
+            let remaining = fixture.epoch.geometry().free_cluster_count().as_u64();
+            assert_eq!(
+                remaining.checked_add(u64::from(len == conversion)),
+                Some(free)
+            );
+            let metadata = fixture.read(|pass| pass.load_node_metadata(node))?;
+            assert_eq!(metadata.size(), size);
+            assert_eq!(metadata.allocation_size().bytes(), allocation);
+            assert_eq!(metadata.times().modified(), Ext4Timestamp::from_seconds(2));
+            assert_eq!(metadata.times().accessed(), before);
+            let mut actual = [0xa5; 200];
+            assert_eq!(
+                fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+                ReadBytes::from_usize(len)
+            );
+            assert_eq!(actual.get(..len), expected.get(..len));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn full_inline_rewrites_keep_short_suffix_and_extent_fallback() -> Result<()> {
     let mut fixture = inline_fixture()?;
     let file = fixture.a;

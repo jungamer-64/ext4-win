@@ -1257,19 +1257,22 @@ impl MutationResolvePass<'_, '_, '_> {
             if let InodeStorage::InlineData(data) = inode.storage() {
                 let previous = data.file()?;
                 let requested = new_size.to_usize()?;
-                if requested < previous.len() {
-                    return Err(Error::InvalidWriteRange);
-                }
+                let additional = requested
+                    .checked_sub(previous.len())
+                    .ok_or(Error::InvalidWriteRange)?;
                 let capacity = 60_usize
                     .checked_add(raw_inode.writable_inline_xattr_region()?.len())
                     .ok_or(Error::ArithmeticOverflow)?;
                 if requested <= capacity {
-                    let mut payload = memory::repeated_vec(0, requested)?;
-                    let count = core::cmp::min(previous.len(), requested);
-                    memory::copy_exact(
-                        payload.get_mut(..count).ok_or(Error::DeviceRange)?,
-                        previous.get(..count).ok_or(Error::DeviceRange)?,
-                    )?;
+                    // The parsed payload owns the visible prefix. Conversion still reads the
+                    // unchanged raw inode if the larger inline xattr layout does not fit.
+                    let mut payload = inode.into_inline_file_bytes()?;
+                    payload
+                        .try_reserve_exact(additional)
+                        .map_err(|_| Error::OutOfMemory)?;
+                    for _ in 0..additional {
+                        payload.try_push(0)?;
+                    }
                     if pass.mutation.store_inline_file(&mut raw_inode, &payload)? {
                         pass.mutation.retire_file_privileges(&mut raw_inode)?;
                         raw_inode.touch_contents(pass.now)?;
