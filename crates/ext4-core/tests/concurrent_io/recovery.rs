@@ -287,6 +287,13 @@ fn track_truncation_to_zero(fixture: &mut Fixture) -> Result<()> {
     let flags_offset = inode.checked_add(32).ok_or(Error::DeviceRange)?;
     let flags = fixture_u32(&disk.filesystem, flags_offset)?;
     disk.encode_inode(node, flags, None)?;
+    track_legacy_chain_head(disk, node)
+}
+
+/// Adds a linked file with a terminal next pointer to the fixture's orphan chain.
+/// # Errors
+/// Returns fixture superblock offset or checksum image failures.
+fn track_legacy_chain_head(disk: &mut Disk, node: NodeId) -> Result<()> {
     for (target, byte) in disk
         .filesystem
         .get_mut(1256..1260)
@@ -309,6 +316,47 @@ fn track_truncation_to_zero(fixture: &mut Fixture) -> Result<()> {
     {
         *target = byte;
     }
+    Ok(())
+}
+
+#[test]
+fn orphan_recovery_preserves_linked_extent_when_no_tail_needs_truncation() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let file = fixture.b;
+    let node = NodeId::File(file);
+    let free = fixture.epoch.geometry().free_cluster_count();
+    let before = fixture.read(|pass| pass.load_node_metadata(node))?;
+    let width = u64::from(fixture.epoch.geometry().block_size().bytes());
+    assert_eq!(before.size().bytes(), 1);
+    assert_eq!(before.allocation_size().bytes(), width);
+    track_legacy_chain_head(&mut fixture.disk, node)?;
+
+    for _ in 0..2 {
+        fixture.remount()?;
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, 1256)?, 0);
+        assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+        let current = fixture.read(|pass| pass.load_node_metadata(node))?;
+        assert_eq!(current.size(), before.size());
+        assert_eq!(current.allocation_size(), before.allocation_size());
+        let mut actual = [0];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+            ReadBytes::from_usize(1)
+        );
+        assert_eq!(&actual, b"b");
+    }
+
+    let next_block = FileOffset::from_bytes(width);
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.write_file_range(file, next_block, b"c")
+    })?;
+    let mut actual = [0];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, next_block, &mut actual))?,
+        ReadBytes::from_usize(1)
+    );
+    assert_eq!(&actual, b"c");
     Ok(())
 }
 

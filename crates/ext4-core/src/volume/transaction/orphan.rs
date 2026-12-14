@@ -10,15 +10,41 @@ use crate::{QuotaBytes, QuotaInodes};
 /// Maximum data-block references released in one batch, additionally split at group boundaries.
 const RELEASE_BLOCK_BUDGET: u64 = 1024;
 
+/// Post-batch ownership relative to the committed base kept by the mount.
+#[derive(Debug)]
+enum OrphanClusterCompletion {
+    /// Keep the validated base without copying its runs.
+    Unchanged,
+    /// Install the allocation counts corresponding to checkpointed home metadata.
+    Replace(ClusterReferenceIndex),
+}
+
 /// State revealed only after the admitted batch persistence protocol completes.
 #[derive(Debug)]
 pub(in crate::volume) struct OrphanBatchCompletion {
     /// Journal cursor for a journaled batch; direct home updates have no journal cursor.
-    pub(in crate::volume) journal: Option<PreparedCleanJournal>,
-    /// Allocation counts corresponding to checkpointed home metadata.
-    pub(in crate::volume) clusters: ClusterReferenceIndex,
+    journal: Option<PreparedCleanJournal>,
+    /// Allocation ownership after checkpoint.
+    clusters: OrphanClusterCompletion,
     /// Primary metadata including a possibly advanced fallback head.
-    pub(in crate::volume) superblock: Superblock,
+    superblock: Superblock,
+}
+
+impl OrphanBatchCompletion {
+    /// Returns the checkpointed primary, any replacement allocation index, and journal cursor.
+    pub(in crate::volume) fn into_parts(
+        self,
+    ) -> (
+        Superblock,
+        Option<ClusterReferenceIndex>,
+        Option<PreparedCleanJournal>,
+    ) {
+        let clusters = match self.clusters {
+            OrphanClusterCompletion::Unchanged => None,
+            OrphanClusterCompletion::Replace(index) => Some(index),
+        };
+        (self.superblock, clusters, self.journal)
+    }
 }
 
 /// Prepares all failure-prone work before a bounded batch issues its first media effect.
@@ -53,6 +79,7 @@ pub(in crate::volume) fn prepare_orphan_batch(
         return Err(Error::InvalidOrphanTracking);
     }
     let mut inode = RecoverableOrphanInode::parse(raw)?;
+    let truncating = matches!(&inode, RecoverableOrphanInode::Truncating(_));
     let quotas = superblock.has_internal_quotas();
     let ownership = if quotas {
         Some((
@@ -103,7 +130,16 @@ pub(in crate::volume) fn prepare_orphan_batch(
             retired_inodes,
         )?;
     }
-    let (clusters, mut next_superblock) = mutation.committed_cluster_state()?;
+    let (clusters, mut next_superblock) = if truncating && mutation.cluster_deltas.is_empty() {
+        mutation.volume.committed_clusters()?.validate_deltas(&[])?;
+        (
+            OrphanClusterCompletion::Unchanged,
+            mutation.committed_superblock()?,
+        )
+    } else {
+        let (index, next_superblock) = mutation.committed_cluster_state()?;
+        (OrphanClusterCompletion::Replace(index), next_superblock)
+    };
     let mut metadata = mutation.recovery_images()?.into_blocks();
     if matches!(progress, OrphanProgress::Complete) {
         clear_orphan_tracking(

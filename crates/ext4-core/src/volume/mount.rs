@@ -1318,10 +1318,12 @@ impl MountOperation {
                         });
                     }
                     StorageRequestSequenceStep::Finished(completion) => {
-                        mount.image.superblock = completion.superblock;
-                        mount.image.clusters = Some(completion.clusters);
-                        mount.image.journal =
-                            completion.journal.map(PreparedCleanJournal::into_clean);
+                        let (superblock, clusters, journal) = completion.into_parts();
+                        mount.image.superblock = superblock;
+                        if let Some(clusters) = clusters {
+                            mount.image.clusters = Some(clusters);
+                        }
+                        mount.image.journal = journal.map(PreparedCleanJournal::into_clean);
                         self.state = MountState::RecoveringOrphans(mount);
                     }
                 },
