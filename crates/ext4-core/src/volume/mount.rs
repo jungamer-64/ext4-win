@@ -1283,10 +1283,6 @@ impl MountOperation {
                     }
                     StorageRequestSequenceStep::Finished(journal) => {
                         recovered.image.journal = Some(journal.into_clean());
-                        self.filesystem = StorageTranscript::new(
-                            StorageTarget::Filesystem,
-                            self.filesystem.len(),
-                        );
                         self.state = match self.access {
                             super::MountAccess::ReadWrite => {
                                 MountState::RecoveringOrphans(recovered)
@@ -1419,6 +1415,19 @@ impl MountOperation {
         )))
     }
 
+    /// Starts a fully owned marker sequence; its source reads will not be replayed.
+    fn begin_session_writes(
+        &mut self,
+        recovered: UnpublishedMount,
+        sequence: StorageRequestSequence<PreparedCleanJournal>,
+    ) {
+        self.filesystem = StorageTranscript::new(StorageTarget::Filesystem, self.filesystem.len());
+        self.state = MountState::SessionWrites {
+            recovered,
+            sequence,
+        };
+    }
+
     /// Prepares the read-only completion images without retaining their scratch in other phases.
     #[inline(never)]
     fn finish_read_only(mut self: Box<Self>, mut recovered: UnpublishedMount) -> MountStep {
@@ -1454,10 +1463,7 @@ impl MountOperation {
             Ok(Some((superblock, sequence))) => {
                 recovered.image.superblock = superblock;
                 recovered.image.journal = None;
-                self.state = MountState::SessionWrites {
-                    recovered,
-                    sequence,
-                };
+                self.begin_session_writes(recovered, sequence);
             }
             Ok(None) => self.state = MountState::ReadyToPublish(recovered),
             Err(Error::OperationSuspended) => {
@@ -1785,13 +1791,10 @@ impl MountOperation {
                     destination,
                     cluster_destination,
                 };
-                self.state = match sequence {
-                    Some(sequence) => MountState::SessionWrites {
-                        recovered,
-                        sequence,
-                    },
-                    None => MountState::RecoveringOrphans(recovered),
-                };
+                match sequence {
+                    Some(sequence) => self.begin_session_writes(recovered, sequence),
+                    None => self.state = MountState::RecoveringOrphans(recovered),
+                }
             }
             Err(Error::OperationSuspended) => {
                 self.state = MountState::PreparingMarker(indexed);
