@@ -1602,7 +1602,7 @@ impl MetadataMutation<'_, '_> {
     ) -> Result<()> {
         let block_size = self.volume.superblock.block_size();
         let required = tree.required_metadata_blocks(block_size)?;
-        let mut metadata_blocks = memory::copied_slice(tree.metadata_blocks())?;
+        let mut metadata_blocks = tree.take_metadata_blocks();
         while metadata_blocks.len() < required {
             metadata_blocks.try_push(self.allocate_cluster()?)?;
         }

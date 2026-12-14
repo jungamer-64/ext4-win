@@ -646,6 +646,12 @@ impl MutableExtentTree {
         self.metadata_blocks.as_slice()
     }
 
+    /// Transfers the ordered reservations to staging for adjustment before serialization.
+    #[must_use]
+    pub(crate) fn take_metadata_blocks(&mut self) -> Vec<BlockAddress> {
+        core::mem::take(&mut self.metadata_blocks)
+    }
+
     /// Replaces external extent metadata block reservations.
     pub fn set_metadata_blocks(&mut self, metadata_blocks: Vec<BlockAddress>) {
         self.metadata_blocks = metadata_blocks;
@@ -1700,7 +1706,12 @@ mod tests {
         for block in 100..106 {
             reserved.try_push(BlockAddress::new(block))?;
         }
+        let allocation = reserved.as_ptr();
         tree.set_metadata_blocks(reserved);
+        let reservations = tree.take_metadata_blocks();
+        assert!(tree.metadata_blocks().is_empty());
+        assert_eq!(reservations.as_ptr(), allocation);
+        tree.set_metadata_blocks(reservations);
         let serialized = tree.serialize(block_size, context)?;
         assert!(
             serialized

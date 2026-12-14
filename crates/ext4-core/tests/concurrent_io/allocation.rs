@@ -61,9 +61,9 @@ fn fragmented_truncation_keeps_early_blocks_and_releases_the_clipped_and_later_e
 fn repeated_sparse_writes_publish_the_latest_external_extent_tree() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
-    let stride = u64::from(fixture.epoch.geometry().block_size().bytes())
-        .checked_mul(2)
-        .ok_or(Error::ArithmeticOverflow)?;
+    let free_before = fixture.epoch.geometry().free_cluster_count();
+    let width = u64::from(fixture.epoch.geometry().block_size().bytes());
+    let stride = width.checked_mul(2).ok_or(Error::ArithmeticOverflow)?;
     let markers = b"123456789";
     fixture.mutate(|pass| {
         let selected = pass.file(file)?;
@@ -93,6 +93,18 @@ fn repeated_sparse_writes_publish_the_latest_external_extent_tree() -> Result<()
             assert_eq!(bytes, [0, marker]);
         }
     }
+
+    // Returning to the original one-block file must release the external leaf too.
+    fixture.mutate(|pass| {
+        let selected = pass.file(file)?;
+        pass.truncate_file(selected, FileSize::from_bytes(1))
+    })?;
+    fixture.remount()?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, depth)? & 0xffff, 0);
+    assert_eq!(fixture.epoch.geometry().free_cluster_count(), free_before);
+    let metadata = fixture.read(|pass| pass.load_node_metadata(NodeId::File(file)))?;
+    assert_eq!(metadata.size().bytes(), 1);
+    assert_eq!(metadata.allocation_size().bytes(), width);
     Ok(())
 }
 
