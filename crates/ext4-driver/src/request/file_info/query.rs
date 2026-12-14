@@ -30,12 +30,12 @@ enum QueryFilePlan {
         /// Selects the stored per-link alias rather than a volume-relative long name.
         alternate: bool,
     },
-    /// FILE_OBJECT state was packed into driver-owned storage.
-    Complete {
+    /// FILE_OBJECT position packed into a fixed-size record before output access.
+    Position {
         /// Caller output capacity.
         length: IrpBufferLength,
-        /// Fully initialized staging buffer.
-        output: DriverVec<u8>,
+        /// Fully initialized position record.
+        record: [u8; POSITION_INFORMATION_SIZE],
         /// Information length produced by the selected packer.
         completion: IrpCompletion,
     },
@@ -121,14 +121,13 @@ pub(super) fn query_file_information(
                 });
             }
             QueryFileInformationClass::Position => {
-                let mut output = DriverVec::try_repeated_copy(0_u8, length.as_usize())?;
-                let completion = pack_position_information(
-                    output.as_mut_slice(),
+                let (record, completion) = prepare_position_information(
+                    length.as_usize(),
                     information_position(file_object),
                 )?;
-                return Ok::<_, DriverError>(QueryFilePlan::Complete {
+                return Ok(QueryFilePlan::Position {
                     length,
-                    output,
+                    record,
                     completion,
                 });
             }
@@ -192,14 +191,18 @@ pub(super) fn query_file_information(
             deletion,
             stream_sizes,
         } => (length, information_class, node, deletion, stream_sizes),
-        QueryFilePlan::Complete {
+        QueryFilePlan::Position {
             length,
-            output,
+            record,
             completion,
         } => {
             request.with_active(|active| {
-                memory::copy_exact(active.buffered_output(length)?, output.as_slice())?;
-                Ok::<_, DriverError>(())
+                // Initialize the full authorized output as before, but copy only the record.
+                let prefix = active
+                    .buffered_output(length)?
+                    .get_mut(..POSITION_INFORMATION_SIZE)
+                    .ok_or(DriverError::InternalInvariantViolation)?;
+                memory::copy_exact(prefix, &record)
             })?;
             return Ok(completion);
         }
@@ -1182,13 +1185,30 @@ fn pack_case_sensitive_information(
     IrpCompletion::from_usize(size)
 }
 
+/// Fixed size of the WDK FILE_POSITION_INFORMATION record.
+const POSITION_INFORMATION_SIZE: usize = core::mem::size_of::<wdk_sys::FILE_POSITION_INFORMATION>();
+
+/// Prepares the position record without borrowing or initializing the caller's output.
+/// # Errors
+/// Returns buffer-too-small when the caller cannot receive the complete record.
+fn prepare_position_information(
+    capacity: usize,
+    position: i64,
+) -> DriverResult<([u8; POSITION_INFORMATION_SIZE], IrpCompletion)> {
+    if capacity < POSITION_INFORMATION_SIZE {
+        return Err(DriverError::BufferTooSmall);
+    }
+    let mut record = [0; POSITION_INFORMATION_SIZE];
+    let completion = pack_position_information(&mut record, position)?;
+    Ok((record, completion))
+}
+
 /// Packs FILE_POSITION_INFORMATION.
 /// # Errors
 ///
 /// Returns an error when the output buffer is too small for `FILE_POSITION_INFORMATION`.
 fn pack_position_information(output: &mut [u8], position: i64) -> DriverResult<IrpCompletion> {
-    let size = core::mem::size_of::<wdk_sys::FILE_POSITION_INFORMATION>();
-    let mut writer = fixed_record_writer(output, size)?;
+    let mut writer = fixed_record_writer(output, POSITION_INFORMATION_SIZE)?;
     writer.write_i64(
         WireOffset::new(core::mem::offset_of!(
             wdk_sys::FILE_POSITION_INFORMATION,
@@ -1196,7 +1216,7 @@ fn pack_position_information(output: &mut [u8], position: i64) -> DriverResult<I
         )),
         position,
     )?;
-    IrpCompletion::from_usize(size)
+    IrpCompletion::from_usize(POSITION_INFORMATION_SIZE)
 }
 
 /// Observes the Windows position field without granting synchronous read/write cursor authority.

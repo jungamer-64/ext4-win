@@ -8,6 +8,29 @@ use crate::request::file_info::test_support::*;
 use alloc::vec;
 
 #[test]
+fn position_information_plans_a_fixed_record_for_exact_and_oversized_output() {
+    for (capacity, position) in [(8, 0x0102_0304_0506_0708_i64), (37, -2_i64)] {
+        let prepared = super::prepare_position_information(capacity, position);
+        assert!(prepared.is_ok());
+        let Ok((record, completion)) = prepared else {
+            return;
+        };
+        assert_eq!(record, position.to_le_bytes());
+        assert_eq!(Ok(completion), crate::irp::IrpCompletion::from_usize(8));
+    }
+}
+
+#[test]
+fn position_information_rejects_short_output_before_mapping() {
+    for capacity in [0, 7] {
+        assert!(matches!(
+            super::prepare_position_information(capacity, 19),
+            Err(DriverError::BufferTooSmall)
+        ));
+    }
+}
+
+#[test]
 fn unnamed_stream_information_has_exact_windows_record_and_preserves_short_output() {
     let sizes = crate::kernel::stream::StreamSizes::EMPTY;
     for capacity in [0, 23, 31, 32, 37] {
