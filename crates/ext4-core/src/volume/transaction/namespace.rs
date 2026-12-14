@@ -1930,13 +1930,13 @@ impl MetadataMutation<'_, '_> {
                 Err(Error::UnsupportedJournal)
             };
         }
-        let mut parent = self.raw_inode_for_policy(parent)?.parse()?;
+        let mut parent = self.inode_for_policy(parent)?;
         if parent.kind() != InodeKind::Directory || parent.protection().is_encrypted() {
             return Err(Error::UnsupportedJournal);
         }
         let binding = match change {
             NamespaceChange::Create | NamespaceChange::Link => {
-                let child = self.raw_inode_for_policy(target)?.parse()?;
+                let child = self.inode_for_policy(target)?;
                 if child.kind() == InodeKind::Directory && change == NamespaceChange::Link {
                     return Err(Error::UnsupportedJournal);
                 }
@@ -2190,8 +2190,7 @@ impl MetadataMutation<'_, '_> {
                 } = record
                     && *parent == inode.id()
                     && (self.replay_inode_bit(*child)? == BitmapBitState::Free
-                        || self.raw_inode_for_policy(*child)?.parse()?.kind()
-                            == InodeKind::Directory)
+                        || self.inode_for_policy(*child)?.kind() == InodeKind::Directory)
                 {
                     structural_change = true;
                     break;
@@ -2228,7 +2227,7 @@ impl MetadataMutation<'_, '_> {
             self.volume
                 .superblock
                 .require_namespace_inode(entry.inode())?;
-            let inode = self.raw_inode_for_policy(entry.inode())?.parse()?;
+            let inode = self.inode_for_policy(entry.inode())?;
             if inode.kind() == InodeKind::Directory {
                 *links = links.directory_incremented(
                     self.volume
