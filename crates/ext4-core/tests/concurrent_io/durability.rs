@@ -3,6 +3,106 @@
 use super::*;
 
 #[test]
+fn inline_growth_orders_one_padded_prefix_then_the_appended_bytes() -> Result<()> {
+    let mut fixture = inline_fixture()?;
+    let file = fixture.a;
+    let appended = [b'z'; 200];
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let (resolved, ()) = fixture.disk.resolve(
+        &fixture.profile,
+        &fixture.epoch,
+        &fixture.coordinator,
+        ticket,
+        &mut PlainCrypto,
+        |pass| {
+            let selected = pass.file(file)?;
+            pass.write_file_range(selected, FileOffset::from_bytes(1), &appended)
+        },
+    )?;
+    let prepared = resolved
+        .reserve(
+            fixture.coordinator.grant_intent(ticket),
+            &fixture.coordinator,
+        )?
+        .prepare_commit(
+            fixture
+                .coordinator
+                .acquire_commit(ticket)?
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache,
+        )?;
+    let mut writes = prepared.start();
+    let mut prefix = vec![0_u8; 4096];
+    *prefix.first_mut().ok_or(Error::DeviceRange)? = b'a';
+    let mut base = None;
+    for (relative, expected) in [(0, prefix.as_slice()), (1, appended.as_slice())] {
+        let StorageRequestSequenceStep::Submit { request, suspended } = writes.advance() else {
+            return Err(Error::DeviceIo);
+        };
+        let StorageRequest::Write {
+            target: StorageTarget::Filesystem,
+            offset,
+            buffer,
+        } = &request
+        else {
+            return Err(Error::DeviceIo);
+        };
+        let physical = *base.get_or_insert(offset.get());
+        assert!(physical.is_multiple_of(4096));
+        assert_eq!(
+            offset.get(),
+            physical
+                .checked_add(relative)
+                .ok_or(Error::ArithmeticOverflow)?
+        );
+        assert_eq!(buffer.len(), expected.len());
+        assert_eq!(buffer.first(), expected.first());
+        assert_eq!(buffer.as_slice(), expected);
+        writes = suspended.complete(fixture.disk.complete(request)?)?;
+    }
+    let StorageRequestSequenceStep::Finished(ordered) = writes.advance() else {
+        return Err(Error::DeviceIo);
+    };
+    let (flush, pending) = ordered.submit();
+    assert!(matches!(
+        flush,
+        StorageRequest::Flush {
+            target: StorageTarget::Filesystem
+        }
+    ));
+    let payloads = pending.complete(fixture.disk.complete(flush)?)?;
+    let payloads = fixture.disk.sequence(payloads)?;
+    let commit = fixture.disk.transfer(payloads.submit())?;
+    let durability = fixture.disk.transfer(commit.submit())?;
+    let (commit_flush, pending) = durability.submit();
+    let durable = pending.complete(fixture.disk.complete(commit_flush)?)?;
+    let (epoch, checkpoint) = durable
+        .publish(
+            fixture
+                .coordinator
+                .acquire_visibility(ticket)
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+        )
+        .map_err(|(error, _)| error)?
+        .into_parts();
+    fixture.cache.publish(&epoch);
+    fixture.epoch = epoch;
+    drop(checkpoint);
+    fixture.remount()?;
+    let mut actual = [0; 202];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+        ReadBytes::from_usize(201),
+    );
+    assert_eq!(actual.first(), Some(&b'a'));
+    assert_eq!(actual.get(1..201), Some(appended.as_slice()));
+    Ok(())
+}
+
+#[test]
 fn fresh_ordered_hole_emits_one_padded_block_before_journal_persistence() -> Result<()> {
     for following_overwrite in [false, true] {
         let mut fixture = Fixture::new()?;

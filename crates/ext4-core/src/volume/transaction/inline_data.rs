@@ -127,6 +127,9 @@ impl MetadataMutation<'_, '_> {
         let mut tree = MutableExtentTree::from_extents(Vec::new())?;
         let new_size = match data {
             InodeInlineData::File(payload) => {
+                let may_fill_initializer = inode.data_persistence() == FileDataPersistence::Ordered
+                    && !inode.protection().is_encrypted()
+                    && self.volume.superblock.blocks_per_cluster().as_u32() == 1;
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "width comes from validated BlockSize and is at least 1024 bytes"
@@ -136,8 +139,20 @@ impl MetadataMutation<'_, '_> {
                     let logical = LogicalBlock::try_from(
                         u64::try_from(index).map_err(|_| Error::ArithmeticOverflow)?,
                     )?;
+                    // Chunks visit each logical block of the new tree exactly once.
+                    let initializer = may_fill_initializer.then_some(self.file_writes.len());
                     let physical = self.allocate_extent_block(&tree, logical)?;
                     tree.insert_or_extend_initialized(logical, physical)?;
+                    if let Some(initializer) = initializer
+                        && self.fill_fresh_ordered_initializer(
+                            initializer,
+                            physical,
+                            0..chunk.len(),
+                            chunk,
+                        )?
+                    {
+                        continue;
+                    }
                     let mut bytes = memory::repeated_vec(0, width)?;
                     memory::copy_exact(
                         bytes.get_mut(..chunk.len()).ok_or(Error::DeviceRange)?,

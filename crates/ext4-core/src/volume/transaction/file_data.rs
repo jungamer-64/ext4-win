@@ -53,6 +53,44 @@ struct OverwriteBlock {
     source: core::ops::Range<usize>,
 }
 
+impl MetadataMutation<'_, '_> {
+    /// Fills the exact single zero image just appended by a fresh cluster allocation.
+    /// # Errors
+    /// Returns a block-coordinate, byte-range, or checked-copy failure.
+    pub(super) fn fill_fresh_ordered_initializer(
+        &mut self,
+        append_index: usize,
+        physical: BlockAddress,
+        range: core::ops::Range<usize>,
+        bytes: &[u8],
+    ) -> Result<bool> {
+        let block_size = self.volume.superblock.block_size();
+        let offset = block_size.offset_of(physical)?;
+        let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+        let Some((earlier, [initializer])) = self.file_writes.split_at_mut_checked(append_index)
+        else {
+            return Ok(false);
+        };
+        if initializer.persistence != FileDataPersistence::Ordered
+            || initializer.block != physical
+            || initializer.write.offset != offset
+            || initializer.write.bytes.len() != width
+            || earlier.iter().any(|write| write.block == physical)
+        {
+            return Ok(false);
+        }
+        memory::copy_exact(
+            initializer
+                .write
+                .bytes
+                .get_mut(range)
+                .ok_or(Error::DeviceRange)?,
+            bytes,
+        )?;
+        Ok(true)
+    }
+}
+
 impl MutationResolvePass<'_, '_, '_> {
     /// Resolves the entire overwrite before staging any data or acquiring allocation authority.
     /// # Errors
@@ -905,7 +943,7 @@ impl MutationResolvePass<'_, '_, '_> {
                     let block_end = start.checked_add(chunk).ok_or(Error::ArithmeticOverflow)?;
                     let payload = bytes.get(completed..end).ok_or(Error::DeviceRange)?;
                     if let Some(initializer) = initializer
-                        && self.fill_fresh_ordered_initializer(
+                        && self.mutation.fill_fresh_ordered_initializer(
                             initializer,
                             physical,
                             start..block_end,
@@ -937,43 +975,6 @@ impl MutationResolvePass<'_, '_, '_> {
             completed = end;
         }
         Ok(())
-    }
-
-    /// Fills the exact single zero image just appended by a fresh cluster allocation.
-    /// # Errors
-    /// Returns a block-coordinate, byte-range, or checked-copy failure.
-    fn fill_fresh_ordered_initializer(
-        &mut self,
-        append_index: usize,
-        physical: BlockAddress,
-        range: core::ops::Range<usize>,
-        bytes: &[u8],
-    ) -> Result<bool> {
-        let block_size = self.mutation.volume.superblock.block_size();
-        let offset = block_size.offset_of(physical)?;
-        let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
-        let Some((earlier, [initializer])) =
-            self.mutation.file_writes.split_at_mut_checked(append_index)
-        else {
-            return Ok(false);
-        };
-        if initializer.persistence != FileDataPersistence::Ordered
-            || initializer.block != physical
-            || initializer.write.offset != offset
-            || initializer.write.bytes.len() != width
-            || earlier.iter().any(|write| write.block == physical)
-        {
-            return Ok(false);
-        }
-        memory::copy_exact(
-            initializer
-                .write
-                .bytes
-                .get_mut(range)
-                .ok_or(Error::DeviceRange)?,
-            bytes,
-        )?;
-        Ok(true)
     }
 
     /// Stages a plaintext write into an encrypted inode stream without EOF limits.
