@@ -699,13 +699,15 @@ fn reparse_path_units(
     range: WireRange,
 ) -> DriverResult<DriverVec<u16>> {
     let bytes = input.range(range)?;
-    let mut units = DriverVec::new();
     let (chunks, remainder) = bytes.as_chunks::<2>();
     if !remainder.is_empty() {
         return Err(DriverError::InvalidParameter);
     }
+    let mut units = DriverVec::try_with_capacity(chunks.len())?;
     for chunk in chunks {
-        units.try_push(u16::from_le_bytes(*chunk))?;
+        units
+            .push_reserved_owned(u16::from_le_bytes(*chunk))
+            .map_err(|error| error.into_parts().0)?;
     }
     Ok(units)
 }
@@ -1067,6 +1069,31 @@ mod tests {
         };
         assert_eq!(parsed.target().bytes(), expected.as_slice());
         assert!(parsed.is_relative());
+    }
+
+    #[test]
+    fn long_unicode_relative_symlink_preserves_substitute_path() {
+        let mut target = alloc::string::String::from("reports\\");
+        target.push_str(&"quarterly-".repeat(18));
+        target.push_str("é😀.txt");
+        let mut output = [0_u8; 1024];
+        let packed = pack_fsctl_target(target.as_bytes(), true, &mut output);
+        assert!(matches!(packed, Ok(ReparseQueryOutput::Complete(_))));
+        let Ok(ReparseQueryOutput::Complete(length)) = packed else {
+            return;
+        };
+        let input = output.get(..length);
+        assert!(input.is_some());
+        let Some(input) = input else {
+            return;
+        };
+        let decoded = decode_symlink_fixture(input);
+        assert!(decoded.is_ok());
+        let Ok(decoded) = decoded else {
+            return;
+        };
+        assert_eq!(decoded.target().bytes(), target.as_bytes());
+        assert!(decoded.is_relative());
     }
 
     #[test]

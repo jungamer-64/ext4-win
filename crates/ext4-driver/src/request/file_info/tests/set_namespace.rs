@@ -267,6 +267,32 @@ fn namespace_target_distinguishes_opened_parent_from_volume_root() {
 }
 
 #[test]
+fn long_unicode_namespace_target_preserves_exact_leaf() {
+    let mut leaf = "quarterly-".repeat(18);
+    leaf.push_str("é😀.txt");
+    let units: Vec<u16> = "\\projects\\"
+        .encode_utf16()
+        .chain(leaf.encode_utf16())
+        .collect();
+    let input = namespace_information_input(&units);
+    assert!(input.is_some());
+    let Some(input) = input else {
+        return;
+    };
+    let expected: Vec<u16> = leaf.encode_utf16().collect();
+    for (resolved, parents) in [(None, 1), (Some(DirectoryNodeId::ROOT), 0)] {
+        let decoded = super::NamespaceTargetPath::decode(&input, DirectoryNodeId::ROOT, resolved);
+        assert!(decoded.is_ok());
+        let Ok(decoded) = decoded else {
+            return;
+        };
+        assert_eq!(decoded.parent(), DirectoryNodeId::ROOT);
+        assert_eq!(decoded.parents().len(), parents);
+        assert_eq!(decoded.target_name().utf16(), expected.as_slice());
+    }
+}
+
+#[test]
 fn root_directory_requires_the_io_manager_resolved_parent() {
     let mut input = [0_u8; super::FILE_NAMESPACE_ROOT_DIRECTORY_OFFSET + 8];
     let Some(root_directory) = input.get_mut(

@@ -3161,14 +3161,16 @@ fn utf16_units_from_le_bytes(bytes: &[u8]) -> DriverResult<DriverVec<u16>> {
     if bytes.len() & 1 != 0 {
         return Err(DriverError::InvalidParameter);
     }
-    let mut units = DriverVec::new();
     let (chunks, remainder) = bytes.as_chunks::<2>();
     if !remainder.is_empty() {
         return Err(DriverError::InvalidParameter);
     }
+    let mut units = DriverVec::try_with_capacity(chunks.len())?;
     for chunk in chunks {
         let unit = u16::from_le_bytes(*chunk);
-        units.try_push(unit)?;
+        units
+            .push_reserved_owned(unit)
+            .map_err(|error| error.into_parts().0)?;
     }
     Ok(units)
 }
