@@ -611,15 +611,16 @@ impl MutableExtentTree {
     /// # Errors
     /// Returns an invalid mapping, coordinate overflow, or allocation/normalization failure.
     pub(crate) fn initialize_block(&mut self, logical: LogicalBlock) -> Result<BlockAddress> {
-        let extent = self
+        let (index, extent) = self
             .extents
             .iter()
-            .find(|extent| {
+            .copied()
+            .enumerate()
+            .find(|(_, extent)| {
                 extent.initialization == ExtentInitialization::Uninitialized
                     && logical.as_u64() >= extent.logical_start.as_u64()
                     && logical.as_u64() < extent.end_logical()
             })
-            .copied()
             .ok_or(Error::InvalidExtentTree)?;
         let physical = extent.physical_at(logical)?;
         let prefix = logical
@@ -633,6 +634,23 @@ impl MutableExtentTree {
             .and_then(|value| value.checked_sub(1))
             .ok_or(Error::InvalidExtentTree)?;
         let initialized = Extent::initialized(logical, ExtentLength::new(1)?, physical);
+        // A singleton keeps its bounds, but changing its state can merge either neighbor.
+        if prefix == 0
+            && suffix == 0
+            && self.extents.capacity() <= self.extents.len().saturating_mul(2).max(4)
+            && let Some((before, [_, after @ ..])) = self.extents.split_at_checked(index)
+            && before
+                .last()
+                .is_none_or(|left| matches!(merge_adjacent_extents(*left, initialized), Ok(None)))
+            && after
+                .first()
+                .is_none_or(|right| matches!(merge_adjacent_extents(initialized, *right), Ok(None)))
+            && already_normalized(&self.extents)
+            && let Some(slot) = self.extents.get_mut(index)
+        {
+            *slot = initialized;
+            return Ok(physical);
+        }
         let unwritten_suffix = || -> Result<Extent> {
             let next = LogicalBlock::try_from(
                 logical
@@ -2204,6 +2222,81 @@ mod tests {
             [
                 isolated,
                 Extent::initialized(logical(4), ExtentLength::new(4)?, block(100))
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_singleton_initializes_in_place_without_changing_neighbors() -> crate::Result<()> {
+        use super::BlockMapping;
+
+        let logical = LogicalBlock::from_u32;
+        let block = BlockAddress::new;
+        let one = ExtentLength::new(1)?;
+        let left = Extent::initialized(logical(0), one, block(100));
+        let right = Extent::initialized(logical(2), one, block(300));
+        let mut tree = MutableExtentTree::from_extents(alloc::vec![
+            left,
+            Extent::uninitialized(logical(1), one, block(200)),
+            right,
+        ])?;
+        let storage = tree.extents().as_ptr();
+        let capacity = tree.extents.capacity();
+        assert_eq!(tree.map_logical(logical(1)), BlockMapping::Uninitialized);
+        assert_eq!(tree.initialize_block(logical(1))?, block(200));
+        assert_eq!(tree.extents().as_ptr(), storage);
+        assert_eq!(tree.extents.capacity(), capacity);
+        assert_eq!(
+            tree.extents(),
+            [
+                left,
+                Extent::initialized(logical(1), one, block(200)),
+                right
+            ]
+        );
+        for (index, physical) in [(0, 100), (1, 200), (2, 300)] {
+            assert_eq!(
+                tree.map_logical(logical(index)),
+                BlockMapping::Physical(block(physical))
+            );
+        }
+
+        let mut adjoining = MutableExtentTree::from_extents(alloc::vec![
+            left,
+            Extent::uninitialized(logical(1), one, block(299)),
+            right,
+        ])?;
+        assert_eq!(adjoining.initialize_block(logical(1))?, block(299));
+        assert_eq!(
+            adjoining.extents(),
+            [
+                left,
+                Extent::initialized(logical(1), ExtentLength::new(2)?, block(299))
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn singleton_cannot_merge_with_maximum_initialized_length() -> crate::Result<()> {
+        let logical = LogicalBlock::from_u32;
+        let block = BlockAddress::new;
+        let one = ExtentLength::new(1)?;
+        let maximum = ExtentLength::new(32_768)?;
+        let left = Extent::initialized(logical(0), maximum, block(100));
+        let mut tree = MutableExtentTree::from_extents(alloc::vec![
+            left,
+            Extent::uninitialized(logical(32_768), one, block(32_868)),
+        ])?;
+        let storage = tree.extents().as_ptr();
+        assert_eq!(tree.initialize_block(logical(32_768))?, block(32_868));
+        assert_eq!(tree.extents().as_ptr(), storage);
+        assert_eq!(
+            tree.extents(),
+            [
+                left,
+                Extent::initialized(logical(32_768), one, block(32_868))
             ]
         );
         Ok(())
