@@ -1492,11 +1492,18 @@ impl EpochReadView<'_, '_> {
         let position = InodeBitmapPosition::from_inode(&self.superblock, id)?;
         let descriptor =
             BlockGroupDescriptor::read_from(&mut self.device, &self.superblock, position.group())?;
-        let bytes = descriptor.read_bitmap(
-            &mut self.device,
-            &self.superblock,
-            AllocationBitmapKind::Inode,
-        )?;
+        let bytes = match descriptor.inode_bitmap_initialization() {
+            AllocationBitmapInitialization::Initialized => descriptor.read_bitmap(
+                &mut self.device,
+                &self.superblock,
+                AllocationBitmapKind::Inode,
+            )?,
+            AllocationBitmapInitialization::Uninitialized => {
+                // The first allocation can be staged while the committed group still
+                // has only its implicit bitmap, including any reserved inodes.
+                materialize_uninitialized_inode_bitmap(&self.superblock, position.group())?
+            }
+        };
         if inode_bitmap_bit_state(&bytes, position)? != BitmapBitState::Used {
             return Ok(None);
         }
@@ -1631,5 +1638,86 @@ impl EpochReadView<'_, '_> {
         } else {
             DirectoryChecksum::None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::storage::StorageTranscript;
+    use crate::{CompletedStorageTransfer, StorageCompletion, StorageRequest, StorageTarget};
+    use std::io::{Read, Seek, SeekFrom};
+
+    /// # Errors
+    /// Returns fixture I/O, checksum, geometry or replay failures.
+    /// # Panics
+    /// Fails if a committed lookup reads an implicit bitmap or loses an initialized inode.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "the harness checks allocation and lower reads while fixture failures propagate"
+    )]
+    fn committed_inode_lookup_uses_the_implicit_bitmap_before_first_allocation() -> Result<()> {
+        let mut image = std::fs::File::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tools/xtask/fixtures/journal/external-1k-v2-32.filesystem.img"
+        ))
+        .map_err(|_| Error::DeviceIo)?;
+        let length = DeviceLength::from_bytes(image.metadata().map_err(|_| Error::DeviceIo)?.len());
+        let mut primary = [0_u8; 1024];
+        image
+            .seek(SeekFrom::Start(1024))
+            .and_then(|_| image.read_exact(&mut primary))
+            .map_err(|_| Error::DeviceIo)?;
+        let superblock = Superblock::parse_read_only(&primary)?;
+        assert_eq!(superblock.inodes_per_group().as_u32(), 2048);
+        let epoch = CommittedEpoch::initial(
+            superblock,
+            FscryptKeySet::empty(),
+            None,
+            crate::MountAccess::ReadOnly {
+                recovery: crate::ReadOnlyRecovery::NoLoad,
+            },
+            MountIdentity::new()?,
+            None,
+        );
+
+        // Group 0 has a stored bitmap and its root is allocated. Group 1 has
+        // INODE_UNINIT: quota's committed predecessor lookup needs just the descriptor.
+        for (id, allocated, offsets) in [
+            (12, false, [2048_u64, 68 * 1024].as_slice()),
+            (2, true, [2048, 68 * 1024, 70 * 1024 + 256].as_slice()),
+            (2049, false, [2048].as_slice()),
+        ] {
+            let id = InodeId::try_from(id)?;
+            let mut transcript = StorageTranscript::new(StorageTarget::Filesystem, length);
+            for expected in offsets {
+                match EpochReadView::committed(OperationDevice::new(&mut transcript), &epoch)
+                    .read_allocated_inode_record(id)
+                {
+                    Err(Error::OperationSuspended) => {}
+                    Err(error) => return Err(error),
+                    Ok(_) => return Err(Error::DeviceIo),
+                }
+                let mut request = transcript.take_pending_request()?;
+                let StorageRequest::Read { offset, buffer, .. } = &mut request else {
+                    return Err(Error::DeviceIo);
+                };
+                assert_eq!(offset.get(), *expected);
+                image
+                    .seek(SeekFrom::Start(offset.get()))
+                    .and_then(|_| image.read_exact(buffer))
+                    .map_err(|_| Error::DeviceIo)?;
+                let count = request.byte_count();
+                transcript.complete(StorageCompletion::success(
+                    CompletedStorageTransfer::from_request(request),
+                    count,
+                ))?;
+            }
+            let record = EpochReadView::committed(OperationDevice::new(&mut transcript), &epoch)
+                .read_allocated_inode_record(id)?;
+            assert_eq!(record.is_some(), allocated);
+        }
+        Ok(())
     }
 }
