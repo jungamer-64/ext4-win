@@ -133,12 +133,24 @@ impl MetadataMutation<'_, '_> {
         set: &mut InodeXattrSet,
     ) -> Result<()> {
         let inode = raw.parse()?;
+        self.convert_parsed_inline_data(raw, set, &inode)
+    }
+
+    /// Converts the inline payload parsed from this same, still unmodified raw record.
+    /// # Errors
+    /// Propagates malformed storage, allocation, encoding or journal staging failure.
+    fn convert_parsed_inline_data(
+        &mut self,
+        raw: &mut LiveInodeRecord,
+        set: &mut InodeXattrSet,
+        inode: &Inode,
+    ) -> Result<()> {
         let InodeStorage::InlineData(data) = inode.storage() else {
             return Ok(());
         };
         let block_size = self.volume.superblock.block_size();
         let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
-        let context = self.volume.extent_tree_context(&inode);
+        let context = self.volume.extent_tree_context(inode);
         let mut tree = MutableExtentTree::from_extents(Vec::new())?;
         let new_size = match data {
             InodeInlineData::File(payload) => {
@@ -188,7 +200,7 @@ impl MetadataMutation<'_, '_> {
             }
             InodeInlineData::Directory { .. } => {
                 let entries = data.directory_entries(inode.id())?;
-                let checksum = self.volume.directory_checksum(&inode);
+                let checksum = self.volume.directory_checksum(inode);
                 let mut next = 0_u64;
                 let mut block =
                     DirectoryBlock::empty(width, checksum, DirectoryEntryEncoding::Standard)?;
@@ -298,11 +310,14 @@ impl MetadataMutation<'_, '_> {
     /// # Errors
     /// Propagates allocation, xattr and conversion failures.
     pub(super) fn require_extent_storage(&mut self, raw: &mut LiveInodeRecord) -> Result<()> {
-        if !raw.parse()?.flags().has_inline_data() {
+        let inode = raw.parse()?;
+        if !inode.flags().has_inline_data() {
             return Ok(());
         }
+        // Resolving the xattrs only borrows raw; the validated payload is still current.
         let mut set = self.xattr_set_for_raw_inode(raw)?;
-        self.convert_inline_data(raw, &mut set)?;
+        self.convert_parsed_inline_data(raw, &mut set, &inode)?;
+        drop(inode);
         self.store_xattr_set(raw, set, None)
     }
 }
