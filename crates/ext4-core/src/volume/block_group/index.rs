@@ -604,7 +604,7 @@ fn begin_inode_scan(
             })?;
         }
     }
-    if !attribute && !orphans.contains(raw.id) {
+    let data = if !attribute && !orphans.contains(raw.id) {
         // Reserved slots can hold checksummed records with no namespace mode.
         let flags = raw.flags()?;
         if raw.id.as_u32() < superblock.first_inode().as_u32()
@@ -617,9 +617,10 @@ fn begin_inode_scan(
         if crate::SpecialInode::parse(raw.id, raw.bytes, raw.encoding)?.is_some() {
             return Ok(InodeAllocationScan::Next);
         }
-        raw.parse()?;
-    }
-    let data = InodeData::parse(raw.id, raw.bytes, raw.encoding)?;
+        raw.parse()?.into_data()
+    } else {
+        InodeData::parse(raw.id, raw.bytes, raw.encoding)?
+    };
     match data.storage() {
         InodeStorage::FastSymlink(_) | InodeStorage::InlineData(_) => Ok(InodeAllocationScan::Next),
         InodeStorage::UnsupportedBlockMap => Err(Error::UnsupportedBlockMap),

@@ -2052,6 +2052,11 @@ impl Inode {
         })
     }
 
+    /// Transfers the storage facts already admitted by a complete live inode parse.
+    pub(crate) fn into_data(self) -> InodeData {
+        self.data
+    }
+
     /// Inode identifier.
     #[must_use]
     pub const fn id(&self) -> InodeId {
