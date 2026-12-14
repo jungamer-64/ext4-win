@@ -1,6 +1,7 @@
 //! Staged transaction images.
 
 use super::*;
+use alloc::borrow::Cow;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Full block image staged for metadata rewrite.
@@ -222,6 +223,32 @@ impl MetadataMutation<'_, '_> {
         Ok(())
     }
 
+    /// Stages initialized bytes, borrowing partial journaled writes until they reach the block image.
+    /// # Errors
+    /// Returns invalid ranges, allocation failure or an unavailable partial-block base image.
+    pub(super) fn stage_borrowed_file_write(
+        &mut self,
+        persistence: FileDataPersistence,
+        offset: ByteOffset,
+        bytes: &[u8],
+    ) -> Result<()> {
+        if persistence == FileDataPersistence::Journaled
+            && bytes.len()
+                < usize::try_from(self.volume.superblock.block_size().bytes())
+                    .map_err(|_| Error::ArithmeticOverflow)?
+        {
+            self.stage_file_write_payload(persistence, offset, Cow::Borrowed(bytes))
+        } else {
+            self.stage_file_write(
+                persistence,
+                RangeWrite {
+                    offset,
+                    bytes: memory::copied_slice(bytes)?,
+                },
+            )
+        }
+    }
+
     /// Stages one block-owned range at its inode's persistence boundary.
     /// # Errors
     /// Returns invalid ranges, allocation failure or an unavailable partial-block base image.
@@ -230,25 +257,35 @@ impl MetadataMutation<'_, '_> {
         persistence: FileDataPersistence,
         write: RangeWrite,
     ) -> Result<()> {
+        self.stage_file_write_payload(persistence, write.offset, Cow::Owned(write.bytes))
+    }
+
+    /// Validates one block range, then retains ordered bytes or patches its journal image.
+    /// # Errors
+    /// Returns range, allocation, or backing block read failures.
+    fn stage_file_write_payload(
+        &mut self,
+        persistence: FileDataPersistence,
+        offset: ByteOffset,
+        payload: Cow<'_, [u8]>,
+    ) -> Result<()> {
         let block_size = self.volume.superblock.block_size();
         let width = u64::from(block_size.bytes());
         let block = BlockAddress::new(
-            write
-                .offset
+            offset
                 .get()
                 .checked_div(width)
                 .ok_or(Error::InvalidSuperblock)?,
         );
         let start = usize::try_from(
-            write
-                .offset
+            offset
                 .get()
                 .checked_rem(width)
                 .ok_or(Error::InvalidSuperblock)?,
         )
         .map_err(|_| Error::ArithmeticOverflow)?;
         let end = start
-            .checked_add(write.bytes.len())
+            .checked_add(payload.len())
             .ok_or(Error::ArithmeticOverflow)?;
         let block_bytes = usize::try_from(width).map_err(|_| Error::ArithmeticOverflow)?;
         if end > block_bytes {
@@ -258,7 +295,13 @@ impl MetadataMutation<'_, '_> {
             return self.file_writes.try_push(StagedFileWrite {
                 block,
                 persistence,
-                write,
+                write: RangeWrite {
+                    offset,
+                    bytes: match payload {
+                        Cow::Owned(bytes) => bytes,
+                        Cow::Borrowed(bytes) => memory::copied_slice(bytes)?,
+                    },
+                },
             });
         }
         if let Some(staged) = self
@@ -272,16 +315,19 @@ impl MetadataMutation<'_, '_> {
                     .bytes
                     .get_mut(start..end)
                     .ok_or(Error::InvalidWriteRange)?,
-                &write.bytes,
+                &payload,
             );
         }
-        let bytes = if start == 0 && write.bytes.len() == block_bytes {
-            write.bytes
+        let bytes = if start == 0 && payload.len() == block_bytes {
+            match payload {
+                Cow::Owned(bytes) => bytes,
+                Cow::Borrowed(bytes) => memory::copied_slice(bytes)?,
+            }
         } else {
             let mut bytes = self.file_block_bytes(block)?;
             memory::copy_exact(
                 bytes.get_mut(start..end).ok_or(Error::InvalidWriteRange)?,
-                &write.bytes,
+                &payload,
             )?;
             bytes
         };

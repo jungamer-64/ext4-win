@@ -176,12 +176,10 @@ impl MutationResolvePass<'_, '_, '_> {
                     .get()
                     .checked_add(block.in_block)
                     .ok_or(Error::ArithmeticOverflow)?;
-                self.mutation.stage_file_write(
+                self.mutation.stage_borrowed_file_write(
                     persistence,
-                    RangeWrite {
-                        offset: ByteOffset::new(offset),
-                        bytes: memory::copied_slice(payload)?,
-                    },
+                    ByteOffset::new(offset),
+                    payload,
                 )?;
             }
         }
@@ -884,14 +882,10 @@ impl MutationResolvePass<'_, '_, '_> {
                         .get()
                         .checked_add(in_block)
                         .ok_or(Error::ArithmeticOverflow)?;
-                    self.mutation.stage_file_write(
+                    self.mutation.stage_borrowed_file_write(
                         persistence,
-                        RangeWrite {
-                            offset: ByteOffset::new(write_offset),
-                            bytes: memory::copied_slice(
-                                bytes.get(completed..end).ok_or(Error::DeviceRange)?,
-                            )?,
-                        },
+                        ByteOffset::new(write_offset),
+                        bytes.get(completed..end).ok_or(Error::DeviceRange)?,
                     )?;
                 }
                 mapping @ (BlockMapping::Uninitialized | BlockMapping::Hole) => {

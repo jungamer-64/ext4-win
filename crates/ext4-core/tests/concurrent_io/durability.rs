@@ -554,10 +554,17 @@ fn journaled_file_data_publishes_before_home_checkpoint() -> Result<()> {
         .disk
         .encode_inode(NodeId::File(file), 0x0008_4000, None)?;
     fixture.cache = MetadataCache::try_new(&fixture.epoch)?;
+    // Start with a complete, checkpointed first block and an unallocated second block.
+    fixture.mutate(|pass| {
+        let target = pass.file(file)?;
+        pass.write_file_range(target, FileOffset::ZERO, &[b'a'; 4096])
+    })?;
     let mut byte = [0];
     let (_read, request) = fixture.suspend_payload(file, &mut byte)?;
     let home = usize::try_from(request.offset().ok_or(Error::DeviceRange)?.get())
         .map_err(|_| Error::DeviceRange)?;
+    let home_tail = home.checked_add(4093).ok_or(Error::ArithmeticOverflow)?
+        ..home.checked_add(4096).ok_or(Error::ArithmeticOverflow)?;
     let ticket = fixture.coordinator.admit_mutation()?;
     let (resolved, ()) = fixture.disk.resolve(
         &fixture.profile,
@@ -567,8 +574,10 @@ fn journaled_file_data_publishes_before_home_checkpoint() -> Result<()> {
         &mut PlainCrypto,
         |pass| {
             let target = pass.file(file)?;
-            pass.write_file_range(target, FileOffset::ZERO, b"J")?;
-            pass.write_file_range(target, FileOffset::ZERO, b"K")
+            // The first write uses both the committed block and a new allocation;
+            // the overlap then patches both staged block images in place.
+            pass.write_file_range(target, FileOffset::from_bytes(4094), b"JKLM")?;
+            pass.write_file_range(target, FileOffset::from_bytes(4095), b"XY")
         },
     )?;
     let ready = resolved
@@ -585,16 +594,17 @@ fn journaled_file_data_publishes_before_home_checkpoint() -> Result<()> {
             &fixture.epoch,
             &mut fixture.cache,
         )?;
-    let StorageRequestSequenceStep::Finished(ordered) = ready.start().advance() else {
-        return Err(Error::InvalidWriteRange);
-    };
+    let ordered = fixture.disk.sequence(ready.start())?;
     let payload_sequence = fixture.disk.transfer(ordered.submit())?;
     let payload = fixture.disk.sequence(payload_sequence)?;
     let commit_record = fixture.disk.transfer(payload.submit())?;
     let durability = fixture.disk.transfer(commit_record.submit())?;
     let (request, pending) = durability.submit();
     let durable = pending.complete(fixture.disk.complete(request)?)?;
-    assert_eq!(fixture.disk.filesystem.get(home), Some(&b'a'));
+    assert_eq!(
+        fixture.disk.filesystem.get(home_tail.clone()),
+        Some(b"aaa".as_slice())
+    );
     let (epoch, checkpoint) = durable
         .publish(
             fixture
@@ -607,9 +617,19 @@ fn journaled_file_data_publishes_before_home_checkpoint() -> Result<()> {
         .into_parts();
     fixture.epoch = epoch;
     fixture.cache.publish(&fixture.epoch);
-    fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut byte))?;
-    assert_eq!(byte, *b"K");
-    assert_eq!(fixture.disk.filesystem.get(home), Some(&b'a'));
+    let read_tail = |fixture: &mut Fixture, bytes: &mut [u8; 5]| {
+        fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(4093), bytes))
+    };
+    let mut bytes = [0; 5];
+    assert_eq!(
+        read_tail(&mut fixture, &mut bytes)?,
+        ReadBytes::from_usize(5)
+    );
+    assert_eq!(bytes, *b"aJXYM");
+    assert_eq!(
+        fixture.disk.filesystem.get(home_tail.clone()),
+        Some(b"aaa".as_slice())
+    );
     let home_writes = fixture.disk.sequence(
         checkpoint
             .start(
@@ -628,7 +648,17 @@ fn journaled_file_data_publishes_before_home_checkpoint() -> Result<()> {
     fixture.epoch = clean
         .publish(&mut fixture.coordinator)
         .map_err(|(error, _publication)| error)?;
-    assert_eq!(fixture.disk.filesystem.get(home), Some(&b'K'));
+    assert_eq!(
+        fixture.disk.filesystem.get(home_tail),
+        Some(b"aJX".as_slice())
+    );
+    fixture.remount()?;
+    bytes.fill(0);
+    assert_eq!(
+        read_tail(&mut fixture, &mut bytes)?,
+        ReadBytes::from_usize(5)
+    );
+    assert_eq!(bytes, *b"aJXYM");
     Ok(())
 }
 
