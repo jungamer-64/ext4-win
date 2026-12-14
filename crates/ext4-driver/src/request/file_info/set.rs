@@ -2202,34 +2202,33 @@ impl PreparedRenameMutation {
                 None,
             ),
             ChildLookup::Found(child) if *child.node() == source_node => {
-                let existing = OpenedLocation::try_directory_entry(target_parent, child.name())?;
-                operations.ensure_location_openable(source_node, &existing)?;
-                if source_parent != target_parent || child.name() != &source_name {
-                    (
-                        RenameNamespaceAction::Coalesce {
-                            existing_name: child.name().try_to_owned_name()?,
-                        },
-                        if child.name() != &target_name {
-                            Some(
-                                DirectoryChange::new(
-                                    read,
-                                    mapping,
-                                    target_parent,
-                                    child.name(),
-                                    source_node,
-                                    DirectoryChangeAction::Removed,
-                                )?
-                                .with_tunnel(
-                                    read,
-                                    target_parent,
-                                    child.name(),
-                                    source_node,
-                                )?,
-                            )
-                        } else {
-                            None
-                        },
-                    )
+                let (_, installed_name, _) = child.into_parts();
+                let existing_name =
+                    checked_destination_name(target_parent, installed_name, |location| {
+                        operations.ensure_location_openable(source_node, location)
+                    })?;
+                if source_parent != target_parent || existing_name != source_name {
+                    let removed = if existing_name != target_name {
+                        Some(
+                            DirectoryChange::new(
+                                read,
+                                mapping,
+                                target_parent,
+                                &existing_name,
+                                source_node,
+                                DirectoryChangeAction::Removed,
+                            )?
+                            .with_tunnel(
+                                read,
+                                target_parent,
+                                &existing_name,
+                                source_node,
+                            )?,
+                        )
+                    } else {
+                        None
+                    };
+                    (RenameNamespaceAction::Coalesce { existing_name }, removed)
                 } else {
                     (
                         RenameNamespaceAction::Move(PreparedNamespaceDestination::Vacant),
@@ -2269,33 +2268,28 @@ impl PreparedRenameMutation {
                         .namespace_subject()?
                         .require_write_attributes(descriptor.as_native())?;
                 }
-                operations.ensure_location_openable(
-                    *child.node(),
-                    &OpenedLocation::try_directory_entry(target_parent, child.name())?,
-                )?;
-                let replaced = HardLinkNodeId::try_from(*child.node())
-                    .map_err(|_| DriverError::AccessDenied)?;
+                let (_, installed_name, target_node) = child.into_parts();
+                let existing_name =
+                    checked_destination_name(target_parent, installed_name, |location| {
+                        operations.ensure_location_openable(target_node, location)
+                    })?;
+                let replaced =
+                    HardLinkNodeId::try_from(target_node).map_err(|_| DriverError::AccessDenied)?;
+                let removed = DirectoryChange::new(
+                    read,
+                    mapping,
+                    target_parent,
+                    &existing_name,
+                    target_node,
+                    DirectoryChangeAction::Removed,
+                )?
+                .with_tunnel(read, target_parent, &existing_name, target_node)?;
                 (
                     RenameNamespaceAction::Move(PreparedNamespaceDestination::Replace {
-                        existing_name: child.name().try_to_owned_name()?,
+                        existing_name,
                         replaced: ReplacedInode::Other(replaced),
                     }),
-                    Some(
-                        DirectoryChange::new(
-                            read,
-                            mapping,
-                            target_parent,
-                            child.name(),
-                            *child.node(),
-                            DirectoryChangeAction::Removed,
-                        )?
-                        .with_tunnel(
-                            read,
-                            target_parent,
-                            child.name(),
-                            *child.node(),
-                        )?,
-                    ),
+                    Some(removed),
                 )
             }
         };
