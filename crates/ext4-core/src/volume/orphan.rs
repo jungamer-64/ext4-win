@@ -604,11 +604,12 @@ fn visit_orphan_file(
         {
             return Err(Error::InvalidOrphanTracking);
         }
+        // A successful exact read fills every byte before a block is authenticated and visited.
+        let mut bytes = memory::repeated_vec(
+            0,
+            usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
+        )?;
         for block in physical_blocks {
-            let mut bytes = memory::repeated_vec(
-                0,
-                usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
-            )?;
             volume
                 .device
                 .read_exact_at(block_size.offset_of(block)?, &mut bytes)?;
