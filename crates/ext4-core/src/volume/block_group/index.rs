@@ -13,6 +13,8 @@ use crate::volume::orphan::ValidatedOrphanInventory;
 pub(in crate::volume) struct AllocationIndexBuild {
     /// Descriptor, bitmap, and inode ownership are transferred between these phases.
     phase: IndexPhase,
+    /// Plain mount windows may own the read after their semantic progress is private here.
+    take_table_window: bool,
     /// Physical ranges gathered once; sorting and conflict checking precede publication.
     ranges: Vec<AllocationRange>,
     /// One fact for each allocated, non-orphan value inode.
@@ -98,6 +100,7 @@ impl InodeTableWindow {
         inode_bitmap: &[u8],
         first: InodeBitmapPosition,
         record_offset: ByteOffset,
+        take_table_window: bool,
     ) -> Result<Self> {
         const WINDOW_BYTES: u32 = 1024 * 1024;
         let inode_bytes = u32::from(superblock.inode_size().as_u16());
@@ -158,8 +161,13 @@ impl InodeTableWindow {
                 .checked_sub(within_block)
                 .ok_or(Error::ArithmeticOverflow)?,
         );
-        let mut bytes = memory::repeated_vec(0_u8, length)?;
-        reader.read_exact_at(offset, &mut bytes)?;
+        let bytes = if take_table_window {
+            reader.read_owned_mount_window(offset, length)?
+        } else {
+            let mut bytes = memory::repeated_vec(0_u8, length)?;
+            reader.read_exact_at(offset, &mut bytes)?;
+            bytes
+        };
         Ok(Self { offset, bytes })
     }
 
@@ -303,9 +311,18 @@ impl AllocationIndexBuild {
                 descriptors: Vec::new(),
                 layouts: Vec::new(),
             },
+            take_table_window: false,
             ranges: Vec::new(),
             attributes: Vec::new(),
             attribute_references: Vec::new(),
+        }
+    }
+
+    /// Allows a plain mount with unchanged media and no orphan replay to own its table reads.
+    pub(in crate::volume) fn new_for_plain_mount() -> Self {
+        Self {
+            take_table_window: true,
+            ..Self::new()
         }
     }
 
@@ -450,7 +467,12 @@ impl AllocationIndexBuild {
                             == BitmapBitState::Used
                         {
                             let raw = read_group_inode_record(
-                                reader, superblock, snapshot, position, table,
+                                reader,
+                                superblock,
+                                snapshot,
+                                position,
+                                table,
+                                self.take_table_window,
                             )?;
                             *scan = begin_inode_scan(
                                 raw,
@@ -930,6 +952,7 @@ fn read_group_inode_record<'table>(
     group: &GroupAllocationSnapshot,
     position: InodeBitmapPosition,
     table: &'table mut Option<InodeTableWindow>,
+    take_table_window: bool,
 ) -> Result<RawInodeRecord<&'table [u8]>> {
     let count = superblock.inodes_per_group().as_u32();
     if position.group() != group.group || position.bit() >= count {
@@ -961,6 +984,7 @@ fn read_group_inode_record<'table>(
             &group.inode_bitmap,
             position,
             offset,
+            take_table_window,
         )?);
     }
     let bytes = table
@@ -1683,6 +1707,7 @@ mod tests {
         );
         let mut table = None;
         let mut reads = 0;
+        let mut transfer_buffer = None;
         for bit in [0, 4095, 4096, 8191] {
             let position = InodeBitmapPosition::new(group.group, bit);
             let result = read_group_inode_record(
@@ -1691,6 +1716,7 @@ mod tests {
                 group,
                 position,
                 &mut table,
+                true,
             );
             if matches!(result, Err(Error::OperationSuspended)) {
                 let request = transcript.take_pending_request()?;
@@ -1699,6 +1725,10 @@ mod tests {
                     request.offset(),
                     Some(ByteOffset::new(5120 + u64::from(bit / 4096) * 1024 * 1024))
                 );
+                let StorageRequest::Read { buffer, .. } = &request else {
+                    return Err(Error::DeviceIo);
+                };
+                transfer_buffer = Some(buffer.as_ptr());
                 let count = request.byte_count();
                 transcript.complete(StorageCompletion::success(
                     CompletedStorageTransfer::from_request(request),
@@ -1714,9 +1744,14 @@ mod tests {
                 group,
                 position,
                 &mut table,
+                true,
             )?;
             assert_eq!(inode.id.as_u32(), bit + 1);
             assert_eq!(inode.offset.get(), 5120 + u64::from(bit) * 256);
+            assert_eq!(
+                table.as_ref().map(|window| window.bytes.as_ptr()),
+                transfer_buffer
+            );
             transcript = StorageTranscript::new(StorageTarget::Filesystem, transcript.len());
         }
         assert_eq!(reads, 2);
@@ -2121,6 +2156,7 @@ mod tests {
                 group,
                 InodeBitmapPosition::new(group.group, 105),
                 &mut table,
+                false,
             ),
             Err(Error::OperationSuspended)
         ));
@@ -2146,6 +2182,7 @@ mod tests {
                 group,
                 InodeBitmapPosition::new(group.group, bit),
                 &mut table,
+                false,
             )?;
             assert_eq!(raw.id.as_u32(), bit + 1);
             assert_eq!(raw.offset.get(), 5120 + u64::from(bit) * 256);
@@ -2160,6 +2197,7 @@ mod tests {
                 group,
                 InodeBitmapPosition::new(group.group, 128),
                 &mut table,
+                false,
             ),
             Err(Error::InvalidInode)
         ));

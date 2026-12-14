@@ -1639,7 +1639,13 @@ impl MountOperation {
                 {
                     return self.begin_marker_preparation(publication, orphans, None);
                 }
-                let index = match memory::try_box(AllocationIndexBuild::new()) {
+                let builder =
+                    if orphans.is_empty() && self.media_outcome == MountMediaOutcome::Unchanged {
+                        AllocationIndexBuild::new_for_plain_mount()
+                    } else {
+                        AllocationIndexBuild::new()
+                    };
+                let index = match memory::try_box(builder) {
                     Ok(index) => index,
                     Err(error) => return MountStep::Yield(self.fail(error)),
                 };

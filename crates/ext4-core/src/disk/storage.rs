@@ -439,6 +439,29 @@ impl StorageTranscript {
         Ok(read.stamp)
     }
 
+    /// Transfers a completed private mount window instead of replaying it through a copy.
+    /// A different retained read remains replayable, including any stamped metadata.
+    /// # Errors
+    /// Returns exact read, suspension, or fallback allocation failures.
+    fn read_owned_mount_window(&mut self, offset: ByteOffset, length: usize) -> Result<Vec<u8>> {
+        let newest = if matches!(self.read, TranscriptRead::Idle) {
+            self.completed_reads
+                .last()
+                .filter(|read| read.stamp.is_none())
+                .map(core::ptr::from_ref)
+        } else {
+            None
+        };
+        let Some(read) = self.read_exact_bytes(offset, length, None)? else {
+            return Ok(Vec::new());
+        };
+        if newest == Some(core::ptr::from_ref(read)) {
+            let completed = self.completed_reads.pop().ok_or(Error::DeviceIo)?;
+            return Ok(completed.bytes);
+        }
+        memory::copied_slice(&read.bytes)
+    }
+
     /// Borrows a completed exact read with its original stamp, or prepares the lower transfer.
     /// # Errors
     /// Returns range, allocation, or suspension failures; an empty read needs no transfer.
@@ -584,6 +607,23 @@ impl<'transcript> OperationDevice<'transcript> {
     /// to the requested range.
     pub(crate) fn read_exact_at(&mut self, offset: ByteOffset, out: &mut [u8]) -> Result<()> {
         self.read_exact_with_stamp(offset, out, None)
+    }
+
+    /// Acquires an inode table image for a non-replayed immutable mount scan.
+    /// Other device views keep the existing copying path, including cache and overlays.
+    /// # Errors
+    /// Returns storage, range, suspension, or buffer allocation failures.
+    pub(crate) fn read_owned_mount_window(
+        &mut self,
+        offset: ByteOffset,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        if self.overlay.is_none() && self.cache.is_none() {
+            return self.transcript.read_owned_mount_window(offset, length);
+        }
+        let mut bytes = memory::repeated_vec(0_u8, length)?;
+        self.read_exact_at(offset, &mut bytes)?;
+        Ok(bytes)
     }
 
     /// Applies committed overlays while preserving metadata provenance independently of caching.
@@ -790,6 +830,44 @@ fn validate_device_range(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mount_window_preserves_older_and_stamped_exact_reads() -> Result<()> {
+        let mut transcript =
+            StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(8192));
+        let issued = CacheReadStamp::new(1, 2, 3);
+        let reads = [
+            (ByteOffset::new(1024), None, 1),
+            (ByteOffset::new(2048), Some(issued), 2),
+        ];
+        for (offset, stamp, byte) in reads {
+            assert!(matches!(
+                transcript.read_exact_bytes(offset, 1024, stamp),
+                Err(Error::OperationSuspended)
+            ));
+            let mut request = transcript.take_pending_request()?;
+            let StorageRequest::Read { buffer, .. } = &mut request else {
+                return Err(Error::DeviceIo);
+            };
+            buffer.fill(byte);
+            transcript.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                1024,
+            ))?;
+        }
+        for (offset, expected_stamp, byte) in reads {
+            let copied =
+                OperationDevice::new(&mut transcript).read_owned_mount_window(offset, 1024)?;
+            assert_eq!(copied.as_slice(), &[byte; 1024]);
+            let mut replay = [0; 1024];
+            assert_eq!(
+                transcript.read_exact_at(offset, &mut replay, None)?,
+                expected_stamp
+            );
+            assert_eq!(replay, [byte; 1024]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn pending_transfer_exposes_successor_only_after_complete_success() -> Result<()> {
