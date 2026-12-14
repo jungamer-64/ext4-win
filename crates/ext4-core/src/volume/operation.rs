@@ -278,6 +278,38 @@ impl EpochReadPass<'_, '_, '_> {
         self.view.load_inode_metadata(inode)
     }
 
+    /// Reads metadata and public extended attributes from one admitted inode image.
+    /// # Errors
+    /// Returns a namespace, inode-kind, storage, or attribute validation failure.
+    pub fn load_node_metadata_and_xattrs(
+        &mut self,
+        node: NodeId,
+    ) -> Result<(super::NodeMetadataSnapshot, XattrSet)> {
+        self.view.superblock.require_namespace_inode(node.inode())?;
+        let (record, metadata) = {
+            let (record, inode) = self
+                .view
+                .read_raw_inode_record(node.inode())?
+                .into_parsed_live()?;
+            let metadata = super::NodeMetadataSnapshot::from_inode(
+                &inode,
+                self.view
+                    .superblock
+                    .has_internal_quotas()
+                    .then_some(self.view.superblock.block_size()),
+            );
+            (record, metadata)
+        };
+        if metadata.node() != node {
+            return Err(Error::WrongInodeKind);
+        }
+        let xattrs = self
+            .view
+            .read_inode_xattrs_from_live(&record)?
+            .into_public();
+        Ok((metadata, xattrs))
+    }
+
     /// Reads every extended attribute attached to one typed node.
     /// # Errors
     ///

@@ -621,6 +621,75 @@ fn bytewise_inline_lookup_finds_both_regions_and_implicit_dots_after_remount() -
 }
 
 #[test]
+fn directory_entry_metadata_and_xattrs_match_separate_reads_after_remount() -> Result<()> {
+    let mut fixture = inline_fixture()?;
+    let root = DirectoryNodeId::ROOT;
+    let name = Ext4Name::new(b"metadata-and-ea")?;
+    let small = || XattrName::new(XattrNamespace::User, b"small");
+    let large = || XattrName::new(XattrNamespace::User, b"large");
+    let large_value = [0x5a; 1024];
+    let payload = b"inline payload";
+    let node = fixture.mutate(|pass| {
+        let directory = pass.directory(root)?;
+        let file = pass.create_file(
+            directory,
+            &name,
+            NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o640)?),
+        )?;
+        pass.write_file_range(file, FileOffset::ZERO, payload)?;
+        let id = NodeId::File(file.id());
+        let node = pass.node(id)?;
+        pass.set_xattr(node, small()?, XattrValue::new(b"ea")?)?;
+        Ok(id)
+    })?;
+
+    for use_external in [false, true] {
+        if use_external {
+            fixture.mutate(|pass| {
+                let node = pass.node(node)?;
+                pass.set_xattr(node, large()?, XattrValue::new(&large_value)?)
+            })?;
+        }
+        fixture.remount()?;
+
+        let offset = fixture_inode_offset(&fixture.disk, node)?;
+        let image = &fixture.disk.filesystem;
+        if use_external {
+            assert_ne!(
+                fixture_u32(image, offset.checked_add(104).ok_or(Error::DeviceRange)?)?,
+                0
+            );
+        } else {
+            assert_ne!(
+                fixture_u32(image, offset.checked_add(32).ok_or(Error::DeviceRange)?)?
+                    & 0x1000_0000,
+                0
+            );
+        }
+
+        let (metadata, xattrs) = fixture.read(|pass| {
+            let ChildLookup::Found(entry) = pass.lookup_child(root, &name)? else {
+                return Err(Error::DirectoryEntryNotFound);
+            };
+            assert_eq!(*entry.node(), node);
+            pass.load_node_metadata_and_xattrs(*entry.node())
+        })?;
+        let separate =
+            fixture.read(|pass| Ok((pass.load_node_metadata(node)?, pass.read_xattrs(node)?)))?;
+        assert_eq!((metadata, &xattrs), (separate.0, &separate.1));
+        assert_eq!(metadata.node(), node);
+        assert_eq!(metadata.size().to_usize()?, payload.len());
+        assert_eq!(
+            xattrs.get(&small()?).ok_or(Error::InvalidXattr)?.bytes(),
+            b"ea"
+        );
+        let actual_large = xattrs.get(&large()?).map(XattrValue::bytes);
+        assert_eq!(actual_large, use_external.then_some(large_value.as_slice()));
+    }
+    Ok(())
+}
+
+#[test]
 fn indexed_directory_resumes_before_and_after_each_dot_entry() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let root = DirectoryNodeId::ROOT;

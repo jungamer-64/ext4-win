@@ -295,9 +295,7 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                     let transition = access.with_metadata_cache(|cache, access| {
                         let context = access.committed_read(cache)?;
                         Ok::<_, DriverError>(read.run(event, context, &mut self.crypto, |pass| {
-                            let metadata =
-                                ext4_core::CommittedReadPass::load_node_metadata(pass, node)?;
-                            let xattrs = ext4_core::CommittedReadPass::read_xattrs(pass, node)?;
+                            let (metadata, xattrs) = pass.load_node_metadata_and_xattrs(node)?;
                             let alias = crate::short_name::visible_alias_from_xattrs(
                                 pass,
                                 directory,
