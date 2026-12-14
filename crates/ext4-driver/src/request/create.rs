@@ -390,8 +390,15 @@ impl<'a> CreateCompletionOwner<'a> {
         node: NodeId,
         read: &mut P,
     ) -> DriverResult<AuthorizedOpen<'a>> {
-        crate::request::ea::authorize_open(read, node, self.parameters.no_ea_knowledge())?;
-        let metadata = crate::metadata::load_node_metadata(read, node)?;
+        let metadata = {
+            let xattrs = read.read_xattrs(node)?;
+            crate::request::ea::authorize_open_from_xattrs(
+                &xattrs,
+                self.parameters.no_ea_knowledge(),
+            )?;
+            let inode = read.load_node_metadata(node)?;
+            crate::metadata::WindowsNodeMetadata::from_ext4(inode, &xattrs)?
+        };
         let descriptor = CreateSecurityDescriptor::for_node(read, node, self.identity)?;
         let required = self.parameters.existing_operation_required_access();
         let requested = self.parameters.desired_access();

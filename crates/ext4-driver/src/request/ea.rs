@@ -745,18 +745,14 @@ fn apply_set_ea_entries(
     store_eas(transaction, node, successor.as_slice())
 }
 
-/// Checks FILE_NO_EA_KNOWLEDGE against the same committed EA set used by queries.
+/// Checks FILE_NO_EA_KNOWLEDGE against a validated committed xattr snapshot.
 /// # Errors
-/// Returns access denied for required EAs, or a persisted metadata/read failure.
-pub(crate) fn authorize_open(
-    read: &mut impl CommittedReadPass,
-    node: ext4_core::NodeId,
+/// Returns access denied for required EAs, or a persisted EA metadata/allocation failure.
+pub(crate) fn authorize_open_from_xattrs(
+    xattrs: &ext4_core::XattrSet,
     no_ea_knowledge: bool,
 ) -> DriverResult<()> {
-    authorize_knowledge(
-        stored_eas(&read.read_xattrs(node)?)?.as_slice(),
-        no_ea_knowledge,
-    )
+    authorize_knowledge(stored_eas(xattrs)?.as_slice(), no_ea_knowledge)
 }
 
 /// Admission depends on required-EA semantics, independently from name/value validity.
@@ -1595,13 +1591,27 @@ mod contracts {
             let bytes = encode_eas(&records)?;
             let mut xattrs = ext4_core::XattrSet::empty();
             xattrs.insert(ea_storage_name()?, XattrValue::new(bytes.as_slice())?)?;
+            let attributes =
+                crate::metadata::WindowsAttributes::new(wdk_sys::FILE_ATTRIBUTE_HIDDEN)?;
+            let overlay = crate::metadata::WindowsOverlay::new(attributes);
+            let overlay_key = crate::metadata::WindowsOverlay::attributes_xattr_name()?;
+            xattrs.insert(
+                crate::metadata::WindowsOverlay::attributes_xattr_name()?,
+                overlay.to_xattr_value()?,
+            )?;
             let stored = stored_eas(&xattrs)?;
             assert_eq!(stored.as_slice(), records.as_slice());
             assert_eq!(
-                authorize_knowledge(stored.as_slice(), true),
+                authorize_open_from_xattrs(&xattrs, true),
                 Err(DriverError::AccessDenied)
             );
-            assert_eq!(authorize_knowledge(stored.as_slice(), false), Ok(()));
+            authorize_open_from_xattrs(&xattrs, false)?;
+            assert_eq!(
+                xattrs
+                    .get(&overlay_key)
+                    .map(crate::metadata::WindowsOverlay::parse),
+                Some(Ok(overlay))
+            );
             assert_eq!(information_size_from_xattrs(&xattrs)?, 268);
             Ok(())
         })();
