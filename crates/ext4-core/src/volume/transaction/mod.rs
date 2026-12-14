@@ -983,8 +983,8 @@ impl MutationResolvePass<'_, '_, '_> {
         file: FileNodeId,
     ) -> Result<super::node::ContiguousFileStorage> {
         self.edit(|pass| {
-            pass.contiguous_file_allocation(file, None)?
-                .ok_or(Error::InvalidWriteRange)
+            let (_, storage) = pass.contiguous_file_allocation(file, None)?;
+            storage.ok_or(Error::InvalidWriteRange)
         })
     }
 
@@ -999,19 +999,19 @@ impl MutationResolvePass<'_, '_, '_> {
         retained: super::node::ContiguousFileStorage,
     ) -> Result<super::node::ContiguousFileStorage> {
         self.edit(|pass| {
-            pass.contiguous_file_allocation(file, Some(retained))?
-                .ok_or(Error::InvalidWriteRange)
+            let (_, storage) = pass.contiguous_file_allocation(file, Some(retained))?;
+            storage.ok_or(Error::InvalidWriteRange)
         })
     }
 
-    /// Empty initialized allocation is a valid starting state for bounded initialization.
+    /// Returns the validated inode together with its possibly empty initialized allocation.
     /// # Errors
     /// Preserves malformed, protected, discontinuous or uninitialized allocation failures.
     fn contiguous_file_allocation(
         &mut self,
         file: FileNodeId,
         retained: Option<super::node::ContiguousFileStorage>,
-    ) -> Result<Option<super::node::ContiguousFileStorage>> {
+    ) -> Result<(Inode, Option<super::node::ContiguousFileStorage>)> {
         let raw = self.mutation.raw_inode_for_policy(file.inode())?;
         let inode = raw.parse()?;
         if inode.kind() != InodeKind::File {
@@ -1054,7 +1054,7 @@ impl MutationResolvePass<'_, '_, '_> {
         }) {
             return Err(Error::ClusterReferenceConflict);
         }
-        Ok(storage)
+        Ok((inode, storage))
     }
 
     /// Observes this pass's latest staged inode metadata.

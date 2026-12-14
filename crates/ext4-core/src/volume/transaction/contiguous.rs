@@ -26,10 +26,8 @@ impl MutationResolvePass<'_, '_, '_> {
     ) -> Result<super::super::node::ContiguousFileStorage> {
         self.edit(|pass| {
             let size = pass.mutation.volume.superblock.block_size();
-            let raw = pass.mutation.raw_inode_for_policy(file.inode())?;
-            let inode = raw.parse()?;
+            let (inode, previous) = pass.contiguous_file_allocation(file.id(), retained)?;
             let logical_size = inode.size();
-            let previous = pass.contiguous_file_allocation(file.id(), retained)?;
             let mut initialized = previous;
             let current = previous.map_or(FileSize::from_bytes(0), |storage| {
                 storage.initialized_length()

@@ -201,6 +201,15 @@ fn contiguous_initialization_bounds_progress_and_preserves_physical_prefix() -> 
             .iter()
             .all(|byte| *byte == 0x5a)
     );
+    let logical_size = FileSize::from_bytes(4096);
+    let staged = fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        let selected = pass.set_contiguous_file_eof(file, logical_size, extended)?;
+        pass.initialize_contiguous_file_tail(file, selected.initialized_length(), Some(selected))
+    })?;
+    assert_eq!(staged.physical(), origin);
+    assert_eq!(staged.initialized_length(), extended.initialized_length());
+    assert_eq!(staged.logical_size(), logical_size);
     Ok(())
 }
 
