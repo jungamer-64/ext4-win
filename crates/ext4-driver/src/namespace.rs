@@ -110,17 +110,23 @@ impl WindowsName {
     /// Allocation can fail for an otherwise representable name.
     pub(crate) fn from_ext4(name: &Ext4Name) -> DriverResult<Self> {
         let text = str::from_utf8(name.bytes()).map_err(|_| DriverError::InvalidName)?;
-        if text.chars().any(|ch| {
-            matches!(
+        let mut units = 0_usize;
+        for ch in text.chars() {
+            if matches!(
                 ch,
                 '\0' | '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-            )
-        }) {
-            return Err(DriverError::InvalidName);
+            ) {
+                return Err(DriverError::InvalidName);
+            }
+            units = units
+                .checked_add(ch.len_utf16())
+                .ok_or(DriverError::InvalidBufferSize)?;
         }
-        let mut utf16 = DriverVec::try_with_capacity(text.len())?;
+        let mut utf16 = DriverVec::try_with_capacity(units)?;
         for unit in text.encode_utf16() {
-            utf16.try_push(unit)?;
+            utf16
+                .push_reserved_owned(unit)
+                .map_err(|error| error.into_parts().0)?;
         }
         Ok(Self { utf16 })
     }
@@ -131,12 +137,22 @@ impl WindowsName {
     /// Returns an error when the Windows UTF-16 contains an unpaired surrogate
     /// or the encoded ext4 name violates ext4 component limits.
     pub(crate) fn to_ext4(&self) -> DriverResult<Ext4Name> {
-        let mut bytes = DriverVec::new();
-        for item in char::decode_utf16(self.utf16.iter().copied()) {
-            let ch = item.map_err(|_| DriverError::InvalidName)?;
+        // Decode the whole component before applying ext4's byte limit, even for long names.
+        let chars = char::decode_utf16(self.utf16.iter().copied())
+            .map(|item| item.map_err(|_| DriverError::InvalidName));
+        let length = chars.clone().try_fold(0_usize, |length, item| {
+            length
+                .checked_add(item?.len_utf8())
+                .ok_or(DriverError::InvalidBufferSize)
+        })?;
+        let mut bytes = DriverVec::try_with_capacity(length)?;
+        for item in chars {
             let mut encoded = [0_u8; 4];
-            let text = ch.encode_utf8(&mut encoded);
-            bytes.try_extend_from_copy_slice(text.as_bytes())?;
+            for &byte in item?.encode_utf8(&mut encoded).as_bytes() {
+                bytes
+                    .push_reserved_owned(byte)
+                    .map_err(|error| error.into_parts().0)?;
+            }
         }
         Ok(Ext4Name::new(bytes.as_slice())?)
     }
@@ -323,6 +339,21 @@ mod tests {
                 assert_eq!(ext4.bytes(), b"caf\xC3\xA9");
             }
         }
+    }
+
+    #[test]
+    fn windows_name_round_trips_unicode_and_255_byte_names() -> super::DriverResult<()> {
+        let mixed = ext4_core::Ext4Name::new("a\u{65e5}\u{672c}\u{1f4c1}".as_bytes())?;
+        let name = WindowsName::from_ext4(&mixed)?;
+        assert_eq!(name.utf16(), &[0x0061, 0x65e5, 0x672c, 0xd83d, 0xdcc1]);
+        assert_eq!(name.to_ext4()?, mixed);
+
+        let units = super::DriverVec::try_repeated_copy(0x754c_u16, 85)?;
+        let full = WindowsName::from_utf16(units.as_slice())?;
+        let wire = full.to_ext4()?;
+        assert_eq!(wire.bytes().len(), 255);
+        assert_eq!(WindowsName::from_ext4(&wire)?, full);
+        Ok(())
     }
 
     #[test]
