@@ -432,22 +432,37 @@ impl StorageTranscript {
         out: &mut [u8],
         stamp: Option<CacheReadStamp>,
     ) -> Result<Option<CacheReadStamp>> {
-        validate_device_range(self.length, offset, out.len())?;
-        if out.is_empty() {
+        let Some(read) = self.read_exact_bytes(offset, out.len(), stamp)? else {
+            return Ok(None);
+        };
+        memory::copy_exact(out, &read.bytes)?;
+        Ok(read.stamp)
+    }
+
+    /// Borrows a completed exact read with its original stamp, or prepares the lower transfer.
+    /// # Errors
+    /// Returns range, allocation, or suspension failures; an empty read needs no transfer.
+    fn read_exact_bytes(
+        &mut self,
+        offset: ByteOffset,
+        byte_count: usize,
+        stamp: Option<CacheReadStamp>,
+    ) -> Result<Option<&CompletedRead>> {
+        validate_device_range(self.length, offset, byte_count)?;
+        if byte_count == 0 {
             return Ok(None);
         }
         if let Some(read) = self
             .completed_reads
             .iter()
-            .find(|read| read.offset == offset && read.bytes.len() == out.len())
+            .find(|read| read.offset == offset && read.bytes.len() == byte_count)
         {
-            memory::copy_exact(out, &read.bytes)?;
-            return Ok(read.stamp);
+            return Ok(Some(read));
         }
         if !matches!(self.read, TranscriptRead::Idle) {
             return Err(Error::OperationSuspended);
         }
-        let buffer = memory::repeated_vec(0_u8, out.len())?;
+        let buffer = memory::repeated_vec(0_u8, byte_count)?;
         self.read = TranscriptRead::Prepared {
             offset,
             buffer,
@@ -688,16 +703,22 @@ impl<'transcript> OperationDevice<'transcript> {
                 continue;
             }
             let stamp = cache.stamp();
-            // A suspended transcript read owns its lower buffer and leaves the target alone.
-            // Replay may fill the caller's whole block when no fallible overlay work remains.
-            if start == 0
-                && chunk == width
-                && self.overlay.is_none_or(StorageReadOverlay::is_passthrough)
-            {
-                if let Some(completed_stamp) =
-                    self.transcript.read_exact_at(offset, target, Some(stamp))?
+            // Suspension leaves this chunk alone. Without overlay work, replay can copy just
+            // the requested bytes while offering the original complete image to the cache.
+            if self.overlay.is_none_or(StorageReadOverlay::is_passthrough) {
+                if let Some(read) = self
+                    .transcript
+                    .read_exact_bytes(offset, width, Some(stamp))?
                 {
-                    cache.insert(block, target, completed_stamp);
+                    memory::copy_exact(
+                        target,
+                        read.bytes
+                            .get(start..source_end)
+                            .ok_or(Error::DeviceRange)?,
+                    )?;
+                    if let Some(completed_stamp) = read.stamp {
+                        cache.insert(block, &read.bytes, completed_stamp);
+                    }
                 }
                 completed = end;
                 continue;
@@ -972,6 +993,137 @@ mod tests {
             assert_eq!(cache.read(block, 0..out.len(), &mut out), issued == replay);
             if issued == replay {
                 assert!(out.iter().all(|byte| *byte == 0x42));
+            }
+        }
+        Ok(())
+    }
+
+    /// Completes the aligned request with distinguishable neighboring inode-table records.
+    /// # Errors
+    /// Propagates request/transfer and fixture range failures.
+    fn complete_metadata_table_block(
+        transcript: &mut StorageTranscript,
+        offset: ByteOffset,
+    ) -> Result<()> {
+        let mut request = transcript.take_pending_request()?;
+        assert_eq!(request.target(), StorageTarget::Filesystem);
+        assert_eq!(request.offset(), Some(offset));
+        assert_eq!(request.byte_count(), 1024);
+        let StorageRequest::Read { buffer, .. } = &mut request else {
+            return Err(Error::DeviceIo);
+        };
+        buffer.fill(0x42);
+        buffer
+            .get_mut(128..256)
+            .ok_or(Error::DeviceRange)?
+            .fill(0x53);
+        buffer
+            .get_mut(384..512)
+            .ok_or(Error::DeviceRange)?
+            .fill(0x64);
+        transcript.complete(StorageCompletion::success(
+            CompletedStorageTransfer::from_request(request),
+            1024,
+        ))
+    }
+
+    #[test]
+    fn partial_metadata_misses_replay_subranges_with_the_original_stamp() -> Result<()> {
+        use crate::disk::block_cache::{CacheReuse, CacheStorage};
+
+        let block_size = BlockSize::from_superblock_log(0)?;
+        let block = BlockAddress::new(1);
+        let offset = block_size.offset_of(block)?;
+        let first = ByteOffset::new(1152);
+        let neighbor = ByteOffset::new(1408);
+        let issued = CacheReadStamp::new(1, 2, 3);
+        let successor = CacheReadStamp::new(1, 2, 4);
+        let length = DeviceLength::from_bytes(4096);
+        for replay in [issued, successor] {
+            let mut storage = CacheStorage::try_new(block_size, 8192)?;
+            let mut transcript = StorageTranscript::new(StorageTarget::Filesystem, length);
+            let mut out = [0xa5; 128];
+            let read = |transcript: &mut StorageTranscript,
+                        reuse: CacheReuse<'_>,
+                        stamp,
+                        position,
+                        out: &mut [u8]| {
+                let cache = Some(BlockCacheAccess::new(reuse, stamp, block_size));
+                let mut device = if replay == issued {
+                    OperationDevice {
+                        transcript,
+                        overlay: None,
+                        cache,
+                    }
+                } else {
+                    OperationDevice::with_overlay(transcript, &EmptyOverlay, cache)
+                };
+                device.read_metadata_exact_at(position, out)
+            };
+            assert_eq!(
+                read(
+                    &mut transcript,
+                    CacheReuse::Register(&mut storage),
+                    issued,
+                    first,
+                    &mut out
+                ),
+                Err(Error::OperationSuspended)
+            );
+            assert_eq!(out, [0xa5; 128]);
+            complete_metadata_table_block(&mut transcript, offset)?;
+            read(
+                &mut transcript,
+                CacheReuse::Register(&mut storage),
+                replay,
+                first,
+                &mut out,
+            )?;
+            assert_eq!(out, [0x53; 128]);
+            read(
+                &mut transcript,
+                CacheReuse::Detached,
+                replay,
+                neighbor,
+                &mut out,
+            )?;
+            assert_eq!(out, [0x64; 128]);
+            assert!(matches!(
+                transcript.take_pending_request(),
+                Err(Error::DeviceIo)
+            ));
+
+            let mut fresh = StorageTranscript::new(StorageTarget::Filesystem, length);
+            let lookup = read(
+                &mut fresh,
+                CacheReuse::Lookup(&mut storage),
+                replay,
+                neighbor,
+                &mut out,
+            );
+            if replay == issued {
+                lookup?;
+                assert_eq!(out, [0x64; 128]);
+                assert!(matches!(fresh.take_pending_request(), Err(Error::DeviceIo)));
+            } else {
+                assert_eq!(lookup, Err(Error::OperationSuspended));
+                transcript.refresh_metadata(successor);
+                out.fill(0xa5);
+                assert_eq!(
+                    read(
+                        &mut transcript,
+                        CacheReuse::Detached,
+                        successor,
+                        neighbor,
+                        &mut out
+                    ),
+                    Err(Error::OperationSuspended)
+                );
+                assert_eq!(out, [0xa5; 128]);
+                let renewed = transcript.take_pending_request()?;
+                assert_eq!(renewed.target(), StorageTarget::Filesystem);
+                assert_eq!(renewed.offset(), Some(offset));
+                assert_eq!(renewed.byte_count(), 1024);
             }
         }
         Ok(())
