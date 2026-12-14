@@ -914,9 +914,15 @@ impl MutationResolvePass<'_, '_, '_> {
                 &mut raw_parent,
                 |inline_parent, first, second| {
                     let _inline_parent = inline_parent;
-                    for candidate in first.entries()?.into_iter().chain(second.entries()?) {
-                        if names.equivalent(candidate.name(), disk_name)? {
+                    if names == crate::disk_format::name::NameSemantics::Bytewise {
+                        if contains_inline_bytewise_name(first, second, disk_name)? {
                             return Err(Error::NameAlreadyExists);
+                        }
+                    } else {
+                        for candidate in first.entries()?.into_iter().chain(second.entries()?) {
+                            if names.equivalent(candidate.name(), disk_name)? {
+                                return Err(Error::NameAlreadyExists);
+                            }
                         }
                     }
                     if first.insert(&entry)?
@@ -2406,6 +2412,19 @@ impl MetadataMutation<'_, '_> {
     }
 }
 
+/// Checks both complete inline regions before reporting a bytewise duplicate.
+/// # Errors
+/// Returns a checksum or record decoding failure from either region, in storage order.
+fn contains_inline_bytewise_name(
+    first: &DirectoryBlock,
+    second: &DirectoryBlock,
+    name: &Ext4Name,
+) -> Result<bool> {
+    let first_contains = first.contains_name(name)?;
+    let second_contains = second.contains_name(name)?;
+    Ok(first_contains || second_contains)
+}
+
 /// Sorts immutable entry/hash pairs so normalization and its fallible allocations precede sorting.
 /// Bytewise directories retain their allocation-free comparator.
 /// # Errors
@@ -2446,4 +2465,51 @@ fn ordered_directory_entries(
         entries.try_push(entry)?;
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fixture failures propagate"
+)]
+mod tests {
+    use super::*;
+
+    /// # Errors
+    /// Returns a fixture allocation, encoding, or dirent validation failure.
+    /// # Panics
+    /// Panics if exact bytewise matching or the empty second region behaves incorrectly.
+    #[test]
+    fn inline_bytewise_duplicate_checks_both_regions_and_empty_tail() -> Result<()> {
+        let inode = InodeId::try_from(12_u32)?;
+        let make_region = |width, name: &Ext4Name| {
+            let entry = RawDirectoryEntry::new(inode, name, DirectoryEntryKind::File)?;
+            DirectoryBlock::from_entries(
+                width,
+                DirectoryChecksum::None,
+                core::slice::from_ref(&entry),
+                DirectoryEntryEncoding::Standard,
+            )
+        };
+        let first_name = Ext4Name::new(b"First")?;
+        let second_name = Ext4Name::new(b"Second")?;
+        let case_variant = Ext4Name::new(b"second")?;
+        let first = make_region(56, &first_name)?;
+        let second = make_region(64, &second_name)?;
+        let empty = DirectoryBlock::new(
+            Vec::new(),
+            DirectoryChecksum::None,
+            DirectoryEntryEncoding::Standard,
+        );
+        for (tail, name, expected) in [
+            (&second, &first_name, true),
+            (&second, &second_name, true),
+            (&second, &case_variant, false),
+            (&empty, &first_name, true),
+            (&empty, &second_name, false),
+        ] {
+            assert_eq!(contains_inline_bytewise_name(&first, tail, name)?, expected);
+        }
+        Ok(())
+    }
 }
