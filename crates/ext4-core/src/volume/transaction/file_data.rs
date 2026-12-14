@@ -1427,12 +1427,19 @@ impl MutationResolvePass<'_, '_, '_> {
                 .peek()
                 .map_or(BlockMapping::Hole, |extent| extent.map_logical(logical));
             if let BlockMapping::Physical(physical) = mapping {
-                let mut block = self.mutation.file_block_bytes(physical)?;
-                if let Some(key) = &key {
-                    key.decrypt_block(logical.as_u64(), &mut block, self.crypto)?;
+                if len == block_size {
+                    self.mutation.read_file_block_into(physical, target)?;
+                    if let Some(key) = &key {
+                        key.decrypt_block(logical.as_u64(), target, self.crypto)?;
+                    }
+                } else {
+                    // A partial EOF still needs a full data unit for decryption.
+                    let mut block = self.mutation.file_block_bytes(physical)?;
+                    if let Some(key) = &key {
+                        key.decrypt_block(logical.as_u64(), &mut block, self.crypto)?;
+                    }
+                    memory::copy_exact(target, block.get(..len).ok_or(Error::DeviceRange)?)?;
                 }
-                let len = target.len();
-                memory::copy_exact(target, block.get(..len).ok_or(Error::DeviceRange)?)?;
             }
             remaining = next;
             index = index.checked_add(1).ok_or(Error::ArithmeticOverflow)?;

@@ -671,11 +671,18 @@ fn new_encrypted_inode_can_enable_verity_in_its_creation_transaction() -> Result
             &Ext4Name::new(b"verified")?,
             NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
         )?;
+        // Leave the first block sparse, then cover a full data unit and a short tail.
+        pass.write_file_range(file, FileOffset::from_bytes(4096), b"interior")?;
         pass.write_file_range(file, FileOffset::from_bytes(8192), b"verified")?;
         pass.enable_verity(file, &enable)?;
         Ok(file.id())
     })?;
     let mut bytes = [0; 8];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(4096), &mut bytes))?,
+        ReadBytes::from_usize(8)
+    );
+    assert_eq!(&bytes, b"interior");
     assert_eq!(
         fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(8192), &mut bytes))?,
         ReadBytes::from_usize(8)
