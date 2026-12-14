@@ -1,7 +1,9 @@
 //! Metadata observations and prepared FsRtl events for one restart-local mutation.
 
 use super::*;
-use crate::{memory::DriverVec, metadata::WindowsNodeMetadata, state::DirectoryChange};
+use crate::{
+    irp::SetFileOperation, memory::DriverVec, metadata::WindowsNodeMetadata, state::DirectoryChange,
+};
 use ext4_core::{CommittedReadPass, NodeId};
 
 /// Prepares names and filters before commit; no observer sees a rejected or suspended attempt.
@@ -14,6 +16,7 @@ pub(super) fn prepare(
     mutation: &mut crate::request::DriverMutationPass<'_, '_, '_>,
     capture_identity: impl FnOnce() -> DriverResult<crate::identity::IdentitySnapshot>,
 ) -> DriverResult<DriverVec<DirectoryChange>> {
+    let mut compare_xattrs = false;
     let node = match request {
         PreparedMutationRequest::Create { .. } => {
             existing.and_then(|open| open.reset_target().map(|(node, _)| node))
@@ -33,10 +36,10 @@ pub(super) fn prepare(
         | PreparedMutationRequest::SetReparsePoint
         | PreparedMutationRequest::DeleteReparsePoint => {
             Some(owned.request().with_active(|active| {
-                Ok::<_, DriverError>(
-                    crate::state::OpenedObject::decode(active.current_stack()?.file_object()?)?
-                        .node(),
-                )
+                let stack = active.current_stack()?;
+                let node = crate::state::OpenedObject::decode(stack.file_object()?)?.node();
+                compare_xattrs = compares_xattrs(request, || Ok(stack.set_file()?.operation()));
+                Ok::<_, DriverError>(node)
             })?)
         }
         PreparedMutationRequest::DirectoryCasefold { directory, .. } => {
@@ -54,7 +57,7 @@ pub(super) fn prepare(
         let before = WindowsNodeMetadata::from_ext4(before_inode, &before_xattrs)?;
         // The projection owns no xattrs. Release them before reading the staged set unless
         // this request uses the full comparison to select an additional notification.
-        let before_xattrs = compares_xattrs(request).then_some(before_xattrs);
+        let before_xattrs = compare_xattrs.then_some(before_xattrs);
         let after_inode = mutation.staged_node_metadata(node)?;
         let after_xattrs = mutation.staged_xattrs(node)?;
         let after = WindowsNodeMetadata::from_ext4(after_inode, &after_xattrs)?;
@@ -70,11 +73,11 @@ pub(super) fn prepare(
             let selected = owned.request().with_active(|active| {
                 let stack = active.current_stack()?;
                 match stack.set_file()?.operation() {
-                    crate::irp::SetFileOperation::ShortName => {
+                    SetFileOperation::ShortName => {
                         let opened = crate::state::OpenedObject::decode(stack.file_object()?)?;
                         opened.location().try_to_owned_location().map(Some)
                     }
-                    crate::irp::SetFileOperation::KnownFolder => {
+                    SetFileOperation::KnownFolder => {
                         filter |= wdk_sys::FILE_NOTIFY_CHANGE_ATTRIBUTES;
                         Ok(None)
                     }
@@ -184,13 +187,20 @@ pub(super) fn prepare(
 }
 
 /// Selects requests whose extra notification filter depends on exact xattr equality.
-const fn compares_xattrs(request: &PreparedMutationRequest) -> bool {
-    matches!(
-        request,
-        PreparedMutationRequest::SetInformation(_)
-            | PreparedMutationRequest::SetEa
-            | PreparedMutationRequest::Security(_)
-    )
+fn compares_xattrs<'owner>(
+    request: &PreparedMutationRequest,
+    operation: impl FnOnce() -> DriverResult<SetFileOperation<'owner>>,
+) -> bool {
+    match request {
+        PreparedMutationRequest::SetEa | PreparedMutationRequest::Security(_) => true,
+        // A failed early decode must not surface an error before the metadata reads
+        // or when the xattrs are equal. Keep the original deferred check in that case.
+        PreparedMutationRequest::SetInformation(_) => matches!(
+            operation(),
+            Ok(SetFileOperation::ShortName | SetFileOperation::KnownFolder) | Err(_)
+        ),
+        _ => false,
+    }
 }
 
 /// Selects independent Windows notification kinds from two complete metadata observations.
@@ -235,17 +245,46 @@ mod tests {
 
     #[test]
     fn full_xattr_comparison_is_reserved_for_metadata_notifications() -> DriverResult<()> {
+        use crate::irp::NamespaceParent;
+
         let mapping = ext4_shared::Shared::try_new(ext4_security::MappingSnapshot {
             uuid: ext4_core::FilesystemUuid::from_bytes([7; 16]),
             generation: 0,
             map: ext4_security::IdentityMap::empty(),
         })?;
+        let set = PreparedMutationRequest::SetInformation(mapping.try_acquire()?);
+        for op in [SetFileOperation::ShortName, SetFileOperation::KnownFolder] {
+            assert!(compares_xattrs(&set, || Ok(op)));
+        }
+        assert!(compares_xattrs(&set, || Err(DriverError::InvalidInfoClass)));
+        let parent = NamespaceParent::SourceDirectory;
+        for op in [
+            SetFileOperation::Basic,
+            SetFileOperation::Position,
+            SetFileOperation::Resize,
+            SetFileOperation::AdvanceValidDataLength,
+            SetFileOperation::ValidDataLength,
+            SetFileOperation::Allocation,
+            SetFileOperation::Disposition,
+            SetFileOperation::DispositionEx,
+            SetFileOperation::Link(parent),
+            SetFileOperation::LinkEx(parent),
+            SetFileOperation::Rename(parent),
+            SetFileOperation::RenameEx(parent),
+            SetFileOperation::CaseSensitive,
+        ] {
+            assert!(!compares_xattrs(&set, || Ok(op)));
+        }
+        let mut decoded = false;
+        let mut decode = || {
+            decoded = true;
+            Ok(SetFileOperation::Basic)
+        };
         for request in [
-            PreparedMutationRequest::SetInformation(mapping.try_acquire()?),
             PreparedMutationRequest::SetEa,
             PreparedMutationRequest::Security(mapping),
         ] {
-            assert!(compares_xattrs(&request));
+            assert!(compares_xattrs(&request, &mut decode));
         }
         for request in [
             PreparedMutationRequest::DataWrite(
@@ -258,8 +297,9 @@ mod tests {
                 state: ext4_core::DirectoryCasefold::Enabled,
             },
         ] {
-            assert!(!compares_xattrs(&request));
+            assert!(!compares_xattrs(&request, &mut decode));
         }
+        assert!(!decoded);
         Ok(())
     }
 }
