@@ -384,6 +384,21 @@ impl InodeXattrSet {
     pub(crate) fn set_inline_data(&mut self, value: XattrValue) {
         self.inline_data = Some(value);
     }
+
+    /// Replaces the private inode-body tail, reusing equal-length nonempty storage.
+    /// # Errors
+    /// Returns invalid value size, allocation, or checked-copy errors.
+    pub(crate) fn replace_inline_data_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        if !bytes.is_empty()
+            && let Some(tail) = &mut self.inline_data
+            && tail.bytes.len() == bytes.len()
+        {
+            return memory::copy_exact(tail.bytes.as_mut_slice(), bytes);
+        }
+        self.set_inline_data(XattrValue::new(bytes)?);
+        Ok(())
+    }
+
     /// Removes inode-body payload ownership during conversion to extent storage.
     pub(crate) fn remove_inline_data(&mut self) {
         self.inline_data = None;
@@ -1658,6 +1673,31 @@ mod tests {
     };
     use crate::disk::endian::{put_le_u16, put_le_u32};
     use crate::memory;
+
+    #[test]
+    fn same_length_inline_tail_reuses_the_owned_value() -> crate::Result<()> {
+        let mut set = InodeXattrSet::empty();
+        set.replace_inline_data_bytes(b"before")?;
+        let initial = set.inline_data.as_ref().ok_or(crate::Error::InvalidXattr)?;
+        let storage = initial.bytes().as_ptr();
+
+        set.replace_inline_data_bytes(b"after!")?;
+        let updated = set.inline_data.as_ref().ok_or(crate::Error::InvalidXattr)?;
+        assert_eq!(updated.bytes().as_ptr(), storage);
+        assert_eq!(updated.bytes(), b"after!");
+
+        set.replace_inline_data_bytes(b"longer!")?;
+        assert_eq!(
+            set.inline_data.as_ref().map(XattrValue::bytes),
+            Some(&b"longer!"[..])
+        );
+        set.replace_inline_data_bytes(b"")?;
+        assert_eq!(
+            set.inline_data.as_ref().map(XattrValue::bytes),
+            Some(&[][..])
+        );
+        Ok(())
+    }
 
     #[test]
     fn borrowed_xattr_lookup_matches_owned_namespace_and_exact_name() -> crate::Result<()> {

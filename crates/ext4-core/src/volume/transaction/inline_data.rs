@@ -262,7 +262,7 @@ impl MetadataMutation<'_, '_> {
             return Ok(false);
         }
         let tail = payload.get(60..).unwrap_or_default();
-        set.set_inline_data(XattrValue::new(tail)?);
+        set.replace_inline_data_bytes(tail)?;
         let plan = match xattr_storage::XattrStoragePlan::for_inode(
             &set,
             capacity,
