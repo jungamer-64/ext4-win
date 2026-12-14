@@ -7,6 +7,41 @@ const INITIALIZATION_BYTES: usize = 65_536;
 /// Immutable zero source lives in the image, independently of the small kernel stack.
 static INITIALIZATION_ZEROES: [u8; INITIALIZATION_BYTES] = [0; INITIALIZATION_BYTES];
 
+/// A single growth call claimed every block and staged only its Ordered initializers.
+pub(super) struct FreshOrderedTail {
+    /// Number of consecutive blocks in this call, excluding the retained prefix.
+    blocks: usize,
+    /// Width of a full initializer on this filesystem.
+    size: BlockSize,
+}
+
+impl FreshOrderedTail {
+    /// Confirm the exact physical image is still the full payload at this position.
+    pub(super) fn covers(
+        &self,
+        writes: &[StagedFileWrite],
+        completed: usize,
+        physical: BlockAddress,
+        payload: &[u8],
+    ) -> bool {
+        let Ok(width) = usize::try_from(self.size.bytes()) else {
+            return false;
+        };
+        writes.len() == self.blocks
+            && payload.len() == width
+            && completed.is_multiple_of(width)
+            && completed
+                .checked_div(width)
+                .and_then(|index| writes.get(index))
+                .is_some_and(|image| {
+                    image.persistence == FileDataPersistence::Ordered
+                        && image.block == physical
+                        && self.size.offset_of(physical) == Ok(image.write.offset)
+                        && image.write.bytes == payload
+                })
+    }
+}
+
 impl MutationResolvePass<'_, '_, '_> {
     /// Appends zero-initialized blocks without changing the physical address of the old prefix.
     /// A call initializes at most 64 KiB and acknowledges only after its home checkpoint.
@@ -85,6 +120,15 @@ impl MutationResolvePass<'_, '_, '_> {
                     .checked_add(u64::try_from(count).map_err(|_| Error::ArithmeticOverflow)?)
                     .and_then(|end| end.checked_div(width))
                     .ok_or(Error::ArithmeticOverflow)?;
+                let mut fresh = pass
+                    .mutation
+                    .volume
+                    .superblock
+                    .blocks_per_cluster()
+                    .as_u32()
+                    == 1
+                    && pass.mutation.file_writes.is_empty()
+                    && pass.mutation.cluster_deltas.is_empty();
                 for logical in first..end {
                     let physical = BlockAddress::new(
                         origin
@@ -94,7 +138,7 @@ impl MutationResolvePass<'_, '_, '_> {
                     );
                     let logical = LogicalBlock::try_from(logical)?;
                     match tree.allocated_block(logical)? {
-                        Some(existing) if existing == physical => {}
+                        Some(existing) if existing == physical => fresh = false,
                         Some(_) => return Err(Error::ClusterReferenceConflict),
                         None => {
                             pass.mutation
@@ -114,12 +158,21 @@ impl MutationResolvePass<'_, '_, '_> {
                         .encode_file_size(current)?,
                 )?;
                 pass.mutation.inode_updates.finish_edit(edit, raw.into())?;
-                pass.write_file_range(
+                // An extent metadata allocation or release also changes the delta ledger.
+                // Retain the ordinary path unless exactly the new payload blocks were staged.
+                let blocks = pass.mutation.file_writes.len();
+                let initializers = (fresh
+                    && blocks == pass.mutation.cluster_deltas.len()
+                    && end.checked_sub(first).and_then(|n| usize::try_from(n).ok())
+                        == Some(blocks))
+                .then_some(FreshOrderedTail { blocks, size });
+                pass.write_file_range_with_tail(
                     file,
                     FileOffset::from_bytes(current.bytes()),
                     INITIALIZATION_ZEROES
                         .get(..count)
                         .ok_or(Error::InvalidWriteRange)?,
+                    initializers,
                 )?;
                 let (edit, mut raw) = pass.mutation.edit_live_inode(file.inode())?;
                 let mut tree = pass.mutation.mutable_extent_tree(&raw.parse()?)?;

@@ -258,6 +258,100 @@ fn contiguous_tail_collision_retains_last_durable_prefix_without_effects() -> Re
 }
 
 #[test]
+fn fresh_contiguous_blocks_are_zeroed_in_order_before_the_flush() -> Result<()> {
+    let target = FileSize::from_bytes(69_632);
+    for extend in [false, true] {
+        let mut fixture = Fixture::new()?;
+        let file = fixture.a;
+        fixture.mutate(|pass| {
+            let file = pass.file(file)?;
+            pass.truncate_file(file, FileSize::from_bytes(0))
+        })?;
+        let previous = if extend {
+            Some(fixture.mutate(|pass| {
+                let file = pass.file(file)?;
+                pass.initialize_contiguous_file_tail(file, target, None)
+            })?)
+        } else {
+            None
+        };
+        let ticket = fixture.coordinator.admit_mutation()?;
+        let (resolved, storage) = fixture.disk.resolve(
+            &fixture.profile,
+            &fixture.epoch,
+            &fixture.coordinator,
+            ticket,
+            &mut PlainCrypto,
+            |pass| {
+                let file = pass.file(file)?;
+                pass.initialize_contiguous_file_tail(file, target, previous)
+            },
+        )?;
+        assert_eq!(
+            resolved.completion_durability(),
+            MutationCompletionDurability::HomeCheckpoint
+        );
+        let prepared = resolved
+            .reserve(
+                fixture.coordinator.grant_intent(ticket),
+                &fixture.coordinator,
+            )?
+            .prepare_commit(
+                fixture
+                    .coordinator
+                    .acquire_commit(ticket)?
+                    .ok_or(Error::ClusterReferenceConflict)?,
+                &mut fixture.coordinator,
+                &fixture.epoch,
+                &mut fixture.cache,
+            )?;
+        let mut writes = prepared.start();
+        let start = previous.map_or(0, |prefix| prefix.initialized_length().bytes());
+        let end = storage.initialized_length().bytes();
+        assert_eq!(
+            (start, end),
+            if extend {
+                (65_536, 69_632)
+            } else {
+                (0, 65_536)
+            }
+        );
+        for relative in (start..end).step_by(4096) {
+            let StorageRequestSequenceStep::Submit { request, suspended } = writes.advance() else {
+                return Err(Error::DeviceIo);
+            };
+            let StorageRequest::Write {
+                target: StorageTarget::Filesystem,
+                offset,
+                buffer,
+            } = &request
+            else {
+                return Err(Error::DeviceIo);
+            };
+            assert_eq!(
+                storage.physical().get().checked_add(relative),
+                Some(offset.get())
+            );
+            assert_eq!(buffer.len(), 4096);
+            assert!(buffer.iter().all(|byte| *byte == 0));
+            writes = suspended.complete(fixture.disk.complete(request)?)?;
+        }
+        let StorageRequestSequenceStep::Finished(ordered) = writes.advance() else {
+            return Err(Error::DeviceIo);
+        };
+        let (flush, pending) = ordered.submit();
+        assert!(matches!(
+            flush,
+            StorageRequest::Flush {
+                target: StorageTarget::Filesystem
+            }
+        ));
+        let _payloads = pending.complete(fixture.disk.complete(flush)?)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn contiguous_initialization_requires_home_checkpoint() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;

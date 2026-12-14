@@ -25,12 +25,14 @@ enum OrderedHoleWrite {
     Separate,
     /// Fill only the exact newly appended initializer of a one-block cluster.
     FillInitializer,
+    /// A contiguous allocation already staged the entire new unwritten tail.
+    FreshTail(super::contiguous::FreshOrderedTail),
 }
 
 impl OrderedHoleWrite {
     /// Only ordinary Ordered streams with one block per cluster have a sole initializer.
-    fn may_fill(self, persistence: FileDataPersistence, superblock: &Superblock) -> bool {
-        matches!(self, Self::FillInitializer)
+    fn may_fill(&self, persistence: FileDataPersistence, superblock: &Superblock) -> bool {
+        !matches!(self, Self::Separate)
             && persistence == FileDataPersistence::Ordered
             && superblock.blocks_per_cluster().as_u32() == 1
     }
@@ -299,6 +301,19 @@ impl MutationResolvePass<'_, '_, '_> {
         offset: FileOffset,
         bytes: &[u8],
     ) -> Result<()> {
+        self.write_file_range_with_tail(file, offset, bytes, None)
+    }
+
+    /// Runs the ordinary write, optionally reusing the caller's fresh contiguous zero images.
+    /// # Errors
+    /// Preserves file, range, allocation, staging and serialization failures.
+    pub(super) fn write_file_range_with_tail(
+        &mut self,
+        file: TransactionFile,
+        offset: FileOffset,
+        bytes: &[u8],
+        initializers: Option<super::contiguous::FreshOrderedTail>,
+    ) -> Result<()> {
         self.edit(|pass| {
             if bytes.is_empty() {
                 return Ok(());
@@ -406,7 +421,10 @@ impl MutationResolvePass<'_, '_, '_> {
                             &mut tree,
                             offset.bytes(),
                             bytes,
-                            OrderedHoleWrite::FillInitializer,
+                            initializers.map_or(
+                                OrderedHoleWrite::FillInitializer,
+                                OrderedHoleWrite::FreshTail,
+                            ),
                         )?;
                     }
                     pass.mutation.stage_extent_tree(&mut raw_inode, tree)?;
@@ -1049,6 +1067,18 @@ impl MutationResolvePass<'_, '_, '_> {
                     let start = usize::try_from(in_block).map_err(|_| Error::ArithmeticOverflow)?;
                     let block_end = start.checked_add(chunk).ok_or(Error::ArithmeticOverflow)?;
                     let payload = bytes.get(completed..end).ok_or(Error::DeviceRange)?;
+                    // The mapping still goes through initialize_block. Only the duplicate
+                    // full-block write can be omitted, never the original Ordered image.
+                    if let OrderedHoleWrite::FreshTail(tail) = &ordered_holes
+                        && may_fill_initializer
+                        && matches!(mapping, BlockMapping::Uninitialized)
+                        && already_allocated
+                        && start == 0
+                        && tail.covers(&self.mutation.file_writes, completed, physical, payload)
+                    {
+                        completed = end;
+                        continue;
+                    }
                     if let Some(initializer) = initializer
                         && self.mutation.fill_fresh_ordered_initializer(
                             initializer,
