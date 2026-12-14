@@ -532,6 +532,19 @@ fn push_named_descriptor<T>(entries: &mut DriverVec<T>, value: T) -> DriverResul
         .map_err(|error| error.into_parts().0)
 }
 
+/// Appends an owned full EA, reusing storage freed by a prior replacement or deletion.
+/// # Errors
+/// Returns the required push failure when storage must grow.
+fn push_full_descriptor(
+    entries: &mut DriverVec<WindowsEaRecord>,
+    record: WindowsEaRecord,
+) -> DriverResult<()> {
+    match entries.push_reserved_owned(record) {
+        Ok(()) => Ok(()),
+        Err(error) => push_named_descriptor(entries, error.into_parts().1),
+    }
+}
+
 /// Collects Windows EA entries in request order. Persisted canonical names are unique.
 /// # Errors
 ///
@@ -722,9 +735,7 @@ fn update_eas(
                 .ok_or(DriverError::InternalInvariantViolation)?;
         }
         if !change.value.is_empty() {
-            current
-                .try_push_owned(change)
-                .map_err(|error| error.into_parts().0)?;
+            push_full_descriptor(&mut current, change)?;
         }
     }
     Ok(current)
@@ -871,9 +882,8 @@ impl<'a> FullEaList<'a> {
             let value = record
                 .get(value_start..value_end)
                 .ok_or(DriverError::EaListInconsistent)?;
-            entries
-                .try_push_owned(WindowsEaRecord::from_wire(flags, name, value)?)
-                .map_err(|error| error.into_parts().0)?;
+            let entry = WindowsEaRecord::from_wire(flags, name, value)?;
+            push_full_descriptor(&mut entries, entry)?;
             if next == 0 {
                 return Ok(entries);
             }
@@ -1268,6 +1278,28 @@ mod tests {
                 .is_ok()
         );
         entries
+    }
+
+    #[test]
+    fn many_full_ea_records_round_trip_from_an_empty_set() {
+        let result = (|| -> Result<(), DriverError> {
+            let mut expected = DriverVec::new();
+            for suffix in b'a'..=b't' {
+                expected
+                    .try_push_owned(WindowsEaRecord::from_wire(0, &[b'e', suffix], b"value")?)
+                    .map_err(|error| error.into_parts().0)?;
+            }
+            let wire = super::encode_eas(expected.as_slice())?;
+            let parsed = decode_full_ea_fixture(wire.as_slice())?;
+            assert_eq!(parsed.len(), 20);
+            assert_eq!(parsed.as_slice(), expected.as_slice());
+
+            let updated = super::update_eas(DriverVec::new(), parsed)?;
+            assert_eq!(updated.as_slice(), expected.as_slice());
+            assert_eq!(super::encode_eas(updated.as_slice())?, wire);
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
     }
 
     #[test]
