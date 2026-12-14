@@ -245,11 +245,11 @@ fn require_ea(file: &FileHandle, expected: &[u8]) -> io::Result<()> {
             &mut iosb,
             output.as_mut_ptr().cast(),
             64,
-            false,
+            0,
             ptr::null(),
             0,
             ptr::null(),
-            true,
+            1,
         )
     };
     if status != STATUS_SUCCESS || output.get(..iosb.Information) != Some(expected) {

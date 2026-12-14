@@ -1336,7 +1336,7 @@ fn rename_file_link(file: &FileHandle, target: &Path, replace: bool) -> io::Resu
 /// # Errors
 /// Returns the exact set-information failure.
 fn delete_file_link(file: &FileHandle) -> io::Result<()> {
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     let raw = file.raw()?;
     let success = unsafe {
         // SAFETY: The retained handle and fixed initialized input live through the synchronous call.
@@ -2130,9 +2130,9 @@ fn directory_query(
                 bytes.as_mut_ptr().cast(),
                 capacity,
                 class,
-                query != DirectoryQuery::Batch,
+                u8::from(query != DirectoryQuery::Batch),
                 pattern_pointer,
-                query == DirectoryQuery::Restart,
+                u8::from(query == DirectoryQuery::Restart),
             )
         },
     };

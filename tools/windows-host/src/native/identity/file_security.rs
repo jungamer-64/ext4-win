@@ -50,7 +50,7 @@ impl RelativeSecurityDescriptor {
                 DACL_SECURITY_INFORMATION,
             )
         };
-        if !valid {
+        if valid == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid self-relative security descriptor components",
