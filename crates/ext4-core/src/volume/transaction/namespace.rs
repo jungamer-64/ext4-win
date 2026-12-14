@@ -1,6 +1,7 @@
 //! Directory namespace mutation and directory-entry staging.
 
 use super::*;
+use crate::disk_format::inode::InodeInlineData;
 use crate::volume::htree::HtreePath;
 
 /// Existing target outcome for a replace-capable rename.
@@ -876,8 +877,23 @@ impl MutationResolvePass<'_, '_, '_> {
             .mutation
             .prepare_directory_lookup(inode, name, self.crypto)?;
         if let InodeStorage::InlineData(data) = inode.storage() {
-            return query
-                .query()
+            let lookup = query.query();
+            if let Some(name) = lookup.plain_bytewise_name(inode)
+                && let InodeInlineData::Directory {
+                    parent,
+                    first,
+                    second,
+                } = data
+            {
+                return RawDirectoryEntry::find_inline_name(
+                    inode.id(),
+                    *parent,
+                    [first.as_slice(), second.as_slice()],
+                    name,
+                )?
+                .ok_or(Error::DirectoryEntryNotFound);
+            }
+            return lookup
                 .find(
                     data.directory_entries(inode.id())?,
                     self.crypto,

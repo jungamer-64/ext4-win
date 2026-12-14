@@ -588,6 +588,7 @@ fn bytewise_inline_lookup_finds_both_regions_and_implicit_dots_after_remount() -
     let root = DirectoryNodeId::ROOT;
     let first = Ext4Name::new(&[b'a'; 40])?;
     let second = Ext4Name::new(b"TailChild")?;
+    let miss = Ext4Name::new(b"tailchild")?;
     let (directory, first_id, second_id) = fixture.mutate(|pass| {
         let parent = pass.directory(root)?;
         let directory = pass.create_directory(
@@ -597,12 +598,19 @@ fn bytewise_inline_lookup_finds_both_regions_and_implicit_dots_after_remount() -
         )?;
         let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
         let first_id = pass.create_file(directory, &first, metadata)?.id();
-        let second_id = pass.create_file(directory, &second, metadata)?.id();
+        // The staged tail contains the source, but not its differently cased destination.
+        let second_id = pass.create_file(directory, &miss, metadata)?.id();
+        pass.rename_child(
+            directory,
+            &miss,
+            directory,
+            &second,
+            NamespaceDestination::Vacant,
+        )?;
         Ok((directory.id(), first_id, second_id))
     })?;
     let dot = Ext4Name::new(b".")?;
     let dotdot = Ext4Name::new(b"..")?;
-    let miss = Ext4Name::new(b"tailchild")?;
     for remount in [false, true] {
         if remount {
             fixture.remount()?;
