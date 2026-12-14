@@ -100,3 +100,34 @@ fn internal_journal_layout_requires_complete_unique_initialized_storage() {
     })();
     assert_eq!(outcome, Ok(()));
 }
+
+#[test]
+fn valid_internal_layout_clones_keep_logical_and_physical_mapping() {
+    let result = (|| -> Result<()> {
+        let block_size = BlockSize::from_superblock_log(0)?;
+        let single = InternalJournalLayout::new(&[test_extent(0, 4, 10)?], 4, 100)?;
+        assert!(matches!(&single.extents, InternalJournalExtents::One(_)));
+        let split =
+            InternalJournalLayout::new(&[test_extent(2, 2, 30)?, test_extent(0, 2, 10)?], 4, 100)?;
+        assert!(matches!(&split.extents, InternalJournalExtents::Many(_)));
+
+        for (layout, physical) in [(single, [10, 11, 12, 13]), (split, [10, 11, 30, 31])] {
+            let original = JournalLocation::Internal(layout);
+            let cloned = original.try_clone()?;
+            assert_eq!(cloned, original);
+            assert_eq!(cloned.storage_target(), StorageTarget::Filesystem);
+            assert_eq!(cloned.expected_first()?, 1);
+            for (logical, block) in [0_u32, 1, 2, 3].into_iter().zip(physical) {
+                let block = BlockAddress::new(block);
+                assert_eq!(
+                    cloned.offset_of(logical, block_size)?,
+                    block_size.offset_of(block)?
+                );
+                assert!(cloned.contains_home_block(block)?);
+            }
+            assert!(!cloned.contains_home_block(BlockAddress::new(20))?);
+        }
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}

@@ -233,7 +233,7 @@ impl JournalLocation {
             }
             Self::Internal(layout) => {
                 let mut covered = 0;
-                for extent in &layout.extents {
+                for extent in layout.extents.as_slice() {
                     if extent.logical_start != covered {
                         return Err(Error::UnsupportedJournal);
                     }
@@ -377,13 +377,42 @@ impl ExternalJournalDeviceSuperblock {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 /// Extent-backed layout for a journal inode stored inside the filesystem.
 pub(super) struct InternalJournalLayout {
-    /// Journal inode extents mapped into logical journal order.
-    extents: Vec<JournalExtent>,
-    /// Total blocks addressable by the journal inode.
-    capacity_blocks: u32,
+    /// Validated extents in logical journal order, whose last end determines capacity.
+    extents: InternalJournalExtents,
+}
+
+/// Inline storage for a contiguous journal, or owned storage for other layouts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum InternalJournalExtents {
+    /// The entire journal is one initialized extent.
+    One(JournalExtent),
+    /// A fragmented journal, or an empty mapping with zero capacity.
+    Many(Vec<JournalExtent>),
+}
+
+impl InternalJournalExtents {
+    /// Borrows the extents in logical order regardless of their storage.
+    fn as_slice(&self) -> &[JournalExtent] {
+        match self {
+            Self::One(extent) => core::slice::from_ref(extent),
+            Self::Many(extents) => extents,
+        }
+    }
+}
+
+impl core::fmt::Debug for InternalJournalLayout {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let extents = self.extents.as_slice();
+        let capacity_blocks = extents.last().map_or(0, |extent| extent.logical_end);
+        formatter
+            .debug_struct("InternalJournalLayout")
+            .field("extents", &extents)
+            .field("capacity_blocks", &capacity_blocks)
+            .finish()
+    }
 }
 
 impl InternalJournalLayout {
@@ -393,8 +422,12 @@ impl InternalJournalLayout {
     /// Returns an error when copying the extent list cannot allocate.
     fn try_clone(&self) -> Result<Self> {
         Ok(Self {
-            extents: memory::copied_slice(&self.extents)?,
-            capacity_blocks: self.capacity_blocks,
+            extents: match &self.extents {
+                InternalJournalExtents::One(extent) => InternalJournalExtents::One(*extent),
+                InternalJournalExtents::Many(extents) => {
+                    InternalJournalExtents::Many(memory::copied_slice(extents)?)
+                }
+            },
         })
     }
 
@@ -452,8 +485,10 @@ impl InternalJournalLayout {
             return Err(Error::UnsupportedJournal);
         }
         Ok(Self {
-            extents: mapped,
-            capacity_blocks,
+            extents: match mapped.as_slice() {
+                [extent] => InternalJournalExtents::One(*extent),
+                _ => InternalJournalExtents::Many(mapped),
+            },
         })
     }
 
@@ -463,7 +498,7 @@ impl InternalJournalLayout {
     /// Returns an error when no journal inode extent covers `logical` or the physical mapping
     /// overflows.
     fn map_logical(&self, logical: u32) -> Result<BlockAddress> {
-        for extent in &self.extents {
+        for extent in self.extents.as_slice() {
             if let Some(block) = extent.map_logical(logical)? {
                 return Ok(block);
             }
@@ -476,7 +511,7 @@ impl InternalJournalLayout {
     ///
     /// Returns an error when an extent's physical range cannot be evaluated.
     fn contains_physical(&self, block: BlockAddress) -> Result<bool> {
-        for extent in &self.extents {
+        for extent in self.extents.as_slice() {
             if extent.contains_physical(block) {
                 return Ok(true);
             }
