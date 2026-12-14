@@ -212,6 +212,12 @@ pub(crate) enum FsControlCode {
     AllowExtendedDasdIo,
     /// Windows `FSCTL_GET_RETRIEVAL_POINTERS`.
     GetRetrievalPointers,
+    /// Number of retrieval runs including sparse runs.
+    GetRetrievalPointerCount,
+    /// Potentially nonzero logical byte intervals.
+    QueryAllocatedRanges,
+    /// Valid data usage independent of the physical allocation map.
+    QueryFileRegions,
     /// Windows allocation bitmap, in volume allocation-cluster coordinates.
     GetVolumeBitmap,
     /// Physical sector offset of allocation-cluster zero.

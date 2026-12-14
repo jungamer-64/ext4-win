@@ -43,8 +43,17 @@ const ALLOCATION_OUTPUT_MAXIMUM: usize = 128 * 1024;
 /// Captured allocation indices retain their file-space or volume-space origin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AllocationStart {
-    /// File-space virtual cluster coordinate.
-    FileVcn(u64),
+    /// Return a bounded page of VCN/LCN pairs.
+    Pointers(u64),
+    /// Count the same runs from the supplied VCN through the end of allocation.
+    Count(u64),
+    /// Requested half-open logical byte range, validated before queue publication.
+    Ranges {
+        /// Inclusive position within the data stream.
+        start: ext4_core::FileOffset,
+        /// Exclusive position, representable in the signed Windows file domain.
+        end: ext4_core::FileOffset,
+    },
     /// Volume allocation coordinate relative to the mounted allocation origin.
     VolumeCluster(ext4_core::ClusterAddress),
 }
