@@ -5,7 +5,9 @@ use ext4_core::{Ext4ProjectId, ProjectAttributes};
 
 #[test]
 fn linear_directory_converts_to_one_or_two_htree_leaves_without_losing_bindings() -> Result<()> {
-    for (added_len, expected_size) in [(95, 8192), (255, 12288)] {
+    // Fifteen 264-byte records leave 124 bytes in a checksummed leaf. A 116-byte
+    // name fills it exactly, while one more byte requires an additional leaf.
+    for (added_len, expected_size) in [(95, 8192), (116, 8192), (117, 12288), (255, 12288)] {
         let mut fixture = Fixture::new()?;
         let root = DirectoryNodeId::ROOT;
         let directory = fixture.mutate(|pass| {

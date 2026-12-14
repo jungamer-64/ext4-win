@@ -332,6 +332,16 @@ impl DirectoryChecksum {
         }
     }
 
+    /// Returns the leaf boundary available to directory records before any checksum tail.
+    /// # Errors
+    ///
+    /// Returns an error when the block cannot contain the required checksum tail.
+    fn dirent_live_limit(self, block_size: usize) -> Result<usize> {
+        block_size
+            .checked_sub(self.dirent_tail_bytes())
+            .ok_or(Error::InvalidDirectoryEntry)
+    }
+
     /// Returns the bytes reserved for an HTree dx tail.
     #[must_use]
     fn dx_tail_bytes(self) -> usize {
@@ -1364,12 +1374,7 @@ impl DirectoryBlock {
         entries: &[DirectoryEntry],
         encoding: DirectoryEntryEncoding,
     ) -> Result<Self> {
-        let mut block = Self::empty(block_size, checksum, encoding)?;
-        let live_limit = block.live_limit()?;
-        if entries.is_empty() {
-            block.initialize_free_space()?;
-            return Ok(block);
-        }
+        let live_limit = checksum.dirent_live_limit(block_size)?;
         let mut minimum = 0_usize;
         for entry in entries {
             entry.require_encoding(encoding)?;
@@ -1379,6 +1384,12 @@ impl DirectoryBlock {
         }
         if minimum > live_limit {
             return Err(Error::NoSpace);
+        }
+        // A one-leaf probe can fall back to a split without allocating a discarded block.
+        let mut block = Self::empty(block_size, checksum, encoding)?;
+        if entries.is_empty() {
+            block.initialize_free_space()?;
+            return Ok(block);
         }
         let mut offset = 0_usize;
         for (index, entry) in entries.iter().enumerate() {
@@ -1709,10 +1720,7 @@ impl DirectoryBlock {
     ///
     /// Returns an error when the block cannot contain the checksum tail required by its inode.
     fn live_limit(&self) -> Result<usize> {
-        self.bytes
-            .len()
-            .checked_sub(self.checksum.dirent_tail_bytes())
-            .ok_or(Error::InvalidDirectoryEntry)
+        self.checksum.dirent_live_limit(self.bytes.len())
     }
 
     /// Verifies the checksum tail before interpreting this block as a leaf.
@@ -2252,6 +2260,31 @@ mod tests {
             DirectoryBlock::new(bytes, checksum, encoding).entries(),
             Err(Error::ChecksumMismatch)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_leaf_serialization_preserves_the_free_slot_and_checksum() -> Result<()> {
+        let entry = DirectoryEntry::new(
+            inode(12)?,
+            &Ext4Name::new(b"first")?,
+            DirectoryEntryKind::File,
+        )?;
+        for (checksum, free_len) in [
+            (DirectoryChecksum::None, 4096),
+            (DirectoryChecksum::Crc32c { inode_seed: 7 }, 4084),
+        ] {
+            let mut leaf = DirectoryBlock::from_entries(
+                4096,
+                checksum,
+                &[],
+                DirectoryEntryEncoding::Standard,
+            )?;
+            assert!(leaf.entries()?.is_empty());
+            assert_eq!(read_record_length(leaf.bytes(), 0)?, free_len);
+            assert!(leaf.insert(&entry)?);
+            assert_eq!(leaf.entries()?.as_slice(), core::slice::from_ref(&entry));
+        }
         Ok(())
     }
 
