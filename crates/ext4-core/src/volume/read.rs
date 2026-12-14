@@ -118,6 +118,31 @@ pub(super) fn initialized_contiguous_storage(
     }))
 }
 
+/// A complete group without disk padding has exactly the requested little-endian bit layout.
+/// Leave every other case, including any geometry error, to the ordinary read-then-pack path.
+fn full_cluster_bitmap_target<'out>(
+    superblock: &Superblock,
+    group: BlockGroupId,
+    address: ClusterAddress,
+    cursor: u64,
+    count: crate::ClusterCount,
+    output: &'out mut [u8],
+) -> Option<(&'out mut [u8], u64)> {
+    let bits = superblock.block_size().bytes().checked_mul(8)?;
+    let next = cursor.checked_add(u64::from(bits))?;
+    if !cursor.is_multiple_of(8)
+        || next > count.as_u64()
+        || superblock.clusters_per_group().as_u32() != bits
+        || superblock.cluster_bit_in_group(address, group).ok()? != 0
+        || superblock.clusters_in_group(group).ok()? != bits
+    {
+        return None;
+    }
+    let start = usize::try_from(cursor / 8).ok()?;
+    let end = usize::try_from(next / 8).ok()?;
+    Some((output.get_mut(start..end)?, next))
+}
+
 impl EpochReadView<'_, '_> {
     /// Allocation is read under block-group resource dependencies, so a suspended bitmap cannot
     /// be interpreted with a later allocation publication. Descriptor-selected metadata locations
@@ -156,11 +181,29 @@ impl EpochReadView<'_, '_> {
             let descriptor =
                 BlockGroupDescriptor::read_from(&mut self.device, &self.superblock, group)?;
             let bitmap = match descriptor.block_bitmap_initialization() {
-                AllocationBitmapInitialization::Initialized => descriptor.read_bitmap(
-                    &mut self.device,
-                    &self.superblock,
-                    AllocationBitmapKind::Block,
-                )?,
+                AllocationBitmapInitialization::Initialized => {
+                    if let Some((target, next)) = full_cluster_bitmap_target(
+                        &self.superblock,
+                        group,
+                        address,
+                        cursor,
+                        count,
+                        output,
+                    ) {
+                        descriptor.read_block_bitmap_into(
+                            &mut self.device,
+                            &self.superblock,
+                            target,
+                        )?;
+                        cursor = next;
+                        continue;
+                    }
+                    descriptor.read_bitmap(
+                        &mut self.device,
+                        &self.superblock,
+                        AllocationBitmapKind::Block,
+                    )?
+                }
                 AllocationBitmapInitialization::Uninitialized => {
                     if layouts.is_none() {
                         layouts = Some(super::block_group::read_group_metadata_layouts(
@@ -1697,15 +1740,8 @@ mod tests {
     use std::io::{Read, Seek, SeekFrom};
 
     /// # Errors
-    /// Returns fixture I/O, checksum, geometry or replay failures.
-    /// # Panics
-    /// Fails if a committed lookup reads an implicit bitmap or loses an initialized inode.
-    #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "the harness checks allocation and lower reads while fixture failures propagate"
-    )]
-    fn committed_inode_lookup_uses_the_implicit_bitmap_before_first_allocation() -> Result<()> {
+    /// Returns fixture I/O, geometry or epoch initialization failures.
+    fn two_group_image() -> Result<(std::fs::File, DeviceLength, CommittedEpoch)> {
         let mut image = std::fs::File::open(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tools/xtask/fixtures/journal/external-1k-v2-32.filesystem.img"
@@ -1718,7 +1754,6 @@ mod tests {
             .and_then(|_| image.read_exact(&mut primary))
             .map_err(|_| Error::DeviceIo)?;
         let superblock = Superblock::parse_read_only(&primary)?;
-        assert_eq!(superblock.inodes_per_group().as_u32(), 2048);
         let epoch = CommittedEpoch::initial(
             superblock,
             FscryptKeySet::empty(),
@@ -1730,6 +1765,88 @@ mod tests {
             None,
         );
 
+        Ok((image, length, epoch))
+    }
+
+    /// # Errors
+    /// Returns fixture I/O, geometry, checksum or replay failures.
+    /// # Panics
+    /// Fails if the requested blocks, packed bits or final padding differ from the fixture.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "the harness compares completed reads and packed bits with the fixture"
+    )]
+    fn cluster_bitmap_replays_a_full_group_and_packs_the_short_final_group() -> Result<()> {
+        let (mut image, length, epoch) = two_group_image()?;
+        let mut transcript = StorageTranscript::new(StorageTarget::Filesystem, length);
+        let mut output = memory::repeated_vec(0xa5, 2048)?;
+        // The descriptors share block 2. Both initialized bitmaps are in the first flex group.
+        for block in [2_u64, 66, 67] {
+            output.fill(0xa5);
+            assert_eq!(
+                EpochReadView::committed(OperationDevice::new(&mut transcript), &epoch)
+                    .read_cluster_bitmap(ClusterAddress::new(0), &mut output),
+                Err(Error::OperationSuspended)
+            );
+            let mut request = transcript.take_pending_request()?;
+            let StorageRequest::Read {
+                target: StorageTarget::Filesystem,
+                offset,
+                buffer,
+            } = &mut request
+            else {
+                return Err(Error::DeviceIo);
+            };
+            assert_eq!(offset.get(), block * 1024);
+            assert_eq!(buffer.len(), 1024);
+            image
+                .seek(SeekFrom::Start(offset.get()))
+                .and_then(|_| image.read_exact(buffer))
+                .map_err(|_| Error::DeviceIo)?;
+            transcript.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                1024,
+            ))?;
+        }
+        let mut expected = memory::repeated_vec(0, 2048)?;
+        image
+            .seek(SeekFrom::Start(66 * 1024))
+            .and_then(|_| image.read_exact(&mut expected))
+            .map_err(|_| Error::DeviceIo)?;
+        // The last bit is allocated padding on disk but must be zero in the returned view.
+        let tail = expected.last_mut().ok_or(Error::DeviceRange)?;
+        assert_ne!(*tail & 0x80, 0);
+        *tail &= 0x7f;
+        let mut view = EpochReadView::committed(OperationDevice::new(&mut transcript), &epoch);
+        output.fill(0xa5);
+        let count = view.read_cluster_bitmap(ClusterAddress::new(0), &mut output)?;
+        assert_eq!(count.as_u64(), 16383);
+        assert_eq!(output, expected);
+        let mut short = [0xa5; 19];
+        let count = view.read_cluster_bitmap(ClusterAddress::new(0), &mut short)?;
+        assert_eq!(count.as_u64(), 152);
+        assert_eq!(Some(short.as_slice()), expected.get(..19));
+        let mut boundary = [0xa5; 1];
+        view.read_cluster_bitmap(ClusterAddress::new(8191), &mut boundary)?;
+        let left = expected.get(1023).ok_or(Error::DeviceRange)?;
+        let right = expected.get(1024).ok_or(Error::DeviceRange)?;
+        assert_eq!(boundary, [(left >> 7) | (right << 1)]);
+        Ok(())
+    }
+
+    /// # Errors
+    /// Returns fixture I/O, checksum, geometry or replay failures.
+    /// # Panics
+    /// Fails if a committed lookup reads an implicit bitmap or loses an initialized inode.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "the harness checks allocation and lower reads while fixture failures propagate"
+    )]
+    fn committed_inode_lookup_uses_the_implicit_bitmap_before_first_allocation() -> Result<()> {
+        let (mut image, length, epoch) = two_group_image()?;
+        assert_eq!(epoch.superblock.inodes_per_group().as_u32(), 2048);
         // Group 0 has a stored bitmap and its root is allocated. Group 1 has
         // INODE_UNINIT: quota's committed predecessor lookup needs just the descriptor.
         for (id, allocated, offsets) in [

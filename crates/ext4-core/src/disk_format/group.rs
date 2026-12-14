@@ -138,6 +138,25 @@ impl BlockGroupDescriptor {
         })
     }
 
+    /// Fills one full allocation bitmap in scratch usable only after successful verification.
+    /// # Errors
+    /// Returns size, bitmap admission, storage, suspension or checksum failures.
+    pub(crate) fn read_block_bitmap_into(
+        &self,
+        reader: &mut OperationDevice<'_>,
+        superblock: &Superblock,
+        output: &mut [u8],
+    ) -> Result<()> {
+        self.read_bitmap_with(superblock, AllocationBitmapKind::Block, |block, length| {
+            if output.len() != length {
+                return Err(Error::DeviceRange);
+            }
+            reader.read_exact_at(superblock.block_size().offset_of(block)?, output)?;
+            Ok(output)
+        })?;
+        Ok(())
+    }
+
     /// The mount scan needs a private copy only once the exact lower read has completed.
     /// # Errors
     /// Returns bitmap admission, storage, suspension, allocation or checksum failures.
@@ -155,12 +174,12 @@ impl BlockGroupDescriptor {
     /// Admits the descriptor-selected bitmap and verifies it after the full-block read.
     /// # Errors
     /// Rejects uninitialized images and propagates read and checksum failures.
-    fn read_bitmap_with(
+    fn read_bitmap_with<B: AsRef<[u8]>>(
         &self,
         superblock: &Superblock,
         kind: AllocationBitmapKind,
-        read: impl FnOnce(BlockAddress, usize) -> Result<Vec<u8>>,
-    ) -> Result<Vec<u8>> {
+        read: impl FnOnce(BlockAddress, usize) -> Result<B>,
+    ) -> Result<B> {
         let (block, initialization, bits, low, high) = match kind {
             AllocationBitmapKind::Block => (
                 self.block_bitmap,
@@ -182,12 +201,13 @@ impl BlockGroupDescriptor {
         }
         let length = usize::try_from(superblock.block_size().bytes())
             .map_err(|_| Error::ArithmeticOverflow)?;
-        let bytes = read(block, length)?;
+        let image = read(block, length)?;
+        let bytes = image.as_ref();
         if bytes.len() != length {
             return Err(Error::DeviceIo);
         }
         if superblock.descriptor_checksum() == BlockGroupDescriptorChecksum::MetadataCrc32c {
-            let mut actual = bitmap_checksum(superblock, &bytes, bits)?;
+            let mut actual = bitmap_checksum(superblock, bytes, bits)?;
             let mut expected = u32::from(le_u16(&self.bytes, disk_offset(low))?);
             if superblock.descriptor_layout().has_high_fields() {
                 expected |= u32::from(le_u16(&self.bytes, disk_offset(high))?) << 16;
@@ -198,7 +218,7 @@ impl BlockGroupDescriptor {
                 return Err(Error::ChecksumMismatch);
             }
         }
-        Ok(bytes)
+        Ok(image)
     }
 
     /// Reads, verifies, and decodes a descriptor for one block group.
