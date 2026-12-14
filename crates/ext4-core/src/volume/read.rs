@@ -234,22 +234,27 @@ impl EpochReadView<'_, '_> {
     /// # Errors
     /// Returns inode-kind, xattr, ACL agreement, I/O or allocation failures.
     pub(super) fn load_access(&mut self, node: NodeId) -> Result<Ext4Access> {
-        let raw = self.read_live_inode_record(node.inode())?;
-        let inode = raw.parse()?;
+        let (raw, inode) = self
+            .read_raw_inode_record(node.inode())?
+            .into_parsed_live()?;
+        let kind = inode.kind();
         if !matches!(
-            (node, inode.kind()),
+            (node, kind),
             (NodeId::File(_), InodeKind::File)
                 | (NodeId::Directory(_), InodeKind::Directory)
                 | (NodeId::Symlink(_), InodeKind::Symlink)
         ) {
             return Err(Error::WrongInodeKind);
         }
+        let security = inode.security();
+        // The live record alone supplies xattrs; retire any decoded inline payload first.
+        drop(inode);
         let xattrs = self.read_inode_xattrs_from_live(&raw)?;
         let acl = AclKind::Access.read(xattrs.public())?;
-        if inode.kind() == InodeKind::Symlink && acl.is_some() {
+        if kind == InodeKind::Symlink && acl.is_some() {
             return Err(Error::InvalidAcl);
         }
-        Ext4Access::new(inode.security(), acl)
+        Ext4Access::new(security, acl)
     }
 
     /// Computes access before child creation from the parent's committed default ACL.
@@ -260,10 +265,13 @@ impl EpochReadView<'_, '_> {
         parent: DirectoryNodeId,
         security: Ext4Security,
     ) -> Result<Ext4Access> {
-        let raw = self.read_live_inode_record(parent.inode())?;
-        if raw.parse()?.kind() != InodeKind::Directory {
+        let (raw, inode) = self
+            .read_raw_inode_record(parent.inode())?
+            .into_parsed_live()?;
+        if inode.kind() != InodeKind::Directory {
             return Err(Error::WrongInodeKind);
         }
+        drop(inode);
         let xattrs = self.read_inode_xattrs_from_live(&raw)?;
         Ext4Access::inherit(security, AclKind::Default.read(xattrs.public())?)
     }

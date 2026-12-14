@@ -569,6 +569,20 @@ pub(super) const NAMED_ACL: [u8; 28] = [
 ];
 
 #[test]
+fn inline_file_access_matches_creation_without_a_default_acl() -> Result<()> {
+    let mut fixture = inline_fixture()?;
+    let file = fixture.a;
+    let requested = Ext4Security::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+    fixture.read(|pass| {
+        let access = pass.load_access(NodeId::File(file))?;
+        assert_eq!(access.security(), requested);
+        assert!(access.acl().is_none());
+        assert_eq!(pass.child_access(DirectoryNodeId::ROOT, requested)?, access);
+        Ok(())
+    })
+}
+
+#[test]
 fn posix_acl_mode_and_inheritance() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;
@@ -643,15 +657,17 @@ fn posix_acl_mode_and_inheritance() -> Result<()> {
         Ok((file.id(), directory.id(), nested.id(), symlink.id()))
     })?;
     fixture.remount()?;
-    for (node, mode) in [
-        (NodeId::File(file), 0o640),
-        (NodeId::Directory(directory), 0o640),
-        (NodeId::File(nested), 0o640),
+    for (node, parent, mode) in [
+        (NodeId::File(file), DirectoryNodeId::ROOT, 0o644),
+        (NodeId::Directory(directory), DirectoryNodeId::ROOT, 0o755),
+        (NodeId::File(nested), directory, 0o644),
     ] {
+        let requested = Ext4Security::new(namespace_owner(), Ext4Permissions::new(mode)?);
         fixture.read(|pass| {
             let access = pass.load_access(node)?;
-            assert_eq!(access.security().permissions().as_u16(), mode);
+            assert_eq!(access.security().permissions().as_u16(), 0o640);
             assert!(access.acl().is_some());
+            assert_eq!(pass.child_access(parent, requested)?, access);
             Ok(())
         })?;
     }
