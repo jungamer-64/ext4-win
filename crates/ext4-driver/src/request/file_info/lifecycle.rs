@@ -186,7 +186,7 @@ impl PendingCleanupDeletion {
         operations: &MountedVolumeAccess<'_>,
     ) -> DriverResult<()> {
         while let FileCleanupDisposition::Delete(target) = operations.claim_file_delete(self.fcb) {
-            if let Err(error) = self.additional.try_push(target) {
+            if let Err(error) = retain_additional_cleanup_target(&mut self.additional, target) {
                 crate::state::abort_cleanup_file_delete(self.fcb, target);
                 return Err(error);
             }
@@ -225,6 +225,27 @@ impl PendingCleanupDeletion {
             self.abort_on_drop = false;
         }
     }
+}
+
+/// Retains a claimed target without changing the caller's rollback responsibility.
+/// # Errors
+/// Returns the same failure as a single exact push if the target cannot be retained.
+fn retain_additional_cleanup_target(
+    additional: &mut DriverVec<NonNull<FileDeleteTarget>>,
+    target: NonNull<FileDeleteTarget>,
+) -> DriverResult<()> {
+    const BATCH: usize = 8;
+    let Err(full) = additional.push_reserved_owned(target) else {
+        return Ok(());
+    };
+    let (_, target) = full.into_parts();
+    // Small batches still grow one slot at a time. For larger batches the
+    // optional hint never replaces the original fallible one-slot fallback.
+    let len = additional.len();
+    if len != 0 && len.is_multiple_of(BATCH) {
+        let _reservation_hint = additional.try_reserve_exact(BATCH);
+    }
+    additional.try_push(target)
 }
 
 impl Drop for PendingCleanupDeletion {
@@ -562,5 +583,39 @@ fn release_file_contexts(
             }
             outcome.retirement()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// # Errors
+    /// Returns allocation errors or an invariant failure if the batch loses target order.
+    #[test]
+    fn cleanup_target_batch_keeps_owned_targets_in_claim_order() -> DriverResult<()> {
+        let mut pending = DriverVec::new();
+        let mut retained = DriverVec::new();
+        for byte in b'a'..=b'r' {
+            let location = OpenedLocation::DirectoryEntry {
+                parent: DirectoryNodeId::ROOT,
+                name: Ext4Name::new(&[byte])?,
+            };
+            let deletion = PendingFileDeletion::try_from_disposition(&location)?;
+            let pointer = NonNull::from(deletion.target_ref());
+            retain_additional_cleanup_target(&mut retained, pointer)?;
+            pending
+                .try_push_owned(deletion)
+                .map_err(|failure| failure.into_parts().0)?;
+        }
+        if retained.len() != 18
+            || !retained
+                .iter()
+                .zip(pending.iter())
+                .all(|(&pointer, deletion)| pointer == NonNull::from(deletion.target_ref()))
+        {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        Ok(())
     }
 }
