@@ -2,60 +2,31 @@
 
 use super::*;
 
-impl MetadataMutation<'_, '_> {
-    /// Serializes all staged metadata mutations into byte-range writes.
+impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
+    /// Separates the backing view from the borrowed block images in commit order.
+    fn staged_metadata_blocks(
+        &mut self,
+    ) -> (&mut EpochReadView<'storage, 'epoch>, [&[BlockImage]; 5]) {
+        (
+            &mut self.volume,
+            [
+                &self.block_bitmap_updates,
+                &self.inode_bitmap_updates,
+                &self.directory_updates,
+                &self.extent_updates,
+                &self.xattr_updates,
+            ],
+        )
+    }
+
+    /// Serializes the derived group descriptor, superblock and inode byte ranges.
     /// # Errors
-    ///
-    /// Returns an error when staged bitmap, directory, extent, xattr, group, superblock, or inode
-    /// metadata cannot be serialized to device byte ranges.
-    fn metadata_writes(&mut self, write_time: Option<Ext4Timestamp>) -> Result<Vec<RangeWrite>> {
+    /// Returns read, layout, allocation or checksum failures.
+    fn metadata_range_writes(
+        &mut self,
+        write_time: Option<Ext4Timestamp>,
+    ) -> Result<Vec<RangeWrite>> {
         let mut writes = Vec::new();
-        for bitmap in &self.block_bitmap_updates {
-            writes.try_push(RangeWrite {
-                offset: self
-                    .volume
-                    .superblock
-                    .block_size()
-                    .offset_of(bitmap.block)?,
-                bytes: memory::copied_slice(&bitmap.bytes)?,
-            })?;
-        }
-        for bitmap in &self.inode_bitmap_updates {
-            writes.try_push(RangeWrite {
-                offset: self
-                    .volume
-                    .superblock
-                    .block_size()
-                    .offset_of(bitmap.block)?,
-                bytes: memory::copied_slice(&bitmap.bytes)?,
-            })?;
-        }
-        for directory in &self.directory_updates {
-            writes.try_push(RangeWrite {
-                offset: self
-                    .volume
-                    .superblock
-                    .block_size()
-                    .offset_of(directory.block)?,
-                bytes: memory::copied_slice(&directory.bytes)?,
-            })?;
-        }
-        for extent in &self.extent_updates {
-            writes.try_push(RangeWrite {
-                offset: self
-                    .volume
-                    .superblock
-                    .block_size()
-                    .offset_of(extent.block)?,
-                bytes: memory::copied_slice(&extent.bytes)?,
-            })?;
-        }
-        for xattr in &self.xattr_updates {
-            writes.try_push(RangeWrite {
-                offset: self.volume.superblock.block_size().offset_of(xattr.block)?,
-                bytes: memory::copied_slice(&xattr.bytes)?,
-            })?;
-        }
         for delta in &self.group_deltas {
             let mut descriptor = BlockGroupDescriptor::read_from(
                 &mut self.volume.device,
@@ -137,6 +108,31 @@ impl MetadataMutation<'_, '_> {
         Ok(writes)
     }
 
+    /// Patches staged blocks and derived byte ranges into the same images in commit order.
+    /// # Errors
+    /// Returns suspended source reads, serialization or pre-effect image allocation failure.
+    fn patch_metadata_images(
+        &mut self,
+        images: &mut super::super::metadata_image::MetadataImages,
+        write_time: Option<Ext4Timestamp>,
+    ) -> Result<()> {
+        let block_size = self.volume.superblock.block_size();
+        // Check staged offsets before derived reads, then resolve all derived ranges before
+        // reading any containing block for an image, as in the owned range path.
+        for image in self.staged_metadata_blocks().1.into_iter().flatten() {
+            block_size.offset_of(image.block)?;
+        }
+        let ranges = self.metadata_range_writes(write_time)?;
+        let (volume, staged) = self.staged_metadata_blocks();
+        for image in staged.into_iter().flatten() {
+            images.patch(volume, block_size.offset_of(image.block)?, &image.bytes)?;
+        }
+        for write in ranges {
+            images.patch(volume, write.offset, &write.bytes)?;
+        }
+        Ok(())
+    }
+
     /// Coalesces metadata byte ranges into full blocks for journaling.
     /// # Errors
     ///
@@ -148,9 +144,7 @@ impl MetadataMutation<'_, '_> {
     ) -> Result<super::super::metadata_image::MetadataImages> {
         let mut images =
             super::super::metadata_image::MetadataImages::new(self.volume.superblock.block_size());
-        for write in self.metadata_writes(write_time)? {
-            images.patch(&mut self.volume, write.offset, &write.bytes)?;
-        }
+        self.patch_metadata_images(&mut images, write_time)?;
         Ok(images)
     }
 
@@ -165,9 +159,7 @@ impl MetadataMutation<'_, '_> {
         for write in &self.file_writes {
             images.patch(&mut self.volume, write.write.offset, &write.write.bytes)?;
         }
-        for write in self.metadata_writes(None)? {
-            images.patch(&mut self.volume, write.offset, &write.bytes)?;
-        }
+        self.patch_metadata_images(&mut images, None)?;
         Ok(images)
     }
 
