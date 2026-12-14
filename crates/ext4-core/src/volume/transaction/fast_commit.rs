@@ -184,7 +184,11 @@ pub(in crate::volume) fn resolve_delta_postconditions(
     }
     mutation.recount_replayed_directory_links(program)?;
     mutation.reconcile_unlinked_inodes(&census, orphans)?;
-    let (_references, superblock) = mutation.committed_cluster_state()?;
+    mutation
+        .volume
+        .committed_clusters()?
+        .validate_deltas(&mutation.cluster_deltas)?;
+    let superblock = mutation.committed_superblock()?;
     let images = mutation.recovery_images()?;
     Ok(ResolvedDeltaImages { superblock, images })
 }
