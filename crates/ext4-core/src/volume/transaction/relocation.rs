@@ -50,7 +50,7 @@ impl MutationResolvePass<'_, '_, '_> {
             let inode = raw_inode.parse()?;
             let _metadata = inode.metadata_mutation()?;
             let mut tree = pass.mutation.mutable_extent_tree(&inode)?;
-            let extents = memory::copied_slice(tree.extents())?;
+            let extents = tree.extents();
             let allocated_end = extents.last().map_or(0, |extent| extent.end_logical());
             let allocation_boundary = round_up_div(allocated_end, blocks_per_cluster)?
                 .checked_mul(blocks_per_cluster)
