@@ -6,6 +6,7 @@ use crate::irp::{
 };
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::memory::DriverVec;
+use crate::metadata::WindowsSymlinkReparsePoint;
 use crate::state::{EaCursor, OpenedObject, PendingChildCreation};
 use crate::wire::{LittleEndianInput, LittleEndianOutput, WireByteLen, WireOffset, WireRange};
 use ext4_core::{CommittedReadPass, XattrName, XattrNamespace, XattrValue};
@@ -470,8 +471,16 @@ fn set_ea(
     request: SetEaRequest,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
 ) -> DriverResult<IrpCompletion> {
-    reject_reparse_point(mutation, request.node)?;
-    apply_set_ea_entries(mutation, request.node, request.entries)?;
+    if matches!(request.node, ext4_core::NodeId::Symlink(_)) {
+        return Err(DriverError::EasNotSupported);
+    }
+    let current = {
+        let reparse_key = WindowsSymlinkReparsePoint::xattr_name()?;
+        let xattrs = mutation.read_xattrs(request.node)?;
+        stored_eas_for_set(&xattrs, &reparse_key)?
+    };
+    let successor = update_eas(current, request.entries)?;
+    store_eas(mutation, request.node, successor.as_slice())?;
     Ok(IrpCompletion::EMPTY)
 }
 
@@ -701,16 +710,22 @@ fn update_eas(
     Ok(current)
 }
 
-/// Applies parsed EA changes through the one journaled storage boundary.
+/// Rejects a Windows reparse point before decoding current EAs from the same snapshot.
 /// # Errors
-/// Returns persisted metadata, allocation or mutation failures.
-fn apply_set_ea_entries(
-    transaction: &mut DriverMutationPass<'_, '_, '_>,
-    node: ext4_core::NodeId,
-    entries: DriverVec<WindowsEaRecord>,
-) -> DriverResult<()> {
-    let successor = update_eas(stored_eas(&transaction.read_xattrs(node)?)?, entries)?;
-    store_eas(transaction, node, successor.as_slice())
+/// Returns EAs-not-supported or a persisted metadata/allocation failure.
+fn stored_eas_for_set(
+    xattrs: &ext4_core::XattrSet,
+    reparse_key: &XattrName,
+) -> DriverResult<DriverVec<WindowsEaRecord>> {
+    if xattrs
+        .get(reparse_key)
+        .map(WindowsSymlinkReparsePoint::parse)
+        .transpose()?
+        .is_some()
+    {
+        return Err(DriverError::EasNotSupported);
+    }
+    stored_eas(xattrs)
 }
 
 /// Checks FILE_NO_EA_KNOWLEDGE against a validated committed xattr snapshot.
@@ -1501,6 +1516,39 @@ mod contracts {
             assert_eq!(record.value.as_bytes(), b"two");
             assert!(record.required);
             assert!(update_eas(current, [deletion])?.is_empty());
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn set_ea_uses_the_same_snapshot_for_reparse_exclusion_and_current_eas() {
+        let result = (|| -> DriverResult<()> {
+            let records = [WindowsEaRecord::from_wire(0x80, b"note", b"required")?];
+            let mut xattrs = ext4_core::XattrSet::empty();
+            xattrs.insert(
+                ea_storage_name()?,
+                XattrValue::from_owned(encode_owned_ea_bytes(&records)?)?,
+            )?;
+            let reparse_key = WindowsSymlinkReparsePoint::xattr_name()?;
+            assert_eq!(
+                stored_eas_for_set(&xattrs, &reparse_key)?.as_slice(),
+                records.as_slice()
+            );
+
+            let symlink = WindowsSymlinkReparsePoint::new(
+                ext4_core::SymlinkTarget::new(b"dir\\target")?,
+                true,
+            );
+            xattrs.insert(
+                WindowsSymlinkReparsePoint::xattr_name()?,
+                symlink.to_xattr_value()?,
+            )?;
+            assert_eq!(
+                stored_eas_for_set(&xattrs, &reparse_key),
+                Err(DriverError::EasNotSupported)
+            );
+            assert_eq!(stored_eas(&xattrs)?.as_slice(), records.as_slice());
             Ok(())
         })();
         assert_eq!(result, Ok(()));
