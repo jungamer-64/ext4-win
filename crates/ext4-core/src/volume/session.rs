@@ -264,12 +264,38 @@ impl ResourceVersionTable {
         None
     }
 
-    /// Treats a resource that has never changed as the initial version.
-    pub(super) fn version(&self, resource: MutationResource) -> ResourceVersion {
+    /// Borrows an occupied slot, including identities installed at the initial version.
+    fn entry(&self, resource: MutationResource) -> Option<&ResourceVersionEntry> {
         self.slot(resource)
             .and_then(|slot| self.slots.get(slot))
             .and_then(Option::as_ref)
+    }
+
+    /// Treats a resource that has never changed as the initial version.
+    pub(super) fn version(&self, resource: MutationResource) -> ResourceVersion {
+        self.entry(resource)
             .map_or(ResourceVersion::INITIAL, |entry| entry.version)
+    }
+
+    /// Reserves just the space needed to prepare the unique observed identities.
+    /// # Errors
+    /// Returns capacity arithmetic or allocation failure before lower I/O.
+    fn reserve_observed(&mut self, observed: &[ObservedResourceVersion]) -> Result<()> {
+        let spare = self
+            .slots
+            .len()
+            .checked_div(2)
+            .ok_or(Error::ArithmeticOverflow)?
+            .saturating_sub(self.occupied);
+        let additional = if observed.len() > spare && !self.slots.is_empty() {
+            observed
+                .iter()
+                .filter(|entry| self.entry(entry.resource).is_none())
+                .count()
+        } else {
+            observed.len()
+        };
+        self.reserve(additional)
     }
 
     /// Reserves index space without changing any committed version.
@@ -1228,7 +1254,7 @@ impl MutationCoordinatorState {
         if !self.revalidate(observed) {
             return Err(Error::ClusterReferenceConflict);
         }
-        self.resource_versions.reserve(observed.entries.len())?;
+        self.resource_versions.reserve_observed(&observed.entries)?;
         let mut delta = Vec::new();
         delta
             .try_reserve_exact(observed.entries.len())
@@ -1420,6 +1446,12 @@ impl MutationCoordinatorState {
 )]
 mod tests {
 
+    use super::{
+        CommitAdmission, EpochSequence, FilesystemUuid, InodeId, MountIdentity,
+        MutationCoordinatorState, MutationResource, ObservedResourceVersionSet, PublicationState,
+        PublishedEpochId, ReadObservations, ResourceVersion, ResourceVersionPublication,
+        ResourceVersionTable,
+    };
     use crate::{Error, Result};
 
     #[test]
@@ -1471,6 +1503,127 @@ mod tests {
             });
             assert_eq!(table.slots.capacity(), capacity);
             assert_eq!(table.version(resource), super::ResourceVersion(2));
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
+
+    /// Builds a table whose last admitted inode is resident but has not yet published a version.
+    /// # Errors
+    /// Returns fixture allocation, mount identity, or inode conversion failures.
+    fn coordinator_with_version_slots(count: u32) -> Result<MutationCoordinatorState> {
+        let mut resource_versions = ResourceVersionTable::empty();
+        resource_versions
+            .reserve(usize::try_from(count).map_err(|_| Error::ArithmeticOverflow)?)?;
+        for inode in 1..=count {
+            let resource = MutationResource::inode(InodeId::try_from(inode)?);
+            let increment = resource_versions.prepare_increment(resource)?;
+            if inode != count {
+                resource_versions.publish(ResourceVersionPublication {
+                    delta: crate::memory::copied_slice(&[increment])?,
+                });
+            }
+        }
+        Ok(MutationCoordinatorState {
+            trims: super::super::trim::TrimReservations::new(),
+            access: super::super::MediaAccess::ReadWrite,
+            journal: PublicationState::Ready {
+                journal: None,
+                admission: CommitAdmission::Available,
+                epoch: PublishedEpochId {
+                    mount: MountIdentity::new()?,
+                    sequence: EpochSequence::INITIAL,
+                    filesystem: FilesystemUuid::from_bytes([0x37; 16]),
+                },
+            },
+            next_ticket: 0,
+            next_claim: 0,
+            resource_versions,
+        })
+    }
+
+    #[test]
+    fn existing_version_publication_does_not_grow_a_half_full_table() {
+        let result = (|| -> Result<()> {
+            let mut coordinator = coordinator_with_version_slots(8192)?;
+            assert_eq!(coordinator.resource_versions.slots.len(), 16384);
+            let committed = MutationResource::inode(InodeId::try_from(4000)?);
+            let initial = MutationResource::inode(InodeId::try_from(8192)?);
+            let unrelated = MutationResource::inode(InodeId::try_from(4001)?);
+            let mut observed = ObservedResourceVersionSet::new(0, &coordinator.mount());
+            observed.include(committed, ResourceVersion(1))?;
+            observed.include(initial, ResourceVersion::INITIAL)?;
+            let mut affected_read = ReadObservations::new();
+            affected_read.include(committed, ResourceVersion(1))?;
+            let mut unrelated_read = ReadObservations::new();
+            unrelated_read.include(unrelated, ResourceVersion(1))?;
+            let publication = coordinator.prepare_version_publication(&observed)?;
+            assert_eq!(coordinator.resource_versions.slots.len(), 16384);
+            assert_eq!(coordinator.resource_versions.occupied, 8192);
+            assert_eq!(
+                coordinator.resource_version(initial),
+                ResourceVersion::INITIAL
+            );
+            assert!(
+                coordinator
+                    .resource_versions
+                    .revalidate_read(&affected_read)
+            );
+            coordinator.resource_versions.publish(publication);
+            assert_eq!(coordinator.resource_version(committed), ResourceVersion(2));
+            assert_eq!(coordinator.resource_version(initial), ResourceVersion(1));
+            assert!(
+                !coordinator
+                    .resource_versions
+                    .revalidate_read(&affected_read)
+            );
+            assert!(
+                coordinator
+                    .resource_versions
+                    .revalidate_read(&unrelated_read)
+            );
+            assert!(matches!(
+                coordinator.prepare_version_publication(&observed),
+                Err(Error::ClusterReferenceConflict)
+            ));
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn mixed_version_publication_reserves_only_absent_identities_before_rehash() {
+        let result = (|| -> Result<()> {
+            let mut coordinator = coordinator_with_version_slots(7)?;
+            let committed = MutationResource::inode(InodeId::try_from(2)?);
+            let initial = MutationResource::inode(InodeId::try_from(7)?);
+            let new = MutationResource::inode(InodeId::try_from(8)?);
+            let next = MutationResource::inode(InodeId::try_from(9)?);
+            assert_eq!(coordinator.resource_versions.slots.len(), 16);
+            let mut observed = ObservedResourceVersionSet::new(0, &coordinator.mount());
+            observed.include(committed, ResourceVersion(1))?;
+            observed.include(initial, ResourceVersion::INITIAL)?;
+            observed.include(new, ResourceVersion::INITIAL)?;
+            let publication = coordinator.prepare_version_publication(&observed)?;
+            assert_eq!(coordinator.resource_versions.slots.len(), 16);
+            assert_eq!(coordinator.resource_versions.occupied, 8);
+            coordinator.resource_versions.publish(publication);
+            assert_eq!(coordinator.resource_version(committed), ResourceVersion(2));
+            assert_eq!(coordinator.resource_version(initial), ResourceVersion(1));
+            assert_eq!(coordinator.resource_version(new), ResourceVersion(1));
+
+            let mut observed = ObservedResourceVersionSet::new(1, &coordinator.mount());
+            observed.include(committed, ResourceVersion(2))?;
+            observed.include(next, ResourceVersion::INITIAL)?;
+            let publication = coordinator.prepare_version_publication(&observed)?;
+            assert_eq!(coordinator.resource_versions.slots.len(), 32);
+            assert_eq!(coordinator.resource_versions.occupied, 9);
+            assert_eq!(coordinator.resource_version(committed), ResourceVersion(2));
+            assert_eq!(coordinator.resource_version(next), ResourceVersion::INITIAL);
+            coordinator.resource_versions.publish(publication);
+            assert_eq!(coordinator.resource_version(committed), ResourceVersion(3));
+            assert_eq!(coordinator.resource_version(next), ResourceVersion(1));
+            assert_eq!(coordinator.resource_version(new), ResourceVersion(1));
             Ok(())
         })();
         assert_eq!(result, Ok(()));
