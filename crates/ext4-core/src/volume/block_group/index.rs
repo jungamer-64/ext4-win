@@ -492,6 +492,7 @@ impl AllocationIndexBuild {
                     let next_group = group.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
                     // No inode scan or table-window retry can revisit this group.
                     // Final range validation still needs its block bitmap.
+                    *table = None;
                     drop(core::mem::take(&mut snapshot.inode_bitmap));
                     *group = next_group;
                     *bit = 0;
@@ -983,6 +984,9 @@ fn read_group_inode_record<'table>(
         .and_then(|window| window.record(offset, size))
         .is_none()
     {
+        // The cursor only moves forward. Retire the missed window before its replacement
+        // allocates or suspends; a retry needs only the current position and bitmap.
+        *table = None;
         *table = Some(InodeTableWindow::read(
             reader,
             superblock,
@@ -1785,6 +1789,7 @@ mod tests {
                 true,
             );
             if matches!(result, Err(Error::OperationSuspended)) {
+                assert!(table.is_none());
                 let request = transcript.take_pending_request()?;
                 assert_eq!(request.byte_count(), 1024 * 1024);
                 assert_eq!(
@@ -1821,6 +1826,31 @@ mod tests {
             transcript = StorageTranscript::new(StorageTarget::Filesystem, transcript.len());
         }
         assert_eq!(reads, 2);
+
+        // Retire the final window at group exhaustion, before range validation begins.
+        let mut build = AllocationIndexBuild::new_for_plain_mount();
+        build.phase = IndexPhase::Inodes {
+            allocation,
+            group: 0,
+            bit: superblock.inodes_per_group().as_u32(),
+            scan: InodeAllocationScan::Next,
+            table,
+        };
+        let next = build.step(
+            &mut OperationDevice::new(&mut transcript),
+            &superblock,
+            &ValidatedOrphanInventory::empty(),
+        )?;
+        assert!(next.is_none());
+        assert!(matches!(
+            build.phase,
+            IndexPhase::Inodes {
+                group: 1,
+                bit: 0,
+                table: None,
+                ..
+            }
+        ));
         Ok(())
     }
 
@@ -2146,7 +2176,7 @@ mod tests {
                         group,
                         bit,
                         scan: InodeAllocationScan::Next,
-                        ..
+                        table: None,
                     } = &build.phase
                     else {
                         return Err(Error::DeviceIo);
