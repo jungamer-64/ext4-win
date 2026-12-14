@@ -121,6 +121,51 @@ fn hard_link_information_packs_complete_aligned_entries() {
 }
 
 #[test]
+fn hard_link_information_preserves_order_for_repeated_and_distinct_parents() {
+    let links = windows_hard_links(&[
+        (7, &[u16::from(b'a')]),
+        (7, &[u16::from(b'b'), u16::from(b'c')]),
+        (11, &[u16::from(b'd')]),
+    ]);
+    assert!(links.is_some());
+    let Some(links) = links else {
+        return;
+    };
+    let staged = super::stage_hard_link_information(78, &links);
+    assert!(staged.is_ok());
+    let Ok((output, packed)) = staged else {
+        return;
+    };
+    let output = output.as_slice();
+    assert_eq!(output.len(), 78);
+    assert_eq!(packed.completion(), IrpCompletion::from_usize(78));
+    assert_eq!(
+        le_u32(output, super::HARD_LINKS_BYTES_NEEDED_OFFSET),
+        Some(78)
+    );
+    assert_eq!(
+        le_u32(output, super::HARD_LINKS_ENTRIES_RETURNED_OFFSET),
+        Some(3)
+    );
+    for (start, parent, next, name) in [
+        (8, 7, 24, [b'a', 0].as_slice()),
+        (32, 7, 24, [b'b', 0, b'c', 0].as_slice()),
+        (56, 11, 0, [b'd', 0].as_slice()),
+    ] {
+        assert_eq!(
+            le_u64(output, start + super::HARD_LINK_ENTRY_PARENT_ID_OFFSET),
+            Some(parent)
+        );
+        assert_eq!(
+            le_u32(output, start + super::HARD_LINK_ENTRY_NEXT_OFFSET),
+            Some(next)
+        );
+        let name_start = start + super::HARD_LINK_ENTRY_NAME_OFFSET;
+        assert_eq!(output.get(name_start..name_start + name.len()), Some(name));
+    }
+}
+
+#[test]
 fn hard_link_information_returns_only_complete_entries_on_overflow() {
     let links = windows_hard_links(&[(7, &[u16::from(b'a')]), (11, &[u16::from(b'b'), 0x00E9])]);
     assert!(links.is_some());

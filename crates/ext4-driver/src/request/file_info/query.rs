@@ -398,8 +398,11 @@ fn query_hard_link_information(
     target: HardLinkNodeId,
     read: &mut impl CommittedReadPass,
 ) -> DriverResult<IrpCompletion> {
-    let links = read.read_hard_links(target)?;
-    let links = WindowsHardLinks::try_from_ext4(&links, read)?;
+    let links = {
+        // The projected names own their UTF-16 storage; free the ext4 names before packing.
+        let ext4_links = read.read_hard_links(target)?;
+        WindowsHardLinks::try_from_ext4(&ext4_links, read)?
+    };
     let (packed, result) = stage_hard_link_information(length.as_usize(), &links)?;
     request.with_active(|active| {
         let output = active.buffered_output(length)?;
