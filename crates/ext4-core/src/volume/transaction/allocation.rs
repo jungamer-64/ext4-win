@@ -190,6 +190,7 @@ impl MetadataMutation<'_, '_> {
                 &self.volume.superblock,
                 group,
             )?;
+            let prior_bitmap_updates = self.block_bitmap_updates.len();
             let bitmap_index = self.ensure_block_bitmap_update(group, &descriptor)?;
             let clusters_in_group = self.volume.superblock.clusters_in_group(group)?;
             for bit in 0..clusters_in_group {
@@ -205,6 +206,17 @@ impl MetadataMutation<'_, '_> {
                 if let Some(block) = self.claim_cluster(cluster, position, bitmap_index)? {
                     return Ok(block);
                 }
+            }
+            if bitmap_index == prior_bitmap_updates
+                && descriptor.block_bitmap_initialization()
+                    == AllocationBitmapInitialization::Initialized
+            {
+                // Keep the former journal-block dependency without journaling an unchanged image.
+                let bitmap = descriptor.block_bitmap();
+                if !self.unchanged_block_bitmap_dependencies.contains(&bitmap) {
+                    self.unchanged_block_bitmap_dependencies.try_push(bitmap)?;
+                }
+                self.block_bitmap_updates.truncate(prior_bitmap_updates);
             }
         }
         Err(Error::NoSpace)
@@ -861,5 +873,118 @@ impl MetadataMutation<'_, '_> {
             .checked_add(delta)
             .ok_or(Error::ArithmeticOverflow)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the harness while fallible fixture setup propagates"
+)]
+mod tests {
+    use super::*;
+    use crate::disk::storage::{OperationDevice, StorageTranscript};
+    use crate::{CompletedStorageTransfer, StorageCompletion, StorageRequest, StorageTarget};
+
+    /// # Errors
+    /// Returns fixture geometry, storage replay or allocation failures.
+    /// # Panics
+    /// Fails if the allocator retains the full bitmap or loses its dependency.
+    #[test]
+    fn allocation_past_full_initialized_group_keeps_only_a_dependency() -> Result<()> {
+        const NEXT_BITMAP_OFFSET: u64 = 8195 * 1024;
+        let mut primary = [0_u8; 1024];
+        for (offset, value) in [
+            (0, 256),
+            (4, 16385),
+            (12, 8155),
+            (20, 1),
+            (32, 8192),
+            (36, 8192),
+            (40, 128),
+            (76, 1),
+            (84, 11),
+            (92, 4),
+            (96, 0x42),
+            (224, 8),
+        ] {
+            put_le_u32(&mut primary, disk_offset(offset), value)?;
+        }
+        for (offset, value) in [(56, 0xef53), (58, 1), (88, 256)] {
+            put_le_u16(&mut primary, disk_offset(offset), value)?;
+        }
+        let superblock = Superblock::parse_read_write(&primary)?;
+        let epoch = CommittedEpoch::initial(
+            superblock,
+            FscryptKeySet::empty(),
+            Some(
+                ext4_shared::Shared::try_new(ClusterReferenceIndex::empty_fixture())
+                    .map_err(memory::shared_failure)?,
+            ),
+            crate::MountAccess::ReadWrite,
+            super::super::super::session::MountIdentity::new()?,
+            None,
+        );
+        let mut transcript = StorageTranscript::new(
+            StorageTarget::Filesystem,
+            DeviceLength::from_bytes(16385 * 1024),
+        );
+        for _ in 0..4 {
+            let result = {
+                let view = EpochReadView::committed(OperationDevice::new(&mut transcript), &epoch);
+                let mut mutation = MetadataMutation::begin(
+                    view,
+                    AllocationExclusionSource::Discard(
+                        super::super::super::trim::AllocationExclusions::unreserved(),
+                    ),
+                );
+                mutation.allocate_cluster().and_then(|first| {
+                    assert_eq!(first.get(), 8230);
+                    assert_eq!(mutation.allocate_cluster()?.get(), 8231);
+                    assert_eq!(mutation.block_bitmap_updates.len(), 1);
+                    let image = mutation
+                        .block_bitmap_updates
+                        .first()
+                        .ok_or(Error::DeviceIo)?;
+                    assert_eq!(image.block.get(), 8195);
+                    assert_eq!(
+                        mutation.unchanged_block_bitmap_dependencies,
+                        [BlockAddress::new(3)]
+                    );
+                    Ok(())
+                })
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(Error::OperationSuspended) => {}
+                Err(error) => return Err(error),
+            }
+            let mut request = transcript.take_pending_request()?;
+            let StorageRequest::Read { offset, buffer, .. } = &mut request else {
+                return Err(Error::DeviceIo);
+            };
+            match offset.get() {
+                2048 => {
+                    for (offset, value) in
+                        [(0, 3), (4, 4), (8, 5), (32, 8195), (36, 8196), (40, 8197)]
+                    {
+                        put_le_u32(buffer, disk_offset(offset), value)?;
+                    }
+                    put_le_u16(buffer, disk_offset(44), 8155)?;
+                }
+                3072 => buffer.fill(0xff),
+                NEXT_BITMAP_OFFSET => memory::copy_exact(
+                    buffer.get_mut(..5).ok_or(Error::DeviceRange)?,
+                    &[0xff, 0xff, 0xff, 0xff, 0x1f],
+                )?,
+                _ => return Err(Error::DeviceIo),
+            }
+            let count = request.byte_count();
+            transcript.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                count,
+            ))?;
+        }
+        Err(Error::DeviceIo)
     }
 }

@@ -251,6 +251,10 @@ impl MetadataMutation<'_, '_> {
             let resource = MutationResource::journal_block(block.block());
             observed.include(resource, coordinator.resource_version(resource))?;
         }
+        for bitmap in &self.unchanged_block_bitmap_dependencies {
+            let resource = MutationResource::journal_block(*bitmap);
+            observed.include(resource, coordinator.resource_version(resource))?;
+        }
         let mut node_metadata_updates = Vec::new();
         node_metadata_updates
             .try_reserve_exact(self.inode_updates.len())

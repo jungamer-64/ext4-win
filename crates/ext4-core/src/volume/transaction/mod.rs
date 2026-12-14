@@ -343,6 +343,8 @@ struct MetadataMutation<'storage, 'epoch> {
     inode_updates: inodes::StagedInodes,
     /// Block bitmap images staged for allocation changes.
     block_bitmap_updates: Vec<BlockImage>,
+    /// Initialized block bitmaps examined by allocation without staging an update.
+    unchanged_block_bitmap_dependencies: Vec<BlockAddress>,
     /// Inode bitmap images staged for allocation changes.
     inode_bitmap_updates: Vec<BlockImage>,
     /// Directory block images staged after dirent mutation.
@@ -1478,6 +1480,7 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             volume,
             inode_updates: inodes::StagedInodes::default(),
             block_bitmap_updates: Vec::new(),
+            unchanged_block_bitmap_dependencies: Vec::new(),
             inode_bitmap_updates: Vec::new(),
             directory_updates: Vec::new(),
             extent_updates: Vec::new(),

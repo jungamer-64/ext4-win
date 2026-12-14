@@ -32,6 +32,12 @@ impl ClusterReferenceIndex {
         Self { runs: Vec::new() }
     }
 
+    /// An empty committed-ownership index for synthetic volume test fixtures.
+    #[cfg(test)]
+    pub(in crate::volume) const fn empty_fixture() -> Self {
+        Self::new()
+    }
+
     /// Copies compressed ownership for test comparisons.
     /// # Errors
     /// Returns allocation failure without modifying the source epoch.
