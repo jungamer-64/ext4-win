@@ -35,6 +35,14 @@ enum PlaintextUpdate<'a> {
     Zeroes(usize),
 }
 
+/// Only a full replacement supplies every byte of an initialized encryption unit.
+/// # Errors
+/// Returns an error if the filesystem block width cannot be represented.
+fn covers_encrypted_block(block_size: BlockSize, in_block: u64, len: usize) -> Result<bool> {
+    Ok(in_block == 0
+        && len == usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?)
+}
+
 /// Private witness constructed only after the complete requested range has been mapped.
 enum InitializedOverwrite {
     /// A completely mapped range that fits one existing block.
@@ -233,11 +241,7 @@ impl MutationResolvePass<'_, '_, '_> {
         for block in single.into_iter().chain(multiple) {
             let payload = bytes.get(block.source).ok_or(Error::DeviceRange)?;
             if let Some(key) = &key {
-                let base = if block.in_block == 0
-                    && payload.len()
-                        == usize::try_from(block_size.bytes())
-                            .map_err(|_| Error::ArithmeticOverflow)?
-                {
+                let base = if covers_encrypted_block(block_size, block.in_block, payload.len())? {
                     EncryptedBlockBase::ZeroedPlaintext
                 } else {
                     EncryptedBlockBase::ExistingPlaintext
@@ -1093,7 +1097,8 @@ impl MutationResolvePass<'_, '_, '_> {
             .mutation
             .fscrypt_key_for_inode(inode)?
             .contents_key(self.crypto)?;
-        let block_size_u64 = u64::from(self.mutation.volume.superblock.block_size().bytes());
+        let block_size = self.mutation.volume.superblock.block_size();
+        let block_size_u64 = u64::from(block_size.bytes());
         let mut completed = 0_usize;
         while completed < bytes.len() {
             let position = offset
@@ -1123,6 +1128,20 @@ impl MutationResolvePass<'_, '_, '_> {
 
             let logical_block = LogicalBlock::try_from(logical_block)?;
             let (physical, block_base) = match tree.map_logical(logical_block) {
+                // A complete replacement supersedes even the newest staged image.
+                // Keep the ordinary base path unless the full device span is known.
+                BlockMapping::Physical(physical)
+                    if covers_encrypted_block(block_size, in_block, chunk)?
+                        && block_size
+                            .offset_of(physical)?
+                            .get()
+                            .checked_add(block_size_u64)
+                            .is_some_and(|end| {
+                                end <= self.mutation.volume.device.len().bytes()
+                            }) =>
+                {
+                    (physical, EncryptedBlockBase::ZeroedPlaintext)
+                }
                 BlockMapping::Physical(physical) => {
                     (physical, EncryptedBlockBase::ExistingPlaintext)
                 }

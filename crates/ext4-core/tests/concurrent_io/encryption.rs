@@ -561,6 +561,167 @@ fn encrypted_creation_uses_staged_contexts_for_names_links_and_contents() -> Res
     Ok(())
 }
 
+/// Drives a real resolve and commit, counting only lower reads of the supplied data blocks.
+fn encrypted_write_reads(
+    fixture: &mut Fixture,
+    file: FileNodeId,
+    writes: &[(u64, &[u8])],
+    homes: &[u64],
+) -> Result<Vec<u32>> {
+    let mut counts = vec![0_u32; homes.len()];
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let mut operation = MutationResolveOperation::new(&fixture.profile);
+    let mut event = OperationEvent::Admitted;
+    let mut cache = MetadataCache::default();
+    let resolved = loop {
+        let mut ready = operation.accept(event)?;
+        let result = (|| {
+            let mut pass = ready.begin_pass(
+                fixture
+                    .coordinator
+                    .mutation_context(cache.access(&fixture.epoch))?,
+                Ext4Timestamp::from_seconds(2),
+                fixture.crypto.as_mut(),
+            )?;
+            let selected = pass.file(file)?;
+            for &(offset, bytes) in writes {
+                pass.write_file_range(selected, FileOffset::from_bytes(offset), bytes)?;
+            }
+            pass.resolve(ticket, &fixture.coordinator)
+        })();
+        match ready.finish(result) {
+            MutationResolveTransition::SubmitLower { request, suspended } => {
+                let StorageRequest::Read { offset, buffer, .. } = &request else {
+                    return Err(Error::DeviceIo);
+                };
+                for (count, &home) in counts.iter_mut().zip(homes) {
+                    if offset.get() == home {
+                        assert_eq!(buffer.len(), 4096);
+                        *count = count.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+                    }
+                }
+                operation = suspended;
+                event = OperationEvent::StorageCompleted(fixture.disk.complete(request)?);
+            }
+            MutationResolveTransition::Complete(result) => break result?,
+        }
+    };
+    let ready = resolved
+        .reserve(
+            fixture.coordinator.grant_intent(ticket),
+            &fixture.coordinator,
+        )?
+        .prepare_commit(
+            fixture
+                .coordinator
+                .acquire_commit(ticket)?
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache,
+        )?;
+    fixture.epoch =
+        fixture
+            .disk
+            .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+    Ok(counts)
+}
+
+#[test]
+fn encrypted_allocation_writes_read_only_partial_mapped_edges() -> Result<()> {
+    for journaled in [false, true] {
+        let (mut fixture, parent) = encrypted_namespace_fixture()?;
+        for (name, offset) in [
+            (b"extend".as_slice(), None),
+            (b"tail", Some(0)),
+            (b"head", Some(4093)),
+        ] {
+            let file = fixture.mutate(|pass| {
+                let parent = pass.directory(parent)?;
+                let file = pass.create_file(
+                    parent,
+                    &Ext4Name::new(name)?,
+                    NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+                )?;
+                pass.write_file_range(file, FileOffset::ZERO, &[b'a'; 4096])?;
+                if offset.is_some() {
+                    pass.write_file_range(file, FileOffset::from_bytes(8192), &[b'c'; 4096])?;
+                }
+                Ok(file.id())
+            })?;
+            let inode = fixture_inode_offset(&fixture.disk, NodeId::File(file))?;
+            if journaled {
+                let flags = fixture_u32(
+                    &fixture.disk.filesystem,
+                    inode.checked_add(32).ok_or(Error::DeviceRange)?,
+                )?;
+                fixture
+                    .disk
+                    .encode_inode(NodeId::File(file), flags | 0x4000, None)?;
+                fixture.cache = MetadataCache::try_new(&fixture.epoch)?;
+            }
+            // The small 4 KiB fixture stores both one-block extents in the inode root.
+            let home = |field| {
+                let raw = fixture_u32(
+                    &fixture.disk.filesystem,
+                    inode.checked_add(field).ok_or(Error::DeviceRange)?,
+                )?;
+                u64::from(raw).checked_mul(4096).ok_or(Error::DeviceRange)
+            };
+            let first = home(60)?;
+            let expected = if let Some(start) = offset {
+                let last = home(72)?;
+                assert_ne!(first, last);
+                let replacement = vec![b'x'; 8195];
+                let counts = encrypted_write_reads(
+                    &mut fixture,
+                    file,
+                    &[(start, &replacement)],
+                    &[first, last],
+                )?;
+                assert_eq!(counts, if start == 0 { [0, 1] } else { [1, 0] });
+                let mut expected = vec![b'x'; 12288];
+                if start == 0 {
+                    expected
+                        .get_mut(8195..)
+                        .ok_or(Error::DeviceRange)?
+                        .fill(b'c');
+                } else {
+                    expected
+                        .get_mut(..4093)
+                        .ok_or(Error::DeviceRange)?
+                        .fill(b'a');
+                }
+                expected
+            } else {
+                // Extend twice, replacing the preceding staged image, then patch across both units.
+                let initial = vec![b'b'; 4113];
+                let replacement = vec![b'z'; 8192];
+                let counts = encrypted_write_reads(
+                    &mut fixture,
+                    file,
+                    &[(0, &initial), (0, &replacement), (4094, b"++++")],
+                    &[first],
+                )?;
+                assert_eq!(counts, [0]);
+                let mut expected = replacement;
+                expected
+                    .get_mut(4094..4098)
+                    .ok_or(Error::DeviceRange)?
+                    .fill(b'+');
+                expected
+            };
+            let mut readback = vec![0; expected.len()];
+            assert_eq!(
+                fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut readback))?,
+                ReadBytes::from_usize(expected.len())
+            );
+            assert_eq!(readback, expected);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn encrypted_partial_zero_and_truncate_preserve_prefix_and_clear_padding() -> Result<()> {
     let (mut fixture, parent) = encrypted_namespace_fixture()?;
