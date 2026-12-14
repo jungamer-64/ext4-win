@@ -52,7 +52,7 @@ fn descriptor_capacity_drives_multi_descriptor_credits() {
                             )
                             .ok_or(Error::ArithmeticOverflow)?,
                     ),
-                    vec![0xA5; 1024],
+                    vec![u8::try_from(index).map_err(|_| Error::ArithmeticOverflow)?; 1024],
                 ))
                 .map_err(|_metadata| Error::OutOfMemory)?;
         }
@@ -60,6 +60,7 @@ fn descriptor_capacity_drives_multi_descriptor_credits() {
             .data
             .prepare_transaction(journal.data.geometry.block_size, &metadata)?;
         let mut descriptors = 0_usize;
+        let mut payloads = metadata.iter();
         for block in &prepared.log_blocks {
             if let Ok(header) = super::Jbd2Header::parse(block)
                 && header.block_type() == super::JBD2_DESCRIPTOR_BLOCK
@@ -67,8 +68,12 @@ fn descriptor_capacity_drives_multi_descriptor_credits() {
                 descriptors = descriptors
                     .checked_add(1)
                     .ok_or(Error::ArithmeticOverflow)?;
+            } else {
+                let original = payloads.next().ok_or(Error::InvalidWriteRange)?;
+                assert_eq!(block.as_slice(), original.bytes());
             }
         }
+        assert_eq!(payloads.next(), None);
         assert_eq!(descriptors, 2);
         assert_eq!(
             super::Jbd2Header::parse(&prepared.commit_block)?.block_type(),

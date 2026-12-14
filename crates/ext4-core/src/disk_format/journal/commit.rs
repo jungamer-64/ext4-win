@@ -186,11 +186,13 @@ impl JournalData {
                     block_size,
                 )?,
             )?;
+            // The descriptor has checksummed this group. Move its escaped payloads
+            // into the log rather than allocating another copy of each block.
             for data in data_blocks
-                .get(first..end)
+                .get_mut(first..end)
                 .ok_or(Error::InvalidWriteRange)?
             {
-                log_blocks.try_push(memory::copied_slice(data)?)?;
+                log_blocks.try_push(core::mem::take(data))?;
             }
             first = end;
         }
