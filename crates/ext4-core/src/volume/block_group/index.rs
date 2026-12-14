@@ -82,12 +82,30 @@ enum BitmapRead {
 /// Only the mount scan can omit an implicit inode bitmap; allocation still needs its padding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum MountInodeBitmap {
-    /// Stored bitmap or the synthesized group-zero bitmap, including reserved slots.
+    /// Verified inode domain or the synthesized group-zero bitmap, including reserved slots.
     Image(Vec<u8>),
     /// A nonzero group with INODE_UNINIT has no set bits within the validated inode domain.
     ImplicitlyEmpty,
     /// The forward cursor has finished this group and released its image.
     Retired,
+}
+
+impl MountInodeBitmap {
+    /// The census and table windows stop at inodes_per_group. After a complete verified
+    /// read, copy just that domain only if it saves at least half the retained capacity.
+    fn from_verified_block(superblock: &Superblock, block: Vec<u8>) -> Self {
+        let bytes = superblock.inodes_per_group().as_u32().div_ceil(u8::BITS);
+        if let Ok(len) = usize::try_from(bytes)
+            && len <= block.len() / 2
+            && let Some(prefix) = block.get(..len)
+            && let Ok(compact) = memory::copied_slice(prefix)
+            && compact.capacity() <= block.capacity() / 2
+        {
+            return Self::Image(compact);
+        }
+        // Compaction is optional; the original block is already valid on allocation failure.
+        Self::Image(block)
+    }
 }
 
 /// A completed read retained only during mount allocation validation. The recovered device is
@@ -446,11 +464,12 @@ impl AllocationIndexBuild {
                         BitmapRead::Inode(block_bitmap) => {
                             let inode_bitmap = match descriptor.inode_bitmap_initialization() {
                                 AllocationBitmapInitialization::Initialized => {
-                                    MountInodeBitmap::Image(descriptor.read_bitmap(
+                                    let block = descriptor.read_bitmap(
                                         reader,
                                         superblock,
                                         AllocationBitmapKind::Inode,
-                                    )?)
+                                    )?;
+                                    MountInodeBitmap::from_verified_block(superblock, block)
                                 }
                                 AllocationBitmapInitialization::Uninitialized
                                     if group.as_u32() != 0 =>
@@ -2205,6 +2224,9 @@ mod tests {
                 .ok_or(Error::ArithmeticOverflow)?;
             assert!(end <= 69 * 1024 || start >= 70 * 1024);
             assert!(end <= 582 * 1024 || start >= 1094 * 1024);
+            if start == 68 * 1024 {
+                assert_eq!(buffer.len(), 1024);
+            }
             if start == 67 * 1024 {
                 // Both descriptors are still owned at the last bitmap suspension.
                 let IndexPhase::Bitmaps {
@@ -2219,9 +2241,11 @@ mod tests {
                 let [(id0, d0), (id1, d1)] = descriptors.as_slice() else {
                     return Err(Error::InvalidSuperblock);
                 };
-                let [(bitmap, _)] = bitmaps.as_slice() else {
+                let [(bitmap, MountInodeBitmap::Image(inodes))] = bitmaps.as_slice() else {
                     return Err(Error::InvalidSuperblock);
                 };
+                assert_eq!(inodes.len(), 256);
+                assert!(inodes.capacity() <= 512);
                 verified = Some((
                     GroupMetadataLayout::from_descriptor(*id0, d0),
                     GroupMetadataLayout::from_descriptor(*id1, d1),
@@ -2276,6 +2300,37 @@ mod tests {
     }
 
     #[test]
+    fn verified_inode_images_keep_the_last_bit_and_reuse_nearly_full_blocks() -> Result<()> {
+        for (inodes, retained) in [(128, 16), (4096, 512), (6144, 1024), (8192, 1024)] {
+            let (superblock, _) = allocation_fixture(0, 4096, inodes)?;
+            let mut block = memory::repeated_vec(0_u8, 1024)?;
+            let last = InodeBitmapPosition::new(
+                BlockGroupId::from_u32(0),
+                inodes.checked_sub(1).ok_or(Error::InvalidInode)?,
+            );
+            *block.first_mut().ok_or(Error::DeviceIo)? = 3;
+            set_inode_bitmap_bit(&mut block, last, BitmapBitState::Used)?;
+            let pointer = block.as_ptr();
+            let capacity = block.capacity();
+            let MountInodeBitmap::Image(bytes) =
+                MountInodeBitmap::from_verified_block(&superblock, block)
+            else {
+                return Err(Error::InvalidSuperblock);
+            };
+            assert_eq!(bytes.len(), retained);
+            assert_eq!(bytes.first(), Some(&3));
+            assert_eq!(inode_bitmap_bit_state(&bytes, last)?, BitmapBitState::Used);
+            if retained == 1024 {
+                assert_eq!(bytes.as_ptr(), pointer);
+                assert_eq!(bytes.capacity(), capacity);
+            } else {
+                assert!(bytes.capacity() <= capacity / 2);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn index_build_releases_only_completed_group_inode_bitmaps() -> Result<()> {
         let (superblock, _) = allocation_fixture(0, 16385, 128)?;
         let mut transcript = StorageTranscript::new(
@@ -2285,6 +2340,7 @@ mod tests {
         let mut build = AllocationIndexBuild::new();
         let orphans = ValidatedOrphanInventory::empty();
         let mut table_reads = 0;
+        let mut inode_bitmap_reads = 0;
         let index = loop {
             match build.advance(&mut transcript, &superblock, &orphans) {
                 Ok(index) => break index,
@@ -2310,6 +2366,8 @@ mod tests {
                     }
                 }
                 4 | 8196 => {
+                    assert_eq!(buffer.len(), 1024);
+                    inode_bitmap_reads += 1;
                     let bit = if block == 4 { 12 } else { 0 };
                     *buffer.get_mut(bit / 8).ok_or(Error::DeviceIo)? = 1 << (bit % 8);
                 }
@@ -2334,11 +2392,11 @@ mod tests {
                         assert_eq!(first.inode_bitmap, MountInodeBitmap::Retired);
                     } else {
                         assert!(
-                            matches!(&first.inode_bitmap, MountInodeBitmap::Image(bytes) if bytes.capacity() == 1024)
+                            matches!(&first.inode_bitmap, MountInodeBitmap::Image(bytes) if bytes.len() == 16 && bytes.capacity() <= 512)
                         );
                     }
                     assert!(
-                        matches!(&current.inode_bitmap, MountInodeBitmap::Image(bytes) if bytes.len() == 1024)
+                        matches!(&current.inode_bitmap, MountInodeBitmap::Image(bytes) if bytes.len() == 16 && bytes.capacity() <= 512)
                     );
                     assert_eq!(first.block_bitmap.len(), 1024);
                     assert_eq!(current.block_bitmap.len(), 1024);
@@ -2368,6 +2426,7 @@ mod tests {
                 count,
             ))?;
         };
+        assert_eq!(inode_bitmap_reads, 2);
         assert_eq!(table_reads, 2);
         for cluster in [49, 8241] {
             assert_eq!(index.count(ClusterAddress::new(cluster)), 1);
