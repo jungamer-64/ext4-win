@@ -175,7 +175,13 @@ impl CleanCloseOperation {
                         )
                     })();
                     match result {
-                        Ok(sequence) => self.phase = CleanClosePhase::Writing(sequence),
+                        Ok(sequence) => {
+                            self.filesystem = StorageTranscript::new(
+                                StorageTarget::Filesystem,
+                                self.filesystem.len(),
+                            );
+                            self.phase = CleanClosePhase::Writing(sequence);
+                        }
                         Err(Error::OperationSuspended) => {
                             let request = match self.filesystem.take_pending_request() {
                                 Ok(request) => request,
