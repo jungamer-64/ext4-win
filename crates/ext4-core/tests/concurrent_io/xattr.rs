@@ -97,6 +97,98 @@ fn attribute_value_inodes_replace_delete_and_preserve_inline_payload() -> Result
 }
 
 #[test]
+fn absent_removal_keeps_the_large_value_inode_without_ordered_writes() -> Result<()> {
+    let mut fixture = fixture_with_incompatible_features(0x400)?;
+    let file = fixture.a;
+    let node = NodeId::File(file);
+    let name = XattrName::new(XattrNamespace::User, b"large")?;
+    let value = vec![0x42; 8192];
+    let prior = Ext4Timestamp::from_seconds(300);
+    fixture.mutate(|pass| {
+        let target = pass.node(node)?;
+        pass.set_xattr(
+            target,
+            XattrName::new(XattrNamespace::User, b"large")?,
+            XattrValue::new(&value)?,
+        )?;
+        pass.set_times(target, Ext4Times::new(prior, prior, prior, Some(prior)))
+    })?;
+    fixture.remount()?;
+    let before = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(before.times().changed(), prior);
+    let free = fixture.epoch.geometry().free_cluster_count();
+    let binding = fixture_inode_offset(&fixture.disk, node)?
+        .checked_add(168)
+        .ok_or(Error::ArithmeticOverflow)?;
+    let original = fixture_u32(&fixture.disk.filesystem, binding)?;
+    assert_ne!(original, 0);
+
+    let missing = XattrName::new(XattrNamespace::User, b"absent")?;
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let (resolved, removed) = fixture.disk.resolve(
+        &fixture.profile,
+        &fixture.epoch,
+        &fixture.coordinator,
+        ticket,
+        &mut PlainCrypto,
+        |pass| {
+            let target = pass.node(node)?;
+            pass.remove_xattr(target, &missing)
+        },
+    )?;
+    assert!(removed.is_none());
+    let prepared = resolved
+        .reserve(
+            fixture.coordinator.grant_intent(ticket),
+            &fixture.coordinator,
+        )?
+        .prepare_commit(
+            fixture
+                .coordinator
+                .acquire_commit(ticket)?
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache,
+        )?;
+    // The status-time edit still commits, but no value payload needs an ordered write.
+    let prior_effects = fixture.disk.storage_effects;
+    let ordered = fixture.disk.sequence(prepared.start())?;
+    assert_eq!(fixture.disk.storage_effects, prior_effects);
+    let payloads = fixture.disk.transfer(ordered.submit())?;
+    let payloads = fixture.disk.sequence(payloads)?;
+    let commit = fixture.disk.transfer(payloads.submit())?;
+    let durability = fixture.disk.transfer(commit.submit())?;
+    let (flush, pending) = durability.submit();
+    let durable = pending.complete(fixture.disk.complete(flush)?)?;
+    let (epoch, checkpoint) = durable
+        .publish(
+            fixture
+                .coordinator
+                .acquire_visibility(ticket)
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+        )
+        .map_err(|(error, _)| error)?
+        .into_parts();
+    fixture.cache.publish(&epoch);
+    fixture.epoch = epoch;
+    drop(checkpoint);
+    fixture.remount()?;
+    let after = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(after.times().changed(), Ext4Timestamp::from_seconds(2));
+    assert_eq!(after.times().modified(), prior);
+    assert_eq!(after.allocation_size(), before.allocation_size());
+    assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, binding)?, original);
+    let stored = fixture
+        .read(|pass| pass.read_xattr(node, &name))?
+        .ok_or(Error::InvalidXattr)?;
+    assert_eq!(stored.bytes(), value);
+    Ok(())
+}
+
+#[test]
 fn discarding_large_xattr_snapshot_preserves_commit_and_readback() -> Result<()> {
     let mut fixture = fixture_with_incompatible_features(0x400)?;
     let node = NodeId::File(fixture.a);

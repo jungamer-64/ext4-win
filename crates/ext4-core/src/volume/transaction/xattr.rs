@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Whether this public edit requires replacing the physical attribute storage.
+enum XattrEdit {
+    /// A set or a successful removal must follow normal layout and binding.
+    Store,
+    /// A direct removal did not find its key in the fully resolved set.
+    Missing,
+}
+
 /// Existing inode-body value references and external block checked before replacing storage.
 struct PreviousXattrStorage {
     /// External attribute block currently named by the raw inode.
@@ -116,10 +124,10 @@ impl MutationResolvePass<'_, '_, '_> {
             pass.mutation.update_xattrs(node, pass.now, |set| {
                 if AclKind::of(&name).is_some() && AclKind::is_absent_value(&value) {
                     set.remove(&name)?;
-                    Ok(())
                 } else {
-                    set.insert(name, value)
+                    set.insert(name, value)?;
                 }
+                Ok(XattrEdit::Store)
             })
         })
     }
@@ -137,7 +145,11 @@ impl MutationResolvePass<'_, '_, '_> {
             let mut removed = None;
             pass.mutation.update_xattrs(node, pass.now, |set| {
                 removed = set.remove(name)?;
-                Ok(())
+                Ok(if removed.is_some() {
+                    XattrEdit::Store
+                } else {
+                    XattrEdit::Missing
+                })
             })?;
             Ok(removed)
         })
@@ -489,7 +501,7 @@ impl MetadataMutation<'_, '_> {
         &mut self,
         node: TransactionNode,
         now: Ext4Timestamp,
-        update: impl FnOnce(&mut XattrSet) -> Result<()>,
+        update: impl FnOnce(&mut XattrSet) -> Result<XattrEdit>,
     ) -> Result<()> {
         self.require_xattr_mutation()?;
         let (edit, mut raw_inode) = self.edit_live_inode(node.inode())?;
@@ -497,7 +509,7 @@ impl MetadataMutation<'_, '_> {
         let _metadata = inode.metadata_mutation()?;
 
         let mut set = self.xattr_set_for_raw_inode(&raw_inode)?;
-        update(set.public_mut())?;
+        let change = update(set.public_mut())?;
         if let Some(acl) = AclKind::Access.read(set.public())? {
             if inode.kind() == InodeKind::Symlink {
                 return Err(Error::InvalidAcl);
@@ -507,10 +519,58 @@ impl MetadataMutation<'_, '_> {
         if AclKind::Default.read(set.public())?.is_some() && inode.kind() != InodeKind::Directory {
             return Err(Error::InvalidAcl);
         }
-        self.store_xattr_set(&mut raw_inode, set, None)?;
+        if matches!(change, XattrEdit::Missing)
+            && inode.kind() == InodeKind::File
+            && !inode.protection().is_encrypted()
+            && !inode.protection().is_verity()
+            && matches!(inode.storage(), InodeStorage::Extents(_))
+            && self.can_keep_large_values(&raw_inode, &set)?
+        {
+            self.refresh_xattr_allocation_size(&mut raw_inode)?;
+        } else {
+            self.store_xattr_set(&mut raw_inode, set, None)?;
+        }
         raw_inode.touch_metadata(now)?;
         self.inode_updates.finish_edit(edit, raw_inode.into())?;
         Ok(())
+    }
+
+    /// Recognizes an unchanged inode-body table consisting only of mandatory value-inode references.
+    /// # Errors
+    /// Propagates inode layout, attribute decoding and storage admission failures.
+    fn can_keep_large_values(&self, raw: &LiveInodeRecord, set: &InodeXattrSet) -> Result<bool> {
+        let values = self.volume.superblock.attribute_value_storage();
+        if values != xattr_storage::AttributeValueStorage::Inodes
+            || set.public().is_empty()
+            || set.encryption_context().is_some()
+            || raw.xattr_block()?.is_some()
+        {
+            return Ok(false);
+        }
+        let width = usize::try_from(self.volume.superblock.block_size().bytes())
+            .map_err(|_| Error::ArithmeticOverflow)?;
+        let body = raw.inline_xattr_region()?;
+        let limit = width.max(body.len());
+        if !set
+            .public()
+            .entries()
+            .all(|(_, value)| value.bytes().len() > limit)
+        {
+            return Ok(false);
+        }
+        let parsed = xattr_storage::parse_inline_xattrs(body)?;
+        if parsed.inline_data().is_some()
+            || parsed.attribute_references().count() != set.public().entries().len()
+            || !parsed
+                .attribute_references()
+                .all(|reference| reference.size > limit)
+        {
+            return Ok(false);
+        }
+        // Neither local placement can hold any of these values. The unchanged entry
+        // headers already fit this body, so the first admissible plan must retain it.
+        let _plan = xattr_storage::XattrStoragePlan::for_inode(set, body.len(), width, values)?;
+        Ok(true)
     }
 
     /// Stores a complete xattr set using inline storage when possible and one
