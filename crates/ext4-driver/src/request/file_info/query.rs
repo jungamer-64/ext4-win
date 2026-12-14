@@ -440,15 +440,25 @@ impl WindowsHardLinks {
     /// represented by Windows.
     fn try_from_ext4(links: &HardLinks, read: &mut impl CommittedReadPass) -> DriverResult<Self> {
         let mut entries = DriverVec::try_with_capacity(links.entries().len())?;
+        let mut last_parent = None;
         for link in links.entries() {
             let name = match WindowsName::from_ext4(link.name()) {
                 Ok(name) => name,
                 Err(DriverError::InvalidName) => continue,
                 Err(error) => return Err(error),
             };
-            let parent = read.load_node_metadata(NodeId::Directory(link.parent()))?;
+            let parent = link.parent();
+            let parent_file_id = match last_parent {
+                Some((previous, file_id)) if previous == parent => file_id,
+                _ => {
+                    let metadata = read.load_node_metadata(NodeId::Directory(parent))?;
+                    let file_id = crate::metadata::WindowsFileId::of(metadata).as_u64();
+                    last_parent = Some((parent, file_id));
+                    file_id
+                }
+            };
             let entry = WindowsHardLinkEntry {
-                parent_file_id: crate::metadata::WindowsFileId::of(parent).as_u64(),
+                parent_file_id,
                 name,
             };
             entries
