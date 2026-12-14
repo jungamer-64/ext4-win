@@ -170,6 +170,26 @@ fn route_step<'a>(
     }))
 }
 
+/// Edits an existing record only when its terminal page already belongs to this transaction.
+/// # Errors
+/// Returns record validation or admission failures without changing the page.
+fn edit_staged_record(
+    header: QuotaHeader,
+    staged: &mut [PageImage],
+    page: QuotaPage,
+    key: u32,
+    edit: QuotaRecordEdit,
+    now: u64,
+) -> Result<Option<Crossings>> {
+    // edit_record validates the complete fixed-width slot and computes its successor
+    // before writing any bytes. It does not change the page's allocator links.
+    staged
+        .iter_mut()
+        .find(|image| image.page == page)
+        .map(|image| header.edit_record(&mut image.bytes, key, edit, now))
+        .transpose()
+}
+
 /// Private logical edits to one ledger, including allocator links and the radix path.
 struct QuotaFileEdit {
     /// The predecessor mapping and header remain authoritative for existing-page reads.
@@ -204,6 +224,17 @@ impl QuotaFileEdit {
                 bytes: memory::copied_slice(&staged.bytes)?,
             });
         }
+        self.load_committed(view, page)
+    }
+
+    /// Loads a page from its predecessor mapping when no staged image is available.
+    /// # Errors
+    /// Rejects an unmapped page and propagates fallible I/O and allocation.
+    fn load_committed(
+        &mut self,
+        view: &mut EpochReadView<'_, '_>,
+        page: QuotaPage,
+    ) -> Result<PageImage> {
         let mut bytes = memory::repeated_vec(0, QUOTA_PAGE_BYTES)?;
         let physical = self.stream.load_page(view, page, &mut bytes)?;
         Ok(PageImage {
@@ -335,7 +366,12 @@ impl QuotaFileEdit {
                         return Err(Error::InvalidQuota);
                     }
                     if terminal {
-                        let mut page = self.load(view, child)?;
+                        if let Some(crossings) =
+                            edit_staged_record(self.header, &mut self.pages, child, key, edit, now)?
+                        {
+                            return Ok(crossings);
+                        }
+                        let mut page = self.load_committed(view, child)?;
                         let crossings = self.header.edit_record(&mut page.bytes, key, edit, now)?;
                         self.store(page)?;
                         return Ok(crossings);
@@ -645,6 +681,71 @@ impl InodeCharge {
 )]
 mod tests {
     use super::*;
+
+    /// # Errors
+    /// Returns quota fixture encoding, allocation or record validation failures.
+    /// # Panics
+    /// Fails if updating existing records changes the staged page or loses another charge.
+    #[test]
+    fn terminal_quota_edits_reuse_staged_page_and_location() -> Result<()> {
+        use crate::QuotaBlocks;
+        use core::num::NonZeroU64;
+
+        let mut info = [0_u8; 32];
+        put_le_u32(&mut info, disk_offset(0), 0xd9c0_1f11)?;
+        put_le_u32(&mut info, disk_offset(4), 1)?;
+        put_le_u32(&mut info, disk_offset(20), 3)?;
+        put_le_u32(&mut info, disk_offset(28), 2)?;
+        let header = QuotaHeader::parse(QuotaKind::User, &info, 3072)?;
+        let page = header.available.ok_or(Error::InvalidQuota)?;
+        let location = ByteOffset::new(8192);
+        let mut bytes = memory::repeated_vec(0, QUOTA_PAGE_BYTES)?;
+        let zero = (QuotaBytes::from_bytes(0), QuotaInodes::from_count(0));
+        for (key, space) in [(1000, 1024), (1001, 2048), (1002, 3072)] {
+            let charge = QuotaDelta::between(
+                zero,
+                (QuotaBytes::from_bytes(space), QuotaInodes::from_count(1)),
+            );
+            let (full, _) = header.insert_record(
+                &mut bytes,
+                key,
+                QuotaRecordEdit::Usage(charge, crate::QuotaPolicy::default()),
+                100,
+            )?;
+            assert!(!full);
+        }
+        let untouched = header.record(&bytes, 1002)?;
+        let pointer = bytes.as_ptr();
+        let mut staged = [PageImage {
+            page,
+            physical: Some(location),
+            bytes,
+        }];
+        for (key, hard) in [(1000, 8), (1001, 12), (1000, 9)] {
+            let edit = QuotaRecordEdit::SpaceLimits(QuotaSpaceLimits {
+                soft: None,
+                hard: NonZeroU64::new(hard).map(QuotaBlocks::from_nonzero_kib),
+            });
+            assert_eq!(
+                edit_staged_record(header, &mut staged, page, key, edit, 100)?,
+                Some(Crossings::default())
+            );
+        }
+
+        let image = staged.first().ok_or(Error::InvalidQuota)?;
+        assert_eq!(image.page, page);
+        assert_eq!(image.physical, Some(location));
+        assert_eq!(image.bytes.as_ptr(), pointer);
+        assert_eq!(header.data_page(&image.bytes)?.entries, 3);
+        for (key, hard, space) in [(1000, 9, 1024), (1001, 12, 2048)] {
+            let record = header.record(&image.bytes, key)?;
+            assert_eq!(record.space_hard_limit.map(QuotaBlocks::as_u64), Some(hard));
+            assert_eq!(record.space_used.as_u64(), space);
+            assert_eq!(record.inodes_used.as_u64(), 1);
+        }
+        assert_eq!(header.record(&image.bytes, 1002)?, untouched);
+        Ok(())
+    }
 
     /// # Errors
     /// Returns quota fixture encoding, page allocation or routing failures.
