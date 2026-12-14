@@ -203,11 +203,9 @@ impl BlockGroupDescriptor {
         let end = start
             .checked_add(usize::from(superblock.descriptor_size().as_u16()))
             .ok_or(Error::ArithmeticOverflow)?;
-        let bytes = if let Some(bytes) = reader.copy_resident_metadata_range(
-            block_offset,
-            superblock.block_size(),
-            start..end,
-        )? {
+        let bytes = if let Some(bytes) =
+            reader.read_descriptor_range(block_offset, superblock.block_size(), start..end)?
+        {
             bytes
         } else {
             let mut block = memory::repeated_vec(

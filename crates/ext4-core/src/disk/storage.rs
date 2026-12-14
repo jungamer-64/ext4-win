@@ -703,6 +703,34 @@ impl<'transcript> OperationDevice<'transcript> {
         Ok(Some(memory::copied_slice(bytes)?))
     }
 
+    /// A bare filesystem read retains the full descriptor block for adjacent groups, copying
+    /// only the selected record. Layered views still require an authorized resident range or
+    /// return `None` for the caller's ordinary whole-block read.
+    /// # Errors
+    /// Returns range, allocation, or suspended lower-read failures.
+    pub(crate) fn read_descriptor_range(
+        &mut self,
+        block_offset: ByteOffset,
+        block_size: BlockSize,
+        range: core::ops::Range<usize>,
+    ) -> Result<Option<Vec<u8>>> {
+        let width = u64::from(block_size.bytes());
+        if self.cache.is_some()
+            || self.overlay.is_some()
+            || self.transcript.target != StorageTarget::Filesystem
+            || !block_offset.get().is_multiple_of(width)
+        {
+            return self.copy_resident_metadata_range(block_offset, block_size, range);
+        }
+        let width = usize::try_from(width).map_err(|_| Error::ArithmeticOverflow)?;
+        let read = self
+            .transcript
+            .read_exact_bytes(block_offset, width, None)?
+            .ok_or(Error::InvalidSuperblock)?;
+        let bytes = read.bytes.get(range).ok_or(Error::InvalidSuperblock)?;
+        Ok(Some(memory::copied_slice(bytes)?))
+    }
+
     /// Reads raw metadata by complete filesystem blocks, with overlay preceding shared reuse.
     /// # Errors
     /// Returns range, allocation, short-completion or suspended lower-read failures.
@@ -1164,6 +1192,55 @@ mod tests {
             CompletedStorageTransfer::from_request(request),
             1024,
         ))
+    }
+
+    #[test]
+    fn bare_descriptor_ranges_share_the_original_block_and_stamp() -> Result<()> {
+        let block_size = BlockSize::from_superblock_log(0)?;
+        let offset = ByteOffset::new(2048);
+        for stamp in [None, Some(CacheReadStamp::new(1, 2, 3))] {
+            let mut transcript =
+                StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(4096));
+            if stamp.is_some() {
+                assert!(matches!(
+                    transcript.read_exact_bytes(offset, 1024, stamp),
+                    Err(Error::OperationSuspended)
+                ));
+            } else {
+                assert_eq!(
+                    OperationDevice::new(&mut transcript).read_descriptor_range(
+                        offset,
+                        block_size,
+                        64..128
+                    ),
+                    Err(Error::OperationSuspended)
+                );
+            }
+            complete_metadata_table_block(&mut transcript, offset)?;
+            let original = transcript
+                .completed_reads
+                .first()
+                .ok_or(Error::DeviceIo)?
+                .bytes
+                .as_ptr();
+            for (range, byte) in [(64..128, 0x42), (128..192, 0x53), (64..128, 0x42)] {
+                let mut descriptor = OperationDevice::new(&mut transcript)
+                    .read_descriptor_range(offset, block_size, range)?
+                    .ok_or(Error::DeviceIo)?;
+                assert_eq!(descriptor.as_slice(), &[byte; 64]);
+                descriptor.fill(0);
+                transcript.retire_decoded_stage(1)?;
+            }
+            let retained = transcript.completed_reads.first().ok_or(Error::DeviceIo)?;
+            assert_eq!(retained.bytes.as_ptr(), original);
+            assert_eq!(retained.stamp, stamp);
+            assert_eq!(
+                OperationDevice::with_overlay(&mut transcript, &DescriptorOverlay, None)
+                    .read_descriptor_range(offset, block_size, 64..128)?,
+                None
+            );
+        }
+        Ok(())
     }
 
     #[test]
