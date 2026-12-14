@@ -478,8 +478,7 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Returns protected mutation, allocation-accounting, or extent staging failures.
     pub fn trim_file_allocation(&mut self, file: TransactionFile) -> Result<bool> {
         self.edit(|pass| {
-            let raw_inode = pass.mutation.raw_inode_for_policy(file.inode())?;
-            let inode = raw_inode.parse()?;
+            let inode = pass.mutation.inode_for_policy(file.inode())?;
             if inode.protection().is_verity()
                 || matches!(inode.storage(), InodeStorage::InlineData(_))
             {

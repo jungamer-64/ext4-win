@@ -240,11 +240,8 @@ impl MutationResolvePass<'_, '_, '_> {
                             }
                         }
                     } else {
-                        let existing_kind = pass
-                            .mutation
-                            .raw_inode_for_policy(existing.inode())?
-                            .parse()?
-                            .kind();
+                        let existing_kind =
+                            pass.mutation.inode_for_policy(existing.inode())?.kind();
                         match existing_kind {
                             InodeKind::File => {
                                 pass.unlink_file(target_parent, existing_name)?;
@@ -744,11 +741,7 @@ impl MutationResolvePass<'_, '_, '_> {
             return Ok(ExistingRenameTarget::SameInode);
         }
 
-        let target_kind = self
-            .mutation
-            .raw_inode_for_policy(target.inode())?
-            .parse()?
-            .kind();
+        let target_kind = self.mutation.inode_for_policy(target.inode())?.kind();
         let target_parent = TransactionDirectory {
             id: DirectoryNodeId::new(target_parent),
         };

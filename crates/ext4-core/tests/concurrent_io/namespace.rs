@@ -113,6 +113,81 @@ fn linear_directory_converts_to_one_or_two_htree_leaves_without_losing_bindings(
 }
 
 #[test]
+fn replacements_select_distinct_staged_victims_and_survive_remount() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let root = DirectoryNodeId::ROOT;
+    let file_name = Ext4Name::new(b"replace-file")?;
+    let hard_link_name = Ext4Name::new(b"replace-hard-link")?;
+    let symlink_name = Ext4Name::new(b"replace-symlink")?;
+    let rename_name = Ext4Name::new(b"replace-rename")?;
+    let target = SymlinkTarget::new(b"replace-file")?;
+    let (file, symlink) = fixture.mutate(|pass| {
+        let parent = pass.directory(root)?;
+        let file_metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        let symlink_metadata =
+            NewSymlinkMetadata::new(namespace_owner(), Ext4Permissions::new(0o777)?);
+        let file = pass.create_file(parent, &file_name, file_metadata)?;
+        pass.write_file_range(file, FileOffset::ZERO, b"contents")?;
+        pass.create_symlink(parent, &hard_link_name, &target, symlink_metadata)?;
+        let symlink = pass.create_symlink(parent, &symlink_name, &target, symlink_metadata)?;
+        pass.create_file(parent, &rename_name, file_metadata)?;
+
+        let source = pass.hard_link_source(HardLinkNodeId::File(file.id()))?;
+        pass.create_hard_link(
+            source,
+            parent,
+            &hard_link_name,
+            NamespaceDestination::Replace {
+                existing_name: &hard_link_name,
+            },
+        )?;
+        pass.rename_child(
+            parent,
+            &symlink_name,
+            parent,
+            &rename_name,
+            NamespaceDestination::Replace {
+                existing_name: &rename_name,
+            },
+        )?;
+        Ok((file.id(), symlink.id()))
+    })?;
+
+    fixture.remount()?;
+    for (name, expected) in [
+        (&file_name, NodeId::File(file)),
+        (&hard_link_name, NodeId::File(file)),
+        (&rename_name, NodeId::Symlink(symlink)),
+    ] {
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(root, name))?,
+            ChildLookup::Found(child) if *child.node() == expected
+        ));
+    }
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(root, &symlink_name))?,
+        ChildLookup::NotFound
+    ));
+    assert_eq!(
+        fixture
+            .read(|pass| pass.load_node_metadata(NodeId::File(file)))?
+            .links_count(),
+        Ext4LinkCount::TWO
+    );
+    let mut bytes = [0; 8];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut bytes))?,
+        ReadBytes::from_usize(8)
+    );
+    assert_eq!(bytes, *b"contents");
+    assert_eq!(
+        fixture.read(|pass| pass.read_symlink(symlink))?,
+        target.bytes()
+    );
+    Ok(())
+}
+
+#[test]
 fn project_boundaries_inherit_and_survive_remount() -> Result<()> {
     let mut fixture = Fixture::new()?;
     fixture.disk.enable_ro_compatible_feature(0x2000)?;
