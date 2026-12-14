@@ -1079,6 +1079,11 @@ impl FsverityMerkleTree {
     pub fn blocks(&self) -> &[u8] {
         &self.blocks
     }
+
+    /// Transfers the serialized tree to the post-EOF metadata writer.
+    pub(crate) fn into_blocks(self) -> Vec<u8> {
+        self.blocks
+    }
 }
 
 /// Validates descriptor-plus-signature byte count and widens it for layout arithmetic.

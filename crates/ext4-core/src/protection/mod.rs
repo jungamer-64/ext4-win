@@ -12,13 +12,13 @@ use sha2::{Digest, Sha256, Sha512};
 #[cfg(test)]
 use crate::{Error, Result};
 
-/// Test-only cryptographic oracle shared by protection-domain unit tests.
+/// Test-only cryptographic oracle shared by protection and transaction unit tests.
 ///
 /// Hash and HKDF calls use independent reference implementations. Reversible cipher calls are a
 /// deterministic transport double because CNG compatibility vectors live at the driver boundary.
 #[cfg(test)]
 #[derive(Debug, Default)]
-struct TestCryptographicOperation;
+pub(crate) struct TestCryptographicOperation;
 
 #[cfg(test)]
 impl crypto::CryptographicOperation for TestCryptographicOperation {

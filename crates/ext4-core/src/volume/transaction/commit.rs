@@ -620,14 +620,13 @@ pub(super) fn map_extents(extents: &[Extent], logical_block: LogicalBlock) -> Bl
     BlockMapping::Hole
 }
 
-/// Builds the ext4 post-EOF verity metadata byte image.
+/// Extends the serialized Merkle tree into the ext4 post-EOF verity metadata image.
 /// # Errors
 ///
-/// Returns an error when the verity layout offsets are inconsistent or any metadata slice falls
-/// outside the allocated image.
+/// Returns allocation errors, inconsistent layout offsets or out-of-range metadata slices.
 pub(super) fn verity_metadata_image(
     layout: Ext4VerityMetadataLayout,
-    merkle_tree: &[u8],
+    mut image: Vec<u8>,
     descriptor: &[u8],
 ) -> Result<Vec<u8>> {
     let metadata_bytes = usize::try_from(
@@ -637,14 +636,16 @@ pub(super) fn verity_metadata_image(
             .ok_or(Error::InvalidVerityMetadata)?,
     )
     .map_err(|_| Error::ArithmeticOverflow)?;
-    let mut image = memory::repeated_vec(0_u8, metadata_bytes)?;
-    let tree_end = merkle_tree.len();
-    memory::copy_exact(
-        image
-            .get_mut(..tree_end)
-            .ok_or(Error::InvalidVerityMetadata)?,
-        merkle_tree,
-    )?;
+    // Only the alignment gap, descriptor slot and size tail need initialization.
+    let suffix = metadata_bytes
+        .checked_sub(image.len())
+        .ok_or(Error::InvalidVerityMetadata)?;
+    image
+        .try_reserve_exact(suffix)
+        .map_err(|_| Error::OutOfMemory)?;
+    for _ in 0..suffix {
+        image.try_push(0)?;
+    }
     let descriptor_offset = usize::try_from(
         layout
             .descriptor_offset()
@@ -711,5 +712,89 @@ impl MutationResolvePass<'_, '_, '_> {
             MutationState::Editing => Err(Error::OperationCancelled),
             MutationState::Rejected(error) => Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures belong to the test harness while fixture errors propagate"
+)]
+mod tests {
+    use super::*;
+    use crate::protection::TestCryptographicOperation;
+    use crate::{FsverityBlockSize, FsverityHashAlgorithm, FsveritySalt, FsveritySignature};
+
+    /// # Errors
+    /// Returns fixture allocation, layout or serialization errors.
+    /// # Panics
+    /// Fails if the tree, alignment, signed descriptor, padding or size tail changes.
+    #[test]
+    fn verity_metadata_extends_empty_and_multilevel_trees_in_wire_order() -> Result<()> {
+        let algorithm = FsverityHashAlgorithm::Sha256;
+        let block = FsverityBlockSize::new(1024)?;
+        let filesystem = BlockSize::from_superblock_log(2)?;
+        let signature = FsveritySignature::new(&memory::repeated_vec(0x5a, 4096)?)?;
+        let unsigned = FsveritySignature::empty();
+        // Empty, single data block, one tree level and two tree levels. A signed
+        // descriptor spans two filesystem blocks independently of the tree size.
+        for (size, stored, slot, total, signature) in [
+            (0, 0, 0, 4096, &unsigned),
+            (513, 0, 0, 8192, &signature),
+            (1025, 1024, 4096, 8192, &unsigned),
+            (40 * 1024, 3072, 4096, 12288, &signature),
+        ] {
+            let salt = FsveritySalt::empty();
+            let data = memory::repeated_vec(0x42, size)?;
+            let tree = FsverityMerkleTree::build(
+                &data,
+                algorithm,
+                block,
+                &salt,
+                &mut TestCryptographicOperation,
+            )?;
+            assert_eq!(tree.blocks().len(), stored);
+            let size = u64::try_from(size).map_err(|_| Error::ArithmeticOverflow)?;
+            let descriptor =
+                FsverityDescriptor::new(algorithm, block, size, tree.root_hash(), salt)?
+                    .to_bytes(signature)?;
+            let length = u32::try_from(descriptor.len()).map_err(|_| Error::ArithmeticOverflow)?;
+            let layout = Ext4VerityMetadataLayout::new(
+                FileSize::from_bytes(size),
+                filesystem,
+                u64::try_from(stored).map_err(|_| Error::ArithmeticOverflow)?,
+                length,
+            )?;
+            let mut expected = memory::repeated_vec(0_u8, total)?;
+            let (prefix, tail) = expected
+                .split_at_mut_checked(slot)
+                .ok_or(Error::DeviceRange)?;
+            memory::copy_exact(
+                prefix.get_mut(..stored).ok_or(Error::DeviceRange)?,
+                tree.blocks(),
+            )?;
+            memory::copy_exact(
+                tail.get_mut(..descriptor.len()).ok_or(Error::DeviceRange)?,
+                &descriptor,
+            )?;
+            memory::copy_exact(
+                tail.last_chunk_mut::<4>().ok_or(Error::DeviceRange)?,
+                &length.to_le_bytes(),
+            )?;
+
+            let mut blocks = tree.into_blocks();
+            if stored == 1024 {
+                blocks
+                    .try_reserve_exact(total.checked_sub(stored).ok_or(Error::DeviceRange)?)
+                    .map_err(|_| Error::OutOfMemory)?;
+            }
+            let reusable = (blocks.capacity() >= total).then_some(blocks.as_ptr());
+            let actual = verity_metadata_image(layout, blocks, &descriptor)?;
+            assert_eq!(actual, expected);
+            if let Some(pointer) = reusable {
+                assert_eq!(actual.as_ptr(), pointer);
+            }
+        }
+        Ok(())
     }
 }
