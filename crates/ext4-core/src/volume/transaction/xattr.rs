@@ -298,6 +298,7 @@ impl MetadataMutation<'_, '_> {
             self.volume.superblock.inode_timestamp_encoding(),
         )?;
         let mut tree = MutableExtentTree::from_extents(Vec::new())?;
+        let may_fill_initializer = self.volume.superblock.blocks_per_cluster().as_u32() == 1;
         let mut start = 0_usize;
         let mut logical = 0_u64;
         while start < value.len() {
@@ -306,21 +307,29 @@ impl MetadataMutation<'_, '_> {
                 start.checked_add(width).ok_or(Error::ArithmeticOverflow)?,
             );
             let logical_block = LogicalBlock::try_from(logical)?;
+            // The fresh tree visits each logical block once. In a single-block
+            // cluster, its initializer can carry the final payload and zero tail.
+            let initializer = may_fill_initializer.then_some(self.file_writes.len());
             let block = self.allocate_extent_block(&tree, logical_block)?;
             tree.insert_or_extend_initialized(logical_block, block)?;
-            let mut bytes = memory::repeated_vec(0, width)?;
             let count = end.checked_sub(start).ok_or(Error::ArithmeticOverflow)?;
-            memory::copy_exact(
-                bytes.get_mut(..count).ok_or(Error::DeviceRange)?,
-                value.get(start..end).ok_or(Error::DeviceRange)?,
-            )?;
-            self.stage_file_write(
-                FileDataPersistence::Ordered,
-                RangeWrite {
-                    offset: block_size.offset_of(block)?,
-                    bytes,
-                },
-            )?;
+            let payload = value.get(start..end).ok_or(Error::DeviceRange)?;
+            let filled = if let Some(initializer) = initializer {
+                self.fill_fresh_ordered_initializer(initializer, block, 0..count, payload)?
+            } else {
+                false
+            };
+            if !filled {
+                let mut bytes = memory::repeated_vec(0, width)?;
+                memory::copy_exact(bytes.get_mut(..count).ok_or(Error::DeviceRange)?, payload)?;
+                self.stage_file_write(
+                    FileDataPersistence::Ordered,
+                    RangeWrite {
+                        offset: block_size.offset_of(block)?,
+                        bytes,
+                    },
+                )?;
+            }
             start = end;
             logical = logical.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
         }

@@ -97,6 +97,112 @@ fn attribute_value_inodes_replace_delete_and_preserve_inline_payload() -> Result
 }
 
 #[test]
+fn attribute_value_initializers_write_each_block_once_and_zero_the_tail() -> Result<()> {
+    let mut fixture = fixture_with_incompatible_features(0x400)?;
+    let node = NodeId::File(fixture.a);
+    let width = usize::try_from(fixture.epoch.geometry().block_size().bytes())
+        .map_err(|_| Error::ArithmeticOverflow)?;
+    assert_eq!(
+        fixture.epoch.geometry().cluster_size().bytes(),
+        fixture.epoch.geometry().block_size().bytes()
+    );
+    let mut value = vec![0x29; width];
+    value.resize(2 * width, 0x54);
+    value.push(0xa7);
+
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let (resolved, ()) = fixture.disk.resolve(
+        &fixture.profile,
+        &fixture.epoch,
+        &fixture.coordinator,
+        ticket,
+        &mut PlainCrypto,
+        |pass| {
+            let target = pass.node(node)?;
+            pass.set_xattr(
+                target,
+                XattrName::new(XattrNamespace::User, b"ordered-value")?,
+                XattrValue::new(&value)?,
+            )
+        },
+    )?;
+    let prepared = resolved
+        .reserve(
+            fixture.coordinator.grant_intent(ticket),
+            &fixture.coordinator,
+        )?
+        .prepare_commit(
+            fixture
+                .coordinator
+                .acquire_commit(ticket)?
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache,
+        )?;
+
+    let mut sequence = prepared.start();
+    let mut offsets = Vec::new();
+    for index in 0..3 {
+        let StorageRequestSequenceStep::Submit { request, suspended } = sequence.advance() else {
+            return Err(Error::DeviceIo);
+        };
+        let StorageRequest::Write { offset, buffer, .. } = &request else {
+            return Err(Error::DeviceIo);
+        };
+        assert_eq!(request.target(), StorageTarget::Filesystem);
+        assert!(!offsets.contains(offset));
+        offsets.push(*offset);
+        assert_eq!(buffer.len(), width);
+        let start = index * width;
+        let end = (start + width).min(value.len());
+        let expected = value.get(start..end).ok_or(Error::DeviceRange)?;
+        assert_eq!(buffer.get(..expected.len()), Some(expected));
+        assert!(
+            buffer
+                .get(expected.len()..)
+                .ok_or(Error::DeviceRange)?
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+        sequence = suspended.complete(fixture.disk.complete(request)?)?;
+    }
+    let StorageRequestSequenceStep::Finished(ordered) = sequence.advance() else {
+        return Err(Error::DeviceIo);
+    };
+    let payloads = fixture.disk.transfer(ordered.submit())?;
+    let payloads = fixture.disk.sequence(payloads)?;
+    let commit = fixture.disk.transfer(payloads.submit())?;
+    let durability = fixture.disk.transfer(commit.submit())?;
+    let (flush, pending) = durability.submit();
+    let durable = pending.complete(fixture.disk.complete(flush)?)?;
+    let (epoch, checkpoint) = durable
+        .publish(
+            fixture
+                .coordinator
+                .acquire_visibility(ticket)
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+        )
+        .map_err(|(error, _)| error)?
+        .into_parts();
+    fixture.cache.publish(&epoch);
+    fixture.epoch = epoch;
+    drop(checkpoint);
+    fixture.remount()?;
+    let stored = fixture
+        .read(|pass| {
+            pass.read_xattr(
+                node,
+                &XattrName::new(XattrNamespace::User, b"ordered-value")?,
+            )
+        })?
+        .ok_or(Error::InvalidXattr)?;
+    assert_eq!(stored.bytes(), value);
+    Ok(())
+}
+
+#[test]
 fn absent_removal_keeps_the_large_value_inode_without_ordered_writes() -> Result<()> {
     let mut fixture = fixture_with_incompatible_features(0x400)?;
     let file = fixture.a;
