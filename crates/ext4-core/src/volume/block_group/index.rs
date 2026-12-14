@@ -40,7 +40,7 @@ enum IndexPhase {
         /// Read-only layout projection derived from the descriptors.
         layouts: Vec<GroupMetadataLayout>,
         /// Fully decoded pairs; their length identifies the next descriptor.
-        bitmaps: Vec<(Vec<u8>, Vec<u8>)>,
+        bitmaps: Vec<(Vec<u8>, MountInodeBitmap)>,
         /// Which bitmap of the current descriptor may request storage.
         read: BitmapRead,
     },
@@ -77,6 +77,17 @@ enum BitmapRead {
     Block,
     /// Owns the block bitmap while its paired inode bitmap is read.
     Inode(Vec<u8>),
+}
+
+/// Only the mount scan can omit an implicit inode bitmap; allocation still needs its padding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum MountInodeBitmap {
+    /// Stored bitmap or the synthesized group-zero bitmap, including reserved slots.
+    Image(Vec<u8>),
+    /// A nonzero group with INODE_UNINIT has no set bits within the validated inode domain.
+    ImplicitlyEmpty,
+    /// The forward cursor has finished this group and released its image.
+    Retired,
 }
 
 /// A completed read retained only during mount allocation validation. The recovered device is
@@ -429,10 +440,22 @@ impl AllocationIndexBuild {
                         }
                         BitmapRead::Inode(block_bitmap) => {
                             let inode_bitmap = match descriptor.inode_bitmap_initialization() {
-                                AllocationBitmapInitialization::Initialized => descriptor
-                                    .read_bitmap(reader, superblock, AllocationBitmapKind::Inode)?,
+                                AllocationBitmapInitialization::Initialized => {
+                                    MountInodeBitmap::Image(descriptor.read_bitmap(
+                                        reader,
+                                        superblock,
+                                        AllocationBitmapKind::Inode,
+                                    )?)
+                                }
+                                AllocationBitmapInitialization::Uninitialized
+                                    if group.as_u32() != 0 =>
+                                {
+                                    MountInodeBitmap::ImplicitlyEmpty
+                                }
                                 AllocationBitmapInitialization::Uninitialized => {
-                                    materialize_uninitialized_inode_bitmap(superblock, *group)?
+                                    MountInodeBitmap::Image(materialize_uninitialized_inode_bitmap(
+                                        superblock, *group,
+                                    )?)
                                 }
                             };
                             bitmaps.try_push((core::mem::take(block_bitmap), inode_bitmap))?;
@@ -463,11 +486,16 @@ impl AllocationIndexBuild {
                         return Ok(None);
                     };
                     let count = superblock.inodes_per_group().as_u32();
-                    while *bit < count {
+                    let bitmap = match &snapshot.inode_bitmap {
+                        MountInodeBitmap::Image(bytes) => Some(bytes),
+                        MountInodeBitmap::ImplicitlyEmpty => None,
+                        MountInodeBitmap::Retired => return Err(Error::InvalidSuperblock),
+                    };
+                    while let Some(bitmap) = bitmap
+                        && *bit < count
+                    {
                         let position = InodeBitmapPosition::new(snapshot.group, *bit);
-                        if inode_bitmap_bit_state(&snapshot.inode_bitmap, position)?
-                            == BitmapBitState::Used
-                        {
+                        if inode_bitmap_bit_state(bitmap, position)? == BitmapBitState::Used {
                             let raw = read_group_inode_record(
                                 reader,
                                 superblock,
@@ -493,7 +521,7 @@ impl AllocationIndexBuild {
                     // No inode scan or table-window retry can revisit this group.
                     // Final range validation still needs its block bitmap.
                     *table = None;
-                    drop(core::mem::take(&mut snapshot.inode_bitmap));
+                    snapshot.inode_bitmap = MountInodeBitmap::Retired;
                     *group = next_group;
                     *bit = 0;
                 } else {
@@ -941,8 +969,8 @@ struct GroupAllocationSnapshot {
     descriptor: BlockGroupDescriptor,
     /// Allocation-cluster bitmap block.
     block_bitmap: Vec<u8>,
-    /// Inode allocation bitmap block.
-    inode_bitmap: Vec<u8>,
+    /// Inode scan authority; static metadata ownership is always derived from the descriptor.
+    inode_bitmap: MountInodeBitmap,
 }
 
 /// Reads an allocated inode, retaining adjacent records in one bounded table window. A suspended
@@ -964,6 +992,9 @@ fn read_group_inode_record<'table>(
     if position.group() != group.group || position.bit() >= count {
         return Err(Error::InvalidInode);
     }
+    let MountInodeBitmap::Image(bitmap) = &group.inode_bitmap else {
+        return Err(Error::InvalidSuperblock);
+    };
     let inode_id = position.inode_id(superblock)?;
     let inode_size = u64::from(superblock.inode_size().as_u16());
     let table_offset = superblock
@@ -990,7 +1021,7 @@ fn read_group_inode_record<'table>(
         *table = Some(InodeTableWindow::read(
             reader,
             superblock,
-            &group.inode_bitmap,
+            bitmap,
             position,
             offset,
             take_table_window,
@@ -1646,7 +1677,7 @@ mod tests {
             group,
             descriptor,
             block_bitmap: memory::repeated_vec(0xff, 1024)?,
-            inode_bitmap: memory::repeated_vec(0, 1024)?,
+            inode_bitmap: MountInodeBitmap::Image(memory::repeated_vec(0, 1024)?),
         })?;
         Ok((superblock, MountedAllocationSnapshot { groups }))
     }
@@ -1770,7 +1801,10 @@ mod tests {
             .groups
             .first_mut()
             .ok_or(Error::InvalidSuperblock)?;
-        group.inode_bitmap.fill(0xff);
+        let MountInodeBitmap::Image(bitmap) = &mut group.inode_bitmap else {
+            return Err(Error::InvalidSuperblock);
+        };
+        bitmap.fill(0xff);
         let mut transcript = StorageTranscript::new(
             StorageTarget::Filesystem,
             DeviceLength::from_bytes(4096 * 1024),
@@ -2133,6 +2167,89 @@ mod tests {
     }
 
     #[test]
+    fn index_build_skips_implicit_inode_images_but_counts_their_metadata() -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        // Two checksummed groups, with a partial final data group. Flex placement puts both
+        // groups' bitmaps and tables in group zero. Only group one has INODE_UNINIT.
+        let mut image = std::fs::File::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tools/xtask/fixtures/journal/external-1k-v2-32.filesystem.img"
+        ))
+        .map_err(|_| Error::DeviceIo)?;
+        let length = DeviceLength::from_bytes(image.metadata().map_err(|_| Error::DeviceIo)?.len());
+        let mut primary = [0_u8; 1024];
+        image
+            .seek(SeekFrom::Start(1024))
+            .and_then(|_| image.read_exact(&mut primary))
+            .map_err(|_| Error::DeviceIo)?;
+        let superblock = Superblock::parse_read_only(&primary)?;
+        let mut transcript = StorageTranscript::new(StorageTarget::Filesystem, length);
+        let mut build = AllocationIndexBuild::new_for_plain_mount();
+        let orphans = ValidatedOrphanInventory::empty();
+        let mut saw_implicit = false;
+        let mut read_second_block_bitmap = false;
+        let index = loop {
+            match build.advance(&mut transcript, &superblock, &orphans) {
+                Ok(index) => break index,
+                Err(Error::OperationSuspended) => {}
+                Err(error) => return Err(error),
+            }
+            let mut request = transcript.take_pending_request()?;
+            let StorageRequest::Read { offset, buffer, .. } = &mut request else {
+                return Err(Error::DeviceIo);
+            };
+            let start = offset.get();
+            let end = start
+                .checked_add(u64::try_from(buffer.len()).map_err(|_| Error::ArithmeticOverflow)?)
+                .ok_or(Error::ArithmeticOverflow)?;
+            assert!(end <= 69 * 1024 || start >= 70 * 1024);
+            assert!(end <= 582 * 1024 || start >= 1094 * 1024);
+            read_second_block_bitmap |= start == 67 * 1024;
+            if start == 70 * 1024 {
+                let IndexPhase::Inodes {
+                    allocation,
+                    group: 0,
+                    ..
+                } = &build.phase
+                else {
+                    return Err(Error::DeviceIo);
+                };
+                let [first, second] = allocation.groups.as_slice() else {
+                    return Err(Error::InvalidSuperblock);
+                };
+                assert!(matches!(first.inode_bitmap, MountInodeBitmap::Image(_)));
+                assert_eq!(second.inode_bitmap, MountInodeBitmap::ImplicitlyEmpty);
+                saw_implicit = true;
+            }
+            image
+                .seek(SeekFrom::Start(start))
+                .and_then(|_| image.read_exact(buffer))
+                .map_err(|_| Error::DeviceIo)?;
+            let count = request.byte_count();
+            transcript.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                count,
+            ))?;
+        };
+        assert!(saw_implicit && read_second_block_bitmap);
+        for block in [67, 69, 8193, 8194].into_iter().chain(582..1094) {
+            assert_eq!(
+                index.count(superblock.cluster_of_block(BlockAddress::new(block))?),
+                1
+            );
+        }
+        let free = (0..superblock.cluster_count().as_u64())
+            .filter(|&cluster| index.count(ClusterAddress::new(cluster)) == 0)
+            .count();
+        assert_eq!(
+            u64::try_from(free).map_err(|_| Error::ArithmeticOverflow)?,
+            superblock.free_cluster_count().as_u64()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn index_build_releases_only_completed_group_inode_bitmaps() -> Result<()> {
         let (superblock, _) = allocation_fixture(0, 16385, 128)?;
         let mut transcript = StorageTranscript::new(
@@ -2187,8 +2304,16 @@ mod tests {
                     let [first, current] = allocation.groups.as_slice() else {
                         return Err(Error::DeviceIo);
                     };
-                    assert_eq!(first.inode_bitmap.capacity(), if second { 0 } else { 1024 });
-                    assert_eq!(current.inode_bitmap.len(), 1024);
+                    if second {
+                        assert_eq!(first.inode_bitmap, MountInodeBitmap::Retired);
+                    } else {
+                        assert!(
+                            matches!(&first.inode_bitmap, MountInodeBitmap::Image(bytes) if bytes.capacity() == 1024)
+                        );
+                    }
+                    assert!(
+                        matches!(&current.inode_bitmap, MountInodeBitmap::Image(bytes) if bytes.len() == 1024)
+                    );
                     assert_eq!(first.block_bitmap.len(), 1024);
                     assert_eq!(current.block_bitmap.len(), 1024);
                     assert_eq!(buffer.len(), 1024);
@@ -2233,9 +2358,12 @@ mod tests {
             .first_mut()
             .ok_or(Error::InvalidSuperblock)?;
         let allocated = [105, 113, 126];
+        let MountInodeBitmap::Image(bitmap) = &mut group.inode_bitmap else {
+            return Err(Error::InvalidSuperblock);
+        };
         for bit in allocated {
             set_inode_bitmap_bit(
-                &mut group.inode_bitmap,
+                bitmap,
                 InodeBitmapPosition::new(group.group, bit),
                 BitmapBitState::Used,
             )?;
