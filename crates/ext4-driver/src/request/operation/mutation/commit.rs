@@ -501,7 +501,7 @@ impl MutationRequestOperation {
             }
         };
         let reserved = access.reserve_mutation(resolved, intent);
-        let reserved = match reserved {
+        let mut reserved = match reserved {
             Ok(reserved) => reserved,
             Err(Error::ClusterReferenceConflict) => {
                 drop(publication);
@@ -523,6 +523,7 @@ impl MutationRequestOperation {
                 return MutationStep::Transition(self.complete_error(owned, error));
             }
         };
+        reserved.discard_node_metadata_updates();
         if let Some(prepared) = deletion.as_ref()
             && !self.cleanup_deletion.as_ref().is_some_and(|cleanup| {
                 prepared.authorizes(cleanup.file_control_block(), cleanup.node())

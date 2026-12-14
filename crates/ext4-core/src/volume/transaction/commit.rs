@@ -319,6 +319,14 @@ impl MetadataMutation<'_, '_> {
 }
 
 impl ReservedMutation {
+    /// Releases the preparation snapshots after the caller has made its own publication metadata.
+    ///
+    /// This does not publish the mutation or change its reservation. Subsequent calls to
+    /// [Self::node_metadata_updates] return an empty slice.
+    pub fn discard_node_metadata_updates(&mut self) {
+        self.resolved.node_metadata_updates = Vec::new();
+    }
+
     /// Allocates the complete write plan, both epoch publications, and checkpoint before I/O.
     ///
     /// This must run only while the mutation's resource intents and global commit grant are held.

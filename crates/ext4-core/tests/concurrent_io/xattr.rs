@@ -97,6 +97,70 @@ fn attribute_value_inodes_replace_delete_and_preserve_inline_payload() -> Result
 }
 
 #[test]
+fn discarding_large_xattr_snapshot_preserves_commit_and_readback() -> Result<()> {
+    let mut fixture = fixture_with_incompatible_features(0x400)?;
+    let node = NodeId::File(fixture.a);
+    let name = XattrName::new(XattrNamespace::User, b"large-snapshot")?;
+    let value = alloc::vec![0x64; 16_385];
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let (resolved, ()) = fixture.disk.resolve(
+        &fixture.profile,
+        &fixture.epoch,
+        &fixture.coordinator,
+        ticket,
+        &mut PlainCrypto,
+        |pass| {
+            let target = pass.node(node)?;
+            pass.set_xattr(target, name.clone(), XattrValue::new(&value)?)
+        },
+    )?;
+    let mut reserved = resolved.reserve(
+        fixture.coordinator.grant_intent(ticket),
+        &fixture.coordinator,
+    )?;
+    let (metadata, xattrs) = reserved
+        .node_metadata_updates()
+        .iter()
+        .find_map(|update| {
+            if let NodeMetadataUpdate::Live { metadata, xattrs } = update
+                && metadata.node() == node
+            {
+                Some((*metadata, xattrs))
+            } else {
+                None
+            }
+        })
+        .ok_or(Error::InvalidInode)?;
+    assert_eq!(
+        xattrs.get(&name).map(XattrValue::bytes),
+        Some(value.as_slice())
+    );
+    reserved.discard_node_metadata_updates();
+    assert!(reserved.node_metadata_updates().is_empty());
+    assert_eq!(metadata.node(), node);
+
+    let ready = reserved.prepare_commit(
+        fixture
+            .coordinator
+            .acquire_commit(ticket)?
+            .ok_or(Error::ClusterReferenceConflict)?,
+        &mut fixture.coordinator,
+        &fixture.epoch,
+        &mut fixture.cache,
+    )?;
+    fixture.epoch =
+        fixture
+            .disk
+            .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+    fixture.remount()?;
+    let observed = fixture
+        .read(|pass| pass.read_xattr(node, &name))?
+        .ok_or(Error::InvalidXattr)?;
+    assert_eq!(observed.bytes(), value);
+    Ok(())
+}
+
+#[test]
 fn attribute_value_charge_survives_orphan_truncation() -> Result<()> {
     let mut fixture = fixture_with_incompatible_features(0x400)?;
     let file = fixture.a;
