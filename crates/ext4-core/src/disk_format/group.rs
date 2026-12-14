@@ -131,6 +131,36 @@ impl BlockGroupDescriptor {
         superblock: &Superblock,
         kind: AllocationBitmapKind,
     ) -> Result<Vec<u8>> {
+        self.read_bitmap_with(superblock, kind, |block, length| {
+            let mut bytes = memory::repeated_vec(0_u8, length)?;
+            reader.read_exact_at(superblock.block_size().offset_of(block)?, &mut bytes)?;
+            Ok(bytes)
+        })
+    }
+
+    /// The mount scan needs a private copy only once the exact lower read has completed.
+    /// # Errors
+    /// Returns bitmap admission, storage, suspension, allocation or checksum failures.
+    pub(crate) fn read_mount_bitmap(
+        &self,
+        reader: &mut OperationDevice<'_>,
+        superblock: &Superblock,
+        kind: AllocationBitmapKind,
+    ) -> Result<Vec<u8>> {
+        self.read_bitmap_with(superblock, kind, |block, length| {
+            reader.read_copied_mount_window(superblock.block_size().offset_of(block)?, length)
+        })
+    }
+
+    /// Admits the descriptor-selected bitmap and verifies it after the full-block read.
+    /// # Errors
+    /// Rejects uninitialized images and propagates read and checksum failures.
+    fn read_bitmap_with(
+        &self,
+        superblock: &Superblock,
+        kind: AllocationBitmapKind,
+        read: impl FnOnce(BlockAddress, usize) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
         let (block, initialization, bits, low, high) = match kind {
             AllocationBitmapKind::Block => (
                 self.block_bitmap,
@@ -150,12 +180,12 @@ impl BlockGroupDescriptor {
         if initialization != AllocationBitmapInitialization::Initialized {
             return Err(Error::InvalidSuperblock);
         }
-        let mut bytes = memory::repeated_vec(
-            0_u8,
-            usize::try_from(superblock.block_size().bytes())
-                .map_err(|_| Error::ArithmeticOverflow)?,
-        )?;
-        reader.read_exact_at(superblock.block_size().offset_of(block)?, &mut bytes)?;
+        let length = usize::try_from(superblock.block_size().bytes())
+            .map_err(|_| Error::ArithmeticOverflow)?;
+        let bytes = read(block, length)?;
+        if bytes.len() != length {
+            return Err(Error::DeviceIo);
+        }
         if superblock.descriptor_checksum() == BlockGroupDescriptorChecksum::MetadataCrc32c {
             let mut actual = bitmap_checksum(superblock, &bytes, bits)?;
             let mut expected = u32::from(le_u16(&self.bytes, disk_offset(low))?);

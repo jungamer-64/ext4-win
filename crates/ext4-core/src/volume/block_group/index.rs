@@ -452,7 +452,11 @@ impl AllocationIndexBuild {
                         BitmapRead::Block => {
                             let bytes = match descriptor.block_bitmap_initialization() {
                                 AllocationBitmapInitialization::Initialized => descriptor
-                                    .read_bitmap(reader, superblock, AllocationBitmapKind::Block)?,
+                                    .read_mount_bitmap(
+                                        reader,
+                                        superblock,
+                                        AllocationBitmapKind::Block,
+                                    )?,
                                 AllocationBitmapInitialization::Uninitialized => {
                                     materialize_uninitialized_block_bitmap(
                                         superblock, *group, layouts,
@@ -464,7 +468,7 @@ impl AllocationIndexBuild {
                         BitmapRead::Inode(block_bitmap) => {
                             let inode_bitmap = match descriptor.inode_bitmap_initialization() {
                                 AllocationBitmapInitialization::Initialized => {
-                                    let block = descriptor.read_bitmap(
+                                    let block = descriptor.read_mount_bitmap(
                                         reader,
                                         superblock,
                                         AllocationBitmapKind::Inode,
@@ -2170,6 +2174,7 @@ mod tests {
         ))?;
         let mut build = AllocationIndexBuild::new();
         let mut observed = Vec::new();
+        let mut lower_block_bitmap = None;
         let index = loop {
             match build.advance(&mut transcript, &superblock, &orphans) {
                 Ok(index) => break index,
@@ -2177,9 +2182,11 @@ mod tests {
                 Err(error) => return Err(error),
             }
             let mut request = transcript.take_pending_request()?;
+            assert_eq!(request.target(), StorageTarget::Filesystem);
             let StorageRequest::Read { offset, buffer, .. } = &mut request else {
                 return Err(Error::DeviceIo);
             };
+            assert_eq!(buffer.len(), 1024);
             assert!(!observed.contains(&offset.get()));
             observed.try_push(offset.get())?;
             match offset.get() {
@@ -2188,10 +2195,47 @@ mod tests {
                         put_le_u32(buffer, disk_offset(offset), value)?;
                     }
                 }
-                3072 => buffer.fill(0xff),
-                4096 => *buffer.first_mut().ok_or(Error::DeviceIo)? = 3,
-                // Reserved, uninitialized inode records have no data allocation to traverse.
-                5120 => assert_eq!(buffer.len(), 1024),
+                3072 => {
+                    lower_block_bitmap = Some(buffer.as_ptr());
+                    buffer.fill(0xff);
+                }
+                4096 => {
+                    let IndexPhase::Bitmaps {
+                        read: BitmapRead::Inode(block),
+                        ..
+                    } = &build.phase
+                    else {
+                        return Err(Error::DeviceIo);
+                    };
+                    assert_ne!(block.as_ptr(), lower_block_bitmap.ok_or(Error::DeviceIo)?);
+                    let mut replay = [0; 1024];
+                    assert_eq!(
+                        transcript.read_exact_at(ByteOffset::new(3072), &mut replay, None)?,
+                        None
+                    );
+                    assert_eq!(block.as_slice(), &replay);
+                    *buffer.first_mut().ok_or(Error::DeviceIo)? = 3;
+                    buffer.get_mut(16..).ok_or(Error::DeviceIo)?.fill(0xff);
+                }
+                5120 => {
+                    // The compact scan image must not consume or shorten the original block.
+                    let mut replay = [0; 1024];
+                    assert_eq!(
+                        transcript.read_exact_at(ByteOffset::new(4096), &mut replay, None)?,
+                        None
+                    );
+                    assert_eq!(replay.first(), Some(&3));
+                    assert!(
+                        replay
+                            .get(1..16)
+                            .is_some_and(|bytes| bytes.iter().all(|b| *b == 0))
+                    );
+                    assert!(
+                        replay
+                            .get(16..)
+                            .is_some_and(|bytes| bytes.iter().all(|b| *b == 0xff))
+                    );
+                }
                 _ => return Err(Error::DeviceIo),
             }
             let count = request.byte_count();

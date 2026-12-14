@@ -624,7 +624,7 @@ impl<'transcript> OperationDevice<'transcript> {
         self.read_copied_mount_window(offset, length)
     }
 
-    /// Copies an inode table window without consuming the completed read or its stamp.
+    /// Copies a mount metadata window without consuming the completed read or its stamp.
     /// A bare transcript needs only the lower buffer until the exact read completes.
     /// # Errors
     /// Returns storage, range, suspension, overlay, or buffer allocation failures.
