@@ -107,3 +107,93 @@ fn directory_capacity_allows_a_prefix_only_at_the_start_of_the_output() {
     })();
     assert_eq!(result, Ok(()));
 }
+
+#[test]
+fn directory_staging_allocates_only_after_a_match() {
+    use super::*;
+    let result = (|| -> DriverResult<()> {
+        let name = WindowsName::from_utf16(&[u16::from(b'f'), u16::from(b'o'), u16::from(b'o')])?;
+        let pattern = DirectoryPattern::from_prepared(
+            &PreparedDirectoryPattern::Name(DriverVec::try_copied_from_slice(&[u16::from(b'z')])?),
+            NameCase::Exact,
+        )?;
+        let mut cursor = DirectoryCursor::start();
+        let mut next = cursor;
+        next.seek_ordinal(1);
+        let mut packed = DriverVec::new();
+        assert_eq!(
+            select_directory_name(
+                WindowsName::from_utf16(name.utf16()),
+                None,
+                &pattern,
+                &mut cursor,
+                &next
+            )?,
+            None
+        );
+        assert_eq!(cursor, next);
+        assert!(packed.is_empty());
+
+        let layout = DirectoryRecordLayout::new(DirectoryInformationClass::Names, &name)?;
+        let mut expected = [0_u8; 18];
+        pack_name_record(&mut expected, 0, 7, &name)?;
+        let complete = layout
+            .admit(0, 4096, true)?
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        pack_staged_directory_record(
+            &mut packed,
+            0,
+            4096,
+            DirectoryEntryEmission::Single,
+            complete,
+            layout,
+            |output, start| pack_name_record(output, start, 7, &name),
+        )?;
+        assert_eq!(packed.as_slice(), expected);
+
+        let mut packed = DriverVec::new();
+        let prefix = layout
+            .admit(0, 13, true)?
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        assert_eq!(prefix, DirectoryRecordExtent::Prefix(13));
+        pack_staged_directory_record(
+            &mut packed,
+            0,
+            13,
+            DirectoryEntryEmission::Multiple,
+            prefix,
+            layout,
+            |output, start| pack_name_record(output, start, 7, &name),
+        )?;
+        assert_eq!(packed.as_slice(), expected);
+        assert_eq!(packed.as_slice().get(..13), expected.get(..13));
+
+        let mut packed = DriverVec::new();
+        pack_staged_directory_record(
+            &mut packed,
+            0,
+            4096,
+            DirectoryEntryEmission::Multiple,
+            complete,
+            layout,
+            |output, start| pack_name_record(output, start, 7, &name),
+        )?;
+        let backing = packed.as_slice().as_ptr();
+        pack_staged_directory_record(
+            &mut packed,
+            layout.padded_size,
+            4096,
+            DirectoryEntryEmission::Multiple,
+            complete,
+            layout,
+            |output, start| pack_name_record(output, start, 7, &name),
+        )?;
+        assert_eq!(packed.len(), 4096);
+        assert_eq!(packed.as_slice().as_ptr(), backing);
+        assert_eq!(packed.as_slice().get(..18), Some(expected.as_slice()));
+        assert_eq!(packed.as_slice().get(18..24), Some([0_u8; 6].as_slice()));
+        assert_eq!(packed.as_slice().get(24..42), Some(expected.as_slice()));
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}

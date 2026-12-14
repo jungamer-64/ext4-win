@@ -643,7 +643,7 @@ pub(crate) struct DirectoryQuery {
     kind: DirectoryScanKind,
     /// Private progress; publishing it requires successful output copy.
     cursor: DirectoryCursor,
-    /// One request-sized output allocation retained across lower reads.
+    /// Output allocated only on the first emitted match and kept private through publication.
     packed: DriverVec<u8>,
     /// Aligned start of the next complete record.
     written: usize,
@@ -728,6 +728,31 @@ pub(crate) enum DirectoryQueryStart {
     },
 }
 
+/// Allocates private staging on the first admitted record, then assembles that record in place.
+/// # Errors
+/// Returns an allocation or record-serialization failure before publication.
+fn pack_staged_directory_record(
+    packed: &mut DriverVec<u8>,
+    start: usize,
+    capacity: usize,
+    emission: DirectoryEntryEmission,
+    extent: DirectoryRecordExtent,
+    layout: DirectoryRecordLayout,
+    pack: impl FnOnce(&mut [u8], usize) -> DriverResult<()>,
+) -> DriverResult<()> {
+    if packed.is_empty() {
+        let staging = if matches!(extent, DirectoryRecordExtent::Prefix(_))
+            || matches!(emission, DirectoryEntryEmission::Single)
+        {
+            layout.unpadded_size
+        } else {
+            capacity
+        };
+        *packed = DriverVec::try_repeated_copy(0, staging)?;
+    }
+    pack(packed.as_mut_slice(), start)
+}
+
 impl DirectoryQuery {
     /// Selects the request's search using the continuation published by the last stateful query.
     /// # Errors
@@ -744,14 +769,15 @@ impl DirectoryQuery {
             Ok::<_, DriverError>((plan, opened.id()))
         })?;
         match plan {
-            DirectoryScanPlan::Reuse { pattern, cursor } => Self::new(
-                stack,
-                directory,
-                pattern,
-                cursor,
-                DirectoryScanKind::Established,
-            )
-            .map(DirectoryQueryStart::Prepared),
+            DirectoryScanPlan::Reuse { pattern, cursor } => {
+                Ok(DirectoryQueryStart::Prepared(Self::new(
+                    stack,
+                    directory,
+                    pattern,
+                    cursor,
+                    DirectoryScanKind::Established,
+                )))
+            }
             DirectoryScanPlan::Select(kind) => {
                 Ok(DirectoryQueryStart::ComparisonRequired { directory, kind })
             }
@@ -780,26 +806,24 @@ impl DirectoryQuery {
             query.pattern(),
             comparison.select(requested),
         )?)?;
-        Self::new(
+        Ok(Self::new(
             query.stack(),
             directory,
             pattern,
             DirectoryCursor::start(),
             kind,
-        )
+        ))
     }
 
-    /// Allocates the request's private output while preserving the chosen search state.
-    /// # Errors
-    /// Returns output allocation failure.
+    /// Preserves the chosen search state without allocating output before a match.
     fn new(
         stack: crate::irp::QueryDirectoryStack,
         directory: DirectoryNodeId,
         pattern: Shared<DirectoryPattern>,
         cursor: DirectoryCursor,
         kind: DirectoryScanKind,
-    ) -> DriverResult<Self> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             directory,
             pattern,
             class: stack.information_class(),
@@ -807,11 +831,11 @@ impl DirectoryQuery {
             emission: stack.entry_emission(),
             kind,
             cursor,
-            packed: DriverVec::try_repeated_copy(0, stack.length().as_usize())?,
+            packed: DriverVec::new(),
             written: 0,
             information: 0,
             previous: None,
-        })
+        }
     }
 
     /// Starts a fresh core walk from this request's private continuation.
@@ -848,8 +872,11 @@ impl DirectoryQuery {
             return Ok(DirectorySelection::Skip);
         };
         let layout = DirectoryRecordLayout::new(self.class, &name)?;
-        let Some(extent) =
-            layout.admit(self.written, self.packed.len(), self.previous.is_none())?
+        let Some(extent) = layout.admit(
+            self.written,
+            self.length.as_usize(),
+            self.previous.is_none(),
+        )?
         else {
             return Ok(DirectorySelection::Full);
         };
@@ -931,20 +958,19 @@ impl DirectoryQuery {
             ),
             None => pack_name_record(buffer, start, file_index, &record.name),
         };
+        pack_staged_directory_record(
+            &mut self.packed,
+            self.written,
+            self.length.as_usize(),
+            self.emission,
+            record.extent,
+            record.layout,
+            pack,
+        )?;
         if let DirectoryRecordExtent::Prefix(length) = record.extent {
-            let mut buffer = DriverVec::try_repeated_copy(0, record.layout.unpadded_size)?;
-            pack(buffer.as_mut_slice(), 0)?;
-            memory::copy_exact(
-                self.packed.as_mut_slice(),
-                buffer
-                    .as_slice()
-                    .get(..length)
-                    .ok_or(DriverError::InternalInvariantViolation)?,
-            )?;
             self.information = length;
             return Ok(true);
         }
-        pack(self.packed.as_mut_slice(), self.written)?;
         if let Some(previous) = self.previous {
             let offset = self
                 .written
