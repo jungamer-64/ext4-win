@@ -512,12 +512,11 @@ impl MutableExtentTree {
         logical_block: LogicalBlock,
         physical_block: BlockAddress,
     ) -> Result<()> {
-        self.extents.try_push(Extent::initialized(
+        self.insert_extent(Extent::initialized(
             logical_block,
             ExtentLength::new(1)?,
             physical_block,
-        ))?;
-        normalize_extents(&mut self.extents)
+        ))
     }
 
     /// Observes allocated storage independently of its zero-read initialization state.
@@ -541,11 +540,29 @@ impl MutableExtentTree {
         logical: LogicalBlock,
         physical: BlockAddress,
     ) -> Result<()> {
-        self.extents.try_push(Extent::uninitialized(
+        self.insert_extent(Extent::uninitialized(
             logical,
             ExtentLength::new(1)?,
             physical,
-        ))?;
+        ))
+    }
+
+    /// Extends a compatible final run in place; other insertions need the ordered pass.
+    /// # Errors
+    /// Returns allocation, range, or normalization failures.
+    fn insert_extent(&mut self, extent: Extent) -> Result<()> {
+        // Growing the last run preserves its start and state. Check the existing runs
+        // too: a failed insertion can leave them unnormalized.
+        if extent.end_logical() <= LOGICAL_BLOCK_EXCLUSIVE_END
+            && let Some(&last) = self.extents.last()
+            && let Ok(Some(merged)) = merge_adjacent_extents(last, extent)
+            && already_normalized(&self.extents)
+            && let Some(slot) = self.extents.last_mut()
+        {
+            *slot = merged;
+            return Ok(());
+        }
+        self.extents.try_push(extent)?;
         normalize_extents(&mut self.extents)
     }
 
@@ -1587,6 +1604,82 @@ mod tests {
     use crate::error::Error;
     use crate::memory::FallibleVec;
     use alloc::vec::Vec;
+
+    #[test]
+    fn contiguous_insert_reuses_the_tail_up_to_each_encoded_limit() -> crate::Result<()> {
+        for (state, before, limit) in [
+            (ExtentInitialization::Initialized, 32_767_u16, 32_768_u16),
+            (ExtentInitialization::Uninitialized, 32_766, 32_767),
+        ] {
+            let mut extents = Vec::new();
+            extents
+                .try_reserve_exact(2)
+                .map_err(|_| Error::OutOfMemory)?;
+            extents.try_push(Extent::from_parts(
+                LogicalBlock::from_u32(0),
+                ExtentLength::new(before)?,
+                BlockAddress::new(100),
+                state,
+            ))?;
+            let mut tree = MutableExtentTree::from_extents(extents)?;
+            let storage = tree.extents().as_ptr();
+            for offset in [before, limit] {
+                let logical = LogicalBlock::from_u32(u32::from(offset));
+                let physical = BlockAddress::new(
+                    u64::from(offset)
+                        .checked_add(100)
+                        .ok_or(Error::ArithmeticOverflow)?,
+                );
+                match state {
+                    ExtentInitialization::Initialized => {
+                        tree.insert_or_extend_initialized(logical, physical)?
+                    }
+                    ExtentInitialization::Uninitialized => {
+                        tree.insert_uninitialized(logical, physical)?
+                    }
+                }
+                if offset == before {
+                    assert_eq!(tree.extents().as_ptr(), storage);
+                    assert_eq!(tree.extents().len(), 1);
+                }
+            }
+            let [first, last] = tree.extents() else {
+                return Err(Error::InvalidExtentTree);
+            };
+            assert_eq!(first.len().as_u16(), limit);
+            assert_eq!(first.initialization(), state);
+            assert_eq!(last.logical_start().as_u32(), u32::from(limit));
+            assert_eq!(last.len().as_u16(), 1);
+            assert_eq!(last.initialization(), state);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn out_of_order_insert_bridges_runs_then_extends_to_the_final_legal_block() -> crate::Result<()>
+    {
+        let mut tree = MutableExtentTree::from_extents(Vec::new())?;
+        for (logical, physical) in [
+            (0xffff_fffb, 14),
+            (0xffff_fffd, 16),
+            (0xffff_fffc, 15),
+            (0xffff_fffe, 17),
+        ] {
+            tree.insert_or_extend_initialized(
+                LogicalBlock::from_u32(logical),
+                BlockAddress::new(physical),
+            )?;
+        }
+        assert_eq!(
+            tree.extents(),
+            [Extent::initialized(
+                LogicalBlock::from_u32(0xffff_fffb),
+                ExtentLength::new(4)?,
+                BlockAddress::new(14)
+            )]
+        );
+        Ok(())
+    }
 
     #[test]
     fn fragmented_normalization_reuses_storage_at_extent_length_limits() -> crate::Result<()> {
