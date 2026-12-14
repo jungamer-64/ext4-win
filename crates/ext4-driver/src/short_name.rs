@@ -676,6 +676,13 @@ pub(crate) fn store(
     Ok(())
 }
 
+/// Checks for any stored linkset without interpreting alias visibility or link identity.
+pub(crate) fn has_stored_linkset(xattrs: &XattrSet) -> bool {
+    xattrs
+        .get_by_components(XattrNamespace::User, SHORT_NAMES_LOCAL)
+        .is_some()
+}
+
 /// Removes only this link's projection while the inode is still staged and live.
 /// # Errors
 /// Returns malformed records, inode policy, allocation or xattr staging failures.
@@ -754,6 +761,7 @@ mod tests {
             let parent = DirectoryNodeId::ROOT;
             let name = Ext4Name::new(b"long-one")?;
             let unavailable = || Err(DriverError::Core(ext4_core::Error::DeviceIo));
+            assert!(!has_stored_linkset(&xattrs));
             assert_eq!(alias_in_xattrs(&xattrs, parent, &name, unavailable)?, None);
 
             let bytes = b"\x01\0\0\0\x02\0\0\0\x07\0\0\0\x08\0\x05long-oneONE~1";
@@ -761,9 +769,11 @@ mod tests {
                 XattrName::new(XattrNamespace::Trusted, SHORT_NAMES_LOCAL)?,
                 XattrValue::new(bytes)?,
             )?;
+            assert!(!has_stored_linkset(&xattrs));
             assert_eq!(alias_in_xattrs(&xattrs, parent, &name, unavailable)?, None);
 
             xattrs.insert(xattr_name()?, XattrValue::new(bytes)?)?;
+            assert!(has_stored_linkset(&xattrs));
             assert_eq!(
                 alias_in_xattrs(&xattrs, parent, &name, unavailable),
                 Err(DriverError::Core(ext4_core::Error::DeviceIo))

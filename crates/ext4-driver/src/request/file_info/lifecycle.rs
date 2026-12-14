@@ -325,7 +325,12 @@ pub(crate) fn stage_cleanup_deletion(
                 return Err(DriverError::CannotDelete);
             }
         }
-        let metadata = crate::metadata::staged_node_metadata(mutation, plan.node)?;
+        let (metadata, has_stored_linkset) = {
+            let inode = mutation.staged_node_metadata(plan.node)?;
+            let xattrs = mutation.staged_xattrs(plan.node)?;
+            let metadata = crate::metadata::WindowsNodeMetadata::from_ext4(inode, &xattrs)?;
+            (metadata, crate::short_name::has_stored_linkset(&xattrs))
+        };
         if (matches!(plan.node, NodeId::Directory(_))
             || metadata.links_count().on_disk_count() == 1)
             && operations.has_active_inode_handles(plan.fcb)
@@ -344,7 +349,9 @@ pub(crate) fn stage_cleanup_deletion(
             DirectoryChangeAction::Removed,
         )?
         .with_tunnel(mutation, target.parent(), target.name(), plan.node)?;
-        crate::short_name::forget(mutation, target.parent(), target.name(), plan.node)?;
+        if has_stored_linkset {
+            crate::short_name::forget(mutation, target.parent(), target.name(), plan.node)?;
+        }
         let parent = mutation.directory(target.parent())?;
         match plan.node {
             NodeId::File(_) => mutation.unlink_file(parent, target.name())?,
