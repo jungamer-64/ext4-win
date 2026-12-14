@@ -210,7 +210,14 @@ impl LinkTable {
                 .unwrap_or_else(corruption) = slot;
             Ok(index)
         } else {
+            // Keep the first slots exact, then bound extra space retained by this inode.
+            const MAX_SLOT_SPARE: usize = 8;
             let index = self.slots.len();
+            let extra = index.min(MAX_SLOT_SPARE);
+            if extra > 1 && (index.is_power_of_two() || index.is_multiple_of(MAX_SLOT_SPARE)) {
+                // A failed hint must not replace the required single-slot reservation.
+                let _hint = self.slots.try_reserve_exact(extra);
+            }
             self.slots
                 .try_push_owned(slot)
                 .map_err(|failure| failure.into_parts().0)?;
@@ -647,6 +654,42 @@ mod tests {
     /// Returns name validation or fixture allocation failure.
     fn location(name: &[u8]) -> DriverResult<OpenedLocation> {
         OpenedLocation::try_directory_entry(DirectoryNodeId::ROOT, &Ext4Name::new(name)?)
+    }
+
+    #[test]
+    fn distinct_link_growth_preserves_leases_and_reuses_released_slots() -> DriverResult<()> {
+        let mut links = OpenedLocations::new();
+        let first = links.acquire(location(b"link-00")?)?;
+        let duplicate = links.acquire(location(b"link-00")?)?;
+        assert_eq!(first.identity.index(), 0);
+        assert_eq!(duplicate.identity.index(), first.identity.index());
+
+        let mut to_release = None;
+        let mut survivors = alloc::vec::Vec::new();
+        for index in 1..25 {
+            let name = alloc::format!("link-{index:02}");
+            let handle = links.acquire(location(name.as_bytes())?)?;
+            assert_eq!(handle.identity.index(), index);
+            if index == 3 {
+                to_release = Some(handle);
+            } else {
+                survivors.push(handle);
+            }
+        }
+        let to_release = to_release.ok_or(DriverError::InternalInvariantViolation)?;
+        let vacant = to_release.identity.index();
+        drop(to_release);
+        let replacement = links.acquire(location(b"replacement")?)?;
+        assert_eq!(replacement.identity.index(), vacant);
+        assert_eq!(*replacement.location(), location(b"replacement")?);
+
+        assert_eq!(*first.location(), location(b"link-00")?);
+        assert_eq!(*duplicate.location(), *first.location());
+        for handle in survivors {
+            let name = alloc::format!("link-{:02}", handle.identity.index());
+            assert_eq!(*handle.location(), location(name.as_bytes())?);
+        }
+        Ok(())
     }
 
     #[test]
