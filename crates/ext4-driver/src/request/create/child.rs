@@ -110,7 +110,6 @@ impl<'a> AuthorizedChildCreation<'a> {
             name,
             target,
         } = self;
-        let name = &name;
         let parameters = owner.parameters();
         let disposition = parameters.disposition();
         create_ea.authorize_knowledge(parameters.no_ea_knowledge())?;
@@ -142,12 +141,11 @@ impl<'a> AuthorizedChildCreation<'a> {
             CreateDisposition::Overwrite => return Err(DriverError::ObjectNameNotFound),
         }
 
-        let location = OpenedLocation::try_directory_entry(parent, name)?;
         let pending_deletion = match policy.deletion() {
             CreateDeletion::Retain => None,
-            CreateDeletion::DeleteOnClose | CreateDeletion::KernelPagingDeleteOnClose => {
-                Some(PendingFileDeletion::try_from_delete_on_close(&location)?)
-            }
+            CreateDeletion::DeleteOnClose | CreateDeletion::KernelPagingDeleteOnClose => Some(
+                PendingFileDeletion::try_from_delete_on_close_entry(parent, &name)?,
+            ),
         };
         let parent_metadata = mutation.load_node_metadata(NodeId::Directory(parent))?;
         let parent_attributes =
@@ -159,7 +157,7 @@ impl<'a> AuthorizedChildCreation<'a> {
         {
             operations.name_tunnel().find(
                 crate::kernel::name_tunnel::directory_key(parent_metadata),
-                &WindowsName::from_ext4(name)?,
+                &WindowsName::from_ext4(&name)?,
             )?
         } else {
             None
@@ -167,16 +165,16 @@ impl<'a> AuthorizedChildCreation<'a> {
         let alias = crate::short_name::prepare(
             mutation,
             parent,
-            name,
+            &name,
             tunneled.as_ref().and_then(|cached| cached.alias),
         )?;
-        let mut creation = operations.begin_child_creation(mutation, parent, name, target)?;
+        let mut creation = operations.begin_child_creation(mutation, parent, &name, target)?;
         let node = creation.node();
         let notification = DirectoryChange::new(
             mutation,
             owner.identity,
             parent,
-            name,
+            &name,
             node,
             DirectoryChangeAction::Added,
         )?;
@@ -189,7 +187,7 @@ impl<'a> AuthorizedChildCreation<'a> {
                 parent: parent_attributes,
             },
         )?;
-        crate::short_name::store(mutation, parent, name, node, alias)?;
+        crate::short_name::store(mutation, parent, &name, node, alias)?;
         if let NodeId::Directory(directory) = node {
             let folder = crate::metadata::KnownFolder::load(mutation, NodeId::Directory(parent))?;
             if folder.raw() != 0 {
@@ -230,7 +228,7 @@ impl<'a> AuthorizedChildCreation<'a> {
             staged_stream,
             file_object,
             policy,
-            location,
+            location: OpenedLocation::DirectoryEntry { parent, name },
             pending_deletion,
             notification,
         })
@@ -498,6 +496,26 @@ mod tests {
         assert!(
             matches!(child_creation_target(ChildKind::File, file_security), ChildCreationTarget::File(metadata) if metadata.owner() == owner && metadata.permissions().as_u16() == 0o640)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn new_child_keeps_a_separate_delete_on_close_entry() -> DriverResult<()> {
+        let parent = DirectoryNodeId::ROOT;
+        let name = Ext4Name::new("Cr\u{e8}me-\u{6771}.txt".as_bytes())?;
+        let pending = PendingFileDeletion::try_from_delete_on_close_entry(parent, &name)?;
+        let location = OpenedLocation::DirectoryEntry { parent, name };
+        assert_eq!(
+            pending,
+            PendingFileDeletion::try_from_delete_on_close(&location)?
+        );
+        let OpenedLocation::DirectoryEntry { name, .. } = &location else {
+            return Err(DriverError::InternalInvariantViolation);
+        };
+        let target = pending.target_ref();
+        assert_eq!(target.parent(), parent);
+        assert_eq!(target.name().bytes(), "Cr\u{e8}me-\u{6771}.txt".as_bytes());
+        assert_ne!(target.name().bytes().as_ptr(), name.bytes().as_ptr());
         Ok(())
     }
 

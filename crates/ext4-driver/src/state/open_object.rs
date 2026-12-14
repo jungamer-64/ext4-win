@@ -89,6 +89,17 @@ impl PendingFileDeletion {
         Self::try_from_location(location, FileDeletionCause::DeleteOnClose)
     }
 
+    /// Copies the entry of a new child into a separate mandatory delete-on-close target.
+    ///
+    /// # Errors
+    /// Returns an allocation error when the exact name or stable target cannot be retained.
+    pub(crate) fn try_from_delete_on_close_entry(
+        parent: DirectoryNodeId,
+        name: &Ext4Name,
+    ) -> DriverResult<Self> {
+        Self::try_from_entry(parent, name, FileDeletionCause::DeleteOnClose)
+    }
+
     /// Copies an exact location and deletion cause into stable storage.
     /// # Errors
     ///
@@ -101,14 +112,21 @@ impl PendingFileDeletion {
         let OpenedLocation::DirectoryEntry { parent, name } = location else {
             return Err(DriverError::CannotDelete);
         };
+        Self::try_from_entry(*parent, name, cause)
+    }
+
+    /// Copies an exact directory entry and deletion cause into stable storage.
+    ///
+    /// # Errors
+    /// Returns an allocation error when the exact name or stable target cannot be retained.
+    fn try_from_entry(
+        parent: DirectoryNodeId,
+        name: &Ext4Name,
+        cause: FileDeletionCause,
+    ) -> DriverResult<Self> {
         let name = name.try_to_owned_name()?;
         Ok(Self {
-            target: memory::boxed_try_with(|| {
-                Ok(FileDeleteTarget {
-                    parent: *parent,
-                    name,
-                })
-            })?,
+            target: memory::boxed_try_with(|| Ok(FileDeleteTarget { parent, name }))?,
             cause,
         })
     }
