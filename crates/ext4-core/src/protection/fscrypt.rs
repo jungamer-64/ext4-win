@@ -98,7 +98,7 @@ impl FscryptKeyIdentifier {
             crypto,
             bytes,
             FscryptHkdfContext::RawKeyIdentifier,
-            &[],
+            None,
             &mut identifier,
         )?;
         Ok(Self(identifier))
@@ -594,7 +594,7 @@ impl FscryptMasterKey {
             crypto,
             &self.bytes,
             FscryptHkdfContext::FileEncryption,
-            &nonce.bytes(),
+            Some(&nonce.bytes()),
             &mut key.bytes,
         )?;
         Ok(key)
@@ -613,7 +613,7 @@ impl FscryptMasterKey {
             crypto,
             &self.bytes,
             FscryptHkdfContext::DirectoryHash,
-            &nonce.bytes(),
+            Some(&nonce.bytes()),
             &mut key.bytes,
         )?;
         Ok(key)
@@ -635,7 +635,7 @@ impl FscryptMasterKey {
             crypto,
             &self.bytes,
             FscryptHkdfContext::FileEncryption,
-            &nonce.bytes(),
+            Some(&nonce.bytes()),
             &mut key.bytes,
         )?;
         Ok(key)
@@ -1298,30 +1298,30 @@ fn put_bytes(bytes: &mut [u8], offset: usize, value: &[u8]) -> Result<()> {
     )
 }
 
-/// Expands an fscrypt v2 HKDF-SHA512 output for one namespace and info value.
+/// Expands an fscrypt v2 HKDF-SHA512 output for one namespace and optional file nonce.
 /// # Errors
 ///
-/// Returns an error when info construction, allocation, or provider execution fails.
+/// Returns an error when a fixed field does not fit or provider execution fails.
 fn fscrypt_hkdf_expand(
     crypto: &mut dyn CryptographicOperation,
     master_key: &[u8],
     context: FscryptHkdfContext,
-    info: &[u8],
+    nonce: Option<&[u8; FSCRYPT_FILE_NONCE_BYTES]>,
     output: &mut [u8],
 ) -> Result<()> {
-    let info_len = FSCRYPT_HKDF_INFO_PREFIX
-        .len()
-        .checked_add(1)
-        .and_then(|len| len.checked_add(info.len()))
-        .ok_or(Error::ArithmeticOverflow)?;
-    let mut prefixed_info = Vec::new();
-    prefixed_info
-        .try_reserve_exact(info_len)
-        .map_err(|_| Error::OutOfMemory)?;
-    prefixed_info.try_extend_from_slice(FSCRYPT_HKDF_INFO_PREFIX)?;
-    prefixed_info.try_push(context.value())?;
-    prefixed_info.try_extend_from_slice(info)?;
-    crypto.hkdf_sha512(master_key, &prefixed_info, output)
+    const HEADER_LEN: usize = FSCRYPT_HKDF_INFO_PREFIX.len() + 1;
+    let mut info = [0_u8; HEADER_LEN + FSCRYPT_FILE_NONCE_BYTES];
+    put_bytes(&mut info, 0, FSCRYPT_HKDF_INFO_PREFIX)?;
+    put_byte(&mut info, FSCRYPT_HKDF_INFO_PREFIX.len(), context.value())?;
+    let used = if let Some(nonce) = nonce {
+        put_bytes(&mut info, HEADER_LEN, nonce)?;
+        info.as_slice()
+    } else {
+        // The raw key identifier uses the header alone, not a zero nonce.
+        info.get(..HEADER_LEN)
+            .ok_or(Error::InvalidEncryptionContext)?
+    };
+    crypto.hkdf_sha512(master_key, used, output)
 }
 
 /// Returns the padded filename length accepted by fscrypt AES-CBC-CTS.
