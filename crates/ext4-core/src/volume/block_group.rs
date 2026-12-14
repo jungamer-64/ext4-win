@@ -341,6 +341,28 @@ impl InodeBitmapPosition {
     pub(super) const fn bit(self) -> u32 {
         self.bit
     }
+
+    /// Resolves this slot in the inode table of its authenticated group descriptor.
+    /// # Errors
+    /// Returns inode-table address or offset arithmetic failures.
+    pub(super) fn offset_in_table(
+        self,
+        superblock: &Superblock,
+        table: BlockAddress,
+    ) -> Result<ByteOffset> {
+        let inode_size = u64::from(superblock.inode_size().as_u16());
+        let offset = superblock
+            .block_size()
+            .offset_of(table)?
+            .get()
+            .checked_add(
+                u64::from(self.bit())
+                    .checked_mul(inode_size)
+                    .ok_or(Error::ArithmeticOverflow)?,
+            )
+            .ok_or(Error::ArithmeticOverflow)?;
+        Ok(ByteOffset::new(offset))
+    }
 }
 
 /// Allocation bitmap bit state.
@@ -515,18 +537,7 @@ pub(super) fn inode_offset_on_device(
     let position = InodeBitmapPosition::from_inode(superblock, inode_id)?;
     let group = position.group();
     let descriptor = BlockGroupDescriptor::read_from(reader, superblock, group)?;
-    let inode_size = u64::from(superblock.inode_size().as_u16());
-    let offset = superblock
-        .block_size()
-        .offset_of(descriptor.inode_table())?
-        .get()
-        .checked_add(
-            u64::from(position.bit())
-                .checked_mul(inode_size)
-                .ok_or(Error::ArithmeticOverflow)?,
-        )
-        .ok_or(Error::ArithmeticOverflow)?;
-    Ok(ByteOffset::new(offset))
+    position.offset_in_table(superblock, descriptor.inode_table())
 }
 
 /// Divides with upward rounding and overflow checking.

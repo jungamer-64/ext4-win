@@ -1507,7 +1507,11 @@ impl EpochReadView<'_, '_> {
         if inode_bitmap_bit_state(&bytes, position)? != BitmapBitState::Used {
             return Ok(None);
         }
-        self.read_raw_inode_record(id).map(Some)
+        let table = descriptor.inode_table();
+        drop(bytes);
+        drop(descriptor);
+        self.read_raw_inode_record_with_table(id, Some(table))
+            .map(Some)
     }
 
     /// Reads an inode record together with its on-device offset.
@@ -1519,12 +1523,27 @@ impl EpochReadView<'_, '_> {
         &mut self,
         inode_id: InodeId,
     ) -> Result<RawInodeRecord<Vec<u8>>> {
+        self.read_raw_inode_record_with_table(inode_id, None)
+    }
+
+    /// Reuses a table address only from this lookup's authenticated allocation descriptor.
+    /// # Errors
+    /// Returns observation, inode geometry, I/O or checksum failures.
+    fn read_raw_inode_record_with_table(
+        &mut self,
+        inode_id: InodeId,
+        table: Option<BlockAddress>,
+    ) -> Result<RawInodeRecord<Vec<u8>>> {
         self.observe_inode(inode_id)?;
         if inode_id.as_u32() > self.superblock.inode_count().as_u32() {
             return Err(Error::InvalidInode);
         }
 
-        let inode_offset = inode_offset_on_device(&mut self.device, &self.superblock, inode_id)?;
+        let inode_offset = match table {
+            Some(table) => InodeBitmapPosition::from_inode(&self.superblock, inode_id)?
+                .offset_in_table(&self.superblock, table)?,
+            None => inode_offset_on_device(&mut self.device, &self.superblock, inode_id)?,
+        };
 
         let mut bytes =
             memory::repeated_vec(0_u8, usize::from(self.superblock.inode_size().as_u16()))?;
@@ -1687,6 +1706,7 @@ mod tests {
         for (id, allocated, offsets) in [
             (12, false, [2048_u64, 68 * 1024].as_slice()),
             (2, true, [2048, 68 * 1024, 70 * 1024 + 256].as_slice()),
+            (11, true, [2048, 68 * 1024, 70 * 1024 + 10 * 256].as_slice()),
             (2049, false, [2048].as_slice()),
         ] {
             let id = InodeId::try_from(id)?;
