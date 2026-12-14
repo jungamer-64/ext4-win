@@ -571,8 +571,8 @@ fn resolve_path<R: CommittedReadPass>(
             }
             Err(error) => return Err(error),
         };
-        let child_node = *child.node();
-        let child_location = OpenedLocation::try_directory_entry(child.parent(), child.name())?;
+        let (parent, name, child_node) = child.into_parts();
+        let child_location = OpenedLocation::DirectoryEntry { parent, name };
         ensure_location_openable(child_node, &child_location)?;
         if position == PathComponentPosition::Final
             && matches!(target_selection, CreateTargetSelection::ParentDirectory)

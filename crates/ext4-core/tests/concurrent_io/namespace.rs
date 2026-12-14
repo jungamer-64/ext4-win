@@ -551,9 +551,17 @@ fn exact_namespace_lookup_preserves_distinct_spellings() -> Result<()> {
         fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &upper))?,
         ChildLookup::NotFound
     ));
-    assert!(
-        matches!(fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &lower))?, ChildLookup::Found(child) if *child.node() == NodeId::File(file))
-    );
+    let ChildLookup::Found(child) =
+        fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &lower))?
+    else {
+        return Err(Error::InvalidDirectoryEntry);
+    };
+    let name_address = child.name().bytes().as_ptr();
+    let (parent, name, node) = child.into_parts();
+    assert_eq!(parent, DirectoryNodeId::ROOT);
+    assert_eq!(name, lower);
+    assert_eq!(name.bytes().as_ptr(), name_address);
+    assert_eq!(node, NodeId::File(file));
     fixture.mutate(|pass| {
         let root = pass.directory(DirectoryNodeId::ROOT)?;
         pass.rename_child(root, &lower, root, &upper, NamespaceDestination::Vacant)

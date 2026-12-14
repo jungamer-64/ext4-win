@@ -566,6 +566,12 @@ impl DirectoryChild {
     pub const fn node(&self) -> &NodeId {
         &self.node
     }
+
+    /// Consumes this lookup result, transferring its parent, exact name and typed child identity.
+    #[must_use]
+    pub fn into_parts(self) -> (DirectoryNodeId, Ext4Name, NodeId) {
+        (self.parent, self.name, self.node)
+    }
 }
 
 /// Directory entry whose referenced inode kind has been validated.
