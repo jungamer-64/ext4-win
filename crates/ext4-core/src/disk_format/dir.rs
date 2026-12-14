@@ -1490,12 +1490,12 @@ impl DirectoryBlock {
         )
     }
 
-    /// Parses live entries together with their physical byte coordinates.
+    /// Validates the whole leaf and owns only live records at or after the resume offset.
     /// # Errors
     ///
     /// Returns an error when the checksum or any record boundary, alignment, name length, or live
     /// inode is invalid.
-    pub(crate) fn records(&self) -> Result<Vec<DirectoryRecord>> {
+    pub(crate) fn records_from(&self, start: u32) -> Result<Vec<DirectoryRecord>> {
         self.verify_leaf_checksum()?;
         let bytes = self
             .bytes
@@ -1506,10 +1506,13 @@ impl DirectoryBlock {
         while offset < bytes.len() {
             let record = decode_record_at(bytes, offset, self.encoding)?;
             if let Some(entry) = record.entry {
-                records.try_push(DirectoryRecord {
-                    offset: u32::try_from(offset).map_err(|_| Error::ArithmeticOverflow)?,
-                    entry: entry.to_owned()?,
-                })?;
+                let position = u32::try_from(offset).map_err(|_| Error::ArithmeticOverflow)?;
+                if position >= start {
+                    records.try_push(DirectoryRecord {
+                        offset: position,
+                        entry: entry.to_owned()?,
+                    })?;
+                }
             }
             offset = offset
                 .checked_add(record.length)
@@ -2303,7 +2306,18 @@ mod tests {
                 )?;
                 assert!(block.insert(&entry)?);
             }
+            let resume = block
+                .records_from(0)?
+                .get(1)
+                .ok_or(Error::InvalidDirectoryEntry)?
+                .offset();
             assert!(block.remove(&Ext4Name::new(b"gone")?)?.is_some());
+            let records = block.records_from(0)?;
+            let suffix = records.get(1..).ok_or(Error::InvalidDirectoryEntry)?;
+            // The saved record was merged into its predecessor. Resume at the next live entry.
+            assert_eq!(block.records_from(resume)?.as_slice(), suffix);
+            let next = suffix.first().ok_or(Error::InvalidDirectoryEntry)?.offset();
+            assert_eq!(block.records_from(next)?.as_slice(), suffix);
             let entries = block.entries()?;
             for bytes in [b"head", b"core", b"tail", b"gone", b"Head"] {
                 let name = Ext4Name::new(bytes)?;
@@ -2362,7 +2376,7 @@ mod tests {
                 DirectoryEntryEncoding::Standard,
             );
             assert!(block.entries()?.is_empty());
-            assert!(block.records()?.is_empty());
+            assert!(block.records_from(0)?.is_empty());
             let name = Ext4Name::new(b"file")?;
             assert!(block.insert(&DirectoryEntry::new(
                 inode(12)?,
@@ -2382,7 +2396,7 @@ mod tests {
                 &Ext4Name::new(b"second")?,
                 DirectoryEntryKind::File
             )?)?);
-            assert_eq!(block.records()?.len(), 2);
+            assert_eq!(block.records_from(0)?.len(), 2);
             assert!(block.remove(&name)?.is_some());
         }
         let mut block = DirectoryBlock::empty(

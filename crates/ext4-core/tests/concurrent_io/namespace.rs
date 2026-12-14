@@ -321,6 +321,72 @@ fn directory_enumeration_preserves_special_inodes_and_following_entries() -> Res
 }
 
 #[test]
+fn single_entry_pages_match_continuous_linear_scans_across_blocks() -> Result<()> {
+    // Select an ordinary non-indexed filesystem so growth appends a second linear block.
+    let mut disk = Disk::fixture();
+    let features = fixture_u32(&disk.filesystem, 1116)? & !0x0020;
+    *disk
+        .filesystem
+        .get_mut(1116..1120)
+        .and_then(|word| word.first_chunk_mut::<4>())
+        .ok_or(Error::InvalidSuperblock)? = features.to_le_bytes();
+    let checksum = fixture_crc32c(
+        u32::MAX,
+        disk.filesystem
+            .get(1024..2044)
+            .ok_or(Error::InvalidSuperblock)?,
+    );
+    *disk
+        .filesystem
+        .get_mut(2044..2048)
+        .and_then(|word| word.first_chunk_mut::<4>())
+        .ok_or(Error::InvalidSuperblock)? = checksum.to_le_bytes();
+    let mut fixture = Fixture::from_disk(disk)?;
+    let root = DirectoryNodeId::ROOT;
+    let bindings = fixture.mutate(|pass| {
+        let directory = pass.directory(root)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        let mut bindings = Vec::new();
+        for byte in b'a'..=b't' {
+            let name = Ext4Name::new(&[byte; 255])?;
+            let file = pass.create_file(directory, &name, metadata)?;
+            bindings.push((name, file.id()));
+        }
+        Ok(bindings)
+    })?;
+    fixture.remount()?;
+    let offset = fixture_inode_offset(&fixture.disk, NodeId::Directory(root))?;
+    let record = fixture
+        .disk
+        .filesystem
+        .get(offset..)
+        .ok_or(Error::InvalidInode)?;
+    assert_eq!(fixture_u32(record, 32)? & 0x1000, 0);
+    assert_eq!(fixture_u32(record, 4)?, 8192);
+    let mut walk = DirectoryReader::new(root, DirectoryScanCursor::start());
+    let mut remaining = bindings.iter();
+    for _ in 0..32 {
+        let mut page = DirectoryReader::new(root, *walk.cursor());
+        let single = fixture.read(|pass| pass.next_directory_entry(&mut page))?;
+        let continuous = fixture.read(|pass| pass.next_directory_entry(&mut walk))?;
+        assert_eq!(single, continuous);
+        let Some(scanned) = single else {
+            assert!(remaining.next().is_none());
+            return Ok(());
+        };
+        if scanned.entry().name().bytes().len() == 255 {
+            let (name, file) = remaining.next().ok_or(Error::InvalidDirectoryEntry)?;
+            assert_eq!(scanned.entry().name(), name);
+            assert_eq!(
+                scanned.entry().target(),
+                DirectoryEntryTarget::Node(NodeId::File(*file))
+            );
+        }
+    }
+    Err(Error::InvalidDirectoryEntry)
+}
+
+#[test]
 fn linear_directory_resumes_each_entry_from_saved_cursor() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let root = DirectoryNodeId::ROOT;

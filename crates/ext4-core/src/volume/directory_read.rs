@@ -62,7 +62,7 @@ struct LinearWalk {
     logical: u64,
     /// Initial byte coordinate within that block.
     offset: u32,
-    /// Parsed live records of the resident block.
+    /// Parsed live records at or after the initial byte coordinate.
     records: Option<alloc::vec::IntoIter<DirectoryRecord>>,
 }
 
@@ -498,14 +498,11 @@ impl LinearWalk {
                 mapping,
                 LogicalBlock::try_from(self.logical)?,
             )?;
-            let records = block.records()?;
+            let records = block.records_from(self.offset)?;
             self.records = Some(records.into_iter());
             return Ok(WalkStep::Progress);
         };
-        for record in records.by_ref() {
-            if record.offset() < self.offset {
-                continue;
-            }
+        if let Some(record) = records.next() {
             let position = if let Some(next) = records.as_slice().first() {
                 DirectoryScanPosition::Linear {
                     logical: u32::try_from(self.logical).map_err(|_| Error::ArithmeticOverflow)?,
