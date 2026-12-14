@@ -1237,17 +1237,24 @@ impl MutationResolvePass<'_, '_, '_> {
                         &tree,
                         context.path.leaf()?,
                     )?;
-                    let entries = block.entries()?;
-                    context.path.hash_range()?.validate_leaf(
-                        &entries,
-                        context.hash,
-                        self.mutation.volume.superblock.name_semantics(inode)?,
-                    )?;
-                    if let Some(entry) = query.find(
-                        entries,
-                        self.crypto,
-                        self.mutation.volume.superblock.name_semantics(inode)?,
-                    )? {
+                    let selected = match (query.plain_bytewise_name(inode), context.hash) {
+                        (Some(name), DirectoryIndexHash::Computed(scheme)) => block
+                            .find_bytewise_htree_name(name, scheme, || context.path.hash_range())?,
+                        _ => {
+                            let entries = block.entries()?;
+                            context.path.hash_range()?.validate_leaf(
+                                &entries,
+                                context.hash,
+                                self.mutation.volume.superblock.name_semantics(inode)?,
+                            )?;
+                            query.find(
+                                entries,
+                                self.crypto,
+                                self.mutation.volume.superblock.name_semantics(inode)?,
+                            )?
+                        }
+                    };
+                    if let Some(entry) = selected {
                         return Ok(Some(DirectoryEntryLocation {
                             physical,
                             block,

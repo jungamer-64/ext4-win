@@ -484,6 +484,7 @@ fn bytewise_linear_lookup_observes_staged_rename_and_remounted_bindings() -> Res
 fn indexed_leaf_split_preserves_every_staged_binding_after_remount() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let root = DirectoryNodeId::ROOT;
+    let previous = Ext4Name::new(&[b'm'; 240])?;
     let bindings = fixture.mutate(|pass| {
         let directory = pass.directory(root)?;
         let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
@@ -494,6 +495,20 @@ fn indexed_leaf_split_preserves_every_staged_binding_after_remount() -> Result<(
             let file = pass.create_file(directory, &name, metadata)?;
             bindings.push((name, file.id()));
         }
+        // The source and the vacant destination both resolve against the staged index.
+        let renamed = Ext4Name::new(b"renamed-after-split")?;
+        pass.rename_child(
+            directory,
+            &previous,
+            directory,
+            &renamed,
+            NamespaceDestination::Vacant,
+        )?;
+        let (name, _) = bindings
+            .iter_mut()
+            .find(|(name, _)| name == &previous)
+            .ok_or(Error::InvalidDirectoryEntry)?;
+        *name = renamed;
         Ok(bindings)
     })?;
     fixture.remount()?;
@@ -505,6 +520,10 @@ fn indexed_leaf_split_preserves_every_staged_binding_after_remount() -> Result<(
         .ok_or(Error::InvalidInode)?;
     assert_ne!(fixture_u32(record, 32)? & 0x1000, 0);
     assert!(fixture_u32(record, 4)? >= 4 * 4096);
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(root, &previous))?,
+        ChildLookup::NotFound
+    ));
     for (name, file) in bindings {
         assert!(matches!(
             fixture.read(|pass| pass.lookup_child(root, &name))?,

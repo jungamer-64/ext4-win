@@ -1538,6 +1538,63 @@ impl DirectoryBlock {
             .transpose()
     }
 
+    /// Returns the first plain bytewise match only after validating the complete indexed leaf.
+    /// # Errors
+    /// Returns checksum, decoding, selected-name allocation or routing validation failures.
+    pub(crate) fn find_bytewise_htree_name(
+        &self,
+        name: &Ext4Name,
+        scheme: DirectoryHashScheme,
+        range: impl FnOnce() -> Result<HtreeHashRange>,
+    ) -> Result<Option<DirectoryEntry>> {
+        self.verify_leaf_checksum()?;
+        let bytes = self
+            .bytes
+            .get(..self.live_limit()?)
+            .ok_or(Error::InvalidDirectoryEntry)?;
+        let mut selected = None;
+        self.visit_leaf_entries(bytes, |entry| {
+            if selected.is_none() && entry.name() == name.bytes() {
+                selected = Some(entry.to_owned()?);
+            }
+            Ok(())
+        })?;
+        // Match the owned path's error order. Route checks follow all record decoding,
+        // and every live name must belong to the range even after an exact hit.
+        let range = range()?;
+        self.visit_leaf_entries(bytes, |entry| {
+            let DirectoryEntryNameView::Unhashed(raw) = entry.name else {
+                return Err(Error::InvalidDirectoryEntry);
+            };
+            if matches!(raw, b"." | b"..") {
+                return Err(Error::InvalidDirectoryEntry);
+            }
+            range.validate_hash(scheme.hash(raw).major)
+        })?;
+        Ok(selected)
+    }
+
+    /// Visits borrowed live entries of a checksum-verified leaf in physical order.
+    /// # Errors
+    /// Propagates record decoding, traversal arithmetic, or visitor failure.
+    fn visit_leaf_entries(
+        &self,
+        bytes: &[u8],
+        mut visit: impl FnMut(DirectoryEntryView<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let mut offset = 0_usize;
+        while offset < bytes.len() {
+            let record = decode_record_at(bytes, offset, self.encoding)?;
+            if let Some(entry) = record.entry {
+                visit(entry)?;
+            }
+            offset = offset
+                .checked_add(record.length)
+                .ok_or(Error::ArithmeticOverflow)?;
+        }
+        Ok(())
+    }
+
     /// Keeps the first exact match but still checks each later record in physical order.
     /// # Errors
     /// Returns a checksum or record decoding failure anywhere in the block.
@@ -2293,6 +2350,11 @@ mod tests {
 
     #[test]
     fn bytewise_lookup_matches_owned_entries_across_a_free_slot() -> Result<()> {
+        let scheme = DirectoryHashScheme::from_metadata(
+            DirectoryHashSeed::from_words([1, 2, 3, 4]),
+            DirectoryHashVersion::HalfMd4,
+            DirectoryHashSignedness::Signed,
+        );
         let checksummed = DirectoryChecksum::metadata_csum(ChecksumSeed::from_u32(7), inode(2)?, 0);
         for checksum in [DirectoryChecksum::None, checksummed] {
             let mut block =
@@ -2323,6 +2385,12 @@ mod tests {
                 let name = Ext4Name::new(bytes)?;
                 let expected = entries.iter().find(|entry| entry.name() == &name);
                 assert_eq!(block.find_name(&name)?.as_ref(), expected);
+                assert_eq!(
+                    block
+                        .find_bytewise_htree_name(&name, scheme, || Ok(HtreeHashRange::root()))?
+                        .as_ref(),
+                    expected
+                );
                 assert_eq!(block.contains_name(&name)?, expected.is_some());
             }
         }

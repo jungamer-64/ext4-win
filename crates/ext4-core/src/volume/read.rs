@@ -739,9 +739,17 @@ impl EpochReadView<'_, '_> {
                 self.complete_htree_descent(inode, &mut tree, &mut path)?;
                 loop {
                     let leaf = self.read_directory_logical_block(inode, &mut tree, path.leaf()?)?;
-                    let entries = leaf.entries()?;
-                    path.hash_range()?.validate_leaf(&entries, hash, names)?;
-                    if let Some(entry) = query.find(entries, crypto, names)? {
+                    let selected = match (query.plain_bytewise_name(inode), hash) {
+                        (Some(name), DirectoryIndexHash::Computed(scheme)) => {
+                            leaf.find_bytewise_htree_name(name, scheme, || path.hash_range())?
+                        }
+                        _ => {
+                            let entries = leaf.entries()?;
+                            path.hash_range()?.validate_leaf(&entries, hash, names)?;
+                            query.find(entries, crypto, names)?
+                        }
+                    };
+                    if let Some(entry) = selected {
                         return Ok(Some(entry));
                     }
                     if !path.advance_route()? {
