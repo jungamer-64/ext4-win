@@ -1322,10 +1322,6 @@ impl MountOperation {
                         mount.image.clusters = Some(completion.clusters);
                         mount.image.journal =
                             completion.journal.map(PreparedCleanJournal::into_clean);
-                        self.filesystem = StorageTranscript::new(
-                            StorageTarget::Filesystem,
-                            self.filesystem.len(),
-                        );
                         self.state = MountState::RecoveringOrphans(mount);
                     }
                 },
@@ -1838,6 +1834,9 @@ impl MountOperation {
                 if let Err(error) = mount.image.orphans.prepare_advance(inode, progress) {
                     return MountStep::Yield(self.fail(error));
                 }
+                // The sequence owns every write image; the next batch must read fresh metadata.
+                self.filesystem =
+                    StorageTranscript::new(StorageTarget::Filesystem, self.filesystem.len());
                 self.state = MountState::OrphanWrites { mount, sequence };
             }
             Err(Error::OperationSuspended) => {
