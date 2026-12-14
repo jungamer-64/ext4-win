@@ -2,11 +2,13 @@
 
 use core::num::NonZeroU32;
 
+use ext4_shared::Shared;
+
 use super::*;
 
 /// Sorted, disjoint, nonempty cluster intervals with positive per-cluster counts.
 /// Adjacent equal-count intervals coalesce. Space depends on ownership boundaries,
-/// not on the number of occupied clusters. Epoch copies retain that bound.
+/// not on the number of occupied clusters. Published epochs share immutable runs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::volume) struct ClusterReferenceIndex {
     /// The sole mounted ownership representation; zero-count gaps are implicit.
@@ -30,13 +32,28 @@ impl ClusterReferenceIndex {
         Self { runs: Vec::new() }
     }
 
-    /// Copies an epoch's compressed ownership before durable publication.
+    /// Copies compressed ownership for test comparisons.
     /// # Errors
     /// Returns allocation failure without modifying the source epoch.
-    pub(in crate::volume) fn try_clone(&self) -> Result<Self> {
+    #[cfg(test)]
+    fn try_clone(&self) -> Result<Self> {
         Ok(Self {
             runs: memory::copied_slice(&self.runs)?,
         })
+    }
+
+    /// Retains an unchanged snapshot or constructs one replacement for changed ownership.
+    /// # Errors
+    /// Returns allocation, reference exhaustion, or cluster delta validation failures.
+    pub(in crate::volume) fn successor_snapshot(
+        current: &Shared<Self>,
+        deltas: &[ClusterReferenceDelta],
+    ) -> Result<Shared<Self>> {
+        if deltas.is_empty() {
+            current.try_acquire().map_err(memory::shared_failure)
+        } else {
+            Shared::try_new(current.get().with_deltas(deltas)?).map_err(memory::shared_failure)
+        }
     }
 
     /// Returns zero in unowned gaps, otherwise the containing interval's count.
@@ -187,6 +204,28 @@ impl ClusterReferenceIndex {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_epoch_reuses_snapshot_and_changed_epoch_keeps_old_counts() -> Result<()> {
+        let cluster = ClusterAddress::new(2);
+        let mut index = ClusterReferenceIndex::new();
+        index.append_owned_range(cluster, ClusterAddress::new(4), 1)?;
+        let current = Shared::try_new(index).map_err(memory::shared_failure)?;
+
+        let unchanged = ClusterReferenceIndex::successor_snapshot(&current, &[])?;
+        assert!(core::ptr::eq(current.get(), unchanged.get()));
+
+        let changed = ClusterReferenceIndex::successor_snapshot(
+            &current,
+            &[ClusterReferenceDelta { cluster, delta: 1 }],
+        )?;
+        let checkpoint = changed.try_acquire().map_err(memory::shared_failure)?;
+        assert!(!core::ptr::eq(current.get(), changed.get()));
+        assert!(core::ptr::eq(changed.get(), checkpoint.get()));
+        assert_eq!(current.get().count(cluster), 1);
+        assert_eq!(checkpoint.get().count(cluster), 2);
+        Ok(())
+    }
 
     #[test]
     fn ownership_boundaries_and_epoch_deltas_match_dense_counts() -> Result<()> {

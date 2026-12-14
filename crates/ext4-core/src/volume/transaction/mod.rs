@@ -1517,6 +1517,13 @@ impl MetadataMutation<'_, '_> {
             .volume
             .committed_clusters()?
             .with_deltas(&self.cluster_deltas)?;
+        Ok((clusters, self.committed_superblock()?))
+    }
+
+    /// Computes committed counters and metadata in the superblock.
+    /// # Errors
+    /// Returns an error when free-cluster or free-inode deltas cannot be applied.
+    fn committed_superblock(&self) -> Result<Superblock> {
         let mut superblock = self.volume.superblock;
         superblock.apply_free_cluster_delta(self.free_clusters_delta)?;
         superblock.apply_free_inode_delta(self.free_inodes_delta)?;
@@ -1526,7 +1533,7 @@ impl MetadataMutation<'_, '_> {
         if self.mark_filesystem_error {
             superblock.mark_filesystem_error();
         }
-        Ok((clusters, superblock))
+        Ok(superblock)
     }
 
     /// Returns the staged inode record when present, otherwise the device image.

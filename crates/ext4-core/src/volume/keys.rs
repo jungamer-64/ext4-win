@@ -138,7 +138,7 @@ impl ReservedKeyChange {
             current
                 .clusters
                 .as_ref()
-                .map(ClusterReferenceIndex::try_clone)
+                .map(|clusters| clusters.try_acquire().map_err(memory::shared_failure))
                 .transpose()?,
             Vec::new(),
         )?;

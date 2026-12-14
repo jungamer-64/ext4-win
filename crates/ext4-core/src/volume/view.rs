@@ -53,7 +53,7 @@ pub(super) struct EpochReadView<'storage, 'epoch> {
 
 impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
     /// Builds a view of an already committed epoch.
-    pub(super) const fn committed(
+    pub(super) fn committed(
         device: OperationDevice<'storage>,
         epoch: &'epoch CommittedEpoch,
     ) -> Self {
@@ -63,7 +63,7 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
             device,
             superblock: epoch.superblock,
             fscrypt_keys: &epoch.fscrypt_keys,
-            clusters: epoch.clusters.as_ref(),
+            clusters: epoch.clusters.as_ref().map(ext4_shared::Shared::get),
             publication: Some(epoch.publication_id()),
         }
     }

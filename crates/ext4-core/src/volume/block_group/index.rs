@@ -1077,7 +1077,10 @@ mod tests {
         let initial = crate::CommittedEpoch::initial(
             superblock,
             crate::FscryptKeySet::empty(),
-            Some(ClusterReferenceIndex::new()),
+            Some(
+                ext4_shared::Shared::try_new(ClusterReferenceIndex::new())
+                    .map_err(memory::shared_failure)?,
+            ),
             crate::MountAccess::ReadWrite,
             crate::volume::session::MountIdentity::new()?,
             None,
@@ -1145,7 +1148,10 @@ mod tests {
             initial.sequence().next()?,
             superblock,
             crate::FscryptKeySet::empty(),
-            Some(ClusterReferenceIndex::new()),
+            Some(
+                ext4_shared::Shared::try_new(ClusterReferenceIndex::new())
+                    .map_err(memory::shared_failure)?,
+            ),
             alloc::vec![changed],
         )?;
         let writes = [
@@ -1246,7 +1252,10 @@ mod tests {
             durable.sequence().next()?,
             superblock,
             crate::FscryptKeySet::empty(),
-            Some(ClusterReferenceIndex::new()),
+            Some(
+                ext4_shared::Shared::try_new(ClusterReferenceIndex::new())
+                    .map_err(memory::shared_failure)?,
+            ),
             Vec::new(),
         )?;
         cache.publish(&checkpoint);
@@ -2064,7 +2073,10 @@ mod tests {
             let epoch = CommittedEpoch::initial(
                 superblock,
                 FscryptKeySet::empty(),
-                Some(ClusterReferenceIndex::new()),
+                Some(
+                    ext4_shared::Shared::try_new(ClusterReferenceIndex::new())
+                        .map_err(memory::shared_failure)?,
+                ),
                 crate::MountAccess::ReadWrite,
                 crate::volume::session::MountIdentity::new()?,
                 None,

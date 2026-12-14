@@ -550,7 +550,7 @@ pub struct CommittedEpoch {
     /// Mount-scoped fscrypt key snapshot.
     pub(super) fscrypt_keys: FscryptKeySet,
     /// Allocation ownership when metadata updates are admitted; read-only observations need none.
-    pub(super) clusters: Option<ClusterReferenceIndex>,
+    pub(super) clusters: Option<ext4_shared::Shared<ClusterReferenceIndex>>,
     /// Durable journal payloads not yet copied to home blocks.
     pub(super) overlay: Vec<JournalBlock>,
     /// Immutable virtual recovery bytes; absent for writable mounts.
@@ -583,7 +583,7 @@ impl CommittedEpoch {
     pub(super) fn initial(
         superblock: Superblock,
         fscrypt_keys: FscryptKeySet,
-        clusters: Option<ClusterReferenceIndex>,
+        clusters: Option<ext4_shared::Shared<ClusterReferenceIndex>>,
         access: super::MountAccess,
         mount: MountIdentity,
         recovery: Option<ext4_shared::Shared<super::recovery::RecoveryOverlay>>,
@@ -609,7 +609,7 @@ impl CommittedEpoch {
         sequence: EpochSequence,
         superblock: Superblock,
         fscrypt_keys: FscryptKeySet,
-        clusters: Option<ClusterReferenceIndex>,
+        clusters: Option<ext4_shared::Shared<ClusterReferenceIndex>>,
         overlay: Vec<JournalBlock>,
     ) -> Result<Self> {
         Ok(Self {

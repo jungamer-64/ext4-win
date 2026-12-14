@@ -235,7 +235,11 @@ impl MetadataMutation<'_, '_> {
         }
         self.stage_quota_usage(now)?;
         let mut journal_blocks = self.metadata_images(Some(now))?.into_blocks();
-        let _validated_next_state = self.committed_cluster_state()?;
+        let current_clusters = self.volume.committed_clusters()?;
+        if !self.cluster_deltas.is_empty() {
+            let _validated_index = current_clusters.with_deltas(&self.cluster_deltas)?;
+        }
+        self.committed_superblock()?;
         let mut observed = ObservedResourceVersionSet::new(ticket, &coordinator.mount());
         let key_version = self
             .volume
@@ -363,12 +367,17 @@ impl ReservedMutation {
             coordinator.prepare_version_publication(&self.resolved.observed)?;
         let journal = coordinator.journal_for_commit(current_epoch)?;
 
-        let durable_clusters = current_epoch
+        let current_clusters = current_epoch
             .clusters
             .as_ref()
-            .ok_or(Error::ReadOnlyFilesystem)?
-            .with_deltas(&self.resolved.cluster_deltas)?;
-        let checkpoint_clusters = durable_clusters.try_clone()?;
+            .ok_or(Error::ReadOnlyFilesystem)?;
+        let durable_clusters = ClusterReferenceIndex::successor_snapshot(
+            current_clusters,
+            &self.resolved.cluster_deltas,
+        )?;
+        let checkpoint_clusters = durable_clusters
+            .try_acquire()
+            .map_err(memory::shared_failure)?;
         let durable_keys = current_epoch.fscrypt_keys.try_clone()?;
         let checkpoint_keys = durable_keys.try_clone()?;
         let mut superblock = current_epoch.superblock;

@@ -648,6 +648,8 @@ struct UnpublishedMount {
     image: Box<IndexedMount>,
     /// Reserved before submitting the session marker; initialized only on success.
     destination: Box<MaybeUninit<CompletedMount>>,
+    /// Reserved before writable marker I/O; receives the final recovered ownership snapshot.
+    cluster_destination: Option<ext4_shared::SharedSlot<ClusterReferenceIndex>>,
 }
 
 /// Resources that can enter a live session once required recovery completes.
@@ -669,7 +671,7 @@ enum MountPublication {
         /// Journal usable for ordinary commits after session marker and orphan checkpointing.
         journal: Journal<CleanJournal>,
         /// Allocation ownership corresponding to the final recovered metadata.
-        clusters: ClusterReferenceIndex,
+        clusters: ext4_shared::Shared<ClusterReferenceIndex>,
     },
 }
 
@@ -1370,10 +1372,15 @@ impl MountOperation {
                 recovery,
             },
             super::MountAccess::ReadWrite => {
-                let (Some(journal), Some(clusters)) = (journal, clusters) else {
+                let (Some(journal), Some(clusters), Some(destination)) =
+                    (journal, clusters, recovered.cluster_destination)
+                else {
                     return self.fail(Error::JournalCorrupt);
                 };
-                MountPublication::ReadWrite { journal, clusters }
+                MountPublication::ReadWrite {
+                    journal,
+                    clusters: destination.initialize(clusters),
+                }
             }
         };
         let access = self.access.media_access();
@@ -1756,6 +1763,14 @@ impl MountOperation {
                     Ok(destination) => destination,
                     Err(_) => return MountStep::Yield(self.fail(Error::OutOfMemory)),
                 };
+                let cluster_destination = if sequence.is_some() {
+                    match ext4_shared::SharedSlot::try_new().map_err(memory::shared_failure) {
+                        Ok(destination) => Some(destination),
+                        Err(error) => return MountStep::Yield(self.fail(error)),
+                    }
+                } else {
+                    None
+                };
                 indexed.superblock = marked;
                 if sequence.is_some() {
                     // The submitted sequence owns the next usable journal cursor.
@@ -1764,6 +1779,7 @@ impl MountOperation {
                 let recovered = UnpublishedMount {
                     image: indexed,
                     destination,
+                    cluster_destination,
                 };
                 self.state = match sequence {
                     Some(sequence) => MountState::SessionWrites {

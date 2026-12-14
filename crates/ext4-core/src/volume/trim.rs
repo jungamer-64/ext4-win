@@ -632,6 +632,7 @@ fn select(
                 .clusters
                 .as_ref()
                 .ok_or(Error::ReadOnlyFilesystem)?
+                .get()
                 .count(address)
                 != 0
             {
