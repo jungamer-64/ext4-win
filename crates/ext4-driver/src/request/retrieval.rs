@@ -598,6 +598,40 @@ impl BitmapLayout {
     }
 }
 
+/// Driver-owned output staging for one bitmap request, retained across lower completions.
+pub(crate) struct VolumeBitmapScratch {
+    /// Only this operation owns the bytes; the requestor mapping is not scratch.
+    bytes: DriverVec<u8>,
+}
+
+impl core::fmt::Debug for VolumeBitmapScratch {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("VolumeBitmapScratch")
+            .field("len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl VolumeBitmapScratch {
+    /// Starts without a bitmap allocation.
+    pub(crate) const fn new() -> Self {
+        Self {
+            bytes: DriverVec::new(),
+        }
+    }
+
+    /// Clears exactly the initialized prefix for the next replay of the bitmap read.
+    /// # Errors
+    /// Returns allocation failure when the bounded output needs to grow.
+    fn prepare_pass(&mut self, layout: &BitmapLayout) -> DriverResult<&mut [u8]> {
+        self.bytes.try_resize_copy(layout.length, 0)?;
+        let bytes = self.bytes.as_mut_slice();
+        bytes.fill(0);
+        Ok(bytes)
+    }
+}
+
 /// Publishes only a complete committed-epoch observation into the captured METHOD_NEITHER output.
 /// # Errors
 /// Returns invalid volume/range, capture, allocation, bitmap integrity or backing-storage failures.
@@ -605,27 +639,27 @@ pub(crate) fn volume_bitmap(
     request: PendingIrpLease<'_>,
     read: &mut EpochReadPass<'_, '_, '_>,
     geometry: VolumeGeometry,
+    scratch: &mut VolumeBitmapScratch,
 ) -> DriverResult<IrpCompletion> {
     let (start, target) = request.allocation_parts()?;
     let crate::irp::AllocationStart::VolumeCluster(start) = start else {
         return Err(DriverError::InvalidDeviceRequest);
     };
     let layout = BitmapLayout::new(start, geometry.cluster_count(), target.capacity())?;
-    let mut bytes = DriverVec::try_repeated_copy(0_u8, layout.length)?;
+    let bytes = scratch.prepare_pass(&layout)?;
     let covered = read.read_cluster_bitmap(
         layout.start,
         bytes
-            .as_mut_slice()
             .get_mut(16..)
             .ok_or(DriverError::InternalInvariantViolation)?,
     )?;
-    layout.write_header(bytes.as_mut_slice())?;
+    layout.write_header(bytes)?;
     let completion = if covered.as_u64() == layout.remaining {
         IrpCompletion::from_usize(layout.length)?
     } else {
         IrpCompletion::buffer_overflow(layout.length)?
     };
-    target.copy_from_owned(bytes.as_slice())?;
+    target.copy_from_owned(bytes)?;
     Ok(completion)
 }
 
@@ -644,6 +678,45 @@ pub(crate) fn volume_bitmap(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitmap_scratch_reuses_and_clears_the_exact_replayed_prefix() -> DriverResult<()> {
+        let start = ext4_core::ClusterAddress::new(13);
+        let total = ext4_core::ClusterCount::new(103)?;
+        let complete = BitmapLayout::new(start, total, 256)?;
+        let partial = BitmapLayout::new(start, total, 18)?;
+        let mut scratch = VolumeBitmapScratch::new();
+        assert!(scratch.bytes.is_empty());
+
+        let bytes = scratch.prepare_pass(&complete)?;
+        assert_eq!(bytes.len(), 28);
+        assert!(bytes.iter().all(|&byte| byte == 0));
+        let address = bytes.as_ptr();
+        bytes.fill(0xA5);
+
+        let bytes = scratch.prepare_pass(&complete)?;
+        assert_eq!(bytes.as_ptr(), address);
+        assert!(bytes.iter().all(|&byte| byte == 0));
+        bytes.fill(0xA5);
+
+        let bytes = scratch.prepare_pass(&partial)?;
+        assert_eq!(bytes.as_ptr(), address);
+        assert_eq!(bytes, &[0; 18]);
+        let payload = bytes
+            .get_mut(16..)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        crate::memory::copy_exact(payload, &[0x12, 0x34])?;
+        partial.write_header(bytes)?;
+        assert_eq!(
+            bytes,
+            &[8, 0, 0, 0, 0, 0, 0, 0, 95, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34]
+        );
+
+        let bytes = scratch.prepare_pass(&complete)?;
+        assert_eq!(bytes.as_ptr(), address);
+        assert_eq!(bytes, &[0; 28]);
+        Ok(())
+    }
 
     #[test]
     fn bitmap_header_and_retrieval_coordinates_share_the_allocation_origin() -> DriverResult<()> {
