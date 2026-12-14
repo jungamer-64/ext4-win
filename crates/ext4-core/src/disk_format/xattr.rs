@@ -257,6 +257,28 @@ impl XattrSet {
             .map(|entry| &entry.value)
     }
 
+    /// Looks up a value by namespace and exact local name without allocating an owned key.
+    ///
+    /// Only existing names in this set can match; this does not construct a validated name.
+    #[must_use]
+    pub fn get_by_components(
+        &self,
+        namespace: XattrNamespace,
+        local: &[u8],
+    ) -> Option<&XattrValue> {
+        self.entries
+            .binary_search_by(|entry| {
+                entry
+                    .name
+                    .namespace()
+                    .cmp(&namespace)
+                    .then_with(|| entry.name.local().cmp(local))
+            })
+            .ok()
+            .and_then(|index| self.entries.get(index))
+            .map(|entry| &entry.value)
+    }
+
     /// Inserts or replaces one value.
     /// # Errors
     ///
@@ -1627,6 +1649,50 @@ mod tests {
     };
     use crate::disk::endian::{put_le_u16, put_le_u32};
     use crate::memory;
+
+    #[test]
+    fn borrowed_xattr_lookup_matches_owned_namespace_and_exact_name() -> crate::Result<()> {
+        assert_eq!(
+            XattrSet::empty().get_by_components(XattrNamespace::User, b"tag"),
+            None
+        );
+        let set = XattrSet::from_entries(vec![
+            (
+                XattrName::new(XattrNamespace::Trusted, b"tag")?,
+                XattrValue::new(b"trusted")?,
+            ),
+            (
+                XattrName::new(XattrNamespace::User, b"tag")?,
+                XattrValue::new(b"user")?,
+            ),
+            (
+                XattrName::new(XattrNamespace::Security, b"alpha")?,
+                XattrValue::new(b"security")?,
+            ),
+            (
+                XattrName::new(XattrNamespace::User, b"Tag")?,
+                XattrValue::new(b"uppercase")?,
+            ),
+        ])?;
+        for (name, value) in set.entries() {
+            assert_eq!(
+                set.get_by_components(name.namespace(), name.local()),
+                Some(value)
+            );
+            assert_eq!(
+                set.get_by_components(name.namespace(), name.local()),
+                set.get(name)
+            );
+        }
+        assert_eq!(
+            set.get_by_components(XattrNamespace::User, b"tag")
+                .map(XattrValue::bytes),
+            Some(b"user".as_slice())
+        );
+        assert_eq!(set.get_by_components(XattrNamespace::User, b"TAG"), None);
+        assert_eq!(set.get_by_components(XattrNamespace::System, b"tag"), None);
+        Ok(())
+    }
 
     #[test]
     fn owned_xattr_value_retains_its_buffer_at_the_value_limit() -> crate::Result<()> {

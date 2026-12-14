@@ -95,21 +95,11 @@ impl WindowsNodeMetadata {
         inode: ext4_core::NodeMetadataSnapshot,
         xattrs: &XattrSet,
     ) -> DriverResult<Self> {
-        let attributes = xattrs
-            .get(&WindowsOverlay::attributes_xattr_name()?)
-            .map(WindowsOverlay::parse)
-            .transpose()?
-            .map(WindowsOverlay::attributes)
-            .unwrap_or(WindowsAttributes::NONE);
+        let attributes = WindowsOverlay::read_attributes(xattrs)?;
         let reparse = match inode.node() {
             NodeId::Symlink(_) => WindowsReparsePoint::SymbolicLink,
             NodeId::File(_) | NodeId::Directory(_) => {
-                if xattrs
-                    .get(&WindowsSymlinkReparsePoint::xattr_name()?)
-                    .map(WindowsSymlinkReparsePoint::parse)
-                    .transpose()?
-                    .is_some()
-                {
+                if WindowsSymlinkReparsePoint::lookup_in(xattrs)?.is_some() {
                     WindowsReparsePoint::SymbolicLink
                 } else {
                     WindowsReparsePoint::None
@@ -282,6 +272,9 @@ pub(crate) struct WindowsOverlay {
 }
 
 impl WindowsOverlay {
+    /// Local name for the private Windows attribute overlay.
+    const LOCAL_XATTR_NAME: &[u8] = b"ext4win.attributes";
+
     /// Version byte for the ext4win attribute overlay.
     const ATTRIBUTES_VERSION: u32 = 1;
 
@@ -307,7 +300,22 @@ impl WindowsOverlay {
     /// # Errors
     /// Returns an error only if the fixed domain name is invalid.
     pub(crate) fn attributes_xattr_name() -> DriverResult<XattrName> {
-        Ok(XattrName::new(XattrNamespace::User, b"ext4win.attributes")?)
+        Ok(XattrName::new(
+            XattrNamespace::User,
+            Self::LOCAL_XATTR_NAME,
+        )?)
+    }
+
+    /// Reads the private Windows attributes, defaulting to no overlay if absent.
+    /// # Errors
+    /// Returns an error when the present attribute overlay is invalid.
+    fn read_attributes(xattrs: &XattrSet) -> DriverResult<WindowsAttributes> {
+        Ok(xattrs
+            .get_by_components(XattrNamespace::User, Self::LOCAL_XATTR_NAME)
+            .map(Self::parse)
+            .transpose()?
+            .map(Self::attributes)
+            .unwrap_or(WindowsAttributes::NONE))
     }
 
     /// Returns Windows-specific attributes.
@@ -372,6 +380,9 @@ pub(crate) struct WindowsSymlinkReparsePoint {
 }
 
 impl WindowsSymlinkReparsePoint {
+    /// Local name for the private symbolic-link reparse record.
+    const LOCAL_XATTR_NAME: &[u8] = b"ext4win.reparse.symlink";
+
     /// Version field for the ext4win symbolic-link reparse xattr.
     const VERSION: u32 = 1;
     /// Flag stored in the xattr when the target is relative.
@@ -437,8 +448,18 @@ impl WindowsSymlinkReparsePoint {
     pub(crate) fn xattr_name() -> DriverResult<XattrName> {
         Ok(XattrName::new(
             XattrNamespace::User,
-            b"ext4win.reparse.symlink",
+            Self::LOCAL_XATTR_NAME,
         )?)
+    }
+
+    /// Reads the private symbolic-link record from an already captured xattr set.
+    /// # Errors
+    /// Returns an error when the present reparse record is invalid or cannot be allocated.
+    fn lookup_in(xattrs: &XattrSet) -> DriverResult<Option<Self>> {
+        xattrs
+            .get_by_components(XattrNamespace::User, Self::LOCAL_XATTR_NAME)
+            .map(Self::parse)
+            .transpose()
     }
 
     /// Serializes this reparse point to its private xattr value.
@@ -679,7 +700,14 @@ impl WindowsCaseSensitiveDirectory {
 /// # Errors
 /// A persisted word must be nonzero and exactly four bytes.
 fn private_word(xattrs: &XattrSet, key: &XattrName) -> DriverResult<u32> {
-    let Some(value) = xattrs.get(key) else {
+    decode_private_word(xattrs.get(key))
+}
+
+/// Decodes the optional private DWORD shared by owned and borrowed name lookups.
+/// # Errors
+/// A persisted word must be nonzero and exactly four bytes.
+fn decode_private_word(value: Option<&XattrValue>) -> DriverResult<u32> {
+    let Some(value) = value else {
         return Ok(0);
     };
     let bytes = value
@@ -767,18 +795,21 @@ impl KnownFolder {
     }
 }
 
+/// Local name for the private Windows sparse policy.
+const SPARSE_LOCAL_NAME: &[u8] = b"ext4win.sparse";
+
 /// File-local sparse policy cannot be changed through the ordinary attribute mask.
 /// # Errors
 /// Returns name construction failure for the private allocation policy key.
 fn sparse_key() -> DriverResult<XattrName> {
-    Ok(XattrName::new(XattrNamespace::User, b"ext4win.sparse")?)
+    Ok(XattrName::new(XattrNamespace::User, SPARSE_LOCAL_NAME)?)
 }
 
 /// Rejects unknown sparse encodings before they can authorize releasing file blocks.
 /// # Errors
 /// Only absence and the four-byte marker value one are valid.
 fn sparse_marker(xattrs: &XattrSet) -> DriverResult<bool> {
-    match private_word(xattrs, &sparse_key()?)? {
+    match decode_private_word(xattrs.get_by_components(XattrNamespace::User, SPARSE_LOCAL_NAME))? {
         0 => Ok(false),
         1 => Ok(true),
         _ => Err(DriverError::InvalidWindowsMetadata),
@@ -897,6 +928,49 @@ mod tests {
                 requested
             );
         }
+    }
+
+    #[test]
+    fn fixed_metadata_lookups_preserve_absent_and_present_values() {
+        use ext4_core::{XattrName, XattrNamespace, XattrSet};
+
+        let result = (|| -> super::DriverResult<()> {
+            let empty = XattrSet::empty();
+            assert_eq!(
+                WindowsOverlay::read_attributes(&empty)?,
+                WindowsAttributes::NONE
+            );
+            assert_eq!(WindowsSymlinkReparsePoint::lookup_in(&empty)?, None);
+            assert!(!super::sparse_marker(&empty)?);
+
+            let attributes = WindowsAttributes::new(WindowsAttributes::HIDDEN)?;
+            let other_attributes = WindowsAttributes::new(WindowsAttributes::ARCHIVE)?;
+            let reparse =
+                WindowsSymlinkReparsePoint::new(SymlinkTarget::new(b"relative\\target")?, true);
+            let xattrs = XattrSet::from_entries(vec![
+                (
+                    XattrName::new(XattrNamespace::Trusted, WindowsOverlay::LOCAL_XATTR_NAME)?,
+                    WindowsOverlay::new(other_attributes).to_xattr_value()?,
+                ),
+                (
+                    WindowsOverlay::attributes_xattr_name()?,
+                    WindowsOverlay::new(attributes).to_xattr_value()?,
+                ),
+                (
+                    WindowsSymlinkReparsePoint::xattr_name()?,
+                    reparse.to_xattr_value()?,
+                ),
+                (super::sparse_key()?, XattrValue::new(&1_u32.to_le_bytes())?),
+            ])?;
+            assert_eq!(WindowsOverlay::read_attributes(&xattrs)?, attributes);
+            assert_eq!(
+                WindowsSymlinkReparsePoint::lookup_in(&xattrs)?,
+                Some(reparse)
+            );
+            assert!(super::sparse_marker(&xattrs)?);
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
     }
 
     #[test]
