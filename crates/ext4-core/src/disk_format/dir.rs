@@ -1594,6 +1594,16 @@ impl DirectoryBlock {
     /// Returns an error when a scanned dirent is malformed or the removed entry's inode/name cannot
     /// be converted back into domain types.
     pub(crate) fn remove(&mut self, name: &Ext4Name) -> Result<Option<DirectoryEntry>> {
+        Ok(self.remove_with_offset(name)?.map(|(_, entry)| entry))
+    }
+
+    /// Also returns the exact inode field cleared by removal so a rename can undo it.
+    /// # Errors
+    /// Returns checksum, record decoding, allocation or field update errors.
+    fn remove_with_offset(
+        &mut self,
+        name: &Ext4Name,
+    ) -> Result<Option<(DiskOffset, DirectoryEntry)>> {
         self.verify_leaf_checksum()?;
         let live_limit = self.live_limit()?;
         let mut offset = 0_usize;
@@ -1607,9 +1617,10 @@ impl DirectoryBlock {
             )?;
             if let Some(entry) = record.entry.filter(|entry| entry.name() == name.bytes()) {
                 let removed = entry.to_owned()?;
-                put_le_u32(&mut self.bytes, disk_offset(offset), 0)?;
+                let field = disk_offset(offset);
+                put_le_u32(&mut self.bytes, field, 0)?;
                 self.refresh_leaf_checksum()?;
-                return Ok(Some(removed));
+                return Ok(Some((field, removed)));
             }
             offset = offset
                 .checked_add(record.length)
@@ -1633,15 +1644,15 @@ impl DirectoryBlock {
             return Err(Error::NameAlreadyExists);
         }
 
-        let original = memory::copied_slice(&self.bytes)?;
-        let Some(entry) = self.remove(old_name)? else {
+        let Some((field, entry)) = self.remove_with_offset(old_name)? else {
             return Ok(None);
         };
-        let renamed = self.insert(replacement)?;
-        if renamed {
+        if self.insert(replacement)? {
             Ok(Some(entry))
         } else {
-            self.bytes = original;
+            // A no-fit insert writes nothing. Only the removed inode and leaf checksum changed.
+            put_le_u32(&mut self.bytes, field, entry.inode().as_u32())?;
+            self.refresh_leaf_checksum()?;
             Err(Error::NoSpace)
         }
     }
@@ -2225,6 +2236,42 @@ mod tests {
             DirectoryBlock::new(bytes, checksum, encoding).entries(),
             Err(Error::ChecksumMismatch)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn full_leaf_rename_restores_the_source_in_place_for_fallback() -> Result<()> {
+        let encoding = DirectoryEntryEncoding::Standard;
+        let kind = DirectoryEntryKind::File;
+        let source = DirectoryEntry::new(inode(12)?, &Ext4Name::new(b"old")?, kind)?;
+        let longer = DirectoryEntry::new(source.inode(), &Ext4Name::new(&[b'x'; 64])?, kind)?;
+        let checksummed = DirectoryChecksum::metadata_csum(ChecksumSeed::from_u32(7), inode(2)?, 0);
+        for checksum in [DirectoryChecksum::None, checksummed] {
+            let mut block = DirectoryBlock::empty(1024, checksum, encoding)?;
+            block.initialize_dot_entries(inode(2)?, inode(2)?)?;
+            assert!(block.insert(&source)?);
+            // Four 240-byte records leave at most 28 bytes of slack after the dots and source.
+            for byte in b'a'..=b'd' {
+                let name = Ext4Name::new(&[byte; 232])?;
+                assert!(block.insert(&DirectoryEntry::new(
+                    inode(u32::from(byte))?,
+                    &name,
+                    kind
+                )?)?);
+            }
+            let original = memory::copied_slice(block.bytes())?;
+            let storage = block.bytes().as_ptr();
+            assert_eq!(
+                block.rename(source.name(), &source),
+                Err(Error::NameAlreadyExists)
+            );
+            assert_eq!(block.rename(&Ext4Name::new(b"missing")?, &longer)?, None);
+            assert_eq!(block.rename(source.name(), &longer), Err(Error::NoSpace));
+            assert_eq!(block.bytes(), original);
+            assert_eq!(block.bytes().as_ptr(), storage);
+            assert_eq!(block.remove(source.name())?, Some(source.try_clone()?));
+            assert!(!block.contains_name(source.name())?);
+        }
         Ok(())
     }
 
