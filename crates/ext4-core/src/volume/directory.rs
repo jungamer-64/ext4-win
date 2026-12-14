@@ -295,18 +295,18 @@ pub(super) enum DirectoryLookup<'name> {
 }
 impl DirectoryLookup<'_> {
     /// Selects only ordinary, unencrypted names compared as opaque bytes.
-    /// Encrypted bytewise queries also use `Name`, but carry ciphertext instead.
+    /// Stored entries must also have no keyed hash to use the plain comparison.
     pub(super) fn plain_bytewise_name(
         &self,
         inode: &crate::disk_format::inode::Inode,
     ) -> Option<&Ext4Name> {
-        if let Self::Name(name) = self
-            && !inode.protection().is_encrypted()
-            && !inode.flags().has_casefold()
-        {
-            Some(name)
-        } else {
-            None
+        if inode.protection().is_encrypted() || inode.flags().has_casefold() {
+            return None;
+        }
+        match self {
+            Self::Name(name) => Some(name),
+            Self::Stored(entry) if entry.stored_hash().is_none() => Some(entry.name()),
+            _ => None,
         }
     }
 
