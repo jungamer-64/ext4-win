@@ -223,7 +223,7 @@ impl MetadataMutation<'_, '_> {
         Ok(())
     }
 
-    /// Stages initialized bytes, borrowing partial journaled writes until they reach the block image.
+    /// Stages initialized bytes, borrowing valid journaled writes until they reach the block image.
     /// # Errors
     /// Returns invalid ranges, allocation failure or an unavailable partial-block base image.
     pub(super) fn stage_borrowed_file_write(
@@ -232,21 +232,22 @@ impl MetadataMutation<'_, '_> {
         offset: ByteOffset,
         bytes: &[u8],
     ) -> Result<()> {
-        if persistence == FileDataPersistence::Journaled
-            && bytes.len()
-                < usize::try_from(self.volume.superblock.block_size().bytes())
-                    .map_err(|_| Error::ArithmeticOverflow)?
-        {
-            self.stage_file_write_payload(persistence, offset, Cow::Borrowed(bytes))
-        } else {
-            self.stage_file_write(
-                persistence,
-                RangeWrite {
-                    offset,
-                    bytes: memory::copied_slice(bytes)?,
-                },
-            )
+        if persistence == FileDataPersistence::Journaled {
+            let width = self.volume.superblock.block_size().bytes();
+            let block_bytes = usize::try_from(width).map_err(|_| Error::ArithmeticOverflow)?;
+            if bytes.len() < block_bytes
+                || (bytes.len() == block_bytes && offset.get().is_multiple_of(u64::from(width)))
+            {
+                return self.stage_file_write_payload(persistence, offset, Cow::Borrowed(bytes));
+            }
         }
+        self.stage_file_write(
+            persistence,
+            RangeWrite {
+                offset,
+                bytes: memory::copied_slice(bytes)?,
+            },
+        )
     }
 
     /// Stages one block-owned range at its inode's persistence boundary.

@@ -648,6 +648,16 @@ fn sparse_extension_zeroes_initialized_storage_after_interrupted_write() -> Resu
 
 #[test]
 fn journaled_file_data_publishes_before_home_checkpoint() -> Result<()> {
+    check_journaled_overwrite_visibility(false)
+}
+
+#[test]
+fn journaled_full_overwrites_keep_latest_block_through_checkpoint() -> Result<()> {
+    check_journaled_overwrite_visibility(true)
+}
+
+/// Exercises journal publication and checkpoint for partial or complete block overwrites.
+fn check_journaled_overwrite_visibility(full_block: bool) -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
     fixture
@@ -663,8 +673,18 @@ fn journaled_file_data_publishes_before_home_checkpoint() -> Result<()> {
     let (_read, request) = fixture.suspend_payload(file, &mut byte)?;
     let home = usize::try_from(request.offset().ok_or(Error::DeviceRange)?.get())
         .map_err(|_| Error::DeviceRange)?;
-    let home_tail = home.checked_add(4093).ok_or(Error::ArithmeticOverflow)?
-        ..home.checked_add(4096).ok_or(Error::ArithmeticOverflow)?;
+    let (read_offset, before, after_home, after_read): (u64, &[u8], &[u8], &[u8]) = if full_block {
+        (0, &[b'a'; 4096], &[b'K'; 4096], &[b'K'; 4096])
+    } else {
+        (4093, b"aaa", b"aJX", b"aJXYM")
+    };
+    let home_start = home
+        .checked_add(usize::try_from(read_offset).map_err(|_| Error::ArithmeticOverflow)?)
+        .ok_or(Error::ArithmeticOverflow)?;
+    let home_bytes = home_start
+        ..home_start
+            .checked_add(before.len())
+            .ok_or(Error::ArithmeticOverflow)?;
     let ticket = fixture.coordinator.admit_mutation()?;
     let (resolved, ()) = fixture.disk.resolve(
         &fixture.profile,
@@ -674,10 +694,15 @@ fn journaled_file_data_publishes_before_home_checkpoint() -> Result<()> {
         &mut PlainCrypto,
         |pass| {
             let target = pass.file(file)?;
-            // The first write uses both the committed block and a new allocation;
-            // the overlap then patches both staged block images in place.
-            pass.write_file_range(target, FileOffset::from_bytes(4094), b"JKLM")?;
-            pass.write_file_range(target, FileOffset::from_bytes(4095), b"XY")
+            if full_block {
+                pass.write_file_range(target, FileOffset::ZERO, &[b'J'; 4096])?;
+                pass.write_file_range(target, FileOffset::ZERO, &[b'K'; 4096])
+            } else {
+                // The first write uses both the committed block and a new allocation;
+                // the overlap then patches both staged block images in place.
+                pass.write_file_range(target, FileOffset::from_bytes(4094), b"JKLM")?;
+                pass.write_file_range(target, FileOffset::from_bytes(4095), b"XY")
+            }
         },
     )?;
     let ready = resolved
@@ -702,8 +727,8 @@ fn journaled_file_data_publishes_before_home_checkpoint() -> Result<()> {
     let (request, pending) = durability.submit();
     let durable = pending.complete(fixture.disk.complete(request)?)?;
     assert_eq!(
-        fixture.disk.filesystem.get(home_tail.clone()),
-        Some(b"aaa".as_slice())
+        fixture.disk.filesystem.get(home_bytes.clone()),
+        Some(before)
     );
     let (epoch, checkpoint) = durable
         .publish(
@@ -717,18 +742,18 @@ fn journaled_file_data_publishes_before_home_checkpoint() -> Result<()> {
         .into_parts();
     fixture.epoch = epoch;
     fixture.cache.publish(&fixture.epoch);
-    let read_tail = |fixture: &mut Fixture, bytes: &mut [u8; 5]| {
-        fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(4093), bytes))
+    let read_result = |fixture: &mut Fixture, bytes: &mut [u8]| {
+        fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(read_offset), bytes))
     };
-    let mut bytes = [0; 5];
+    let mut bytes = vec![0; after_read.len()];
     assert_eq!(
-        read_tail(&mut fixture, &mut bytes)?,
-        ReadBytes::from_usize(5)
+        read_result(&mut fixture, &mut bytes)?,
+        ReadBytes::from_usize(after_read.len())
     );
-    assert_eq!(bytes, *b"aJXYM");
+    assert_eq!(bytes, after_read);
     assert_eq!(
-        fixture.disk.filesystem.get(home_tail.clone()),
-        Some(b"aaa".as_slice())
+        fixture.disk.filesystem.get(home_bytes.clone()),
+        Some(before)
     );
     let home_writes = fixture.disk.sequence(
         checkpoint
@@ -748,17 +773,14 @@ fn journaled_file_data_publishes_before_home_checkpoint() -> Result<()> {
     fixture.epoch = clean
         .publish(&mut fixture.coordinator)
         .map_err(|(error, _publication)| error)?;
-    assert_eq!(
-        fixture.disk.filesystem.get(home_tail),
-        Some(b"aJX".as_slice())
-    );
+    assert_eq!(fixture.disk.filesystem.get(home_bytes), Some(after_home));
     fixture.remount()?;
     bytes.fill(0);
     assert_eq!(
-        read_tail(&mut fixture, &mut bytes)?,
-        ReadBytes::from_usize(5)
+        read_result(&mut fixture, &mut bytes)?,
+        ReadBytes::from_usize(after_read.len())
     );
-    assert_eq!(bytes, *b"aJXYM");
+    assert_eq!(bytes, after_read);
     Ok(())
 }
 
