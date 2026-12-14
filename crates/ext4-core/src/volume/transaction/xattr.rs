@@ -745,7 +745,10 @@ impl MetadataMutation<'_, '_> {
     /// Recounts all storage owned by the inode after replacing its xattrs.
     /// # Errors
     /// Propagates inode decoding, extent lookup, and allocation size failures.
-    fn refresh_xattr_allocation_size(&mut self, raw_inode: &mut LiveInodeRecord) -> Result<()> {
+    pub(super) fn refresh_xattr_allocation_size(
+        &mut self,
+        raw_inode: &mut LiveInodeRecord,
+    ) -> Result<()> {
         let inode = raw_inode.parse()?;
         match inode.storage() {
             InodeStorage::Extents(_) => {

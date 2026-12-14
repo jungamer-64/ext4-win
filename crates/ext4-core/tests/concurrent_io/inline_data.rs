@@ -3,6 +3,77 @@
 use super::*;
 
 #[test]
+fn fresh_inline_file_preserves_empty_attributes_and_inherited_project() -> Result<()> {
+    let mut fixture = inline_fixture()?;
+    fixture.disk.enable_ro_compatible_feature(0x2000)?;
+    fixture.remount()?;
+    let project = Ext4ProjectId::from_u32(97_621);
+    let name = Ext4Name::new(b"compact-project-child")?;
+    let (file, generation) = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let parent = pass.create_directory(
+            root,
+            &Ext4Name::new(b"compact-project")?,
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+        )?;
+        let parent_node = pass.node(NodeId::Directory(parent.id()))?;
+        pass.set_project_attributes(
+            parent_node,
+            ProjectAttributes {
+                id: project,
+                inherit: true,
+            },
+        )?;
+        let file = pass.create_file(
+            parent,
+            &name,
+            NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o640)?),
+        )?;
+        let node = NodeId::File(file.id());
+        let staged = pass.staged_node_metadata(node)?;
+        assert_eq!(staged.size().bytes(), 0);
+        assert_eq!(staged.allocation_size().bytes(), 0);
+        assert!(pass.staged_xattrs(node)?.is_empty());
+        Ok((file.id(), staged.generation()))
+    })?;
+    let node = NodeId::File(file);
+    fixture.remount()?;
+    fixture.read(|pass| {
+        let metadata = pass.load_node_metadata(node)?;
+        assert_eq!(metadata.size().bytes(), 0);
+        assert_eq!(metadata.allocation_size().bytes(), 0);
+        assert_eq!(metadata.generation(), generation);
+        assert!(pass.read_xattrs(node)?.is_empty());
+        assert_eq!(
+            pass.project_attributes(node)?,
+            Some(ProjectAttributes {
+                id: project,
+                inherit: false
+            })
+        );
+        Ok(())
+    })?;
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.write_file_range(file, FileOffset::ZERO, b"compact")
+    })?;
+    fixture.remount()?;
+    let mut actual = [0; 7];
+    fixture.read(|pass| {
+        assert_eq!(
+            pass.read_file(file, FileOffset::ZERO, &mut actual)?,
+            ReadBytes::from_usize(7)
+        );
+        let metadata = pass.load_node_metadata(node)?;
+        assert_eq!(metadata.allocation_size().bytes(), 0);
+        assert_eq!(metadata.generation(), generation);
+        Ok(())
+    })?;
+    assert_eq!(&actual, b"compact");
+    Ok(())
+}
+
+#[test]
 fn inline_growth_and_read_only_mount_preserve_storage_contracts() -> Result<()> {
     let mut fixture = inline_fixture()?;
     let file = fixture.a;

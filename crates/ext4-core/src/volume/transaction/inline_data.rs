@@ -14,6 +14,7 @@ impl MetadataMutation<'_, '_> {
             return Ok(());
         }
         let mut set = self.xattr_set_for_raw_inode(raw)?;
+        let initially_empty = set.is_empty();
         set.set_inline_data(XattrValue::new(&[])?);
         let body = match xattr_storage::serialize_inline_xattrs(
             &set,
@@ -23,9 +24,22 @@ impl MetadataMutation<'_, '_> {
             Err(Error::NoSpace) => return Ok(()),
             Err(error) => return Err(error),
         };
+        // Only a fresh empty body has no previous storage to validate or release.
+        let marker_only = initially_empty
+            && raw.xattr_block().is_ok_and(|block| block.is_none())
+            && raw
+                .inline_xattr_region()
+                .is_ok_and(|region| region.iter().all(|byte| *byte == 0));
         raw.initialize_inline_storage()?;
         memory::copy_exact(raw.writable_inline_xattr_region()?, &body)?;
-        self.store_xattr_set(raw, set, None)
+        if marker_only {
+            raw.set_xattr_block(None)?;
+            drop(set);
+            drop(body);
+            self.refresh_xattr_allocation_size(raw)
+        } else {
+            self.store_xattr_set(raw, set, None)
+        }
     }
     /// Edits the two inline directory regions without allowing a record to span them.
     /// None leaves the inode unchanged and requires conversion to ordinary directory blocks.
