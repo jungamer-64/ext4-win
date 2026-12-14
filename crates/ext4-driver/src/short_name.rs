@@ -645,6 +645,7 @@ pub(crate) fn store(
             Ok(())
         })?;
     }
+    drop(xattrs);
     let record_length = RECORD_PREFIX
         .checked_add(name.bytes().len())
         .and_then(|length| length.checked_add(prepared.alias.bytes().len()))
@@ -701,6 +702,7 @@ pub(crate) fn forget(
         }
         Ok(())
     })?;
+    drop(xattrs);
     if removed {
         let selected = mutation.node(node)?;
         if bytes.len() == VERSION.len() {
