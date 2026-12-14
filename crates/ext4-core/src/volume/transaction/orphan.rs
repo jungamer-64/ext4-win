@@ -122,6 +122,7 @@ pub(in crate::volume) fn prepare_orphan_batch(
             .insert(StagedInodeRecord::Recovering(inode))?;
         OrphanProgress::Remaining(allocation)
     };
+    drop(released);
     if let Some((owner, project)) = ownership {
         mutation.stage_orphan_quota_release(
             owner,
@@ -152,6 +153,7 @@ pub(in crate::volume) fn prepare_orphan_batch(
     if metadata.len() > orphan_metadata_budget(superblock) {
         return Err(Error::TransactionTooLarge);
     }
+    drop(mutation);
     let sequence = if let Some(journal) = journal {
         let prepared = journal.prepare_commit(block_size, metadata)?;
         StorageRequestSequence::checkpoint(prepared, &[], |journal| OrphanBatchCompletion {
