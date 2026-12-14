@@ -1,7 +1,54 @@
 //! Staged transaction images.
 
 use super::*;
-use alloc::borrow::Cow;
+/// One checked file-block update before it reaches an owned stage.
+enum FileWritePayload<'a> {
+    /// Bytes the caller has already allocated for staging.
+    Owned(Vec<u8>),
+    /// Caller storage lent until a journal image owns its next contents.
+    Borrowed(&'a [u8]),
+    /// Zero fill for a plaintext partial journaled block update.
+    Zeroes(usize),
+}
+
+impl FileWritePayload<'_> {
+    /// Number of bytes this update replaces in its physical block.
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(bytes) => bytes.len(),
+            Self::Borrowed(bytes) => bytes.len(),
+            Self::Zeroes(len) => *len,
+        }
+    }
+
+    /// Obtains an owned image when there is no resident destination for the update.
+    /// # Errors
+    /// Returns allocation failure when borrowing or zero filling must produce owned storage.
+    fn into_owned(self) -> Result<Vec<u8>> {
+        match self {
+            Self::Owned(bytes) => Ok(bytes),
+            Self::Borrowed(bytes) => memory::copied_slice(bytes),
+            Self::Zeroes(len) => memory::repeated_vec(0, len),
+        }
+    }
+
+    /// Applies the update to the destination slice already checked by the stager.
+    /// # Errors
+    /// Rejects a destination of a different length.
+    fn apply(&self, destination: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Owned(bytes) => memory::copy_exact(destination, bytes),
+            Self::Borrowed(bytes) => memory::copy_exact(destination, bytes),
+            Self::Zeroes(len) => {
+                if destination.len() != *len {
+                    return Err(Error::InvalidWriteRange);
+                }
+                destination.fill(0);
+                Ok(())
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Full block image staged for metadata rewrite.
@@ -238,7 +285,11 @@ impl MetadataMutation<'_, '_> {
             if bytes.len() < block_bytes
                 || (bytes.len() == block_bytes && offset.get().is_multiple_of(u64::from(width)))
             {
-                return self.stage_file_write_payload(persistence, offset, Cow::Borrowed(bytes));
+                return self.stage_file_write_payload(
+                    persistence,
+                    offset,
+                    FileWritePayload::Borrowed(bytes),
+                );
             }
         }
         self.stage_file_write(
@@ -250,6 +301,21 @@ impl MetadataMutation<'_, '_> {
         )
     }
 
+    /// Stages a partial plaintext zero fill into the journal block image.
+    /// # Errors
+    /// Returns invalid ranges, allocation failure, or an unavailable partial-block base image.
+    pub(super) fn stage_journaled_partial_zeroes(
+        &mut self,
+        offset: ByteOffset,
+        len: usize,
+    ) -> Result<()> {
+        self.stage_file_write_payload(
+            FileDataPersistence::Journaled,
+            offset,
+            FileWritePayload::Zeroes(len),
+        )
+    }
+
     /// Stages one block-owned range at its inode's persistence boundary.
     /// # Errors
     /// Returns invalid ranges, allocation failure or an unavailable partial-block base image.
@@ -258,7 +324,11 @@ impl MetadataMutation<'_, '_> {
         persistence: FileDataPersistence,
         write: RangeWrite,
     ) -> Result<()> {
-        self.stage_file_write_payload(persistence, write.offset, Cow::Owned(write.bytes))
+        self.stage_file_write_payload(
+            persistence,
+            write.offset,
+            FileWritePayload::Owned(write.bytes),
+        )
     }
 
     /// Validates one block range, then retains ordered bytes or patches its journal image.
@@ -268,7 +338,7 @@ impl MetadataMutation<'_, '_> {
         &mut self,
         persistence: FileDataPersistence,
         offset: ByteOffset,
-        payload: Cow<'_, [u8]>,
+        payload: FileWritePayload<'_>,
     ) -> Result<()> {
         let block_size = self.volume.superblock.block_size();
         let width = u64::from(block_size.bytes());
@@ -298,10 +368,7 @@ impl MetadataMutation<'_, '_> {
                 persistence,
                 write: RangeWrite {
                     offset,
-                    bytes: match payload {
-                        Cow::Owned(bytes) => bytes,
-                        Cow::Borrowed(bytes) => memory::copied_slice(bytes)?,
-                    },
+                    bytes: payload.into_owned()?,
                 },
             });
         }
@@ -310,26 +377,19 @@ impl MetadataMutation<'_, '_> {
             .iter_mut()
             .find(|item| item.block == block && item.persistence == FileDataPersistence::Journaled)
         {
-            return memory::copy_exact(
+            return payload.apply(
                 staged
                     .write
                     .bytes
                     .get_mut(start..end)
                     .ok_or(Error::InvalidWriteRange)?,
-                &payload,
             );
         }
         let bytes = if start == 0 && payload.len() == block_bytes {
-            match payload {
-                Cow::Owned(bytes) => bytes,
-                Cow::Borrowed(bytes) => memory::copied_slice(bytes)?,
-            }
+            payload.into_owned()?
         } else {
             let mut bytes = self.file_block_bytes(block)?;
-            memory::copy_exact(
-                bytes.get_mut(start..end).ok_or(Error::InvalidWriteRange)?,
-                &payload,
-            )?;
+            payload.apply(bytes.get_mut(start..end).ok_or(Error::InvalidWriteRange)?)?;
             bytes
         };
         self.file_writes.try_push(StagedFileWrite {

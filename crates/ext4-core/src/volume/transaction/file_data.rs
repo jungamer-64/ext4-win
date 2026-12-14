@@ -787,24 +787,27 @@ impl MutationResolvePass<'_, '_, '_> {
                 EncryptedBlockBase::ExistingPlaintext,
             );
         }
-        let zeroes = memory::repeated_vec(0_u8, len)?;
-        let write_offset = self
-            .mutation
-            .volume
-            .superblock
-            .block_size()
+        let block_size = self.mutation.volume.superblock.block_size();
+        let zeroes = if persistence == FileDataPersistence::Journaled
+            && len != 0
+            && len < usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?
+        {
+            None
+        } else {
+            Some(memory::repeated_vec(0_u8, len)?)
+        };
+        let write_offset = block_size
             .offset_of(physical)?
             .get()
             .checked_add(in_block)
             .ok_or(Error::ArithmeticOverflow)?;
-        self.mutation.stage_file_write(
-            persistence,
-            RangeWrite {
-                offset: ByteOffset::new(write_offset),
-                bytes: zeroes,
-            },
-        )?;
-        Ok(())
+        let offset = ByteOffset::new(write_offset);
+        match zeroes {
+            Some(bytes) => self
+                .mutation
+                .stage_file_write(persistence, RangeWrite { offset, bytes }),
+            None => self.mutation.stage_journaled_partial_zeroes(offset, len),
+        }
     }
 
     /// Applies a plaintext range to one encrypted file block and stages ciphertext.
@@ -1435,17 +1438,18 @@ impl MutationResolvePass<'_, '_, '_> {
             .get()
             .checked_add(in_block)
             .ok_or(Error::ArithmeticOverflow)?;
+        let offset = ByteOffset::new(offset);
+        let len = usize::try_from(zero_len).map_err(|_| Error::ArithmeticOverflow)?;
+        if persistence == FileDataPersistence::Journaled && in_block != 0 {
+            return self.mutation.stage_journaled_partial_zeroes(offset, len);
+        }
         self.mutation.stage_file_write(
             persistence,
             RangeWrite {
-                offset: ByteOffset::new(offset),
-                bytes: memory::repeated_vec(
-                    0_u8,
-                    usize::try_from(zero_len).map_err(|_| Error::ArithmeticOverflow)?,
-                )?,
+                offset,
+                bytes: memory::repeated_vec(0_u8, len)?,
             },
-        )?;
-        Ok(())
+        )
     }
 
     /// Stages encrypted zeroes for the plaintext suffix of a truncated block.

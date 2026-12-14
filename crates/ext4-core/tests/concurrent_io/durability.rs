@@ -648,16 +648,31 @@ fn sparse_extension_zeroes_initialized_storage_after_interrupted_write() -> Resu
 
 #[test]
 fn journaled_file_data_publishes_before_home_checkpoint() -> Result<()> {
-    check_journaled_overwrite_visibility(false)
+    check_journaled_overwrite_visibility(JournaledEdit::CrossBlock)
 }
 
 #[test]
 fn journaled_full_overwrites_keep_latest_block_through_checkpoint() -> Result<()> {
-    check_journaled_overwrite_visibility(true)
+    check_journaled_overwrite_visibility(JournaledEdit::FullBlock)
 }
 
-/// Exercises journal publication and checkpoint for partial or complete block overwrites.
-fn check_journaled_overwrite_visibility(full_block: bool) -> Result<()> {
+#[test]
+fn journaled_partial_zeroes_and_truncate_keep_other_staged_bytes() -> Result<()> {
+    check_journaled_overwrite_visibility(JournaledEdit::Zeroes)
+}
+
+/// Payload scenarios sharing the journal barrier and checkpoint assertions.
+enum JournaledEdit {
+    /// Overlap an initialized edge with a new allocation.
+    CrossBlock,
+    /// Replace an entire initialized block twice.
+    FullBlock,
+    /// Clear cold and already staged ranges, then truncate the remainder.
+    Zeroes,
+}
+
+/// Exercises journal publication and checkpoint for the selected file edits.
+fn check_journaled_overwrite_visibility(edit: JournaledEdit) -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
     fixture
@@ -673,10 +688,15 @@ fn check_journaled_overwrite_visibility(full_block: bool) -> Result<()> {
     let (_read, request) = fixture.suspend_payload(file, &mut byte)?;
     let home = usize::try_from(request.offset().ok_or(Error::DeviceRange)?.get())
         .map_err(|_| Error::DeviceRange)?;
-    let (read_offset, before, after_home, after_read): (u64, &[u8], &[u8], &[u8]) = if full_block {
-        (0, &[b'a'; 4096], &[b'K'; 4096], &[b'K'; 4096])
-    } else {
-        (4093, b"aaa", b"aJX", b"aJXYM")
+    let zero_prefix = b"a\0\0aLEFT\0\0\0RIGHT";
+    let mut zero_home = [0_u8; 4096];
+    for (target, byte) in zero_home.iter_mut().zip(zero_prefix) {
+        *target = *byte;
+    }
+    let (read_offset, before, after_home, after_read): (u64, &[u8], &[u8], &[u8]) = match edit {
+        JournaledEdit::FullBlock => (0, &[b'a'; 4096], &[b'K'; 4096], &[b'K'; 4096]),
+        JournaledEdit::CrossBlock => (4093, b"aaa", b"aJX", b"aJXYM"),
+        JournaledEdit::Zeroes => (0, &[b'a'; 4096], &zero_home, zero_prefix),
     };
     let home_start = home
         .checked_add(usize::try_from(read_offset).map_err(|_| Error::ArithmeticOverflow)?)
@@ -694,14 +714,33 @@ fn check_journaled_overwrite_visibility(full_block: bool) -> Result<()> {
         &mut PlainCrypto,
         |pass| {
             let target = pass.file(file)?;
-            if full_block {
-                pass.write_file_range(target, FileOffset::ZERO, &[b'J'; 4096])?;
-                pass.write_file_range(target, FileOffset::ZERO, &[b'K'; 4096])
-            } else {
-                // The first write uses both the committed block and a new allocation;
-                // the overlap then patches both staged block images in place.
-                pass.write_file_range(target, FileOffset::from_bytes(4094), b"JKLM")?;
-                pass.write_file_range(target, FileOffset::from_bytes(4095), b"XY")
+            match edit {
+                JournaledEdit::FullBlock => {
+                    pass.write_file_range(target, FileOffset::ZERO, &[b'J'; 4096])?;
+                    pass.write_file_range(target, FileOffset::ZERO, &[b'K'; 4096])
+                }
+                JournaledEdit::CrossBlock => {
+                    // The first write uses both the committed block and a new allocation;
+                    // the overlap then patches both staged block images in place.
+                    pass.write_file_range(target, FileOffset::from_bytes(4094), b"JKLM")?;
+                    pass.write_file_range(target, FileOffset::from_bytes(4095), b"XY")
+                }
+                JournaledEdit::Zeroes => {
+                    pass.zero_file_range(
+                        target,
+                        FileOffset::from_bytes(1),
+                        FileOffset::from_bytes(3),
+                        ZeroRangeAllocation::Retain,
+                    )?;
+                    pass.write_file_range(target, FileOffset::from_bytes(4), b"LEFTmidRIGHT")?;
+                    pass.zero_file_range(
+                        target,
+                        FileOffset::from_bytes(8),
+                        FileOffset::from_bytes(11),
+                        ZeroRangeAllocation::Retain,
+                    )?;
+                    pass.truncate_file(target, FileSize::from_bytes(16))
+                }
             }
         },
     )?;
