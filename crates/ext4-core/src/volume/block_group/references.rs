@@ -113,7 +113,7 @@ impl ClusterReferenceIndex {
 
     /// Builds a complete successor without mutating the published source. Deltas
     /// are one accumulated value per cluster; duplicate keys are a contract error.
-    /// Sorting the small delta set permits a single pass over the ownership runs.
+    /// Strictly increasing cluster keys can be walked directly without sorting a copy.
     /// # Errors
     /// Rejects negative/overflowing counts, duplicate keys, address overflow and
     /// allocation failure. Every failure leaves the source epoch unchanged.
@@ -152,8 +152,14 @@ impl ClusterReferenceIndex {
         deltas: &[ClusterReferenceDelta],
         mut emit: impl FnMut(ClusterAddress, ClusterAddress, NonZeroU32) -> Result<()>,
     ) -> Result<()> {
-        let mut deltas = memory::copied_slice(deltas)?;
-        memory::heap_sort_by(&mut deltas, |left, right| left.cluster.cmp(&right.cluster))?;
+        let mut scratch;
+        let deltas = if deltas.is_sorted_by(|left, right| left.cluster < right.cluster) {
+            deltas
+        } else {
+            scratch = memory::copied_slice(deltas)?;
+            memory::heap_sort_by(&mut scratch, |left, right| left.cluster.cmp(&right.cluster))?;
+            scratch.as_slice()
+        };
         let mut remaining = self.runs.iter().copied();
         let mut current = remaining.next();
         let mut previous = None;
@@ -278,6 +284,33 @@ mod tests {
         assert!(core::ptr::eq(changed.get(), checkpoint.get()));
         assert_eq!(current.get().count(cluster), 1);
         assert_eq!(checkpoint.get().count(cluster), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_cluster_deltas_match_reordered_and_single_updates() -> Result<()> {
+        let mut index = ClusterReferenceIndex::new();
+        index.append_owned_range(ClusterAddress::new(2), ClusterAddress::new(5), 1)?;
+        let [remove, share, add] =
+            [(2, -1), (3, 1), (5, 1)].map(|(cluster, delta)| ClusterReferenceDelta {
+                cluster: ClusterAddress::new(cluster),
+                delta,
+            });
+        let ordered = [remove, share, add];
+        let reordered = [remove, add, share];
+        index.validate_deltas(&ordered)?;
+        index.validate_deltas(&reordered)?;
+        let successor = index.with_deltas(&ordered)?;
+        assert_eq!(successor, index.with_deltas(&reordered)?);
+        let mut single = index.try_clone()?;
+        for delta in ordered {
+            single.validate_deltas(&[delta])?;
+            single = single.with_deltas(&[delta])?;
+        }
+        assert_eq!(successor, single);
+        assert_eq!(successor.count(remove.cluster), 0);
+        assert_eq!(successor.count(share.cluster), 2);
+        assert_eq!(successor.count(add.cluster), 1);
         Ok(())
     }
 
