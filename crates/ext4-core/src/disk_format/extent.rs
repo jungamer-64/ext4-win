@@ -191,7 +191,7 @@ pub enum ExtentInitialization {
 
 impl ExtentInitialization {
     /// Largest block count encodable for this initialization state.
-    const fn maximum_length(self) -> u32 {
+    pub(crate) const fn maximum_length(self) -> u32 {
         match self {
             Self::Initialized => EXTENT_LEN_INITIALIZED_MAX_U32,
             Self::Uninitialized => EXTENT_LEN_UNINITIALIZED_MAX_U32,

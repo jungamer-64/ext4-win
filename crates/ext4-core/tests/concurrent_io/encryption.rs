@@ -484,6 +484,17 @@ fn encrypted_creation_uses_staged_contexts_for_names_links_and_contents() -> Res
         ReadBytes::from_usize(11)
     );
     assert_eq!(&bytes, b"\0\0\0\0\0secret");
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.zero_file_range(
+            file,
+            FileOffset::from_bytes(6),
+            FileOffset::from_bytes(10),
+            ext4_core::ZeroRangeAllocation::Release,
+        )
+    })?;
+    fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut bytes))?;
+    assert_eq!(&bytes, b"\0\0\0\0\0s\0\0\0\0t");
     Ok(())
 }
 

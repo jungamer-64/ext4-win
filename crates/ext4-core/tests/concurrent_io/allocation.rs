@@ -802,3 +802,70 @@ fn zero_range_preserves_edges_and_only_releases_whole_sparse_blocks() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn zero_range_keeps_inline_bytes_and_rejects_reversed_bounds() -> Result<()> {
+    use ext4_core::ZeroRangeAllocation;
+    let mut fixture = inline_fixture()?;
+    let file = fixture.a;
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.write_file_range(file, FileOffset::ZERO, b"abcdef")
+    })?;
+    let interval = FileOffset::from_bytes;
+    assert_eq!(
+        fixture.mutate(|pass| {
+            let file = pass.file(file)?;
+            pass.zero_file_range(file, interval(4), interval(2), ZeroRangeAllocation::Release)
+        }),
+        Err(Error::InvalidWriteRange)
+    );
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.zero_file_range(file, interval(1), interval(5), ZeroRangeAllocation::Release)
+    })?;
+    fixture.remount()?;
+    let mut observed = [0xcc; 6];
+    fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut observed))?;
+    assert_eq!(&observed, b"a\0\0\0\0f");
+    assert_eq!(
+        fixture
+            .read(|pass| pass.load_node_metadata(NodeId::File(file)))?
+            .allocation_size()
+            .bytes(),
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn reinitializing_a_zeroed_block_never_exposes_retired_payload() -> Result<()> {
+    use ext4_core::ZeroRangeAllocation;
+    let mut fixture = Fixture::new()?;
+    let id = fixture.a;
+    let width = fixture.epoch.geometry().block_size().bytes();
+    let mut contents = vec![0x77; usize::try_from(width).map_err(|_| Error::ArithmeticOverflow)?];
+    fixture.mutate(|pass| {
+        let file = pass.file(id)?;
+        pass.write_file_range(file, FileOffset::ZERO, &contents)
+    })?;
+    fixture.mutate(|pass| {
+        let file = pass.file(id)?;
+        pass.zero_file_range(
+            file,
+            FileOffset::ZERO,
+            FileOffset::from_bytes(u64::from(width)),
+            ZeroRangeAllocation::Retain,
+        )
+    })?;
+    fixture.mutate(|pass| {
+        let file = pass.file(id)?;
+        pass.write_file_range(file, FileOffset::from_bytes(5), b"Z")
+    })?;
+    fixture.remount()?;
+    fixture.read(|pass| pass.read_file(id, FileOffset::ZERO, &mut contents))?;
+    for (index, byte) in contents.iter().enumerate() {
+        assert_eq!(*byte, if index == 5 { b'Z' } else { 0 });
+    }
+    Ok(())
+}

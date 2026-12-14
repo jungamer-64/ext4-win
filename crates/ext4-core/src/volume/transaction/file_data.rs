@@ -495,19 +495,17 @@ impl MutationResolvePass<'_, '_, '_> {
                     }
                 } else {
                     let mut tree = pass.mutation.mutable_extent_tree(&inode)?;
-                    if allocation == ZeroRangeAllocation::Release {
-                        let width = u64::from(pass.mutation.volume.superblock.block_size().bytes());
-                        let first = round_up_div(start.bytes(), width)?;
-                        let stop = end
-                            .bytes()
-                            .checked_div(width)
-                            .ok_or(Error::InvalidSuperblock)?;
-                        if first < stop {
-                            pass.release_covered_blocks(&mut tree, first, stop)?;
-                        }
+                    let width = u64::from(pass.mutation.volume.superblock.block_size().bytes());
+                    let first = round_up_div(start.bytes(), width)?;
+                    let stop = end
+                        .bytes()
+                        .checked_div(width)
+                        .ok_or(Error::InvalidSuperblock)?;
+                    if first < stop {
+                        pass.zero_covered_blocks(&mut tree, first, stop, allocation)?;
                     }
                     pass.stage_initialized_zeroes(&inode, &tree, start, end)?;
-                    if allocation == ZeroRangeAllocation::Release {
+                    if first < stop {
                         pass.mutation.stage_extent_tree(&mut raw_inode, tree)?;
                     }
                 }
@@ -521,14 +519,17 @@ impl MutationResolvePass<'_, '_, '_> {
         })
     }
 
-    /// Splits at both logical boundaries before dropping individual cluster references.
+    /// A whole retained block reads as zero through its unwritten mapping. This bounds
+    /// staged payload to the two partial edges even for a multi-gigabyte aligned request.
+    /// An initialized extent can be one block longer than the largest unwritten extent.
     /// # Errors
     /// A malformed mapping, accounting failure or unavailable tree storage aborts the edit.
-    fn release_covered_blocks(
+    fn zero_covered_blocks(
         &mut self,
         tree: &mut MutableExtentTree,
         first: u64,
         stop: u64,
+        allocation: ZeroRangeAllocation,
     ) -> Result<()> {
         let mut kept = Vec::new();
         for extent in tree.extents().iter().copied() {
@@ -543,8 +544,28 @@ impl MutationResolvePass<'_, '_, '_> {
             if start < left {
                 kept.try_push(extent.subrange(start, left)?)?;
             }
-            self.mutation
-                .free_extent(extent.subrange(left, right)?, 0)?;
+            match allocation {
+                ZeroRangeAllocation::Release => self
+                    .mutation
+                    .free_extent(extent.subrange(left, right)?, 0)?,
+                ZeroRangeAllocation::Retain => {
+                    let mut cursor = left;
+                    while cursor < right {
+                        let limit = u64::from(ExtentInitialization::Uninitialized.maximum_length());
+                        let next = cursor
+                            .checked_add(limit)
+                            .ok_or(Error::ArithmeticOverflow)?
+                            .min(right);
+                        let run = extent.subrange(cursor, next)?;
+                        kept.try_push(Extent::uninitialized(
+                            run.logical_start(),
+                            run.len(),
+                            run.physical_start(),
+                        ))?;
+                        cursor = next;
+                    }
+                }
+            }
             if right < end {
                 kept.try_push(extent.subrange(right, end)?)?;
             }
