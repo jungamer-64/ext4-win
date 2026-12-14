@@ -178,6 +178,16 @@ impl XattrValue {
         })
     }
 
+    /// Adopts an already-owned value without reallocating or copying its bytes.
+    /// # Errors
+    /// Returns an error when the value is larger than the domain limit.
+    pub fn from_owned(bytes: Vec<u8>) -> Result<Self> {
+        if bytes.len() > Self::MAX_BYTES {
+            return Err(Error::InvalidXattr);
+        }
+        Ok(Self { bytes })
+    }
+
     /// Returns raw value bytes.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
@@ -1617,6 +1627,17 @@ mod tests {
     };
     use crate::disk::endian::{put_le_u16, put_le_u32};
     use crate::memory;
+
+    #[test]
+    fn owned_xattr_value_retains_its_buffer_at_the_value_limit() -> crate::Result<()> {
+        let bytes = memory::repeated_vec(0xA5_u8, XattrValue::MAX_BYTES)?;
+        let address = bytes.as_ptr();
+        let attr = XattrValue::from_owned(bytes)?;
+        assert_eq!(attr.bytes().as_ptr(), address);
+        assert_eq!(attr.bytes().len(), XattrValue::MAX_BYTES);
+        assert!(attr.bytes().iter().all(|byte| *byte == 0xA5));
+        Ok(())
+    }
 
     #[test]
     fn external_xattr_names_follow_namespace_length_and_byte_order() -> crate::Result<()> {

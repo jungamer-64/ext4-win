@@ -214,11 +214,11 @@ impl CreateEa {
         if self.entries.is_empty() {
             return Ok(());
         }
-        let encoded = encode_eas(self.entries.as_slice())?;
+        let encoded = encode_owned_ea_bytes(self.entries.as_slice())?;
         creation.set_xattr(
             mutation,
             ea_storage_name()?,
-            XattrValue::new(encoded.as_slice())?,
+            XattrValue::from_owned(encoded)?,
         )
     }
 }
@@ -633,13 +633,29 @@ fn ea_storage_name() -> DriverResult<XattrName> {
 /// # Errors
 /// Returns size, allocation or wire representation failures.
 fn encode_eas(entries: &[WindowsEaRecord]) -> DriverResult<DriverVec<u8>> {
+    let mut bytes = DriverVec::try_repeated_copy(0_u8, ea_storage_length(entries)?)?;
+    pack_full_ea_entries(entries, bytes.as_mut_slice())?;
+    Ok(bytes)
+}
+
+/// Encodes the same canonical bytes in one allocation accepted by core's owned xattr value.
+/// # Errors
+/// Returns size, allocation or wire representation failures.
+fn encode_owned_ea_bytes(entries: &[WindowsEaRecord]) -> DriverResult<alloc::vec::Vec<u8>> {
+    let mut bytes = crate::memory::try_repeated_vec(0_u8, ea_storage_length(entries)?)?;
+    pack_full_ea_entries(entries, bytes.as_mut_slice())?;
+    Ok(bytes)
+}
+
+/// Checks the Windows storage limit before either encoding path allocates.
+/// # Errors
+/// Returns a packing-length error or EA-too-large.
+fn ea_storage_length(entries: &[WindowsEaRecord]) -> DriverResult<usize> {
     let size = packed_full_ea_length(entries)?;
     if size > usize::from(u16::MAX) {
         return Err(DriverError::EaTooLarge);
     }
-    let mut bytes = DriverVec::try_repeated_copy(0_u8, size)?;
-    pack_full_ea_entries(entries, bytes.as_mut_slice())?;
-    Ok(bytes)
+    Ok(size)
 }
 
 /// Replaces or removes the single storage authority within the caller's ext4 transaction.
@@ -655,8 +671,8 @@ fn store_eas(
     if entries.is_empty() {
         transaction.remove_xattr(node, &name)?;
     } else {
-        let bytes = encode_eas(entries)?;
-        transaction.set_xattr(node, name, XattrValue::new(bytes.as_slice())?)?;
+        let bytes = encode_owned_ea_bytes(entries)?;
+        transaction.set_xattr(node, name, XattrValue::from_owned(bytes)?)?;
     }
     Ok(())
 }
@@ -1476,6 +1492,27 @@ mod contracts {
             assert_eq!(record.value.as_bytes(), b"two");
             assert!(record.required);
             assert!(update_eas(current, &[deletion])?.is_empty());
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn owned_ea_encoding_preserves_canonical_long_records() {
+        let result = (|| -> DriverResult<()> {
+            let records = [
+                WindowsEaRecord::from_wire(0x80, b"NOTE", &[0x5A; 1024])?,
+                WindowsEaRecord::from_wire(0, b"Author", b"Windows")?,
+            ];
+            let canonical = encode_eas(&records)?;
+            let bytes = encode_owned_ea_bytes(&records)?;
+            let address = bytes.as_ptr();
+            let value = XattrValue::from_owned(bytes)?;
+            assert_eq!(value.bytes().as_ptr(), address);
+            assert_eq!(value.bytes(), canonical.as_slice());
+            let mut xattrs = ext4_core::XattrSet::empty();
+            xattrs.insert(ea_storage_name()?, value)?;
+            assert_eq!(stored_eas(&xattrs)?.as_slice(), records.as_slice());
             Ok(())
         })();
         assert_eq!(result, Ok(()));
