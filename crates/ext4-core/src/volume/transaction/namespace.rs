@@ -1474,7 +1474,7 @@ impl MetadataMutation<'_, '_> {
             return Err(Error::UnsupportedInodeMutation);
         }
         let checksum = self.volume.directory_checksum(parent_inode);
-        let mut context = self.mutation_htree_context(
+        let context = self.mutation_htree_context(
             parent_inode,
             &tree,
             HtreePathTarget::Query(DirectoryLookup::Stored(&entry)),
@@ -1482,15 +1482,17 @@ impl MetadataMutation<'_, '_> {
         let leaf_logical = context.path.leaf()?;
         let (leaf_physical, mut leaf) =
             self.read_mutation_directory_block(parent_inode, &tree, leaf_logical)?;
-        context.path.hash_range()?.validate_leaf(
-            &leaf.entries()?,
-            context.hash,
-            self.volume.superblock.name_semantics(parent_inode)?,
-        )?;
+        let range = context.path.hash_range()?;
+        let mut entries = leaf.entries()?;
+        let names = self.volume.superblock.name_semantics(parent_inode)?;
+        range.validate_leaf(&entries, context.hash, names)?;
         if leaf.insert(&entry)? {
+            drop(entries);
             self.stage_directory_block(leaf_physical, leaf.into_bytes())?;
             return Ok(());
         }
+        // A no-fit insert leaves the validated entries unchanged, so the leaf image can go.
+        drop(leaf);
 
         if context.path.all_indexes_full()
             && context.path.depth()
@@ -1503,9 +1505,7 @@ impl MetadataMutation<'_, '_> {
             return Err(Error::DirectoryIndexFull);
         }
         let hash = context.hash;
-        let mut entries = leaf.entries()?;
         entries.try_push(entry)?;
-        let names = self.volume.superblock.name_semantics(parent_inode)?;
         let entries = ordered_directory_entries(entries, hash, names)?;
         let split_at = self.directory_leaf_split(&entries, checksum)?;
         let (left_entries, right_entries) = entries
@@ -1538,6 +1538,7 @@ impl MetadataMutation<'_, '_> {
             right_entries,
             DirectoryEntryEncoding::for_inode(parent_inode),
         )?;
+        drop(entries);
         let mut next_logical = round_up_div(
             parent_inode.size().bytes(),
             u64::from(self.volume.superblock.block_size().bytes()),
@@ -1550,7 +1551,7 @@ impl MetadataMutation<'_, '_> {
             parent_inode,
             &mut tree,
             &mut next_logical,
-            &mut context,
+            context,
             DxEntry::new(boundary, right_logical)?,
         )?;
         self.finish_directory_growth(raw_parent, tree, next_logical)
@@ -1614,7 +1615,7 @@ impl MetadataMutation<'_, '_> {
         inode: &Inode,
         tree: &mut MutableExtentTree,
         next_logical: &mut u64,
-        context: &mut HtreeMutationContext,
+        mut context: HtreeMutationContext,
         mut route: DxEntry,
     ) -> Result<()> {
         let checksum = self.volume.directory_checksum(inode);
@@ -1635,10 +1636,7 @@ impl MetadataMutation<'_, '_> {
                         level.index(),
                         checksum,
                     )?;
-                    self.stage_directory_block(
-                        level.location(),
-                        memory::copied_slice(&context.root_bytes)?,
-                    )?;
+                    self.stage_directory_block(level.location(), context.root_bytes)?;
                 } else {
                     let mut bytes = memory::repeated_vec(0_u8, block_bytes)?;
                     write_htree_node(&mut bytes, level.index(), checksum)?;
@@ -1679,10 +1677,7 @@ impl MetadataMutation<'_, '_> {
                 )?;
                 self.stage_directory_block(left_physical, left_bytes)?;
                 self.stage_directory_block(right_physical, right_bytes)?;
-                self.stage_directory_block(
-                    level.location(),
-                    memory::copied_slice(&context.root_bytes)?,
-                )?;
+                self.stage_directory_block(level.location(), context.root_bytes)?;
                 return Ok(());
             }
             let boundary = split.boundary();

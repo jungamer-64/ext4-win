@@ -271,6 +271,40 @@ fn linear_directory_resumes_each_entry_from_saved_cursor() -> Result<()> {
 }
 
 #[test]
+fn indexed_leaf_split_preserves_every_staged_binding_after_remount() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let root = DirectoryNodeId::ROOT;
+    let bindings = fixture.mutate(|pass| {
+        let directory = pass.directory(root)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        let mut bindings = Vec::new();
+        // 34 records of 248 bytes cannot fit in the two leaves created by linear conversion.
+        for byte in (b'a'..=b'z').chain(b'0'..=b'7') {
+            let name = Ext4Name::new(&[byte; 240])?;
+            let file = pass.create_file(directory, &name, metadata)?;
+            bindings.push((name, file.id()));
+        }
+        Ok(bindings)
+    })?;
+    fixture.remount()?;
+    let offset = fixture_inode_offset(&fixture.disk, NodeId::Directory(root))?;
+    let record = fixture
+        .disk
+        .filesystem
+        .get(offset..)
+        .ok_or(Error::InvalidInode)?;
+    assert_ne!(fixture_u32(record, 32)? & 0x1000, 0);
+    assert!(fixture_u32(record, 4)? >= 4 * 4096);
+    for (name, file) in bindings {
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(root, &name))?,
+            ChildLookup::Found(child) if *child.node() == NodeId::File(file)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn exact_namespace_lookup_preserves_distinct_spellings() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let lower = Ext4Name::new("é".as_bytes())?;
