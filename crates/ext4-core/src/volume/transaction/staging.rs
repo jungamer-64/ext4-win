@@ -79,7 +79,8 @@ pub(super) struct StagedFileWrite {
     pub(super) block: BlockAddress,
     /// Durability boundary selected by the current inode owner.
     pub(super) persistence: FileDataPersistence,
-    /// Immutable range identity; only journaled payload bytes may be patched in place.
+    /// Immutable range identity; journaled payloads and fresh ordered initializers may be
+    /// completed in place during resolution.
     pub(super) write: RangeWrite,
 }
 

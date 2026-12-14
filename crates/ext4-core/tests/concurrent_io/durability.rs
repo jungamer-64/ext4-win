@@ -2,6 +2,137 @@
 
 use super::*;
 
+#[test]
+fn fresh_ordered_hole_emits_one_padded_block_before_journal_persistence() -> Result<()> {
+    for following_overwrite in [false, true] {
+        let mut fixture = Fixture::new()?;
+        let file = fixture.a;
+        fixture.mutate(|pass| {
+            let selected = pass.file(file)?;
+            pass.extend_file(selected, FileSize::from_bytes(8192))
+        })?;
+        let ticket = fixture.coordinator.admit_mutation()?;
+        let (resolved, ()) = fixture.disk.resolve(
+            &fixture.profile,
+            &fixture.epoch,
+            &fixture.coordinator,
+            ticket,
+            &mut PlainCrypto,
+            |pass| {
+                let selected = pass.file(file)?;
+                pass.write_file_range(selected, FileOffset::from_bytes(4109), b"abc")?;
+                if following_overwrite {
+                    pass.write_file_range(selected, FileOffset::from_bytes(4110), b"Q")?;
+                }
+                Ok(())
+            },
+        )?;
+        let prepared = resolved
+            .reserve(
+                fixture.coordinator.grant_intent(ticket),
+                &fixture.coordinator,
+            )?
+            .prepare_commit(
+                fixture
+                    .coordinator
+                    .acquire_commit(ticket)?
+                    .ok_or(Error::ClusterReferenceConflict)?,
+                &mut fixture.coordinator,
+                &fixture.epoch,
+                &mut fixture.cache,
+            )?;
+        let StorageRequestSequenceStep::Submit { request, suspended } = prepared.start().advance()
+        else {
+            return Err(Error::DeviceIo);
+        };
+        let StorageRequest::Write {
+            target,
+            offset,
+            buffer,
+        } = &request
+        else {
+            return Err(Error::DeviceIo);
+        };
+        assert_eq!(*target, StorageTarget::Filesystem);
+        assert!(offset.get().is_multiple_of(4096));
+        let physical_base = offset.get();
+        let mut expected = vec![0_u8; 4096];
+        for (byte, value) in expected.iter_mut().skip(13).zip(*b"abc") {
+            *byte = value;
+        }
+        assert_eq!(buffer, &expected);
+        let mut writes = suspended.complete(fixture.disk.complete(request)?)?;
+        if following_overwrite {
+            let StorageRequestSequenceStep::Submit { request, suspended } = writes.advance() else {
+                return Err(Error::DeviceIo);
+            };
+            let StorageRequest::Write {
+                target,
+                offset,
+                buffer,
+            } = &request
+            else {
+                return Err(Error::DeviceIo);
+            };
+            assert_eq!(*target, StorageTarget::Filesystem);
+            assert_eq!(
+                offset.get(),
+                physical_base
+                    .checked_add(14)
+                    .ok_or(Error::ArithmeticOverflow)?
+            );
+            assert_eq!(buffer, b"Q");
+            *expected.get_mut(14).ok_or(Error::DeviceRange)? = b'Q';
+            writes = suspended.complete(fixture.disk.complete(request)?)?;
+        }
+        let StorageRequestSequenceStep::Finished(ordered) = writes.advance() else {
+            return Err(Error::DeviceIo);
+        };
+        let (flush, pending) = ordered.submit();
+        assert!(matches!(
+            flush,
+            StorageRequest::Flush {
+                target: StorageTarget::Filesystem
+            }
+        ));
+        let payloads = pending.complete(fixture.disk.complete(flush)?)?;
+        let payloads = fixture.disk.sequence(payloads)?;
+        let commit = fixture.disk.transfer(payloads.submit())?;
+        let durability = fixture.disk.transfer(commit.submit())?;
+        let (commit_flush, pending) = durability.submit();
+        let durable = pending.complete(fixture.disk.complete(commit_flush)?)?;
+        let (epoch, checkpoint) = durable
+            .publish(
+                fixture
+                    .coordinator
+                    .acquire_visibility(ticket)
+                    .ok_or(Error::ClusterReferenceConflict)?,
+                &mut fixture.coordinator,
+            )
+            .map_err(|(error, _)| error)?
+            .into_parts();
+        fixture.cache.publish(&epoch);
+        fixture.epoch = epoch;
+
+        let mut actual = vec![0xff_u8; 4096];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(4096), &mut actual))?,
+            ReadBytes::from_usize(4096),
+        );
+        assert_eq!(actual, expected);
+        // Recover the durable journal without first writing the outstanding home metadata.
+        drop(checkpoint);
+        fixture.remount()?;
+        actual.fill(0xff);
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(4096), &mut actual))?,
+            ReadBytes::from_usize(4096),
+        );
+        assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+
 /// # Errors
 /// Returns actual fixture, preparation, storage or commit failures.
 fn label_commit_barrier(fixture: &mut Fixture) -> Result<(u64, ext4_core::CommitDurability)> {

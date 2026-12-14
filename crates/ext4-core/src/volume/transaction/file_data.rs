@@ -19,6 +19,14 @@ enum FileWritePlan {
     AllocationChange(MutableExtentTree),
 }
 
+/// Whether a plain stream write may fill its own freshly staged allocation initializer.
+enum OrderedHoleWrite {
+    /// Keep separate writes for streams other than ordinary file content.
+    Separate,
+    /// Fill only the exact newly appended initializer of a one-block cluster.
+    FillInitializer,
+}
+
 /// Private witness constructed only after the complete requested range has been mapped.
 struct InitializedOverwrite {
     /// Ordered source slices and physical destinations; no inode allocation state changes.
@@ -273,6 +281,7 @@ impl MutationResolvePass<'_, '_, '_> {
                             &mut tree,
                             offset.bytes(),
                             bytes,
+                            OrderedHoleWrite::FillInitializer,
                         )?;
                     }
                     pass.mutation.stage_extent_tree(&mut raw_inode, tree)?;
@@ -806,12 +815,22 @@ impl MutationResolvePass<'_, '_, '_> {
         tree: &mut MutableExtentTree,
         offset: u64,
         bytes: &[u8],
+        ordered_holes: OrderedHoleWrite,
     ) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
         let block_size_u64 = u64::from(self.mutation.volume.superblock.block_size().bytes());
         let block_size = usize::try_from(block_size_u64).map_err(|_| Error::ArithmeticOverflow)?;
+        let may_fill_initializer = matches!(ordered_holes, OrderedHoleWrite::FillInitializer)
+            && persistence == FileDataPersistence::Ordered
+            && self
+                .mutation
+                .volume
+                .superblock
+                .blocks_per_cluster()
+                .as_u32()
+                == 1;
         let mut completed = 0_usize;
         while completed < bytes.len() {
             let position = offset
@@ -861,20 +880,37 @@ impl MutationResolvePass<'_, '_, '_> {
                         },
                     )?;
                 }
-                BlockMapping::Uninitialized | BlockMapping::Hole => {
-                    let physical = if tree.allocated_block(logical_block)?.is_some() {
+                mapping @ (BlockMapping::Uninitialized | BlockMapping::Hole) => {
+                    let already_allocated = tree.allocated_block(logical_block)?.is_some();
+                    let initializer = (may_fill_initializer
+                        && matches!(mapping, BlockMapping::Hole)
+                        && !already_allocated)
+                        .then_some(self.mutation.file_writes.len());
+                    let physical = if already_allocated {
                         tree.initialize_block(logical_block)?
                     } else {
                         let physical = self.mutation.allocate_extent_block(tree, logical_block)?;
                         tree.insert_or_extend_initialized(logical_block, physical)?;
                         physical
                     };
-                    let mut block = memory::repeated_vec(0_u8, block_size)?;
                     let start = usize::try_from(in_block).map_err(|_| Error::ArithmeticOverflow)?;
                     let block_end = start.checked_add(chunk).ok_or(Error::ArithmeticOverflow)?;
+                    let payload = bytes.get(completed..end).ok_or(Error::DeviceRange)?;
+                    if let Some(initializer) = initializer
+                        && self.fill_fresh_ordered_initializer(
+                            initializer,
+                            physical,
+                            start..block_end,
+                            payload,
+                        )?
+                    {
+                        completed = end;
+                        continue;
+                    }
+                    let mut block = memory::repeated_vec(0_u8, block_size)?;
                     memory::copy_exact(
                         block.get_mut(start..block_end).ok_or(Error::DeviceRange)?,
-                        bytes.get(completed..end).ok_or(Error::DeviceRange)?,
+                        payload,
                     )?;
                     self.mutation.stage_file_write(
                         persistence,
@@ -893,6 +929,43 @@ impl MutationResolvePass<'_, '_, '_> {
             completed = end;
         }
         Ok(())
+    }
+
+    /// Fills the exact single zero image just appended by a fresh cluster allocation.
+    /// # Errors
+    /// Returns a block-coordinate, byte-range, or checked-copy failure.
+    fn fill_fresh_ordered_initializer(
+        &mut self,
+        append_index: usize,
+        physical: BlockAddress,
+        range: core::ops::Range<usize>,
+        bytes: &[u8],
+    ) -> Result<bool> {
+        let block_size = self.mutation.volume.superblock.block_size();
+        let offset = block_size.offset_of(physical)?;
+        let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+        let Some((earlier, [initializer])) =
+            self.mutation.file_writes.split_at_mut_checked(append_index)
+        else {
+            return Ok(false);
+        };
+        if initializer.persistence != FileDataPersistence::Ordered
+            || initializer.block != physical
+            || initializer.write.offset != offset
+            || initializer.write.bytes.len() != width
+            || earlier.iter().any(|write| write.block == physical)
+        {
+            return Ok(false);
+        }
+        memory::copy_exact(
+            initializer
+                .write
+                .bytes
+                .get_mut(range)
+                .ok_or(Error::DeviceRange)?,
+            bytes,
+        )?;
+        Ok(true)
     }
 
     /// Stages a plaintext write into an encrypted inode stream without EOF limits.
@@ -1191,6 +1264,7 @@ impl MutationResolvePass<'_, '_, '_> {
                     &mut tree,
                     layout.merkle_tree_offset(),
                     &metadata,
+                    OrderedHoleWrite::Separate,
                 )?;
             }
             raw_inode.touch_metadata(pass.now)?;
