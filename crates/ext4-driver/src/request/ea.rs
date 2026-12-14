@@ -616,10 +616,43 @@ fn stored_eas(xattrs: &ext4_core::XattrSet) -> DriverResult<DriverVec<WindowsEaR
             return Err(DriverError::InvalidWindowsMetadata);
         }
     }
-    if encode_eas(entries.as_slice())?.as_slice() != value.bytes() {
+    if !canonical_ea_bytes_match(entries.as_slice(), value.bytes())? {
         return Err(DriverError::InvalidWindowsMetadata);
     }
     Ok(entries)
+}
+
+/// Compares the exact canonical encoding to existing storage without packing another list.
+/// # Errors
+/// Returns the same size and field representation errors as the stored encoding path.
+fn canonical_ea_bytes_match(entries: &[WindowsEaRecord], mut stored: &[u8]) -> DriverResult<bool> {
+    if ea_storage_length(entries)? != stored.len() {
+        return Ok(false);
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        let is_last = index.checked_add(1) == Some(entries.len());
+        let stride = full_ea_record_stride(entry, is_last)?;
+        let (next, flags, name_len, value_len) = full_ea_record_fields(entry, is_last, stride)?;
+        let [next_a, next_b, next_c, next_d] = next.to_le_bytes();
+        let [value_lo, value_hi] = value_len.to_le_bytes();
+        let header = [
+            next_a, next_b, next_c, next_d, flags, name_len, value_lo, value_hi,
+        ];
+
+        let (record, remaining) = stored
+            .split_at_checked(stride)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        let padding = record
+            .strip_prefix(header.as_slice())
+            .and_then(|record| record.strip_prefix(entry.name.as_bytes()))
+            .and_then(|record| record.strip_prefix(&[0]))
+            .and_then(|record| record.strip_prefix(entry.value.as_bytes()));
+        if !padding.is_some_and(|bytes| bytes.iter().all(|byte| *byte == 0)) {
+            return Ok(false);
+        }
+        stored = remaining;
+    }
+    Ok(stored.is_empty())
 }
 
 /// Windows-owned storage key, whose size does not depend on an EA name.
@@ -629,9 +662,10 @@ fn ea_storage_name() -> DriverResult<XattrName> {
     Ok(XattrName::new(XattrNamespace::User, EA_XATTR_NAME)?)
 }
 
-/// Encodes the complete validated set before staging its single atomic attribute replacement.
+/// Encodes the canonical storage bytes for EA test fixtures.
 /// # Errors
 /// Returns size, allocation or wire representation failures.
+#[cfg(test)]
 fn encode_eas(entries: &[WindowsEaRecord]) -> DriverResult<DriverVec<u8>> {
     let mut bytes = DriverVec::try_repeated_copy(0_u8, ea_storage_length(entries)?)?;
     pack_full_ea_entries(entries, bytes.as_mut_slice())?;
@@ -647,7 +681,7 @@ fn encode_owned_ea_bytes(entries: &[WindowsEaRecord]) -> DriverResult<alloc::vec
     Ok(bytes)
 }
 
-/// Checks the Windows storage limit before either encoding path allocates.
+/// Checks the Windows storage limit for encoding or canonical comparison.
 /// # Errors
 /// Returns a packing-length error or EA-too-large.
 fn ea_storage_length(entries: &[WindowsEaRecord]) -> DriverResult<usize> {
@@ -921,24 +955,13 @@ fn pack_full_ea_entries(entries: &[WindowsEaRecord], output: &mut [u8]) -> Drive
         .ok_or(DriverError::InvalidParameter)?;
     let mut offset: usize = 0;
     for (index, entry) in entries.iter().enumerate() {
-        let raw_len = full_ea_record_length(entry.name.len(), entry.value.len())?;
         let is_last = index == last_index;
-        let stride = if is_last {
-            raw_len
-        } else {
-            align_to_four(raw_len)?
-        };
-        let next = if is_last {
-            0
-        } else {
-            u32::try_from(stride).map_err(|_| DriverError::EaTooLarge)?
-        };
-        let name_len = u8::try_from(entry.name.len()).map_err(|_| DriverError::InvalidEaName)?;
-        let value_len = u16::try_from(entry.value.len()).map_err(|_| DriverError::EaTooLarge)?;
+        let stride = full_ea_record_stride(entry, is_last)?;
+        let (next, flags, name_len, value_len) = full_ea_record_fields(entry, is_last, stride)?;
         output.write_u32(wire_offset(offset), next)?;
         output.write_u8(
             wire_offset(offset.checked_add(4).ok_or(DriverError::InvalidParameter)?),
-            if entry.required { 0x80 } else { 0 },
+            flags,
         )?;
         output.write_u8(
             wire_offset(offset.checked_add(5).ok_or(DriverError::InvalidParameter)?),
@@ -976,6 +999,33 @@ fn pack_full_ea_entries(entries: &[WindowsEaRecord], output: &mut [u8]) -> Drive
     Ok(offset)
 }
 
+/// Returns the canonical stride, padding a record only if another follows.
+/// # Errors
+/// Returns an error if the record or its padded stride exceeds the EA size domain.
+fn full_ea_record_stride(entry: &WindowsEaRecord, is_last: bool) -> DriverResult<usize> {
+    let raw = full_ea_record_length(entry.name.len(), entry.value.len())?;
+    if is_last { Ok(raw) } else { align_to_four(raw) }
+}
+
+/// Returns the canonical header fields shared by the encoder and stored-byte comparison.
+/// # Errors
+/// Returns an error if a header field exceeds its Windows wire representation.
+fn full_ea_record_fields(
+    entry: &WindowsEaRecord,
+    is_last: bool,
+    stride: usize,
+) -> DriverResult<(u32, u8, u8, u16)> {
+    let next = if is_last {
+        0
+    } else {
+        u32::try_from(stride).map_err(|_| DriverError::EaTooLarge)?
+    };
+    let flags = if entry.required { 0x80 } else { 0 };
+    let name_len = u8::try_from(entry.name.len()).map_err(|_| DriverError::InvalidEaName)?;
+    let value_len = u16::try_from(entry.value.len()).map_err(|_| DriverError::EaTooLarge)?;
+    Ok((next, flags, name_len, value_len))
+}
+
 /// Returns the packed byte count for a full EA list.
 /// # Errors
 ///
@@ -991,12 +1041,7 @@ fn packed_full_ea_length(entries: &[WindowsEaRecord]) -> DriverResult<usize> {
         .ok_or(DriverError::InvalidParameter)?;
     let mut total = 0usize;
     for (index, entry) in entries.iter().enumerate() {
-        let raw = full_ea_record_length(entry.name.len(), entry.value.len())?;
-        let size = if index == last_index {
-            raw
-        } else {
-            align_to_four(raw)?
-        };
+        let size = full_ea_record_stride(entry, index == last_index)?;
         total = total.checked_add(size).ok_or(DriverError::EaTooLarge)?;
     }
     Ok(total)
@@ -1492,6 +1537,30 @@ mod contracts {
             assert_eq!(record.value.as_bytes(), b"two");
             assert!(record.required);
             assert!(update_eas(current, &[deletion])?.is_empty());
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn canonical_ea_comparison_accepts_a_full_sized_padded_list() {
+        let result = (|| -> DriverResult<()> {
+            // 13-byte first record rounded to 16, then a final 10-byte overhead with no padding.
+            let payload = crate::memory::try_repeated_vec(0xA5, 65_509)?;
+            let records = [
+                WindowsEaRecord::from_wire(0x80, b"a", b"one")?,
+                WindowsEaRecord::from_wire(0, b"b", payload.as_slice())?,
+            ];
+            let bytes = encode_owned_ea_bytes(&records)?;
+            assert_eq!(bytes.len(), 65_535);
+            assert_eq!(bytes.get(13..16), Some([0; 3].as_slice()));
+            let fields = LittleEndianInput::new(bytes.as_slice());
+            assert_eq!(fields.read_u32(wire_offset(0)), Ok(16));
+            assert_eq!(fields.read_u32(wire_offset(16)), Ok(0));
+            let mut xattrs = ext4_core::XattrSet::empty();
+            xattrs.insert(ea_storage_name()?, XattrValue::from_owned(bytes)?)?;
+            assert_eq!(stored_eas(&xattrs)?.as_slice(), records.as_slice());
+            assert_eq!(information_size_from_xattrs(&xattrs), Ok(65_528));
             Ok(())
         })();
         assert_eq!(result, Ok(()));
