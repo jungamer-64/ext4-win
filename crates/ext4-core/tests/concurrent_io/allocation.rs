@@ -81,6 +81,12 @@ fn repeated_sparse_writes_publish_the_latest_external_extent_tree() -> Result<()
         if remount {
             fixture.remount()?;
         }
+        // One original data block, nine sparse writes and their external extent leaf.
+        let metadata = fixture.read(|pass| pass.load_node_metadata(NodeId::File(file)))?;
+        assert_eq!(
+            metadata.allocation_size().bytes(),
+            width.checked_mul(11).ok_or(Error::ArithmeticOverflow)?
+        );
         for (index, marker) in (1_u64..).zip(markers.iter().copied()) {
             let offset = index
                 .checked_mul(stride)

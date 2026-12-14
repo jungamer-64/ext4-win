@@ -1670,19 +1670,39 @@ impl MetadataMutation<'_, '_> {
         } else {
             0
         };
+        // The xattr address comes from the in-memory inode. Defer its error until after tree validation.
+        let xattr_block = raw_inode.xattr_block();
         let mut ranges = Vec::new();
+        let mut push_range = |range| {
+            if ranges.is_empty()
+                && let Ok(block) = xattr_block
+            {
+                let tree_count = tree.map_or(Some(0), |tree| {
+                    tree.extents()
+                        .len()
+                        .checked_add(tree.metadata_blocks().len())
+                });
+                if let Some(count) =
+                    tree_count.and_then(|n| n.checked_add(usize::from(block.is_some())))
+                {
+                    // A failed hint must not preempt later range checks or ordinary fallible growth.
+                    let _hint = ranges.try_reserve_exact(count);
+                }
+            }
+            ranges.try_push(range)
+        };
         if let Some(tree) = tree {
             for extent in tree.extents().iter().copied() {
-                ranges.try_push(InodeAllocationClusterRange::from_extent(
+                push_range(InodeAllocationClusterRange::from_extent(
                     superblock, extent,
                 )?)?;
             }
             for block in tree.metadata_blocks().iter().copied() {
-                ranges.try_push(InodeAllocationClusterRange::from_block(superblock, block)?)?;
+                push_range(InodeAllocationClusterRange::from_block(superblock, block)?)?;
             }
         }
-        if let Some(block) = raw_inode.xattr_block()? {
-            ranges.try_push(InodeAllocationClusterRange::from_block(superblock, block)?)?;
+        if let Some(block) = xattr_block? {
+            push_range(InodeAllocationClusterRange::from_block(superblock, block)?)?;
             if value_inodes {
                 let charge = xattr::with_xattr_image(
                     &mut self.volume,
