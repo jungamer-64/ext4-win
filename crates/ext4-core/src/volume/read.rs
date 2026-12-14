@@ -732,6 +732,7 @@ impl EpochReadView<'_, '_> {
                 {
                     return Ok(Some(entry.try_clone()?));
                 }
+                drop(root_block);
                 let hash = root.hash_profile();
                 let major = query.major(hash, names)?;
                 let depth = root.indirect_levels();
