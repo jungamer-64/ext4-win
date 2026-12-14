@@ -22,6 +22,7 @@ fn both_directory_classes_serialize_the_bound_alias() {
             DirectoryInformationClass::IdBoth,
             DirectoryInformationClass::IdExtdBoth,
             DirectoryInformationClass::Id64ExtdBoth,
+            DirectoryInformationClass::IdAllExtdBoth,
         ] {
             let layout = DirectoryRecordLayout::new(class, &name)?;
             let mut output = vec![0xA5; layout.padded_size];
@@ -42,6 +43,7 @@ fn both_directory_classes_serialize_the_bound_alias() {
                 .short_name_length_offset()
                 .ok_or(DriverError::InvalidParameter)?;
             assert_eq!(output.get(offset), Some(&24));
+            assert_eq!(output.get(field_offset(offset, 1)?), Some(&0));
             let start = offset.checked_add(2).ok_or(DriverError::InvalidParameter)?;
             let end = start.checked_add(24).ok_or(DriverError::InvalidParameter)?;
             let stored = output
@@ -316,6 +318,7 @@ fn all_extended_directory_records_return_both_ids_and_the_bound_name() {
             assert_eq!(le_u64(&output, 88), Some(0));
             if class == DirectoryInformationClass::IdAllExtdBoth {
                 assert_eq!(output.get(96..100), Some([2, 0, b'A', 0].as_slice()));
+                assert_eq!(output.get(100..122), Some([0; 22].as_slice()));
             }
             assert_eq!(
                 output.get(name_offset..expected_length),

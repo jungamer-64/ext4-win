@@ -431,11 +431,11 @@ fn pack_directory_record(
     if let Some(offset) = class.short_name_length_offset()
         && let Some(short_name) = short_name
     {
-        let short_name = short_name.windows_name()?;
+        let mut storage = [0_u16; 12];
+        let units = short_name_units(short_name, &mut storage)?;
         LittleEndianOutput::new(buffer).write_u8(
             record_field_offset(start, offset)?,
-            u8::try_from(utf16_byte_len(short_name.utf16())?)
-                .map_err(|_| DriverError::InvalidParameter)?,
+            u8::try_from(utf16_byte_len(units)?).map_err(|_| DriverError::InvalidParameter)?,
         )?;
         write_utf16(
             buffer,
@@ -443,7 +443,7 @@ fn pack_directory_record(
                 start,
                 offset.checked_add(2).ok_or(DriverError::InvalidParameter)?,
             )?,
-            short_name.utf16(),
+            units,
         )?;
     }
     if let Some(offset) = class.reparse_tag_offset() {
@@ -491,6 +491,20 @@ pub(super) fn clear_record(buffer: &mut [u8], start: usize, length: usize) -> Dr
     let record = mutable_bytes(buffer, start, length)?;
     record.fill(0);
     Ok(())
+}
+
+/// Borrows just the initialized alias for BOTH and AlternateName output. ShortName
+/// already guarantees a nonempty ASCII DOS component; copy_utf16 counts bytes.
+/// # Errors
+/// Rejects a length outside the fixed short-name field.
+pub(super) fn short_name_units(
+    alias: crate::short_name::ShortName,
+    storage: &mut [u16; 12],
+) -> DriverResult<&[u16]> {
+    let bytes = alias.copy_utf16(storage);
+    storage
+        .get(..usize::from(bytes / 2))
+        .ok_or(DriverError::InvalidWindowsMetadata)
 }
 
 /// Writes UTF-16 code units as Windows little-endian bytes.

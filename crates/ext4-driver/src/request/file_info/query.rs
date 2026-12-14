@@ -232,10 +232,11 @@ pub(super) fn query_file_information(
                     return Err(DriverError::ObjectNameNotFound);
                 }
                 let alias = crate::short_name::visible_alias(read, parent, &name, node)?
-                    .ok_or(DriverError::ObjectNameNotFound)?
-                    .windows_name()?;
+                    .ok_or(DriverError::ObjectNameNotFound)?;
+                let mut storage = [0_u16; 12];
+                let units = directory::short_name_units(alias, &mut storage)?;
                 return request.with_active(|active| {
-                    pack_alternate_name(active.buffered_output(length)?, alias.utf16())
+                    pack_alternate_name(active.buffered_output(length)?, units)
                 });
             }
             let name = volume_relative_name(read, node, &location)?;

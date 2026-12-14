@@ -381,12 +381,38 @@ fn stat_basic_uses_the_shared_file_stream_and_volume_metadata() {
 
 #[test]
 fn alternate_name_reports_exact_odd_prefix() {
-    let mut output = [0xcc; 9];
-    assert_eq!(
-        super::pack_alternate_name(&mut output, &[65, 66, 67, 68]),
-        crate::irp::IrpCompletion::buffer_overflow(9)
-    );
-    assert_eq!(output, [5, 0, 0, 0, 65, 0, 66, 0, 67]);
+    use crate::irp::IrpCompletion;
+
+    let result = (|| -> super::DriverResult<()> {
+        let alias = crate::short_name::ShortName::from_utf16(&[65, 66, 67, 68])?;
+        let mut storage = [0xcccc; 12];
+        let units = super::directory::short_name_units(alias, &mut storage)?;
+        let mut short = [0xcc; 7];
+        assert_eq!(
+            super::pack_alternate_name(&mut short, units),
+            Err(DriverError::InfoLengthMismatch)
+        );
+        assert_eq!(short, [0xcc; 7]);
+        let mut odd = [0xcc; 9];
+        assert_eq!(
+            super::pack_alternate_name(&mut odd, units),
+            IrpCompletion::buffer_overflow(9)
+        );
+        assert_eq!(odd, [5, 0, 0, 0, 65, 0, 66, 0, 67]);
+        for capacity in [12, 13] {
+            let mut output = [0xcc; 13];
+            let buffer = output
+                .get_mut(..capacity)
+                .ok_or(DriverError::InvalidParameter)?;
+            assert_eq!(
+                super::pack_alternate_name(buffer, units),
+                IrpCompletion::from_usize(12)
+            );
+            assert_eq!(output, [8, 0, 0, 0, 65, 0, 66, 0, 67, 0, 68, 0, 0xcc]);
+        }
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
 }
 
 #[test]
