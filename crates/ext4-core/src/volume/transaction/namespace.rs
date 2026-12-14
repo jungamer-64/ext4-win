@@ -16,6 +16,9 @@ enum ExistingRenameTarget {
 struct HtreeMutationContext<Root> {
     /// Root-selected directory name hashing rules.
     hash: DirectoryIndexHash,
+    /// Original routing hash (zero for the first leaf). Advancing the path
+    /// resets its descent hash, not the target of a collision search.
+    initial_major: u32,
     /// Serialized bytes for split propagation, or unit when visiting leaves only.
     root_bytes: Root,
     /// Active staged-aware route selected for this mutation.
@@ -1260,10 +1263,7 @@ impl MutationResolvePass<'_, '_, '_> {
                     HtreePathTarget::Query(query),
                     drop,
                 )?;
-                let major = query.major(
-                    context.hash,
-                    self.mutation.volume.superblock.name_semantics(inode)?,
-                )?;
+                let major = context.initial_major;
                 loop {
                     let (physical, block) = self.mutation.read_mutation_directory_block(
                         inode,
@@ -2022,7 +2022,7 @@ impl MetadataMutation<'_, '_> {
                     HtreePathTarget::Query(query),
                     drop,
                 )?;
-                let major = query.major(context.hash, names)?;
+                let major = context.initial_major;
                 loop {
                     let logical = context.path.leaf()?;
                     let (physical, mut block) =
@@ -2380,6 +2380,7 @@ impl MetadataMutation<'_, '_> {
         self.complete_mutation_htree_descent(inode, tree, &mut path)?;
         Ok(HtreeMutationContext {
             hash,
+            initial_major: major,
             root_bytes,
             path,
         })

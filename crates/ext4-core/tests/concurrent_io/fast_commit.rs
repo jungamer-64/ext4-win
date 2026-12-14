@@ -466,6 +466,53 @@ fn namespace_postconditions_use_the_admitted_parent_comparison() -> Result<()> {
     assert!(
         matches!(fixture.read(|pass| pass.lookup_child(parent, &Ext4Name::new(b"STRASSE")?))?, ChildLookup::Found(child) if child.name().bytes() == "Straße".as_bytes() && *child.node() == NodeId::File(file))
     );
+
+    // Grow this same directory into an index. A live rename selects a folded
+    // alias and then the exact stored entry. Replay uses its own logged names.
+    fixture.mutate(|pass| {
+        let directory = pass.directory(parent)?;
+        for index in 0..16 {
+            let name = format!("f-{index:02}-{}", "x".repeat(248));
+            pass.create_file(
+                directory,
+                &Ext4Name::new(name.as_bytes())?,
+                NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+            )?;
+        }
+        Ok(())
+    })?;
+    let flags = fixture_inode_offset(&fixture.disk, NodeId::Directory(parent))?
+        .checked_add(32)
+        .ok_or(Error::DeviceRange)?;
+    assert_ne!(fixture_u32(&fixture.disk.filesystem, flags)? & 0x1000, 0);
+    fixture.mutate(|pass| {
+        let directory = pass.directory(parent)?;
+        pass.rename_child(
+            directory,
+            &Ext4Name::new(b"STRASSE")?,
+            directory,
+            &Ext4Name::new(b"MiXeD")?,
+            NamespaceDestination::Vacant,
+        )
+    })?;
+    let alias = Ext4Name::new(b"mixed")?;
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(parent, &alias))?,
+        ChildLookup::Found(child) if child.name().bytes() == b"MiXeD" && *child.node() == NodeId::File(file)
+    ));
+    let folded = Ext4Name::new("éCHO".as_bytes())?;
+    for _ in 0..2 {
+        inject_binding(&mut fixture, parent, file, b"MiXeD", "Écho".as_bytes())?;
+        fixture.remount()?;
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(parent, &alias))?,
+            ChildLookup::NotFound
+        ));
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(parent, &folded))?,
+            ChildLookup::Found(child) if child.name().bytes() == "Écho".as_bytes() && *child.node() == NodeId::File(file)
+        ));
+    }
     Ok(())
 }
 
