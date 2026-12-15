@@ -2,12 +2,14 @@
 
 use super::*;
 
-/// Explicit ownership phase of one direct-volume data request.
+/// A prepared raw transfer can wait for session close before lower submission. A
+/// write-through request also waits for a distinct flush before publishing success.
 #[derive(Debug)]
 enum RawVolumeOperationState {
     /// IRP target and request parameters have not yet been admitted.
     Ready(OwnedIrp),
-    /// Request buffers and completion payload exist before session-close effects begin.
+    /// Buffers and publication data are ready. The caller carries the IRP separately through
+    /// any required close and returns it at submission.
     Prepared(crate::request::file_info::PreparedRawVolumeTransfer),
     /// One whole-sector read or write is owned by the lower completion envelope.
     Transferring {
@@ -50,7 +52,7 @@ pub(super) struct RawVolumeOperation {
     trace: OperationalTrace,
     /// Machine-readable failure selected before the synthetic failed completion arrives.
     lower_failure: Option<StorageFailureClass>,
-    /// Current consuming ownership phase.
+    /// Tracks the expected lower request separately for the transfer and any following flush.
     state: RawVolumeOperationState,
 }
 

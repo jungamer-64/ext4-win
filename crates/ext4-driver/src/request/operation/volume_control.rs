@@ -15,14 +15,15 @@ pub(crate) enum VolumeControlRequestKind {
     AllowExtendedDasdIo,
 }
 
-/// Explicit ownership phase of one direct-volume lifecycle request.
+/// A volume lock first hands the IRP to the announcement worker. After the worker returns
+/// it, the operation retains the IRP while draining caches and waiting for durability.
 #[derive(Debug)]
 enum VolumeControlOperationState {
     /// IRP target and lifecycle transition have not yet been decoded.
     Ready(OwnedIrp),
     /// The native worker owns the IRP while announcing exclusive-lock intent.
     Announcing(crate::request::file_system_control::DirectVolumeTarget),
-    /// Every shared stream cache is being coherently flushed and purged before volume lock.
+    /// The lock operation retains the remaining leases while a worker drains one stream.
     CacheDraining {
         /// Unique top-level completion authority.
         owned: OwnedIrp,
@@ -66,7 +67,7 @@ enum VolumeControlOperationState {
 struct VolumeControlOperation {
     /// Requested lifecycle semantics.
     kind: VolumeControlRequestKind,
-    /// Current consuming ownership phase.
+    /// The announcement holds only the target here; the lock transition is prepared afterward.
     state: VolumeControlOperationState,
 }
 
