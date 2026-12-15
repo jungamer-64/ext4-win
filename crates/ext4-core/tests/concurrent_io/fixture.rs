@@ -347,8 +347,11 @@ impl Disk {
         }
     }
 
+    /// Executes one transfer against the selected in-memory image, counting writes and flushes.
+    /// An injected flush failure is a failed completion, not an error from the fixture itself.
+    ///
     /// # Errors
-    /// Returns an invalid device range before copying a malformed transfer.
+    /// Rejects a counter overflow, a transfer outside its image or an unexpected transfer kind.
     pub(super) fn complete(&mut self, mut request: StorageRequest) -> Result<StorageCompletion> {
         if !matches!(request, StorageRequest::Read { .. }) {
             self.storage_effects = self
@@ -393,8 +396,10 @@ impl Disk {
         ))
     }
 
+    /// Mounts at time zero without injecting peer activity at discovery boundaries.
+    ///
     /// # Errors
-    /// Returns a mount, external-journal discovery, or storage failure.
+    /// Propagates mount admission, external journal discovery, recovery and I/O failures.
     pub(super) fn mount(&mut self, access: MountAccess) -> Result<CompletedMount> {
         self.mount_observing(access, |_disk, _boundary, _millis| Ok(()))
     }
@@ -524,8 +529,10 @@ impl Disk {
         }
     }
 
+    /// Completes one request and hands its completion to the matching suspended transfer.
+    ///
     /// # Errors
-    /// Returns a transfer validation failure without hiding I/O progress.
+    /// Propagates fixture errors and any rejection of the completion by the pending transfer.
     pub(super) fn transfer<N>(
         &mut self,
         (request, pending): (StorageRequest, PendingStorageTransfer<N>),
@@ -533,8 +540,10 @@ impl Disk {
         pending.complete(self.complete(request)?)
     }
 
+    /// Drives a request sequence in submission order until it yields the next protocol state.
+    ///
     /// # Errors
-    /// Returns the first failed transfer in the production sequence.
+    /// Stops at the first transfer or completion error without advancing to later requests.
     pub(super) fn sequence<N>(&mut self, mut sequence: StorageRequestSequence<N>) -> Result<N> {
         loop {
             match sequence.advance() {
@@ -546,8 +555,12 @@ impl Disk {
         }
     }
 
+    /// Commits the prepared mutation, publishes its durable epoch, then checkpoints it.
+    /// The cache sees both the committed and the clean epoch, in that order.
+    ///
     /// # Errors
-    /// Returns any commit/checkpoint failure; these tests never retry a partially effected commit.
+    /// Returns the first transfer, ownership or publication failure without retrying effects.
+    /// A checkpoint failure can occur after the committed epoch is already visible.
     pub(super) fn commit(
         &mut self,
         coordinator: &mut MutationCoordinatorState,
@@ -593,8 +606,11 @@ impl Disk {
         Ok(epoch)
     }
 
+    /// Reruns the mutation callback after each suspended read against the supplied epoch.
+    /// Only the final pass contributes the result paired with the resolved mutation.
+    ///
     /// # Errors
-    /// Returns read/resolve failure before constructing a mutation with matching epoch versions.
+    /// Propagates pass setup, I/O or resolution failures and rejects a missing callback result.
     pub(super) fn resolve<F, R>(
         &mut self,
         profile: &MountedProfile,
@@ -719,8 +735,10 @@ impl Fixture {
         }
     }
 
+    /// Mounts the bundled disk and commits the one-byte files `concurrent-a` and `concurrent-b`.
+    ///
     /// # Errors
-    /// Returns fixture mount, allocation, create, write, or commit failure.
+    /// Propagates mount, file creation, write, commit and fixture allocation failures.
     pub(super) fn new() -> Result<Self> {
         Self::from_disk(Disk::fixture())
     }
@@ -775,8 +793,10 @@ impl Fixture {
         })
     }
 
+    /// Runs a mutation on the fixture and replaces its epoch after a successful checkpoint.
+    ///
     /// # Errors
-    /// Returns a pre-write mutation failure or a commit failure without automatically retrying it.
+    /// Returns admission, resolution, reservation or commit errors without retrying the commit.
     pub(super) fn mutate<F, R>(&mut self, mutate: F) -> Result<R>
     where
         F: for<'storage, 'epoch, 'crypto> FnMut(
@@ -808,8 +828,11 @@ impl Fixture {
         Ok(output)
     }
 
+    /// Completes preceding reads but returns the one-byte payload request still outstanding.
+    /// The caller controls when the suspended read receives that completion.
+    ///
     /// # Errors
-    /// Returns read failure or unexpected completion before the fixture's one-byte payload I/O.
+    /// Propagates read or fixture failures and returns `DeviceIo` on premature completion.
     pub(super) fn suspend_payload(
         &mut self,
         file: FileNodeId,

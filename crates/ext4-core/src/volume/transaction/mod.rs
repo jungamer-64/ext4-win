@@ -1819,8 +1819,10 @@ impl MetadataMutation<'_, '_> {
 mod allocation_range_tests {
     use super::*;
 
+    /// Builds a BIGALLOC volume with four blocks per cluster and only three in the last cluster.
+    ///
     /// # Errors
-    /// Returns an error if the fixture cannot be encoded or mounted geometry cannot be parsed.
+    /// Propagates field encoding errors or rejection by the read-write superblock parser.
     pub(super) fn bigalloc_geometry() -> Result<Superblock> {
         let mut primary = [0_u8; 1024];
         for (offset, value) in [

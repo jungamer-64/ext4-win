@@ -32,8 +32,10 @@ impl QuotaVisibility {
         }
     }
 
+    /// Checks whether the mount can report usage from its quota records.
+    ///
     /// # Errors
-    /// A view that skipped required replay cannot authoritatively report quota usage.
+    /// Returns `QuotaRecoveryRequired` when a read-only `NoLoad` mount skipped required replay.
     pub(super) const fn require_current(self) -> Result<()> {
         match self {
             Self::Current => Ok(()),

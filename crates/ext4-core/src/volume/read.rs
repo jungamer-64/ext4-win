@@ -1757,8 +1757,10 @@ mod tests {
     use crate::{CompletedStorageTransfer, StorageCompletion, StorageRequest, StorageTarget};
     use std::io::{Read, Seek, SeekFrom};
 
+    /// Pairs the 1 KiB fixture with its device length and an initial read-only `NoLoad` epoch.
+    ///
     /// # Errors
-    /// Returns fixture I/O, geometry or epoch initialization failures.
+    /// Propagates file access and superblock parsing errors, or failure to issue a mount identity.
     fn two_group_image() -> Result<(std::fs::File, DeviceLength, CommittedEpoch)> {
         let mut image = std::fs::File::open(concat!(
             env!("CARGO_MANIFEST_DIR"),

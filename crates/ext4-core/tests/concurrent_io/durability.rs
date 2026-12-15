@@ -233,8 +233,11 @@ fn fresh_ordered_hole_emits_one_padded_block_before_journal_persistence() -> Res
     Ok(())
 }
 
+/// Writes the label transaction through its commit record, stopping before the durability flush.
+/// The caller can supply a completion for that exact barrier without publishing the epoch.
+///
 /// # Errors
-/// Returns actual fixture, preparation, storage or commit failures.
+/// Returns admission, label resolution, commit preparation or pre-barrier transfer failures.
 fn label_commit_barrier(fixture: &mut Fixture) -> Result<(u64, ext4_core::CommitDurability)> {
     let ticket = fixture.coordinator.admit_mutation()?;
     let (resolved, ()) = fixture.disk.resolve(
@@ -266,8 +269,10 @@ fn label_commit_barrier(fixture: &mut Fixture) -> Result<(u64, ext4_core::Commit
     Ok((ticket, fixture.disk.transfer(commit.submit())?))
 }
 
+/// Completes the label transaction's durability flush but leaves publication to the caller.
+///
 /// # Errors
-/// Returns preparation, storage or commit completion failures.
+/// Propagates preparation and I/O errors, including rejection of the flush completion.
 pub(super) fn durable_label_change(
     fixture: &mut Fixture,
 ) -> Result<(u64, ext4_core::DurableMutation)> {

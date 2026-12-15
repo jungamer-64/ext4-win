@@ -1498,8 +1498,10 @@ impl FeatureSet {
         Self::journaled_orphan_cleanup(compat, incompat, read_only_compat)
     }
 
+    /// Requires a journal in addition to the feature checks shared with orphan release.
+    ///
     /// # Errors
-    /// Rejects recovery without a journal or with features that orphan cleanup cannot preserve.
+    /// Rejects a missing journal or any feature combination rejected by `orphan_cleanup`.
     fn journaled_orphan_cleanup(compat: u32, incompat: u32, read_only_compat: u32) -> Result<Self> {
         if compat & COMPAT_HAS_JOURNAL == 0 {
             return Err(Error::UnsupportedWriteFeature);

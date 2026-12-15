@@ -414,8 +414,10 @@ fn read_only_replay_repairs_a_torn_completion_marker() -> Result<()> {
     Ok(())
 }
 
+/// Computes the fixture CRC32C over the primary superblock up to its stored checksum field.
+///
 /// # Errors
-/// Returns a bounds failure when the disk image lacks a full primary checksum input.
+/// Returns `DeviceRange` if bytes 1024 through 2043 are not all available.
 fn primary_checksum(disk: &Disk) -> Result<u32> {
     let bytes = disk.filesystem.get(1024..2044).ok_or(Error::DeviceRange)?;
     Ok(fixture_crc32c(u32::MAX, bytes))

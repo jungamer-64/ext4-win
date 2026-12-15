@@ -1017,8 +1017,11 @@ mod tests {
         Ok(())
     }
 
+    /// Builds a writable two-group epoch with `free_inodes` advertised in the superblock.
+    /// The shared cluster index starts empty so the scan has no prior file charges.
+    ///
     /// # Errors
-    /// Returns fixture geometry or epoch allocation failures.
+    /// Returns geometry encoding or admission errors, or failure to create the index or mount ID.
     fn two_group_epoch(free_inodes: u32) -> Result<CommittedEpoch> {
         let mut primary = [0_u8; 1024];
         for (offset, value) in [

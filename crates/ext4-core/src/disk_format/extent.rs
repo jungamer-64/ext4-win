@@ -2040,7 +2040,8 @@ mod tests {
         Ok((root, ExternalNodes { left, right }))
     }
 
-    /// Loads `root` through the allocation walk and the whole-tree reader.
+    /// Runs both readers against the same nodes, even if the allocation walk fails.
+    /// The pair preserves each result so tests can compare their acceptance of the tree.
     fn load_both(
         root: [u8; 60],
         block_size: BlockSize,

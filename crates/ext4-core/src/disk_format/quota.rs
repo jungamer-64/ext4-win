@@ -662,8 +662,10 @@ impl QuotaDataPage {
 struct QuotaSlot(usize);
 
 impl QuotaSlot {
+    /// Borrows exactly one serialized record at this slot, without decoding it.
+    ///
     /// # Errors
-    /// The slot and its complete record must fit in the same page.
+    /// Returns `InvalidQuota` if the end offset overflows or falls past the page.
     fn read<'page>(&self, page: &'page [u8]) -> Result<&'page [u8]> {
         let end = self
             .0
@@ -672,8 +674,10 @@ impl QuotaSlot {
         page.get(self.0..end).ok_or(Error::InvalidQuota)
     }
 
+    /// Lends only this record to the encoder, leaving neighboring slots out of reach.
+    ///
     /// # Errors
-    /// The entire selected record must remain present in its owned page.
+    /// Returns `InvalidQuota` if the end offset overflows or falls past the page.
     fn write<'page>(&self, page: &'page mut [u8]) -> Result<&'page mut [u8]> {
         let end = self
             .0
@@ -821,8 +825,10 @@ impl QuotaRecord {
     }
 }
 
+/// Applies a signed usage change without saturating the on-disk counter.
+///
 /// # Errors
-/// A negative or overflowing counter is outside the serialized usage domain.
+/// Returns `InvalidQuota` if the sum overflows or is outside the `u64` range.
 fn adjusted_count(current: u64, delta: i128) -> Result<u64> {
     let value = i128::from(current)
         .checked_add(delta)

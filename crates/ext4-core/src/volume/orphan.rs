@@ -747,8 +747,10 @@ fn visit_orphan_file(
 mod tests {
     use super::*;
 
+    /// Parses the primary superblock at byte 1024 of the 4 KiB journal fixture for orphan cleanup.
+    ///
     /// # Errors
-    /// Returns fixture geometry failures.
+    /// Returns `DeviceRange` if the primary is incomplete, or the cleanup parser's admission error.
     fn orphan_superblock() -> Result<Superblock> {
         const PRIMARY: Option<[u8; 1024]> = match include_bytes!(
             "../../../../tools/xtask/fixtures/journal/external-4k-v3-64.filesystem.img"

@@ -787,12 +787,18 @@ mod tests {
         Ok(())
     }
 
+    /// Compares unlink recovery with and without staging every inode bitmap.
+    /// Even an unstaged group can need a late descriptor update for block accounting.
+    ///
     /// # Errors
-    /// Returns recovery view, checksum, census, or candidate image failures.
+    /// Propagates recovery setup, read completion, census and image construction failures.
+    ///
+    /// # Panics
+    /// Fails if the read order, freed inode count, refreshed descriptor or retained images differ.
     #[test]
     #[expect(
         clippy::panic_in_result_fn,
-        reason = "fixture assertions are reported by the test harness"
+        reason = "the harness compares unlink images and read order; recovery errors propagate"
     )]
     fn unlink_census_preserves_updates_and_late_group_descriptor_refresh() -> Result<()> {
         let mut primary = [0_u8; 1024];
