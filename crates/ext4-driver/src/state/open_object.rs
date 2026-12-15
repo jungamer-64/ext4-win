@@ -2573,7 +2573,7 @@ fn file_control_block_owner(fcb: NonNull<FileControlBlock>) -> NonNull<FileContr
 /// The I/O Manager must invoke this as the registered unload routine for its live driver object.
 #[expect(
     unsafe_code,
-    reason = "validates the I/O Manager's final device-free unload boundary"
+    reason = "the retained driver pointer is checked at unload; the closed mounted-volume census, not the native device list, establishes retirement"
 )]
 pub(crate) unsafe extern "C" fn driver_unload(driver: PDRIVER_OBJECT) {
     let driver = unsafe {
