@@ -32,7 +32,8 @@ pub(crate) fn set_purge_failure_mode(active: &mut ActiveIrp<'_>) -> DriverResult
 /// `FileFsVolumeInformation`.
 /// # Errors
 ///
-/// Returns an error when query stack decoding or information packing fails.
+/// Propagates stack, handle, access, metadata lookup and packing failures. A truncated name
+/// can instead return a completion with overflow status.
 pub(crate) fn query(
     request: PendingIrpLease<'_>,
     read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
@@ -42,10 +43,11 @@ pub(crate) fn query(
     query_file_information(request, read, serial, device_information)
 }
 
-/// Executes file information mutations.
+/// Resolves a set-information request for completion, further checks or staged publication.
 /// # Errors
 ///
-/// Returns an error when set stack decoding or the requested file mutation fails.
+/// Propagates decoding, authorization, handle coordination and mutation errors. Oplock checks
+/// and waits for handle release are resolutions, not failures.
 pub(crate) fn set(
     request: PendingIrpLease<'_>,
     operations: &mut MountedVolumeAccess<'_>,
@@ -126,10 +128,11 @@ impl<'owner> DirectoryNotificationRequest<'owner> {
         &self.opened_directory
     }
 
-    /// Converts this request into the exact FsRtl registration semantics this driver supports.
+    /// Collects the CCB name and context, captured filter and subtree flag for registration.
     /// # Errors
     ///
-    /// Returns invalid filter, handle, registration allocation, or native notification failures.
+    /// Propagates failure to prepare the opened directory's notification name. This step neither
+    /// validates the captured filter again nor submits a native registration.
     fn registration(&mut self) -> DriverResult<DirectoryNotificationRegistration> {
         let full_directory_name = self.opened_directory.notification_directory_name()?;
         Ok(DirectoryNotificationRegistration::new(

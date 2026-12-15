@@ -91,8 +91,9 @@ mod query_all_tests;
 /// Packs one supported file information class.
 /// # Errors
 ///
-/// Returns an error when metadata cannot be loaded, the output buffer is too small, or the requested
-/// information class cannot be packed into its Windows layout.
+/// Propagates request and handle decoding, access, lookup, allocation and packing failures.
+/// Name and All queries reject a buffer below their fixed minimum; once that minimum fits,
+/// a truncated name instead reports overflow in the completion.
 pub(super) fn query_file_information(
     mut request: PendingIrpLease<'_>,
     read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
@@ -964,9 +965,10 @@ fn compression_size(
     i64::try_from(charge).map_err(|_| DriverError::InvalidBufferSize)
 }
 
-/// All format, unit, chunk, cluster and reserved fields are zero for this filesystem.
+/// Writes the byte count into a zeroed 16-byte record, leaving all compression fields clear.
 /// # Errors
-/// No partial fixed-size compression record is published.
+/// Returns `BufferTooSmall` before clearing the record if it will not fit. Propagates any
+/// field-write or completion-length error.
 fn pack_compression(output: &mut [u8], bytes: i64) -> DriverResult<IrpCompletion> {
     let size = 16;
     fixed_record_writer(output, size)?.write_i64(WireOffset::new(0), bytes)?;
