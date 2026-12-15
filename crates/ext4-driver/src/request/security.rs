@@ -57,7 +57,8 @@ impl<'a> CreateSecurityDescriptor<'a> {
 }
 /// Executes a descriptor query with the table captured at operation admission.
 /// # Errors
-/// Propagates stack, metadata, encoding and requestor-copy failures.
+/// Propagates request, access metadata, descriptor encoding, length and copy failures. A short
+/// buffer returns an overflow completion with the required length without copying a prefix.
 pub(crate) fn query(
     request: PendingIrpLease<'_>,
     read: &mut impl CommittedReadPass,
@@ -97,9 +98,10 @@ pub(crate) enum SetSecurityOutcome {
     Staged,
 }
 
-/// Mutates owner/mode only when selected fields are representable by the shared projection.
+/// Stages a representable POSIX security change, or reports unchanged fields without staging.
 /// # Errors
-/// Rejects arbitrary Windows ACLs and propagates metadata/journal failures.
+/// Propagates request, metadata and staging failures. The selected descriptor fields must map
+/// to the supported POSIX projection; arbitrary Windows ACLs cannot be applied.
 pub(crate) fn set(
     request: PendingIrpLease<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
@@ -131,11 +133,11 @@ struct QuerySecurityRequest<'a> {
 }
 
 impl<'a> QuerySecurityRequest<'a> {
-    /// Decodes a query-security request.
+    /// Pairs the live opened node with the captured selection and requestor output.
     /// # Errors
     ///
-    /// Returns an error when the current stack is not a query-security stack or its FILE_OBJECT has
-    /// no opened ext4 context.
+    /// Returns a stack, file-object or open-context error. A queued request without the captured
+    /// query-security payload is an invariant violation.
     fn decode(mut request: PendingIrpLease<'a>) -> Result<Self, DriverError> {
         let node = request.with_active(|active| {
             let file_object = active.current_stack()?.file_object()?;
@@ -162,11 +164,11 @@ struct SetSecurityRequest<'a> {
 }
 
 impl<'a> SetSecurityRequest<'a> {
-    /// Decodes a set-security request.
+    /// Pairs the live opened node with the captured selection and descriptor bytes.
     /// # Errors
     ///
-    /// Returns an error when the current stack is not a set-security stack or its FILE_OBJECT has no
-    /// opened ext4 context.
+    /// Returns a stack, file-object or open-context error. A queued request without the captured
+    /// set-security payload is an invariant violation.
     fn decode(mut request: PendingIrpLease<'a>) -> Result<Self, DriverError> {
         let node = request.with_active(|active| {
             let file_object = active.current_stack()?.file_object()?;
