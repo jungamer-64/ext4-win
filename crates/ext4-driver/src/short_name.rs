@@ -581,7 +581,8 @@ pub(crate) fn prepare(
     if metadata.is_encrypted() {
         return Ok(None);
     }
-    match WindowsName::from_ext4(name) {
+    // Candidates use the original ext4 bytes, so only check Windows representability.
+    match WindowsName::ext4_text(name) {
         Ok(_) => {}
         Err(DriverError::InvalidName) => return Ok(None),
         Err(error) => return Err(error),
