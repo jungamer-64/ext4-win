@@ -3,9 +3,11 @@
 use super::status::{DriverError, DriverResult};
 use crate::irp::{MdlTransfer, MdlTransferRequest};
 
-/// Selects the current transfer length while stream resource ownership excludes size publication.
+/// Clips a nonempty MDL read to committed EOF but never shortens a write. Zero-length requests
+/// return immediately without checking their starting offset.
 /// # Errors
-/// Returns EOF for a read starting at EOF, and invalid parameter for a write beyond EOF.
+/// A nonempty read at or beyond EOF returns `STATUS_END_OF_FILE`. A write extending past EOF
+/// or a nonempty request with an unrepresentable start returns `InvalidParameter`.
 pub(super) fn bounded_length(request: MdlTransferRequest, eof: i64) -> DriverResult<u32> {
     if request.length() == 0 {
         return Ok(0);
@@ -45,12 +47,12 @@ pub(super) fn validate_copy_range(offset: i64, length: u32, eof: i64) -> DriverR
     }
 }
 
-/// Whether this request has already encountered native cache backpressure.
+/// Whether the next Cache Manager check is the first one for this write request.
 #[derive(Clone, Copy)]
 enum WriteAttempt {
     /// No cache check has occurred.
     First,
-    /// A prior nonblocking cache check denied admission.
+    /// At least one check has run; this flag does not record whether it succeeded.
     Checked,
 }
 
@@ -60,7 +62,7 @@ pub(super) struct WriteAdmission {
     attempt: WriteAttempt,
 }
 impl WriteAdmission {
-    /// Carries whether an earlier attempt denied this write request.
+    /// Restores the retry flag when a write request continues on another admission attempt.
     pub(super) const fn new(retrying: bool) -> Self {
         Self {
             attempt: if retrying {
@@ -85,7 +87,7 @@ impl WriteAdmission {
     /// The work owner retains `file` for this <= APC_LEVEL native call.
     #[expect(
         unsafe_code,
-        reason = "only the retained native FILE_OBJECT and scalar write count cross this call"
+        reason = "the retained FILE_OBJECT must stay live while CcCanIWrite observes the length and whether this is a retry"
     )]
     #[cfg(not(test))]
     pub(super) unsafe fn accepted(&mut self, file: wdk_sys::PFILE_OBJECT, length: u32) -> bool {

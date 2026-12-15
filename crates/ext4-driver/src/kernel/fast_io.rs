@@ -96,11 +96,11 @@ fn metadata_query_admitted(
         && flags & wdk_sys::FO_NO_INTERMEDIATE_BUFFERING == 0
 }
 
-/// Native resource adapters consult the same query policy before and after locking.
+/// Checks scalar query observations under shared `MainResource` before snapshot capture.
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "native observations select an allocation-free metadata query"
+    reason = "the C query adapter links this scalar admission predicate by its exact unmangled symbol"
 )]
 #[unsafe(no_mangle)]
 extern "system" fn ext4win_fast_io_query_admit(
@@ -244,13 +244,14 @@ unsafe extern "system" fn ext4win_fast_io_check_if_possible(
     }
 }
 
-/// Prepares a fixed record in driver-owned storage; C performs the guarded requestor copy.
+/// Encodes four timestamps and attributes into the C adapter's local basic-information record.
 /// # Safety
-/// Native code passes a coherent initialized snapshot and exclusive local output storage.
+/// The adapter must lend a coherent snapshot and a separate, exclusive basic-information
+/// record initialized through its padding. Neither pointer may refer to requestor storage.
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "the metadata encoder never touches external requestor mappings"
+    reason = "the native adapter lends a raw metadata snapshot and a zeroed FILE_BASIC_INFORMATION for local encoding"
 )]
 #[unsafe(no_mangle)]
 unsafe extern "system" fn ext4win_fast_io_basic_record(
@@ -276,13 +277,15 @@ unsafe extern "system" fn ext4win_fast_io_basic_record(
     }
 }
 
-/// Prepares standard information from the same committed snapshot and deletion projection.
+/// Encodes allocation, EOF, links and directory status. The fast path writes `DeletePending`
+/// as false; the native snapshot excludes namespace queries that require fallback.
 /// # Safety
-/// Native code passes a coherent initialized snapshot and exclusive local output storage.
+/// The adapter must lend a coherent snapshot and a separate, exclusive standard-information
+/// record initialized through its padding. Neither pointer may refer to requestor storage.
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "only local fixed metadata records enter Rust's aliasing model"
+    reason = "the snapshot and the zeroed FILE_STANDARD_INFORMATION are disjoint local records supplied by the C adapter"
 )]
 #[unsafe(no_mangle)]
 unsafe extern "system" fn ext4win_fast_io_standard_record(
@@ -306,13 +309,14 @@ unsafe extern "system" fn ext4win_fast_io_standard_record(
     }
 }
 
-/// Prepares network-open information without independent size or timestamp authority.
+/// Combines timestamps and attributes with allocation and EOF from the same snapshot.
 /// # Safety
-/// Native code passes a coherent initialized snapshot and exclusive local output storage.
+/// The adapter must lend a coherent snapshot and a separate, exclusive network-open record
+/// initialized through its padding. Neither pointer may refer to requestor storage.
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "the native requestor copy remains inside its SEH boundary"
+    reason = "Rust writes the zeroed FILE_NETWORK_OPEN_INFORMATION through a raw pointer before C publishes it to the requestor"
 )]
 #[unsafe(no_mangle)]
 unsafe extern "system" fn ext4win_fast_io_network_record(
@@ -342,11 +346,12 @@ unsafe extern "system" fn ext4win_fast_io_network_record(
 
 /// Restricts byte encoding to one initialized native local record, including its padding.
 /// # Safety
-/// `output` must identify aligned exclusive driver-owned storage for one initialized `T`.
+/// `output` must be aligned, exclusively writable and initialized for all `size_of::<T>()`
+/// bytes, including padding. The encoder must leave a valid native record on success.
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "the dedicated encoder borrows only native adapter stack storage"
+    reason = "the encoder exposes the whole raw record as mutable bytes, so the caller must initialize even its padding"
 )]
 unsafe fn encode_local<T>(
     output: *mut T,

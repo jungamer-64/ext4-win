@@ -909,11 +909,11 @@ impl<O> PreparedStorageCommand<O> {
         }
     }
 
-    /// Builds every private-IRP resource while preserving the command on failure.
+    /// Builds a private IRP from the prepared transfer and an already acquired rundown lease.
     /// # Errors
     ///
-    /// Returns the suspended command when IRP, MDL, envelope, or completion-rundown preparation
-    /// fails before registration.
+    /// Returns the command with its suspended operation on length conversion, IRP, stack, MDL or
+    /// envelope setup failure. No completion routine has been registered.
     #[cfg(not(test))]
     #[expect(
         clippy::result_large_err,
@@ -1239,9 +1239,9 @@ impl<O> VerifyingStorageCommand<O> {
         self.command.into_parts()
     }
 
-    /// Same-media acknowledgment consumes this gate and prepares a fresh private IRP.
+    /// Consumes same-media acknowledgment and prepares the next attempt with the retained transfer.
     /// # Errors
-    /// Returns an invalid attempt state with the original request and operation still owned.
+    /// If the attempt counter cannot advance, the error retains both request and operation.
     pub(crate) fn verified(
         mut self,
     ) -> Result<PreparedStorageCommand<O>, StorageCommandBuildError<O>> {
@@ -1301,7 +1301,7 @@ impl<O> RetryingStorageCommand<O> {
         self.command.into_parts()
     }
 
-    /// Consumes a scheduler retry permit and prepares a fresh private IRP attempt.
+    /// Consumes the retry permit and selects the lower operation for the retained phase and buffer.
     /// # Errors
     ///
     /// Returns an invariant error when the bounded attempt counter cannot advance.
@@ -1353,11 +1353,12 @@ pub enum StorageCommandStep<O> {
 }
 
 impl<O> CompletedLowerIrp<StorageCommand<O>> {
-    /// Validates one lower completion and advances its storage command without allocation.
+    /// Advances a lower completion without allocating. A failing status or unexpected byte count
+    /// returns `Ok(StorageCommandStep::Failed(_))` with the command and transfer still owned.
     /// # Errors
     ///
-    /// Returns an error only when a successful read-modify-write completion cannot be copied into
-    /// its prepared write buffer or command invariants are inconsistent.
+    /// Returns `Err` for an inconsistent request variant or an invalid copy range or length when
+    /// extracting read data or merging a write into the completed sector read.
     pub fn advance(self) -> DriverResult<StorageCommandStep<O>> {
         let Self {
             suspended: command,
@@ -1895,7 +1896,7 @@ mod tests {
     #[expect(
         clippy::panic,
         clippy::disallowed_macros,
-        reason = "test fixture and continuation-shape failures must terminate the storage protocol assertions"
+        reason = "the test must stop if a fixture cannot produce the expected verification gate or terminal write outcome"
     )]
     fn zero_progress_media_gate_requires_verification_and_preserves_the_exact_phase() {
         let Some(fixture) = storage_fixture() else {
@@ -1988,7 +1989,7 @@ mod tests {
     #[expect(
         clippy::panic,
         clippy::disallowed_macros,
-        reason = "test fixture and continuation-shape failures must terminate the storage protocol assertions"
+        reason = "the recovery fixture must yield SubmitNext after the sector read so the test can inspect the write override"
     )]
     fn mount_recovery_override_follows_the_exact_read_modify_write_phase() {
         let Some(fixture) = storage_fixture() else {
