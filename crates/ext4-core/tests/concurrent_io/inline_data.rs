@@ -464,6 +464,79 @@ fn full_inline_rewrites_keep_short_suffix_and_extent_fallback() -> Result<()> {
 }
 
 #[test]
+fn extending_partial_inline_writes_preserve_staged_bytes_through_conversion() -> Result<()> {
+    let mut fixture = inline_fixture()?;
+    let file = fixture.a;
+    let node = NodeId::File(file);
+    let tag = XattrName::new(XattrNamespace::User, b"tag")?;
+    fixture.mutate(|pass| {
+        let selected = pass.node(node)?;
+        pass.set_xattr(
+            selected,
+            XattrName::new(XattrNamespace::User, b"tag")?,
+            XattrValue::new(b"kept")?,
+        )?;
+        let target = pass.file(file)?;
+        pass.write_file_range(target, FileOffset::ZERO, &[b'p'; 58])?;
+        pass.write_file_range(target, FileOffset::from_bytes(56), b"WXYZ")?;
+        pass.write_file_range(target, FileOffset::from_bytes(60), b"tail")?;
+        pass.write_file_range(target, FileOffset::from_bytes(68), b"gap")
+    })?;
+    fixture.remount()?;
+    let mut expected = vec![b'p'; 56];
+    expected.extend_from_slice(b"WXYZtail");
+    expected.extend([0_u8; 4]);
+    expected.extend_from_slice(b"gap");
+    let mut inline = [0; 71];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut inline))?,
+        ReadBytes::from_usize(71)
+    );
+    assert_eq!(inline.as_slice(), expected);
+    let metadata = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(metadata.size().bytes(), 71);
+    assert_eq!(metadata.allocation_size().bytes(), 0);
+
+    // The larger partial write reaches the inline layout check before falling back.
+    let offset = fixture_inode_offset(&fixture.disk, node)?
+        .checked_add(128)
+        .ok_or(Error::DeviceRange)?;
+    let extra = usize::try_from(fixture_u32(&fixture.disk.filesystem, offset)? & 0xffff)
+        .map_err(|_| Error::ArithmeticOverflow)?;
+    let body = 128_usize.checked_sub(extra).ok_or(Error::InvalidInode)?;
+    let raw_capacity = 60_usize
+        .checked_add(body)
+        .ok_or(Error::ArithmeticOverflow)?;
+    assert!(raw_capacity >= 140);
+    fixture.mutate(|pass| {
+        let target = pass.file(file)?;
+        pass.write_file_range(target, FileOffset::from_bytes(71), b"again")?;
+        pass.write_file_range(target, FileOffset::from_bytes(136), b"edge")
+    })?;
+    fixture.remount()?;
+    expected.extend_from_slice(b"again");
+    expected.extend([0_u8; 60]);
+    expected.extend_from_slice(b"edge");
+    let mut actual = [0; 140];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+        ReadBytes::from_usize(140)
+    );
+    assert_eq!(actual.as_slice(), expected);
+    let metadata = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(metadata.size().bytes(), 140);
+    assert_eq!(metadata.allocation_size().bytes(), 4096);
+    assert_eq!(
+        fixture
+            .read(|pass| pass.read_xattr(node, &tag))?
+            .ok_or(Error::InvalidXattr)?
+            .bytes(),
+        b"kept"
+    );
+    Ok(())
+}
+
+#[test]
 fn inline_partial_edits_preserve_both_regions_and_public_attributes() -> Result<()> {
     let mut fixture = inline_fixture()?;
     let file = fixture.a;

@@ -372,20 +372,18 @@ impl MutationResolvePass<'_, '_, '_> {
                         // This write supplies the complete successor, including any extension.
                         bytes
                     } else {
-                        let mut payload = if total == previous.len() {
-                            // The parsed inode owns a copy; the raw record is still
-                            // the authoritative input if inline storage cannot fit.
-                            inode.into_inline_file_bytes()?
-                        } else {
-                            let mut payload = memory::repeated_vec(0, total)?;
-                            memory::copy_exact(
-                                payload
-                                    .get_mut(..previous.len())
-                                    .ok_or(Error::DeviceRange)?,
-                                previous,
-                            )?;
+                        // Keep the decoded prefix; conversion still reads the unchanged raw inode.
+                        let mut payload = inode.into_inline_file_bytes()?;
+                        let additional =
+                            total.checked_sub(payload.len()).ok_or(Error::DeviceRange)?;
+                        if additional != 0 {
                             payload
-                        };
+                                .try_reserve_exact(additional)
+                                .map_err(|_| Error::OutOfMemory)?;
+                            for _ in 0..additional {
+                                payload.try_push(0)?;
+                            }
+                        }
                         let start =
                             usize::try_from(offset.bytes()).map_err(|_| Error::DeviceRange)?;
                         let end = start
