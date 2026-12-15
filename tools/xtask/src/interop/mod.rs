@@ -902,7 +902,7 @@ fn mmp_time() -> TaskResult<ext4_core::MmpTime> {
 }
 /// Requests a new owner identity from the host RNG; fixture names and wall clocks are not entropy.
 /// # Errors
-/// Returns a host random-source failure before any media request.
+/// Propagates host entropy failures or exhaustion of core mount identities before media I/O.
 fn mmp_owner() -> TaskResult<ext4_core::MmpOwner> {
     let mut entropy = [0; 16];
     #[cfg(windows)]
@@ -1097,7 +1097,8 @@ fn current_ext4_time() -> TaskResult<ext4_core::Ext4Timestamp> {
 ///
 /// # Errors
 ///
-/// Returns an error for lower storage I/O or a rejected clean-close transition.
+/// Propagates allocation, timestamp, storage and terminal clean-close failures. A suspended close
+/// resumes with the corresponding storage completion.
 fn complete_core_clean_close<S: HostStorage>(
     storage: &mut S,
     profile: &ext4_core::MountedProfile,
@@ -1308,7 +1309,8 @@ fn run_prepared_mutation_until_boundary(
 ///
 /// # Errors
 ///
-/// Returns an error for host I/O or a mismatching lower completion identity.
+/// Propagates host I/O, effect accounting and completion identity failures. Reaching the selected
+/// cut returns `BoundarySequence::Stopped` rather than an error.
 fn complete_boundary_sequence<Next>(
     storage: &mut CrashStorageAdapter,
     controller: &mut EffectBoundaryController,
@@ -1335,7 +1337,8 @@ fn complete_boundary_sequence<Next>(
 ///
 /// # Errors
 ///
-/// Returns an error for host I/O or a mismatching lower completion identity.
+/// Propagates host I/O, effect accounting and completion identity failures. The chosen cut returns
+/// `Ok(None)` instead of fabricating a completion.
 fn complete_boundary_transfer<Next>(
     storage: &mut CrashStorageAdapter,
     controller: &mut EffectBoundaryController,
@@ -1652,7 +1655,8 @@ where
 ///
 /// # Errors
 ///
-/// Returns an error for image I/O, mount/read suspension, the terminal read result, or clean close.
+/// Propagates image, mount, observed-read and clean-close failures. Suspended reads resume after
+/// storage completion; only the successful read count is discarded.
 fn drive_internal_core_read<F, R>(image: &Path, read: F) -> TaskResult<R>
 where
     F: for<'storage, 'epoch> FnMut(
@@ -1667,8 +1671,8 @@ where
 ///
 /// # Errors
 ///
-/// Returns an error for image I/O, mount/read suspension, unexpected non-read I/O, the terminal
-/// read result, request-count overflow, or clean close.
+/// Propagates image, mount, read and clean-close errors. A non-read request during the observed
+/// read or an overflowing count fails the run; a suspended read is normal.
 fn drive_internal_core_read_observed<F, R>(image: &Path, read: F) -> TaskResult<(R, usize)>
 where
     F: for<'storage, 'epoch> FnMut(
@@ -1687,7 +1691,8 @@ where
 /// Drives a read and close in the admitted mounted view, including RO recovery views.
 ///
 /// # Errors
-/// Preserves storage, terminal read and close failures. The read itself must submit only reads.
+/// Propagates read-context, storage, terminal read and close failures. Rejects non-read requests
+/// from the operation or overflow of its lower-read count.
 fn drive_core_read_observed<F, R, S>(
     storage: &mut S,
     completed: ext4_core::CompletedMount,
@@ -1883,11 +1888,12 @@ impl ext4_core::CryptographicOperation for UnkeyedCryptographicOperation {
     }
 }
 
-/// Completes one core-owned request against a host file while retaining its transfer buffer.
+/// Executes a core request on its selected host-storage target and returns the original transfer.
 ///
 /// # Errors
 ///
-/// Returns an error for external-device requests, offset arithmetic, or host file I/O failure.
+/// Propagates the adapter's target lookup and I/O failures. An external-journal request is valid
+/// when the adapter has that second target.
 fn complete_file_request<S: HostStorage>(
     storage: &mut S,
     request: ext4_core::StorageRequest,
