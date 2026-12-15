@@ -136,6 +136,19 @@ struct PageImage {
     bytes: Vec<u8>,
 }
 
+impl PageImage {
+    /// Copies the latest image without changing its physical location.
+    /// # Errors
+    /// Propagates allocation failure when copying the page bytes.
+    fn try_copy(&self) -> Result<Self> {
+        Ok(Self {
+            page: self.page,
+            physical: self.physical,
+            bytes: memory::copied_slice(&self.bytes)?,
+        })
+    }
+}
+
 /// An existing radix link needs no owned parent; a missing link requires a postimage.
 enum RouteStep {
     /// Descend into the named child.
@@ -220,11 +233,7 @@ impl QuotaFileEdit {
     /// mapping, read and copy failures of `load_committed`.
     fn load(&mut self, view: &mut EpochReadView<'_, '_>, page: QuotaPage) -> Result<PageImage> {
         if let Some(staged) = self.pages.iter().find(|staged| staged.page == page) {
-            return Ok(PageImage {
-                page,
-                physical: staged.physical,
-                bytes: memory::copied_slice(&staged.bytes)?,
-            });
+            return staged.try_copy();
         }
         self.load_committed(view, page)
     }
@@ -250,16 +259,12 @@ impl QuotaFileEdit {
     /// Keeps a sole successor for each page across subjects which share one data page.
     /// # Errors
     /// Replacing an existing image needs no growth. Adding a page can fail allocation.
-    fn store(&mut self, image: PageImage) -> Result<()> {
-        if let Some(staged) = self
-            .pages
-            .iter_mut()
-            .find(|staged| staged.page == image.page)
-        {
+    fn store(pages: &mut Vec<PageImage>, image: PageImage) -> Result<()> {
+        if let Some(staged) = pages.iter_mut().find(|staged| staged.page == image.page) {
             *staged = image;
             return Ok(());
         }
-        self.pages.try_push(image)
+        pages.try_push(image)
     }
 
     /// Acquires a whole free page or appends a page to the quota inode.
@@ -333,7 +338,7 @@ impl QuotaFileEdit {
                 }
                 next_header.previous = None;
                 next_header.write(&mut next_page.bytes)?;
-                self.store(next_page)?;
+                Self::store(&mut self.pages, next_page)?;
             }
             self.header.available = data.next.take();
             data.write(&mut page.bytes)?;
@@ -341,7 +346,7 @@ impl QuotaFileEdit {
             self.header.available = Some(page.page);
         }
         let id = page.page;
-        self.store(page)?;
+        Self::store(&mut self.pages, page)?;
         Ok((id, crossings))
     }
 
@@ -377,7 +382,7 @@ impl QuotaFileEdit {
                         }
                         let mut page = self.load_committed(view, child)?;
                         let crossings = self.header.edit_record(&mut page.bytes, key, edit, now)?;
-                        self.store(page)?;
+                        Self::store(&mut self.pages, page)?;
                         return Ok(crossings);
                     }
                     child
@@ -386,7 +391,7 @@ impl QuotaFileEdit {
                     if terminal {
                         let (child, crossings) = self.insert(view, &route, key, edit, now)?;
                         self.header.insert_route(&mut current.bytes, digit, child)?;
-                        self.store(current)?;
+                        Self::store(&mut self.pages, current)?;
                         return Ok(crossings);
                     }
                     let page = self.allocate_page(view)?;
@@ -394,9 +399,9 @@ impl QuotaFileEdit {
                     if route.contains(&Some(child)) {
                         return Err(Error::InvalidQuota);
                     }
-                    self.store(page)?;
+                    Self::store(&mut self.pages, page)?;
                     self.header.insert_route(&mut current.bytes, digit, child)?;
-                    self.store(current)?;
+                    Self::store(&mut self.pages, current)?;
                     child
                 }
             };
@@ -409,15 +414,31 @@ impl QuotaFileEdit {
     /// # Errors
     /// Returns metadata, I/O, extent growth, or physical space exhaustion errors.
     fn stage(mut self, mutation: &mut MetadataMutation<'_, '_>, id: InodeId) -> Result<()> {
-        if self.stream.header != self.header {
-            let mut info = self.load(&mut mutation.volume, QuotaPage::INFO)?;
+        let predecessor = self.stream.header;
+        let growing = predecessor.end() != self.header.end();
+        if predecessor != self.header {
+            let mut info = if let Some(staged) = self
+                .pages
+                .iter()
+                .find(|image| image.page == QuotaPage::INFO)
+            {
+                let info = staged.try_copy()?;
+                drop(self.stream);
+                info
+            } else {
+                let (physical, bytes) = self.stream.into_info_page(&mut mutation.volume)?;
+                PageImage {
+                    page: QuotaPage::INFO,
+                    physical: Some(physical),
+                    bytes,
+                }
+            };
             self.header.write_inventory(&mut info.bytes)?;
-            self.store(info)?;
+            Self::store(&mut self.pages, info)?;
+        } else {
+            drop(self.stream);
         }
-        let growing = self.stream.header.end() != self.header.end();
-        // Postimages own their bytes and offsets. Release the old mapping path
-        // and routing page before loading a growth tree or staging any writes.
-        drop(self.stream);
+        // Extent growth and writes need only the owned postimages, not the predecessor mapping.
         let mut growth = if growing {
             let (raw, inode) = mutation
                 .volume

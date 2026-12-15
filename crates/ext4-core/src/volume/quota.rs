@@ -106,6 +106,17 @@ impl QuotaStream {
         Ok((physical, &self.page))
     }
 
+    /// Ends the stream with its complete, owned information page.
+    /// # Errors
+    /// Propagates mapping, observation or metadata I/O failures without returning the buffer.
+    pub(super) fn into_info_page(
+        mut self,
+        view: &mut EpochReadView<'_, '_>,
+    ) -> Result<(ByteOffset, Vec<u8>)> {
+        let (physical, _) = self.buffered_page(view, QuotaPage::INFO)?;
+        Ok((physical, self.page))
+    }
+
     /// Looks up exactly one record by the four radix bytes of its 32-bit identity.
     ///
     /// # Errors

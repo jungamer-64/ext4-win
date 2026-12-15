@@ -429,11 +429,12 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
     use core::num::NonZeroU64;
     use ext4_core::{QuotaBlocks, QuotaSpaceLimits, QuotaSubject};
 
+    const INFO_TAIL: u32 = u32::from_le_bytes(*b"info");
     // An empty vfsv1 user ledger has only the info page and the radix root.
     let mut fixture = Fixture::new()?;
     let ledger = fixture.a;
     let mut bytes = vec![0; 2048];
-    for (offset, value) in [(0, 0xd9c0_1f11_u32), (4, 1), (20, 2)] {
+    for (offset, value) in [(0, 0xd9c0_1f11_u32), (4, 1), (20, 2), (1020, INFO_TAIL)] {
         for (target, byte) in bytes.iter_mut().skip(offset).zip(value.to_le_bytes()) {
             *target = byte;
         }
@@ -447,8 +448,14 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
         Ok(())
     })?;
     let node = NodeId::File(ledger);
-    let size = fixture_inode_offset(&fixture.disk, node)?
-        .checked_add(4)
+    let inode = fixture_inode_offset(&fixture.disk, node)?;
+    let size = inode.checked_add(4).ok_or(Error::ArithmeticOverflow)?;
+    // The fixture starts with a depth-zero extent at logical block zero; its
+    // 4 KiB physical block contains the INFO page throughout growth.
+    let initial_extent = inode.checked_add(60).ok_or(Error::ArithmeticOverflow)?;
+    let info_page = usize::try_from(fixture_u32(&fixture.disk.filesystem, initial_extent)?)
+        .map_err(|_| Error::ArithmeticOverflow)?
+        .checked_mul(4096)
         .ok_or(Error::ArithmeticOverflow)?;
     // Declare the allocated stream in s_usr_quota_inum and reseal the superblock.
     for (target, byte) in fixture
@@ -465,6 +472,18 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
     let subject = QuotaSubject::User(Ext4Uid::from_u32(2000));
     assert_eq!(fixture.read(|pass| pass.quota_record(subject))?, None);
     let free = fixture.epoch.geometry().free_cluster_count().as_u64();
+    let check_info = |disk: &Disk, available| -> Result<()> {
+        let field = |offset| {
+            let absolute = info_page
+                .checked_add(offset)
+                .ok_or(Error::ArithmeticOverflow)?;
+            fixture_u32(&disk.filesystem, absolute)
+        };
+        assert_eq!(field(20)?, 6);
+        assert_eq!(field(28)?, available);
+        assert_eq!(field(1020)?, INFO_TAIL);
+        Ok(())
+    };
     for limit in [32, 64] {
         let hard = NonZeroU64::new(limit).map(QuotaBlocks::from_nonzero_kib);
         fixture.mutate(|pass| {
@@ -492,7 +511,41 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
                 .checked_add(1),
             Some(free)
         );
+        check_info(&fixture.disk, 5)?;
     }
+
+    // These subjects share the same radix route and fill the existing data page.
+    // This clears the available head without appending another ledger page.
+    let hard = NonZeroU64::new(96).map(QuotaBlocks::from_nonzero_kib);
+    fixture.mutate(|pass| {
+        for uid in 2001..=2013 {
+            pass.set_quota_space_limits(
+                QuotaSubject::User(Ext4Uid::from_u32(uid)),
+                QuotaSpaceLimits { soft: None, hard },
+            )?;
+        }
+        Ok(())
+    })?;
+    fixture.remount()?;
+    let last = QuotaSubject::User(Ext4Uid::from_u32(2013));
+    let record = fixture
+        .read(|pass| pass.quota_record(last))?
+        .ok_or(Error::InvalidQuota)?;
+    assert_eq!(record.space_hard_limit, hard);
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, size)?,
+        prior_eof.max(6 * 1024)
+    );
+    assert_eq!(
+        fixture
+            .epoch
+            .geometry()
+            .free_cluster_count()
+            .as_u64()
+            .checked_add(1),
+        Some(free)
+    );
+    check_info(&fixture.disk, 0)?;
     Ok(())
 }
 
