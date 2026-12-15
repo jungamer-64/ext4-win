@@ -454,7 +454,7 @@ impl KernelFileObject {
     /// Publishes one already range-checked current-byte offset.
     #[expect(
         unsafe_code,
-        reason = "publishes the file position into the I/O Manager-owned FILE_OBJECT through its raw pointer"
+        reason = "the operation retains the FILE_OBJECT across the I/O and publishes the prechecked signed cursor through its raw pointer after success"
     )]
     pub(super) fn write_current_byte_offset(self, position: i64) {
         unsafe {
@@ -556,14 +556,15 @@ impl ActiveFileObject<'_> {
         }
     }
 
-    /// Writes the synchronized current position while the owning operation is serialized.
+    /// Writes a signed position through the active FILE_OBJECT view. Explicit position changes
+    /// can target asynchronous handles; automatic updates skip them and paging I/O.
     #[expect(
         unsafe_code,
-        reason = "publishes the file position into the I/O Manager-owned FILE_OBJECT through its raw pointer"
+        reason = "the live view supplies the raw FILE_OBJECT for an explicit position change or an automatic update after synchronous handle I/O"
     )]
     pub(super) fn write_current_byte_offset(self, position: i64) {
         unsafe {
-            // SAFETY: The caller has validated synchronous-handle serialization and this active
+            // SAFETY: The caller must serialize the position write. This active
             // view keeps the FILE_OBJECT live for the write.
             (*self.as_ptr()).CurrentByteOffset = LARGE_INTEGER { QuadPart: position };
         }

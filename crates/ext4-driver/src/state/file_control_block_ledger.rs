@@ -695,7 +695,7 @@ struct ExistingFileControlBlockOpen {
     volume: NonNull<VolumeControlBlock>,
     /// Write-only event capability inherited from the mounted volume owner.
     trace: OperationalTrace,
-    /// Durable size snapshot used if construction creates the FCB.
+    /// Committed metadata and source epoch for this existing stream if it needs a new FCB.
     stream: CommittedNodeStreamMetadata,
     /// FILE_OBJECT whose share claim is being published.
     file_object: KernelFileObject,
@@ -712,7 +712,7 @@ struct ExistingFileControlBlockOpen {
 struct FileControlBlockOpen {
     /// Mounted-volume identity that owns the stream.
     volume: NonNull<VolumeControlBlock>,
-    /// Durable size snapshot used if construction creates the FCB.
+    /// Committed metadata and source epoch supplied when constructing an FCB.
     stream: CommittedNodeStreamMetadata,
     /// Write-only event capability inherited from the mounted volume owner.
     trace: OperationalTrace,

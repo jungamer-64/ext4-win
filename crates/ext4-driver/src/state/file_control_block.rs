@@ -268,7 +268,7 @@ impl FileControlBlock {
         not(test),
         expect(
             unsafe_code,
-            reason = "the consuming dispatch target transfers its one live IRP to FsRtl"
+            reason = "consuming the dispatch target removes the driver completion owner before the native lock package takes the IRP and its file-lock completion context"
         )
     )]
     pub(crate) fn process_byte_range_lock(
@@ -299,7 +299,7 @@ impl FileControlBlock {
         not(test),
         expect(
             unsafe_code,
-            reason = "the consuming dispatch target transfers its one live IRP to FsRtl"
+            reason = "the live file retains the ledger while the FCB samples its open count, then the consumed target transfers the IRP to the stream oplock package"
         )
     )]
     pub(crate) fn process_oplock_fsctrl(&self, target: DispatchTarget) -> wdk_sys::NTSTATUS {
