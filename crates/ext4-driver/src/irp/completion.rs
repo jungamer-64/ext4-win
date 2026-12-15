@@ -202,10 +202,10 @@ struct ReparseBytes {
 }
 
 impl ReparseBytes {
-    /// Allocates zero-initialized storage of exactly `length` nonzero bytes.
+    /// Allocates `length` zeroed bytes. The reparse packer has already rejected a zero length.
     /// # Errors
     ///
-    /// Returns an error when the length is not representable or the allocation fails.
+    /// The native path rejects an unrepresentable size or a failed pool allocation.
     #[cfg_attr(
         not(test),
         expect(
