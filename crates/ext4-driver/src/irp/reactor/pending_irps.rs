@@ -524,7 +524,8 @@ impl CompletionReactor {
         }
     }
 
-    /// Publishes a pending IRP to the CSQ, then wakes the reactor for its admission event.
+    /// Queues finalization on the separate terminal FIFO and other requests on the CSQ, then wakes
+    /// the reactor for admission.
     #[expect(
         unsafe_code,
         reason = "enqueueing moves a raw IRP into the native cancel-safe queue or the lock-protected terminal FIFO"
@@ -577,7 +578,7 @@ impl CompletionReactor {
         self.wake();
     }
 
-    /// Removes the next queued IRP matching an optional synchronous selection.
+    /// Removes a matching CSQ request. The non-cancellable terminal FIFO is separate.
     #[expect(
         unsafe_code,
         reason = "removal takes the next raw IRP from the native cancel-safe queue, or from the test list under the test reactor"
@@ -746,11 +747,11 @@ impl CompletionReactor {
         }
     }
 
-    /// Converts pending CSQ ownership into explicit operation admission events.
+    /// Reserves a worker notification before taking a terminal or CSQ request into an active slot.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "admission removes raw IRPs from the cancel-safe queue and converts each into a uniquely owned completion owner"
+        reason = "removal from either queue gives the actor one live IRP to pair with its pre-reserved worker notification"
     )]
     pub(super) fn admit_pending_requests(&self) -> bool {
         if self.state() != ReactorState::Running {

@@ -10,12 +10,12 @@ pub(super) enum TimerDelay {
     /// Ownership or other complete observation interval.
     ObservationSeconds(u32),
 }
-/// Address-stable timer/DPC envelope for one bounded retry slot.
+/// Address-stable timer and DPC for one operation slot, shared by retry and observation delays.
 #[repr(C)]
 pub(super) struct OperationTimerEnvelope {
     /// Native one-shot timer.
     pub(super) timer: UnsafeCell<wdk_sys::KTIMER>,
-    /// Native DPC publishing only a slot-generation event.
+    /// Native DPC that signals the slot index; the actor reads the generation separately.
     pub(super) dpc: UnsafeCell<wdk_sys::KDPC>,
     /// Stable owning reactor, null only before final-address initialization.
     reactor: AtomicPtr<CompletionReactor>,
@@ -45,7 +45,7 @@ impl OperationTimerEnvelope {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "the native KTIMER and KDPC are initialized in place at the envelope's final address with a raw reactor context"
+        reason = "the DPC retains the final envelope address as its raw context and loads the reactor through that envelope"
     )]
     pub(super) unsafe fn initialize(&self, reactor: NonNull<CompletionReactor>) {
         unsafe {
@@ -63,7 +63,7 @@ impl OperationTimerEnvelope {
         self.reactor.store(reactor.as_ptr(), Ordering::Release);
     }
 
-    /// Arms one concrete fixed-delay retry for the current slot generation.
+    /// Records the slot generation and arms a one-shot retry or observation interval.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
@@ -108,13 +108,13 @@ impl OperationTimerEnvelope {
 
 #[expect(
     unsafe_code,
-    reason = "the DPC reads the envelope from arbitrary processors; native timer state is immutable after initialization and callbacks publish only atomics"
+    reason = "the native timer and DPC have fixed addresses; the callback reads the slot index and signals it atomically without borrowing the operation"
 )]
 // SAFETY: Native timer/DPC state is initialized once at a stable address; callbacks publish only
 // atomics and the reactor thread exclusively owns operation payloads.
 unsafe impl Sync for OperationTimerEnvelope {}
 
-/// Actor-owned arming state for the one shared delayed-close timer.
+/// Actor-owned arming state for delayed close or a media-ownership deadline.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ActorTimerState<D> {
     /// No timer or DPC event remains outstanding.
@@ -226,11 +226,11 @@ impl ActorTimerEnvelope {
         }
     }
 
-    /// Cancels an armed timer during reactor drain when its DPC has not already been queued.
+    /// Cancels a delayed-close or ownership timer if its DPC has not already been queued.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "terminal actor drain owns cancellation of the shared delayed-close timer"
+        reason = "only the actor cancels its armed timer; it must retain the obligation when the DPC wins"
     )]
     pub(super) fn cancel(&self) -> bool {
         unsafe {
@@ -242,7 +242,7 @@ impl ActorTimerEnvelope {
 
 #[expect(
     unsafe_code,
-    reason = "native timer state is stable and callbacks publish only atomics plus the wake event"
+    reason = "the actor owns timer transitions; the DPC reads the fixed purpose, sets its atomic ready flag and wakes the reactor"
 )]
 // SAFETY: Initialization fixes the envelope address before publication. Only the reactor actor
 // arms/cancels it, and the DPC touches atomic callback state until terminal DPC flush.
@@ -291,7 +291,7 @@ unsafe extern "C" fn actor_timer_dpc(
     reactor.wake();
 }
 
-/// DPC callback publishing one concrete retry-timer event without touching operation state.
+/// Sets the slot-ready bit and wakes the actor, which matches the armed generation to its payload.
 /// # Safety
 ///
 /// `context` must point to the address-stable [`OperationTimerEnvelope`] installed in the reactor.
@@ -360,7 +360,7 @@ impl CompletionReactor {
         }
     }
 
-    /// Cancels the shared timer as reactor drain begins, or waits for its already-queued DPC.
+    /// Cancels delayed close during drain or when no pending resident remains. A queued DPC wins.
     #[cfg(not(test))]
     pub(super) fn cancel_delayed_close_timer(&self) -> bool {
         if self.delayed_close_timer_state() == ActorTimerState::Idle {
@@ -553,7 +553,8 @@ impl CompletionReactor {
         timer.arm(identity.generation(), TimerDelay::Retry(delay));
     }
 
-    /// Consumes timer events published by DPC callbacks and builds a fresh private IRP attempt.
+    /// Resumes the retry, wait or observation for each ready slot. Only a permitted storage
+    /// retry builds a fresh private IRP here.
     #[cfg(not(test))]
     pub(super) fn drain_retry_events(&self) -> bool {
         let mut ready = self.timer_ready.swap(0, Ordering::AcqRel);
