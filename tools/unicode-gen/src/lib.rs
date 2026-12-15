@@ -225,12 +225,14 @@ fn generate_mappings(properties: &Properties) -> GenerationResult<GeneratedMappi
 /// Returns a normalization conformance failure.
 fn validate_normalization(properties: &Properties, source: &str) -> GenerationResult<()> {
     let mut scratch = NormalizationScratch::default();
+    let mut expected = Vec::new();
+    let mut input = Vec::new();
     for line in source.lines() {
         let fields = property_fields(line);
         if fields.is_empty() || field(&fields, 0)?.starts_with('@') {
             continue;
         }
-        let expected = sequence(field(&fields, 2)?)?;
+        refill_sequence(field(&fields, 2)?, &mut expected)?;
         if properties.normalize_stage(&expected, NormalizationStage::Canonical, &mut scratch)?
             != expected
         {
@@ -239,11 +241,9 @@ fn validate_normalization(properties: &Properties, source: &str) -> GenerationRe
             );
         }
         for index in [0, 1] {
-            if properties.normalize_stage(
-                &sequence(field(&fields, index)?)?,
-                NormalizationStage::Canonical,
-                &mut scratch,
-            )? != expected
+            refill_sequence(field(&fields, index)?, &mut input)?;
+            if properties.normalize_stage(&input, NormalizationStage::Canonical, &mut scratch)?
+                != expected
             {
                 return Err(io::Error::other(format!(
                     "Unicode canonical equivalence failed: {line}"
@@ -251,13 +251,12 @@ fn validate_normalization(properties: &Properties, source: &str) -> GenerationRe
                 .into());
             }
         }
-        let compatibility_decomposed = sequence(field(&fields, 4)?)?;
+        // The canonical comparisons are finished; only the compatibility result is needed now.
+        refill_sequence(field(&fields, 4)?, &mut expected)?;
         for index in [3, 4] {
-            if properties.normalize_stage(
-                &sequence(field(&fields, index)?)?,
-                NormalizationStage::Canonical,
-                &mut scratch,
-            )? != compatibility_decomposed
+            refill_sequence(field(&fields, index)?, &mut input)?;
+            if properties.normalize_stage(&input, NormalizationStage::Canonical, &mut scratch)?
+                != expected
             {
                 return Err(io::Error::other(
                     "Unicode compatibility-column canonical decomposition failed",
@@ -425,6 +424,17 @@ fn hex(value: &str) -> GenerationResult<u32> {
 fn sequence(value: &str) -> GenerationResult<Vec<u32>> {
     value.split_whitespace().map(hex).collect()
 }
+
+/// Refills temporary conformance input without allocating a fresh sequence for every column.
+/// # Errors
+/// Returns an invalid code-point field in source order.
+fn refill_sequence(value: &str, output: &mut Vec<u32>) -> GenerationResult<()> {
+    output.clear();
+    for scalar in value.split_whitespace() {
+        output.push(hex(scalar)?);
+    }
+    Ok(())
+}
 /// Parses one inclusive Unicode property range.
 /// # Errors
 /// Returns malformed hexadecimal endpoints or a reversed range.
@@ -485,5 +495,20 @@ mod tests {
             capacity
         );
         Ok(())
+    }
+
+    /// Conformance columns change length across comparisons and rows.
+    /// # Errors
+    /// Returns a conformance failure if any of the valid rows is rejected.
+    #[test]
+    fn conformance_accepts_rows_with_different_sequence_lengths() -> GenerationResult<()> {
+        let source = concat!(
+            "@Part0 # Normalization examples\n",
+            "AC01;AC01;1100 1161 11A8;AC01;1100 1161 11A8; # Hangul with trailing Jamo\n",
+            "FB01;FB01;FB01;0066 0069;0066 0069; # fi ligature\n",
+            "0061;0061;0061;0061;0061;\n",
+            "AC00;AC00;1100 1161;AC00;1100 1161; # Hangul without trailing Jamo\n",
+        );
+        validate_normalization(&Properties::default(), source)
     }
 }
