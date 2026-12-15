@@ -1580,6 +1580,13 @@ impl EpochReadView<'_, '_> {
                 &self.superblock,
                 AllocationBitmapKind::Inode,
             )?,
+            AllocationBitmapInitialization::Uninitialized if position.group().as_u32() != 0 => {
+                // Only padding is reserved outside group zero. The checked slot is
+                // within InodesPerGroup, which already fits one bitmap block.
+                usize::try_from(self.superblock.block_size().bytes())
+                    .map_err(|_| Error::ArithmeticOverflow)?;
+                return Ok(None);
+            }
             AllocationBitmapInitialization::Uninitialized => {
                 // The first allocation can be staged while the committed group still
                 // has only its implicit bitmap, including any reserved inodes.
@@ -1859,12 +1866,14 @@ mod tests {
         let (mut image, length, epoch) = two_group_image()?;
         assert_eq!(epoch.superblock.inodes_per_group().as_u32(), 2048);
         // Group 0 has a stored bitmap and its root is allocated. Group 1 has
-        // INODE_UNINIT: quota's committed predecessor lookup needs just the descriptor.
+        // INODE_UNINIT: quota's committed predecessor lookup needs just the descriptor,
+        // including for the last inode in the group before bitmap padding.
         for (id, allocated, offsets) in [
             (12, false, [2048_u64, 68 * 1024].as_slice()),
             (2, true, [2048, 68 * 1024, 70 * 1024 + 256].as_slice()),
             (11, true, [2048, 68 * 1024, 70 * 1024 + 10 * 256].as_slice()),
             (2049, false, [2048].as_slice()),
+            (4096, false, [2048].as_slice()),
         ] {
             let id = InodeId::try_from(id)?;
             let mut transcript = StorageTranscript::new(StorageTarget::Filesystem, length);
