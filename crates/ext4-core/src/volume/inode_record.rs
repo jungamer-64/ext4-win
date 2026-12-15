@@ -425,7 +425,8 @@ impl LiveInodeRecord {
     /// Stages project metadata without overwriting an inode's xattr area.
     ///
     /// # Errors
-    /// Rejects a nonzero ID when the inode does not already declare space for the field.
+    /// Rejects a nonzero project ID without declared space. Layout checks, writing an ID
+    /// when the field is present and updating the inheritance flag can also fail.
     pub(super) fn set_project_attributes(
         &mut self,
         project: crate::ProjectAttributes,
@@ -568,23 +569,25 @@ impl LiveInodeRecord {
 
     /// Records an inode-status change without treating it as file access or content modification.
     /// # Errors
-    /// Returns timestamp encoding or inode-field boundary failures.
+    /// Rejects an invalid field layout or a change time that does not fit its encoding.
     pub(super) fn touch_metadata(&mut self, now: Ext4Timestamp) -> Result<()> {
         self.raw.touch_metadata(now)
     }
 
     /// Records a payload, size or directory-entry modification while preserving access time.
     /// # Errors
-    /// Returns timestamp encoding or inode-field boundary failures.
+    /// Propagates change-time errors, then modification-time errors. The change time may
+    /// already be staged if the second write fails.
     pub(super) fn touch_contents(&mut self, now: Ext4Timestamp) -> Result<()> {
         self.raw.touch_contents(now)
     }
 
-    /// Writes explicit ext4 inode timestamps.
+    /// Sets access, change and modification times, and creation time when supplied and
+    /// supported by the inode layout.
     /// # Errors
     ///
-    /// Returns an error when any explicit ext4 timestamp field or required extra timestamp storage
-    /// cannot be updated.
+    /// Propagates layout and timestamp encoding failures. A later failure does not undo
+    /// fields already staged in this inode record.
     pub(super) fn set_ext4_times(&mut self, times: Ext4Times) -> Result<()> {
         self.raw.set_ext4_times(times)
     }
@@ -695,7 +698,8 @@ impl LiveInodeRecord {
             .set_links_count(inode.links_count().directory_decremented()?)
     }
 
-    /// Decrements link count and returns the resulting live/deletion boundary.
+    /// Updates the count if links remain. The final unlink returns the deletion boundary
+    /// without writing a zero count here.
     /// # Errors
     ///
     /// Returns an error when the inode cannot be parsed or the still-linked count cannot be written
@@ -712,8 +716,8 @@ impl LiveInodeRecord {
     /// Serializes deletion state after final unlink.
     /// # Errors
     ///
-    /// Returns an error when deletion time, zeroed size and allocation fields, or the empty extent
-    /// root cannot be serialized.
+    /// Propagates change-time and deletion-time encoding errors, then failures clearing
+    /// the inode's storage and allocation fields.
     pub(super) fn delete(
         mut self,
         now: Ext4Timestamp,
@@ -1246,7 +1250,8 @@ impl RawInodeRecord<Vec<u8>> {
 
     /// Establishes every available timestamp when an inode first becomes live.
     /// # Errors
-    /// Returns timestamp encoding or inode-field boundary failures.
+    /// Propagates change, modification, access and optional creation time failures in that
+    /// order. Earlier fields may already have been written.
     fn initialize_timestamps(&mut self, now: Ext4Timestamp) -> Result<()> {
         self.touch_contents(now)?;
         self.set_timestamp_field(now, INODE_ATIME_OFFSET, INODE_ATIME_EXTRA_OFFSET)?;
@@ -1255,14 +1260,15 @@ impl RawInodeRecord<Vec<u8>> {
 
     /// Writes only inode status-change time for metadata changes.
     /// # Errors
-    /// Returns timestamp encoding or inode-field boundary failures.
+    /// Rejects a malformed layout or a change time outside the available encoding.
     fn touch_metadata(&mut self, now: Ext4Timestamp) -> Result<()> {
         self.set_timestamp_field(now, INODE_CTIME_OFFSET, INODE_CTIME_EXTRA_OFFSET)
     }
 
     /// Writes status-change and contents-modification times without implying a read.
     /// # Errors
-    /// Returns timestamp encoding or inode-field boundary failures.
+    /// A layout or epoch error can prevent writing either time. The change time is written
+    /// before the modification time.
     fn touch_contents(&mut self, now: Ext4Timestamp) -> Result<()> {
         self.touch_metadata(now)?;
         self.set_timestamp_field(now, INODE_MTIME_OFFSET, INODE_MTIME_EXTRA_OFFSET)
@@ -1320,11 +1326,12 @@ impl RawInodeRecord<Vec<u8>> {
         )
     }
 
-    /// Writes explicit ext4 inode timestamps.
+    /// Writes access, change and modification times in order. A requested creation time is
+    /// written only when its base field exists.
     /// # Errors
     ///
-    /// Returns an error when explicit timestamp fields or optional extra timestamp fields are not
-    /// writable.
+    /// Propagates the first layout or timestamp encoding failure without rolling back
+    /// previously written fields.
     pub(super) fn set_ext4_times(&mut self, times: Ext4Times) -> Result<()> {
         self.set_timestamp_field(
             times.accessed(),
