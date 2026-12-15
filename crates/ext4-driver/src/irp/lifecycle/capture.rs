@@ -252,7 +252,8 @@ impl CapturedReadOutput {
     /// Rust's aliasing model.
     /// # Errors
     ///
-    /// Returns an error when the selected range exceeds the prepared output.
+    /// Rejects overflow or a range beyond the captured capacity. A nonempty copy also
+    /// requires a usable address and representable mapping length.
     #[expect(
         unsafe_code,
         reason = "the pending IRP retains the opaque mapped output through this checked copy"
@@ -379,8 +380,8 @@ impl CapturedWriteInput {
     /// Snapshots one checked range without admitting requestor memory into Rust's aliasing model.
     /// # Errors
     ///
-    /// Returns an invariant error when `offset..offset + destination.len()` exceeds the captured
-    /// input.
+    /// Rejects overflow or a range beyond the captured input. A nonempty copy also
+    /// requires a usable address and representable mapping length.
     #[expect(
         unsafe_code,
         reason = "the pending IRP retains the opaque mapped input through this checked copy"

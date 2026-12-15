@@ -75,7 +75,8 @@ impl ActiveIrp<'_> {
     }
     /// Admits kernel-only callback controls before they can mutate native stream state.
     /// # Errors
-    /// Returns access-denied for user mode or an invalid requestor-mode value.
+    /// Rejects a nonkernel requestor with `AccessDenied`. If the kernel-mode constant
+    /// itself cannot be represented, returns `InternalInvariantViolation`.
     pub(crate) fn require_kernel_requestor(&self) -> DriverResult<()> {
         let kernel = wdk_sys::KPROCESSOR_MODE::try_from(wdk_sys::_MODE::KernelMode)
             .map_err(|_| DriverError::InternalInvariantViolation)?;
@@ -1312,8 +1313,8 @@ impl<'a> PendingIrpLease<'a> {
     /// Copies driver-owned bytes into this retained request's checked read-output window.
     /// # Errors
     ///
-    /// Returns an invariant error for another request kind or an out-of-range output window,
-    /// or preserves native copy failure. Capture storage cannot be replaced through this API.
+    /// Rejects another request kind, an invalid window or an unusable nonempty mapping
+    /// before copying. The native copy reports no status and does not replace the capture.
     pub(crate) fn copy_read_output(&mut self, offset: usize, source: &[u8]) -> DriverResult<()> {
         self.owner.context.read_mut()?.copy_window(offset, source)
     }
@@ -1391,7 +1392,8 @@ impl OwnedIrp {
     }
     /// Retains original captures while consuming the request's sole I/O Manager verify attempt.
     /// # Errors
-    /// Returns verify-required after the finite budget, without re-capturing requestor authority.
+    /// Returns `VerifyRequired` after the sole attempt and `InvalidDeviceRequest` for a
+    /// finalization context. Neither case recaptures requestor authority.
     pub(crate) fn claim_media_verification(&mut self) -> DriverResult<()> {
         self.context.claim_media_verification()
     }
