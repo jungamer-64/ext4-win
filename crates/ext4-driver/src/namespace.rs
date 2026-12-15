@@ -31,12 +31,7 @@ pub(crate) fn lookup_child(
     let mut found = None;
     let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
     while let Some(scanned) = read.next_directory_entry(&mut reader)? {
-        let name = match WindowsName::from_ext4(scanned.entry().name()) {
-            Ok(name) => name,
-            Err(DriverError::InvalidName) => continue,
-            Err(error) => return Err(error),
-        };
-        if lookup.matches(&name) {
+        if lookup.matches_visible_ext4(scanned.entry().name())? {
             if found.is_some() {
                 return Err(DriverError::AmbiguousName);
             }
@@ -407,12 +402,15 @@ mod tests {
             ("FILE~1.TXT", "File~1.TxtX", false),
             ("A\u{65e5}\u{1f4c1}", "a\u{65e5}\u{1f4c1}", true),
             ("A\u{65e5}\u{1f4c1}", "a\u{65e5}\u{1f4c2}", false),
+            ("\u{00c9}A\u{1f4c1}", "\u{00e9}a\u{1f4c1}", true),
+            ("E\u{0301}A\u{1f4c1}", "\u{00e9}a\u{1f4c1}", false),
         ] {
             let name = WindowsName::from_ext4(&Ext4Name::new(requested.as_bytes())?)?;
             let lookup = WindowsNameLookup::CaseInsensitive {
                 name: &name,
                 upcase: |unit| match unit {
                     0x61..=0x7a => unit ^ 0x20,
+                    0x00e9 => 0x00c9,
                     _ => unit,
                 },
             };
