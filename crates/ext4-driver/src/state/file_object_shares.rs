@@ -249,7 +249,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "the fixture exclusively owns unpublished stream share state"
+        reason = "the single-threaded fixture sets the initial share count before insertion, then the ledger and writeback lease retain the FCB while cleanup clears that count"
     )]
     fn close_writeback_retains_active_streams_through_last_close() -> DriverResult<()> {
         let volume_stream = VolumeStream::try_new_volume(
@@ -307,7 +307,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "the fixture exclusively owns unpublished stream share state"
+        reason = "the fixture initializes two handles before insertion and uses the ledger-retained FCB to clear both counters during single-threaded cleanup"
     )]
     fn ledger_reports_releasing_handles_against_the_current_generation() -> DriverResult<()> {
         let volume_stream = VolumeStream::try_new_volume(
