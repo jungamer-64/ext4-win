@@ -30,9 +30,11 @@ fn zero_interval(bytes: &[u8]) -> DriverResult<FrozenOperation> {
     })
 }
 
-/// Retain the exact target before passive writeback and mapped-section exclusion.
+/// Retains the target stream for passive writeback and mapped-section exclusion.
 /// # Errors
-/// The handle must grant positional writes for zeroing. Attributes suffice for sparse policy.
+/// Rejects an invalid request or file handle, a paging file, or insufficient access. Zeroing
+/// requires positional writes; changing sparse policy also accepts write-attributes access.
+/// Propagates input decoding and stream-freeze preparation failures.
 pub(super) fn prepare(
     mut request: PendingIrpLease<'_>,
     access: &MountedVolumeAccess<'_>,
