@@ -181,7 +181,8 @@ fn folded_lookup_and_resumed_htree_enumeration_publish_the_stored_spelling() -> 
         let parent = pass.directory(directory)?;
         let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
         let file = pass.create_file(parent, &stored, metadata)?;
-        for byte in b'a'..=b'p' {
+        // Include a fitting insertion after the long names force HTree conversion.
+        for byte in b'a'..=b'q' {
             pass.create_file(parent, &Ext4Name::new(&[byte; 255])?, metadata)?;
         }
         Ok(file.id())

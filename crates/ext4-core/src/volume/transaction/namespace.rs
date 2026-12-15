@@ -4,6 +4,7 @@ use core::ops::ControlFlow;
 
 use super::*;
 use crate::disk_format::inode::InodeInlineData;
+use crate::disk_format::name::NameSemantics;
 use crate::volume::htree::HtreePath;
 
 /// Existing target outcome for a replace-capable rename.
@@ -1581,15 +1582,28 @@ impl MetadataMutation<'_, '_> {
         let (leaf_physical, mut leaf) =
             self.read_mutation_directory_block(parent_inode, &tree, leaf_logical)?;
         let range = context.path.hash_range()?;
-        let mut entries = leaf.entries()?;
-        let names = self.volume.superblock.name_semantics(parent_inode)?;
-        range.validate_leaf(&entries, context.hash, names)?;
+        let (entries, names) = if let DirectoryIndexHash::Computed(scheme) = context.hash
+            && !parent_inode.protection().is_encrypted()
+            && !parent_inode.flags().has_casefold()
+        {
+            leaf.validate_bytewise_htree_leaf(scheme, range)?;
+            (None, NameSemantics::Bytewise)
+        } else {
+            let entries = leaf.entries()?;
+            let names = self.volume.superblock.name_semantics(parent_inode)?;
+            range.validate_leaf(&entries, context.hash, names)?;
+            (Some(entries), names)
+        };
         if leaf.insert(&entry)? {
             drop(entries);
             self.stage_directory_block(leaf_physical, leaf.into_bytes())?;
             return Ok(());
         }
-        // A no-fit insert leaves the validated entries unchanged, so the leaf image can go.
+        // A no-fit insert has not changed the image. Own the original rows only for a split.
+        let mut entries = match entries {
+            Some(entries) => entries,
+            None => leaf.entries()?,
+        };
         drop(leaf);
 
         if context.path.all_indexes_full()

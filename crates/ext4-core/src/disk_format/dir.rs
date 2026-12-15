@@ -1633,18 +1633,43 @@ impl DirectoryBlock {
         scheme: DirectoryHashScheme,
         range: impl FnOnce() -> Result<HtreeHashRange>,
     ) -> Result<Option<DirectoryEntry>> {
-        self.verify_leaf_checksum()?;
-        let bytes = self
-            .bytes
-            .get(..self.live_limit()?)
-            .ok_or(Error::InvalidDirectoryEntry)?;
         let mut selected = None;
-        self.visit_leaf_entries(bytes, |entry| {
+        self.check_bytewise_htree_leaf(scheme, range, |entry| {
             if selected.is_none() && entry.name() == name.bytes() {
                 selected = Some(entry.to_owned()?);
             }
             Ok(())
         })?;
+        Ok(selected)
+    }
+
+    /// Validates a plain indexed leaf without retaining any names.
+    /// # Errors
+    /// Returns checksum, record decoding or route validation failures.
+    pub(crate) fn validate_bytewise_htree_leaf(
+        &self,
+        scheme: DirectoryHashScheme,
+        range: HtreeHashRange,
+    ) -> Result<()> {
+        self.check_bytewise_htree_leaf(scheme, || Ok(range), |_| Ok(()))
+    }
+
+    /// Authenticates and decodes the full leaf before checking its dot and hash boundaries.
+    /// The decode callback may retain local data, but its caller may only use it on success.
+    /// # Errors
+    /// Propagates checksum, decoding, callback and routing failures.
+    fn check_bytewise_htree_leaf(
+        &self,
+        scheme: DirectoryHashScheme,
+        range: impl FnOnce() -> Result<HtreeHashRange>,
+        decoded: impl FnMut(DirectoryEntryView<'_>) -> Result<()>,
+    ) -> Result<()> {
+        self.verify_leaf_checksum()?;
+        let bytes = self
+            .bytes
+            .get(..self.live_limit()?)
+            .ok_or(Error::InvalidDirectoryEntry)?;
+        self.visit_leaf_entries(bytes, decoded)?;
         // Match the owned path's error order. Route checks follow all record decoding,
         // and every live name must belong to the range even after an exact hit.
         let range = range()?;
@@ -1656,8 +1681,7 @@ impl DirectoryBlock {
                 return Err(Error::InvalidDirectoryEntry);
             }
             range.validate_hash(scheme.hash(raw).major)
-        })?;
-        Ok(selected)
+        })
     }
 
     /// Visits borrowed live entries of a checksum-verified leaf in physical order.
@@ -2447,6 +2471,67 @@ mod tests {
             assert!(leaf.insert(&entry)?);
             assert_eq!(leaf.entries()?.as_slice(), core::slice::from_ref(&entry));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_indexed_leaf_validation_preserves_the_image_on_no_fit() -> Result<()> {
+        use super::super::name::NameSemantics;
+
+        let checksum = DirectoryChecksum::metadata_csum(ChecksumSeed::from_u32(7), inode(2)?, 0);
+        let scheme = DirectoryHashScheme::from_metadata(
+            DirectoryHashSeed::from_words([1, 2, 3, 4]),
+            DirectoryHashVersion::HalfMd4,
+            DirectoryHashSignedness::Signed,
+        );
+        let existing = DirectoryEntry::new(
+            inode(12)?,
+            &Ext4Name::new(&[b'x'; 52])?,
+            DirectoryEntryKind::File,
+        )?;
+        let mut leaf = DirectoryBlock::from_entries(
+            128,
+            checksum,
+            core::slice::from_ref(&existing),
+            DirectoryEntryEncoding::Standard,
+        )?;
+        let original = memory::copied_slice(leaf.bytes())?;
+        let range = HtreeHashRange::root();
+        range.validate_leaf(
+            &leaf.entries()?,
+            DirectoryIndexHash::Computed(scheme),
+            NameSemantics::Bytewise,
+        )?;
+        leaf.validate_bytewise_htree_leaf(scheme, range)?;
+        let outside = HtreeHashRange {
+            lower: scheme
+                .hash(existing.name().bytes())
+                .major
+                .checked_add(2)
+                .ok_or(Error::ArithmeticOverflow)?,
+            upper: None,
+        };
+        assert_eq!(
+            leaf.validate_bytewise_htree_leaf(scheme, outside),
+            Err(Error::InvalidDirectoryEntry)
+        );
+        let no_fit = DirectoryEntry::new(
+            inode(13)?,
+            &Ext4Name::new(&[b'y'; 52])?,
+            DirectoryEntryKind::File,
+        )?;
+        assert!(!leaf.insert(&no_fit)?);
+        assert_eq!(leaf.bytes(), original.as_slice());
+        assert_eq!(leaf.entries()?.as_slice(), core::slice::from_ref(&existing));
+
+        let fitting = DirectoryEntry::new(
+            inode(14)?,
+            &Ext4Name::new(b"fits")?,
+            DirectoryEntryKind::File,
+        )?;
+        assert!(leaf.insert(&fitting)?);
+        leaf.validate_bytewise_htree_leaf(scheme, range)?;
+        assert_eq!(leaf.entries()?, [existing, fitting]);
         Ok(())
     }
 
