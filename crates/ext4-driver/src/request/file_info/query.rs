@@ -697,11 +697,11 @@ pub(super) struct FileMetadata {
 /// Node kind projected to Windows information flags.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FileMetadataKind {
-    /// Regular file.
+    /// File-like stream with allocation, EOF and an unnamed data stream.
     File,
-    /// Directory.
+    /// Projects one namespace link and no data streams, regardless of the directory link count.
     Directory,
-    /// Symbolic link.
+    /// Native symbolic link, distinct from a regular node with a stored reparse attribute.
     Symlink,
 }
 
@@ -710,16 +710,16 @@ pub(super) enum FileMetadataKind {
 struct WindowsLinkInformation {
     /// Links whose deletion has not been requested.
     accessible_links: wdk_sys::ULONG,
-    /// All namespace links, including every accepted deferred deletion.
+    /// One link for a directory; otherwise the on-disk count including pending deletions.
     total_links: wdk_sys::ULONG,
-    /// Whether this handle selected a link whose deletion has been accepted.
+    /// True for a selected pending link or when no accessible links remain.
     deletion: bool,
     /// Whether the inode is a directory rather than a file-like node.
     directory: bool,
 }
 
 impl WindowsLinkInformation {
-    /// Projects ext4 link accounting into the Windows query-information contract.
+    /// Subtracts pending deletions after projecting directories as a single Windows link.
     ///
     /// # Errors
     ///
@@ -795,7 +795,8 @@ pub(super) fn metadata_from_node(
     Ok(crate::metadata::load_node_metadata(read, node_id)?.into())
 }
 
-/// Packs FILE_BASIC_INFORMATION.
+/// Writes the four basic timestamps and attributes. Inodes without a creation time
+/// use their change time for the creation field.
 /// # Errors
 ///
 /// Returns an error when the output buffer is too small for `FILE_BASIC_INFORMATION`.
@@ -817,7 +818,7 @@ fn pack_basic_information(
     )
 }
 
-/// Packs FILE_STANDARD_INFORMATION.
+/// Combines live stream allocation and EOF with the link count visible after pending deletions.
 /// # Errors
 ///
 /// Returns an error when link accounting is inconsistent or the output buffer is too small.
@@ -838,7 +839,7 @@ fn pack_standard_information(
     IrpCompletion::from_usize(record.write(output)?)
 }
 
-/// Packs FILE_STANDARD_LINK_INFORMATION.
+/// Reports accessible and total link counts separately, together with delete-pending state.
 /// # Errors
 ///
 /// Returns an error when delete-pending state contradicts the selected link accounting or the
@@ -882,7 +883,7 @@ fn pack_standard_link_information(
     IrpCompletion::from_usize(size)
 }
 
-/// Packs FILE_INTERNAL_INFORMATION.
+/// Writes the 64-bit file reference as `IndexNumber` without a volume serial.
 /// # Errors
 ///
 /// Returns an error when the output buffer is too small for `FILE_INTERNAL_INFORMATION`.
@@ -1054,8 +1055,11 @@ impl LinuxStat {
     }
 }
 
+/// Writes effective access after the common stat prefix and appends Linux identities and
+/// mode only for the extended record. The complete record must fit before any fields are written.
+///
 /// # Errors
-/// Validates the entire record capacity before exposing any identity or access fields.
+/// Rejects a short output buffer, inconsistent link accounting or a field that cannot be encoded.
 fn pack_stat(
     output: &mut [u8],
     metadata: FileMetadata,
@@ -1174,7 +1178,7 @@ fn pack_stat_basic_information(
     IrpCompletion::from_usize(size)
 }
 
-/// Packs FILE_CASE_SENSITIVE_INFORMATION from an optional directory comparison policy.
+/// Sets the case-sensitive flag only for a directory with that policy. Other handles report zero.
 /// # Errors
 ///
 /// Returns an error when the output buffer is too small for `FILE_CASE_SENSITIVE_INFORMATION`.
@@ -1216,7 +1220,7 @@ fn prepare_position_information(
     Ok((record, completion))
 }
 
-/// Packs FILE_POSITION_INFORMATION.
+/// Writes the captured signed `CurrentByteOffset` without reading or advancing the handle.
 /// # Errors
 ///
 /// Returns an error when the output buffer is too small for `FILE_POSITION_INFORMATION`.
@@ -1237,7 +1241,7 @@ fn information_position(file_object: ActiveFileObject<'_>) -> i64 {
     file_object.current_byte_offset()
 }
 
-/// Packs FILE_NETWORK_OPEN_INFORMATION.
+/// Uses the basic timestamps and attributes but gets allocation and EOF from the stream.
 /// # Errors
 ///
 /// Returns an error when the output buffer is too small for `FILE_NETWORK_OPEN_INFORMATION`.
@@ -1264,7 +1268,7 @@ fn pack_network_open_information(
     )
 }
 
-/// Packs FILE_ATTRIBUTE_TAG_INFORMATION.
+/// Pairs the projected attributes with a symlink tag, or zero for an ordinary node.
 /// # Errors
 ///
 /// Returns an error when the output buffer is too small for `FILE_ATTRIBUTE_TAG_INFORMATION`.
@@ -1654,9 +1658,9 @@ pub(super) const fn reparse_tag(reparse_point: FileMetadataReparsePoint) -> wdk_
     }
 }
 
-/// Offset of FileNameLength in FILE_NAME_INFORMATION.
+/// Offset of the byte count: required length for a path, copied length for a DOS alias.
 const FILE_NAME_INFORMATION_NAME_LENGTH_OFFSET: usize = 0;
-/// Offset of FileName in FILE_NAME_INFORMATION.
+/// The name starts immediately after the four-byte length, before any trailing ABI padding.
 const FILE_NAME_INFORMATION_NAME_OFFSET: usize = 4;
 /// Four-byte aligned header plus at least one WCHAR, as required by the query protocol.
 const FILE_NAME_INFORMATION_MIN_SIZE: usize = 8;
@@ -1664,7 +1668,7 @@ const FILE_NAME_INFORMATION_MIN_SIZE: usize = 8;
 /// Clears one fixed-size information record before its fields are encoded.
 /// # Errors
 ///
-/// Returns an error when `output` is smaller than `size`.
+/// Returns `BufferTooSmall` before clearing any bytes if the fixed file record will not fit.
 fn fixed_record_writer(output: &mut [u8], size: usize) -> DriverResult<LittleEndianOutput<'_>> {
     let record = output.get_mut(..size).ok_or(DriverError::BufferTooSmall)?;
     record.fill(0);

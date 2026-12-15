@@ -693,7 +693,10 @@ pub(crate) fn volume_bitmap(
 mod tests {
     use super::*;
 
-    /// Runs a single retrieval pass and transfers its completed bytes to the fixture.
+    /// Returns both the staged retrieval runs and their completion status for comparison.
+    ///
+    /// # Errors
+    /// Propagates errors from run observation, geometry, output sizing and staging.
     fn retrieval_pointers(
         start: VirtualCluster,
         geometry: ClusterGeometry,
@@ -705,7 +708,10 @@ mod tests {
         Ok((scratch.bytes, done))
     }
 
-    /// Runs a single range pass and transfers its completed bytes to the fixture.
+    /// Collects allocated intervals in the requested byte window together with the completion.
+    ///
+    /// # Errors
+    /// Propagates observation, interval arithmetic and output staging failures.
     fn allocated_ranges(
         start: FileOffset,
         end: u64,

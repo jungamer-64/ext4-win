@@ -376,8 +376,10 @@ impl CallerCapacity {
     }
 }
 
+/// Selects the capacity record without recomputing the caller's effective quota.
+///
 /// # Errors
-/// Returns an invalid query class, unrepresentable count, or a short output.
+/// Rejects other query classes, inconsistent geometry, unrepresentable counts or a short record.
 fn pack_capacity(
     class: QueryVolumeInformationClass,
     geometry: VolumeGeometry,
@@ -422,8 +424,10 @@ pub(crate) fn set(
     ))
 }
 
+/// Confirms that the request targets this mount through an active direct-volume open.
+///
 /// # Errors
-/// Requires an active direct-volume handle with write access on the issuing mount.
+/// Rejects a non-volume open, a foreign mount, a stale handle or missing data-write access.
 fn authorize_volume_change(
     active: &crate::irp::ActiveIrp<'_>,
     operations: &MountedVolumeAccess<'_>,
@@ -459,8 +463,10 @@ pub(super) fn prepare_control(
     })
 }
 
+/// Reads the default quota threshold, limit and control flags from the fixed volume record.
+///
 /// # Errors
-/// Volume-wide free-space management is unsupported. Accept only the three quota fields.
+/// Rejects a truncated record, nonzero free-space filtering fields or unsupported quota settings.
 fn decode_control_information(bytes: &[u8]) -> DriverResult<QuotaControl> {
     use wdk_sys::FILE_FS_CONTROL_INFORMATION as Control;
     if bytes.len() < core::mem::size_of::<Control>() {
@@ -563,10 +569,12 @@ fn volume_label_from_file_fs_label(input: &[u8]) -> DriverResult<Ext4VolumeLabel
     WindowsVolumeLabel::to_ext4(chunks.iter().copied().map(u16::from_le_bytes))
 }
 
-/// Packs `FILE_FS_VOLUME_INFORMATION`.
-/// # Errors
+/// Writes the serial and full UTF-16 label length, then copies the label bytes that fit.
+/// A truncated label returns a buffer-overflow completion with the initialized byte count.
 ///
-/// Returns an error when the UTF-16 label byte count overflows or the output buffer is too small.
+/// # Errors
+/// Returns `InfoLengthMismatch` below the eight-byte-aligned header minimum. Label
+/// projection and checked length or field encoding can also fail.
 fn pack_volume_information(
     serial_number: VolumeSerialNumber,
     label: Ext4VolumeLabel,
@@ -634,7 +642,7 @@ fn pack_volume_information(
     }
 }
 
-/// Packs `FILE_FS_SIZE_INFORMATION`.
+/// Reports caller-visible total and available units together with the cluster-to-sector ratio.
 /// # Errors
 ///
 /// Returns an error when ext4 cluster geometry cannot be represented in `FILE_FS_SIZE_INFORMATION`
@@ -678,10 +686,10 @@ fn pack_size_information(
     information_length(size)
 }
 
-/// Packs `FILE_FS_DEVICE_INFORMATION`.
-/// # Errors
+/// Copies the storage device type and characteristics into `FILE_FS_DEVICE_INFORMATION`.
 ///
-/// Returns an error when the output buffer is too small for `FILE_FS_DEVICE_INFORMATION`.
+/// # Errors
+/// Returns `InfoLengthMismatch` if the fixed device record will not fit.
 fn pack_device_information(
     device: FILE_FS_DEVICE_INFORMATION,
     output: &mut [u8],
@@ -705,11 +713,11 @@ fn pack_device_information(
     information_length(size)
 }
 
-/// Packs `FILE_FS_FULL_SIZE_INFORMATION`.
-/// # Errors
+/// Reports caller-limited space and the full free cluster count in separate fields.
+/// Unlike the extended record, actual availability here includes reserved free clusters.
 ///
-/// Returns an error when ext4 cluster geometry cannot be represented in
-/// `FILE_FS_FULL_SIZE_INFORMATION` or the output buffer is too small.
+/// # Errors
+/// Rejects counts outside the signed fields, invalid sector geometry or a short fixed record.
 fn pack_full_size_information(
     geometry: VolumeGeometry,
     caller: CallerCapacity,
@@ -824,11 +832,12 @@ fn pack_full_size_information_ex(
     information_length(size)
 }
 
-/// Packs `FILE_FS_ATTRIBUTE_INFORMATION`.
-/// # Errors
+/// Combines mounted feature flags with the component limit and filesystem name. A short
+/// name area returns a buffer-overflow completion but still reports the full name length.
 ///
-/// Returns an error when the filesystem name byte count overflows or the output buffer is too
-/// small.
+/// # Errors
+/// Returns `InfoLengthMismatch` if the fixed header does not fit, or an error if the
+/// name length or field ranges cannot be represented.
 fn pack_attribute_information(
     output: &mut [u8],
     access: ext4_core::MediaAccess,
@@ -906,10 +915,11 @@ fn pack_attribute_information(
     }
 }
 
-/// Reports the mounted user's ledger and whether the mount can enforce quota admission.
+/// Reports the default quota thresholds and mount policy, not an individual user's usage.
+/// A read-only mount with quota settings reports tracking rather than enforcement.
 ///
 /// # Errors
-/// Returns a native information-length mismatch for an incomplete control record.
+/// Rejects a short control record or a configured limit outside the signed byte range.
 fn pack_control_information(
     output: &mut [u8],
     access: ext4_core::MediaAccess,
@@ -940,7 +950,7 @@ fn pack_control_information(
     information_length(size)
 }
 
-/// Encodes the seven specification-defined ULONG fields without native padding or excess output.
+/// Encodes logical and physical sector sizes, flags and alignment offsets as seven `ULONG`s.
 /// # Errors
 ///
 /// Returns information length mismatch for fewer than 28 output bytes.
@@ -979,7 +989,7 @@ fn information_length(value: usize) -> DriverResult<IrpCompletion> {
 /// Clears one fixed-size WDK information record before its fields are encoded.
 /// # Errors
 ///
-/// Returns an error when `output` is smaller than `size`.
+/// Returns `InfoLengthMismatch` before clearing any bytes if the record will not fit.
 fn fixed_record_writer(output: &mut [u8], size: usize) -> DriverResult<LittleEndianOutput<'_>> {
     let record = output
         .get_mut(..size)
@@ -1153,6 +1163,9 @@ mod tests {
     }
 
     /// Keeps the synthetic device and backing bytes alive throughout a mounted actor turn.
+    ///
+    /// # Errors
+    /// Propagates image I/O, device construction, mount and test-closure failures.
     #[expect(
         unsafe_code,
         reason = "the synthetic device is retained beyond the lifetime of the mounted binding"
