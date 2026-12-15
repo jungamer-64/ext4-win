@@ -89,7 +89,8 @@ impl Device {
     }
     /// Drives actual request/flush/wait transitions; injection acts at an external effect boundary.
     /// # Errors
-    /// Preserves the terminal protocol failure or fixture failure.
+    /// Propagates injection, step-count and storage fixture errors. For a terminal protocol
+    /// failure, returns its reason rather than the entire failure object.
     fn run(
         &mut self,
         mut transition: MmpTransition,
@@ -123,7 +124,8 @@ impl Device {
     }
     /// Completes one whole acquire operation with no injected peer activity.
     /// # Errors
-    /// Returns the actual protocol outcome, including ownership competition.
+    /// Propagates read-write acquisition and protocol errors, including ownership contention.
+    /// A successful terminal event other than `Acquired` yields `MmpOwnershipLost`.
     fn acquired(&mut self) -> Result<MmpLease> {
         let transition = self.acquire(MediaAccess::ReadWrite)?;
         match self.run(transition, |_device, _step| Ok(()))? {

@@ -2677,10 +2677,10 @@ mod tests {
         )
     }
 
-    /// Converts fallible fixture construction into an assertion-friendly optional value.
+    /// Asserts successful fixture construction or field decoding before returning `Some`.
     /// # Panics
     ///
-    /// Panics when production constructors reject the fixed test fixture.
+    /// Panics on `Err`; callers cannot silently skip a check by treating it as `None`.
     fn test_value<T>(result: Result<T>) -> Option<T> {
         assert!(result.is_ok());
         result.ok()

@@ -921,11 +921,14 @@ mod tests {
         Ok(())
     }
 
+    /// Scans sparse prefixes whose terminal links share a data page, including the
+    /// largest quota key with and without its final link.
+    ///
     /// # Errors
     /// Propagates malformed fixture pages or a rejected route to a stored key.
     /// # Panics
-    /// A search that carries across two full digits must restart at the next prefix's
-    /// lowest record, even when both terminal links share one data page.
+    /// Fails if the scan skips the first matching key after a two-digit carry, wraps
+    /// past the maximum key or accepts a cycle in the fixture.
     #[test]
     fn sparse_quota_scan_carries_between_prefixes_and_stops_at_maximum() -> Result<()> {
         let mut info = [0_u8; 32];
