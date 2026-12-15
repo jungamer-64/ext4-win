@@ -152,6 +152,15 @@ fn full_cluster_bitmap_target<'out>(
     Some((output.get_mut(start..end)?, next))
 }
 
+/// Clears the suffix beyond the byte-aligned prefix already overwritten by whole-group reads.
+/// # Errors
+/// Returns an unrepresentable or out-of-bounds prefix.
+fn clear_cluster_bitmap_suffix(output: &mut [u8], direct_bits: u64) -> Result<()> {
+    let bytes = usize::try_from(direct_bits / 8).map_err(|_| Error::ArithmeticOverflow)?;
+    output.get_mut(bytes..).ok_or(Error::DeviceRange)?.fill(0);
+    Ok(())
+}
+
 impl EpochReadView<'_, '_> {
     /// Allocation is read under block-group resource dependencies, so a suspended bitmap cannot
     /// be interpreted with a later allocation publication. Descriptor-selected metadata locations
@@ -175,8 +184,8 @@ impl EpochReadView<'_, '_> {
             .checked_mul(8)
             .ok_or(Error::ArithmeticOverflow)?;
         let count = crate::ClusterCount::new(capacity.min(remaining))?;
-        output.fill(0);
         let mut cursor = 0_u64;
+        let mut needs_clear = true;
         let mut layouts = None;
         while cursor < count.as_u64() {
             let address = ClusterAddress::new(
@@ -227,6 +236,11 @@ impl EpochReadView<'_, '_> {
                     )?
                 }
             };
+            if needs_clear {
+                // Only whole, byte-aligned reads have advanced the cursor before this point.
+                clear_cluster_bitmap_suffix(output, cursor)?;
+                needs_clear = false;
+            }
             let first = self.superblock.cluster_bit_in_group(address, group)?;
             let available = self
                 .superblock
@@ -261,6 +275,10 @@ impl EpochReadView<'_, '_> {
                 }
             }
             cursor = cursor.checked_add(take).ok_or(Error::ArithmeticOverflow)?;
+        }
+        if needs_clear {
+            // Every covered byte came from a whole-group read. Clear only excess capacity.
+            clear_cluster_bitmap_suffix(output, cursor)?;
         }
         Ok(count)
     }
@@ -1761,18 +1779,30 @@ mod tests {
     ///
     /// # Errors
     /// Propagates file access and superblock parsing errors, or failure to issue a mount identity.
-    fn two_group_image() -> Result<(std::fs::File, DeviceLength, CommittedEpoch)> {
+    fn two_group_image(
+        full_final_group: bool,
+    ) -> Result<(std::fs::File, DeviceLength, CommittedEpoch)> {
         let mut image = std::fs::File::open(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tools/xtask/fixtures/journal/external-1k-v2-32.filesystem.img"
         ))
         .map_err(|_| Error::DeviceIo)?;
-        let length = DeviceLength::from_bytes(image.metadata().map_err(|_| Error::DeviceIo)?.len());
+        let mut length = image.metadata().map_err(|_| Error::DeviceIo)?.len();
         let mut primary = [0_u8; 1024];
         image
             .seek(SeekFrom::Start(1024))
             .and_then(|_| image.read_exact(&mut primary))
             .map_err(|_| Error::DeviceIo)?;
+        if full_final_group {
+            // Model one additional backing block. The existing final padding bit is already set,
+            // so the same checksummed bitmap represents that extra cluster as allocated.
+            let blocks = le_u32(&primary, disk_offset(4))?
+                .checked_add(1)
+                .ok_or(Error::ArithmeticOverflow)?;
+            put_le_u32(&mut primary, disk_offset(4), blocks)?;
+            Superblock::refresh_checksum(&mut primary)?;
+            length = length.checked_add(1024).ok_or(Error::ArithmeticOverflow)?;
+        }
         let superblock = Superblock::parse_read_only(&primary)?;
         let epoch = CommittedEpoch::initial(
             superblock,
@@ -1785,7 +1815,56 @@ mod tests {
             None,
         );
 
-        Ok((image, length, epoch))
+        Ok((image, DeviceLength::from_bytes(length), epoch))
+    }
+
+    /// Drives a bitmap observation through exact fixture reads with fresh dirty scratch each pass.
+    /// # Errors
+    /// Returns fixture range, I/O, or observation failures.
+    /// # Panics
+    /// Fails if a pass does not suspend or requests a different fixture offset or width.
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "the harness compares completed reads and packed bits with the fixture"
+    )]
+    fn replay_cluster_bitmap(
+        image: &mut std::fs::File,
+        transcript: &mut StorageTranscript,
+        epoch: &CommittedEpoch,
+        start: ClusterAddress,
+        output: &mut [u8],
+    ) -> Result<crate::ClusterCount> {
+        // The descriptors share block 2. Both initialized bitmaps are in the first flex group.
+        for block in [2_u64, 66, 67] {
+            output.fill(0xa5);
+            assert_eq!(
+                EpochReadView::committed(OperationDevice::new(transcript), epoch)
+                    .read_cluster_bitmap(start, output),
+                Err(Error::OperationSuspended)
+            );
+            let mut request = transcript.take_pending_request()?;
+            let StorageRequest::Read {
+                target: StorageTarget::Filesystem,
+                offset,
+                buffer,
+            } = &mut request
+            else {
+                return Err(Error::DeviceIo);
+            };
+            assert_eq!(Some(offset.get()), block.checked_mul(1024));
+            assert_eq!(buffer.len(), 1024);
+            image
+                .seek(SeekFrom::Start(offset.get()))
+                .and_then(|_| image.read_exact(buffer))
+                .map_err(|_| Error::DeviceIo)?;
+            transcript.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                1024,
+            ))?;
+        }
+        output.fill(0xa5);
+        EpochReadView::committed(OperationDevice::new(transcript), epoch)
+            .read_cluster_bitmap(start, output)
     }
 
     /// # Errors
@@ -1798,37 +1877,16 @@ mod tests {
         reason = "the harness compares completed reads and packed bits with the fixture"
     )]
     fn cluster_bitmap_replays_a_full_group_and_packs_the_short_final_group() -> Result<()> {
-        let (mut image, length, epoch) = two_group_image()?;
+        let (mut image, length, epoch) = two_group_image(false)?;
         let mut transcript = StorageTranscript::new(StorageTarget::Filesystem, length);
         let mut output = memory::repeated_vec(0xa5, 2048)?;
-        // The descriptors share block 2. Both initialized bitmaps are in the first flex group.
-        for block in [2_u64, 66, 67] {
-            output.fill(0xa5);
-            assert_eq!(
-                EpochReadView::committed(OperationDevice::new(&mut transcript), &epoch)
-                    .read_cluster_bitmap(ClusterAddress::new(0), &mut output),
-                Err(Error::OperationSuspended)
-            );
-            let mut request = transcript.take_pending_request()?;
-            let StorageRequest::Read {
-                target: StorageTarget::Filesystem,
-                offset,
-                buffer,
-            } = &mut request
-            else {
-                return Err(Error::DeviceIo);
-            };
-            assert_eq!(offset.get(), block * 1024);
-            assert_eq!(buffer.len(), 1024);
-            image
-                .seek(SeekFrom::Start(offset.get()))
-                .and_then(|_| image.read_exact(buffer))
-                .map_err(|_| Error::DeviceIo)?;
-            transcript.complete(StorageCompletion::success(
-                CompletedStorageTransfer::from_request(request),
-                1024,
-            ))?;
-        }
+        let count = replay_cluster_bitmap(
+            &mut image,
+            &mut transcript,
+            &epoch,
+            ClusterAddress::new(0),
+            &mut output,
+        )?;
         let mut expected = memory::repeated_vec(0, 2048)?;
         image
             .seek(SeekFrom::Start(66 * 1024))
@@ -1838,11 +1896,9 @@ mod tests {
         let tail = expected.last_mut().ok_or(Error::DeviceRange)?;
         assert_ne!(*tail & 0x80, 0);
         *tail &= 0x7f;
-        let mut view = EpochReadView::committed(OperationDevice::new(&mut transcript), &epoch);
-        output.fill(0xa5);
-        let count = view.read_cluster_bitmap(ClusterAddress::new(0), &mut output)?;
         assert_eq!(count.as_u64(), 16383);
         assert_eq!(output, expected);
+        let mut view = EpochReadView::committed(OperationDevice::new(&mut transcript), &epoch);
         let mut short = [0xa5; 19];
         let count = view.read_cluster_bitmap(ClusterAddress::new(0), &mut short)?;
         assert_eq!(count.as_u64(), 152);
@@ -1856,6 +1912,49 @@ mod tests {
     }
 
     /// # Errors
+    /// Returns fixture I/O, geometry, checksum or replay failures.
+    /// # Panics
+    /// Fails if direct or packed-first reads alter covered bits or leave dirty excess bytes.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "the harness checks both complete-group and packed-first output after retries"
+    )]
+    fn cluster_bitmap_reads_complete_groups_and_clears_excess_bytes() -> Result<()> {
+        let (mut image, length, epoch) = two_group_image(true)?;
+        assert_eq!(epoch.superblock.cluster_count().as_u64(), 16384);
+        let mut raw = memory::repeated_vec(0, 2048)?;
+        image
+            .seek(SeekFrom::Start(66 * 1024))
+            .and_then(|_| image.read_exact(&mut raw))
+            .map_err(|_| Error::DeviceIo)?;
+        assert_ne!(raw.last().ok_or(Error::DeviceRange)? & 0x80, 0);
+        // Start zero reads two whole groups; start eight packs the first group, then copies
+        // the whole second group at a byte-aligned offset in the same output.
+        for start in [0_u64, 8] {
+            let mut transcript = StorageTranscript::new(StorageTarget::Filesystem, length);
+            let mut output = memory::repeated_vec(0xa5, 2051)?;
+            let count = replay_cluster_bitmap(
+                &mut image,
+                &mut transcript,
+                &epoch,
+                ClusterAddress::new(start),
+                &mut output,
+            )?;
+            assert_eq!(start.checked_add(count.as_u64()), Some(16384));
+            let offset = usize::try_from(start / 8).map_err(|_| Error::ArithmeticOverflow)?;
+            let expected = raw.get(offset..).ok_or(Error::DeviceRange)?;
+            let (covered, extra) = output
+                .split_at_checked(expected.len())
+                .ok_or(Error::DeviceRange)?;
+            assert_eq!(covered, expected);
+            assert!(!extra.is_empty());
+            assert!(extra.iter().all(|byte| *byte == 0));
+        }
+        Ok(())
+    }
+
+    /// # Errors
     /// Returns fixture I/O, checksum, geometry or replay failures.
     /// # Panics
     /// Fails if a committed lookup reads an implicit bitmap or loses an initialized inode.
@@ -1865,7 +1964,7 @@ mod tests {
         reason = "the harness checks allocation and lower reads while fixture failures propagate"
     )]
     fn committed_inode_lookup_uses_the_implicit_bitmap_before_first_allocation() -> Result<()> {
-        let (mut image, length, epoch) = two_group_image()?;
+        let (mut image, length, epoch) = two_group_image(false)?;
         assert_eq!(epoch.superblock.inodes_per_group().as_u32(), 2048);
         // Group 0 has a stored bitmap and its root is allocated. Group 1 has
         // INODE_UNINIT: quota's committed predecessor lookup needs just the descriptor,
