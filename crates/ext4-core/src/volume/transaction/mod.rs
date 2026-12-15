@@ -465,7 +465,8 @@ impl ResolvedMutation {
     /// resource intents are held.
     /// # Errors
     ///
-    /// Returns an error when a resource version changed after resolution.
+    /// Rejects a read-only coordinator, an intent from another mount or ticket, or a
+    /// mutation that is no longer current after resolution.
     pub fn reserve(
         self,
         intent: super::MutationLease,
@@ -925,8 +926,9 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Sets one inode's project and, for directories, whether future children inherit it.
     ///
     /// # Errors
-    /// Rejects an undeclared project feature, inheritance on a non-directory, or a
-    /// nonzero project that cannot fit without moving existing inline attributes.
+    /// Rejects a missing project feature, inheritance on a non-directory or a nonzero ID
+    /// that would overwrite existing inline attributes. Loading and staging the inode,
+    /// checking metadata policy or updating its change time can also fail.
     pub fn set_project_attributes(
         &mut self,
         node: TransactionNode,
@@ -1207,8 +1209,8 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Updates ext4 inode timestamps from a complete timestamp domain value.
     ///
     /// # Errors
-    /// Returns an error when the inode leaves the mutable write domain or the
-    /// inode record cannot be rewritten.
+    /// Propagates live-inode staging and metadata policy failures. Each requested time
+    /// must fit its available fields; creation time is skipped if the field is absent.
     pub fn set_times(&mut self, node: TransactionNode, times: Ext4Times) -> Result<()> {
         self.edit(|pass| {
             let (edit, mut raw_inode) = pass.mutation.edit_live_inode(node.inode())?;
@@ -1227,8 +1229,8 @@ impl MutationResolvePass<'_, '_, '_> {
     /// require a status-change record apply this afterwards.
     ///
     /// # Errors
-    /// Returns an error when the inode leaves the mutable write domain or the
-    /// inode record cannot be rewritten.
+    /// Propagates live-inode staging and metadata policy failures, or an error encoding
+    /// the transaction's change time in the available fields.
     pub fn touch_change_time(&mut self, node: TransactionNode) -> Result<()> {
         self.edit(|pass| {
             let (edit, mut raw_inode) = pass.mutation.edit_live_inode(node.inode())?;
@@ -1294,7 +1296,8 @@ impl MutationResolvePass<'_, '_, '_> {
         inode.directory_entry_mutation()
     }
 
-    /// Verifies directory-entry deletion policy with mount-scoped fscrypt keys.
+    /// Checks the parent kind and entry mutation flags for deletion. Unlike creation,
+    /// this policy check does not look up a filename key.
     /// # Errors
     ///
     /// Returns an error when `inode` is not a directory or its storage policy rejects entry
@@ -1309,11 +1312,11 @@ impl MutationResolvePass<'_, '_, '_> {
         inode.directory_entry_mutation()
     }
 
-    /// Verifies directory-entry rename policy with mount-scoped fscrypt keys.
+    /// Applies the entry creation checks to the source directory before rename.
     /// # Errors
     ///
-    /// Returns an error when the source directory cannot satisfy entry creation-style mutation
-    /// requirements for rename staging.
+    /// Rejects a non-directory, failed key lookup for an encrypted source, or a source
+    /// whose inode flags prohibit entry mutation.
     fn require_directory_entry_rename_mutation_for_inode(
         &mut self,
         inode: &Inode,
@@ -1321,11 +1324,11 @@ impl MutationResolvePass<'_, '_, '_> {
         self.require_directory_entry_create_mutation_for_inode(inode)
     }
 
-    /// Verifies directory-entry replacement policy with mount-scoped fscrypt keys.
+    /// Applies the entry creation checks to the destination before replacement.
     /// # Errors
     ///
-    /// Returns an error when the target directory cannot satisfy entry creation-style mutation
-    /// requirements for replacement staging.
+    /// Rejects a non-directory, failed key lookup for an encrypted target, or a target
+    /// whose inode flags prohibit entry mutation.
     fn require_directory_entry_replace_mutation_for_inode(
         &mut self,
         inode: &Inode,
