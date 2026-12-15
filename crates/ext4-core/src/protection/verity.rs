@@ -324,7 +324,7 @@ impl FsveritySalt {
     /// Creates a validated fs-verity salt.
     ///
     /// # Errors
-    /// Returns an error when the salt exceeds the Linux descriptor capacity.
+    /// Rejects a salt wider than the descriptor field and propagates failure to copy its bytes.
     pub fn new(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > FSVERITY_MAX_SALT_BYTES {
             return Err(Error::InvalidVerityMetadata);
@@ -374,7 +374,7 @@ impl FsveritySignature {
     /// Creates validated signature bytes.
     ///
     /// # Errors
-    /// Returns an error when the signature exceeds the Linux fs-verity limit.
+    /// Rejects a signature beyond the fs-verity limit and propagates failure to copy its bytes.
     pub fn new(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > FSVERITY_MAX_SIGNATURE_BYTES {
             return Err(Error::InvalidVerityMetadata);
@@ -500,10 +500,11 @@ pub struct FsverityRootHash {
 }
 
 impl FsverityRootHash {
-    /// Creates a descriptor root hash from an algorithm digest.
+    /// Copies a validated digest into the root field and zeroes the unused suffix.
     ///
     /// # Errors
-    /// Returns an error when the digest length does not match the algorithm.
+    /// Returns `InvalidVerityMetadata` if the digest exceeds the fixed field, and propagates
+    /// an inconsistent copy length. The digest constructor already checked the algorithm.
     pub fn from_digest(digest: &FsverityDigest) -> Result<Self> {
         let mut bytes = [0_u8; FSVERITY_MAX_DIGEST_BYTES];
         let target = bytes
@@ -581,8 +582,8 @@ impl FsverityDescriptor {
     /// Creates a descriptor from validated components.
     ///
     /// # Errors
-    /// Returns an error when the salt or root hash are incompatible with the
-    /// requested algorithm.
+    /// Requires a root field wide enough for the selected digest. The salt has already been
+    /// validated independently of the hash algorithm.
     pub fn new(
         algorithm: FsverityHashAlgorithm,
         block_size: FsverityBlockSize,
@@ -600,10 +601,12 @@ impl FsverityDescriptor {
         })
     }
 
-    /// Parses an on-disk descriptor including its optional appended signature.
+    /// Parses Merkle parameters and checks that the declared signature fits the supplied
+    /// image. The descriptor retains neither the signature bytes nor a trust decision.
     ///
     /// # Errors
-    /// Returns an error when the descriptor is malformed or unsupported.
+    /// Rejects unsupported fixed fields, invalid lengths, nonzero padding in the root or salt,
+    /// and nonzero reserved bytes. Copying the validated salt can also fail.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < FSVERITY_DESCRIPTOR_BYTES {
             return Err(Error::TruncatedStructure);
@@ -648,7 +651,8 @@ impl FsverityDescriptor {
     /// Serializes the on-disk descriptor and appended signature with their exact byte count.
     ///
     /// # Errors
-    /// Returns an error when a field cannot fit the fixed descriptor layout.
+    /// Reports length overflow or failure to allocate the combined descriptor and signature,
+    /// represent a field or copy it at the prescribed offset.
     pub fn to_bytes(&self, signature: &FsveritySignature) -> Result<Vec<u8>> {
         let length = FSVERITY_DESCRIPTOR_BYTES
             .checked_add(signature.bytes().len())
@@ -713,8 +717,8 @@ impl FsverityDescriptor {
     /// Hashes one zero-padded data or Merkle block using this descriptor's algorithm and salt.
     /// # Errors
     ///
-    /// Returns an error when `block` is not exactly the descriptor block size or hashing cannot
-    /// allocate its bounded digest input.
+    /// Rejects a block of the wrong size. Propagates failures preparing salted input,
+    /// allocating the digest or running the hash provider.
     fn hash_block(
         &self,
         block: &[u8],
@@ -763,7 +767,8 @@ impl FsverityTreeGeometry {
     /// Computes the one canonical Merkle topology for a descriptor.
     ///
     /// # Errors
-    /// Returns an error when level sizing or serialized offsets overflow.
+    /// A Merkle block must hold at least two digests. Checked level sizing, tree offsets
+    /// and storage for the level descriptions can fail.
     fn from_descriptor(descriptor: &FsverityDescriptor) -> Result<Self> {
         let block_bytes = u64::from(descriptor.block_size().bytes());
         let digest_bytes = u64::try_from(descriptor.algorithm().digest_bytes())
@@ -1017,10 +1022,12 @@ pub struct FsverityMerkleTree {
 }
 
 impl FsverityMerkleTree {
-    /// Builds an fs-verity Merkle tree over plaintext file data.
+    /// Builds the Merkle tree over plaintext. Empty data uses a zero root; a single data block
+    /// supplies the root directly. Serialized levels run from the root toward the leaves.
     ///
     /// # Errors
-    /// Returns an error when the block geometry overflows host arithmetic.
+    /// Propagates invalid geometry or digest layout, arithmetic overflow, hash-provider errors
+    /// and allocation failures while preparing blocks, parent digests or serialized levels.
     pub fn build(
         data: &[u8],
         algorithm: FsverityHashAlgorithm,
@@ -1060,7 +1067,8 @@ impl FsverityMerkleTree {
     /// Returns the serialized Merkle tree byte count implied by a descriptor.
     ///
     /// # Errors
-    /// Returns an error when the descriptor geometry overflows arithmetic.
+    /// Propagates invalid digest packing, level allocation failures and overflow while
+    /// computing offsets or the stored tree length.
     pub fn stored_tree_bytes_for_descriptor(descriptor: &FsverityDescriptor) -> Result<u64> {
         Ok(FsverityTreeGeometry::from_descriptor(descriptor)?.tree_bytes)
     }
@@ -1177,10 +1185,11 @@ fn round_up_div_u64(value: u64, divisor: u64) -> Result<u64> {
         .ok_or(Error::ArithmeticOverflow)
 }
 
-/// Hashes full data blocks in place and zero-pads only a short final block.
+/// Hashes complete data blocks directly and zero-pads only a short final block.
 /// # Errors
 ///
-/// Returns an error when a data chunk cannot be copied into its zero-padded Merkle block.
+/// Rejects a zero block width or inconsistent chunk range. Propagates failures preparing
+/// the final block, hashing or retaining the digests.
 fn hash_data_blocks(
     data: &[u8],
     algorithm: FsverityHashAlgorithm,
@@ -1220,8 +1229,8 @@ fn hash_data_blocks(
 /// Hashes one Merkle level into parent hashes.
 /// # Errors
 ///
-/// Returns an error when the block cannot hold at least one digest, a child digest uses the wrong
-/// algorithm, or digest placement arithmetic overflows.
+/// Rejects a block too small for a digest, a child from another algorithm or an invalid
+/// slot. Building the padded blocks, hashing them and retaining either output can fail.
 fn hash_level(
     hashes: &[FsverityDigest],
     algorithm: FsverityHashAlgorithm,
@@ -1264,8 +1273,8 @@ fn hash_level(
 /// Hashes one fs-verity data or Merkle block with padded salt.
 /// # Errors
 ///
-/// Returns an error when the salt does not fit in the algorithm's padded salt block or the produced
-/// digest length is invalid.
+/// Reports salt padding or buffer growth failures. The selected provider must complete
+/// and its digest must fit the algorithm width.
 fn hash_block(
     algorithm: FsverityHashAlgorithm,
     salt: &FsveritySalt,
