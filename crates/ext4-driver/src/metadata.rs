@@ -248,8 +248,8 @@ impl WindowsAttributes {
     /// Creates a validated attribute set.
     ///
     /// # Errors
-    /// Returns an error when the set contains attributes represented by POSIX
-    /// mode or ext4 node kind instead of the Windows overlay.
+    /// Rejects any bit outside `SUPPORTED_MASK`, including attributes derived from POSIX
+    /// mode or the ext4 node kind.
     pub(crate) fn new(value: u32) -> DriverResult<Self> {
         if value & !Self::SUPPORTED_MASK != 0 {
             return Err(DriverError::InvalidWindowsMetadata);
@@ -275,7 +275,7 @@ impl WindowsOverlay {
     /// Local name for the private Windows attribute overlay.
     const LOCAL_XATTR_NAME: &[u8] = b"ext4win.attributes";
 
-    /// Version byte for the ext4win attribute overlay.
+    /// Little-endian 32-bit version preceding the attribute mask.
     const ATTRIBUTES_VERSION: u32 = 1;
 
     /// Creates overlay metadata.
@@ -298,7 +298,7 @@ impl WindowsOverlay {
     /// Returns the xattr name storing Windows attributes.
     ///
     /// # Errors
-    /// Returns an error only if the fixed domain name is invalid.
+    /// Propagates validation or allocation failure while owning `user.ext4win.attributes`.
     pub(crate) fn attributes_xattr_name() -> DriverResult<XattrName> {
         Ok(XattrName::new(
             XattrNamespace::User,
@@ -324,10 +324,11 @@ impl WindowsOverlay {
         self.attributes
     }
 
-    /// Serializes this overlay to the `user.ext4win_attributes` value.
+    /// Encodes `user.ext4win.attributes` as a version and mask, each a little-endian `u32`.
     ///
     /// # Errors
-    /// Returns an error when the value cannot be represented as an xattr.
+    /// Reports an inconsistent field layout or a failure to copy the eight-byte image into
+    /// an owned xattr value.
     pub(crate) fn to_xattr_value(self) -> DriverResult<XattrValue> {
         let mut bytes = [0_u8; 8];
         let (version, attributes) = bytes
@@ -338,10 +339,10 @@ impl WindowsOverlay {
         Ok(XattrValue::new(&bytes)?)
     }
 
-    /// Parses the `user.ext4win_attributes` value.
+    /// Parses the version and mask stored in `user.ext4win.attributes`.
     ///
     /// # Errors
-    /// Returns an error when the value version or attribute mask is invalid.
+    /// Rejects a length other than eight bytes, an unsupported version or an invalid mask.
     pub(crate) fn parse(value: &XattrValue) -> DriverResult<Self> {
         let bytes = value.bytes();
         if bytes.len() != 8 {
@@ -412,7 +413,8 @@ impl WindowsSymlinkReparsePoint {
 
     /// Removes a private reparse record after validating its complete staged value.
     /// # Errors
-    /// Returns a native-symlink conflict, invalid stored encoding or ext4 mutation failure.
+    /// Rejects a native symlink and propagates name allocation, staged read, decoding and
+    /// removal errors. A missing record yields `None` without staging a removal.
     pub(crate) fn remove(
         mutation: &mut DriverMutationPass<'_, '_, '_>,
         node: TransactionNode,
@@ -445,7 +447,7 @@ impl WindowsSymlinkReparsePoint {
     /// Returns the xattr name storing the reparse metadata.
     ///
     /// # Errors
-    /// Returns an error only if the fixed domain name is invalid.
+    /// Propagates validation or allocation failure while owning `user.ext4win.reparse.symlink`.
     pub(crate) fn xattr_name() -> DriverResult<XattrName> {
         Ok(XattrName::new(
             XattrNamespace::User,
@@ -582,7 +584,7 @@ impl DirectoryNameComparison {
 
     /// Reads the inode facts that select one directory's comparison, without interpreting them.
     /// # Errors
-    /// Returns directory load or xattr read failures.
+    /// Propagates directory load, marker-name allocation or xattr read failures.
     pub(crate) fn observe(
         read: &mut impl CommittedReadPass,
         directory: DirectoryNodeId,
@@ -646,7 +648,7 @@ impl WindowsCaseSensitiveDirectory {
 
     /// Returns the xattr name storing the marker.
     /// # Errors
-    /// Returns an error only if the fixed domain name is invalid.
+    /// Propagates validation or allocation failure while owning `user.ext4win.case_sensitive`.
     pub(crate) fn xattr_name() -> DriverResult<XattrName> {
         Ok(XattrName::new(
             XattrNamespace::User,
@@ -656,7 +658,7 @@ impl WindowsCaseSensitiveDirectory {
 
     /// Serializes the marker payload.
     /// # Errors
-    /// Returns an error when the value cannot be represented as an xattr.
+    /// Propagates failure to copy the four-byte version into an owned xattr value.
     pub(crate) fn to_xattr_value(self) -> DriverResult<XattrValue> {
         Ok(XattrValue::new(&Self::VERSION.to_le_bytes())?)
     }
