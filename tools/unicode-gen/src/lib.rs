@@ -127,7 +127,7 @@ fn required_source<'a>(
 
 /// Parses the UCD property files that define the runtime mapping.
 /// # Errors
-/// Returns malformed source fields or invalid Unicode ranges.
+/// Rejects missing sources or columns, invalid numeric fields and reversed property ranges.
 fn parse_properties(sources: &BTreeMap<&'static str, String>) -> GenerationResult<Properties> {
     let mut properties = Properties::default();
     for line in required_source(sources, "UnicodeData.txt")?.lines() {
@@ -179,9 +179,10 @@ fn parse_properties(sources: &BTreeMap<&'static str, String>) -> GenerationResul
     Ok(properties)
 }
 
-/// Generates the closed mapping records for every supported scalar.
+/// Emits a record when a scalar's folded bytes change or its combining class is nonzero.
 /// # Errors
-/// Returns invalid scalar mappings or record-count overflow.
+/// Propagates normalization errors and rejects invalid mapped scalars or a payload offset,
+/// mapping length or record count that does not fit the table's `u32` fields.
 fn generate_mappings(properties: &Properties) -> GenerationResult<GeneratedMappings> {
     let mut records = Vec::new();
     let mut payload = Vec::new();
@@ -222,7 +223,8 @@ fn generate_mappings(properties: &Properties) -> GenerationResult<GeneratedMappi
 
 /// Checks the independent normalization corpus against the parsed properties.
 /// # Errors
-/// Returns a normalization conformance failure.
+/// Rejects missing or malformed columns and failed expansion. Canonical decomposition must
+/// map columns 1-3 to column 3 and columns 4-5 to column 5, including each target itself.
 fn validate_normalization(properties: &Properties, source: &str) -> GenerationResult<()> {
     let mut scratch = NormalizationScratch::default();
     let mut expected = Vec::new();
@@ -270,7 +272,7 @@ fn validate_normalization(properties: &Properties, source: &str) -> GenerationRe
 
 /// Encodes the stable table header, assigned ranges, records and mapping payload.
 /// # Errors
-/// Returns integer conversion failures while writing the table header.
+/// Fails if the assigned-range count does not fit the header's `u32` field.
 fn encode_table(assigned: &[(u32, u32)], mappings: GeneratedMappings) -> GenerationResult<Vec<u8>> {
     let mut output = Vec::from(*b"U121CF03");
     output.extend_from_slice(&mappings.count.to_le_bytes());
@@ -304,7 +306,8 @@ struct NormalizationScratch {
 impl Properties {
     /// Applies one phase and canonical ordering without crossing its mapping boundary.
     /// # Errors
-    /// Returns malformed source mappings or invalid Unicode scalars.
+    /// Propagates expansion failures and reports underflow while finding the insertion point
+    /// for a combining mark.
     fn normalize_stage<'a>(
         &self,
         input: &[u32],
@@ -339,9 +342,11 @@ impl Properties {
         }
         Ok(ordered.as_slice())
     }
-    /// Closes full casefold and canonical decomposition, with normative Hangul decomposition.
+    /// Appends a canonical decomposition, including algorithmic Hangul expansion. Only the
+    /// folded phase skips default-ignorables and prefers folding mappings over decomposition.
     /// # Errors
-    /// Returns a cyclic source mapping or invalid scalar.
+    /// Rejects a recursion depth of 32 or more, Hangul arithmetic overflow or an unmapped
+    /// leaf that is not a Unicode scalar. The depth limit does not prove a cycle.
     fn expand(
         &self,
         cp: u32,
@@ -405,7 +410,7 @@ fn property_fields(line: &str) -> Vec<&str> {
 }
 /// Acquires one required data column.
 /// # Errors
-/// Returns malformed input rather than indexing beyond a source line.
+/// Rejects a missing column. An empty but present column is left for the caller to parse.
 fn field<'a>(fields: &[&'a str], index: usize) -> GenerationResult<&'a str> {
     fields
         .get(index)
@@ -414,20 +419,22 @@ fn field<'a>(fields: &[&'a str], index: usize) -> GenerationResult<&'a str> {
 }
 /// Parses one standard hexadecimal code-point field.
 /// # Errors
-/// Returns an invalid hexadecimal integer.
+/// Fails if the hexadecimal field cannot be parsed as a `u32`. This does not test whether
+/// the result is a Unicode scalar.
 fn hex(value: &str) -> GenerationResult<u32> {
     Ok(u32::from_str_radix(value, 16)?)
 }
-/// Parses a space-separated mapping.
+/// Parses a whitespace-separated mapping into a fresh vector.
 /// # Errors
-/// Returns an invalid code-point field.
+/// Stops at the first token that cannot be parsed by [`hex`].
 fn sequence(value: &str) -> GenerationResult<Vec<u32>> {
     value.split_whitespace().map(hex).collect()
 }
 
 /// Refills temporary conformance input without allocating a fresh sequence for every column.
 /// # Errors
-/// Returns an invalid code-point field in source order.
+/// Stops at the first invalid hexadecimal token. `output` then holds only the prefix
+/// parsed from this column, not the previous column's contents.
 fn refill_sequence(value: &str, output: &mut Vec<u32>) -> GenerationResult<()> {
     output.clear();
     for scalar in value.split_whitespace() {
@@ -437,7 +444,7 @@ fn refill_sequence(value: &str, output: &mut Vec<u32>) -> GenerationResult<()> {
 }
 /// Parses one inclusive Unicode property range.
 /// # Errors
-/// Returns malformed hexadecimal endpoints or a reversed range.
+/// Rejects a non-hexadecimal or overflowing endpoint, or an end below the start.
 fn range(value: &str) -> GenerationResult<(u32, u32)> {
     let (start, end) = value.split_once("..").unwrap_or((value, value));
     let range = (hex(start)?, hex(end)?);
