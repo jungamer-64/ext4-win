@@ -230,15 +230,15 @@ fn metadata_filter(before: WindowsNodeMetadata, after: WindowsNodeMetadata) -> u
 #[cfg(test)]
 #[expect(
     clippy::missing_errors_doc,
-    reason = "test setup failures propagate to the harness"
+    reason = "only the test mapping and its shared reference need fallible setup"
 )]
 #[expect(
     clippy::missing_panics_doc,
-    reason = "test assertion failures are reported by the harness"
+    reason = "the test asserts the xattr comparison policy and that unrelated requests skip decoding"
 )]
 #[expect(
     clippy::panic_in_result_fn,
-    reason = "test assertion failures are reported by the harness"
+    reason = "a comparison-policy mismatch must fail the test independently of mapping setup errors"
 )]
 mod tests {
     use super::*;
