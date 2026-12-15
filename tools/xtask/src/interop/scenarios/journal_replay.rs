@@ -195,11 +195,13 @@ pub(super) fn verify_linux_generated_journal_case(
     Ok(())
 }
 
-/// Returns one payload count that crosses exactly one descriptor-capacity boundary.
+/// Chooses enough payload blocks to require a second descriptor both on disk and in the `debugfs`
+/// reservation estimate, which uses a different allowance for descriptor overhead.
 ///
 /// # Errors
 ///
-/// Returns an error when the selected JBD2 block cannot contain even one complete first tag.
+/// Rejects a block that cannot hold the first tag and its UUID, or an arithmetic failure sizing
+/// the tags, usable space or either boundary.
 fn multi_descriptor_payload_count(case: JournalInteropCase) -> TaskResult<usize> {
     let tag_bytes = if case.checksum_version == 3 {
         16_usize

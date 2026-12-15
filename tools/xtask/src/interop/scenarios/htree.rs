@@ -806,7 +806,8 @@ fn depth_two_profile_name(index: usize) -> TaskResult<String> {
 ///
 /// # Errors
 ///
-/// Returns an error when the generated component length is invalid or allocation fails.
+/// Only the 1 KiB and 4 KiB profiles define a target length. Rejects an oversized prefix and
+/// index, failure to reserve the padding or an invalid ext4 component.
 fn htree_profile_name(
     block_size: u32,
     prefix: &str,

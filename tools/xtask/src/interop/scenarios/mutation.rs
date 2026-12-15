@@ -688,7 +688,8 @@ pub(super) fn mutation_file_metadata() -> ext4_core::Result<ext4_core::NewFileMe
 /// Compares committed payload locations and sparse/EOF boundaries with independent debugfs bmap
 /// observations. These profiles use 4 KiB blocks; allocation units may contain multiple blocks.
 /// # Errors
-/// Returns core traversal, suspended storage, image/oracle I/O, or mapping disagreement failures.
+/// Propagates image reads, namespace traversal, allocation, mapping and oracle failures. A
+/// mapping that differs from the independent block observation also fails the check.
 fn verify_payload_allocation(
     linux: LinuxEnvironment,
     image: &Path,
@@ -795,7 +796,7 @@ pub(super) fn mutation_root_file(
 ///
 /// # Errors
 ///
-/// Returns an error when debugfs reports no allocated block.
+/// Rejects an empty block list. The caller has already collected the `debugfs` observations.
 fn first_bigalloc_cluster(blocks: &[u64]) -> TaskResult<u64> {
     blocks
         .first()
