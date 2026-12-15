@@ -979,7 +979,9 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Observes initialized contiguous payload from this pass's latest staged inode and extents.
     /// The result is provisional until commit; it grants no direct-I/O or allocation authority.
     /// # Errors
-    /// Rejects non-contiguous/uninitialized/protected files and preserves storage failures.
+    /// Requires a published mount and a nonempty, fully initialized contiguous allocation. A
+    /// non-file, protected or data-journaled inode, file privileges or `security.capability`
+    /// prevents admission. Inode, xattr and extent reads can also fail.
     pub fn contiguous_file_storage(
         &mut self,
         file: FileNodeId,
@@ -994,7 +996,9 @@ impl MutationResolvePass<'_, '_, '_> {
     /// excludes allocation retirement, inode reuse and independent mapping/protection changes.
     /// Unwritten extents beyond EOF retain raw initialized bytes but cannot recreate this fact.
     /// # Errors
-    /// Rejects a stale inode, generation, physical interval, missing allocation or invalid payload.
+    /// Rejects a missing or ineligible file, a different mount, inode, generation or physical
+    /// origin, or a retained prefix that no longer covers EOF or fits the allocation. The
+    /// prefix must still be contiguous. Inode, xattr and extent reads can fail.
     pub fn retained_contiguous_file_storage(
         &mut self,
         file: FileNodeId,
@@ -1008,7 +1012,9 @@ impl MutationResolvePass<'_, '_, '_> {
 
     /// Returns the validated inode together with its possibly empty initialized allocation.
     /// # Errors
-    /// Preserves malformed, protected, discontinuous or uninitialized allocation failures.
+    /// Rejects a non-file, `security.capability` or a missing publication identity. Propagates
+    /// inode, xattr and mapping errors. A retained observation also requires a nonempty map
+    /// with the same physical origin.
     fn contiguous_file_allocation(
         &mut self,
         file: FileNodeId,

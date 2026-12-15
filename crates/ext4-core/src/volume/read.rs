@@ -17,10 +17,14 @@ pub(super) const fn raw_directory_name_is_visible(
     !directory.protection().is_encrypted() && raw.stored_hash().is_none()
 }
 
-/// Establishes the same initialized-map contract for committed and transaction-overlay readers.
-/// The caller independently excludes security.capability in its corresponding xattr view.
+/// Checks the whole allocation for a fresh observation or just the previously initialized
+/// prefix for a retained one. The caller checks `security.capability` in its own xattr view.
+/// An empty allocation for an empty file can return `Ok(None)`.
 /// # Errors
-/// Rejects protected/data-journaled payload, sparse or unwritten blocks and physical discontinuity.
+/// Rejects unsupported payloads, protection, data journaling and file privileges. The retained
+/// identity must match; its block-aligned length must cover EOF and fit the allocation. Holes
+/// and physical gaps fail. Only a retained observation permits an unwritten run starting at
+/// or beyond EOF. Extent reads and checked offset calculations can also fail.
 pub(super) fn initialized_contiguous_storage(
     inode: &Inode,
     size: BlockSize,
