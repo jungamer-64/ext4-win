@@ -104,7 +104,8 @@ fn read_only_session_cannot_record_a_dirty_marker() -> Result<()> {
 
 /// Reads the unsigned extended superblock timestamp independently of the production encoder.
 /// # Errors
-/// Returns a truncated fixture field.
+/// Rejects overflow when adding the superblock base or a missing four-byte low field or
+/// single high byte.
 fn disk_time(disk: &Disk, low: usize, high: usize) -> Result<u64> {
     let low = 1024_usize.checked_add(low).ok_or(Error::DeviceRange)?;
     let high = 1024_usize.checked_add(high).ok_or(Error::DeviceRange)?;
@@ -114,7 +115,7 @@ fn disk_time(disk: &Disk, low: usize, high: usize) -> Result<u64> {
 
 /// Reads the little-endian mount counter independently of the production parser.
 /// # Errors
-/// Returns a truncated fixture field.
+/// Returns `DeviceRange` if the two mount-count bytes at offset 1076 are unavailable.
 fn mount_count(disk: &Disk) -> Result<u16> {
     let bytes = disk.filesystem.get(1076..1078).ok_or(Error::DeviceRange)?;
     Ok(u16::from_le_bytes(
@@ -124,7 +125,8 @@ fn mount_count(disk: &Disk) -> Result<u16> {
 
 /// Seeds an independently encoded mount-count boundary and refreshes the fixture's CRC32C.
 /// # Errors
-/// Returns a truncated fixture field.
+/// Returns `DeviceRange` if the counter, checksum input or stored checksum is truncated.
+/// The counter is written first, so an error need not leave the image unchanged.
 fn seed_count(disk: &mut Disk, count: u16) -> Result<()> {
     for (byte, source) in disk
         .filesystem

@@ -139,7 +139,8 @@ impl CryptographicOperation for ContextCrypto {
 
 /// Applies the test provider's reversible transform with independent key and unit coordinates.
 /// # Errors
-/// Returns an invalid provider key or arithmetic failure.
+/// A nonempty input requires a nonempty key. Failed coordinate or byte lookups return
+/// `CryptographicFailure`; an empty input performs no lookups.
 fn context_cipher(key: &[u8], unit: u64, bytes: &mut [u8]) -> Result<()> {
     let unit = unit.to_le_bytes();
     for (position, byte) in bytes.iter_mut().enumerate() {
@@ -882,7 +883,8 @@ pub(super) fn fixture_crc32c(mut state: u32, bytes: &[u8]) -> u32 {
 
 /// Reads a little-endian fixture field independently of the production parser.
 /// # Errors
-/// Returns a malformed fixture range or field width.
+/// An overflowing field end yields `ArithmeticOverflow` and a missing four-byte range yields
+/// `DeviceRange`. The fixed-array conversion maps a width mismatch to `TruncatedStructure`.
 pub(super) fn fixture_u32(image: &[u8], offset: usize) -> Result<u32> {
     let end = offset.checked_add(4).ok_or(Error::ArithmeticOverflow)?;
     Ok(u32::from_le_bytes(
@@ -894,9 +896,11 @@ pub(super) fn fixture_u32(image: &[u8], offset: usize) -> Result<u32> {
     ))
 }
 
-/// Locates a group-zero inode in the independently generated 4 KiB/256-byte fixture.
+/// Computes a group-zero inode offset using this fixture's 4 KiB blocks and 256-byte records.
+/// The caller must check the resulting range before indexing the image.
 /// # Errors
-/// Returns malformed geometry or an out-of-range inode coordinate.
+/// Propagates failure to read the table pointer and rejects a zero inode or offset arithmetic
+/// overflow. It does not check the inode number against the group size.
 pub(super) fn fixture_inode_offset(disk: &Disk, node: NodeId) -> Result<usize> {
     let table = usize::try_from(fixture_u32(&disk.filesystem, 4104)?)
         .map_err(|_| Error::ArithmeticOverflow)?;
