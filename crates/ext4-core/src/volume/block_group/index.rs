@@ -33,13 +33,13 @@ enum IndexPhase {
         /// Read-only layout projection derived from the descriptors.
         layouts: Vec<GroupMetadataLayout>,
     },
-    /// A completed bitmap pair belongs to the descriptor at the same position.
+    /// A completed bitmap pair retires its descriptor; layouts stay in full group order.
     Bitmaps {
-        /// Validated descriptors in contiguous group order.
-        descriptors: Vec<(BlockGroupId, BlockGroupDescriptor)>,
+        /// Validated descriptors whose bitmap pairs have yet to be appended.
+        descriptors: alloc::vec::IntoIter<(BlockGroupId, BlockGroupDescriptor)>,
         /// Read-only layout projection derived from the descriptors.
         layouts: Vec<GroupMetadataLayout>,
-        /// Fully decoded pairs; their length identifies the next descriptor.
+        /// Fully decoded pairs in the same order as the complete layout table.
         bitmaps: Vec<(Vec<u8>, MountInodeBitmap)>,
         /// Which bitmap of the current descriptor may request storage.
         read: BitmapRead,
@@ -396,7 +396,7 @@ impl AllocationIndexBuild {
                     u32::try_from(descriptors.len()).map_err(|_| Error::ArithmeticOverflow)?;
                 if group == superblock.block_group_count().as_u32() {
                     self.phase = IndexPhase::Bitmaps {
-                        descriptors: core::mem::take(descriptors),
+                        descriptors: core::mem::take(descriptors).into_iter(),
                         layouts: core::mem::take(layouts),
                         bitmaps: Vec::new(),
                         read: BitmapRead::Block,
@@ -414,12 +414,11 @@ impl AllocationIndexBuild {
                 bitmaps,
                 read,
             } => {
-                if bitmaps.len() == descriptors.len() {
+                if descriptors.as_slice().is_empty() {
                     if layouts.len() != bitmaps.len() {
                         return Err(Error::InvalidSuperblock);
                     }
-                    // All bitmap pairs are verified. Only their immutable layout coordinates
-                    // are needed for static ranges and the forward inode scan.
+                    // Drop the emptied descriptor array before allocating the group snapshots.
                     drop(core::mem::take(descriptors));
                     let mut groups = Vec::new();
                     groups
@@ -446,7 +445,8 @@ impl AllocationIndexBuild {
                     };
                 } else {
                     let (group, descriptor) = descriptors
-                        .get(bitmaps.len())
+                        .as_slice()
+                        .first()
                         .ok_or(Error::InvalidSuperblock)?;
                     match read {
                         BitmapRead::Block => {
@@ -487,6 +487,8 @@ impl AllocationIndexBuild {
                                 }
                             };
                             bitmaps.try_push((core::mem::take(block_bitmap), inode_bitmap))?;
+                            // Neither a suspended read nor a failed pair append can retire it.
+                            drop(descriptors.next());
                             *read = BitmapRead::Block;
                         }
                     }
@@ -2381,6 +2383,7 @@ mod tests {
         let orphans = ValidatedOrphanInventory::empty();
         let mut saw_implicit = false;
         let mut verified = None;
+        let mut initial_descriptors = None;
         let index = loop {
             match build.advance(&mut transcript, &superblock, &orphans) {
                 Ok(index) => break index,
@@ -2397,16 +2400,13 @@ mod tests {
                 .ok_or(Error::ArithmeticOverflow)?;
             assert!(end <= 69 * 1024 || start >= 70 * 1024);
             assert!(end <= 582 * 1024 || start >= 1094 * 1024);
-            if start == 68 * 1024 {
+            if start == 66 * 1024 || start == 68 * 1024 {
                 assert_eq!(buffer.len(), 1024);
-            }
-            if start == 67 * 1024 {
-                // Both descriptors are still owned at the last bitmap suspension.
                 let IndexPhase::Bitmaps {
                     descriptors,
+                    layouts,
                     bitmaps,
-                    read: BitmapRead::Block,
-                    ..
+                    read,
                 } = &build.phase
                 else {
                     return Err(Error::DeviceIo);
@@ -2414,16 +2414,49 @@ mod tests {
                 let [(id0, d0), (id1, d1)] = descriptors.as_slice() else {
                     return Err(Error::InvalidSuperblock);
                 };
+                assert!(bitmaps.is_empty());
+                let snapshot = (
+                    [
+                        GroupMetadataLayout::from_descriptor(*id0, d0),
+                        GroupMetadataLayout::from_descriptor(*id1, d1),
+                    ],
+                    (d0.bytes().as_ptr(), d1.bytes().as_ptr()),
+                );
+                assert_eq!(layouts.as_slice(), &snapshot.0);
+                if start == 66 * 1024 {
+                    assert!(matches!(read, BitmapRead::Block));
+                    initial_descriptors = Some(snapshot);
+                } else {
+                    assert!(matches!(read, BitmapRead::Inode(_)));
+                    assert_eq!(initial_descriptors, Some(snapshot));
+                }
+            }
+            if start == 67 * 1024 {
+                // Group zero retired after its pair; group one and the full flex layout remain.
+                let IndexPhase::Bitmaps {
+                    descriptors,
+                    layouts,
+                    bitmaps,
+                    read: BitmapRead::Block,
+                } = &build.phase
+                else {
+                    return Err(Error::DeviceIo);
+                };
+                let [(id1, d1)] = descriptors.as_slice() else {
+                    return Err(Error::InvalidSuperblock);
+                };
+                let (original_layouts, (_, raw1)) =
+                    initial_descriptors.ok_or(Error::InvalidSuperblock)?;
+                assert_eq!(layouts.as_slice(), &original_layouts);
+                let [layout0, layout1] = original_layouts;
+                assert_eq!(GroupMetadataLayout::from_descriptor(*id1, d1), layout1);
+                assert_eq!(d1.bytes().as_ptr(), raw1);
                 let [(bitmap, MountInodeBitmap::Image(inodes))] = bitmaps.as_slice() else {
                     return Err(Error::InvalidSuperblock);
                 };
                 assert_eq!(inodes.len(), 256);
                 assert!(inodes.capacity() <= 512);
-                verified = Some((
-                    GroupMetadataLayout::from_descriptor(*id0, d0),
-                    GroupMetadataLayout::from_descriptor(*id1, d1),
-                    bitmap.as_ptr(),
-                ));
+                verified = Some((layout0, layout1, bitmap.as_ptr()));
             }
             if start == 70 * 1024 {
                 let IndexPhase::Inodes {
@@ -2540,6 +2573,24 @@ mod tests {
                 }
                 4 | 8196 => {
                     assert_eq!(buffer.len(), 1024);
+                    let IndexPhase::Bitmaps {
+                        descriptors,
+                        bitmaps,
+                        read: BitmapRead::Inode(_),
+                        ..
+                    } = &build.phase
+                    else {
+                        return Err(Error::DeviceIo);
+                    };
+                    let second = block == 8196;
+                    let (group, descriptor) = descriptors
+                        .as_slice()
+                        .first()
+                        .ok_or(Error::InvalidSuperblock)?;
+                    assert_eq!(*group, BlockGroupId::from_u32(u32::from(second)));
+                    assert_eq!(descriptor.bytes().len(), 32);
+                    assert_eq!(descriptors.len(), if second { 1 } else { 2 });
+                    assert_eq!(bitmaps.len(), usize::from(second));
                     inode_bitmap_reads += 1;
                     let bit = if block == 4 { 12 } else { 0 };
                     *buffer.get_mut(bit / 8).ok_or(Error::DeviceIo)? = 1 << (bit % 8);

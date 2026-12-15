@@ -3,6 +3,37 @@
 use super::*;
 
 #[test]
+fn checksummed_flex_group_allocation_survives_a_normal_remount() -> Result<()> {
+    let disk = Disk {
+        filesystem: include_bytes!(
+            "../../../../tools/xtask/fixtures/journal/external-1k-v2-32.filesystem.img"
+        )
+        .to_vec(),
+        journal: include_bytes!(
+            "../../../../tools/xtask/fixtures/journal/external-1k-v2-32.journal.img"
+        )
+        .to_vec(),
+        storage_effects: 0,
+        fail_next_flush: false,
+    };
+    let mut fixture = Fixture::from_disk(disk)?;
+    let geometry = fixture.epoch.geometry();
+    assert_eq!(geometry.block_size().bytes(), 1024);
+    assert!(geometry.cluster_count().as_u64() > 8192);
+    fixture.remount()?;
+    assert_eq!(fixture.epoch.geometry(), geometry);
+    for (file, expected) in [(fixture.a, *b"a"), (fixture.b, *b"b")] {
+        let mut actual = [0];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+            ReadBytes::from_usize(1)
+        );
+        assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn fragmented_truncation_keeps_early_blocks_and_releases_the_clipped_and_later_extents()
 -> Result<()> {
     let mut fixture = Fixture::new()?;
