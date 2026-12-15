@@ -1,6 +1,8 @@
 //! Transaction commit serialization and journal handoff.
 
+use super::super::metadata_image::MetadataImages;
 use super::*;
+use core::borrow::Borrow;
 
 impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
     /// Separates the backing view from the borrowed block images in commit order.
@@ -19,13 +21,17 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
         )
     }
 
-    /// Serializes the derived group descriptor, superblock and inode byte ranges.
+    /// Checks staged block offsets before serializing the derived metadata ranges.
     /// # Errors
-    /// Returns read, layout, allocation or checksum failures.
+    /// Returns address conversion, read, layout, allocation or checksum failures.
     fn metadata_range_writes(
         &mut self,
         write_time: Option<Ext4Timestamp>,
     ) -> Result<Vec<RangeWrite>> {
+        let block_size = self.volume.superblock.block_size();
+        for image in self.staged_metadata_blocks().1.into_iter().flatten() {
+            block_size.offset_of(image.block)?;
+        }
         let mut writes = Vec::new();
         for delta in &self.group_deltas {
             let mut descriptor = BlockGroupDescriptor::read_from(
@@ -104,44 +110,65 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
         Ok(writes)
     }
 
-    /// Patches staged blocks and derived byte ranges into the same images in commit order.
+    /// Applies staged blocks in commit order, accepting both owned and borrowed sources.
     /// # Errors
-    /// Propagates block address, metadata encoding and range patch errors. Patching may
-    /// suspend for a source read or fail while retaining a complete image.
-    fn patch_metadata_images(
-        &mut self,
-        images: &mut super::super::metadata_image::MetadataImages,
-        write_time: Option<Ext4Timestamp>,
+    /// Propagates address conversion, source reads and block patch failures.
+    fn patch_block_images(
+        volume: &mut EpochReadView<'storage, 'epoch>,
+        images: &mut MetadataImages,
+        block_size: BlockSize,
+        staged: impl IntoIterator<Item = impl Borrow<BlockImage>>,
     ) -> Result<()> {
-        let block_size = self.volume.superblock.block_size();
-        // Check staged offsets before derived reads, then resolve all derived ranges before
-        // reading any containing block for an image, as in the owned range path.
-        for image in self.staged_metadata_blocks().1.into_iter().flatten() {
-            block_size.offset_of(image.block)?;
-        }
-        let ranges = self.metadata_range_writes(write_time)?;
-        let (volume, staged) = self.staged_metadata_blocks();
-        for image in staged.into_iter().flatten() {
+        for source in staged {
+            let image = source.borrow();
             images.patch(volume, block_size.offset_of(image.block)?, &image.bytes)?;
         }
+        Ok(())
+    }
+
+    /// Applies the derived descriptor, superblock and inode patches after the full blocks.
+    /// # Errors
+    /// Propagates source reads and range patch failures.
+    fn patch_range_writes(
+        volume: &mut EpochReadView<'storage, 'epoch>,
+        images: &mut MetadataImages,
+        ranges: Vec<RangeWrite>,
+    ) -> Result<()> {
         for write in ranges {
             images.patch(volume, write.offset, &write.bytes)?;
         }
         Ok(())
     }
 
-    /// Coalesces metadata byte ranges into full blocks for journaling.
+    /// Uses the final bitmap and directory staging only while building ordinary postimages.
     /// # Errors
-    ///
-    /// Propagates errors deriving the staged ranges, reading or allocating their backing
-    /// images, and applying each patch in commit order.
-    pub(super) fn metadata_images(
-        &mut self,
-        write_time: Option<Ext4Timestamp>,
-    ) -> Result<super::super::metadata_image::MetadataImages> {
-        let mut images =
-            super::super::metadata_image::MetadataImages::new(self.volume.superblock.block_size());
-        self.patch_metadata_images(&mut images, write_time)?;
+    /// Propagates preflight, derived range encoding, backing reads and patch failures.
+    /// A suspended or failed resolve discards this entire staging pass.
+    fn take_metadata_images(&mut self, write_time: Ext4Timestamp) -> Result<MetadataImages> {
+        let block_size = self.volume.superblock.block_size();
+        let mut images = MetadataImages::new(block_size);
+        let ranges = self.metadata_range_writes(Some(write_time))?;
+        // Bitmap bytes have already supplied the descriptor checksums. Release each
+        // owned source after its patch, not after every postimage has accumulated.
+        let finished_staging = [
+            core::mem::take(&mut self.block_bitmap_updates),
+            core::mem::take(&mut self.inode_bitmap_updates),
+            core::mem::take(&mut self.directory_updates),
+        ];
+        Self::patch_block_images(
+            &mut self.volume,
+            &mut images,
+            block_size,
+            finished_staging.into_iter().flatten(),
+        )?;
+        // The live inode projection still needs the remaining staged metadata.
+        Self::patch_block_images(
+            &mut self.volume,
+            &mut images,
+            block_size,
+            self.extent_updates.iter().chain(&self.xattr_updates),
+        )?;
+        Self::patch_range_writes(&mut self.volume, &mut images, ranges)?;
         Ok(images)
     }
 
@@ -149,15 +176,21 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
     /// # Errors
     /// Patching allocator writes can fail before the metadata pass begins. Both passes can
     /// fail a range check, suspend for a source read or run out of image storage.
-    pub(super) fn recovery_images(
-        &mut self,
-    ) -> Result<super::super::metadata_image::MetadataImages> {
-        let mut images =
-            super::super::metadata_image::MetadataImages::new(self.volume.superblock.block_size());
+    pub(super) fn recovery_images(&mut self) -> Result<MetadataImages> {
+        let block_size = self.volume.superblock.block_size();
+        let mut images = MetadataImages::new(block_size);
         for write in &self.file_writes {
             images.patch(&mut self.volume, write.write.offset, &write.write.bytes)?;
         }
-        self.patch_metadata_images(&mut images, None)?;
+        let ranges = self.metadata_range_writes(None)?;
+        let (volume, staged) = self.staged_metadata_blocks();
+        Self::patch_block_images(
+            volume,
+            &mut images,
+            block_size,
+            staged.into_iter().flatten(),
+        )?;
+        Self::patch_range_writes(volume, &mut images, ranges)?;
         Ok(images)
     }
 
@@ -225,12 +258,7 @@ impl MetadataMutation<'_, '_> {
             return Err(Error::ClusterReferenceConflict);
         }
         self.stage_quota_usage(now)?;
-        let mut journal_blocks = self.metadata_images(Some(now))?.into_blocks();
-        // These postimages no longer need their staging buffers. Keep staged xattr
-        // and extent blocks for the live inode metadata projection below.
-        drop(core::mem::take(&mut self.directory_updates));
-        drop(core::mem::take(&mut self.block_bitmap_updates));
-        drop(core::mem::take(&mut self.inode_bitmap_updates));
+        let mut journal_blocks = self.take_metadata_images(now)?.into_blocks();
         let current_clusters = self.volume.committed_clusters()?;
         if !self.cluster_deltas.is_empty() {
             current_clusters.validate_deltas(&self.cluster_deltas)?;
