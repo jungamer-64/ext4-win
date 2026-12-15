@@ -295,12 +295,13 @@ impl MutationResolvePass<'_, '_, '_> {
         }
         Ok(())
     }
-    /// Writes bytes into a regular file and extends EOF when the range reaches beyond it.
+    /// Writes a nonempty byte range to a regular file, extending EOF when necessary.
+    /// An empty write does not extend the file.
     ///
     /// # Errors
-    /// Returns an error when the inode is not a regular file, mutation policy rejects payload or
-    /// size changes, the target size is unsupported, allocation fails, or the updated root extent
-    /// set cannot fit in the inode.
+    /// Rejects an unrepresentable range, a non-file inode or denied payload or size
+    /// mutation. Inline storage, extent allocation, zeroing gaps, encryption and staging
+    /// the updated data, privileges and inode metadata can also fail.
     pub fn write_file_range(
         &mut self,
         file: TransactionFile,
@@ -312,7 +313,8 @@ impl MutationResolvePass<'_, '_, '_> {
 
     /// Runs the ordinary write, optionally reusing the caller's fresh contiguous zero images.
     /// # Errors
-    /// Preserves file, range, allocation, staging and serialization failures.
+    /// Propagates the write's admission and staging failures. If inline storage does not
+    /// fit, conversion to extents can fail before the requested bytes are staged.
     pub(super) fn write_file_range_with_tail(
         &mut self,
         file: TransactionFile,
@@ -582,9 +584,11 @@ impl MutationResolvePass<'_, '_, '_> {
         })
     }
 
-    /// Releases extent tails beyond a block-rounded byte bound, preserving initialization state.
+    /// Releases extents beyond a block-rounded byte bound, preserving initialization state.
+    /// A normalized tree that already fits keeps its run storage.
     /// # Errors
-    /// Returns extent arithmetic, allocation-accounting, or extent staging failures.
+    /// Propagates range arithmetic and release accounting errors, including bitmap reads.
+    /// Building and normalizing the replacement run list can also fail.
     fn retain_file_allocation(
         &mut self,
         tree: &mut MutableExtentTree,
@@ -1239,11 +1243,13 @@ impl MutationResolvePass<'_, '_, '_> {
         Ok(())
     }
 
-    /// Extends a regular file as a sparse range.
+    /// Extends an inline file with zeroes if it still fits. Extent-backed growth keeps
+    /// holes sparse and zeroes initialized bytes before exposing them.
     ///
     /// # Errors
-    /// Returns an error when `new_size` would shrink the file, existing initialized storage cannot
-    /// be zeroed before becoming visible, or the inode metadata cannot be staged.
+    /// Rejects a shrink, an unrepresentable size or denied size mutation. Inline growth or
+    /// conversion, zeroing initialized storage and updating privileges, size and timestamps
+    /// can also fail.
     pub fn extend_file(&mut self, file: TransactionFile, new_size: FileSize) -> Result<()> {
         self.edit(|pass| {
             let encoded_size = pass
@@ -1308,11 +1314,12 @@ impl MutationResolvePass<'_, '_, '_> {
         })
     }
 
-    /// Truncates a regular file and releases whole blocks beyond the new EOF.
+    /// Shrinks inline data or releases whole extent blocks beyond EOF and clears any
+    /// initialized bytes in the retained partial block past EOF.
     ///
     /// # Errors
-    /// Returns an error when `new_size` would extend the file or root extent
-    /// updates cannot fit in the inode.
+    /// Rejects growth, an unrepresentable size or denied size mutation. Inline storage,
+    /// extent release and serialization, tail zeroing and inode metadata updates can fail.
     pub fn truncate_file(&mut self, file: TransactionFile, new_size: FileSize) -> Result<()> {
         self.edit(|pass| {
             let encoded_size = pass

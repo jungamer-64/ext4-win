@@ -3,9 +3,11 @@ use super::*;
 use crate::disk_format::inode::InodeInlineData;
 
 impl MetadataMutation<'_, '_> {
-    /// Selects compact storage only when the filesystem advertises it and the complete body fits.
+    /// Attempts inline storage for a new file. A disabled feature, encryption,
+    /// zero-on-deallocation policy or insufficient xattr space leaves storage unchanged.
     /// # Errors
-    /// Propagates malformed xattrs and physical allocation failure.
+    /// Propagates inode and xattr parsing, serialization, storage and charge update failures.
+    /// `NoSpace` while fitting the initial xattr body is a successful fallback.
     pub(super) fn initialize_inline_file(&mut self, raw: &mut LiveInodeRecord) -> Result<()> {
         if !self.volume.superblock.supports_inline_data()
             || raw.parse()?.protection().is_encrypted()
@@ -42,9 +44,11 @@ impl MetadataMutation<'_, '_> {
         }
     }
     /// Edits the two inline directory regions without allowing a record to span them.
-    /// None leaves the inode unchanged and requires conversion to ordinary directory blocks.
+    /// Returns `None` without updating the inode for non-inline storage, insufficient tail
+    /// capacity or an edit that reports `NoSpace`. The caller can use ordinary blocks.
     /// # Errors
-    /// Propagates malformed entries, failed edits or physical allocation failure.
+    /// Propagates inode and xattr errors, record decoding, allocation and other edit errors.
+    /// Encoding the new size and storing the edited regions can also fail.
     pub(super) fn edit_inline_directory<T>(
         &mut self,
         raw: &mut LiveInodeRecord,
@@ -129,7 +133,8 @@ impl MetadataMutation<'_, '_> {
     /// Converts complete inode-body storage into ordinary journaled extent metadata.
     /// All payload writes and allocation changes remain private until the enclosing commit.
     /// # Errors
-    /// Propagates malformed storage, allocation, encoding or journal staging failure.
+    /// Propagates inode parsing errors and failures converting the same parsed payload.
+    /// A non-inline inode needs no conversion.
     pub(super) fn convert_inline_data(
         &mut self,
         raw: &mut LiveInodeRecord,
@@ -156,7 +161,9 @@ impl MetadataMutation<'_, '_> {
 
     /// Converts the inline payload parsed from this same, still unmodified raw record.
     /// # Errors
-    /// Propagates malformed storage, allocation, encoding or journal staging failure.
+    /// Propagates file-block allocation and ordered write staging errors, or failures
+    /// repacking and staging directory blocks. Encoding the new size and installing the
+    /// extent tree can also fail.
     fn convert_parsed_inline_data(
         &mut self,
         raw: &mut LiveInodeRecord,
@@ -275,9 +282,11 @@ impl MetadataMutation<'_, '_> {
         })
     }
     /// Attempts to retain complete file bytes in inode-body storage.
-    /// False leaves the raw inode unchanged; the caller can convert and continue its mutation.
+    /// Returns `false` without changing the raw inode if the payload exceeds the available
+    /// space or the xattr plan does not fit. The caller can then convert to extents.
     /// # Errors
-    /// Propagates physical allocation, malformed xattrs and invalid size failures.
+    /// Propagates xattr decoding, length, allocation and encoding errors. Applying the
+    /// chosen layout and refreshing allocation accounting can also fail.
     pub(super) fn store_inline_file(
         &mut self,
         raw: &mut LiveInodeRecord,
