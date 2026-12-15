@@ -160,8 +160,9 @@ fn wire_range(offset: usize, length: usize) -> DriverResult<WireRange> {
 /// Handles `FSCTL_GET_REPARSE_POINT` for a driver-owned or native symlink reparse point.
 /// # Errors
 ///
-/// Returns an error when the opened object is not a reparse point, its target cannot be read, or
-/// the output buffer cannot hold the reparse data.
+/// Propagates handle, reparse lookup, target conversion and output encoding errors. A short
+/// buffer yields an overflow completion for a copied prefix, or a too-small completion with
+/// the required length if even the minimum does not fit.
 pub(crate) fn get_reparse_point(
     mut request: PendingIrpLease<'_>,
     read: &mut impl CommittedReadPass,
@@ -251,11 +252,11 @@ impl ExistingTag {
     }
 }
 
-/// Handles `FSCTL_SET_REPARSE_POINT` by storing Windows metadata on the opened node.
+/// Stages Windows symlink metadata for `FSCTL_SET_REPARSE_POINT` or its extended form.
 /// # Errors
 ///
-/// Requires retained data or attribute write authority and an empty regular file or directory.
-/// Returns malformed input, access denial, a nonempty container, or xattr commit failure.
+/// Rejects invalid input, unsupported nodes and handles with neither the required data-write
+/// right nor attribute-write access. Propagates container, tag, EA and xattr staging failures.
 pub(crate) fn set_reparse_point(
     mut request: PendingIrpLease<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
@@ -284,11 +285,11 @@ pub(crate) fn set_reparse_point(
     Ok(IrpCompletion::EMPTY)
 }
 
-/// Handles `FSCTL_DELETE_REPARSE_POINT` by removing driver-owned Windows metadata.
+/// Stages removal of driver-owned reparse metadata for `FSCTL_DELETE_REPARSE_POINT`.
 /// # Errors
 ///
-/// Returns an error when the input is malformed, the opened object is not a driver-owned reparse
-/// point, neither write right was granted, or the xattr mutation cannot be committed.
+/// Rejects malformed requests, unsupported nodes or missing write authority. Missing reparse
+/// metadata and a mismatched tag are distinct from a failed xattr read or staged removal.
 pub(crate) fn delete_reparse_point(
     mut request: PendingIrpLease<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
@@ -320,11 +321,11 @@ enum DeletedReparseTag {
     Foreign,
 }
 
-/// Packs the reparse point represented by one opened object.
+/// Loads the symlink target and converts it to reparse data before sizing the caller's output.
 /// # Errors
 ///
-/// Returns an error when the object has no reparse metadata, the target cannot be read, or the
-/// output cannot hold the symbolic-link reparse buffer.
+/// Returns `NotAReparsePoint` if neither representation is present. Propagates metadata,
+/// target read and conversion failures.
 fn load_node_reparse_data(
     read: &mut impl CommittedReadPass,
     node: NodeId,
@@ -348,12 +349,12 @@ fn validate_mutable_reparse_node(location: &OpenedLocation, node: NodeId) -> Dri
     }
 }
 
-/// Stores a Windows reparse point on a validated regular file or directory.
+/// Checks the mutation view and stages the Windows symlink xattr.
 /// # Errors
 ///
-/// Returns invalid-reparse-data for nonempty files, directory-not-empty for directories with
-/// children, EAs-not-supported when a node without a reparse point carries Windows EAs, or the
-/// metadata-read/xattr commit failure. Validation uses the mutation epoch.
+/// Rejects a nonempty file (`InvalidReparseData`), a nonempty directory (`DirectoryNotEmpty`)
+/// or a native symlink. The existing tag must satisfy the request; a first reparse point also
+/// requires a node without Windows EAs. Metadata reads and xattr staging can fail.
 fn set_node_reparse_point(
     transaction: &mut DriverMutationPass<'_, '_, '_>,
     node: NodeId,
@@ -391,7 +392,7 @@ fn set_node_reparse_point(
     Ok(())
 }
 
-/// Removes Windows reparse metadata from a validated regular file or directory.
+/// Stages removal of Windows reparse metadata from a validated regular file or directory.
 /// # Errors
 ///
 /// Returns not-a-reparse-point when the node has no driver-owned reparse metadata, tag mismatch
