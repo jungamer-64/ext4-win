@@ -98,14 +98,18 @@ struct GeneratedMappings {
 /// # Errors
 /// Returns source, parser, conversion or normalization-conformance failure.
 fn build(cache: &Path) -> GenerationResult<Vec<u8>> {
-    let sources = source::load(cache)?;
-    let properties = parse_properties(&sources)?;
-    let mappings = generate_mappings(&properties)?;
-    validate_normalization(
-        &properties,
-        required_source(&sources, "NormalizationTest.txt")?,
-    )?;
-    encode_table(&properties, mappings)
+    // Retain the source texts and parsed maps through conformance, but not table encoding.
+    let (assigned, mappings) = {
+        let sources = source::load(cache)?;
+        let properties = parse_properties(&sources)?;
+        let mappings = generate_mappings(&properties)?;
+        validate_normalization(
+            &properties,
+            required_source(&sources, "NormalizationTest.txt")?,
+        )?;
+        (properties.assigned, mappings)
+    };
+    encode_table(&assigned, mappings)
 }
 
 /// Returns one authenticated UCD source by its fixed name.
@@ -268,12 +272,12 @@ fn validate_normalization(properties: &Properties, source: &str) -> GenerationRe
 /// Encodes the stable table header, assigned ranges, records and mapping payload.
 /// # Errors
 /// Returns integer conversion failures while writing the table header.
-fn encode_table(properties: &Properties, mappings: GeneratedMappings) -> GenerationResult<Vec<u8>> {
+fn encode_table(assigned: &[(u32, u32)], mappings: GeneratedMappings) -> GenerationResult<Vec<u8>> {
     let mut output = Vec::from(*b"U121CF03");
     output.extend_from_slice(&mappings.count.to_le_bytes());
-    output.extend_from_slice(&u32::try_from(properties.assigned.len())?.to_le_bytes());
+    output.extend_from_slice(&u32::try_from(assigned.len())?.to_le_bytes());
     output.extend_from_slice(&mappings.records);
-    for &(start, end) in &properties.assigned {
+    for &(start, end) in assigned {
         output.extend_from_slice(&start.to_le_bytes());
         output.extend_from_slice(&end.to_le_bytes());
     }
