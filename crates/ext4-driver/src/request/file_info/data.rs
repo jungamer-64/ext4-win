@@ -179,7 +179,8 @@ pub(crate) fn prepare_read_cache_plan(
 /// Publishes a successful cached read after the worker has released every Cc resource.
 /// # Errors
 ///
-/// Returns the exact worker failure or a retained FILE_OBJECT invariant failure.
+/// Propagates the worker failure and rejects a transfer larger than requested. Reading
+/// or decoding the retained file object and preparing its position update can also fail.
 pub(crate) fn finish_cached_read(
     mut request: PendingIrpLease<'_>,
     start: FileOffset,
@@ -458,10 +459,12 @@ impl DataTransferWindows {
     }
 }
 
-/// Executes regular file data reads.
+/// Reads through the retained handle or paging authority using the captured stack and
+/// output mapping.
 /// # Errors
 ///
-/// Returns an error when read stack decoding, output buffer mapping, or ext4 file reading fails.
+/// Propagates authority, range, lock, scratch allocation, storage and output window
+/// errors. A nonempty handle read that transfers no bytes returns `EndOfFile`.
 pub(crate) fn read(
     request: PendingIrpLease<'_>,
     read: &mut impl CommittedReadPass,
@@ -471,10 +474,12 @@ pub(crate) fn read(
     read_regular_file_by_transfer_mode(request, read, authority, scratch)
 }
 
-/// Executes regular file data writes.
+/// Stages writes from the captured input mapping. When bytes remain after any paging
+/// clip, prepares completion and any handle position update for later publication.
 /// # Errors
 ///
-/// Returns an error when write stack decoding, input buffer mapping, or ext4 file mutation fails.
+/// Propagates authority, range, lock and input window errors. Snapshot allocation,
+/// file and attribute mutations and preparing the completion can also fail.
 pub(crate) fn write(
     request: PendingIrpLease<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
@@ -844,7 +849,9 @@ fn regular_file_end(
 /// the Cache Manager boundary before queue admission.
 /// # Errors
 ///
-/// Returns an error from the retained direct/paging read contract.
+/// The direct reader validates the retained request, file identity and range. Each
+/// storage read and output copy can fail; a handle read also checks byte locks and
+/// can fail updating the file position.
 fn read_regular_file_by_transfer_mode(
     request: PendingIrpLease<'_>,
     read: &mut impl CommittedReadPass,
@@ -860,7 +867,8 @@ fn read_regular_file_by_transfer_mode(
 /// only after the dispatch boundary established cache coherency when required.
 /// # Errors
 ///
-/// Returns an error from the retained journal mutation contract.
+/// The windowed writer can reject the captured authority or range, fail while
+/// snapshotting the input or staging writes, or fail to prepare the publication.
 fn write_regular_file_by_transfer_mode(
     request: PendingIrpLease<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
@@ -872,8 +880,10 @@ fn write_regular_file_by_transfer_mode(
 /// Reads a regular file through bounded driver-owned windows into the pending read IRP.
 /// # Errors
 ///
-/// Returns an error when the captured read contract, opened FILE_OBJECT, transfer alignment,
-/// byte-range lock, or ext4 data stream is invalid.
+/// Rejects inconsistent captures, file identities or ranges. Handle reads also check
+/// alignment and locks. Scratch allocation can fail before the first window. Later
+/// reads, checked copies or position updates can fail after output was copied. Only
+/// nonempty handle reads report `EndOfFile` for a zero-byte result.
 fn read_regular_file_direct(
     mut request: PendingIrpLease<'_>,
     read: &mut impl CommittedReadPass,
@@ -983,8 +993,9 @@ fn read_regular_file_direct(
 /// Writes a regular file from bounded snapshots of the pending write IRP's input mapping.
 /// # Errors
 ///
-/// Returns an error when the captured write contract, opened FILE_OBJECT, transfer alignment,
-/// byte-range lock, or ext4 journal transaction is invalid.
+/// Rejects a mismatched capture or file identity. Handle writes check access, alignment
+/// and locks; paging writes clip to EOF. File selection, snapshot allocation, window
+/// copies, mutation staging and preparing a position update can fail.
 fn write_regular_file_windowed(
     mut request: PendingIrpLease<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
