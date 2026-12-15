@@ -540,11 +540,19 @@ pub(crate) fn assign(
     let Some(alias) = alias else {
         return forget(mutation, parent, name, node);
     };
+    // Keep the parent observation per sibling; only reuse the lazily allocated key.
+    let mut key = None;
     if !available(mutation, parent, name, alias, |read, name, node| {
-        read_alias(read, parent, name, node)
+        let Some(generation) = unencrypted_alias_parent(read, parent)? else {
+            return Ok(None);
+        };
+        prepared_sibling_alias(&mut key, parent, generation, name, |key| {
+            Ok(read.read_xattr(node, key)?)
+        })
     })? {
         return Err(DriverError::ObjectNameCollision);
     }
+    drop(key);
     store(
         mutation,
         parent,
