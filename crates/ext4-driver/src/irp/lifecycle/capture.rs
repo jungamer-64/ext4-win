@@ -3556,7 +3556,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "the test reads the IRP tail overlay and driver-context union arm that queue publication selected"
+        reason = "the live create stack and IRP survive capture and removal; the fixture then inspects the active driver-context slot after taking its owner"
     )]
     fn queue_context_publish_peek_take_clears_slot_zero() {
         let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -3602,7 +3602,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "the test reads the IRP tail overlay and driver-context union arm that queue publication selected"
+        reason = "the fixture keeps one IRP live across cleanup and close marker transfers, then reads the driver-context union arm after both takes"
     )]
     fn lifecycle_queue_context_markers_remain_distinct() {
         let mut irp = wdk_sys::IRP::default();
