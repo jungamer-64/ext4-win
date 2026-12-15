@@ -881,7 +881,8 @@ impl ReadObservations {
 
     /// Retains the namespace and inode identity of a directory record through its metadata read.
     /// # Errors
-    /// Returns allocation failure before handing entry projection to another read operation.
+    /// Rejects a target inode not observed by this walk. Copying the directory, target and
+    /// key-set dependencies that were observed can fail allocation.
     pub(super) fn entry(&self, directory: DirectoryNodeId, node: NodeId) -> Result<Self> {
         if !self
             .entries()
@@ -995,7 +996,8 @@ impl MutationCoordinatorState {
 
     /// Admits a read pass against the coordinator's currently published epoch.
     /// # Errors
-    /// Returns [`Error::StaleReadContext`] when the supplied metadata belongs to another epoch.
+    /// Checks session authority first. Returns [`Error::StaleReadContext`] when the cache
+    /// does not belong to the currently published epoch.
     pub fn read_context<'state>(
         &'state self,
         cache: crate::MetadataCacheAccess<'state>,
@@ -1052,7 +1054,8 @@ impl MutationCoordinatorState {
     /// Allocates one stable FIFO ticket without wrapping.
     /// # Errors
     ///
-    /// Returns [`Error::ArithmeticOverflow`] when the FIFO ticket space is exhausted.
+    /// Rejects revoked session authority or, if the ticket cannot advance,
+    /// [`Error::ArithmeticOverflow`]. Neither failure issues a ticket.
     pub fn admit_mutation(&mut self) -> Result<u64> {
         self.require_session_authority()?;
         let ticket = self.next_ticket;
@@ -1083,7 +1086,8 @@ impl MutationCoordinatorState {
     /// Acquires the sole commit lane without bypassing a pending checkpoint.
     /// `Ok(None)` denotes contention and leaves the existing owner unchanged.
     /// # Errors
-    /// Returns acquisition-identity exhaustion before issuing any authority.
+    /// Rejects revoked session authority or an exhausted acquisition counter. Contention
+    /// is not an error and does not consume a generation.
     pub fn acquire_commit(&mut self, ticket: u64) -> Result<Option<CommitLease>> {
         self.require_session_authority()?;
         let PublicationState::Ready {
@@ -1247,7 +1251,8 @@ impl MutationCoordinatorState {
                 .all(|entry| self.resource_versions.version(entry.resource) == entry.version)
     }
 
-    /// Reserves the index and computes only changed versions while failure is harmless.
+    /// Reserves index capacity and computes one version increment per observed resource
+    /// without publishing any of them.
     /// # Errors
     ///
     /// Returns an error when observed versions are stale, index allocation fails, or a
@@ -1272,7 +1277,8 @@ impl MutationCoordinatorState {
 
     /// Supplies the clean journal under a commit acquisition during effect-free preparation.
     /// # Errors
-    /// Returns journal corruption or a foreign or superseded epoch.
+    /// Returns `JournalCorrupt` if there is no clean journal in the ready state and
+    /// `ClusterReferenceConflict` if the supplied epoch is not the published one.
     pub(super) fn journal_for_commit(
         &self,
         current: &CommittedEpoch,
@@ -1323,7 +1329,9 @@ impl MutationCoordinatorState {
 
     /// Consumes visibility authority and atomically advances the keys and their dependency version.
     /// # Errors
-    /// Returns the unpublished version delta so the caller retains the prepared successor.
+    /// Rejects an invalid visibility lease, a successor from another mount or a predecessor
+    /// that is no longer ready and current. Returns the unpublished version delta with the
+    /// error so the caller retains the prepared successor.
     pub(super) fn publish_keys(
         &mut self,
         visibility: VisibilityLease,

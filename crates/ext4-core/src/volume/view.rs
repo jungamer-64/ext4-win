@@ -110,9 +110,11 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
         self.observe_resource(MutationResource::inode(inode))
     }
 
-    /// Records a dependency on the current key set before deriving plaintext.
+    /// Records a resource version when the view tracks observations. Observing the key set
+    /// also marks it as required, even without a version tracker.
     /// # Errors
-    /// Returns allocation failure before consuming key-dependent bytes.
+    /// The observation set can fail to retain the resource. On failure this call does not
+    /// mark a new key dependency.
     pub(super) fn observe_resource(&mut self, resource: MutationResource) -> Result<()> {
         if let Some(observation) = &mut self.observation {
             observation
@@ -143,8 +145,7 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
     /// Returns the committed allocation ownership required by mutation resolution.
     /// # Errors
     ///
-    /// Returns [`Error::ClusterReferenceConflict`] when called from a mount-time view that has no
-    /// committed allocation index.
+    /// Returns [`Error::ClusterReferenceConflict`] whenever this view has no cluster index.
     pub(super) fn committed_clusters(&self) -> Result<&ClusterReferenceIndex> {
         self.clusters.ok_or(Error::ClusterReferenceConflict)
     }

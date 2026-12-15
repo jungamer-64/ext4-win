@@ -102,8 +102,8 @@ pub trait CommittedReadPass {
     /// Advances one entry in an owned directory reader; suspension retains its progress.
     /// # Errors
     ///
-    /// Returns an error when the directory/index/dirent representation is invalid, entry names
-    /// cannot be projected, referenced inodes are invalid, or bounded result allocation fails.
+    /// Rejects a conflicting reader binding, invalid directory records or targets and
+    /// unprojectable names. Traversal, storage and allocation can also fail.
     fn next_directory_entry(
         &mut self,
         reader: &mut DirectoryReader,
@@ -111,7 +111,8 @@ pub trait CommittedReadPass {
     /// Enumerates every reachable hard link to a non-directory inode.
     /// # Errors
     ///
-    /// Returns an error when directory traversal or result allocation fails.
+    /// Rejects a stale target, repeated directory or a scan inconsistent with the target's
+    /// link count. Directory reads, name projection and result allocation can also fail.
     fn read_hard_links(&mut self, target: HardLinkNodeId) -> Result<HardLinks>;
     /// Looks up a child with the directory's ext4 name semantics, including casefold.
     /// # Errors
@@ -690,7 +691,8 @@ impl MutationResolveReady {
     /// The returned pass cannot enter a completion envelope. It must be consumed by
     /// [`MutationResolvePass::resolve`] before [`Self::finish`] moves this owned resolver.
     /// # Errors
-    /// Rejects a different mount or epoch before interpreting retained lower buffers.
+    /// Checks write authority before rejecting a different mount or epoch. Neither failure
+    /// permits the pass to interpret retained lower buffers.
     pub fn begin_pass<'pass>(
         &'pass mut self,
         context: super::MutationResolveContext<'pass>,

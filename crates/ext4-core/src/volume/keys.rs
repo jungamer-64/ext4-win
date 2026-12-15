@@ -116,9 +116,11 @@ impl ReservedKeyChange {
         )
     }
 
-    /// Prepares an allocation-free key publication under the consumed acquisition.
+    /// Builds the version delta and successor epoch under the claim so that publication
+    /// itself needs no allocation.
     /// # Errors
-    /// Returns stale keys/epochs or allocation failures before publication.
+    /// Rejects changed observations or a predecessor that is no longer ready and current.
+    /// Preparing versions, advancing the sequence and retaining shared state can also fail.
     fn prepare_under_claim(
         self,
         coordinator: &mut MutationCoordinatorState,
