@@ -100,9 +100,21 @@ impl Snapshot {
     }
 }
 
-/// Formats a byte sequence without allocation at each byte.
+/// Formats a byte sequence as two lowercase ASCII digits per byte.
 pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut output = String::new();
+    if let Some(length) = bytes.len().checked_mul(2) {
+        output.try_reserve_exact(length).unwrap_or_default();
+    }
+    let digit = |nibble: u8| match nibble {
+        0..=9 => b'0'.saturating_add(nibble),
+        _ => b'a'.saturating_add(nibble.saturating_sub(10)),
+    };
+    for &byte in bytes {
+        output.push(char::from(digit(byte >> 4)));
+        output.push(char::from(digit(byte & 0x0f)));
+    }
+    output
 }
 /// Computes the digest of the actual bytes inspected.
 pub(crate) fn digest(bytes: &[u8]) -> String {
@@ -138,6 +150,18 @@ pub(crate) fn field<const N: usize>(bytes: &[u8], offset: usize) -> io::Result<[
 )]
 mod tests {
     use super::*;
+
+    /// Keeps the fixed width and exact digest spelling at the display boundary.
+    #[test]
+    fn lowercase_hex_preserves_padding_and_hash_spelling() {
+        assert_eq!(hex(&[]), "");
+        assert_eq!(hex(&[0x00, 0x0f, 0x10, 0xff]), "000f10ff");
+        assert_eq!(
+            digest(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
     /// Immutable analysis bytes remain stable after replacement; damaged or ambiguous identities fail.
     #[test]
     fn immutable_artifact_boundary() -> io::Result<()> {
