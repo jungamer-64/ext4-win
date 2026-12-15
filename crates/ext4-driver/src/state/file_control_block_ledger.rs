@@ -289,7 +289,8 @@ impl VolumeLockStreamDrainLease {
     /// Executes the native cache and section drain, returning success authority to the actor.
     /// # Errors
     ///
-    /// Returns the exact cache failure or mapped-section conflict status.
+    /// Propagates drain setup and native failures. An image that cannot be flushed or a section
+    /// remaining after purge prevents the actor from receiving a completion token.
     pub(crate) fn execute(self) -> DriverResult<CompletedVolumeLockStreamDrain> {
         self.stream.drain_for_volume_lock()?;
         Ok(CompletedVolumeLockStreamDrain {
@@ -412,7 +413,8 @@ impl PreparedStreamRelocation {
 impl StreamFreezeLease {
     /// Flushes and purges old data, excludes mappings and returns frozen-data authority.
     /// # Errors
-    /// Returns mapped-file conflict or exact cache/writeback failure before accessing file data.
+    /// Rejects incompatible paging state or mapped sections. Storage, section admission and native
+    /// flush or purge failures propagate before a freeze token is issued.
     pub(crate) fn execute(self) -> DriverResult<FrozenStream> {
         let section = self
             .stream
@@ -466,7 +468,8 @@ impl PagingStreamLease {
     /// Revalidates the retained allocation before addressing ext4 from a resumed paging request.
     /// # Errors
     ///
-    /// Returns file-closed after allocation retirement, or an invariant error for another IRP.
+    /// Rejects a different file object or an unretained allocation as an invariant failure.
+    /// Retirement returns `FileClosed`; a directory or symlink returns `WrongInodeKind`.
     #[expect(
         unsafe_code,
         reason = "the deferred lease retains the exact FCB and its owning ledger through validation"
@@ -506,14 +509,15 @@ impl StreamCacheLease {
     /// Flushes every dirty page in the shared stream cache.
     /// # Errors
     ///
-    /// Returns the exact Cache Manager flush status.
+    /// Propagates storage revocation or a stream-resource failure as well as a failed native flush.
     pub(crate) fn flush(&self) -> DriverResult<()> {
         self.stream().stream_context.flush_cache()
     }
 
     /// Writes back a retained stream during terminal close.
     /// # Errors
-    /// Returns a native writeback or mapped-section conflict.
+    /// Propagates storage, stream-resource and native flush or purge failures. A retained view by
+    /// itself does not prevent terminal writeback.
     pub(crate) fn close_writeback(&self) -> DriverResult<()> {
         self.stream().stream_context.close_cache_writeback()
     }
@@ -521,7 +525,8 @@ impl StreamCacheLease {
     /// Flushes and purges the shared cache before direct or size-changing I/O.
     /// # Errors
     ///
-    /// Returns the exact Cache Manager coherency status.
+    /// Propagates setup, storage and purge failures under the requested scan policy. Waiting for
+    /// section admission can require plan revalidation even after a successful purge.
     pub(crate) fn purge(
         &self,
         policy: crate::kernel::section::PurgeFailurePolicy,
@@ -534,7 +539,8 @@ impl StreamCacheLease {
     /// Flushes cached data and releases every unreferenced data or image section before lock.
     /// # Errors
     ///
-    /// Returns the exact cache failure or mapped-section conflict status.
+    /// Propagates setup and native failures. Unlike terminal writeback, volume locking rejects an
+    /// image that cannot be flushed or any section still resident after the purge.
     pub(crate) fn drain_for_volume_lock(&self) -> DriverResult<()> {
         self.stream().stream_context.drain_cache_for_volume_lock()
     }
@@ -544,7 +550,8 @@ impl FileObjectCacheLease {
     /// Executes the MDL protocol while the containing work item retains the suspended IRP.
     /// # Errors
     ///
-    /// Returns the Cache Manager status without converting the MDL to a byte-buffer mapping.
+    /// Rejects a mismatched request, file object or occupied MDL slot. Propagates range, storage,
+    /// cache admission and native transfer errors without mapping the MDL as a byte buffer.
     pub(crate) fn mdl(
         &self,
         request: crate::irp::PendingIrpLease<'_>,
@@ -567,8 +574,9 @@ impl FileObjectCacheLease {
 
     /// Copies a bounded captured read prefix while borrowing its sole completion owner.
     /// # Errors
-    /// Rejects another request kind, an excess prefix or a different FILE_OBJECT before native
-    /// access, and otherwise returns the exact Cache Manager outcome.
+    /// Rejects a mismatched request or file object, an invalid prefix or a failed mapping. A
+    /// nonempty range past EOF requires plan revalidation; cache setup, media admission and the
+    /// native read can also fail.
     pub(crate) fn read(
         &self,
         request: crate::irp::PendingIrpLease<'_>,
@@ -587,8 +595,9 @@ impl FileObjectCacheLease {
 
     /// Accepts a bounded captured write prefix while borrowing its sole completion owner.
     /// # Errors
-    /// Rejects another request kind, an excess prefix or a different FILE_OBJECT before native
-    /// access, and otherwise returns the exact Cache Manager outcome.
+    /// Rejects a mismatched request or file object, an invalid prefix or a failed mapping. A stale
+    /// range or lost eligibility requires plan revalidation. Write backpressure is distinct from
+    /// cache setup, media admission and native copy failures.
     pub(crate) fn write(
         &self,
         request: crate::irp::PendingIrpLease<'_>,
@@ -787,7 +796,8 @@ impl NewFileControlBlockAdmission {
 impl FileControlBlockLedger {
     /// Interns one exact link while a create claim retains its FCB in this ledger.
     /// # Errors
-    /// Returns allocation or reference exhaustion before handle publication.
+    /// An existing link pending deletion returns `DeletePending`. Creating or retaining the table,
+    /// reserving a slot or increasing reference and active-handle counts can also fail.
     pub(super) fn acquire_opened_location(
         &self,
         fcb: NonNull<FileControlBlock>,
@@ -1342,8 +1352,8 @@ impl FileControlBlockLedger {
     /// drained after all prepared purge work completes.
     /// # Errors
     ///
-    /// Returns access denied while a competing handle or deferred operation remains, and the
-    /// native mapped-file status while a cache map or section still retains a stream.
+    /// A completion from another ledger is an invariant violation. Active handles or deferred
+    /// work deny access; pending residency rechecks report `STATUS_USER_MAPPED_FILE`.
     pub(super) fn finish_volume_lock_cache_drain(
         &self,
         completed: CompletedStreamCacheDrain,

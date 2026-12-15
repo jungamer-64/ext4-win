@@ -83,7 +83,8 @@ impl FileControlBlock {
     }
     /// Acquires the selected namespace identity while a create claim retains this FCB.
     /// # Errors
-    /// Returns allocation or reference exhaustion before the handle becomes visible.
+    /// Returns `DeletePending` for a link awaiting deletion. Allocation failure or exhausted
+    /// reference or handle counters can also prevent publication.
     #[expect(
         unsafe_code,
         reason = "the retaining create claim keeps this FCB's owning ledger alive"
