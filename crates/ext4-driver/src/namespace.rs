@@ -81,6 +81,23 @@ impl WindowsName {
         })
     }
 
+    /// Checks Windows component syntax and stores the little-endian units.
+    /// Unicode decoding and the ext4 byte limit are deferred to conversion.
+    /// # Errors
+    /// Rejects an empty component or a forbidden Windows code unit. Allocating
+    /// and filling the owned component can also fail.
+    pub(crate) fn from_utf16_le(component: &[[u8; 2]]) -> DriverResult<Self> {
+        let units = component.iter().copied().map(u16::from_le_bytes);
+        Self::validate_units(units.clone())?;
+        let mut utf16 = DriverVec::try_with_capacity(units.len())?;
+        for unit in units {
+            utf16
+                .push_reserved_owned(unit)
+                .map_err(|error| error.into_parts().0)?;
+        }
+        Ok(Self { utf16 })
+    }
+
     /// Checks Windows component syntax before any Unicode decoding.
     /// # Errors
     /// Rejects empty components and forbidden Windows code units.

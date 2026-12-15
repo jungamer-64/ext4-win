@@ -2952,20 +2952,27 @@ impl NamespaceTargetPath {
             return Err(DriverError::InvalidParameter);
         }
         let name_bytes = input_range(bytes, FILE_NAMESPACE_NAME_OFFSET, name_length)?;
-        let units = utf16_units_from_le_bytes(name_bytes)?;
-        // SetFile.FileObject already identifies the final destination parent. Its basename is
-        // authoritative even when the captured name still includes a DOS/NT path prefix.
+        // The I/O Manager already resolved the destination parent. Ignore the captured
+        // DOS/NT prefix and own only the final component, splitting on whole UTF-16 units.
         if let Some(parent) = target_parent {
-            let leaf = units
-                .as_slice()
-                .rsplit(|unit| *unit == UTF16_BACKSLASH)
+            let (name, remainder) = name_bytes.as_chunks::<2>();
+            if !remainder.is_empty() {
+                return Err(DriverError::InvalidParameter);
+            }
+            let leaf = name
+                .rsplit(|unit| *unit == UTF16_BACKSLASH.to_le_bytes())
                 .next()
+                .filter(|leaf| !leaf.is_empty())
                 .ok_or(DriverError::InvalidParameter)?;
             return Ok(Self {
                 parent,
-                path: NonEmptyWindowsPath::from_utf16_path(leaf)?,
+                path: NonEmptyWindowsPath {
+                    parents: DriverVec::new(),
+                    target_name: WindowsName::from_utf16_le(leaf)?,
+                },
             });
         }
+        let units = utf16_units_from_le_bytes(name_bytes)?;
         let (parent, path_units) = match units.as_slice().split_first() {
             Some((first, rest)) if *first == UTF16_BACKSLASH => (DirectoryNodeId::ROOT, rest),
             Some(_) if units.as_slice().contains(&UTF16_BACKSLASH) => {

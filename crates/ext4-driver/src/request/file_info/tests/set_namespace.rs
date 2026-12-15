@@ -407,6 +407,51 @@ fn resolved_namespace_parent_uses_only_the_destination_leaf() {
         }
     }
 }
+
+#[test]
+fn resolved_namespace_leaf_uses_utf16_separators_and_defers_ext4_length() {
+    // These characters put 0x5c in both high and low byte positions without a backslash.
+    let leaf = "\u{5c41}\u{3000}\u{305c}\u{1f4c4}".repeat(20);
+    let expected: Vec<u16> = leaf.encode_utf16().collect();
+    let units: Vec<u16> = "\\??\\X:\\projects\\"
+        .encode_utf16()
+        .chain(expected.iter().copied())
+        .collect();
+    let input = namespace_information_input(&units);
+    assert!(input.is_some());
+    let Some(input) = input else {
+        return;
+    };
+    let decoded = super::NamespaceTargetPath::decode(
+        &input,
+        DirectoryNodeId::ROOT,
+        Some(DirectoryNodeId::ROOT),
+    );
+    assert!(decoded.is_ok());
+    let Ok(decoded) = decoded else {
+        return;
+    };
+    assert!(decoded.parents().is_empty());
+    assert_eq!(decoded.target_name().utf16(), expected.as_slice());
+    assert_eq!(
+        decoded.target_name().to_ext4(),
+        Err(DriverError::from(ext4_core::Error::InvalidName))
+    );
+}
+
+#[test]
+fn resolved_namespace_target_rejects_a_missing_leaf() {
+    let units: Vec<u16> = "\\??\\X:\\projects\\".encode_utf16().collect();
+    let decoded = namespace_information_input(&units).map(|input| {
+        super::NamespaceTargetPath::decode(
+            &input,
+            DirectoryNodeId::ROOT,
+            Some(DirectoryNodeId::ROOT),
+        )
+    });
+    assert_eq!(decoded, Some(Err(DriverError::InvalidParameter)));
+}
+
 #[test]
 #[expect(
     unsafe_code,
