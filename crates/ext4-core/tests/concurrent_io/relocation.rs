@@ -351,6 +351,86 @@ fn zero_deallocation_persists_policy_and_erases_retired_home_storage() -> Result
 }
 
 #[test]
+fn zero_policy_checkpoints_an_external_xattr_retired_in_the_same_pass() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    let node = NodeId::File(file);
+    let name = || XattrName::new(XattrNamespace::User, b"same-pass-retirement");
+    let value = [0x63; 1024];
+    let width = u64::from(fixture.epoch.geometry().block_size().bytes());
+    let free = fixture.epoch.geometry().free_cluster_count();
+    assert!(
+        fixture
+            .read(|pass| pass.read_xattr(node, &name()?))?
+            .is_none()
+    );
+
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let (resolved, ()) = fixture.disk.resolve(
+        &fixture.profile,
+        &fixture.epoch,
+        &fixture.coordinator,
+        ticket,
+        &mut PlainCrypto,
+        |pass| {
+            let target = pass.node(node)?;
+            let old_charge = pass.staged_node_metadata(node)?.allocation_size().bytes();
+            pass.set_xattr(target, name()?, XattrValue::new(&value)?)?;
+            assert_eq!(
+                Some(pass.staged_node_metadata(node)?.allocation_size().bytes()),
+                old_charge.checked_add(width)
+            );
+            let file = pass.file(file)?;
+            pass.set_zero_on_deallocation(file)?;
+            let removed = pass
+                .remove_xattr(target, &name()?)?
+                .ok_or(Error::InvalidXattr)?;
+            assert_eq!(removed.bytes(), value);
+            assert_eq!(
+                pass.staged_node_metadata(node)?.allocation_size().bytes(),
+                old_charge
+            );
+            Ok(())
+        },
+    )?;
+    // There was no committed attribute pointer to protect. Removing this staged block must still
+    // require home checkpointing, even though the file data and inode allocation were not retired.
+    assert_eq!(
+        resolved.completion_durability(),
+        MutationCompletionDurability::HomeCheckpoint
+    );
+    let ready = resolved
+        .reserve(
+            fixture.coordinator.grant_intent(ticket),
+            &fixture.coordinator,
+        )?
+        .prepare_commit(
+            fixture
+                .coordinator
+                .acquire_commit(ticket)?
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache,
+        )?;
+    fixture.epoch =
+        fixture
+            .disk
+            .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+    fixture.remount()?;
+    assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+    assert!(
+        fixture
+            .read(|pass| pass.read_xattr(node, &name()?))?
+            .is_none()
+    );
+    let mut byte = [0];
+    fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut byte))?;
+    assert_eq!(byte, [b'a']);
+    Ok(())
+}
+
+#[test]
 fn zero_deallocation_unlinks_a_fragmented_file_and_checkpoints_its_leaf() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let root = DirectoryNodeId::ROOT;

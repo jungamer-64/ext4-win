@@ -101,7 +101,14 @@ impl MetadataMutation<'_, '_> {
         };
         let xattr_block = match admitted_record {
             Some(record) => record.xattr_block()?,
-            None => self.raw_inode_for_policy(inode.id())?.xattr_block()?,
+            None => match self.inode_updates.find(inode.id()) {
+                // Even during an edit, policy observes the accepted staged predecessor.
+                Some(staged) => staged.live()?.xattr_block()?,
+                None => self
+                    .volume
+                    .read_live_inode_record(inode.id())?
+                    .xattr_block()?,
+            },
         };
         if let Some(block) = xattr_block {
             self.protect_zero_retirement(block)?;
