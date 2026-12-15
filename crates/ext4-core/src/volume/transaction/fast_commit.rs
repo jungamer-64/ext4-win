@@ -280,6 +280,7 @@ fn prepare_inode(
 /// # Errors
 /// Rejects cyclic creation parentage or pre-effect allocation failure.
 fn validate_creation_ancestry(program: &DeltaProgram) -> Result<()> {
+    let mut seen = Vec::new();
     for record in program.records() {
         let ParsedDelta::Namespace {
             change: NamespaceChange::Create,
@@ -293,7 +294,8 @@ fn validate_creation_ancestry(program: &DeltaProgram) -> Result<()> {
         if *inode == InodeId::ROOT {
             return Err(Error::CannotRemoveRoot);
         }
-        let mut seen = Vec::new();
+        // Reuse the allocation without carrying ancestry observations to another CREATE.
+        seen.clear();
         seen.try_push(*inode)?;
         let mut cursor = *parent;
         loop {

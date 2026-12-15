@@ -818,10 +818,12 @@ fn nested_directory_creation_initializes_parentage_and_fast_symlinks_once() -> R
     let b = birth_binding(64, 65, b"nested");
     let c = birth_binding(65, 66, b"payload");
     let d = birth_binding(65, 67, b"link");
+    let e = birth_binding(2, 68, b"top-link");
     let i64 = birth_inode(&fixture, 64, BirthKind::Directory, 3)?;
     let i65 = birth_inode(&fixture, 65, BirthKind::Directory, 2)?;
     let i66 = birth_inode(&fixture, 66, BirthKind::File, 1)?;
     let i67 = birth_inode(&fixture, 67, BirthKind::Symlink, 1)?;
+    let i68 = birth_inode(&fixture, 68, BirthKind::Symlink, 1)?;
     let mut add = [0; 16];
     put(&mut add, 0, &66_u32.to_le_bytes())?;
     put(&mut add, 8, &1_u16.to_le_bytes())?;
@@ -831,11 +833,13 @@ fn nested_directory_creation_initializes_parentage_and_fast_symlinks_once() -> R
         (3, b.as_slice()),
         (3, c.as_slice()),
         (3, d.as_slice()),
+        (3, e.as_slice()),
         (1, add.as_slice()),
         (6, i64.as_slice()),
         (6, i65.as_slice()),
         (6, i66.as_slice()),
         (6, i67.as_slice()),
+        (6, i68.as_slice()),
     ];
     for _ in 0..2 {
         install_delta(&mut fixture, &records)?;
@@ -886,9 +890,21 @@ fn nested_directory_creation_initializes_parentage_and_fast_symlinks_once() -> R
             fixture.read(|pass| pass.read_symlink(link))?,
             b"target/path"
         );
+        let ChildLookup::Found(top_link) = fixture
+            .read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &Ext4Name::new(b"top-link")?))?
+        else {
+            return Err(Error::DirectoryEntryNotFound);
+        };
+        let NodeId::Symlink(top_link) = *top_link.node() else {
+            return Err(Error::WrongInodeKind);
+        };
+        assert_eq!(
+            fixture.read(|pass| pass.read_symlink(top_link))?,
+            b"target/path"
+        );
         assert_eq!(
             fixture_u32(&fixture.disk.filesystem, 1040)?,
-            free_inodes.checked_sub(4).ok_or(Error::InvalidSuperblock)?
+            free_inodes.checked_sub(5).ok_or(Error::InvalidSuperblock)?
         );
         assert_eq!(
             fixture_u32(&fixture.disk.filesystem, 1036)?,
