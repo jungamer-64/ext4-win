@@ -440,7 +440,8 @@ impl MetadataMutation<'_, '_> {
     /// Stages zeroes for every block covered by a newly allocated cluster.
     /// # Errors
     ///
-    /// Returns an error when the cluster range or zero-fill byte count cannot be represented.
+    /// Rejects invalid cluster geometry or an unrepresentable block offset or width.
+    /// Allocating and staging each zero-filled image can also fail.
     pub(super) fn stage_cluster_zeroes(&mut self, cluster: ClusterAddress) -> Result<()> {
         let first_block = self.volume.superblock.first_block_of_cluster(cluster)?;
         let blocks = self.volume.superblock.blocks_in_cluster(cluster)?;
@@ -467,7 +468,8 @@ impl MetadataMutation<'_, '_> {
     /// Records one staged cluster-reference delta after checking underflow.
     /// # Errors
     ///
-    /// Returns an error when the delta overflows or would make the staged reference count negative.
+    /// Rejects missing committed ownership, count or delta overflow, and a negative result.
+    /// Recording a new cluster can require allocation.
     pub(super) fn record_cluster_reference_delta(
         &mut self,
         cluster: ClusterAddress,
@@ -519,8 +521,8 @@ impl MetadataMutation<'_, '_> {
     /// Releases a block-owned cluster reference and frees the cluster if no references remain.
     /// # Errors
     ///
-    /// Returns an error when `block` cannot be mapped to a cluster or releasing it would underflow
-    /// the staged reference count.
+    /// Propagates mapping and reference-delta failures. Releasing the final reference can
+    /// also fail while staging the bitmap and updating free-space accounting.
     pub(super) fn release_cluster_reference(&mut self, block: BlockAddress) -> Result<()> {
         let cluster = self.volume.superblock.cluster_of_block(block)?;
         self.record_cluster_reference_delta(cluster, -1)?;
@@ -641,11 +643,11 @@ impl MetadataMutation<'_, '_> {
         Err(Error::NoFreeInode)
     }
 
-    /// Marks an inode free and records its group allocation delta.
+    /// Marks a used inode free and increments the counters only if its bit was set.
     /// # Errors
     ///
-    /// Returns an error when `inode_id` is the root inode, cannot be mapped to a bitmap bit, or the
-    /// free-inode delta overflows.
+    /// Rejects the root inode. Mapping the inode, reading the descriptor, staging the bitmap
+    /// or updating the group and superblock counts can also fail.
     pub(super) fn free_inode(&mut self, inode_id: InodeId) -> Result<()> {
         if inode_id == InodeId::ROOT {
             return Err(Error::CannotRemoveRoot);
@@ -669,11 +671,12 @@ impl MetadataMutation<'_, '_> {
         Ok(())
     }
 
-    /// Returns the staged block bitmap index, loading it once when needed.
+    /// Reuses a staged block bitmap, reads an initialized one or builds it from the group
+    /// metadata layouts and records the initialization.
     /// # Errors
     ///
-    /// Returns an error when the bitmap block cannot be read or its staged vector index cannot be
-    /// represented.
+    /// Propagates bitmap reads, layout discovery, construction and allocation failures,
+    /// including failure to stage the group update or retain the new image.
     pub(super) fn ensure_block_bitmap_update(
         &mut self,
         group: BlockGroupId,
@@ -715,11 +718,12 @@ impl MetadataMutation<'_, '_> {
             .ok_or(Error::ArithmeticOverflow)
     }
 
-    /// Returns the staged inode bitmap index, loading it once when needed.
+    /// Reuses a staged inode bitmap, reads an initialized one or derives it from the inode
+    /// geometry and records the initialization.
     /// # Errors
     ///
-    /// Returns an error when the inode bitmap block cannot be read or its staged vector index cannot
-    /// be represented.
+    /// Propagates bitmap reads, geometry and construction errors. Recording initialization
+    /// or retaining the staged image can require allocation.
     pub(super) fn ensure_inode_bitmap_update(
         &mut self,
         group: BlockGroupId,
@@ -802,8 +806,8 @@ impl MetadataMutation<'_, '_> {
     /// Returns the mutable delta accumulator for a block group.
     /// # Errors
     ///
-    /// Returns an error when the newly inserted group delta cannot be recovered from the staging
-    /// vector.
+    /// Growing the staging vector can fail. An inconsistent index or missing newly inserted
+    /// element is reported as `InvalidSuperblock`.
     pub(super) fn group_delta_mut(&mut self, group: BlockGroupId) -> Result<&mut GroupDelta> {
         if let Some(index) = self
             .group_deltas
@@ -822,7 +826,7 @@ impl MetadataMutation<'_, '_> {
     /// Records a free-cluster count delta for one block group.
     /// # Errors
     ///
-    /// Returns an error when the group free-cluster delta exceeds the checked counter range.
+    /// Propagates group staging errors and rejects overflow of the group's cluster delta.
     pub(super) fn record_group_free_clusters_delta(
         &mut self,
         group: BlockGroupId,
@@ -862,8 +866,8 @@ impl MetadataMutation<'_, '_> {
     /// Records a free-inode count delta for one block group and the superblock.
     /// # Errors
     ///
-    /// Returns an error when the group or superblock free-inode delta exceeds the checked counter
-    /// range.
+    /// Propagates group staging errors and rejects overflow of either counter. The group
+    /// delta is updated before the superblock delta.
     pub(super) fn record_group_free_inodes_delta(
         &mut self,
         group: BlockGroupId,
@@ -884,7 +888,7 @@ impl MetadataMutation<'_, '_> {
     /// Records a used-directory count delta for one block group.
     /// # Errors
     ///
-    /// Returns an error when the used-directory delta exceeds the checked group counter range.
+    /// Propagates group staging errors and rejects overflow of the directory delta.
     pub(super) fn record_group_used_dirs_delta(
         &mut self,
         group: BlockGroupId,
@@ -909,10 +913,15 @@ mod tests {
     use crate::disk::storage::{OperationDevice, StorageTranscript};
     use crate::{CompletedStorageTransfer, StorageCompletion, StorageRequest, StorageTarget};
 
+    /// Compares a sort-only recovery list with lists that need overlapping or touching
+    /// ranges merged.
+    ///
     /// # Errors
-    /// Returns fixture allocation or range canonicalization failure.
+    /// Propagates allocation and canonicalization failures and rejects the wrong exclusion
+    /// source variant.
+    ///
     /// # Panics
-    /// Checks exact sorted ranges, retained capacity and cluster membership.
+    /// Fails if the ranges, cluster membership or reuse of the original storage differ.
     #[test]
     fn recovery_exclusions_preserve_disjoint_gaps_and_merge_touching_ranges() -> Result<()> {
         type Ranges = &'static [(u64, u64)];
@@ -982,10 +991,14 @@ mod tests {
         }
     }
 
+    /// Checks that one contiguous search can reuse flex-group layouts, but the next search
+    /// starts a fresh scan.
+    ///
     /// # Errors
-    /// Returns fixture geometry, descriptor checksum or exact read failures.
+    /// Propagates epoch setup, geometry, descriptor encoding, replay and search failures.
+    ///
     /// # Panics
-    /// Fails if a candidate uses reserved metadata or a scan repeats the layout walk.
+    /// Fails if a search selects reserved metadata or repeats the layout walk.
     #[test]
     fn contiguous_search_reuses_flex_layouts_only_within_one_scan() -> Result<()> {
         let mut primary = [0_u8; 1024];
@@ -1128,10 +1141,13 @@ mod tests {
         ))
     }
 
+    /// Allocates consecutive inodes from one group and verifies their generation reads.
+    ///
     /// # Errors
-    /// Returns allocation, inode initialization, or storage replay failures.
+    /// Propagates fixture, allocation, inode initialization and storage replay failures.
+    ///
     /// # Panics
-    /// Checks descriptor lookup counts, exact generation reads and staged inode claims.
+    /// Fails if the descriptor reads, generations or staged claims differ from the plan.
     #[test]
     fn consecutive_inode_allocations_use_the_selected_groups_table() -> Result<()> {
         const BITMAP: u64 = 8196 * 1024;
@@ -1215,10 +1231,14 @@ mod tests {
         Ok(())
     }
 
+    /// Scans past a full group, then checks how staged cluster claims affect the next scan.
+    ///
     /// # Errors
-    /// Returns fixture geometry, storage replay or allocation failures.
+    /// Propagates fixture, storage replay and allocation failures.
+    ///
     /// # Panics
-    /// Checks skipped bitmap dependencies, staged claim visibility and exact lower reads.
+    /// Fails if the skipped bitmap is staged, a claimed cluster is offered again or the
+    /// recorded dependencies differ.
     #[test]
     fn allocation_past_full_initialized_group_keeps_only_a_dependency() -> Result<()> {
         const NEXT_BITMAP_OFFSET: u64 = 8195 * 1024;
