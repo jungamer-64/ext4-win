@@ -66,9 +66,8 @@ pub(crate) fn admit(
         }
     }
 }
-/// Publishes only the prepared reply prefix into the I/O-manager-owned system buffer.
-/// # Errors
-/// Propagates a violated native output contract; the saved effect remains observable by query.
+/// Completes the IRP with the prepared system-buffer prefix or a decoding, capacity or
+/// copy error. A failed reply does not roll back a save that has already taken effect.
 fn reply(mut owned: OwnedIrp, bytes: &[u8]) -> OperationTransition {
     let result: DriverResult<IrpCompletion> = owned.request().with_active(|active| {
         let extent = active

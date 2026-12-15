@@ -821,10 +821,8 @@ impl MountedVolumeDevice {
         })?
     }
 
-    /// Publishes a volume lock or releases native exclusion after its owner lets go.
-    /// # Errors
-    ///
-    /// Stops the system if the live mounted device has lost its VPB association.
+    /// Publishes or releases native volume exclusion under the mounted VPB association.
+    /// Losing the association is a terminal state violation, not a recoverable lock error.
     pub(crate) fn publish_volume_lock(device: KernelDevice, locked: bool) {
         Self::with_vpb(device, |publication| publication.publish_lock(locked));
     }
@@ -943,10 +941,9 @@ impl MountedVolumeDevice {
         }
     }
 
-    /// Reports the exact dismount outcome without equating logical termination and clean durability.
-    /// # Errors
-    ///
-    /// Stops the system if the mounted device has lost its VPB/real-device association.
+    /// Reports the supplied dismount status to FsRtl, including a failure from close or journal
+    /// release. Logical termination alone does not establish clean durability.
+    /// The mounted VPB must still identify the real device; losing it is a terminal violation.
     #[expect(
         unsafe_code,
         reason = "dismount completion notifies FsRtl about the lower storage device reached through the locked VPB"
@@ -960,8 +957,8 @@ impl MountedVolumeDevice {
         .unwrap_or_else(|_| KernelWideInconsistency::mounted_volume_state_corruption().bugcheck());
         #[cfg(not(test))]
         unsafe {
-            // SAFETY: The VPB identified this live lower storage device and logical dismount
-            // completed successfully before this notification.
+            // SAFETY: The locked VPB identified the live lower device for this dismount.
+            // The status reports the outcome; this notification does not imply success.
             ffi::FsRtlDismountComplete(real_device.as_ptr(), status);
         }
         #[cfg(test)]

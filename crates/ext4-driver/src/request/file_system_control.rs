@@ -37,10 +37,12 @@ impl DirectVolumeTarget {
     }
 }
 
-/// Authorizes one path-scoped FSCTL against the live opened handle.
-/// # Errors
+/// Checks the live handle before a path-scoped FSCTL. A decoded handle belonging to a
+/// different mounted volume is a terminal context invariant violation.
 ///
-/// Returns an error for malformed FILE_OBJECT state, a volume lock owned elsewhere, or dismount.
+/// # Errors
+/// Propagates decoding errors and handle exclusions from locking, close, revocation or
+/// dismount.
 pub(crate) fn authorize_path_handle(
     request: &mut PendingIrpLease<'_>,
     operations: &MountedVolumeAccess<'_>,
@@ -58,10 +60,11 @@ pub(crate) fn authorize_path_handle(
     operations.authorize_handle(file_object)
 }
 
-/// Decodes one payload-free volume lifecycle request into stable typed identities.
-/// # Errors
+/// Extracts the dispatch device, mounted volume and owning file object for a payload-free
+/// volume request. The lock and close operations verify volume ownership after decoding.
 ///
-/// Returns an error for nonempty buffers, a non-volume FILE_OBJECT, or a VCB/device mismatch.
+/// # Errors
+/// Rejects either nonempty buffer and propagates stack or direct-volume decoding failures.
 pub(crate) fn direct_volume_target(
     request: &mut PendingIrpLease<'_>,
 ) -> DriverResult<DirectVolumeTarget> {

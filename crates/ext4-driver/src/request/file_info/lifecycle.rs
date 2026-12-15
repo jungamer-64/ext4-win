@@ -254,10 +254,11 @@ impl Drop for PendingCleanupDeletion {
     }
 }
 
-/// Releases resources owned by one FILE_OBJECT handle lifecycle.
-/// # Errors
+/// Begins cleanup for the decoded handle. Volume cleanup finishes here; a node can still
+/// require an allocation release or a namespace mutation.
 ///
-/// Returns an error when the FILE_OBJECT has no opened context.
+/// # Errors
+/// Propagates stack and context decoding failures or a direct-volume ownership mismatch.
 fn begin_cleanup_file_object(
     active: &mut ActiveIrp<'_>,
     operations: &mut MountedVolumeAccess<'_>,
@@ -273,7 +274,9 @@ fn begin_cleanup_file_object(
     }
 }
 
-/// Releases cleanup-owned state for one namespace-node FILE_OBJECT.
+/// Releases notification and share state once, then selects any deferred node work.
+/// A repeated, already published cleanup has no further effect. Disagreement between the
+/// local cleanup state and the file-object flag is a terminal lifecycle violation.
 fn cleanup_opened_node(
     file_object: ActiveFileObject<'_>,
     opened_file: OpenedObject<'_>,
@@ -311,11 +314,13 @@ fn cleanup_opened_node(
     }
 }
 
-/// Stages every claimed namespace removal atomically after its link handles have cleaned up.
-/// # Errors
+/// Stages the removals that can proceed in this mutation pass. A final link can remain
+/// deferred while other handles retain the inode. Returns `None` when every removal is
+/// deferred and no allocation change needs a commit.
 ///
-/// Returns an error when the target name no longer identifies the FCB inode, the directory is no
-/// longer empty, or the ext4 transaction cannot be committed.
+/// # Errors
+/// Propagates allocation, lookup, metadata and mutation failures, including a changed
+/// link target or nonempty directory. The caller commits the prepared work separately.
 #[expect(
     unsafe_code,
     reason = "the cleanup FILE_OBJECT retains the inode and claimed link targets until staged publication"
@@ -416,7 +421,9 @@ pub(crate) fn release_cleanup_allocation(
     stage_stream_allocation_release(fcb, mutation)
 }
 
-/// A retained cleanup IRP pins the FCB through resolution and any later commit.
+/// Stages a reservation trim only if the retained stream still needs it. Returns `true`
+/// when a commit is required; an already trimmed file clears its reservation immediately.
+/// The cleanup IRP pins the FCB through resolution and any later commit.
 /// # Errors
 /// Returns file selection, protected mutation, or ext4 allocation-release failures.
 #[expect(
@@ -474,10 +481,12 @@ fn publish_cleanup_allocation(fcb: NonNull<FileControlBlock>) {
     fcb.publish_allocation_reservation(false);
 }
 
-/// Removes one direct-volume share claim during its cleanup barrier.
-/// # Errors
+/// Releases the direct-volume handle once and clears native exclusion if it owned the lock.
+/// Matching completed states make repeat cleanup a no-op; conflicting cleanup states are
+/// a terminal lifecycle violation.
 ///
-/// Returns an error when FILE_OBJECT and handle lifecycle state disagree.
+/// # Errors
+/// Returns `InvalidDeviceRequest` if the first cleanup belongs to a different volume.
 fn cleanup_opened_volume(
     device: crate::state::KernelDevice,
     file_object: ActiveFileObject<'_>,

@@ -1747,10 +1747,13 @@ impl FileControlBlockLedger {
         ))
     }
 
-    /// Validates one FILE_OBJECT stream against an exact table snapshot held by the caller.
-    /// # Errors
+    /// Binds a deferred request to a stream in the caller's retained ledger snapshot.
+    /// The file object, header and ledger stream must agree on section storage; disagreement
+    /// between decoded identities is a terminal invariant violation.
     ///
-    /// Returns an object, ownership, section-identity, or node-kind failure.
+    /// # Errors
+    /// Rejects a volume handle, missing or foreign stream, or the wrong node kind. Propagates
+    /// header and section lookup failures.
     #[expect(
         unsafe_code,
         reason = "the caller-held ledger resource retains every decoded native stream identity"

@@ -1427,10 +1427,13 @@ impl PreparedFilePositionPublication {
 unsafe impl Send for PreparedFilePositionPublication {}
 
 impl<'owner> OpenedObject<'owner> {
-    /// Decodes a node FILE_OBJECT through its advanced-header owner identity and per-handle CCB.
-    /// # Errors
+    /// Decodes the node stream owner and per-handle CCB from an active file object.
+    /// A partial context pair, mismatched section storage or disagreement about the node kind
+    /// is a terminal driver invariant violation, not a request error.
     ///
-    /// Returns an error when the FILE_OBJECT is a volume open or either context is absent.
+    /// # Errors
+    /// Rejects volume opens and objects with neither context. Propagates failures to decode
+    /// the stream owner or the header's section storage.
     #[expect(
         unsafe_code,
         reason = "the active FILE_OBJECT retains the driver-published native header and CCB"
@@ -1849,11 +1852,11 @@ impl<'owner> OpenedObject<'owner> {
         }
     }
 
-    /// Rejects corrupted FILE_OBJECT contexts whose FCB and handle kind disagree.
+    /// Checks that the decoded inode and handle describe the same kind of node.
     ///
     /// # Errors
-    /// Returns an error when FCB node identity and handle variant encode
-    /// different node kinds.
+    /// There is no recoverable mismatch. A matching pair returns `Ok(())`; disagreement
+    /// is treated as terminal file-object context corruption.
     fn validate_handle_kind(&self) -> DriverResult<()> {
         match (self.node(), self.handle().kind()) {
             (NodeId::File(_), OpenedHandleKind::File { .. })
@@ -1898,10 +1901,11 @@ impl<'owner> OpenedFileObject<'owner> {
     pub(crate) fn publish_quota_position(&self, next: Option<ext4_core::Ext4Uid>) {
         self.quota_cursor().publish(next);
     }
-    /// Decodes the filesystem-owned context pair according to the FSD-owned volume-open flag.
-    /// # Errors
+    /// Uses the volume-open flag to select the node or direct-volume decoder.
     ///
-    /// Returns an error when the selected context pair is absent or inconsistent.
+    /// # Errors
+    /// Propagates a missing context pair or a failed native header decode. A partially
+    /// published pair is a terminal invariant violation, not an absent open.
     pub(crate) fn decode(file_object: ActiveFileObject<'owner>) -> DriverResult<Self> {
         if file_object.flags() & wdk_sys::FO_VOLUME_OPEN != 0 {
             OpenedVolume::decode(file_object).map(Self::Volume)
@@ -2067,10 +2071,12 @@ impl<'owner> OpenedVolume<'owner> {
             VolumeStream::decode_volume_control_device(header)
         }
     }
-    /// Decodes a direct-volume FILE_OBJECT through its advanced-header owner identity.
-    /// # Errors
+    /// Recovers the mounted volume and its handle from a direct-volume file object.
+    /// A partial context pair or mismatched section storage is a terminal invariant violation.
     ///
-    /// Returns an error when the FILE_OBJECT is not marked as a volume open or lacks contexts.
+    /// # Errors
+    /// Rejects objects without the volume-open flag and opens with neither context. Propagates
+    /// failure to decode the volume owner or the header's section storage.
     #[expect(
         unsafe_code,
         reason = "the active volume FILE_OBJECT retains its driver-published native header and owner"
