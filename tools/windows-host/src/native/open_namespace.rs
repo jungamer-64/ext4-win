@@ -23,9 +23,9 @@ const OPLOCK_HOLDER_ACCESS: u32 = 0x0000_0081;
 /// Longest wait for the oplock break that a rename must request.
 const BREAK_TIMEOUT_MS: u32 = 30_000;
 
-/// Exercises rename denial for open replacement targets, deleted source links and directories
-/// with open descendants, plus the oplock breaks that must precede each open-handle denial.
-/// The caller supplies a writable directory on the filesystem under test.
+/// Checks that open replacement targets, delete-pending sources and open descendants prevent
+/// rename. Separate batch-oplock cases require a break followed by a successful rename when
+/// the holder closes. The caller supplies a writable directory on the filesystem under test.
 /// # Errors
 /// Returns native I/O, an unexpected rename outcome, a missing oplock break, or cleanup failure.
 pub fn verify_open_namespace_denial(directory: &Path, access: NamespaceAccess) -> io::Result<()> {
@@ -37,9 +37,11 @@ pub fn verify_open_namespace_denial(directory: &Path, access: NamespaceAccess) -
     }
 }
 
-/// Runs every case inside one disposable directory and always removes it.
+/// Creates one disposable directory. After the cases return, attempts to remove their paths
+/// and the directory, including when a case failed.
 /// # Errors
-/// Returns the first case failure, preserving any cleanup failure.
+/// Propagates directory creation failure or the first failed case. Cleanup ignores missing
+/// paths and reports its first other error, preserving both errors if a case also failed.
 fn scenario(directory: &Path) -> io::Result<()> {
     let root = directory.join("open-namespace-contract");
     std::fs::create_dir(&root)?;
