@@ -110,7 +110,9 @@ fn control_path() -> io::Result<&'static str> {
 
 /// Submits one bounded command and retains commit uncertainty separately from native release.
 /// # Errors
-/// Preserves preparation, query, unacknowledged replacement and post-reply release failure.
+/// Path and open failures precede submission. Exchange or decoding failure yields `Query`
+/// or `Unacknowledged` according to the command. Only a decoded state survives a later
+/// close failure as `Release`.
 pub(super) fn request<S>(
     code: u32,
     input: &[u8],

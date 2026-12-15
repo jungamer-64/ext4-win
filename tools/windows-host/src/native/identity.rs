@@ -232,7 +232,8 @@ pub fn identity_volumes() -> io::Result<Vec<(String, FilesystemUuid)>> {
 }
 /// Allocates the maximum complete control reply before any replacement submission.
 /// # Errors
-/// Returns physical allocation failure.
+/// Rejects overflow when adding the reply header to the mapping budget and propagates
+/// failure to reserve the complete output buffer.
 fn reply_buffer() -> io::Result<Vec<u8>> {
     let length = MAX_MAPPING_BYTES
         .checked_add(CONTROL_REPLY_BYTES)
@@ -257,7 +258,9 @@ pub fn query_identity(uuid: FilesystemUuid) -> Result<MappingState, ControlError
 }
 /// Replaces the complete table using a generation CAS; no automatic retry is performed.
 /// # Errors
-/// Submission failures preserve an uncertain effect; callers query before deciding on a retry.
+/// Encoding, reply reservation and opening the control device can fail before submission.
+/// Exchange or decode failure leaves the replacement uncertain; query before retrying.
+/// A close failure after decoding retains the acknowledged mapping state.
 pub fn replace_identity(
     replacement: Replacement,
 ) -> Result<MappingState, ControlError<MappingState>> {

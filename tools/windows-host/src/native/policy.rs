@@ -8,7 +8,8 @@ use std::io;
 
 /// Queries and, when required, reconciles the durable selection for subsequent mounts.
 /// # Errors
-/// Preserves transport and post-reply release outcomes.
+/// Reports control-device preparation or policy query and decoding failure. If only
+/// closing the handle fails, the error retains the observed policy state.
 pub fn query_policy(uuid: FilesystemUuid) -> Result<PolicyState, ControlError<PolicyState>> {
     let mut output = [0; POLICY_REPLY_BYTES];
     control::request(
@@ -24,7 +25,8 @@ pub fn query_policy(uuid: FilesystemUuid) -> Result<PolicyState, ControlError<Po
 }
 /// Saves one whole generation-checked policy for subsequent mounts, with no automatic retry.
 /// # Errors
-/// Submission or decoding failure retains persistent-effect uncertainty.
+/// A preparation failure precedes submission. Exchange or reply decoding can leave the
+/// replacement unacknowledged; a release error retains the decoded policy state.
 pub fn replace_policy(
     replacement: PolicyReplacement,
 ) -> Result<PolicyState, ControlError<PolicyState>> {

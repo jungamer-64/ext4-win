@@ -99,7 +99,9 @@ enum DirectoryControl<S> {
 
 /// Runs one synchronous directory-bound control and explicitly observes native handle release.
 /// # Errors
-/// Retains preparation, observation, uncertain effect and acknowledged-state release failures.
+/// An open failure is `Preparation`. A failed exchange retains any close error alongside
+/// `Query` or the unacknowledged requested state. After a successful exchange, a close
+/// failure carries the observed state instead.
 fn request<S: DirectoryControlState>(
     path: &Path,
     action: DirectoryControl<S>,
@@ -225,7 +227,8 @@ fn case_sensitivity_exchange(
 
 /// Observes the committed comparison state of the directory selected by `path`.
 /// # Errors
-/// Retains query failure or an acknowledged state followed by release failure.
+/// Reports failure to open or query the directory. A query error also retains any close
+/// failure. If only closing fails, the error holds the observed casefold state.
 pub fn query_directory_casefold(
     path: &Path,
 ) -> Result<DirectoryCasefold, DirectoryControlError<DirectoryCasefold>> {
@@ -234,7 +237,8 @@ pub fn query_directory_casefold(
 /// Changes comparison state through a retained attribute-write handle; no automatic retry occurs.
 /// The filesystem must declare casefold and the directory must be empty at commit preparation.
 /// # Errors
-/// Retains pre-submission failure, unacknowledged effect or acknowledged-state release failure.
+/// An open failure precedes the request. Exchange failure retains the requested casefold
+/// state and any close error. A release error holds the acknowledged state.
 pub fn set_directory_casefold(
     path: &Path,
     state: DirectoryCasefold,
@@ -244,7 +248,8 @@ pub fn set_directory_casefold(
 
 /// Observes the Windows case sensitivity of the directory selected by `path`.
 /// # Errors
-/// Retains query failure or an acknowledged state followed by release failure.
+/// Reports failure to open or query the directory. A query error also retains any close
+/// failure. If only closing fails, the error holds the observed case-sensitivity state.
 pub fn query_directory_case_sensitivity(
     path: &Path,
 ) -> Result<DirectoryCaseSensitivity, DirectoryControlError<DirectoryCaseSensitivity>> {
@@ -253,7 +258,8 @@ pub fn query_directory_case_sensitivity(
 /// Changes Windows case sensitivity through a retained attribute-write handle; no automatic retry
 /// occurs. The directory must be empty unless it already has the requested state.
 /// # Errors
-/// Retains pre-submission failure, unacknowledged effect or acknowledged-state release failure.
+/// An open failure precedes the request. Exchange failure retains the requested sensitivity
+/// and any close error. A release error holds the acknowledged state.
 pub fn set_directory_case_sensitivity(
     path: &Path,
     state: DirectoryCaseSensitivity,
