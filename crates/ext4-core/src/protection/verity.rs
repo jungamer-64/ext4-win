@@ -1048,10 +1048,7 @@ impl FsverityMerkleTree {
         }
         let root_digest = hashes.pop().ok_or(Error::InvalidVerityMetadata)?;
         memory::reverse_checked(&mut levels)?;
-        let mut blocks = Vec::new();
-        for level in levels {
-            blocks.try_extend_from_slice(&level)?;
-        }
+        let blocks = flatten_merkle_levels(levels)?;
         Ok(Self {
             algorithm,
             block_size,
@@ -1084,6 +1081,22 @@ impl FsverityMerkleTree {
     pub(crate) fn into_blocks(self) -> Vec<u8> {
         self.blocks
     }
+}
+
+/// Joins the checked levels in storage order without copying a compact single level.
+/// # Errors
+/// Returns length or allocation failures while copying into a new buffer.
+fn flatten_merkle_levels(mut levels: Vec<Vec<u8>>) -> Result<Vec<u8>> {
+    if let [level] = levels.as_mut_slice()
+        && level.capacity() == level.len()
+    {
+        return Ok(core::mem::take(level));
+    }
+    let mut blocks = Vec::new();
+    for level in levels {
+        blocks.try_extend_from_slice(&level)?;
+    }
+    Ok(blocks)
 }
 
 /// Validates descriptor-plus-signature byte count and widens it for layout arithmetic.
@@ -1754,6 +1767,34 @@ mod tests {
                 hash_bytes(algorithm, &parent, &mut crypto)?
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn flatten_verity_levels_reuses_only_a_compact_single_level() -> Result<()> {
+        let mut level = memory::repeated_vec(0x42_u8, 1024)?;
+        while level.len() < level.capacity() {
+            level.try_push(0x42)?;
+        }
+        let original = level.as_ptr();
+        let len = level.len();
+        let stored = flatten_merkle_levels(alloc::vec![level])?;
+        assert_eq!(stored.as_ptr(), original);
+        assert_eq!(stored.len(), len);
+        assert_eq!(stored.capacity(), len);
+        assert!(stored.iter().all(|byte| *byte == 0x42));
+
+        let mut oversized = memory::repeated_vec(0x55_u8, 1024)?;
+        oversized
+            .try_reserve_exact(oversized.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        let original = oversized.as_ptr();
+        let mut copied = Vec::new();
+        copied.try_extend_from_slice(&oversized)?;
+        let stored = flatten_merkle_levels(alloc::vec![oversized])?;
+        assert_ne!(stored.as_ptr(), original);
+        assert_eq!(stored, copied);
+        assert_eq!(stored.capacity(), copied.capacity());
         Ok(())
     }
 
