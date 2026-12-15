@@ -898,34 +898,44 @@ impl MutationResolvePass<'_, '_, '_> {
             .mutation
             .prepare_directory_lookup(inode, name, self.crypto)?;
         if let InodeStorage::InlineData(data) = inode.storage() {
-            let lookup = query.query();
-            if let Some(name) = lookup.plain_bytewise_name(inode)
-                && let InodeInlineData::Directory {
-                    parent,
-                    first,
-                    second,
-                } = data
-            {
-                return RawDirectoryEntry::find_inline_name(
-                    inode.id(),
-                    *parent,
-                    [first.as_slice(), second.as_slice()],
-                    name,
-                )?
-                .ok_or(Error::DirectoryEntryNotFound);
-            }
-            return lookup
-                .find(
-                    data.directory_entries(inode.id())?,
-                    self.crypto,
-                    self.mutation.volume.superblock.name_semantics(inode)?,
-                )?
-                .ok_or(Error::DirectoryEntryNotFound);
+            return self.find_inline_child_entry(inode, data, query.query());
         }
         if let Some(location) = self.directory_entry_location(inode, query.query())? {
             return Ok(location.entry);
         }
         Err(Error::DirectoryEntryNotFound)
+    }
+
+    /// Selects a child from this inode's inline regions using an already prepared query.
+    /// # Errors
+    /// Propagates region validation, comparison or allocation errors, or reports a missing entry.
+    fn find_inline_child_entry(
+        &mut self,
+        inode: &Inode,
+        data: &InodeInlineData,
+        lookup: DirectoryLookup<'_>,
+    ) -> Result<RawDirectoryEntry> {
+        let entry = if let Some(name) = lookup.plain_bytewise_name(inode)
+            && let InodeInlineData::Directory {
+                parent,
+                first,
+                second,
+            } = data
+        {
+            RawDirectoryEntry::find_inline_name(
+                inode.id(),
+                *parent,
+                [first.as_slice(), second.as_slice()],
+                name,
+            )?
+        } else {
+            lookup.find(
+                data.directory_entries(inode.id())?,
+                self.crypto,
+                self.mutation.volume.superblock.name_semantics(inode)?,
+            )?
+        };
+        entry.ok_or(Error::DirectoryEntryNotFound)
     }
 
     /// Adds a child entry to a mutable directory, extending it when supported.
@@ -1026,17 +1036,7 @@ impl MutationResolvePass<'_, '_, '_> {
             .mutation
             .prepare_directory_lookup(&parent_inode, name, self.crypto)?;
         if let InodeStorage::InlineData(data) = parent_inode.storage() {
-            let selected = query
-                .query()
-                .find(
-                    data.directory_entries(parent_inode.id())?,
-                    self.crypto,
-                    self.mutation
-                        .volume
-                        .superblock
-                        .name_semantics(&parent_inode)?,
-                )?
-                .ok_or(Error::DirectoryEntryNotFound)?;
+            let selected = self.find_inline_child_entry(&parent_inode, data, query.query())?;
             let disk_name = selected.name();
             if let Some(result) = self.mutation.edit_inline_directory(
                 &mut raw_parent,

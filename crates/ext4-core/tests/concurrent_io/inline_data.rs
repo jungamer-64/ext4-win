@@ -698,3 +698,103 @@ fn inline_directories_enumerate_move_grow_and_delete() -> Result<()> {
     fixture.remount()?;
     Ok(())
 }
+
+#[test]
+fn inline_unlink_and_move_preserve_both_regions_and_implicit_dots() -> Result<()> {
+    let root = DirectoryNodeId::ROOT;
+    let first_name = Ext4Name::new(&[b'f'; 40])?;
+    let second_name = Ext4Name::new(b"second-inline")?;
+    let destination_name = Ext4Name::new(b"moved-inline")?;
+    let dir_metadata = NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?);
+    let file_metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+
+    for unlink_first in [true, false] {
+        let mut fixture = inline_fixture()?;
+        let (source, destination, first, second) = fixture.mutate(|pass| {
+            let root = pass.directory(root)?;
+            let source =
+                pass.create_directory(root, &Ext4Name::new(b"inline-source")?, dir_metadata)?;
+            let destination =
+                pass.create_directory(root, &Ext4Name::new(b"inline-destination")?, dir_metadata)?;
+            let first = pass.create_file(source, &first_name, file_metadata)?;
+            let second = pass.create_file(source, &second_name, file_metadata)?;
+            pass.write_file_range(first, FileOffset::ZERO, b"front")?;
+            pass.write_file_range(second, FileOffset::ZERO, b"back")?;
+            Ok((source.id(), destination.id(), first.id(), second.id()))
+        })?;
+        let inode = fixture_inode_offset(&fixture.disk, NodeId::Directory(source))?;
+        let record = fixture
+            .disk
+            .filesystem
+            .get(inode..)
+            .ok_or(Error::InvalidInode)?;
+        assert_ne!(fixture_u32(record, 32)? & 0x1000_0000, 0);
+        // The front entry owns the complete 56-byte first region; the other is in system.data.
+        assert_eq!(
+            fixture_u32(record, 44)?,
+            NodeId::File(first).inode().as_u32()
+        );
+        assert_eq!(fixture_u32(record, 48)? & 0xffff, 56);
+
+        let (removed, moved, file, bytes) = if unlink_first {
+            (&first_name, &second_name, second, b"back".as_slice())
+        } else {
+            (&second_name, &first_name, first, b"front".as_slice())
+        };
+        fixture.mutate(|pass| {
+            let source = pass.directory(source)?;
+            let destination = pass.directory(destination)?;
+            pass.unlink_file(source, removed)?;
+            pass.rename_child(
+                source,
+                moved,
+                destination,
+                &destination_name,
+                NamespaceDestination::Vacant,
+            )
+        })?;
+        fixture.remount()?;
+        fixture.read(|pass| {
+            assert_eq!(
+                pass.load_node_metadata(NodeId::Directory(source))?
+                    .allocation_size()
+                    .bytes(),
+                0
+            );
+            for name in [&first_name, &second_name] {
+                assert!(matches!(
+                    pass.lookup_child(source, name)?,
+                    ChildLookup::NotFound
+                ));
+            }
+            assert!(matches!(
+                pass.lookup_child(destination, &destination_name)?,
+                ChildLookup::Found(child) if *child.node() == NodeId::File(file)
+            ));
+            let mut actual = [0; 5];
+            assert_eq!(
+                pass.read_file(file, FileOffset::ZERO, &mut actual)?,
+                ReadBytes::from_usize(bytes.len())
+            );
+            assert_eq!(actual.get(..bytes.len()), Some(bytes));
+            Ok(())
+        })?;
+        let mut reader = DirectoryReader::new(source, DirectoryScanCursor::start());
+        for (dot, id) in [(b".".as_slice(), source), (b"..".as_slice(), root)] {
+            let entry = fixture
+                .read(|pass| pass.next_directory_entry(&mut reader))?
+                .ok_or(Error::InvalidDirectoryEntry)?;
+            assert_eq!(entry.entry().name().bytes(), dot);
+            assert_eq!(
+                entry.entry().target(),
+                DirectoryEntryTarget::Node(NodeId::Directory(id))
+            );
+        }
+        assert!(
+            fixture
+                .read(|pass| pass.next_directory_entry(&mut reader))?
+                .is_none()
+        );
+    }
+    Ok(())
+}
