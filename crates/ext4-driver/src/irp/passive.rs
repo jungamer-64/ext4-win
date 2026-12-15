@@ -260,7 +260,8 @@ pub(crate) enum PassiveWorkCompletion {
 impl PassiveWork {
     /// Reserves another attempt of the same transfer without renewing its finite policy.
     /// # Errors
-    /// Returns exhaustion before transfer, or an invariant error for non-deferrable work.
+    /// A write or MDL transfer with no retries left returns `NativeAdmissionExhausted`.
+    /// Any other work kind violates the deferral invariant.
     #[cfg(not(test))]
     fn defer_native_admission(&mut self) -> DriverResult<()> {
         match self {
@@ -275,7 +276,8 @@ impl PassiveWork {
     }
     /// Consumes the original captured request's finite media-verify budget.
     /// # Errors
-    /// Returns budget exhaustion without admitting Cc, or an invariant error for non-transfer work.
+    /// Read, write and MDL transfers propagate the retained request's verification error.
+    /// Other work kinds cannot claim verification and return an invariant error.
     #[cfg(not(test))]
     pub(super) fn claim_media_verification(&mut self) -> DriverResult<()> {
         match self {

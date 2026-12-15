@@ -744,7 +744,9 @@ impl ReactorTarget {
     /// volume gate yet and retain their existing control-device lower ownership protocol.
     /// # Errors
     ///
-    /// Returns device removed once a mounted volume has lost storage authority.
+    /// Mounted requests must retain their own authority before and after gate acquisition.
+    /// Propagates that check, native admission and media revocation failures. The control
+    /// device requires no mounted permit.
     #[cfg(not(test))]
     fn acquire_storage_submission(
         &mut self,
@@ -1138,7 +1140,8 @@ impl CompletionReactor {
     /// Reserves one vacant slot before its stable active-cancel envelope becomes visible.
     /// # Errors
     ///
-    /// Returns an invariant error when no slot is vacant or the selected generation overflows.
+    /// Returns an invariant error if the scheduler is draining non-finalization work,
+    /// no slot in this class is vacant or the selected generation cannot advance.
     fn reserve_active_slot(&self, class: ExecutionClass) -> DriverResult<usize> {
         self.with_scheduler(|scheduler| scheduler.reserve(class))
             .map(SlotId::index)

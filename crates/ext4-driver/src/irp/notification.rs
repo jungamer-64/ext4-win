@@ -61,8 +61,9 @@ impl NotificationPool {
 
     /// Reserves one notification through its terminal callback, independently of actor slots.
     /// # Errors
-    /// Returns resource exhaustion when all notification slots remain owned, or shutdown when
-    /// rundown admission has closed. No request effect has occurred at this boundary.
+    /// Propagates rundown reference exhaustion. Closed rundown returns
+    /// `InvalidDeviceRequest`; no free slot of the requested class returns `DeviceBusy`,
+    /// even if another class still has room.
     #[expect(
         unsafe_code,
         reason = "atomic reservation grants unique payload access and the rundown lease pins the pool"

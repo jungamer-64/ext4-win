@@ -400,7 +400,9 @@ impl CompletionReactor {
 
     /// Samples operation expiration after private IRP allocation and native submission-gate acquisition.
     /// # Errors
-    /// Returns ownership expiration, media removal or gate acquisition failure before submission.
+    /// Propagates the target's submission checks first. If the operation's deadline has
+    /// then expired, drops the acquired permit and returns `MmpOwnershipLost` without
+    /// submitting the request.
     #[cfg(not(test))]
     fn acquire_operation_submission(
         &self,
