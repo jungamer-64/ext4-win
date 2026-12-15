@@ -28,7 +28,8 @@ pub(crate) struct ControlCatalog {
 pub(crate) struct MountDirectory<'a> {
     /// UUID-scoped identity registration authority.
     pub(crate) identities: &'a mut IdentityDirectory,
-    /// Known durable policies, copied once before any recovery effect.
+    /// The mount borrows this directory to select one policy by UUID before recovery.
+    /// An unconfigured UUID uses defaults without inserting a slot.
     pub(crate) policies: &'a PolicyDirectory,
     /// Mount registration shares an existing publication slot for the same UUID.
     pub(crate) quotas: &'a mut crate::quota_control::Catalog,
