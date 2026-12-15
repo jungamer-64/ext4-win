@@ -4,7 +4,8 @@
 use super::{mutation::MutationRequestOperation, *};
 use crate::irp::reactor::CLEANUP_HANDLE_BARRIER;
 
-/// Sole resource-release ownership phase of one CLEANUP IRP.
+/// Tracks the cleanup IRP through the handle barrier and optional native work. Handle
+/// release can finish locally or pass the request to a separate mutation.
 #[derive(Debug)]
 enum CleanupState {
     /// Reactor reserve owns this cleared continuation before a request acquires it.
@@ -13,20 +14,20 @@ enum CleanupState {
     Ready(OwnedIrp),
     /// The per-handle barrier owns ordering through cleanup.
     Waiting(OwnedIrp),
-    /// A reserved native worker notifies FsRtl; cleanup never transfers IRP completion ownership.
+    /// The operation retains the IRP while a worker notifies FsRtl of cleanup.
     Notifying(OwnedIrp),
-    /// Native private cache-map release runs outside the actor.
+    /// The cache-uninitialization worker holds the IRP and returns it with the result.
     Uninitializing,
-    /// Native releases ended; optional namespace deletion waits for snapshot thaw.
+    /// A frozen snapshot defers handle release, even if no deletion will be needed.
     Releasing(OwnedIrp),
-    /// A terminal completion or deletion mutation owns the original IRP.
+    /// No request is stored here while the event is handled or the IRP moves to a mutation.
     Terminal,
 }
 
 /// Cleanup owns releases independently from journal mutation admission.
 #[derive(Debug)]
 pub(super) struct CleanupOperation {
-    /// Exclusive IRP and external callback ownership.
+    /// Oplock notification leaves the IRP here; cache uninitialization takes it instead.
     state: CleanupState,
     /// First native failure observed before handle release completed.
     failure: Option<DriverError>,

@@ -2,7 +2,8 @@
 use super::*;
 use crate::irp::{FinalizationOperation, FinalizationRequest};
 
-/// The request and barrier phase are a single ownership fact.
+/// A reusable close slot holds the IRP from activation through the wait for the close
+/// barrier. Only its matching permit authorizes context reclamation.
 #[derive(Debug)]
 enum CloseState {
     /// The reactor owns an idle preallocated continuation.
@@ -16,7 +17,7 @@ enum CloseState {
 /// Sole owner of context reclamation; it has no epoch or mutation admission dependency.
 #[derive(Debug)]
 struct CloseOperation {
-    /// Cleared only after FILE_OBJECT reclamation consumes the terminal barrier.
+    /// Taking the state restores `Dormant`; the slot is returned for reuse with completion.
     state: CloseState,
 }
 
