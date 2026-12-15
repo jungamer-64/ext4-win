@@ -937,7 +937,6 @@ impl EpochReadView<'_, '_> {
         };
 
         for data_block_index in first_block..=final_block {
-            data_block.fill(0);
             let block_start = data_block_index
                 .checked_mul(block_bytes_u64)
                 .ok_or(Error::ArithmeticOverflow)?;
@@ -949,13 +948,18 @@ impl EpochReadView<'_, '_> {
                     .ok_or(Error::InvalidVerityMetadata)?,
             );
             let data_bytes = usize::try_from(data_bytes).map_err(|_| Error::ArithmeticOverflow)?;
+            let (body, padding) = data_block
+                .split_at_mut_checked(data_bytes)
+                .ok_or(Error::DeviceRange)?;
             self.read_prepared_plaintext_stream_range(
                 plan.contents_key.as_ref(),
                 &mut plan.extent_tree,
                 block_start,
-                data_block.get_mut(..data_bytes).ok_or(Error::DeviceRange)?,
+                body,
                 crypto,
             )?;
+            // The stream filled the body; only the EOF padding needs to be zeroed before hashing.
+            padding.fill(0);
             self.verify_verity_data_block(
                 &mut plan,
                 data_block_index,

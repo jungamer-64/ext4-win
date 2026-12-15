@@ -197,3 +197,57 @@ fn verity_rejects_dax_without_storage_effects() -> Result<()> {
     assert_eq!(&output, b"DAX");
     Ok(())
 }
+
+#[test]
+fn verity_read_preserves_mixed_extents_and_zero_padded_eof() -> Result<()> {
+    const WIDTH: usize = 4096;
+    const TAIL: &[u8] = b"verified EOF tail";
+
+    let mut disk = Disk::fixture();
+    disk.enable_verity_feature()?;
+    let mut fixture = Fixture::from_disk(disk)?;
+    let file = fixture.a;
+    let enable = FsverityEnable::new(
+        FsverityHashAlgorithm::Sha256,
+        FsverityBlockSize::new(4096)?,
+        FsveritySalt::empty(),
+        FsveritySignature::empty(),
+    );
+    fixture.mutate(|pass| {
+        let target = pass.file(file)?;
+        pass.reserve_file_allocation(target, FileAllocationSize::from_bytes(8192))?;
+        pass.write_file_range(target, FileOffset::ZERO, &[b'L'; WIDTH])?;
+        pass.write_file_range(target, FileOffset::from_bytes(12_288), &[b'P'; WIDTH])?;
+        pass.write_file_range(target, FileOffset::from_bytes(16_384), TAIL)?;
+        pass.enable_verity(target, &enable)
+    })?;
+    fixture.remount()?;
+
+    let node = NodeId::File(file);
+    fixture.read(|pass| {
+        let unwritten = pass
+            .node_data_allocation(node, FileOffset::from_bytes(4096))?
+            .ok_or(Error::InvalidExtentTree)?;
+        let sparse = pass
+            .node_data_allocation(node, FileOffset::from_bytes(8192))?
+            .ok_or(Error::InvalidExtentTree)?;
+        assert!(unwritten.physical().is_some());
+        assert!(sparse.physical().is_none());
+        Ok(())
+    })?;
+
+    let mut expected = vec![b'L'; WIDTH];
+    expected.resize(3 * WIDTH, 0);
+    expected.resize(4 * WIDTH, b'P');
+    expected.extend_from_slice(TAIL);
+    let length = expected
+        .len()
+        .checked_add(8)
+        .ok_or(Error::ArithmeticOverflow)?;
+    let mut actual = vec![0xa5_u8; length];
+    let read = fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?;
+    assert_eq!(read, ReadBytes::from_usize(expected.len()));
+    assert_eq!(actual.get(..expected.len()), Some(expected.as_slice()));
+    assert_eq!(actual.get(expected.len()..), Some([0xa5; 8].as_slice()));
+    Ok(())
+}
