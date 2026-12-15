@@ -620,8 +620,13 @@ impl DirectoryNameComparison {
         read: &mut impl CommittedReadPass,
         directory: DirectoryNodeId,
     ) -> DriverResult<Self> {
-        let (casefold, marker) = Self::observe(read, directory)?;
-        Self::decode(casefold, marker.as_ref())
+        let casefold = read.load_directory(directory)?.casefold();
+        let xattrs = read.read_xattrs(NodeId::Directory(directory))?;
+        let marker = xattrs.get_by_components(
+            XattrNamespace::User,
+            WindowsCaseSensitiveDirectory::XATTR_LOCAL_NAME,
+        );
+        Self::decode(casefold, marker)
     }
 
     /// Comparison actually applied to a request that asked for `requested`.
@@ -898,6 +903,10 @@ mod tests {
             if let Ok(value) = value {
                 assert_eq!(
                     WindowsCaseSensitiveDirectory::parse(&value),
+                    Err(DriverError::InvalidWindowsMetadata)
+                );
+                assert_eq!(
+                    DirectoryNameComparison::decode(DirectoryCasefold::Enabled, Some(&value)),
                     Err(DriverError::InvalidWindowsMetadata)
                 );
             }
