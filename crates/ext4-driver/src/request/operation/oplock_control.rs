@@ -2,10 +2,11 @@
 
 use super::*;
 
-/// Explicit ownership phase of one stream-owned oplock control request.
+/// Keeps the captured FCB and grant or break action with the IRP until delegation or local
+/// completion. Each delegation attempt checks that the stream still matches.
 #[derive(Debug)]
 enum OplockControlOperationState {
-    /// The reactor owns the validated request until its handle lane admits delegation.
+    /// The reactor still owns the initial request or a deferred delegation attempt.
     Ready {
         /// Unique top-level completion authority.
         owned: OwnedIrp,
@@ -23,7 +24,7 @@ enum OplockControlOperationState {
 struct OplockControlOperation {
     /// Finite pre-effect main-resource admission policy.
     admission: crate::irp::NativeAdmissionBudget,
-    /// Current completion-ownership phase.
+    /// Only a deferred attempt restores `Ready`; successful delegation retires the operation.
     state: OplockControlOperationState,
 }
 

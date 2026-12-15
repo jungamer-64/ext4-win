@@ -2,7 +2,8 @@
 
 use super::*;
 
-/// Explicit ownership phase of one byte-range lock request.
+/// An oplock check can return the IRP to the reactor. Successful file-lock delegation
+/// instead retires this operation without waiting for the IRP to return.
 #[derive(Debug)]
 enum ByteRangeLockOperationState {
     /// The driver owns the IRP and its prevalidated stream oplock check.
@@ -12,13 +13,13 @@ enum ByteRangeLockOperationState {
         /// Stream lifetime and normalized FsRtl check flags.
         check: OplockCheck,
     },
-    /// FsRtl owns the IRP until its oplock completion callback returns it.
+    /// The check holds the IRP until the oplock continuation receives it and its status.
     OplockDelegated,
-    /// The reactor recovered the exact IRP and oplock result.
+    /// A successful status permits file-lock delegation. A failed check completes locally.
     OplockReady {
-        /// Unique top-level completion authority returned by FsRtl.
+        /// IRP retained for an unlock or retry, or returned from an oplock check.
         owned: OwnedIrp,
-        /// Immediate or callback-published oplock status.
+        /// Check result, or success when unlocking or retrying file-lock admission.
         status: wdk_sys::NTSTATUS,
     },
     /// FsRtl file-lock ownership or terminal completion consumed the IRP.
@@ -30,7 +31,7 @@ enum ByteRangeLockOperationState {
 struct ByteRangeLockOperation {
     /// Finite pre-effect main-resource admission policy.
     admission: crate::irp::NativeAdmissionBudget,
-    /// Current completion-ownership phase.
+    /// Deferral restores `OplockReady` so retrying does not issue another oplock check.
     state: ByteRangeLockOperationState,
 }
 
