@@ -9,21 +9,21 @@ use std::io;
 
 /// One source-located instruction retained for evidence.
 #[derive(Debug)]
-struct Instruction {
+struct Instruction<'source> {
     /// One-based artifact line number.
     line: usize,
-    /// Trimmed IR spelling.
-    text: String,
+    /// Trimmed IR spelling borrowed from the artifact snapshot.
+    text: &'source str,
 }
 /// A function with stable ordered block identity and explicit branches.
 #[derive(Debug)]
-struct Function {
+struct Function<'source> {
     /// LLVM symbol.
     name: String,
     /// First block, including an implicit entry block.
     entry: String,
     /// Ordered instruction sequences keyed by block identity.
-    blocks: BTreeMap<String, Vec<Instruction>>,
+    blocks: BTreeMap<String, Vec<Instruction<'source>>>,
 }
 /// Recognized instructions relevant to the context protocol.
 #[derive(Debug)]
@@ -47,9 +47,9 @@ enum Operation {
 /// Parses only function and basic-block structure, preserving every instruction for rejection.
 /// # Errors
 /// Returns malformed definitions or duplicate blocks.
-fn parse(text: &str) -> io::Result<Vec<Function>> {
+fn parse(text: &str) -> io::Result<Vec<Function<'_>>> {
     let mut functions = Vec::new();
-    let mut current: Option<Function> = None;
+    let mut current: Option<Function<'_>> = None;
     let mut block = String::from("entry");
     for (index, line) in text.lines().enumerate() {
         let line_number = index
@@ -93,7 +93,7 @@ fn parse(text: &str) -> io::Result<Vec<Function>> {
                     .or_default()
                     .push(Instruction {
                         line: line_number,
-                        text: line.trim().into(),
+                        text: line.trim(),
                     });
             }
         }
@@ -184,13 +184,13 @@ pub(crate) fn check(text: &str, budget: usize) -> io::Result<Value> {
     for function in parse(text)? {
         for (label, sequence) in &function.blocks {
             for (position, instruction) in sequence.iter().enumerate() {
-                if calls(&instruction.text, "wdk_sys_IoCompleteRequest") {
+                if calls(instruction.text, "wdk_sys_IoCompleteRequest") {
                     sites.insert(instruction.line);
                 }
-                if !calls(&instruction.text, "IoGetTopLevelIrp") {
+                if !calls(instruction.text, "IoGetTopLevelIrp") {
                     continue;
                 }
-                let Operation::Capture(previous) = operation(&instruction.text) else {
+                let Operation::Capture(previous) = operation(instruction.text) else {
                     return Err(invalid("unsupported context capture"));
                 };
                 let mut region = BTreeSet::from([label.clone()]);
@@ -214,7 +214,7 @@ pub(crate) fn check(text: &str, budget: usize) -> io::Result<Value> {
                             .get(&next.0)
                             .ok_or_else(|| invalid("unknown branch target"))?;
                         for (index, candidate) in block.iter().enumerate().skip(next.1) {
-                            match operation(&candidate.text) {
+                            match operation(candidate.text) {
                                 Operation::Compare(predicate, pointer, equals)
                                     if pointer == previous =>
                                 {
@@ -240,7 +240,7 @@ pub(crate) fn check(text: &str, budget: usize) -> io::Result<Value> {
                                         .ok_or_else(|| {
                                             invalid("missing immediate context restoration")
                                         })?;
-                                    if !matches!(operation(&following.text), Operation::Set(value) if value == previous)
+                                    if !matches!(operation(following.text), Operation::Set(value) if value == previous)
                                     {
                                         return Err(invalid(
                                             "missing immediate context restoration",
@@ -280,7 +280,7 @@ pub(crate) fn check(text: &str, budget: usize) -> io::Result<Value> {
                 for (predecessor, block) in &function.blocks {
                     let enters = block
                         .iter()
-                        .any(|candidate| match operation(&candidate.text) {
+                        .any(|candidate| match operation(candidate.text) {
                             Operation::Jump(target) => region.contains(&target),
                             Operation::Branch(_, yes, no) => {
                                 region.contains(&yes) || region.contains(&no)
@@ -291,7 +291,7 @@ pub(crate) fn check(text: &str, budget: usize) -> io::Result<Value> {
                         && (predecessor != label && !region.contains(predecessor)
                             || block.iter().enumerate().any(|(index, candidate)| {
                                 (predecessor != label || index > position)
-                                    && calls(&candidate.text, "wdk_sys_IoCompleteRequest")
+                                    && calls(candidate.text, "wdk_sys_IoCompleteRequest")
                             }))
                     {
                         return Err(invalid("control flow bypasses context capture"));
@@ -324,6 +324,54 @@ pub(crate) fn check(text: &str, budget: usize) -> io::Result<Value> {
 )]
 mod tests {
     use super::*;
+
+    /// Retained instructions are the original trimmed slices and keep their source locations.
+    #[test]
+    fn parsed_instructions_borrow_the_snapshot() -> io::Result<()> {
+        let ir = [
+            "define void @zeta() {",
+            "start:",
+            " ; ordinary comment",
+            " \tbr label %done\t ",
+            "done:",
+            "\tret void  ",
+            "}",
+            "define void @alpha() {",
+            "",
+            "  ret void",
+            "}",
+        ]
+        .join("\r\n");
+        let functions = parse(&ir)?;
+        let [first, second] = functions.as_slice() else {
+            return Err(invalid("expected two functions"));
+        };
+        assert_eq!(
+            (first.name.as_str(), first.entry.as_str()),
+            ("zeta", "start")
+        );
+        assert_eq!(
+            (second.name.as_str(), second.entry.as_str()),
+            ("alpha", "entry")
+        );
+        for (function, label, index, line) in [
+            (first, "start", 3, 4),
+            (first, "done", 5, 6),
+            (second, "entry", 9, 10),
+        ] {
+            let Some([instruction]) = function.blocks.get(label).map(Vec::as_slice) else {
+                return Err(invalid("expected one instruction in the block"));
+            };
+            let source = ir
+                .lines()
+                .nth(index)
+                .ok_or_else(|| invalid("expected source line"))?;
+            assert_eq!(instruction.line, line);
+            assert!(core::ptr::eq(instruction.text, source.trim()));
+        }
+        Ok(())
+    }
+
     /// Tests both initial contexts and independently malformed protocol paths.
     #[test]
     fn completion_paths() -> io::Result<()> {
