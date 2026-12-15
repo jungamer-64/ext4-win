@@ -225,8 +225,8 @@ impl DirectoryEntry {
     /// Parses a directory file payload into live directory entries.
     ///
     /// # Errors
-    /// Returns an error when any directory record has invalid length, alignment,
-    /// or name bounds.
+    /// Checks record framing even in unused slots and validates live names under `encoding`.
+    /// Checked traversal, copying live names and growing the result list can also fail.
     pub(crate) fn parse_all(bytes: &[u8], encoding: DirectoryEntryEncoding) -> Result<Vec<Self>> {
         let mut entries = Vec::new();
         let mut offset = 0_usize;
@@ -874,8 +874,9 @@ impl DxIndex {
     /// Parses a root or interior HTree index table.
     /// # Errors
     ///
-    /// Returns an error when count/limit fields are inconsistent, the table extends outside the
-    /// block, a child pointer is zero, or the dx tail checksum is invalid.
+    /// Rejects an inconsistent count or capacity, bad checksum, out-of-bounds table, zero or
+    /// out-of-mask child pointer, or decreasing route hashes. Offset arithmetic and growing
+    /// the route list can also fail.
     fn parse_at(bytes: &[u8], count_offset: usize, checksum: DirectoryChecksum) -> Result<Self> {
         let limit = usize::from(le_u16(bytes, disk_offset(count_offset))?);
         let count = usize::from(le_u16(
@@ -1196,8 +1197,8 @@ impl HtreeHashRange {
     /// Validates every live leaf entry against this path's routed hash interval.
     /// # Errors
     ///
-    /// Returns an error when a special root name appears in a leaf or a name hashes outside the
-    /// selected interval.
+    /// Rejects special root names or a hash outside the selected interval. Computing each
+    /// route can also fail on the name encoding, stored hash layout or normalization.
     pub(crate) fn validate_leaf(
         self,
         entries: &[DirectoryEntry],
@@ -1531,7 +1532,8 @@ impl DirectoryBlock {
     /// Parses live entries from the current block image.
     /// # Errors
     ///
-    /// Returns an error when the current block image is not a valid ext4 dirent stream.
+    /// A checksum or record error rejects the block. Retaining the live entries can fail to
+    /// allocate names or grow the list.
     pub(crate) fn entries(&self) -> Result<Vec<DirectoryEntry>> {
         self.verify_leaf_checksum()?;
         DirectoryEntry::parse_all(
@@ -1577,8 +1579,8 @@ impl DirectoryBlock {
     /// Validates the whole leaf and owns only live records at or after the resume offset.
     /// # Errors
     ///
-    /// Returns an error when the checksum or any record boundary, alignment, name length, or live
-    /// inode is invalid.
+    /// Rejects a bad checksum or invalid record anywhere in the leaf, including before the
+    /// resume offset. Offset arithmetic or retaining the selected entries can also fail.
     pub(crate) fn records_from(&self, start: u32) -> Result<Vec<DirectoryRecord>> {
         self.verify_leaf_checksum()?;
         let bytes = self
@@ -1705,8 +1707,9 @@ impl DirectoryBlock {
     /// Inserts a live entry by reusing free space or splitting an oversized record.
     /// # Errors
     ///
-    /// Returns an error when the name already exists, record accounting overflows, an existing
-    /// dirent is malformed, or the new entry cannot be encoded.
+    /// Rejects an encoding mismatch, duplicate name, invalid existing records or an entry
+    /// that cannot be encoded. Arithmetic and checksum updates can fail. Lack of space for a
+    /// valid entry returns `Ok(false)`.
     pub(crate) fn insert(&mut self, entry: &DirectoryEntry) -> Result<bool> {
         entry.require_encoding(self.encoding)?;
         let name = entry.name();
@@ -1762,8 +1765,8 @@ impl DirectoryBlock {
     /// Removes a live entry by clearing its inode while preserving record length.
     /// # Errors
     ///
-    /// Returns an error when a scanned dirent is malformed or the removed entry's inode/name cannot
-    /// be converted back into domain types.
+    /// Propagates checksum, decoding, name allocation and field update errors. A missing name
+    /// returns `None`.
     pub(crate) fn remove(&mut self, name: &Ext4Name) -> Result<Option<DirectoryEntry>> {
         Ok(self.remove_with_offset(name)?.map(|(_, entry)| entry))
     }
@@ -1800,11 +1803,13 @@ impl DirectoryBlock {
         Ok(None)
     }
 
-    /// Renames a live entry inside this directory block.
+    /// Checks the destination before removing the old name. If the destination is free but
+    /// the source is absent, returns `None`.
     /// # Errors
     ///
-    /// Returns an error when the target name already exists, the source block is malformed, or the
-    /// renamed entry no longer fits after removal.
+    /// Rejects an encoding mismatch or occupied destination and propagates lookup, removal
+    /// and insertion errors. If the replacement does not fit, restores the old inode field
+    /// and refreshes the checksum before reporting `NoSpace`.
     pub(crate) fn rename(
         &mut self,
         old_name: &Ext4Name,

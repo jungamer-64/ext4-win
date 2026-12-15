@@ -89,7 +89,9 @@ pub struct PosixAcl {
 impl PosixAcl {
     /// Parses an ext4 version-one ACL payload, including reduced base-entry widths.
     /// # Errors
-    /// Rejects truncation, invalid permissions, ordering, duplicate identities or missing mask.
+    /// Maps malformed ACLs to `InvalidAcl`, including truncated fields, invalid permissions,
+    /// out-of-order or repeated identities and a missing required mask. Allocation failure
+    /// while retaining named users or groups remains `OutOfMemory`.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let parse = || -> Result<Self> {
             if le_u32(bytes, DiskOffset::new(0))? != 1 {
