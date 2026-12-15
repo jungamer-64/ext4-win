@@ -1867,6 +1867,7 @@ impl MetadataMutation<'_, '_> {
             DirectoryEntryEncoding::for_inode(parent_inode),
         ) {
             Ok(leaf) => {
+                drop(children);
                 let (leaf_logical, leaf_physical) =
                     self.allocate_directory_block(&mut tree, &mut next_logical)?;
                 routes.try_push(DxEntry::new(0, leaf_logical)?)?;
@@ -1902,6 +1903,7 @@ impl MetadataMutation<'_, '_> {
                     right_entries,
                     DirectoryEntryEncoding::for_inode(parent_inode),
                 )?;
+                drop(children);
                 let (left_logical, left_physical) =
                     self.allocate_directory_block(&mut tree, &mut next_logical)?;
                 let (right_logical, right_physical) =
