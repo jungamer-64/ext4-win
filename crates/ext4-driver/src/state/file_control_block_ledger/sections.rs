@@ -137,7 +137,9 @@ impl StreamSizeChangeLease {
     /// Acquires the native cache/section exclusion gate and returns its unique release authority.
     /// # Errors
     ///
-    /// Returns the exact cache failure, mapped-view truncation conflict, or executable-image sharing conflict.
+    /// Incompatible paging state, section admission or revoked storage can block preparation.
+    /// A reset can conflict with an executable image. Truncation checks, purge and native resource
+    /// acquisition can also fail before the gate is sealed.
     pub(crate) fn execute(
         self,
         policy: crate::kernel::section::PurgeFailurePolicy,
@@ -324,11 +326,11 @@ pub(crate) struct StreamDeletionLease {
 }
 
 impl StreamDeletionLease {
-    /// Flushes every native section and returns the unique commit-lifetime deletion gate.
+    /// Checks image and data mappings and purges cached data before sealing the deletion gate.
     /// # Errors
     ///
-    /// Returns cannot-delete while an image or mapped data section remains, or the exact native
-    /// flush failure. A coherent shared cache map remains under delayed-close ownership.
+    /// A failed image or truncation check returns `CannotDelete`. Propagates paging, admission,
+    /// storage and native errors. A retained cache section alone does not prove deletion failed.
     pub(crate) fn execute(
         self,
         policy: crate::kernel::section::PurgeFailurePolicy,
@@ -385,7 +387,8 @@ impl StreamWriteOpenLease {
     /// Flushes an executable image and returns the unique write-open publication gate.
     /// # Errors
     ///
-    /// Returns sharing-violation while an image section remains, or the exact native failure.
+    /// Returns a sharing conflict when the image cannot be flushed for writing. Incompatible paging
+    /// state, section admission, storage and native resource failures can also prevent the open.
     pub(crate) fn execute(self) -> DriverResult<PreparedStreamWriteOpen> {
         let section = self
             .stream
@@ -446,8 +449,9 @@ impl FileControlBlockLedger {
     /// at unchanged EOF; its provisional create claim retains the FCB until publication.
     /// # Errors
     ///
-    /// Returns the exact allocation, finite lease, or native stream-snapshot failure before any
-    /// Cache Manager or Memory Manager call is submitted.
+    /// Rejects inconsistent reset or requester identities, duplicate live file updates and size
+    /// changes the requester cannot cover. Propagates allocation, lease and size snapshot failures
+    /// before submitting native gate work.
     #[expect(
         unsafe_code,
         reason = "the ledger resource serializes FCB lookup and deferred-lease acquisition"
@@ -725,7 +729,8 @@ impl FileControlBlockLedger {
     /// Retains the exact resident regular-file stream reserved by an existing write-open claim.
     /// # Errors
     ///
-    /// Returns a finite deferred-lease failure before any MM call.
+    /// Rejects a non-file node, an FCB that is no longer its resident stream, or an exhausted lease
+    /// count. No image check runs at this stage.
     pub(in crate::state) fn prepare_stream_write_open(
         &self,
         fcb: NonNull<FileControlBlock>,
@@ -744,7 +749,9 @@ impl FileControlBlockLedger {
     /// dimensions unchanged, and the stream rejects it before its header commits otherwise.
     /// # Errors
     ///
-    /// Returns the exact stream-lease or Cc/MM publication failure.
+    /// A lease or header failure stops the walk. A cache projection failure counts the committed
+    /// header and lets later updates proceed. `Incomplete` reports the first failure, the number of
+    /// published streams and the number of updates not yet examined.
     pub(in crate::state) fn publish_stream_metadata(
         &self,
         prepared: &PreparedStreamPublication,
