@@ -305,11 +305,11 @@ fn wire_range(offset: usize, length: usize) -> DriverResult<WireRange> {
     WireRange::new(wire_offset(offset), WireByteLen::new(length))
 }
 
-/// Enables fs-verity on the opened regular file.
+/// Checks the frozen stream and stages fs-verity enablement for the opened regular file.
 /// # Errors
 ///
-/// Returns an error when the enable payload is malformed, the FILE_OBJECT is not a regular file, or
-/// the fs-verity transaction fails.
+/// Propagates failures decoding the request, resolving the file or staging verity metadata.
+/// A freeze for a different file is an invariant violation.
 pub(crate) fn enable_verity(
     mut request: PendingIrpLease<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
@@ -336,7 +336,8 @@ pub(crate) fn enable_verity(
 
 /// Retains the read-only, non-write-sharing handle's stream before cache/section preparation.
 /// # Errors
-/// Returns access denial, foreign-volume or retention failure before native work or hashing.
+/// Requires data-read and write-attributes access, but neither data-write access nor write
+/// sharing. Invalid or foreign handles and stream-retention failures also stop preparation.
 pub(crate) fn prepare_verity(
     request: &mut PendingIrpLease<'_>,
     operations: &MountedVolumeAccess<'_>,
@@ -357,8 +358,8 @@ pub(crate) fn prepare_verity(
 /// Captures and validates a key addition for mount-local publication.
 /// # Errors
 ///
-/// Returns an error when the add-key payload is malformed or the key cannot be added to the mounted
-/// VCB.
+/// Propagates input capture, payload, volume, key derivation and key-set resolution failures.
+/// Rejects an identifier that differs from the one derived from the supplied key.
 pub(crate) fn resolve_encryption_key_addition(
     request: &mut PendingIrpLease<'_>,
     stack: FileSystemControlStack,
@@ -388,8 +389,8 @@ pub(crate) fn resolve_encryption_key_addition(
 /// Resolves mount-local removal and prepares its acknowledgment before publication.
 /// # Errors
 ///
-/// Returns an error when the remove-key payload is malformed, the mounted VCB cannot be resolved, or
-/// the Linux-compatible output buffer is too small.
+/// Propagates request decoding, volume lookup and key-set resolution failures. The response
+/// must fit the output buffer even though publication is still pending.
 pub(crate) fn resolve_encryption_key_removal(
     request: &mut PendingIrpLease<'_>,
     stack: FileSystemControlStack,
