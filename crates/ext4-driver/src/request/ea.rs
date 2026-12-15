@@ -1053,8 +1053,7 @@ fn pack_full_ea_entries(entries: &[WindowsEaRecord], output: &mut [u8]) -> Drive
     if required == 0 {
         return Ok(0);
     }
-    let mut output = LittleEndianOutput::new(output);
-    output.range_mut(wire_range(0, required)?)?.fill(0);
+    let mut output = LittleEndianOutput::new(wire_range(0, required)?.write_to(output)?);
 
     let last_index = entries
         .len()
@@ -1082,26 +1081,24 @@ fn pack_full_ea_entries(entries: &[WindowsEaRecord], output: &mut [u8]) -> Drive
             .checked_add(FILE_FULL_EA_NAME_OFFSET)
             .ok_or(DriverError::InvalidParameter)?;
         output.write_bytes(wire_offset(name_start), entry.name.as_bytes())?;
-        output.write_u8(
-            wire_offset(
-                name_start
-                    .checked_add(entry.name.len())
-                    .ok_or(DriverError::InvalidParameter)?,
-            ),
-            0,
-        )?;
-        output.write_bytes(
-            wire_offset(
-                name_start
-                    .checked_add(entry.name.len())
-                    .and_then(|value_start| value_start.checked_add(1))
-                    .ok_or(DriverError::InvalidParameter)?,
-            ),
-            entry.value.as_bytes(),
-        )?;
+        let name_end = name_start
+            .checked_add(entry.name.len())
+            .ok_or(DriverError::InvalidParameter)?;
+        output.write_u8(wire_offset(name_end), 0)?;
+        let value_start = name_end
+            .checked_add(1)
+            .ok_or(DriverError::InvalidParameter)?;
+        output.write_bytes(wire_offset(value_start), entry.value.as_bytes())?;
+        let value_end = value_start
+            .checked_add(entry.value.len())
+            .ok_or(DriverError::InvalidParameter)?;
         offset = offset
             .checked_add(stride)
             .ok_or(DriverError::InvalidParameter)?;
+        // Only the alignment gap is not covered by the fields above. The last
+        // record has its raw stride, even when its value is empty.
+        let padding = WireRange::span(wire_offset(value_end), wire_offset(offset))?;
+        output.range_mut(padding)?.fill(0);
     }
     Ok(offset)
 }
@@ -1389,6 +1386,41 @@ mod tests {
             let updated = super::update_eas(DriverVec::new(), parsed)?;
             assert_eq!(updated.as_slice(), expected.as_slice());
             assert_eq!(super::encode_eas(updated.as_slice())?, wire);
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn dirty_full_ea_buffer_packs_exact_bytes_and_preserves_tail() {
+        let result = (|| -> Result<(), DriverError> {
+            let entries = [
+                WindowsEaRecord::from_wire(0, b"a", b"x")?,
+                WindowsEaRecord::from_wire(0, b"b", b"xy")?,
+                WindowsEaRecord::from_wire(0x80, b"c", b"xyz")?,
+                WindowsEaRecord::from_wire(0, b"d", b"wxyz")?,
+                WindowsEaRecord::from_wire(0, b"e", b"")?,
+            ];
+            // The first four records have 1, 0, 3 and 2 bytes of padding. The
+            // empty value of the last (missing) name ends at its name terminator.
+            let expected = b"\x0c\0\0\0\0\x01\x01\0A\0x\0\
+                             \x0c\0\0\0\0\x01\x02\0B\0xy\
+                             \x10\0\0\0\x80\x01\x03\0C\0xyz\0\0\0\
+                             \x10\0\0\0\0\x01\x04\0D\0wxyz\0\0\
+                             \0\0\0\0\0\x01\0\0E\0";
+            let mut output = [0xa5; 68];
+            assert_eq!(pack_full_ea_entries(&[], &mut output), Ok(0));
+            assert_eq!(output, [0xa5; 68]);
+            let mut short = [0xa5; 65];
+            assert_eq!(
+                pack_full_ea_entries(&entries, &mut short),
+                Err(DriverError::BufferTooSmall)
+            );
+            assert_eq!(short, [0xa5; 65]);
+            let written = pack_full_ea_entries(&entries, &mut output)?;
+            assert_eq!(written, expected.len());
+            assert_eq!(output.get(..written), Some(expected.as_slice()));
+            assert_eq!(output.get(written..), Some([0xa5; 2].as_slice()));
             Ok(())
         })();
         assert_eq!(result, Ok(()));
