@@ -1726,12 +1726,13 @@ unsafe extern "C" fn begin_volume_retirement(context: wdk_sys::PVOID) {
 /// PASSIVE_LEVEL work-item callback that advances retirement and deletes the drained device.
 /// # Safety
 ///
-/// `device` and `context` must be the unique pair queued by
-/// `MountedVolumeDevice::schedule_retirement`.
+/// `device` must be the live mounted device retained by the queued work item. `context` must
+/// be that same work item, with sole authority for this retirement stage whether queued on
+/// initial retirement or by the retry DPC.
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager runs this work-item callback with the raw device and context, and it deletes the extension and device natively"
+    reason = "the work item pins the device while this callback consumes one retirement stage; only the final stage drains DPCs, deletes the device and frees the work item"
 )]
 unsafe extern "C" fn mounted_volume_retirement(device: PDEVICE_OBJECT, context: wdk_sys::PVOID) {
     let Some(device) = (unsafe {
