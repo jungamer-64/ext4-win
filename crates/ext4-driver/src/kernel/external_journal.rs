@@ -44,7 +44,7 @@ impl Drop for SharedExternalJournalCandidate {
 
 #[expect(
     unsafe_code,
-    reason = "the candidate holds raw referenced kernel objects, so moving it with the mount operation needs an explicit Send assertion"
+    reason = "the mount operation serializes access to the raw device identities and moves the file reference with the candidate"
 )]
 // SAFETY: The referenced kernel objects are immutable identities; discovery and final release are
 // serialized by the mount operation on the reactor thread.
@@ -60,10 +60,11 @@ pub(crate) struct ExternalJournalCandidates {
 }
 
 impl ExternalJournalCandidates {
-    /// Enumerates distinct volume interfaces excluding the mounted filesystem and its aliases.
+    /// Scans visible and hidden volume interfaces, excluding aliases of the filesystem or a prior
+    /// candidate. Interfaces that cannot be opened for a shared probe are skipped.
     /// # Errors
     ///
-    /// Returns an error for kernel enumeration failure or fallible ownership capture failure.
+    /// Fails on enumeration, path decoding, base-device lookup or candidate allocation errors.
     #[cfg(not(test))]
     pub(crate) fn enumerate(filesystem: KernelDevice) -> DriverResult<Self> {
         let filesystem_base = base_device_identity(filesystem)?;
@@ -120,10 +121,11 @@ impl ExternalJournalCandidates {
             .map(|candidate| candidate.device)
     }
 
-    /// Records one exact UUID/profile/user match and rejects a second device immediately.
+    /// Records the index of the matching probe. The caller must stop discovery on ambiguity.
     /// # Errors
     ///
-    /// Returns an ambiguity error if a different candidate has already matched.
+    /// Any second report is ambiguous, even for the same index. The second index replaces the first
+    /// before the error is returned.
     pub(crate) fn record_match(&mut self, index: usize) -> DriverResult<()> {
         if self.matched_index.replace(index).is_some() {
             return Err(DriverError::ExternalJournalAmbiguous);
@@ -134,7 +136,8 @@ impl ExternalJournalCandidates {
     /// Copies the unique selected path, then releases every shared open before exclusive reopen.
     /// # Errors
     ///
-    /// Returns a distinct not-found result or an allocation failure.
+    /// Returns `ExternalJournalNotFound` without a match, an invariant failure for an out-of-range
+    /// index, or the allocation error if copying the selected path fails.
     pub(crate) fn into_selected(self) -> DriverResult<SelectedExternalJournal> {
         let index = self
             .matched_index
@@ -158,13 +161,13 @@ impl ExternalJournalCandidates {
 pub(crate) struct SelectedExternalJournal {
     /// NUL-terminated interface path retained after every shared open is released.
     path: DriverVec<u16>,
-    /// Base-device identity observed during the shared probe.
+    /// Comparison token only; this selection holds no reference to the base device.
     base_identity: NonNull<c_void>,
 }
 
 #[expect(
     unsafe_code,
-    reason = "the selection keeps the device identity as a raw pointer value, so moving it needs an explicit Send assertion"
+    reason = "after shared opens close, the selected path is owned and the raw base address is compared but never dereferenced"
 )]
 // SAFETY: The path is owned data and the identity is compared only as an opaque pointer value.
 unsafe impl Send for SelectedExternalJournal {}
@@ -182,7 +185,9 @@ impl ExclusiveExternalJournal {
     /// Reopens the selected interface with share access zero and verifies the same underlying stack.
     /// # Errors
     ///
-    /// Returns a distinct exclusive-open failure for sharing, namespace races, or object lookup.
+    /// A malformed selected path fails discovery; an unrepresentable object-attributes size is an
+    /// invariant error. Reopening, acquiring references or matching the original base identity can
+    /// fail with `ExternalJournalExclusiveOpenFailed`.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
@@ -328,7 +333,7 @@ impl ExclusiveExternalJournal {
 /// inaccessible interface is not a structural error and produces `None`.
 #[expect(
     unsafe_code,
-    reason = "candidate discovery calls IoGetDeviceObjectPointer, which returns referenced kernel objects through raw output pointers"
+    reason = "the native call fills raw file and device outputs; the candidate owns one file reference and must release it on later failure"
 )]
 fn open_shared_candidate(path: &[u16]) -> DriverResult<Option<SharedExternalJournalCandidate>> {
     let owned_path = DriverVec::try_copied_from_slice(path)?;
@@ -351,7 +356,7 @@ fn open_shared_candidate(path: &[u16]) -> DriverResult<Option<SharedExternalJour
         return Err(DriverError::ExternalJournalDiscoveryFailed);
     };
     let Some(device) = (unsafe {
-        // SAFETY: Successful IoGetDeviceObjectPointer returned this referenced live device.
+        // SAFETY: The returned file reference retains its associated live device.
         KernelDevice::from_raw(device)
     }) else {
         unsafe {
@@ -381,7 +386,7 @@ fn open_shared_candidate(path: &[u16]) -> DriverResult<Option<SharedExternalJour
 }
 
 #[cfg(not(test))]
-/// Captures the referenced base device, records its stable identity, and releases the reference.
+/// Takes a temporary base-device reference, then returns only its address for comparison.
 /// # Errors
 ///
 /// Returns discovery failure if WDK does not produce a base device.

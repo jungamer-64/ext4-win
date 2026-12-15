@@ -28,6 +28,9 @@ pub(crate) enum ConfigurationDomain {
 pub(crate) const QUERY_HEADER_BYTES: usize = 12;
 
 /// Kernel-only handle scoped to one service configuration namespace.
+///
+/// Host tests do not open the registry. Calls report `NotSupported`, paired with `NotSaved`
+/// for a save attempt.
 #[derive(Debug)]
 pub(crate) struct RegistryStore {
     /// Retained through catalog ownership and every submitted worker lease.
@@ -39,10 +42,11 @@ impl RegistryStore {
     /// # Safety
     /// The loader's counted service path must remain valid for this synchronous call.
     /// # Errors
-    /// Returns the exact native registry failure.
+    /// Preserves a native failure as `RegistryFailure`; a successful call without a handle
+    /// violates the ownership contract.
     #[expect(
         unsafe_code,
-        reason = "the loader path and owned native handle cross one audited synchronous C boundary"
+        reason = "the C adapter borrows the loader path and fills the sole root-handle slot for the requested configuration domain"
     )]
     pub(crate) unsafe fn open(
         path: wdk_sys::PCUNICODE_STRING,
@@ -77,12 +81,13 @@ impl RegistryStore {
     }
     /// Enumerates one key without retaining native borrowed storage.
     /// # Errors
-    /// Propagates registry or invalid key-name failures; None means end of enumeration.
+    /// `STATUS_NO_MORE_ENTRIES` means `Ok(None)`. Other failures include a native error or a key
+    /// that cannot be decoded as a UUID.
     #[cfg_attr(
         not(test),
         expect(
             unsafe_code,
-            reason = "the fixed output array covers the C enumeration contract"
+            reason = "the native enumeration call writes the UUID into exactly 36 writable UTF-16 units"
         )
     )]
     pub(crate) fn enumerate(&self, index: u32) -> DriverResult<Option<FilesystemUuid>> {
@@ -115,9 +120,11 @@ impl RegistryStore {
             Err(DriverError::NotSupported)
         }
     }
-    /// Reads into preallocated pool storage; absent values are distinguishable from damaged ones.
+    /// Reads the record into caller-owned pool storage, returning its length or `None` when the
+    /// native lookup reports `STATUS_OBJECT_NAME_NOT_FOUND`.
     /// # Errors
-    /// Returns exact native failure or an invalid native byte count.
+    /// Rejects lengths outside the native capacity or the data area after the query header, and
+    /// preserves other native failures.
     #[cfg_attr(
         not(test),
         expect(
@@ -161,7 +168,8 @@ impl RegistryStore {
             Err(DriverError::NotSupported)
         }
     }
-    /// Performs one persistence attempt and preserves its accepted-effect classification.
+    /// Returns both persistence phase and status. An oversized record fails before the native
+    /// call with `NotSaved`; an unknown phase remains uncertain regardless of the status.
     #[cfg_attr(
         not(test),
         expect(
@@ -199,7 +207,8 @@ impl RegistryStore {
     }
     /// Makes an observed table durable before it can replace live authority.
     /// # Errors
-    /// Propagates native flush failure; callers retain Unknown until reconciliation succeeds.
+    /// Preserves the native flush failure. The caller retains `Unknown` until reconciliation
+    /// succeeds.
     #[cfg_attr(
         not(test),
         expect(
