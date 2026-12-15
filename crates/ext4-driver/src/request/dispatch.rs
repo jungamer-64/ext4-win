@@ -113,13 +113,13 @@ pub(crate) fn install(driver: &mut DRIVER_OBJECT) -> Result<(), DispatchInstallE
     Ok(())
 }
 
-/// Handles create/open IRPs.
+/// Opens the control endpoint immediately or queues a mounted create for the device actor.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active create/open dispatch call.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this create dispatch routine with raw device and IRP pointers"
+    reason = "the raw create pair is needed to identify the receiving device before choosing an immediate control open or a queued volume open"
 )]
 unsafe extern "C" fn create(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -128,13 +128,13 @@ unsafe extern "C" fn create(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     }
 }
 
-/// Handles close IRPs.
+/// Finishes a control close locally or sends the mounted file object to finalization.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active close dispatch call.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this close dispatch routine with raw device and IRP pointers"
+    reason = "only the I/O Manager supplies the live close IRP and device from which dispatch can recover completion ownership"
 )]
 unsafe extern "C" fn close(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -143,13 +143,13 @@ unsafe extern "C" fn close(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     }
 }
 
-/// Handles cleanup IRPs.
+/// Routes mounted handle cleanup separately from the later close of its file object.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active cleanup dispatch call.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this cleanup dispatch routine with raw device and IRP pointers"
+    reason = "the cleanup callback hands its live WDK pair to dispatch; the FILE_OBJECT alone cannot stand in for the cleanup IRP"
 )]
 unsafe extern "C" fn cleanup(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -158,13 +158,13 @@ unsafe extern "C" fn cleanup(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     }
 }
 
-/// Handles read IRPs.
+/// Delegates read-MDL returns before ordinary reads or page acquisitions can queue.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active read dispatch call.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this read dispatch routine with raw device and IRP pointers"
+    reason = "dispatch must decode the original read IRP and its minor code before it can transfer an MDL return or capture the read"
 )]
 unsafe extern "C" fn read(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -173,13 +173,13 @@ unsafe extern "C" fn read(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     }
 }
 
-/// Handles write IRPs.
+/// Separates a write-MDL completion from the queued write and page-acquisition paths.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active write dispatch call.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this write dispatch routine with raw device and IRP pointers"
+    reason = "the live write IRP carries the minor code that distinguishes page return from a new transfer; only the native caller guarantees its lifetime"
 )]
 unsafe extern "C" fn write(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -188,13 +188,13 @@ unsafe extern "C" fn write(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     }
 }
 
-/// Handles file information queries.
+/// Routes file queries through capture, including the effective subject for stat requests.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active file-information query.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this query-information dispatch routine with raw device and IRP pointers"
+    reason = "file query dispatch needs the native device and IRP while the issuing subject is still available for stat capture"
 )]
 unsafe extern "C" fn query_information(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -203,13 +203,13 @@ unsafe extern "C" fn query_information(device: PDEVICE_OBJECT, irp: PIRP) -> NTS
     }
 }
 
-/// Handles file information mutations.
+/// Submits file changes for classification as mutations or valid-data-length operations.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active file-information mutation.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this set-information dispatch routine with raw device and IRP pointers"
+    reason = "the native set-information IRP must remain live while dispatch classifies the operation and captures requester-owned state"
 )]
 unsafe extern "C" fn set_information(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -218,13 +218,13 @@ unsafe extern "C" fn set_information(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTA
     }
 }
 
-/// Handles volume information queries.
+/// Routes volume queries through SID capture when quota-limited capacity is needed.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active volume-information query.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this volume-query dispatch routine with raw device and IRP pointers"
+    reason = "the live volume-query pair lets dispatch select the mounted device and capture the applicable quota subject"
 )]
 unsafe extern "C" fn query_volume_information(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -233,13 +233,13 @@ unsafe extern "C" fn query_volume_information(device: PDEVICE_OBJECT, irp: PIRP)
     }
 }
 
-/// Handles volume information mutations.
+/// Separates label changes from quota controls that require the issuing subject's privilege.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active volume-information mutation.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this volume-set dispatch routine with raw device and IRP pointers"
+    reason = "the volume-set IRP must reach dispatch on the issuing thread so a quota change can use that requestor's authority"
 )]
 unsafe extern "C" fn set_volume_information(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -248,13 +248,13 @@ unsafe extern "C" fn set_volume_information(device: PDEVICE_OBJECT, irp: PIRP) -
     }
 }
 
-/// Handles directory enumeration and change notification.
+/// Routes directory requests to search-pattern capture or notification-subject capture.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active directory-control dispatch.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this directory-control dispatch routine with raw device and IRP pointers"
+    reason = "the I/O Manager retains the native directory request while dispatch copies the pattern or captures the notification subject"
 )]
 unsafe extern "C" fn directory_control(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -263,13 +263,13 @@ unsafe extern "C" fn directory_control(device: PDEVICE_OBJECT, irp: PIRP) -> NTS
     }
 }
 
-/// Handles file-system control requests.
+/// Dispatches mount, verify and user controls. Mounted purge-mode changes run before queueing.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active filesystem-control dispatch.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this filesystem-control dispatch routine with raw device and IRP pointers"
+    reason = "dispatch borrows the native device and control stack to distinguish mount, verification and user controls before handoff"
 )]
 unsafe extern "C" fn file_system_control(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -278,13 +278,13 @@ unsafe extern "C" fn file_system_control(device: PDEVICE_OBJECT, irp: PIRP) -> N
     }
 }
 
-/// Routes control-device requests and mounted-volume DeviceControl delegation.
+/// Distinguishes control-device commands and snapshot barriers from forwarded volume controls.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active device-control dispatch.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this device-control dispatch routine with raw device and IRP pointers"
+    reason = "only the native caller can supply the live IOCTL pair that dispatch either completes, queues or forwards to the lower device"
 )]
 unsafe extern "C" fn device_control(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -293,13 +293,13 @@ unsafe extern "C" fn device_control(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTAT
     }
 }
 
-/// Handles security descriptor queries.
+/// Routes descriptor queries through capture of the requested components and output mapping.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active security query.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this security-query dispatch routine with raw device and IRP pointers"
+    reason = "the active query-security IRP supplies the native output mapping that dispatch must capture before deferral"
 )]
 unsafe extern "C" fn query_security(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -308,13 +308,13 @@ unsafe extern "C" fn query_security(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTAT
     }
 }
 
-/// Handles security descriptor mutations.
+/// Routes descriptor changes through a bounded snapshot taken before queue handoff.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active security mutation.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this security-set dispatch routine with raw device and IRP pointers"
+    reason = "dispatch must snapshot the selected descriptor components while the I/O Manager still lends the set-security stack"
 )]
 unsafe extern "C" fn set_security(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -323,13 +323,13 @@ unsafe extern "C" fn set_security(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS
     }
 }
 
-/// Handles flush requests.
+/// Queues mounted flushes; a file flush can make progress on the writeback lane.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active flush dispatch call.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this flush dispatch routine with raw device and IRP pointers"
+    reason = "flush routing inspects the live file object reached through the raw IRP before assigning execution capacity"
 )]
 unsafe extern "C" fn flush_buffers(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -338,13 +338,13 @@ unsafe extern "C" fn flush_buffers(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATU
     }
 }
 
-/// Handles extended-attribute queries.
+/// Routes EA queries through capture of the optional name selection.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active EA query.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this EA-query dispatch routine with raw device and IRP pointers"
+    reason = "the raw query-EA stack remains valid during dispatch capture of the requestor's optional name list"
 )]
 unsafe extern "C" fn query_ea(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -353,12 +353,12 @@ unsafe extern "C" fn query_ea(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     }
 }
 
-/// Receives a native user quota query while its issuing thread is still active.
+/// Captures the issuing subject's quota scope and reply destination before deferral.
 /// # Safety
 /// The I/O Manager must supply a live device and the current IRP with a query-quota stack.
 #[expect(
     unsafe_code,
-    reason = "the registered WDK dispatch callback receives native IRP and device pointers"
+    reason = "the device and quota query IRP are borrowed from the active callback while dispatch captures the selector and output range"
 )]
 unsafe extern "C" fn query_quota(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -367,12 +367,12 @@ unsafe extern "C" fn query_quota(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS 
     }
 }
 
-/// Receives a native request to change user quota limits.
+/// Routes user quota limit changes through the original requestor's privilege check.
 /// # Safety
 /// The I/O Manager must supply a live device and the current IRP with a set-quota stack.
 #[expect(
     unsafe_code,
-    reason = "the registered WDK dispatch callback receives native IRP and device pointers"
+    reason = "the I/O Manager lends the set-quota IRP during requestor-context authorization and capture of the limit change"
 )]
 unsafe extern "C" fn set_quota(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -381,13 +381,13 @@ unsafe extern "C" fn set_quota(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     }
 }
 
-/// Handles extended-attribute mutations.
+/// Routes changes to the persisted Windows EA set through the mutation actor.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active EA mutation.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this EA-set dispatch routine with raw device and IRP pointers"
+    reason = "the set-EA entry point receives a raw IRP whose completion ownership passes to dispatch before any queued update"
 )]
 unsafe extern "C" fn set_ea(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -396,13 +396,13 @@ unsafe extern "C" fn set_ea(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     }
 }
 
-/// Handles byte-range lock requests.
+/// Keeps byte-range unlocks eligible for release capacity when ordinary requests are waiting.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active lock-control dispatch.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this lock-control dispatch routine with raw device and IRP pointers"
+    reason = "the native lock-control stack must remain live while dispatch distinguishes an unlock from a potentially waiting lock"
 )]
 unsafe extern "C" fn lock_control(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -411,13 +411,13 @@ unsafe extern "C" fn lock_control(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS
     }
 }
 
-/// Handles shutdown notification.
+/// Starts the device-scoped volume-close path without requiring a handle.
 ///
 /// # Safety
 /// The I/O Manager must pass the DEVICE_OBJECT and IRP for the active shutdown dispatch.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager calls this shutdown dispatch routine with raw device and IRP pointers"
+    reason = "shutdown is device-scoped; dispatch decodes the native device and IRP rather than relying on a file handle"
 )]
 unsafe extern "C" fn shutdown(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -426,13 +426,13 @@ unsafe extern "C" fn shutdown(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     }
 }
 
-/// Handles storage PnP notifications in the original dispatch ownership scope.
+/// Queues query-remove for a drain; other PnP minors stay in the mounted dispatch path.
 /// # Safety
 ///
 /// The I/O Manager must retain this device and original PnP IRP throughout dispatch.
 #[expect(
     unsafe_code,
-    reason = "the I/O Manager supplies live original PnP dispatch objects"
+    reason = "dispatch must preserve the original PnP IRP and device for either queued removal preparation or lower-stack handoff"
 )]
 unsafe extern "C" fn plug_and_play(device: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
@@ -559,13 +559,13 @@ enum ImmediateDispatch {
 /// Queue policy for a received major function.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DispatchPolicy {
-    /// Complete one explicitly selected request during the dispatch callback.
+    /// Inspect the request now; selected PnP and device controls may still need a queue.
     Immediate(ImmediateDispatch),
     /// Mark pending and execute on the dedicated device actor.
     Queued,
 }
 
-/// Returns the queue policy for a major function.
+/// Selects initial routing by device and major; the immediate path may inspect a minor or IOCTL.
 const fn dispatch_policy(device_kind: DriverDeviceKind, major: DispatchMajor) -> DispatchPolicy {
     match device_kind {
         DriverDeviceKind::Control => match major {
@@ -623,7 +623,8 @@ const fn dispatch_policy(device_kind: DriverDeviceKind, major: DispatchMajor) ->
     }
 }
 
-/// Executes immediate control semantics, consuming the IRP by completion or lower delegation.
+/// Completes or delegates an immediate request, or queues a query-remove, snapshot or
+/// administrative command after examining the stack.
 fn execute_immediate(mut received: ReceivedIrp, request: ImmediateDispatch) -> NTSTATUS {
     if request == ImmediateDispatch::PlugAndPlay {
         let minor = received.with_active(|active| Ok(active.current_stack()?.pnp_minor()));
@@ -772,45 +773,45 @@ enum LifecyclePublication {
 enum Admission {
     /// Administrative control request.
     Administration,
-    /// Snapshot barrier request.
+    /// Holds writes for a volume snapshot until the consistency barrier can be released.
     Snapshot,
-    /// Discard request.
+    /// Discards free space on the mounted volume after requestor authorization.
     Trim,
-    /// Volume query-remove request.
+    /// Drains device work for removal without committing to final device deletion.
     QueryRemove,
-    /// Handle cleanup request.
+    /// Begins cleanup on the handle lane rather than treating the IRP as a data request.
     Cleanup,
-    /// Handle close request.
+    /// Retires a file object or finishes a close that has no attached context.
     Close,
-    /// MDL transfer request.
+    /// Acquires cache pages; the corresponding MDL return does not enter this actor.
     Mdl(crate::irp::MdlTransfer),
-    /// Volume mount request.
+    /// Starts a mount with the stack parameters captured at kernel dispatch.
     Mount(crate::irp::MountAdmission),
-    /// Volume verification request.
+    /// Verifies media against the captured device association.
     Verify(crate::irp::VerifyVolumeTarget),
-    /// Handle read or information query.
+    /// Reads committed data or metadata, including caller-specific quota capacity.
     Read(ReadRequestKind),
-    /// Directory enumeration request.
+    /// Enumerates matching directory entries rather than registering a change notification.
     Directory,
-    /// Direct volume data request.
+    /// Routes a direct-volume handle separately from file stream reads and writes.
     Raw(crate::state::RawVolumeOperationKind),
-    /// Filesystem mutation request.
+    /// Runs the selected change through the mutation protocol, including mounted creates.
     Mutation(MutationRequestKind),
-    /// Flush request.
+    /// Drives a file or volume flush without closing the mounted session.
     Flush,
-    /// Volume close or shutdown request.
+    /// Begins terminal close for a dismount or shutdown.
     VolumeClose(super::operation::VolumeCloseRequest),
-    /// Immediate metadata request.
+    /// Executes an admitted control or metadata operation without starting a mutation.
     Immediate(ImmediateRequestKind),
-    /// Directory notification request.
+    /// Registers the captured subject for directory changes instead of enumerating entries.
     Notification,
-    /// Byte-range lock request.
+    /// Delegates locking or unlocking with the original IRP parameters.
     ByteRangeLock,
-    /// Oplock control request.
+    /// Retains the distinction between new grants, break observations and acknowledgments.
     OplockControl(PreparedOplockControl),
-    /// Volume control request.
+    /// Changes or checks volume-handle state without starting a dismount.
     VolumeControl(super::operation::VolumeControlRequestKind),
-    /// Volume information query.
+    /// Answers a volume query that does not require a user quota record read.
     VolumeQuery,
     /// Privileged live quota configuration uses the passive registry worker.
     SetQuotaControl,

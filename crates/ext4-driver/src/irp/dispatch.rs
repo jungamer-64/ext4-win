@@ -5,49 +5,49 @@ use super::*;
 /// IRP major-function slot owned by the ext4win dispatch boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DispatchMajor {
-    /// Create/open request.
+    /// Opens the control endpoint or starts a mounted namespace operation.
     Create,
-    /// Close request.
+    /// Final release of a file object, distinct from last-handle cleanup.
     Close,
-    /// Cleanup request.
+    /// Starts handle cleanup while the file object can still await close.
     Cleanup,
-    /// Read request.
+    /// Reads data or performs the read-side MDL protocol selected by the minor code.
     Read,
-    /// Write request.
+    /// Writes data or handles the acquisition or return of writable cache pages.
     Write,
-    /// File information query.
+    /// Selects a file-information record; stat queries also need the issuing subject.
     QueryInformation,
-    /// File information mutation.
+    /// Covers file metadata changes and separate valid-data-length notifications.
     SetInformation,
-    /// Volume information query.
+    /// Selects a volume reply, with requestor identity when capacity is quota-limited.
     QueryVolumeInformation,
-    /// Volume information mutation.
+    /// Changes the label or sets quota policy, which needs separate authorization.
     SetVolumeInformation,
-    /// Directory enumeration or notification request.
+    /// Selects a search-pattern enumeration or a directory-change subscription.
     DirectoryControl,
-    /// File-system control request.
+    /// Covers kernel mount and verification minors as well as user FSCTLs.
     FileSystemControl,
-    /// Device control request.
+    /// Routes private controls, snapshot barriers and lower-device delegation.
     DeviceControl,
-    /// Flush request.
+    /// Flushes a file or volume; file flushes have independent writeback capacity.
     FlushBuffers,
-    /// Extended-attribute query.
+    /// Reads Windows EAs, optionally selecting names supplied by the requestor.
     QueryEa,
-    /// Extended-attribute mutation.
+    /// Changes the file's persisted Windows EA set.
     SetEa,
-    /// User quota query.
+    /// Enumerates user quota records within the captured requestor scope.
     QueryQuota,
-    /// User quota limit change.
+    /// Applies a quota limit change authorized on the issuing thread.
     SetQuota,
-    /// Byte-range lock request.
+    /// Locks and unlocks byte ranges; releases can use reserved capacity.
     LockControl,
-    /// Shutdown notification.
+    /// Requests terminal close of a mounted filesystem.
     Shutdown,
-    /// Storage Plug and Play notification.
+    /// Distinguishes reversible query-remove preparation from lower-stack notifications.
     PlugAndPlay,
-    /// Security descriptor query.
+    /// Copies selected descriptor components into a captured output range.
     QuerySecurity,
-    /// Security descriptor mutation.
+    /// Applies selected components of an owned descriptor snapshot.
     SetSecurity,
 }
 
