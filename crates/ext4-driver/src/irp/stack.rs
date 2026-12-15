@@ -30,23 +30,25 @@ pub(crate) struct VerifyVolumeTarget {
 // these opaque observations exposes no references or mutation outside the mounted actor.
 unsafe impl Send for VerifyVolumeTarget {}
 
-/// Decoded user file-system-control stack parameters.
+/// Lengths and decoded code from `FileSystemControl`. Allocation queries can use captured
+/// requestor memory instead of a system buffer.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FileSystemControlStack {
-    /// Input system-buffer length.
+    /// Declared input length, before any code-specific minimum is checked.
     pub(super) input_buffer_length: IrpBufferLength,
-    /// Output system-buffer length.
+    /// Declared output capacity, not necessarily the size of the captured writable prefix.
     pub(super) output_buffer_length: IrpBufferLength,
     /// Requested FSCTL code.
     pub(super) fs_control_code: FsControlCode,
 }
 
-/// Decoded buffered device-control stack parameters.
+/// Raw IOCTL code and declared lengths. Decoding this stack does not establish that the
+/// request uses buffered I/O.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DeviceControlStack {
-    /// Input system-buffer length.
+    /// Input byte count from `DeviceIoControl.InputBufferLength`.
     pub(super) input_buffer_length: IrpBufferLength,
-    /// Output system-buffer length.
+    /// Output byte count from `DeviceIoControl.OutputBufferLength`.
     pub(super) output_buffer_length: IrpBufferLength,
     /// Requested IOCTL code.
     pub(super) io_control_code: wdk_sys::ULONG,
@@ -70,12 +72,12 @@ impl MountVolumeStack {
 }
 
 impl FileSystemControlStack {
-    /// Returns the input system-buffer length.
+    /// Returns the declared input size for the selected FSCTL's length checks.
     pub(crate) const fn input_buffer_length(self) -> IrpBufferLength {
         self.input_buffer_length
     }
 
-    /// Returns the output system-buffer length.
+    /// Returns the declared output capacity, which capture can limit before queueing.
     pub(crate) const fn output_buffer_length(self) -> IrpBufferLength {
         self.output_buffer_length
     }
@@ -87,16 +89,16 @@ impl FileSystemControlStack {
 }
 
 impl DeviceControlStack {
-    /// Returns the buffered input extent retained by the I/O Manager.
+    /// Returns the declared input length without checking the IOCTL transfer method.
     pub(crate) const fn input_buffer_length(self) -> IrpBufferLength {
         self.input_buffer_length
     }
-    /// Returns the buffered output extent retained by the pending IRP.
+    /// Returns the declared output capacity, not proof of a retained system buffer.
     pub(crate) const fn output_buffer_length(self) -> IrpBufferLength {
         self.output_buffer_length
     }
 
-    /// Returns whether this request carries no input or output payload.
+    /// Tests whether both declared lengths are zero, irrespective of the transfer method.
     pub(crate) const fn is_payload_free(self) -> bool {
         self.input_buffer_length.is_empty() && self.output_buffer_length.is_empty()
     }
