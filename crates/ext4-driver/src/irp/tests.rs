@@ -916,7 +916,7 @@ fn create_reparse_completion_transfers_exact_auxiliary_buffer() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "the test reads the IRP tail overlay union that create completion initialized"
+    reason = "the live fixture reads the tail union to check that completing a handle installed no auxiliary reparse buffer"
 )]
 fn create_handle_completion_publishes_exact_action() {
     for (action, expected) in [
@@ -949,7 +949,7 @@ fn create_handle_completion_publishes_exact_action() {
         );
 
         let auxiliary = unsafe {
-            // SAFETY: The test reads the active tail overlay after create completion.
+            // SAFETY: The test still owns the live IRP with its tail overlay active after notify.
             irp.Tail.Overlay.AuxiliaryBuffer
         };
         assert!(auxiliary.is_null());
@@ -961,7 +961,7 @@ fn create_handle_completion_publishes_exact_action() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "the test reads the IRP tail overlay union that create completion initialized"
+    reason = "the live fixture reads the tail union to check that the oplock-break result installed no auxiliary reparse buffer"
 )]
 fn create_oplock_break_completion_preserves_status_and_action() {
     let mut device_object = wdk_sys::DEVICE_OBJECT::default();
@@ -986,7 +986,7 @@ fn create_oplock_break_completion_preserves_status_and_action() {
         wdk_sys::STATUS_OPLOCK_BREAK_IN_PROGRESS
     );
     let auxiliary = unsafe {
-        // SAFETY: The test reads the active tail overlay after create completion.
+        // SAFETY: The fixture retains the live IRP and active tail overlay after status delivery.
         irp.Tail.Overlay.AuxiliaryBuffer
     };
     assert!(auxiliary.is_null());
