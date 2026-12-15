@@ -381,9 +381,9 @@ impl DirectoryLookup<'_> {
                     if stored != *hash {
                         continue;
                     }
-                    let plaintext =
-                        Ext4Name::new(&key.decrypt_filename(entry.name().bytes(), crypto)?)?;
-                    if names.key(plaintext.bytes())?.bytes() == *comparison {
+                    let plaintext = key.decrypt_filename(entry.name().bytes(), crypto)?;
+                    Ext4Name::validate_bytes(&plaintext)?;
+                    if names.key(&plaintext)?.bytes() == *comparison {
                         return Ok(Some(entry));
                     }
                 }
