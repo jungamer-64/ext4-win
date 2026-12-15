@@ -47,12 +47,16 @@ enum HtreePathTarget<'name> {
 }
 
 impl MutationResolvePass<'_, '_, '_> {
-    /// Selects Unicode comparison for an empty directory on a casefold-enabled filesystem.
+    /// Enables or disables Unicode comparison on an empty directory. When an encrypted
+    /// indexed directory changes mode, the root also switches between stored keyed hashes
+    /// and the filesystem's computed hash scheme.
     ///
     /// The transition shares the directory's mutation intent and journal publication, so it
     /// cannot race a child insertion. The filesystem's encoding and strictness are unchanged.
     /// # Errors
-    /// Returns missing feature, nonempty directory, immutable policy, encryption or I/O failure.
+    /// Requires the filesystem feature, a mutable empty directory and, for an encrypted
+    /// directory, key access. Validation of the new name policy, index reads and rewrites,
+    /// and inode staging can also fail.
     pub fn set_directory_casefold(
         &mut self,
         directory: TransactionDirectory,
@@ -130,8 +134,9 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Creates an empty regular file under a directory.
     ///
     /// # Errors
-    /// Returns an error when the parent is not mutable, the name exists, no
-    /// inode is free, or the parent directory cannot receive another entry.
+    /// Rejects an occupied name or a parent that cannot admit the entry. Inode allocation,
+    /// inherited project, ACL or encryption setup, inline initialization and staging the
+    /// child and its directory entry can also fail.
     pub fn create_file(
         &mut self,
         parent: TransactionDirectory,
@@ -169,8 +174,9 @@ impl MutationResolvePass<'_, '_, '_> {
     /// final link is removed.
     ///
     /// # Errors
-    /// Returns an error when the entry is absent, the child is not a mutable
-    /// regular file, or metadata cannot be updated.
+    /// Propagates entry removal and inode policy errors, and rejects a non-file child.
+    /// Retaining a link can fail when staging the change time. The final unlink can fail
+    /// while releasing data, attributes and allocation or encoding the deleted inode.
     pub fn unlink_file(&mut self, parent: TransactionDirectory, name: &Ext4Name) -> Result<()> {
         self.edit(|pass| {
             let removed = pass.remove_directory_entry(parent.inode(), name)?;
@@ -346,11 +352,14 @@ impl MutationResolvePass<'_, '_, '_> {
         }
     }
 
-    /// Creates an empty child directory.
+    /// Creates a child directory. Inline initialization requires inline support, an inode
+    /// of at least 256 bytes and no inherited encryption context. Otherwise the initial
+    /// dot entries occupy a newly allocated directory block.
     ///
     /// # Errors
-    /// Returns an error when the parent is not mutable, the name exists, no
-    /// inode or block is free, or metadata cannot be updated.
+    /// Rejects an occupied name or an ineligible parent. Child allocation, initialization,
+    /// project, encryption and ACL inheritance, parent entry and link updates, and group
+    /// accounting can also fail.
     pub fn create_directory(
         &mut self,
         parent: TransactionDirectory,
@@ -588,12 +597,14 @@ impl MutationResolvePass<'_, '_, '_> {
         })
     }
 
-    /// Renames or moves a child entry.
+    /// Renames or moves a child entry. Identical names in one parent still require a
+    /// successful source lookup, then return without staging changes.
     ///
     /// # Errors
-    /// Returns an error when the source or selected replacement is absent, a vacant destination
-    /// is occupied, either parent is outside the mutable directory domain, or a moved directory
-    /// cannot have its parent link updated.
+    /// Rejects reserved names, missing entries and destination conflicts. Project,
+    /// encryption and namespace policy checks can fail. A directory move also validates
+    /// ancestry and can fail updating its parent record and both parents' link counts.
+    /// Directory and inode reads, allocation and staging errors propagate.
     pub fn rename_child(
         &mut self,
         source_parent: TransactionDirectory,
@@ -843,7 +854,9 @@ impl MutationResolvePass<'_, '_, '_> {
 
     /// Finds the name in the supplied directory observation.
     /// # Errors
-    /// Returns the same kind, lookup, or missing-entry errors as the inode-ID lookup.
+    /// Rejects a non-directory or an absent name. Reading indexed dot entries can fail
+    /// root validation. Ordinary names require lookup preparation, then inline decoding
+    /// or mapped directory traversal; comparison and allocation can also fail.
     fn find_child_entry_in(&mut self, inode: &Inode, name: &Ext4Name) -> Result<RawDirectoryEntry> {
         if inode.kind() != InodeKind::Directory {
             return Err(Error::WrongInodeKind);
