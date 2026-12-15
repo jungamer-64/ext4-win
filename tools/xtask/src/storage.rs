@@ -158,7 +158,8 @@ pub(crate) fn validate(scope: &DisposablePartition) -> TaskResult<windows_host::
 }
 /// Constrains driver discovery to the owner-admitted disposable partition immediately before startup.
 /// # Errors
-/// Returns any unrelated Linux data GUID partition or changed admission identity.
+/// Propagates partition discovery and identity validation failures. An empty candidate list is
+/// allowed; otherwise every Linux data partition must match the admitted disk and partition.
 pub(crate) fn assert_scope(allowed: Option<&DisposablePartition>) -> TaskResult<()> {
     let kind = windows_host::guid_bytes(LINUX_DATA)?;
     let candidates: Vec<_> = partitions()?

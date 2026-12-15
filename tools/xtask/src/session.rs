@@ -247,8 +247,9 @@ impl<T: Serialize + DeserializeOwned> Session<T> {
     }
     /// Publishes one transition after completing serialization and flushing staged bytes.
     /// # Errors
-    /// Returns serialization, write, flush or publication errors. An error after native
-    /// publication may leave a committed record; recovery reloads rather than assuming absence.
+    /// Propagates sequence exhaustion, staging identity, serialization, file I/O and publication
+    /// errors. A committed record may already exist after a failed finalization; recovery reloads
+    /// rather than assuming absence.
     pub(crate) fn publish(&mut self, phase: Phase) -> TaskResult<()> {
         let sequence = self
             .record
