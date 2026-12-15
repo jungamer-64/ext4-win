@@ -677,11 +677,96 @@ impl<Next> StorageRequestSequence<Next> {
     #[must_use]
     pub fn advance(mut self) -> StorageRequestSequenceStep<Next> {
         if let Some(request) = self.remaining.next() {
+            if self.remaining.as_slice().is_empty() {
+                // The final request already owns its payload; drop the drained backing array
+                // before the lower transfer, without exposing the continuation early.
+                self.remaining = Vec::new().into_iter();
+            }
             let (request, suspended) = crate::PendingStorageTransfer::submit(request, self);
             StorageRequestSequenceStep::Submit { request, suspended }
         } else {
             StorageRequestSequenceStep::Finished(self.next)
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assertion failures describe which storage transfer diverged from the fixture"
+)]
+mod storage_request_sequence_tests {
+    use super::{StorageRequestSequence, StorageRequestSequenceStep};
+    use crate::{
+        ByteOffset, CompletedStorageTransfer, Error, Result, StorageCompletion, StorageRequest,
+        StorageTarget,
+    };
+    use alloc::vec;
+
+    /// Drives the same journal write with and without a preceding filesystem barrier.
+    /// # Errors
+    /// Returns an error if submission is missing or the exact completion is rejected.
+    /// # Panics
+    /// Fails if the barrier, write range, owned payload or checkpoint continuation changes.
+    #[test]
+    fn sequence_moves_its_final_request_before_revealing_the_continuation() -> Result<()> {
+        for with_prefix in [false, true] {
+            let target = StorageTarget::ExternalJournal;
+            let offset = ByteOffset::new(4096);
+            let buffer = vec![0x51_u8; 512];
+            let payload = buffer.as_ptr();
+            let terminal = StorageRequest::Write {
+                target,
+                offset,
+                buffer,
+            };
+            let requests = if with_prefix {
+                vec![
+                    StorageRequest::Flush {
+                        target: StorageTarget::Filesystem,
+                    },
+                    terminal,
+                ]
+            } else {
+                vec![terminal]
+            };
+            let mut sequence = StorageRequestSequence::new(requests, "checkpoint");
+            if with_prefix {
+                let StorageRequestSequenceStep::Submit { request, suspended } = sequence.advance()
+                else {
+                    return Err(Error::DeviceIo);
+                };
+                assert!(matches!(
+                    request,
+                    StorageRequest::Flush {
+                        target: StorageTarget::Filesystem
+                    }
+                ));
+                sequence = suspended.complete(StorageCompletion::success(
+                    CompletedStorageTransfer::from_request(request),
+                    0,
+                ))?;
+            }
+            let StorageRequestSequenceStep::Submit { request, suspended } = sequence.advance()
+            else {
+                return Err(Error::DeviceIo);
+            };
+            let StorageRequest::Write { buffer, .. } = &request else {
+                return Err(Error::DeviceIo);
+            };
+            assert_eq!((request.target(), request.offset()), (target, Some(offset)));
+            assert_eq!(buffer.as_ptr(), payload);
+            assert_eq!(buffer.as_slice(), &[0x51_u8; 512]);
+            let sequence = suspended.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                512,
+            ))?;
+            assert!(matches!(
+                sequence.advance(),
+                StorageRequestSequenceStep::Finished("checkpoint")
+            ));
+        }
+        Ok(())
     }
 }
 
