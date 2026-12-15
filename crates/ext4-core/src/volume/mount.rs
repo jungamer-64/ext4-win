@@ -298,7 +298,9 @@ impl ProbedMount {
     }
     /// Consumes primary admission and fixes media authority for the entire mounted session.
     /// # Errors
-    /// Rejects ownership placement or allocation before recovery can write storage.
+    /// Rejects a writable mount on a read-only device before checking the primary metadata
+    /// for the requested mode. The primary read, ownership block placement or allocation
+    /// of the observation operation can fail before any recovery write.
     pub fn start(
         mut self,
         fscrypt_keys: FscryptKeySet,

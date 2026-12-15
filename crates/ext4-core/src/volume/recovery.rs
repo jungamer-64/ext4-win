@@ -47,7 +47,8 @@ impl RecoveryOverlay {
 
     /// Seals replay storage before it becomes a shared, immutable read source.
     /// # Errors
-    /// Returns budget exhaustion or physical allocation failure before mount publication.
+    /// Propagates size overflow, a budget overrun based on the reserved image capacity
+    /// or failure to allocate the shared owner.
     pub(super) fn seal(self) -> Result<ext4_shared::Shared<Self>> {
         self.require_budget(self.payload_bytes, self.images.capacity())?;
         ext4_shared::Shared::try_new(self).map_err(memory::shared_failure)
@@ -55,7 +56,9 @@ impl RecoveryOverlay {
 
     /// Admits the complete successor before replacing any accepted replay image.
     /// # Errors
-    /// Returns logical budget exhaustion separately from physical allocation failure.
+    /// Checks the byte range and accounting arithmetic. Exceeding the logical budget is
+    /// distinct from failing to allocate a payload or reserve image slots; the actual
+    /// capacity is checked against the budget after growth.
     pub(super) fn write(
         &mut self,
         target: StorageTarget,

@@ -115,7 +115,8 @@ impl DeltaReplayOperation {
 
     /// Advances preparation; no returned request writes or flushes backing storage.
     /// # Errors
-    /// Returns metadata, ownership, resource, or journal-capacity failure without replay effects.
+    /// A suspended phase yields its pending read. A terminal metadata, ownership, resource
+    /// or journal preparation error leaves the operation failed without issuing writes.
     pub(super) fn next_request(
         &mut self,
         keys: &FscryptKeySet,
@@ -294,7 +295,8 @@ impl DeltaReplayOperation {
 
     /// The complete replacement is revealed only after candidate validation and preallocation.
     /// # Errors
-    /// Rejects unfinished or failed preparation instead of discarding its recovery obligation.
+    /// Consumes the operation. Unless a complete sequence is ready, returns `DeviceIo`;
+    /// no partial checkpoint is exposed.
     pub(super) fn into_sequence(self) -> Result<StorageRequestSequence<PreparedCleanJournal>> {
         match self.phase {
             DeltaReplayPhase::Ready(sequence) => Ok(sequence),
