@@ -1,5 +1,7 @@
 //! Directory namespace mutation and directory-entry staging.
 
+use core::ops::ControlFlow;
+
 use super::*;
 use crate::disk_format::inode::InodeInlineData;
 use crate::volume::htree::HtreePath;
@@ -2110,21 +2112,21 @@ impl MetadataMutation<'_, '_> {
         self.stage_directory_block(physical, block.into_bytes())
     }
 
-    /// Visits the current staged directory view, stopping at the first completed observation.
-    /// Hash routes are authenticated before the visitor observes a leaf; encoded names stay opaque.
+    /// Visits non-dot child IDs in the current staged directory view until the visitor stops.
+    /// The whole leaf and any hash route are authenticated before the visitor observes a child.
     /// # Errors
     /// Returns malformed layout/routes, allocation, suspended reads or the visitor's failure.
-    pub(super) fn visit_directory_entries(
+    pub(super) fn visit_directory_children(
         &mut self,
         inode: &Inode,
-        mut visit: impl FnMut(&mut Self, Vec<RawDirectoryEntry>) -> Result<core::ops::ControlFlow<()>>,
-    ) -> Result<core::ops::ControlFlow<()>> {
-        use core::ops::ControlFlow;
+        mut visit: impl FnMut(&mut Self, InodeId) -> Result<ControlFlow<()>>,
+    ) -> Result<ControlFlow<()>> {
         if inode.kind() != InodeKind::Directory {
             return Err(Error::WrongInodeKind);
         }
         if let InodeStorage::InlineData(data) = inode.storage() {
-            return visit(self, data.directory_entries(inode.id())?);
+            return self
+                .visit_owned_directory_children(data.directory_entries(inode.id())?, &mut visit);
         }
         let tree = self.mutable_extent_tree(inode)?;
         match inode.directory_storage_kind()? {
@@ -2139,7 +2141,10 @@ impl MetadataMutation<'_, '_> {
                         &tree,
                         LogicalBlock::try_from(logical)?,
                     )?;
-                    if visit(self, block.entries()?)?.is_break() {
+                    if block
+                        .visit_linear_child_ids(|id| visit(self, id))?
+                        .is_break()
+                    {
                         return Ok(ControlFlow::Break(()));
                     }
                 }
@@ -2156,7 +2161,10 @@ impl MetadataMutation<'_, '_> {
                         context.hash,
                         self.volume.superblock.name_semantics(inode)?,
                     )?;
-                    if visit(self, entries)?.is_break() {
+                    if self
+                        .visit_owned_directory_children(entries, &mut visit)?
+                        .is_break()
+                    {
                         return Ok(ControlFlow::Break(()));
                     }
                     if !self.advance_mutation_htree_path(inode, &tree, &mut context.path)? {
@@ -2168,23 +2176,30 @@ impl MetadataMutation<'_, '_> {
         Ok(ControlFlow::Continue(()))
     }
 
+    /// Projects the already validated inline or HTree entries in their original order.
+    /// # Errors
+    /// Returns the first visitor error.
+    fn visit_owned_directory_children(
+        &mut self,
+        entries: Vec<RawDirectoryEntry>,
+        visit: &mut impl FnMut(&mut Self, InodeId) -> Result<ControlFlow<()>>,
+    ) -> Result<ControlFlow<()>> {
+        for entry in entries {
+            if !matches!(entry.name().bytes(), b"." | b"..")
+                && visit(self, entry.inode())?.is_break()
+            {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
     /// Empty-directory admission observes the same staged leaves as namespace recovery.
     /// # Errors
     /// Returns malformed directory storage, routes or source reads.
     pub(super) fn directory_is_empty(&mut self, inode: &Inode) -> Result<bool> {
         Ok(self
-            .visit_directory_entries(inode, |_, entries| {
-                Ok(
-                    if entries
-                        .iter()
-                        .any(|entry| !matches!(entry.name().bytes(), b"." | b".."))
-                    {
-                        core::ops::ControlFlow::Break(())
-                    } else {
-                        core::ops::ControlFlow::Continue(())
-                    },
-                )
-            })?
+            .visit_directory_children(inode, |_, _| Ok(ControlFlow::Break(())))?
             .is_continue())
     }
 
@@ -2228,9 +2243,9 @@ impl MetadataMutation<'_, '_> {
                 continue;
             }
             let mut links = Ext4LinkCount::TWO;
-            let _complete = self.visit_directory_entries(&inode, |mutation, entries| {
-                mutation.count_directory_children(entries, &inode, &mut links)?;
-                Ok(core::ops::ControlFlow::Continue(()))
+            let _complete = self.visit_directory_children(&inode, |mutation, child| {
+                mutation.count_directory_child(child, &inode, &mut links)?;
+                Ok(ControlFlow::Continue(()))
             })?;
             let (edit, mut raw) = self.edit_live_inode(inode.id())?;
             raw.replace_directory_links(links)?;
@@ -2239,32 +2254,25 @@ impl MetadataMutation<'_, '_> {
         Ok(())
     }
 
-    /// Counts identities using validated inode kinds, including directories without dirent type hints.
+    /// Counts a child using its validated inode kind, without relying on the dirent type hint.
     /// # Errors
     /// Returns invalid namespace identities, source I/O, allocation or directory-count overflow.
-    fn count_directory_children(
+    fn count_directory_child(
         &mut self,
-        entries: Vec<RawDirectoryEntry>,
+        child: InodeId,
         parent: &Inode,
         links: &mut Ext4LinkCount,
     ) -> Result<()> {
-        for entry in entries {
-            if matches!(entry.name().bytes(), b"." | b"..") {
-                continue;
-            }
-            self.volume
-                .superblock
-                .require_namespace_inode(entry.inode())?;
-            let inode = self.inode_for_policy(entry.inode())?;
-            if inode.kind() == InodeKind::Directory {
-                *links = links.directory_incremented(
-                    self.volume
-                        .superblock
-                        .inode_data_encoding()
-                        .directory_links(),
-                    parent.flags().has_indexed_directory(),
-                )?;
-            }
+        self.volume.superblock.require_namespace_inode(child)?;
+        let inode = self.inode_for_policy(child)?;
+        if inode.kind() == InodeKind::Directory {
+            *links = links.directory_incremented(
+                self.volume
+                    .superblock
+                    .inode_data_encoding()
+                    .directory_links(),
+                parent.flags().has_indexed_directory(),
+            )?;
         }
         Ok(())
     }

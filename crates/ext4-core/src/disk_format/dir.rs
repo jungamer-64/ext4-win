@@ -1,6 +1,7 @@
 //! Directory entry parsing and directory layout validation.
 
 use alloc::vec::Vec;
+use core::ops::ControlFlow;
 
 use crate::disk::checksum::ext4_crc32c;
 use crate::disk::endian::{DiskOffset, le_u16, le_u32, put_le_u16, put_le_u32};
@@ -1541,6 +1542,38 @@ impl DirectoryBlock {
         )
     }
 
+    /// Visits non-dot child IDs in an immutable linear leaf without owning names.
+    /// # Errors
+    /// Returns the checksum or any record error before reporting IDs, or a visitor error.
+    pub(crate) fn visit_linear_child_ids(
+        &self,
+        mut visit: impl FnMut(InodeId) -> Result<ControlFlow<()>>,
+    ) -> Result<ControlFlow<()>> {
+        self.verify_leaf_checksum()?;
+        let bytes = self
+            .bytes
+            .get(..self.live_limit()?)
+            .ok_or(Error::InvalidDirectoryEntry)?;
+        // Live names already have nonzero u8 lengths, the only checks ownership
+        // added. Finish validating the entire leaf before a visitor can stop or fail.
+        self.visit_leaf_entries(bytes, |_| Ok(()))?;
+
+        let mut offset = 0_usize;
+        while offset < bytes.len() {
+            let record = decode_record_at(bytes, offset, self.encoding)?;
+            if let Some(entry) = record.entry
+                && !matches!(entry.name(), b"." | b"..")
+                && visit(entry.inode)?.is_break()
+            {
+                return Ok(ControlFlow::Break(()));
+            }
+            offset = offset
+                .checked_add(record.length)
+                .ok_or(Error::ArithmeticOverflow)?;
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
     /// Validates the whole leaf and owns only live records at or after the resume offset.
     /// # Errors
     ///
@@ -2457,6 +2490,65 @@ mod tests {
                 );
                 assert_eq!(block.contains_name(&name)?, expected.is_some());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linear_child_visits_keep_order_across_dots_and_an_unlinked_slot() -> Result<()> {
+        let checksummed = DirectoryChecksum::metadata_csum(ChecksumSeed::from_u32(7), inode(2)?, 0);
+        for checksum in [DirectoryChecksum::None, checksummed] {
+            let mut block =
+                DirectoryBlock::empty(1024, checksum, DirectoryEntryEncoding::Standard)?;
+            block.initialize_dot_entries(inode(11)?, inode(2)?)?;
+            assert_eq!(
+                block.visit_linear_child_ids(|_| Err(Error::InvalidDirectoryEntry))?,
+                ControlFlow::Continue(())
+            );
+            for (id, bytes) in [
+                (12, b"first"),
+                (13, b"erase"),
+                (14, b"other"),
+                (12, b"alias"),
+            ] {
+                let entry = DirectoryEntry::new(
+                    inode(id)?,
+                    &Ext4Name::new(bytes)?,
+                    DirectoryEntryKind::File,
+                )?;
+                assert!(block.insert(&entry)?);
+            }
+            assert!(block.remove(&Ext4Name::new(b"erase")?)?.is_some());
+
+            let mut seen = Vec::new();
+            assert_eq!(
+                block.visit_linear_child_ids(|id| {
+                    seen.try_push(id)?;
+                    Ok(ControlFlow::Continue(()))
+                })?,
+                ControlFlow::Continue(())
+            );
+            assert_eq!(seen, [inode(12)?, inode(14)?, inode(12)?]);
+
+            seen.clear();
+            assert_eq!(
+                block.visit_linear_child_ids(|id| {
+                    seen.try_push(id)?;
+                    Ok(ControlFlow::Break(()))
+                })?,
+                ControlFlow::Break(())
+            );
+            assert_eq!(seen, [inode(12)?]);
+
+            seen.clear();
+            assert_eq!(
+                block.visit_linear_child_ids(|id| {
+                    seen.try_push(id)?;
+                    Err(Error::NoSpace)
+                }),
+                Err(Error::NoSpace)
+            );
+            assert_eq!(seen, [inode(12)?]);
         }
         Ok(())
     }

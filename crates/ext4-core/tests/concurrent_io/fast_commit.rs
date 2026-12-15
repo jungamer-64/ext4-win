@@ -1006,7 +1006,7 @@ fn terminal_unlink_without_inode_metadata_retires_allocation_once() -> Result<()
 }
 
 #[test]
-fn unlink_census_preserves_a_hard_link_in_an_unchanged_parent() -> Result<()> {
+fn unlink_census_preserves_hard_links_in_an_unchanged_linear_parent() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
     let parent = fixture.mutate(|pass| {
@@ -1017,14 +1017,23 @@ fn unlink_census_preserves_a_hard_link_in_an_unchanged_parent() -> Result<()> {
             NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
         )?;
         let source = pass.hard_link_source(HardLinkNodeId::File(file))?;
-        pass.create_hard_link(
-            source,
-            parent,
-            &Ext4Name::new(b"retained")?,
-            NamespaceDestination::Vacant,
-        )?;
+        for name in [b"retained", b"retained-alias".as_slice()] {
+            pass.create_hard_link(
+                source,
+                parent,
+                &Ext4Name::new(name)?,
+                NamespaceDestination::Vacant,
+            )?;
+        }
         Ok(parent.id())
     })?;
+    let flags = fixture_inode_offset(&fixture.disk, NodeId::Directory(parent))?
+        .checked_add(32)
+        .ok_or(Error::DeviceRange)?;
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, flags)? & 0x1000_1000,
+        0
+    );
     let free_inodes = fixture_u32(&fixture.disk.filesystem, 1040)?;
     let free_blocks = fixture_u32(&fixture.disk.filesystem, 1036)?;
     let unlink = namespace_operand(DirectoryNodeId::ROOT, NodeId::File(file), b"concurrent-a");
@@ -1033,11 +1042,13 @@ fn unlink_census_preserves_a_hard_link_in_an_unchanged_parent() -> Result<()> {
         fixture.remount()?;
         assert_eq!(
             fixture.read(|pass| Ok(pass.load_file(file)?.links_count()))?,
-            Ext4LinkCount::ONE
+            Ext4LinkCount::TWO
         );
-        assert!(
-            matches!(fixture.read(|pass| pass.lookup_child(parent, &Ext4Name::new(b"retained")?))?, ChildLookup::Found(entry) if *entry.node() == NodeId::File(file))
-        );
+        for name in [b"retained", b"retained-alias".as_slice()] {
+            assert!(
+                matches!(fixture.read(|pass| pass.lookup_child(parent, &Ext4Name::new(name)?))?, ChildLookup::Found(entry) if *entry.node() == NodeId::File(file))
+            );
+        }
         assert_eq!(fixture_u32(&fixture.disk.filesystem, 1040)?, free_inodes);
         assert_eq!(fixture_u32(&fixture.disk.filesystem, 1036)?, free_blocks);
         assert!(inode_allocated(

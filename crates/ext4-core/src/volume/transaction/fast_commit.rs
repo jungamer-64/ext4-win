@@ -571,17 +571,10 @@ impl MetadataMutation<'_, '_> {
                 if inode.kind() != InodeKind::Directory {
                     continue;
                 }
-                let _complete = self.visit_directory_entries(&inode, |_, entries| {
-                    for entry in entries {
-                        if matches!(entry.name().bytes(), b"." | b"..") {
-                            continue;
-                        }
-                        if let Some(index) =
-                            targets.iter().position(|target| *target == entry.inode())
-                        {
-                            let count = references.get_mut(index).ok_or(Error::InvalidInode)?;
-                            *count = count.checked_add(1).ok_or(Error::InvalidInode)?;
-                        }
+                let _complete = self.visit_directory_children(&inode, |_, child| {
+                    if let Some(index) = targets.iter().position(|target| *target == child) {
+                        let count = references.get_mut(index).ok_or(Error::InvalidInode)?;
+                        *count = count.checked_add(1).ok_or(Error::InvalidInode)?;
                     }
                     Ok(core::ops::ControlFlow::Continue(()))
                 })?;
