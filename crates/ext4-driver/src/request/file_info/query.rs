@@ -1305,9 +1305,10 @@ fn volume_relative_name(
     match location {
         OpenedLocation::Root => DriverVec::try_copied_from_slice(&[UTF16_BACKSLASH]),
         OpenedLocation::DirectoryEntry { parent, name } => {
-            let loaded = read.load_directory(*parent)?;
+            // Admit the parent before name projection without retaining its parsed storage.
+            let parent_id = read.load_directory(*parent)?.id();
             let visible_name = WindowsName::from_ext4(name)?;
-            let child = match read.lookup_child(loaded.id(), name)? {
+            let child = match read.lookup_child(parent_id, name)? {
                 ChildLookup::Found(child) if *child.node() == node => child,
                 ChildLookup::Found(_) | ChildLookup::Special(_) | ChildLookup::NotFound => {
                     return node_relative_name(read, node);
