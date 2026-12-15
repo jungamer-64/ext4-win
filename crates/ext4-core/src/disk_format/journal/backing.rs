@@ -42,6 +42,8 @@ impl Journal<LoadedJournal> {
             capacity_blocks,
             home_space.block_count,
         )?);
+        // The checked layout owns its mapping; the inode extent tree is no longer needed.
+        drop(tree);
         if let Some(block) = home_space.mmp
             && location.contains_home_block(block)?
         {
