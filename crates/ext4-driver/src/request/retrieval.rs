@@ -635,14 +635,12 @@ impl AllocationQueryScratch {
         Ok(&mut self.bytes)
     }
 
-    /// Clears exactly the initialized prefix for the next replay of the bitmap read.
+    /// Sizes private bitmap scratch; the reader and header writer initialize the completed record.
     /// # Errors
     /// Returns allocation failure when the bounded output needs to grow.
     fn prepare_pass(&mut self, layout: &BitmapLayout) -> DriverResult<&mut [u8]> {
         self.bytes.try_resize_copy(layout.length, 0)?;
-        let bytes = self.bytes.as_mut_slice();
-        bytes.fill(0);
-        Ok(bytes)
+        Ok(self.bytes.as_mut_slice())
     }
 }
 
@@ -725,7 +723,7 @@ mod tests {
     }
 
     #[test]
-    fn bitmap_scratch_reuses_and_clears_the_exact_replayed_prefix() -> DriverResult<()> {
+    fn bitmap_scratch_reuses_private_bytes_until_output_is_complete() -> DriverResult<()> {
         let start = ext4_core::ClusterAddress::new(13);
         let total = ext4_core::ClusterCount::new(103)?;
         let complete = BitmapLayout::new(start, total, 256)?;
@@ -741,25 +739,41 @@ mod tests {
 
         let bytes = scratch.prepare_pass(&complete)?;
         assert_eq!(bytes.as_ptr(), address);
-        assert!(bytes.iter().all(|&byte| byte == 0));
-        bytes.fill(0xA5);
+        assert_eq!(bytes, &[0xA5; 28]);
 
         let bytes = scratch.prepare_pass(&partial)?;
         assert_eq!(bytes.as_ptr(), address);
-        assert_eq!(bytes, &[0; 18]);
+        assert_eq!(bytes, &[0xA5; 18]);
         let payload = bytes
             .get_mut(16..)
             .ok_or(DriverError::InternalInvariantViolation)?;
         crate::memory::copy_exact(payload, &[0x12, 0x34])?;
         partial.write_header(bytes)?;
-        assert_eq!(
-            bytes,
-            &[8, 0, 0, 0, 0, 0, 0, 0, 95, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34]
-        );
+        let short = [8, 0, 0, 0, 0, 0, 0, 0, 95, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34];
+        assert_eq!(bytes, &short);
 
         let bytes = scratch.prepare_pass(&complete)?;
         assert_eq!(bytes.as_ptr(), address);
-        assert_eq!(bytes, &[0; 28]);
+        assert_eq!(bytes.get(..18), Some(short.as_slice()));
+        assert_eq!(bytes.get(18..), Some([0; 10].as_slice()));
+        bytes.fill(0xA5);
+
+        // A completed bitmap producer supplies all payload bytes, including zero padding at bit 95.
+        let payload = bytes
+            .get_mut(16..)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        crate::memory::copy_exact(
+            payload,
+            &[0x12, 0x34, 0, 0x56, 0, 0, 0x78, 0, 0, 0, 0xff, 0x7f],
+        )?;
+        complete.write_header(bytes)?;
+        assert_eq!(
+            bytes,
+            &[
+                8, 0, 0, 0, 0, 0, 0, 0, 95, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34, 0, 0x56, 0, 0, 0x78,
+                0, 0, 0, 0xff, 0x7f,
+            ]
+        );
         Ok(())
     }
 
