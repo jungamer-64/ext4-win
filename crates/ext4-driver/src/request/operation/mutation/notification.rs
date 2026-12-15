@@ -119,14 +119,9 @@ pub(super) fn prepare(
     };
     match node {
         NodeId::Directory(directory) if directory != ext4_core::DirectoryNodeId::ROOT => {
-            let parent = crate::namespace::directory_parent(mutation, directory)?;
             changes
-                .try_push_owned(DirectoryChange::modified(
-                    mutation,
-                    mapping,
-                    parent.directory,
-                    &parent.name.to_ext4()?,
-                    filter,
+                .try_push_owned(DirectoryChange::modified_directory(
+                    mutation, mapping, directory, filter,
                 )?)
                 .map_err(|error| error.into_parts().0)?;
         }

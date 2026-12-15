@@ -154,12 +154,38 @@ impl DirectoryChange {
         name: &Ext4Name,
         filter: u32,
     ) -> DriverResult<Self> {
-        Ok(Self {
-            path: DirectoryNotificationPath::prepare(read, mapping, parent, name)?,
+        Ok(Self::modified_path(
+            DirectoryNotificationPath::prepare(read, mapping, parent, name)?,
+            filter,
+        ))
+    }
+
+    /// Observes a non-root directory's containing link and moves its projected name into the event.
+    /// # Errors
+    /// Returns parent-link, ancestry, encoding, or allocation failure before publication.
+    pub(crate) fn modified_directory(
+        read: &mut impl ext4_core::CommittedReadPass,
+        mapping: &ext4_security::IdentityMap,
+        directory: DirectoryNodeId,
+        filter: u32,
+    ) -> DriverResult<Self> {
+        let link = crate::namespace::directory_parent(read, directory)?;
+        // The projected name came from a valid ext4 component. Encoding it back to
+        // UTF-8 and decoding again would reproduce exactly the same UTF-16 units.
+        Ok(Self::modified_path(
+            DirectoryNotificationPath::prepare_projected(read, mapping, link.directory, link.name)?,
+            filter,
+        ))
+    }
+
+    /// Binds the metadata filter and action to a complete notification path.
+    fn modified_path(path: DirectoryNotificationPath, filter: u32) -> Self {
+        Self {
+            path,
             tunnel: None,
             completion_filter: filter,
             action: DirectoryChangeAction::Modified,
-        })
+        }
     }
 
     /// Builds the metadata-change event required when one exact file link is replaced in place.
@@ -644,12 +670,24 @@ impl DirectoryNotificationPath {
     fn prepare(
         read: &mut impl ext4_core::CommittedReadPass,
         mapping: &ext4_security::IdentityMap,
-        mut parent: DirectoryNodeId,
+        parent: DirectoryNodeId,
         name: &Ext4Name,
+    ) -> DriverResult<Self> {
+        Self::prepare_projected(read, mapping, parent, WindowsName::from_ext4(name)?)
+    }
+
+    /// Moves an ext4-projected component into the ancestor walk.
+    /// # Errors
+    /// Returns invalid ancestry, encoding, length or allocation failures.
+    fn prepare_projected(
+        read: &mut impl ext4_core::CommittedReadPass,
+        mapping: &ext4_security::IdentityMap,
+        mut parent: DirectoryNodeId,
+        name: WindowsName,
     ) -> DriverResult<Self> {
         let mut components = DriverVec::new();
         components
-            .try_push_owned(WindowsName::from_ext4(name)?)
+            .try_push_owned(name)
             .map_err(|error| error.into_parts().0)?;
         let mut visited = DriverVec::new();
         let mut steps = DriverVec::new();
@@ -956,13 +994,33 @@ mod tests {
     #[test]
     fn notification_preserves_unicode_and_maximum_component() {
         let result = (|| -> DriverResult<()> {
-            for name in ["é😀".as_bytes(), [b'a'; 255].as_slice()] {
+            let unicode = "\u{e9}\u{1f600}".as_bytes();
+            let ascii = [b'a'; 255];
+            let mut mixed = ascii;
+            crate::memory::copy_exact(
+                mixed
+                    .get_mut(..unicode.len())
+                    .ok_or(DriverError::InternalInvariantViolation)?,
+                unicode,
+            )?;
+            for name in [unicode, ascii.as_slice(), mixed.as_slice()] {
                 let component = WindowsName::from_ext4(&Ext4Name::new(name)?)?;
-                let expected = DriverVec::try_copied_from_slice(component.utf16())?;
+                let roundtrip = WindowsName::from_ext4(&component.to_ext4()?)?;
+                let expected: alloc::vec::Vec<u16> = core::str::from_utf8(name)
+                    .map_err(|_| DriverError::InvalidName)?
+                    .encode_utf16()
+                    .collect();
                 let target = DirectoryNotificationTarget::from_components(
                     DirectoryNodeId::ROOT,
                     &[component],
                 )?;
+                let reference = DirectoryNotificationTarget::from_components(
+                    DirectoryNodeId::ROOT,
+                    &[roundtrip],
+                )?;
+                assert_eq!(target.units, reference.units);
+                assert_eq!(target.byte_length, reference.byte_length);
+                assert_eq!(target.name_offset_bytes, reference.name_offset_bytes);
                 assert_eq!(target.name_offset_bytes, 12);
                 assert_eq!(target.units.as_slice().get(6..), Some(expected.as_slice()));
             }
