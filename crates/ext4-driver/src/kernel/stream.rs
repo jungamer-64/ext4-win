@@ -598,6 +598,9 @@ impl NodeStream {
         )
     }
 
+    /// Builds a node stream with paging state and, in a native build, its MDL completion queue.
+    /// The native context receives the retained addresses only after those owners exist.
+    ///
     /// # Errors
     /// Returns a native or Rust allocation failure before publishing a FILE_OBJECT.
     fn try_new(

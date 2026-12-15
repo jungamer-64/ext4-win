@@ -726,6 +726,8 @@ mod tests {
         reason = "the regression executes the same native clear operation used by cache uninitialization"
     )]
     unsafe extern "system" {
+        /// Clears the selected file flags using the same native operation as cache teardown.
+        ///
         /// # Safety
         /// The live FILE_OBJECT must be retained and the caller must own the cleared bits.
         fn ext4win_file_clear_flags(file: wdk_sys::PFILE_OBJECT, flags: wdk_sys::ULONG);

@@ -718,11 +718,13 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         })
     }
 
+    /// Reads the set-quota input extent only after confirming a file object is present.
+    ///
     /// # Errors
     /// Returns a missing file object or a quota-set extent outside the IRP length domain.
     #[expect(
         unsafe_code,
-        reason = "IRP_MJ_SET_QUOTA exclusively identifies the SetQuota stack arm"
+        reason = "the live IRP_MJ_SET_QUOTA stack selects the SetQuota union arm whose Length bounds input capture"
     )]
     pub(super) fn set_quota_length(self) -> DriverResult<IrpBufferLength> {
         self.kernel_file_object()?;

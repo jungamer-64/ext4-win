@@ -7,10 +7,12 @@ use crate::irp::PassiveWork;
 enum ControlOperation {
     /// Awaiting handle order and revalidation.
     Ready(OwnedIrp),
-    /// The passive envelope retains the unique completion authority.
+    /// The suspended operation retains the IRP while the worker owns the prepared save.
     Saving(OwnedIrp),
 }
 
+/// Allocates the ready state before handle admission can start a registry save.
+///
 /// # Errors
 /// Returns the owned IRP if the operation cannot be allocated.
 pub(crate) fn set_quota_control(

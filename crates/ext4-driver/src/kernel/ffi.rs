@@ -244,6 +244,8 @@ pub(crate) use wdk_sys::ntddk::{
 #[cfg(not(test))]
 #[link(name = "wdmsec", kind = "static")]
 unsafe extern "system" {
+    /// Checks the requested privilege in the context of the issuing IRP.
+    ///
     /// # Safety
     /// The active IRP must retain its issuing thread through the privilege check.
     pub(crate) fn ext4win_require_requestor_privilege(

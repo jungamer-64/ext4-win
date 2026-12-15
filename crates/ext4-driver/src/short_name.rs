@@ -472,8 +472,10 @@ enum AliasStorage {
 }
 
 impl AliasStorage {
+    /// Allows automatic alias generation to give up without losing the long name.
+    ///
     /// # Errors
-    /// Explicit assignments cannot report success when either layout bound is exhausted.
+    /// Returns `NoSpace` when the caller explicitly requested the alias.
     fn exhausted(self) -> DriverResult<()> {
         match self {
             Self::Optional => Ok(()),

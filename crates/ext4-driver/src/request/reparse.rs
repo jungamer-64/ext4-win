@@ -633,14 +633,20 @@ struct ReparseInput<'a> {
     bytes: &'a [u8],
 }
 impl<'a> ReparseInput<'a> {
+    /// Validates the buffered reparse record once before interpreting its tag and payload.
+    ///
     /// # Errors
     /// Returns the exact FsRtl validation failure before filesystem mutation.
     fn new(bytes: &'a [u8]) -> DriverResult<Self> {
         crate::kernel::input_validation::reparse(bytes)?;
         Ok(Self { bytes })
     }
+    /// Decodes the substitute name from UTF-16 into the stored UTF-8 target and preserves
+    /// whether the symbolic link is relative.
+    ///
     /// # Errors
-    /// Rejects unsupported tags/flags, non-UTF-8 targets, or allocation failures.
+    /// Rejects other tags, unsupported flags, invalid path ranges or UTF-16, targets that do
+    /// not satisfy the symlink contract, and allocation failures.
     fn into_symlink(self) -> DriverResult<WindowsSymlinkReparsePoint> {
         let input = LittleEndianInput::new(self.bytes);
         if input.read_u32(wire_offset(0))? != wdk_sys::IO_REPARSE_TAG_SYMLINK {

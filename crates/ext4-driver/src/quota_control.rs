@@ -9,6 +9,8 @@ use core::num::NonZeroU64;
 use ext4_core::{FilesystemUuid, QuotaBlocks, QuotaMode, QuotaPolicy, QuotaSpaceLimits};
 use ext4_shared::Shared;
 
+/// Converts a signed byte limit to quota blocks, mapping `-1` to an unbounded limit.
+///
 /// # Errors
 /// A finite Windows limit must be positive and exactly representable in 1 KiB units.
 pub(crate) fn decode_limit(native: i64) -> DriverResult<Option<QuotaBlocks>> {
@@ -88,8 +90,11 @@ impl QuotaControl {
 const RECORD_BYTES: usize = 20;
 
 impl QuotaControl {
+    /// Splits the native policy flags into accounting mode and logging choices, then converts
+    /// both default byte limits to whole quota blocks.
+    ///
     /// # Errors
-    /// Rejects disabling accounting, unsupported modes, and inexact finite limits.
+    /// Rejects disabled or unsupported modes, unknown logging bits and inexact finite limits.
     pub(crate) fn decode(threshold: i64, limit: i64, flags: u32) -> DriverResult<Self> {
         let mode = match flags & wdk_sys::FILE_VC_QUOTA_MASK {
             wdk_sys::FILE_VC_QUOTA_ENFORCE => QuotaMode::Enforce,
@@ -129,6 +134,8 @@ impl QuotaControl {
         )
     }
 
+    /// Serializes both signed byte limits followed by the control flags, with no ABI padding.
+    ///
     /// # Errors
     /// Rejects limits exceeding the signed native byte range before registry submission.
     fn record(self) -> DriverResult<[u8; RECORD_BYTES]> {
@@ -140,7 +147,7 @@ impl QuotaControl {
         Ok(bytes)
     }
 
-    /// Native state of an active ledger.
+    /// Recombines the selected accounting mode and enabled notification bits.
     pub(crate) const fn flags(self) -> u32 {
         self.log_flags
             | match self.policy.mode {
@@ -189,10 +196,13 @@ impl Catalog {
         }
     }
 
+    /// Opens the service quota store and builds the UUID catalog from complete, validated records.
+    ///
     /// # Safety
     /// The loader retains the service path for the synchronous root open.
     /// # Errors
-    /// Invalid records or registry errors abort initialization before publishing any volume.
+    /// Registry access, invalid or duplicate records, count overflow and resource exhaustion
+    /// abort initialization before the catalog is published.
     #[expect(
         unsafe_code,
         reason = "the counted service path is valid only for this synchronous registry open"
@@ -220,8 +230,10 @@ impl Catalog {
         Ok(catalog)
     }
 
+    /// Installs a new UUID binding with a retained registry root and no save in flight.
+    ///
     /// # Errors
-    /// Rejects duplicate keys or exhaustion of the kernel pool or retained root references.
+    /// Rejects duplicate UUIDs, an unopened store, or allocation and reference exhaustion.
     fn insert(&mut self, uuid: FilesystemUuid, current: QuotaControl) -> DriverResult<()> {
         if self.entries.iter().any(|entry| entry.get().uuid == uuid) {
             return Err(DriverError::InvalidParameter);
@@ -243,8 +255,10 @@ impl Catalog {
             .map_err(|error| error.into_parts().0)
     }
 
+    /// Shares the UUID's existing policy across mounts or inserts defaults for a new UUID.
+    ///
     /// # Errors
-    /// Returns allocation or reference exhaustion before exposing a new mounted volume.
+    /// Returns catalog insertion or reference acquisition failures before exposing a binding.
     pub(crate) fn bind(&mut self, uuid: FilesystemUuid) -> DriverResult<Shared<Binding>> {
         if let Some(entry) = self.entries.iter().find(|entry| entry.get().uuid == uuid) {
             return Ok(entry.try_acquire()?);
@@ -269,8 +283,10 @@ impl Binding {
         trace.record_quota(self.uuid, event);
     }
 
+    /// Reads the last confirmed policy, including while a replacement is pending.
+    ///
     /// # Errors
-    /// An uncertain registry effect cannot establish new quota admission.
+    /// Returns `DeviceBusy` if an ambiguous save could not be reconciled.
     pub(crate) fn snapshot(&self) -> DriverResult<QuotaControl> {
         self.publication
             .with(|state| state.current.ok_or(DriverError::DeviceBusy))
@@ -291,8 +307,11 @@ pub(crate) struct Save {
 }
 
 impl Save {
+    /// Encodes the next policy and reserves the UUID's single save slot. Dropping the work
+    /// also releases that reservation if it never reaches the passive worker.
+    ///
     /// # Errors
-    /// Fails before submission on concurrent replacement or resource exhaustion.
+    /// Rejects unrepresentable limits, a concurrent save or resource exhaustion.
     pub(crate) fn prepare(
         binding: &Shared<Binding>,
         next: QuotaControl,
@@ -316,9 +335,13 @@ impl Save {
         crate::memory::boxed_try_with(|| Ok(work))
     }
 
+    /// Publishes the policy after a durable save. A definite failure leaves the last policy
+    /// intact. An uncertain outcome requires a successful read and flush even if the IRP was
+    /// cancelled; otherwise new snapshots stay unavailable until a confirmed replacement.
+    ///
     /// # Errors
-    /// Returns the original registry failure. A successful read and flush reconciles
-    /// an uncertain outcome before the next admission, even if the IRP was cancelled.
+    /// Returns the original registry failure for either unsuccessful outcome, even if the
+    /// readback and flush established a usable policy.
     pub(crate) fn execute(mut self) -> DriverResult<()> {
         let binding = self.binding.get();
         let registry = binding.registry.get();

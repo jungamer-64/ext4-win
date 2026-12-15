@@ -917,6 +917,8 @@ struct FullEaList<'a> {
     bytes: &'a [u8],
 }
 impl<'a> FullEaList<'a> {
+    /// Borrows a structurally validated EA list for a separate semantic decoding pass.
+    ///
     /// # Errors
     /// Preserves the native invalid-entry offset before any xattr mutation.
     fn new(bytes: &'a [u8]) -> DriverResult<Self> {
