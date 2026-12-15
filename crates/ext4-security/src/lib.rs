@@ -58,7 +58,7 @@ pub enum Error {
 
 /// Fallibly reserves additional storage without hiding allocation failure.
 /// # Errors
-/// Returns an error for an out-of-bounds encoding or allocation failure.
+/// Returns `AllocationFailed` if the vector cannot reserve `count` additional elements.
 pub(crate) fn reserve<T>(values: &mut alloc::vec::Vec<T>, count: usize) -> Result<(), Error> {
     values
         .try_reserve(count)
@@ -80,7 +80,7 @@ pub(crate) fn append_reserved(bytes: &mut alloc::vec::Vec<u8>, field: &[u8]) -> 
 
 /// Reads one checked little-endian scalar from boundary bytes.
 /// # Errors
-/// Returns an error for an out-of-bounds encoding or allocation failure.
+/// Returns `InvalidEncoding` if the four-byte range overflows or extends past `bytes`.
 pub(crate) fn u32_at(bytes: &[u8], offset: usize) -> Result<u32, Error> {
     let end = offset.checked_add(4).ok_or(Error::InvalidEncoding)?;
     Ok(u32::from_le_bytes(

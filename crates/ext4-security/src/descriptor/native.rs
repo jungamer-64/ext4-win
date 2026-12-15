@@ -48,7 +48,8 @@ impl NativeImage {
     /// Builds an owned self-relative descriptor from the selected owner, group and ACL.
     /// All component storage remains live and immutable until RTL has copied it.
     /// # Errors
-    /// Returns allocation, size or exact RTL failure without publishing a partial image.
+    /// Reports allocation and size errors and preserves unexpected RTL failures. The length probe
+    /// must return `0xC0000023`; an unexpected success instead reports `InvalidEncoding`.
     #[expect(
         unsafe_code,
         reason = "RTL borrows live component buffers and writes into a private, measured descriptor image"

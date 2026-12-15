@@ -46,7 +46,7 @@ pub struct Descriptor {
 impl Descriptor {
     /// Encodes only selected components using one immutable identity table.
     /// # Errors
-    /// Returns allocation or malformed representation failures.
+    /// Propagates identity projection, ACL size, allocation and RTL construction failures.
     pub fn encode(
         access: &ext4_core::Ext4Access,
         map: &IdentityMap,
@@ -58,7 +58,8 @@ impl Descriptor {
     /// A matching group must supply the complete requested rwx combination; rights from
     /// separate group entries cannot combine to satisfy a composite POSIX request.
     /// # Errors
-    /// Returns descriptor length, allocation or identity encoding failure.
+    /// Propagates errors preparing the owner, group and request-specific ACL, including
+    /// size, allocation and RTL construction failures.
     pub fn for_request(
         access: &ext4_core::Ext4Access,
         map: &IdentityMap,
@@ -104,9 +105,13 @@ impl Descriptor {
     pub fn bytes(&self) -> &[u8] {
         self.image.bytes()
     }
-    /// Interprets selected fields using the same owner/mode vocabulary as encoding.
+    /// Updates only the selected owner, group and permission fields. With an existing POSIX
+    /// ACL, the requested DACL must match the current projection byte for byte; without
+    /// one, the class ACEs supply the new permission bits.
     /// # Errors
-    /// Rejects unsupported controls, identities, ACEs, order or permission bundles.
+    /// Rejects malformed encodings, unsupported controls, unmapped identities and class ACEs
+    /// that cannot represent a mode. Comparing an existing ACL can also fail while building
+    /// the expected DACL or reject a changed projection.
     pub fn decode(
         bytes: &[u8],
         map: &IdentityMap,
@@ -179,7 +184,7 @@ impl Descriptor {
 }
 /// Reads one checked sixteen-bit field.
 /// # Errors
-/// Returns an error for an out-of-bounds encoding or allocation failure.
+/// Returns `InvalidEncoding` if the two-byte range overflows or extends past `bytes`.
 #[cfg(windows)]
 fn u16_at(bytes: &[u8], offset: usize) -> Result<u16, Error> {
     let end = offset.checked_add(2).ok_or(Error::InvalidEncoding)?;
@@ -193,7 +198,8 @@ fn u16_at(bytes: &[u8], offset: usize) -> Result<u16, Error> {
 }
 /// Parses a SID referenced by a selected descriptor field.
 /// # Errors
-/// Returns an error for an out-of-bounds encoding or allocation failure.
+/// Returns `InvalidEncoding` for a missing offset, an unaligned SID or one that starts inside
+/// the descriptor header, or an incomplete or invalid revision-one SID.
 #[cfg(windows)]
 fn sid_component(bytes: &[u8], field: usize) -> Result<Sid, Error> {
     let offset = usize::try_from(u32_at(bytes, field)?).map_err(|_| Error::InvalidEncoding)?;
@@ -231,7 +237,8 @@ struct AceCursor<'a> {
 impl AceCursor<'_> {
     /// Consumes one ACE after validating its full length and flags.
     /// # Errors
-    /// Returns an error for an out-of-bounds encoding or allocation failure.
+    /// A declared length below 16 or nonzero flags are `UnrepresentableDescriptor`. Truncation,
+    /// an invalid SID or cursor overflow returns `InvalidEncoding`.
     fn next(&mut self) -> Result<Ace, Error> {
         let remaining = self
             .bytes
@@ -256,7 +263,9 @@ impl AceCursor<'_> {
     }
     /// Validates exactly one class's optional deny and mandatory allow pair.
     /// # Errors
-    /// Returns an error for an out-of-bounds encoding or allocation failure.
+    /// Propagates ACE decoding failures. A class is unrepresentable unless its allow ACE names
+    /// the requested SID and maps to a complete mode. A preceding deny for the same SID must
+    /// cover exactly the remaining controlled rights and must be absent when none remain.
     fn class(&mut self, sid: Sid) -> Result<u16, Error> {
         let first = self.next()?;
         let (deny, allow) = if first.kind == 1 {
@@ -280,7 +289,8 @@ impl AceCursor<'_> {
 
 /// Borrows a bounded native DACL for a representability comparison.
 /// # Errors
-/// Returns invalid descriptor offsets or truncated ACL storage.
+/// Returns `InvalidEncoding` if the DACL offset is missing, unaligned or inside the descriptor
+/// header, or if the length field or declared ACL extends past the input.
 #[cfg(windows)]
 fn acl_component(bytes: &[u8]) -> Result<&[u8], Error> {
     let offset = usize::try_from(u32_at(bytes, 16)?).map_err(|_| Error::InvalidEncoding)?;
