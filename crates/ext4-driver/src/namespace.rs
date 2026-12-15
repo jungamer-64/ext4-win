@@ -3,6 +3,7 @@
 use crate::kernel::name_expression::NameCase;
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::memory::DriverVec;
+use crate::short_name::ShortName;
 use core::{char, str};
 use ext4_core::{
     ChildLookup, CommittedReadPass, DirectoryEntryTarget, DirectoryNodeId, DirectoryReader,
@@ -46,7 +47,7 @@ pub(crate) fn lookup_child(
         if let DirectoryEntryTarget::Node(node) = scanned.entry().target()
             && let Some(alias) =
                 crate::short_name::read_alias(read, parent, scanned.entry().name(), node)?
-            && lookup.matches(&alias.windows_name()?)
+            && lookup.matches_short_name(alias)?
         {
             if found.is_some() {
                 return Err(DriverError::AmbiguousName);
@@ -215,12 +216,6 @@ impl WindowsName {
         self.utf16.as_slice()
     }
 
-    /// Returns true when the name exactly equals another Windows name.
-    #[must_use]
-    pub(crate) fn equals(&self, requested: &Self) -> bool {
-        self.utf16 == requested.utf16
-    }
-
     /// Compares a validated component with the same Windows mapping for each UTF-16 unit.
     fn matches_upcased(
         &self,
@@ -261,16 +256,29 @@ impl<'name> WindowsNameLookup<'name> {
         }
     }
 
-    /// Compares fallback candidates using only the supplied namespace authority.
-    pub(crate) fn matches(self, candidate: &WindowsName) -> bool {
+    /// Compares validated units using only the supplied namespace authority.
+    fn matches_units(self, units: usize, candidate: impl Iterator<Item = u16>) -> bool {
         match self {
-            Self::Exact(name) => candidate.equals(name),
-            Self::CaseInsensitive { name, upcase } => name.matches_upcased(
-                candidate.utf16.len(),
-                candidate.utf16.iter().copied(),
-                upcase,
-            ),
+            Self::Exact(name) => candidate.eq(name.utf16.iter().copied()),
+            Self::CaseInsensitive { name, upcase } => {
+                name.matches_upcased(units, candidate, upcase)
+            }
         }
+    }
+
+    /// Compares a DOS alias without owning a second copy of its component.
+    /// # Errors
+    /// Reports an out-of-range alias or a component rejected by Windows name syntax.
+    fn matches_short_name(self, alias: ShortName) -> DriverResult<bool> {
+        let mut storage = [0_u16; 12];
+        // copy_utf16 reports bytes; only the populated code units belong to the name.
+        let bytes = alias.copy_utf16(&mut storage);
+        let units = storage
+            .get(..usize::from(bytes / 2))
+            .ok_or(DriverError::InvalidWindowsMetadata)?;
+        let candidate = units.iter().copied();
+        WindowsName::validate_units(candidate.clone())?;
+        Ok(self.matches_units(units.len(), candidate))
     }
 
     /// Tests a sibling spelling without allocating a Windows name. Unrepresentable
@@ -283,12 +291,7 @@ impl<'name> WindowsNameLookup<'name> {
             Err(DriverError::InvalidName) => return Ok(false),
             Err(error) => return Err(error),
         };
-        Ok(match self {
-            Self::Exact(name) => text.encode_utf16().eq(name.utf16.iter().copied()),
-            Self::CaseInsensitive { name, upcase } => {
-                name.matches_upcased(units, text.encode_utf16(), upcase)
-            }
-        })
+        Ok(self.matches_units(units, text.encode_utf16()))
     }
 }
 
@@ -400,11 +403,54 @@ mod tests {
                 _ => unit,
             },
         };
-        assert!(lookup.matches(&upper));
-        assert!(lookup.matches(&lower));
-        assert!(!lookup.matches(&decomposed));
-        assert!(!super::WindowsNameLookup::Exact(&upper).matches(&lower));
+        for (name, expected) in [(&upper, true), (&lower, true), (&decomposed, false)] {
+            let units = name.utf16();
+            assert_eq!(
+                lookup.matches_units(units.len(), units.iter().copied()),
+                expected
+            );
+        }
+        let units = lower.utf16();
+        assert!(
+            !super::WindowsNameLookup::Exact(&upper)
+                .matches_units(units.len(), units.iter().copied())
+        );
         assert!(WindowsName::from_ext4(&ext4_core::Ext4Name::new(b"a:b")?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dos_alias_matching_uses_the_complete_component_and_the_supplied_table()
+    -> super::DriverResult<()> {
+        use super::{Ext4Name, WindowsNameLookup};
+        use crate::short_name::ShortName;
+
+        for (alias, query, exact, insensitive) in [
+            ("LONGDO~1.FIL", "LONGDO~1.FIL", true, true),
+            ("LONGDO~1.FIL", "longdo~1.fil", false, true),
+            ("LONGDO~2.FIL", "longdo~1.fil", false, false),
+            ("LONGDO~1.FIL", "longdo~1.fi", false, false),
+            ("LONGDO~1.FIL", "longdo~1.file", false, false),
+            ("A", "a", false, true),
+            ("REPORT.S", "report.\u{017f}", false, true),
+        ] {
+            let alias = WindowsName::from_ext4(&Ext4Name::new(alias.as_bytes())?)?;
+            let alias = ShortName::from_utf16(alias.utf16())?;
+            let requested = WindowsName::from_ext4(&Ext4Name::new(query.as_bytes())?)?;
+            let folded = WindowsNameLookup::CaseInsensitive {
+                name: &requested,
+                upcase: |unit| match unit {
+                    0x0061..=0x007a => unit ^ 0x0020,
+                    0x017f => 0x0053,
+                    _ => unit,
+                },
+            };
+            assert_eq!(
+                WindowsNameLookup::Exact(&requested).matches_short_name(alias)?,
+                exact
+            );
+            assert_eq!(folded.matches_short_name(alias)?, insensitive);
+        }
         Ok(())
     }
 
@@ -435,9 +481,16 @@ mod tests {
             let sibling = Ext4Name::new(sibling.as_bytes())?;
             let owned = WindowsName::from_ext4(&sibling)?;
             assert_eq!(lookup.matches_visible_ext4(&sibling)?, shadows);
-            assert_eq!(lookup.matches(&owned), shadows);
+            let units = owned.utf16();
+            assert_eq!(
+                lookup.matches_units(units.len(), units.iter().copied()),
+                shadows
+            );
             let exact = WindowsNameLookup::Exact(&name);
-            assert_eq!(exact.matches_visible_ext4(&sibling)?, exact.matches(&owned));
+            assert_eq!(
+                exact.matches_visible_ext4(&sibling)?,
+                exact.matches_units(units.len(), units.iter().copied())
+            );
             assert!(!lookup.matches_visible_ext4(&omitted)?);
         }
         Ok(())
