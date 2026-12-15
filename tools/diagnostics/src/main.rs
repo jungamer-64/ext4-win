@@ -247,19 +247,12 @@ fn decode_log(bytes: Vec<u8>, encoding: &str) -> io::Result<String> {
         } else {
             (bytes.as_slice(), false)
         };
-        let units: Vec<_> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| {
-                if big_endian {
-                    u16::from_be_bytes(*pair)
-                } else {
-                    u16::from_le_bytes(*pair)
-                }
-            })
-            .collect();
-        String::from_utf16(&units).map_err(io::Error::other)
+        let decoded = if big_endian {
+            String::from_utf16be(bytes)
+        } else {
+            String::from_utf16le(bytes)
+        };
+        decoded.map_err(io::Error::other)
     } else {
         if encoding == "ascii" && !bytes.is_ascii() {
             return Err(invalid("non-ASCII byte in ASCII log"));
@@ -543,6 +536,54 @@ mod tests {
                 "debugger_quit_observed": false,
             })
         );
+        Ok(())
+    }
+
+    /// UTF-16 logging preserves byte order, CRLF, supplementary characters and section limits.
+    #[test]
+    fn utf16_wait_logs_preserve_bom_policy_and_section_limits() -> io::Result<()> {
+        let first = " \tTHREAD\tfirst\r\n 日本語𠮷 ext4win!open\r\n";
+        let content = format!(
+            "Debugger session\r\n{first}THREAD second\r\n other\r\nTHREAD third\r\n 日本語𠮷 ext4win!read\r\nquit:"
+        );
+        let terms = ["日本語𠮷".to_owned()];
+        for (encoding, big_endian, with_bom) in [
+            ("utf-16", false, true),
+            ("utf-16", true, true),
+            ("utf-16le", false, false),
+            ("utf-16le", false, true),
+        ] {
+            let bytes: Vec<_> = with_bom
+                .then_some(0xfeff_u16)
+                .into_iter()
+                .chain(content.encode_utf16())
+                .flat_map(|unit| {
+                    if big_endian {
+                        unit.to_be_bytes()
+                    } else {
+                        unit.to_le_bytes()
+                    }
+                })
+                .collect();
+            let decoded = decode_log(bytes, encoding)?;
+            let expected = if with_bom && encoding == "utf-16le" {
+                format!("\u{feff}{content}")
+            } else {
+                content.clone()
+            };
+            assert_eq!(decoded, expected);
+            assert_eq!(
+                waits(&decoded, &terms, 1)?,
+                json!({
+                    "success": true,
+                    "thread_sections": 3,
+                    "matching_sections": 2,
+                    "truncated": true,
+                    "sections": [first],
+                    "debugger_quit_observed": true,
+                })
+            );
+        }
         Ok(())
     }
 
