@@ -73,6 +73,8 @@ impl MetadataMutation<'_, '_> {
         if capacity < second.len() {
             return Ok(None);
         }
+        // The parsed inode still supplies the old tail; its private slot is already counted.
+        set.remove_inline_data();
         let mut parent = *parent;
         let mut first = DirectoryBlock::new(
             memory::copied_slice(first)?,
@@ -93,6 +95,7 @@ impl MetadataMutation<'_, '_> {
                 DirectoryEntryEncoding::Standard,
             )?
         };
+        drop(inode);
         let result = match edit(&mut parent, &mut first, &mut second) {
             Ok(result) => result,
             Err(Error::NoSpace) => return Ok(None),
