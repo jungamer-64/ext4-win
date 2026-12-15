@@ -1449,7 +1449,9 @@ impl PreparedRequest {
     /// Captures one queued request and its stable cancellation identity.
     /// # Errors
     ///
-    /// Returns a completion payload when the major is not queueable or security capture fails.
+    /// Returns the immediate completion for a nonqueueable major or a dispatch-time failure
+    /// such as a rejected MDL action, invalid selector, privilege denial or failed capture of
+    /// requestor buffers or credentials. Errors carried by a prepared request remain queued.
     fn capture(
         target: &ActiveIrp<'_>,
         stack: super::CurrentIrpStackLocation<'_>,
@@ -1685,7 +1687,8 @@ impl PreparedRequest {
 
     /// Captures snapshot and administration controls in their issuing context.
     /// # Errors
-    /// Returns an IRP completion when the stack fields or captured inputs are rejected.
+    /// Rejects an unreadable stack or input buffer, oversized administration input, unsupported
+    /// control, malformed query UUID or invalid replacement. Snapshot holds need no admin payload.
     fn capture_device_control(
         target: &ActiveIrp<'_>,
         stack: super::CurrentIrpStackLocation<'_>,
@@ -1737,12 +1740,13 @@ impl PreparedRequest {
         ))
     }
 
-    /// Captures the issuing thread or subject required by the set-information protocol.
+    /// Observes paging resize exclusion or captures the subject for rename/link operations.
     /// # Errors
-    /// Returns an IRP completion when the stack fields or captured inputs are rejected.
+    /// Fails here if a paging resize lacks a file object or subject capture fails. A set-file
+    /// decoding error travels in `PreparedSetInformation::Rejected` for the actor to handle.
     #[expect(
         unsafe_code,
-        reason = "the issuing thread observes its retained stream exclusion"
+        reason = "paging resize must observe the requesting thread's exclusion through the live stream header before queueing"
     )]
     fn capture_set_information(
         target: &ActiveIrp<'_>,
@@ -1775,7 +1779,7 @@ impl PreparedRequest {
         ) {
             #[expect(
                 unsafe_code,
-                reason = "the active dispatch owns the device and IRP during synchronous capture"
+                reason = "rename and link borrow the native device and IRP to retain the requestor subject before leaving dispatch"
             )]
             let subject = unsafe {
                 // SAFETY: The active request view retains both native objects during capture.
@@ -1916,9 +1920,10 @@ impl QueueFileObjectAddress {
     }
 }
 
-/// Captures both range coordinates together before pinning the writable result prefix.
+/// Captures the requested byte interval. An empty range succeeds without locking output pages.
 /// # Errors
-/// Rejects malformed or overflowing signed intervals and requestor copy failures.
+/// Rejects a short input, a failed copy or an invalid signed interval. A nonempty range also
+/// needs room for one 16-byte record and a successful lock of the bounded output prefix.
 fn capture_ranges(
     target: &ActiveIrp<'_>,
     stack: super::FileSystemControlStack,
@@ -1971,12 +1976,13 @@ fn capture_ranges(
     Ok((PreparedRequest::AllocationQuery { start, output }, key))
 }
 
-/// Seals the signed input and a bounded output prefix before leaving requestor context.
-/// The limit bounds pinned pages per IRP; larger declared buffers use continuation semantics.
-/// A volume-bitmap request may use `STARTING_LCN_INPUT_BUFFER_EX`; this filesystem reports
-/// every allocated cluster and implements none of its flags, so any nonzero flag is invalid.
+/// Captures a range, retrieval start or bitmap start before leaving requestor context.
+/// The pointer-count reply locks exactly four bytes. Variable replies lock at most
+/// `ALLOCATION_OUTPUT_MAXIMUM`; an empty range needs no output. Extended volume-bitmap
+/// input may supply flags, but this implementation accepts only zero.
 /// # Errors
-/// Returns malformed input, short output, or native capture failure before queue publication.
+/// Rejects unsupported controls, invalid coordinates or flags, a short required prefix,
+/// or a failed input copy or output capture.
 #[cfg_attr(
     not(test),
     expect(
@@ -2063,7 +2069,7 @@ pub(crate) struct CapturedRequestorOutput {
 #[cfg(not(test))]
 #[derive(Debug)]
 enum RequestorOutputState {
-    /// Size probe owns no native pages.
+    /// Zero capacity: no pages to publish or release.
     Empty,
     /// Native owner of locked pages and their system mapping.
     Pending(wdk::file_system::LockedRequestorOutput),
@@ -2072,9 +2078,10 @@ enum RequestorOutputState {
 }
 
 impl CapturedRequestorOutput {
-    /// Locks only the supplied writable prefix before queue insertion.
+    /// Retains a writable prefix across queueing. Zero capacity acquires no native owner.
     /// # Errors
-    /// Returns a native page-lock failure or invalid-parameter for excess capacity.
+    /// A nonzero prefix must fit `ULONG`, pass requestor address checks and lock successfully.
+    /// The host stub rejects nonempty captures with `InvalidDeviceRequest`.
     #[cfg_attr(
         not(test),
         expect(
@@ -2127,14 +2134,16 @@ impl CapturedRequestorOutput {
         self.capacity
     }
 
-    /// Publishes initialized owned bytes and releases native page ownership before returning.
+    /// Publishes at most the retained capacity. Starting the native copy consumes the target.
     /// # Errors
-    /// Returns an invariant failure for excess source length or repeated publication.
+    /// An oversized source fails before consuming a pending target. Empty or already consumed
+    /// targets and a failed native copy also report an invariant violation. The host stub never
+    /// publishes and returns `InvalidDeviceRequest` for an in-bounds source.
     #[cfg_attr(
         not(test),
         expect(
             unsafe_code,
-            reason = "C consumes the unique opaque target while copying disjoint initialized driver bytes"
+            reason = "the consuming copy requires initialized driver bytes disjoint from the locked requestor output"
         )
     )]
     pub(crate) fn copy_from_owned(&mut self, source: &[u8]) -> DriverResult<()> {
