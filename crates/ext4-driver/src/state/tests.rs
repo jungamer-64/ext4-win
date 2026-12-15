@@ -191,7 +191,8 @@ const fn retained_handle_deletion() -> HandleDeletion {
     }
 }
 
-/// Allocates a directory-handle fixture through the production constructor.
+/// Builds a directory handle at the root. If the fixture cannot acquire that location,
+/// returns `None` before allocating the search cursor.
 /// # Panics
 ///
 /// Panics when the fixed fixture cannot allocate its directory cursor.

@@ -1323,10 +1323,11 @@ mod tests {
         }
     }
 
-    /// Builds a DriverVec of sample EA records.
+    /// Builds `alpha`, `beta` and `gamma` in that order for EA size and prefix tests.
     /// # Panics
     ///
-    /// Panics when fixed test fixture values cannot be represented.
+    /// Panics if a name or value cannot be constructed or a record cannot be appended
+    /// to the driver-owned list.
     fn sample_ea_records() -> DriverVec<WindowsEaRecord> {
         let alpha = WindowsEaName::new(b"alpha");
         let beta = WindowsEaName::new(b"beta");

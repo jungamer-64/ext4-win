@@ -1718,10 +1718,12 @@ mod tests {
         assert_eq!(missing_header, [0xA5; 11]);
     }
 
-    /// Builds a FILE_FS_LABEL_INFORMATION byte image from label bytes.
+    /// Builds FILE_FS_LABEL_INFORMATION by widening each byte to one UTF-16 unit, not by
+    /// decoding a UTF-8 string.
     /// # Panics
     ///
-    /// Panics when assertions or fixed test fixture assumptions fail.
+    /// Panics if doubling the byte count overflows `usize` or the widened length exceeds
+    /// the `u32` length field.
     fn label_information_bytes(label: &[u8]) -> alloc::vec::Vec<u8> {
         let label_bytes = label.len().checked_mul(2);
         assert!(label_bytes.is_some());
@@ -1743,7 +1745,7 @@ mod tests {
     /// Builds a FILE_FS_LABEL_INFORMATION byte image from raw UTF-16 units.
     /// # Panics
     ///
-    /// Panics when fixed test fixture lengths cannot be represented.
+    /// Panics if the UTF-16 byte count overflows `usize` or the `u32` length field.
     fn label_information_units(units: &[u16]) -> alloc::vec::Vec<u8> {
         let label_bytes = units.len().checked_mul(core::mem::size_of::<u16>());
         assert!(label_bytes.is_some());
