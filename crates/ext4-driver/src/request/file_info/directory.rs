@@ -159,8 +159,14 @@ impl DirectoryRecordLayout {
     ///
     /// Returns an error when the UTF-16 file-name byte length or padded record size overflows.
     pub(super) fn new(class: DirectoryInformationClass, name: &WindowsName) -> DriverResult<Self> {
+        Self::from_name_bytes(class, utf16_byte_len(name.utf16())?)
+    }
+
+    /// Computes the layout from an already checked UTF-16 byte count.
+    /// # Errors
+    /// Returns an error when the required or aligned size overflows.
+    fn from_name_bytes(class: DirectoryInformationClass, name_bytes: usize) -> DriverResult<Self> {
         let name_offset = class.name_offset();
-        let name_bytes = utf16_byte_len(name.utf16())?;
         let unpadded_size = name_offset
             .checked_add(name_bytes)
             .ok_or(DriverError::InvalidParameter)?;
@@ -623,7 +629,23 @@ fn pack_name_record(
     file_index: u32,
     name: &WindowsName,
 ) -> DriverResult<()> {
-    let layout = DirectoryRecordLayout::new(DirectoryInformationClass::Names, name)?;
+    let name_bytes = utf16_byte_len(name.utf16())?;
+    let layout =
+        DirectoryRecordLayout::from_name_bytes(DirectoryInformationClass::Names, name_bytes)?;
+    let offset = pack_name_header(buffer, start, file_index, layout, name_bytes)?;
+    write_utf16(buffer, offset, name.utf16())
+}
+
+/// Clears the exact names-only record and writes its common fixed fields.
+/// # Errors
+/// Returns a name-length or output-range error.
+fn pack_name_header(
+    buffer: &mut [u8],
+    start: usize,
+    file_index: u32,
+    layout: DirectoryRecordLayout,
+    name_bytes: usize,
+) -> DriverResult<usize> {
     clear_record(buffer, start, layout.unpadded_size)?;
     LittleEndianOutput::new(buffer).write_u32(
         record_field_offset(start, DIRECTORY_FILE_INDEX_OFFSET)?,
@@ -631,13 +653,35 @@ fn pack_name_record(
     )?;
     LittleEndianOutput::new(buffer).write_u32(
         record_field_offset(start, NAMES_INFORMATION_FILE_NAME_LENGTH_OFFSET)?,
-        u32::try_from(utf16_byte_len(name.utf16())?).map_err(|_| DriverError::InvalidParameter)?,
+        u32::try_from(name_bytes).map_err(|_| DriverError::InvalidParameter)?,
     )?;
-    write_utf16(
-        buffer,
-        field_offset(start, layout.name_offset)?,
-        name.utf16(),
-    )
+    field_offset(start, layout.name_offset)
+}
+
+/// Streams an admitted name directly into its exact private UTF-16 field.
+/// # Errors
+/// Returns a name-length, output-range, or inconsistent unit-count error.
+fn pack_scanned_name_record(
+    buffer: &mut [u8],
+    start: usize,
+    file_index: u32,
+    layout: DirectoryRecordLayout,
+    name_bytes: usize,
+    text: &str,
+) -> DriverResult<()> {
+    let offset = pack_name_header(buffer, start, file_index, layout, name_bytes)?;
+    let (units, remainder) = mutable_bytes(buffer, offset, name_bytes)?.as_chunks_mut::<2>();
+    let mut encoded = text.encode_utf16();
+    for unit in units {
+        *unit = encoded
+            .next()
+            .ok_or(DriverError::InternalInvariantViolation)?
+            .to_le_bytes();
+    }
+    if !remainder.is_empty() || encoded.next().is_some() {
+        return Err(DriverError::InternalInvariantViolation);
+    }
+    Ok(())
 }
 
 /// Packing progress belongs to the admitted request, including across metadata I/O.
@@ -882,6 +926,41 @@ impl DirectoryQuery {
             || !matches!(self.pattern.get(), DirectoryPattern::All)
     }
 
+    /// Packs a match-all names-only row without retaining a projected name across the scan.
+    /// The caller has selected the synchronous path because metadata is not needed.
+    /// # Errors
+    /// Returns name validation, output capacity, or serialization failures.
+    pub(crate) fn append_match_all_name(
+        &mut self,
+        entry: &ext4_core::ScannedDirectoryEntry,
+    ) -> DriverResult<bool> {
+        let (text, units) = match WindowsName::ext4_text(entry.entry().name()) {
+            Ok(view) => view,
+            Err(DriverError::InvalidName) => {
+                self.cursor = *entry.next_cursor();
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let name_bytes = units
+            .checked_mul(core::mem::size_of::<u16>())
+            .ok_or(DriverError::InvalidParameter)?;
+        let layout =
+            DirectoryRecordLayout::from_name_bytes(DirectoryInformationClass::Names, name_bytes)?;
+        let Some(extent) = layout.admit(
+            self.written,
+            self.length.as_usize(),
+            self.previous.is_none(),
+        )?
+        else {
+            return Ok(true);
+        };
+        let file_index = directory_file_index(entry.ordinal());
+        self.append_reserved(layout, extent, entry.next_cursor(), |buffer, start| {
+            pack_scanned_name_record(buffer, start, file_index, layout, name_bytes, text)
+        })
+    }
+
     /// Directory identity for entry-bound alias projection in the same read epoch.
     pub(crate) const fn directory(&self) -> DirectoryNodeId {
         self.directory
@@ -980,11 +1059,12 @@ impl DirectoryQuery {
         metadata: Option<DirectoryMetadata>,
     ) -> DriverResult<bool> {
         let file_index = directory_file_index(record.entry.ordinal());
+        let class = self.class;
         let pack = |buffer: &mut [u8], start| match metadata {
             Some(metadata) => pack_directory_record(
                 buffer,
                 start,
-                self.class,
+                class,
                 file_index,
                 &record.name,
                 metadata,
@@ -992,16 +1072,34 @@ impl DirectoryQuery {
             ),
             None => pack_name_record(buffer, start, file_index, &record.name),
         };
+        self.append_reserved(
+            record.layout,
+            record.extent,
+            record.entry.next_cursor(),
+            pack,
+        )
+    }
+
+    /// Applies the same private staging and cursor rules to an admitted record.
+    /// # Errors
+    /// Returns allocation, arithmetic, or output serialization errors before publication.
+    fn append_reserved(
+        &mut self,
+        layout: DirectoryRecordLayout,
+        extent: DirectoryRecordExtent,
+        next: &DirectoryCursor,
+        pack: impl FnOnce(&mut [u8], usize) -> DriverResult<()>,
+    ) -> DriverResult<bool> {
         pack_staged_directory_record(
             &mut self.packed,
             self.written,
             self.length.as_usize(),
             self.emission,
-            record.extent,
-            record.layout,
+            extent,
+            layout,
             pack,
         )?;
-        if let DirectoryRecordExtent::Prefix(length) = record.extent {
+        if let DirectoryRecordExtent::Prefix(length) = extent {
             self.information = length;
             return Ok(true);
         }
@@ -1018,13 +1116,13 @@ impl DirectoryQuery {
         self.previous = Some(self.written);
         self.information = self
             .written
-            .checked_add(record.layout.unpadded_size)
+            .checked_add(layout.unpadded_size)
             .ok_or(DriverError::InvalidParameter)?;
         self.written = self
             .written
-            .checked_add(record.layout.padded_size)
+            .checked_add(layout.padded_size)
             .ok_or(DriverError::InvalidParameter)?;
-        self.cursor = *record.entry.next_cursor();
+        self.cursor = *next;
         Ok(matches!(self.emission, DirectoryEntryEmission::Single))
     }
 

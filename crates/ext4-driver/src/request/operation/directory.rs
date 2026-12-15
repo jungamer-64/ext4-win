@@ -227,8 +227,18 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                             entry,
                             continuation,
                         } => {
-                            if let DirectoryEntryTarget::Node(node) = entry.entry().target()
-                                && query.needs_metadata()
+                            if !query.needs_metadata() {
+                                match query.append_match_all_name(&entry) {
+                                    Ok(true) => return self.finish(query, None),
+                                    Ok(false) => {
+                                        self.phase = DirectoryPhase::Walking {
+                                            query,
+                                            walk: continuation,
+                                        };
+                                    }
+                                    Err(error) => return self.fail(error),
+                                }
+                            } else if let DirectoryEntryTarget::Node(node) = entry.entry().target()
                             {
                                 let read =
                                     match continuation.entry_read(access.mounted_profile(), node) {

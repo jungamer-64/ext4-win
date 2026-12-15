@@ -159,6 +159,38 @@ fn file_names_information_record_uses_name_only_layout() {
 }
 
 #[test]
+fn names_only_streaming_matches_owned_records_including_surrogate_pairs() {
+    let result = (|| -> DriverResult<()> {
+        for (raw, utf16le) in [
+            ("ab", [0x61_u8, 0, 0x62, 0].as_slice()),
+            (
+                "\u{65e5}\u{672c}\u{1f4c1}",
+                [0xe5, 0x65, 0x2c, 0x67, 0x3d, 0xd8, 0xc1, 0xdc].as_slice(),
+            ),
+        ] {
+            let source = ext4_core::Ext4Name::new(raw.as_bytes())?;
+            let owned = WindowsName::from_ext4(&source)?;
+            let (text, units) = WindowsName::ext4_text(&source)?;
+            assert_eq!(units, owned.utf16().len());
+            let name_bytes = utf16_byte_len(owned.utf16())?;
+            let layout = DirectoryRecordLayout::new(DirectoryInformationClass::Names, &owned)?;
+            let mut expected = [0x5a_u8; 64];
+            let mut actual = expected;
+            pack_name_record(&mut expected, 16, 7, &owned)?;
+            pack_scanned_name_record(&mut actual, 16, 7, layout, name_bytes, text)?;
+            assert_eq!(actual, expected);
+            let offset = field_offset(16, NAMES_INFORMATION_NAME_OFFSET)?;
+            assert_eq!(
+                actual.get(offset..field_offset(offset, name_bytes)?),
+                Some(utf16le)
+            );
+        }
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
 fn identity_directory_records_preserve_exact_windows_layouts() {
     let name = WindowsName::from_utf16(&[u16::from(b'a')]);
     assert!(name.is_ok());

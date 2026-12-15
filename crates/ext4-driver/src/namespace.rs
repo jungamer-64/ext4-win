@@ -109,7 +109,7 @@ impl WindowsName {
     /// Borrows a representable component and counts its Windows code units.
     /// # Errors
     /// Rejects invalid UTF-8, forbidden characters and unit count overflow.
-    fn ext4_text(name: &Ext4Name) -> DriverResult<(&str, usize)> {
+    pub(crate) fn ext4_text(name: &Ext4Name) -> DriverResult<(&str, usize)> {
         let text = str::from_utf8(name.bytes()).map_err(|_| DriverError::InvalidName)?;
         let mut units = 0_usize;
         for ch in text.chars() {
