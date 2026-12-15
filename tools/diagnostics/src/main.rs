@@ -157,7 +157,8 @@ fn execute_stack(arguments: &ParsedArguments) -> io::Result<Value> {
 
 /// Executes the recorded completion-reactor diagnostic.
 /// # Errors
-/// Returns artifact, text, or numeric-input failures.
+/// Propagates artifact, text and budget errors. The completion check also rejects missing
+/// coverage, unsupported control flow or traversal beyond the requested block budget.
 fn execute_completion(arguments: &ParsedArguments) -> io::Result<Value> {
     let snapshot = artifact::Snapshot::read(
         Path::new(arguments.required_input()?),
@@ -184,9 +185,11 @@ fn decorate_snapshot_report(snapshot: artifact::Snapshot, mut report: Value) -> 
     Ok(report)
 }
 
-/// Executes the extent checksum diagnostic.
+/// Reports stored and computed extent checksums. A mismatch produces a report with
+/// `matches` and `success` set to false, not an I/O error.
 /// # Errors
-/// Returns input, file, numeric, or checksum failures.
+/// Rejects missing or malformed numeric inputs, unreadable files, invalid extent metadata
+/// or a non-object report.
 fn execute_extent(arguments: &ParsedArguments) -> io::Result<Value> {
     let superblock = fs::read(arguments.option("--superblock").ok_or_else(usage)?)?;
     let block = fs::read(arguments.option("--block").ok_or_else(usage)?)?;
@@ -206,7 +209,8 @@ fn execute_extent(arguments: &ParsedArguments) -> io::Result<Value> {
 
 /// Executes the bounded thread-section diagnostic.
 /// # Errors
-/// Returns input, encoding, decoding, or matching failures.
+/// Requires a readable log in a supported encoding, nonempty search terms and a positive
+/// section limit. File, decoding and section-boundary errors propagate.
 fn execute_waits(arguments: &ParsedArguments) -> io::Result<Value> {
     let encoding = arguments.option("--encoding").unwrap_or("utf-8");
     if !matches!(encoding, "utf-8" | "utf8" | "utf-16" | "utf-16le" | "ascii") {
@@ -230,9 +234,11 @@ fn execute_waits(arguments: &ParsedArguments) -> io::Result<Value> {
     )
 }
 
-/// Decodes one diagnostic log according to its explicit encoding.
+/// Decodes a log in the encoding selected by `waits`. `utf-16` consumes a byte-order
+/// mark to choose endianness; `utf-16le` decodes the entire file as little-endian.
 /// # Errors
-/// Returns malformed byte order marks, invalid text, or unsupported byte sequences.
+/// Rejects a missing or unrecognized mark for `utf-16`, truncated or invalid UTF-16,
+/// non-ASCII bytes in `ascii` mode and invalid UTF-8 in the remaining text modes.
 fn decode_log(bytes: Vec<u8>, encoding: &str) -> io::Result<String> {
     if encoding.starts_with("utf-16") {
         if bytes.len() % 2 != 0 {
@@ -288,7 +294,7 @@ fn number(value: &str) -> io::Result<u64> {
 
 /// Decodes a positive resource budget.
 /// # Errors
-/// Returns an error for zero or an out-of-range budget.
+/// Rejects malformed decimal or `0x` values, zero, or a count that cannot fit `usize`.
 fn positive(value: &str) -> io::Result<usize> {
     let value = usize::try_from(number(value)?).map_err(io::Error::other)?;
     if value == 0 {
@@ -305,9 +311,11 @@ fn text(bytes: &[u8]) -> io::Result<&str> {
     core::str::from_utf8(bytes).map_err(io::Error::other)
 }
 
-/// Extracts complete matching thread sections and reports truncation separately.
+/// Counts all `THREAD` sections and all matches, returning only the first `limit`
+/// matching sections. A match can span lines within one section.
 /// # Errors
-/// Returns an error for an empty match or zero budget.
+/// Rejects an empty term list, an empty term, a zero limit or an invalid byte boundary.
+/// A log with no matching sections succeeds with a zero match count.
 fn waits(content: &str, terms: &[String], limit: usize) -> io::Result<Value> {
     if limit == 0 || terms.is_empty() || terms.iter().any(String::is_empty) {
         return Err(invalid(
@@ -453,9 +461,11 @@ fn service(name: &str) -> io::Result<Value> {
     }
 }
 
-/// Reads native volume information with synchronous queries that may wait inside the driver.
+/// Reads volume information synchronously. A negative class status stays in the report
+/// and clears its overall `success` flag; a query may wait inside the driver.
 /// # Errors
-/// Returns opening, query, release, or unsupported-host failures.
+/// Requires Windows. Opening or closing the handle, obtaining its raw value or validating
+/// a returned byte count can fail before a report is available.
 fn volume(path: &str) -> io::Result<Value> {
     #[cfg(windows)]
     {

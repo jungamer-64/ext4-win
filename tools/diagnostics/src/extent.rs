@@ -14,7 +14,8 @@ fn crc(mut seed: u32, bytes: &[u8]) -> u32 {
     seed
 }
 
-/// Verifies one external extent block; this does not validate filesystem consistency.
+/// Compares the stored and computed CRC32C of one external extent block. A mismatch is
+/// reported in `matches`, not returned as an error. This is not a filesystem consistency check.
 /// # Errors
 /// Returns malformed superblock, inode, geometry, header, or checksum-tail errors.
 pub(crate) fn check(
