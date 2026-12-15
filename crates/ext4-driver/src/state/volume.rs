@@ -416,7 +416,8 @@ impl MountedVolumeState {
 
     /// Reports whether the filesystem remains logically mounted.
     /// # Errors
-    /// Returns removal or terminal dismount.
+    /// Preserves the storage revocation cause. An ended or failed ext4 session returns
+    /// `VolumeDismounted`, even if its direct-volume access is still live.
     pub(super) fn ensure_mounted(self) -> DriverResult<()> {
         match self {
             Self::StorageRevoked(revocation) => Err(revocation.error()),
@@ -431,7 +432,8 @@ impl MountedVolumeState {
 
     /// Applies namespace admission independently of media-write permission.
     /// # Errors
-    /// Returns exclusion, removal or terminal dismount.
+    /// Only `Mounted` admits a create. Lock and close transitions and a held lock deny access;
+    /// revocation preserves its cause, and an ended session reports `VolumeDismounted`.
     pub(super) fn authorize_create(self) -> DriverResult<()> {
         match self {
             Self::Mounted => Ok(()),
@@ -446,7 +448,8 @@ impl MountedVolumeState {
 
     /// Applies ordinary handle admission without granting direct media access.
     /// # Errors
-    /// Returns exclusion, removal or terminal dismount.
+    /// A completed live-session lock admits only its owner. Lock and close transitions deny
+    /// access; revocation preserves its cause, and an ended session reports `VolumeDismounted`.
     pub(super) fn authorize_handle(self, owner: KernelFileObject) -> DriverResult<()> {
         match self {
             Self::Mounted => Ok(()),
@@ -486,7 +489,9 @@ impl MountedVolumeState {
 
     /// Media writes require an ended session, independently of the handle's data rights.
     /// # Errors
-    /// Returns removal, lost direct ownership, or terminal retirement.
+    /// A live locked session admits only its owner's reads. An ended session checks the retained
+    /// direct owner. Revocation preserves its cause, retirement reports `VolumeDismounted`,
+    /// and other missing authority reports `AccessDenied`.
     pub(super) fn authorize_raw(
         self,
         owner: KernelFileObject,
@@ -513,7 +518,10 @@ impl MountedVolumeState {
 
     /// Extent selection changes no data authority.
     /// # Errors
-    /// Returns exclusion, removal or terminal dismount.
+    /// Outside `Mounted`, only the retained lock or dismount owner can change the extent.
+    /// An unrelated raw lock reports `VolumeDismounted`; a live lock held by another file,
+    /// a transition or a failed dismount-owner check reports `AccessDenied`. Revocation
+    /// preserves its cause. Other terminal states report `VolumeDismounted`.
     pub(super) fn authorize_raw_extent_change(self, owner: KernelFileObject) -> DriverResult<()> {
         match self {
             Self::Mounted => Ok(()),
@@ -756,8 +764,8 @@ impl MountedVolumeAccess<'_> {
 
     /// Revalidates direct opens and lifecycle after previously admitted work has finished.
     /// # Errors
-    /// Returns device removed or terminal durability failure, or device busy if prior work
-    /// published an open while query removal was draining.
+    /// Propagates storage revocation, ownership or durability failure. A state other than
+    /// `Mounted` or any direct volume open at the end of the drain reports `DeviceBusy`.
     pub(crate) fn authorize_query_removal(&self) -> DriverResult<()> {
         self.authorize_durability()?;
         self.volume_control.authorize_query_removal()
@@ -765,7 +773,8 @@ impl MountedVolumeAccess<'_> {
 
     /// Retains every cache stream after pre-query mutations have drained.
     /// # Errors
-    /// Returns device busy for namespace handles, or the exact allocation/lease failure.
+    /// Rechecks removal admission first. A namespace handle that would deny a volume lock
+    /// reports `DeviceBusy` here. Allocation and stream lease failures propagate unchanged.
     pub(crate) fn prepare_query_removal_cache_drain(
         &self,
     ) -> DriverResult<PreparedStreamCacheDrain> {
@@ -793,10 +802,10 @@ impl MountedVolumeAccess<'_> {
         }
     }
 
-    /// Rejects native storage that has received a terminal PnP notification.
+    /// Checks for device removal or replacement of the mounted medium.
     /// # Errors
     ///
-    /// Returns device removed regardless of cached data or the current immutable epoch.
+    /// Returns `DeviceRemoved` or `MediaReplaced` even if the requested data is cached.
     pub(crate) fn authorize_storage(&self) -> DriverResult<()> {
         self.storage_access().authorize()
     }
@@ -804,7 +813,8 @@ impl MountedVolumeAccess<'_> {
     /// Revalidates the issuing authority while holding the lower submission exclusion.
     /// A completed dismount retains raw lock authority independently of the ended ext4 session.
     /// # Errors
-    /// Returns removal, expired filesystem ownership, a lost raw lock or insufficient access.
+    /// Propagates authority failures on either side of acquisition, including lost ownership,
+    /// raw lock or access. Acquisition can fail natively or observe a storage revocation.
     pub(crate) fn authorize_storage_submission(
         &mut self,
         authority: StorageSubmissionSource,
@@ -1835,7 +1845,7 @@ impl MountedVolumeAccess<'_> {
 
     /// Snapshots every namespace link through which a handle is still active.
     /// # Errors
-    /// Returns allocation failure.
+    /// Propagates link-count overflow or failure to append an entry to the ledger snapshot.
     pub(crate) fn open_namespace_links(&self) -> DriverResult<DriverVec<OpenNamespaceLink>> {
         self.volume.file_control_blocks.open_namespace_links()
     }
@@ -2514,7 +2524,8 @@ impl PendingChildCreation {
     /// Opens the staged node's FCB and records its share claim atomically.
     /// # Errors
     ///
-    /// Returns an error when FCB allocation/reference growth or Windows share validation fails.
+    /// A node mismatch or a preexisting ledger entry violates staged-node identity. Building
+    /// and inserting the FCB or recording its first share claim can also fail.
     #[expect(
         unsafe_code,
         reason = "opening reaches the mounted VCB and its FCB ledger through raw pointers that admitted operations keep live"

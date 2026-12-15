@@ -213,9 +213,11 @@ impl MediaOwnership {
         };
         Ok(())
     }
-    /// Transfers the filesystem completion into release ownership only after its last write.
+    /// After the last filesystem write, records an unprotected close as released immediately.
+    /// An active MMP lease keeps the close proof in the closing phase until release.
     /// # Errors
-    /// Returns the close proof unchanged for duplicate or phase-inconsistent close requests.
+    /// Returns the proof with the revocation error if ownership was lost, or with `FileClosed`
+    /// for any other phase that cannot start a close.
     pub(super) fn request_close(
         &mut self,
         durability: CleanCloseDurability,
