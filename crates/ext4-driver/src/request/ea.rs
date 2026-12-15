@@ -72,10 +72,12 @@ fn wire_range(offset: usize, length: usize) -> DriverResult<WireRange> {
     WireRange::new(wire_offset(offset), WireByteLen::new(length))
 }
 
-/// Executes IRP_MJ_QUERY_EA.
+/// Combines the captured EA query with the opened object's cursor, then selects and
+/// publishes the fitting records.
 /// # Errors
 ///
-/// Returns an error when query-EA stack decoding, EA selection, or output packing fails.
+/// Rejects an invalid opened object or missing query capture. Selection, reading the
+/// stored list, packing the reply and copying the result can also fail.
 pub(crate) fn query(
     mut request_irp: PendingIrpLease<'_>,
     read: &mut impl CommittedReadPass,
@@ -104,10 +106,11 @@ pub(crate) fn query(
     query_ea(request, read)
 }
 
-/// Executes IRP_MJ_SET_EA.
+/// Decodes the active set-EA request and stages its changes to the Windows EA xattr.
 /// # Errors
 ///
-/// Returns an error when set-EA stack decoding or ext4 EA mutation fails.
+/// Propagates stack, opened-object and input-list errors. Reparse policy can reject
+/// the edit; decoding and replacing the stored set can also fail.
 pub(crate) fn set(
     mut request_irp: PendingIrpLease<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
@@ -766,7 +769,8 @@ fn store_eas(
 /// SET owns its decoded names, values and record capacity, even on final deletion.
 /// Release them before staging the independent xattr value or removing the key.
 /// # Errors
-/// Returns encoding, allocation or xattr value validation failures.
+/// Returns any encoding, allocation or value validation error after dropping the
+/// owned successor, just as on success.
 fn encode_ea_successor(successor: DriverVec<WindowsEaRecord>) -> DriverResult<Option<XattrValue>> {
     let value = ea_storage_value(successor.as_slice());
     drop(successor);
@@ -786,7 +790,8 @@ fn ea_storage_value(entries: &[WindowsEaRecord]) -> DriverResult<Option<XattrVal
 
 /// Selects the mutation target before encoding, then stages only the owned result.
 /// # Errors
-/// Returns encoding, allocation or ext4 mutation failures before transaction publication.
+/// Key construction and node selection can fail before `prepare` runs. Propagates its
+/// errors, then those of setting the returned value or removing the key for `None`.
 fn store_eas_with(
     transaction: &mut DriverMutationPass<'_, '_, '_>,
     node: ext4_core::NodeId,
@@ -881,10 +886,12 @@ fn parse_set_ea_entries(
     FullEaList::new(snapshot.as_slice())?.decode()
 }
 
-/// Parses FILE_GET_EA_INFORMATION selection from the query stack.
+/// Selects an enumeration cursor or parses the captured name list. An explicit index
+/// is one-based; a named query does not use the enumeration position.
 /// # Errors
 ///
-/// Returns an error when the caller's EA-name selection buffer is malformed.
+/// Rejects index zero with `NonexistentEaEntry` and an unrepresentable index with
+/// `InvalidParameter`. Named selection can fail list validation or allocation.
 fn requested_eas(
     selection: &PreparedEaSelection,
     position: EaCursorPosition,
