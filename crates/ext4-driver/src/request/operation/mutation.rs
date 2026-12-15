@@ -282,7 +282,8 @@ enum TopLevelCompletion {
 struct CommitContext {
     /// Unique top-level completion authority.
     owned: OwnedIrp,
-    /// Infallible driver-visible publication.
+    /// Effect and notifications prepared before commit I/O. They are applied only after the
+    /// core epoch is visible; stream projection reports its own outcome.
     publication: PreparedDriverPublication,
     /// Pre-reserved durable epoch slot.
     durable_slot: EpochPublicationSlot,

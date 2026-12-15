@@ -167,9 +167,9 @@ pub(crate) struct StreamSizeChangePlan {
     owner: NonNull<FileControlBlockLedger>,
     /// Native gates not yet submitted to the cache-work executor.
     remaining: DriverVec<StreamSizeChangeLease>,
-    /// Successfully acquired gates retained until durable size publication.
+    /// Completed native gates and entries already protected by the synchronous requester.
     prepared: DriverVec<PreparedStreamSizeChange>,
-    /// Immutable number of stream gates selected before the first native call.
+    /// Total entries expected, including any that need no worker call.
     total: usize,
 }
 
@@ -208,10 +208,10 @@ impl StreamSizeChangePlan {
         Ok(())
     }
 
-    /// Converts an exhausted plan to commit-lifetime gate ownership.
+    /// Collects the exclusions when the plan is complete. An empty plan yields `None`.
     /// # Errors
     ///
-    /// Returns an invariant error unless every selected native gate was acquired exactly once.
+    /// Rejects pending work or a prepared count different from the original total.
     pub(crate) fn into_prepared(self) -> DriverResult<Option<PreparedStreamSizeChanges>> {
         if !self.remaining.is_empty() || self.prepared.len() != self.total {
             return Err(DriverError::InternalInvariantViolation);
@@ -226,10 +226,12 @@ impl StreamSizeChangePlan {
     }
 }
 
-/// All native regular-file size gates retained through one durable metadata publication.
+/// A set of size exclusions for stream publication. A restart or a mismatch with the
+/// current metadata projection can discard the set before publication.
 #[derive(Debug)]
 pub(crate) struct PreparedStreamSizeChanges {
-    /// Drop releases every gate only after the publication owner consumes this value.
+    /// Dropping a sealed entry releases its native permit. A requester entry records existing
+    /// exclusion and does not release the requester's resource.
     prepared: DriverVec<PreparedStreamSizeChange>,
 }
 
@@ -287,23 +289,23 @@ enum SizeChangeExclusion {
     Requester,
 }
 
-/// Successful native size-change gate retained through durable size publication.
+/// One stream lease and the source of exclusion for its selected size change.
 #[derive(Debug)]
 pub(crate) struct PreparedStreamSizeChange {
-    /// Ends before the stream retention lease.
+    /// A sealed permit drops before the stream lease. A requester entry has no such permit.
     exclusion: SizeChangeExclusion,
-    /// Stream lease released only after the native gate is ended.
+    /// Keeps the stream live for both kinds of exclusion.
     stream: StreamCacheLease,
     /// Regular-file identity protected by this gate.
     node: NodeId,
-    /// Exact final cache-map dimensions against which native truncation and purge were performed.
+    /// Cache dimensions that a later resolution must still match.
     target_sizes: StreamSizes,
-    /// Exact native work completed under this permit.
+    /// Selected size or reset operation, also checked when reusing this entry.
     kind: StreamSizeChangeKind,
 }
 
 impl PreparedStreamSizeChange {
-    /// Returns the ledger identity carried by this retained native gate.
+    /// Identifies the ledger that granted the stream lease.
     fn owner(&self) -> NonNull<FileControlBlockLedger> {
         self.stream.retained.owner
     }
@@ -590,9 +592,11 @@ impl FileControlBlockLedger {
         })
     }
 
-    /// Binds the current metadata to exact gates or returns the first missing native operation.
+    /// Reuses exclusions only if the current projection still matches. Otherwise drops the stale
+    /// set before rebuilding it; a remaining native operation suspends publication preparation.
     /// # Errors
-    /// Returns an ownership, size observation, or native-preparation allocation failure.
+    /// A foreign ledger, failed size observation, requester lookup, lease reservation or
+    /// allocation can prevent preparation.
     pub(in crate::state) fn prepare_stream_publication(
         &self,
         updates: StreamMetadataUpdates,
