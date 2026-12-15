@@ -38,9 +38,10 @@ pub(crate) struct PolicyDirectory {
     entries: DriverVec<Entry>,
 }
 impl PolicyDirectory {
-    /// Captures exactly one known policy for a new session before recovery starts.
+    /// Captures one policy for the new session before recovery starts. An unconfigured
+    /// UUID selects defaults without registering a new slot.
     /// # Errors
-    /// Rejects uncertain persistent state until administrator query reconciliation.
+    /// An unknown save outcome returns `DeviceBusy` until reconciled.
     pub(crate) fn select(&self, uuid: FilesystemUuid) -> DriverResult<PolicySnapshot> {
         let Some(entry) = self.entries.iter().find(|entry| entry.uuid == uuid) else {
             return Ok(PolicySnapshot::defaults(uuid));
@@ -144,7 +145,8 @@ impl PolicyCatalog {
     /// # Safety
     /// The loader retains the counted service path through initialization.
     /// # Errors
-    /// Preserves registry failures; malformed or mismatched records reject initialization.
+    /// Rejects malformed records, duplicate or mismatched UUIDs and zero saved generations.
+    /// Registry access, counter overflow and allocation can also prevent initialization.
     #[expect(
         unsafe_code,
         reason = "the loader-owned path is borrowed only during synchronous root construction"
@@ -175,9 +177,12 @@ impl PolicyCatalog {
         catalog.registry = Some(Shared::try_new(registry)?);
         Ok(catalog)
     }
-    /// Completes all allocation, output admission and CAS checks before a persistence effect.
+    /// Validates reply capacity before reserving the UUID. A query on a busy slot returns
+    /// the current observation; an idle query reconciles an unknown outcome.
     /// # Errors
-    /// Returns short-buffer, resource, busy or malformed-command failures before effects.
+    /// A concurrent replacement returns `DeviceBusy`. A stale generation or an unknown
+    /// outcome instead yields a conflict reply. Short buffers, allocation failures and
+    /// missing or exhausted registry references prevent worker submission.
     pub(crate) fn prepare(
         &mut self,
         command: PolicyCommand,

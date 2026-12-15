@@ -190,7 +190,8 @@ impl IdentityDirectory {
     }
     /// Acquires a UUID-specific mount/control capability, creating an unconfigured slot if absent.
     /// # Errors
-    /// Returns allocation or reference-budget failure before publication.
+    /// Allocating a default slot or acquiring a reference can fail. An inserted slot must
+    /// be discoverable before its binding can be returned.
     pub(crate) fn binding(&mut self, uuid: FilesystemUuid) -> DriverResult<IdentityBinding> {
         if let Some(entry) = self.entries.iter().find(|entry| entry.uuid == uuid) {
             return entry.slot.try_acquire().map_err(Into::into);
@@ -232,7 +233,8 @@ impl IdentityCatalog {
     /// # Safety
     /// The counted loader service path is valid through this synchronous initialization.
     /// # Errors
-    /// Returns registry, malformed persisted value, allocation or duplicate UUID failure.
+    /// Rejects mismatched UUIDs, zero saved generations and duplicates. Registry access,
+    /// record decoding, enumeration counters and retaining the tables can also fail.
     #[expect(
         unsafe_code,
         reason = "the service path is consumed only by the synchronous registry constructor"
@@ -264,9 +266,12 @@ impl IdentityCatalog {
         catalog.registry = Some(Shared::try_new(registry)?);
         Ok(catalog)
     }
-    /// Prepares every allocation and reply before a persistence worker can accept an effect.
+    /// Prepares a reply, a replacement or reconciliation. A query on a busy UUID returns
+    /// the current observation without starting another worker.
     /// # Errors
-    /// Returns resource failure or a short output buffer before any write; conflicts are encoded replies.
+    /// A busy replacement fails with `DeviceBusy`; a stale generation or an unknown prior
+    /// outcome yields a conflict reply instead. Buffer sizing, encoding, allocation or
+    /// acquiring a registry reference can fail before any write.
     pub(crate) fn prepare(
         &mut self,
         command: IdentityCommand,
