@@ -262,14 +262,15 @@ impl MetadataMutation<'_, '_> {
             )?;
             // Candidate exploration owns no bitmap update or allocation authority. Only the
             // subsequently claimed chunk contributes group writes to mutation admission.
+            let owned_bitmap;
             let bitmap = if let Some(staged) = self
                 .block_bitmap_updates
                 .iter()
                 .find(|image| image.block == descriptor.block_bitmap())
             {
-                memory::copied_slice(&staged.bytes)?
+                staged.bytes.as_slice()
             } else {
-                match descriptor.block_bitmap_initialization() {
+                owned_bitmap = match descriptor.block_bitmap_initialization() {
                     AllocationBitmapInitialization::Initialized => descriptor.read_bitmap(
                         &mut self.volume.device,
                         &self.volume.superblock,
@@ -288,7 +289,8 @@ impl MetadataMutation<'_, '_> {
                             layouts.as_deref().ok_or(Error::InvalidSuperblock)?,
                         )?
                     }
-                }
+                };
+                owned_bitmap.as_slice()
             };
             for bit in 0..self.volume.superblock.clusters_in_group(group)? {
                 let cluster = ClusterAddress::new(
@@ -302,7 +304,7 @@ impl MetadataMutation<'_, '_> {
                 if self.cluster_available(
                     cluster,
                     ClusterBitmapPosition::new(group, bit),
-                    &bitmap,
+                    bitmap,
                 )? {
                     if run == 0 {
                         first = cluster;
@@ -1143,7 +1145,7 @@ mod tests {
     /// # Errors
     /// Returns fixture geometry, storage replay or allocation failures.
     /// # Panics
-    /// Fails if the allocator retains the full bitmap or loses its dependency.
+    /// Checks skipped bitmap dependencies, staged claim visibility and exact lower reads.
     #[test]
     fn allocation_past_full_initialized_group_keeps_only_a_dependency() -> Result<()> {
         const NEXT_BITMAP_OFFSET: u64 = 8195 * 1024;
@@ -1152,6 +1154,7 @@ mod tests {
             StorageTarget::Filesystem,
             DeviceLength::from_bytes(16385 * 1024),
         );
+        let mut lower_reads = Vec::new();
         for _ in 0..4 {
             let result = {
                 let view = EpochReadView::committed(OperationDevice::new(&mut transcript), &epoch);
@@ -1161,9 +1164,23 @@ mod tests {
                         super::super::super::trim::AllocationExclusions::unreserved(),
                     ),
                 );
-                mutation.allocate_cluster().and_then(|first| {
-                    assert_eq!(first.get(), 8230);
+                (|| -> Result<()> {
+                    let width = crate::ClusterCount::new(3)?;
+                    let first = mutation.find_free_cluster_run(width)?;
+                    assert_eq!(epoch.superblock.first_block_of_cluster(first)?.get(), 8230);
+                    assert!(mutation.block_bitmap_updates.is_empty());
+                    assert_eq!(mutation.allocate_cluster()?.get(), 8230);
                     assert_eq!(mutation.allocate_cluster()?.get(), 8231);
+                    let prior_bitmap = mutation.block_bitmap_updates.clone();
+                    let next = mutation.find_free_cluster_run(width)?;
+                    assert_eq!(epoch.superblock.first_block_of_cluster(next)?.get(), 8232);
+                    assert_eq!(mutation.block_bitmap_updates, prior_bitmap);
+                    assert_eq!(mutation.free_clusters_delta.as_i64(), -2);
+                    assert_eq!(mutation.cluster_deltas.len(), 2);
+                    assert_eq!(mutation.file_writes.len(), 2);
+                    assert_eq!(mutation.allocate_cluster_at(next)?.get(), 8232);
+                    let next = mutation.find_free_cluster_run(width)?;
+                    assert_eq!(epoch.superblock.first_block_of_cluster(next)?.get(), 8233);
                     assert_eq!(mutation.block_bitmap_updates.len(), 1);
                     let image = mutation
                         .block_bitmap_updates
@@ -1175,10 +1192,16 @@ mod tests {
                         [BlockAddress::new(3)]
                     );
                     Ok(())
-                })
+                })()
             };
             match result {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    assert_eq!(
+                        lower_reads,
+                        [(2048, 1024), (3072, 1024), (NEXT_BITMAP_OFFSET, 1024)]
+                    );
+                    return Ok(());
+                }
                 Err(Error::OperationSuspended) => {}
                 Err(error) => return Err(error),
             }
@@ -1186,6 +1209,7 @@ mod tests {
             let StorageRequest::Read { offset, buffer, .. } = &mut request else {
                 return Err(Error::DeviceIo);
             };
+            lower_reads.push((offset.get(), buffer.len()));
             match offset.get() {
                 2048 => {
                     for (offset, value) in
