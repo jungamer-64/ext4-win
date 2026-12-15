@@ -282,11 +282,12 @@ impl VerifiedProductionBundle {
 }
 
 impl SealedProductionArtifacts {
-    /// Rejects analyzer input mutation after the exact snapshot was sealed.
+    /// Rechecks the sealed analyzer inputs, signed package, installation metadata and licenses.
     ///
     /// # Errors
     ///
-    /// Returns an error when any file read by the analyzer differs from its sealed hash.
+    /// Returns the first read, hashing or digest mismatch error across the IR, link map, driver,
+    /// catalog, INF and every sealed license document.
     fn verify_unchanged(&self) -> TaskResult<()> {
         verify_sha256(&self.artifacts.ir, &self.ir_hash, "sealed LLVM IR")?;
         verify_sha256(&self.artifacts.link_map, &self.map_hash, "sealed link map")?;
@@ -613,15 +614,15 @@ fn verify_final_signed_artifact(path: &Path, description: &str) -> TaskResult<St
     Ok(before)
 }
 
-/// Requires the signed package catalog to list one member's exact bytes.
+/// Verifies catalog membership for the selected bytes and returns the member's SHA-256.
 ///
 /// Embedded and catalog signatures are verified independently; only this lookup binds the driver
 /// and installation metadata to the catalog that PnP installation will trust for the package.
 ///
 /// # Errors
 ///
-/// Returns an error when `signtool` finds no matching catalog entry under Authenticode policy, or
-/// when the member or catalog bytes change around the lookup. Returns the member's SHA-256.
+/// Propagates tool discovery, verification and hashing failures. The member must still match its
+/// pre-lookup digest and the catalog must match the supplied digest.
 fn verify_catalog_member(
     catalog: &Path,
     catalog_hash: &str,
@@ -1286,11 +1287,12 @@ fn run_production_reachability(
     Ok(())
 }
 
-/// Captures one stable digest of all source inputs selected by Git.
+/// Hashes selected tracked and nonignored untracked paths in sorted order using their worktree
+/// bytes. A listed path without a regular file contributes an absent-content record.
 ///
 /// # Errors
 ///
-/// Returns an error when Git fails, emits a non-UTF-8 path, or a selected file cannot be read.
+/// Propagates Git and path decoding errors or a failed read of a selected regular file.
 fn source_snapshot(repository_root: &Path) -> TaskResult<SourceSnapshot> {
     let mut command = Command::new("git");
     command.arg("-C").arg(repository_root).args([
