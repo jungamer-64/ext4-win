@@ -18,9 +18,10 @@ struct PreviousXattrStorage {
     inline: Vec<xattr_storage::AttributeValueReference>,
 }
 
-/// Reads a shared attribute block through the selected metadata postimages or the epoch.
+/// Returns an owned copy of a staged attribute block or reads it from the epoch.
 /// # Errors
-/// Returns an invalid address, allocation failure or suspended storage read.
+/// Copying a staged image can fail allocation. An epoch read can also fail block
+/// address conversion or suspend for I/O.
 pub(super) fn xattr_image(
     volume: &mut EpochReadView<'_, '_>,
     staged: &[BlockImage],
@@ -81,7 +82,9 @@ impl MutationResolvePass<'_, '_, '_> {
     /// A positive result admits representation only; allocation and I/O can still fail when
     /// the caller subsequently stores the attribute in this mutation.
     /// # Errors
-    /// Returns malformed existing attributes, inode policy or allocation failures.
+    /// Returns `false` if xattr mutation is disabled or the layout has no space. Loading
+    /// the inode and attributes, inserting the prospective value and building the storage
+    /// plan can otherwise fail. A fit is not a metadata mutation grant.
     pub fn xattr_fits(&mut self, node: NodeId, name: XattrName, value: XattrValue) -> Result<bool> {
         self.edit(|pass| {
             if matches!(
@@ -112,8 +115,9 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Access ACL values synchronize inode rwx; a header-only ACL removes either reserved ACL slot.
     ///
     /// # Errors
-    /// Returns an error when the inode is not mutable or the xattr set cannot
-    /// fit in the admitted attribute-entry and value-inode storage.
+    /// Rejects disabled xattr mutation, denied metadata changes and incompatible ACLs.
+    /// Reading, validating and storing the set can fail, as can updating permissions,
+    /// allocation accounting and inode change time.
     pub fn set_xattr(
         &mut self,
         node: TransactionNode,
@@ -132,10 +136,12 @@ impl MutationResolvePass<'_, '_, '_> {
         })
     }
 
-    /// Removes one ext4 extended attribute.
+    /// Removes one ext4 extended attribute and returns its previous value if present.
+    /// An absent name still goes through metadata validation and change-time staging.
     ///
     /// # Errors
-    /// Returns an error when the inode or current xattr storage is malformed.
+    /// Propagates mutation policy and ACL errors, failures reading or storing attributes,
+    /// allocation accounting errors and inode staging failures, even for an absent name.
     pub fn remove_xattr(
         &mut self,
         node: TransactionNode,
@@ -269,8 +275,8 @@ impl MetadataMutation<'_, '_> {
     /// Reads an external xattr block, preferring this transaction's staged image.
     /// # Errors
     ///
-    /// Returns an error when `block` cannot be read from the mounted device or block-size arithmetic
-    /// cannot be represented.
+    /// Copying the staged bytes can fail allocation. Otherwise a committed read can fail
+    /// allocation, address conversion or device I/O.
     pub(super) fn xattr_block_bytes(&mut self, block: BlockAddress) -> Result<Vec<u8>> {
         xattr_image(&mut self.volume, &self.xattr_updates, block)
     }
@@ -493,11 +499,12 @@ impl MetadataMutation<'_, '_> {
             self.volume.superblock.checksum_seed().as_u32(),
         )
     }
-    /// Reads all xattrs referenced by a staged live inode.
+    /// For enabled xattr mutation, resolves inline and external attributes, including
+    /// value-inode references. With mutation disabled this view supplies an empty set.
     /// # Errors
     ///
-    /// Returns an error when inline xattrs, the external block pointer, the external xattr block, or
-    /// merged xattr namespaces are malformed.
+    /// Rejects malformed attribute regions, pointers and conflicting entries. Block and
+    /// value-inode reads, checksum validation and allocating the merged set can also fail.
     pub(super) fn xattr_set_for_raw_inode(
         &mut self,
         raw_inode: &LiveInodeRecord,
@@ -765,11 +772,13 @@ impl MetadataMutation<'_, '_> {
         }
     }
 
-    /// Releases one inode reference to an external xattr block.
+    /// Releases a cluster reference for this inode. A shared block gets a staged count
+    /// update; only the last owner releases its referenced value inodes.
     /// # Errors
     ///
-    /// Returns an error when the block image or refcount is malformed, or the backing cluster
-    /// reference cannot be released.
+    /// Propagates block reads, decoding and reference-count failures. Retaining and
+    /// releasing value references, updating the shared block or releasing its cluster can
+    /// also fail.
     pub(super) fn release_xattr_block_ref(&mut self, block: BlockAddress) -> Result<()> {
         let bytes = self.xattr_block_bytes(block)?;
         let parsed =
