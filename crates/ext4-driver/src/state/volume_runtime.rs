@@ -444,7 +444,7 @@ impl VolumeRuntime {
     /// Acquires one current immutable epoch for a read or resolve operation.
     /// # Errors
     ///
-    /// Returns an error when reads are no longer authorized.
+    /// Propagates media read refusal or exhaustion of the current epoch's shared-reference count.
     pub(crate) fn acquire_epoch(&mut self) -> DriverResult<EpochLease> {
         self.authorize_media_read()?;
         self.epochs.acquire_current()
@@ -593,7 +593,8 @@ impl VolumeRuntime {
 
     /// Resolves a mount-local insertion against the current key authority.
     /// # Errors
-    /// Returns mutation admission, duplicate-key, or snapshot allocation failures.
+    /// Propagates ownership and mutation admission errors, a stale epoch, a duplicate identifier
+    /// or failure to allocate the proposed snapshot.
     pub(crate) fn resolve_key_addition(
         &self,
         ticket: u64,
@@ -611,7 +612,8 @@ impl VolumeRuntime {
 
     /// Resolves mount-local removal without touching filesystem storage.
     /// # Errors
-    /// Returns mutation admission or snapshot allocation failures.
+    /// Propagates ownership and mutation admission errors, a stale key epoch or failure to allocate
+    /// the proposed snapshot. The identifier may already be absent.
     pub(crate) fn resolve_key_removal(
         &self,
         ticket: u64,
@@ -629,7 +631,8 @@ impl VolumeRuntime {
 
     /// Prepares the key epoch while both scheduler grants remain exclusively held.
     /// # Errors
-    /// Returns stale grants, changed key versions, or allocation failures before publication.
+    /// Rejects a mismatched commit grant, stale keys or epoch, or a pending checkpoint. Preparing
+    /// the successor can also fail before publication.
     pub(crate) fn prepare_key_change(
         &mut self,
         change: ext4_core::ReservedKeyChange,
@@ -682,7 +685,8 @@ impl VolumeRuntime {
     /// Attempts a commit grant while retaining volume failure separately from contention.
     /// # Errors
     ///
-    /// Returns the volume's mutation failure without acquiring or replacing a grant.
+    /// Propagates ownership, mutation and coordinator admission failures, including exhausted claim
+    /// identities. An occupied lane returns `Ok(None)` without replacing the existing grant.
     #[cfg(not(test))]
     pub(crate) fn acquire_commit(
         &mut self,
