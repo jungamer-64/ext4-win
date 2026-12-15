@@ -646,12 +646,12 @@ fn invalid_contract(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-/// Writes the exact bytes later embedded at the linker-visible identity symbol.
+/// Writes the identity record and returns its output path. `lib.rs` embeds the file
+/// contents, not the path, at the linker-visible symbol.
 ///
 /// # Errors
 ///
-/// Returns an environment or I/O error when Cargo's output directory cannot be resolved or
-/// written. Returns the record path embedded by `lib.rs`.
+/// Returns an I/O error when Cargo omits `OUT_DIR` or the record cannot be written.
 fn write_artifact_identity_record(identity: BuildIdentity) -> Result<PathBuf, io::Error> {
     let out_directory =
         PathBuf::from(std::env::var_os("OUT_DIR").ok_or_else(|| {
