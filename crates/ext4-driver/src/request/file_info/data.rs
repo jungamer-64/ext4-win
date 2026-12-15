@@ -365,18 +365,18 @@ impl DirectReadScratch {
         self.bytes = DriverVec::new();
     }
 
-    /// Prepares the same zeroed bounded window for a fresh, replayable read pass.
+    /// Prepares initialized bounded storage for a fresh, replayable read pass.
+    ///
+    /// Each successful core read writes the entire prefix it reports, and only that prefix is
+    /// copied to the request. A restarted pass can therefore reuse the window without clearing it.
     /// # Errors
     /// Returns allocation failure on first use or an invariant error if the captured size changes.
     fn prepare_pass(&mut self, windows: &DataTransferWindows) -> DriverResult<&mut [u8]> {
         let capacity = windows.snapshot_capacity();
         if self.bytes.is_empty() {
             self.bytes = DriverVec::try_repeated_copy(0_u8, capacity)?;
-        } else {
-            if self.bytes.len() != capacity {
-                return Err(DriverError::InternalInvariantViolation);
-            }
-            self.bytes.as_mut_slice().fill(0);
+        } else if self.bytes.len() != capacity {
+            return Err(DriverError::InternalInvariantViolation);
         }
         Ok(self.bytes.as_mut_slice())
     }

@@ -53,7 +53,7 @@ fn data_transfer_windows_partition_the_exact_request() {
 }
 
 #[test]
-fn direct_read_scratch_keeps_one_bounded_zeroed_replay_window() {
+fn direct_read_scratch_keeps_one_bounded_window_across_replay() {
     let Some(total) = core::num::NonZeroUsize::new(
         super::MAX_DATA_TRANSFER_WINDOW_BYTES
             .saturating_mul(2)
@@ -83,17 +83,21 @@ fn direct_read_scratch_keeps_one_bounded_zeroed_replay_window() {
     };
     assert_eq!(replay.as_ptr(), address);
     assert_eq!(replay.len(), super::MAX_DATA_TRANSFER_WINDOW_BYTES);
-    assert!(replay.iter().all(|byte| *byte == 0));
+    assert!(replay.iter().all(|byte| *byte == 0xa5));
 
-    scratch.release();
-    assert!(scratch.bytes.is_empty());
     let Some(short) = core::num::NonZeroUsize::new(17) else {
         return;
     };
+    let short_pass = super::DataTransferWindows::new(short);
+    assert!(matches!(
+        scratch.prepare_pass(&short_pass),
+        Err(super::DriverError::InternalInvariantViolation),
+    ));
+
+    scratch.release();
+    assert!(scratch.bytes.is_empty());
     assert_eq!(
-        scratch
-            .prepare_pass(&super::DataTransferWindows::new(short))
-            .as_deref(),
+        scratch.prepare_pass(&short_pass).as_deref(),
         Ok([0_u8; 17].as_slice()),
     );
 }
