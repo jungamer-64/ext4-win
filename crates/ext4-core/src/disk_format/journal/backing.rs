@@ -6,11 +6,12 @@ use super::*;
 mod tests;
 
 impl Journal<LoadedJournal> {
-    /// Loads an internal journal stored in the filesystem journal inode.
-    /// # Errors
+    /// Loads the journal from the inode's initialized extents. Checks the physical mapping
+    /// against the filesystem and its MMP block before reading the journal superblock.
     ///
-    /// Returns an error when the inode is not a supported extent-backed journal, the journal
-    /// superblock cannot be read or parsed, or the ring layout is inconsistent with the inode size.
+    /// # Errors
+    /// Rejects unsupported mappings or journal profiles, MMP overlap, and inconsistent ring,
+    /// backing or cursor data. Propagates extent loading, allocation and device errors.
     pub(crate) fn from_inode(
         inode: &Inode,
         home_space: FilesystemHomeSpace,
@@ -75,11 +76,12 @@ impl Journal<LoadedJournal> {
         })
     }
 
-    /// Probes and loads a dedicated external journal device.
-    /// # Errors
+    /// Probes the external ext header before loading JBD2. An unrelated header UUID returns
+    /// `ExternalJournalLoad::Mismatch`, so discovery can continue with another device.
     ///
-    /// Returns an error when a matching UUID names an invalid journal device, its JBD2 profile is
-    /// unsupported, its sole user differs from `filesystem_uuid`, or device geometry is invalid.
+    /// # Errors
+    /// Propagates read or allocation failures. Once the header matches, rejects incompatible
+    /// geometry, a different JBD2 UUID, a missing or foreign sole user, or invalid journal state.
     pub(crate) fn from_external_device(
         reader: &mut OperationDevice<'_>,
         expected_uuid: JournalUuid,
@@ -151,10 +153,11 @@ pub(super) struct JournalRing {
 }
 
 impl JournalRing {
-    /// Returns usable block count after the reserved superblock region.
-    /// # Errors
+    /// Computes the width of the half-open ring `first..maxlen`.
     ///
-    /// Returns an error when `maxlen` does not leave any blocks after `first`.
+    /// # Errors
+    /// Returns `UnsupportedJournal` on subtraction underflow. Nonempty ring admission is
+    /// separate from this width calculation.
     pub(super) fn usable_blocks(self) -> Result<u32> {
         self.maxlen
             .checked_sub(self.first)
@@ -196,10 +199,11 @@ impl JournalLocation {
         }
     }
 
-    /// Copies this journal location without infallible allocation.
-    /// # Errors
+    /// Copies an external location or a single internal run inline. Only a fragmented internal
+    /// layout needs separate storage for its extent list.
     ///
-    /// Returns an error when copying the internal journal layout cannot allocate.
+    /// # Errors
+    /// Propagates failure to allocate the copied internal extent list.
     pub(super) fn try_clone(&self) -> Result<Self> {
         match self {
             Self::Internal(layout) => Ok(Self::Internal(layout.try_clone()?)),
@@ -207,11 +211,11 @@ impl JournalLocation {
         }
     }
 
-    /// Maps a logical journal block to a byte offset on its backing device.
-    /// # Errors
+    /// Translates a logical block through the inode map or, on an external device, directly
+    /// from its block number. `validate_backing` checks external capacity separately.
     ///
-    /// Returns an error when the logical block is not backed by the internal layout or exceeds the
-    /// external journal capacity.
+    /// # Errors
+    /// Propagates an unmapped internal block or overflow in address or byte-offset arithmetic.
     pub(super) fn offset_of(&self, logical: u32, block_size: BlockSize) -> Result<ByteOffset> {
         match self {
             Self::Internal(layout) => block_size.offset_of(layout.map_logical(logical)?),
@@ -246,10 +250,11 @@ impl JournalLocation {
         Ok(())
     }
 
-    /// Returns whether a filesystem home block overlaps the internal journal.
-    /// # Errors
+    /// Tests whether the home block overlaps the internal journal. A separate journal device
+    /// never occupies filesystem home blocks.
     ///
-    /// Returns an error when the internal journal extent mapping cannot be evaluated.
+    /// # Errors
+    /// Neither case currently returns an error; the internal ranges are checked at construction.
     pub(super) fn contains_home_block(&self, block: BlockAddress) -> Result<bool> {
         match self {
             Self::Internal(layout) => layout.contains_physical(block),
@@ -414,10 +419,10 @@ impl core::fmt::Debug for InternalJournalLayout {
 }
 
 impl InternalJournalLayout {
-    /// Copies this internal journal layout without infallible allocation.
-    /// # Errors
+    /// Copies a single run by value or duplicates the stored extent list.
     ///
-    /// Returns an error when copying the extent list cannot allocate.
+    /// # Errors
+    /// Only the list representation can fail to allocate a copy.
     fn try_clone(&self) -> Result<Self> {
         Ok(Self {
             extents: match &self.extents {
@@ -429,11 +434,12 @@ impl InternalJournalLayout {
         })
     }
 
-    /// Converts inode extents into a contiguous logical journal layout.
-    /// # Errors
+    /// Builds a gap-free logical map that covers exactly `capacity_blocks`. Physically
+    /// consecutive runs collapse into one inline extent only after validation.
     ///
-    /// Returns an error when an inode extent exceeds journal capacity or its logical/physical bounds
-    /// overflow.
+    /// # Errors
+    /// Rejects unwritten extents, logical gaps or overlaps, overlapping physical ranges and
+    /// blocks outside the filesystem. Propagates arithmetic and allocation failures.
     pub(super) fn new(
         extents: &[crate::disk_format::extent::Extent],
         capacity_blocks: u32,
@@ -517,10 +523,11 @@ impl InternalJournalLayout {
         Err(Error::UnsupportedJournal)
     }
 
-    /// Returns whether a physical filesystem block belongs to the journal inode.
-    /// # Errors
+    /// Tests the block against the stored half-open physical ranges, not the logical ring.
     ///
-    /// Returns an error when an extent's physical range cannot be evaluated.
+    /// # Errors
+    /// The scan returns only `Ok` values. Construction already checked and stored each
+    /// exclusive end, so membership needs no fallible address arithmetic.
     fn contains_physical(&self, block: BlockAddress) -> Result<bool> {
         for extent in self.extents.as_slice() {
             if extent.contains_physical(block) {
@@ -557,10 +564,11 @@ impl JournalExtent {
         })
     }
 
-    /// Builds a checked journal extent from logical and physical bounds.
-    /// # Errors
+    /// Stores the supplied logical bounds and computes the exclusive physical end.
+    /// The layout builder checks coverage and filesystem capacity separately.
     ///
-    /// Returns an error when `physical_start + len` overflows.
+    /// # Errors
+    /// Returns `ArithmeticOverflow` if `physical_start + len` does not fit.
     fn new(
         logical_start: u32,
         logical_end: u32,

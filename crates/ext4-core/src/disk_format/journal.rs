@@ -384,10 +384,12 @@ impl JournalGeometry {
             .transpose()
     }
 
-    /// Validates block size and circular-ring geometry against physical capacity.
-    /// # Errors
+    /// Checks the physical capacity and selects the ordinary journal ring. If fast commits
+    /// are enabled, the separator and reserved tail are excluded from the ordinary ring.
     ///
-    /// Returns an error when the wire block size or ring bounds disagree with the backing layout.
+    /// # Errors
+    /// Rejects inconsistent block size, capacity or first block, a reservation that leaves
+    /// no ordinary ring, or a nonzero replay start outside that ring.
     fn from_superblock(
         superblock: &JournalSuperblock,
         block_size: BlockSize,
@@ -679,9 +681,12 @@ impl Journal<CleanJournal> {
         )
     }
 
-    /// Admits a bounded metadata operation before any of its persistent effects begin.
+    /// Checks that the ring can hold the metadata payloads, their descriptors and a commit
+    /// block before any persistent effects begin.
+    ///
     /// # Errors
-    /// Returns an unsupported-journal error if the complete reserved payload cannot fit the ring.
+    /// Maps `TransactionTooLarge` to `UnsupportedJournal` for admission; other credit
+    /// calculation failures propagate unchanged.
     pub(crate) fn require_metadata_capacity(
         &self,
         payloads: usize,

@@ -301,10 +301,11 @@ impl JournalData {
         })
     }
 
-    /// Returns the exclusive tag index for one descriptor block.
-    /// # Errors
+    /// Bounds the next descriptor's tags by the remaining payload count.
     ///
-    /// Returns an error when `first` is outside the transaction or descriptor arithmetic overflows.
+    /// # Errors
+    /// Rejects a starting index outside the payloads, a different block size, or a failed
+    /// tag capacity or end-index calculation.
     fn descriptor_group_end(
         &self,
         first: usize,
@@ -320,10 +321,11 @@ impl JournalData {
             .min(payloads))
     }
 
-    /// Returns the number of usable blocks in the journal ring.
-    /// # Errors
+    /// Counts ordinary log blocks, excluding any reserved fast-commit tail.
     ///
-    /// Returns an error when ring geometry leaves no usable journal blocks.
+    /// # Errors
+    /// Propagates underflow from the range calculation. The superblock geometry check
+    /// already requires a nonempty ring.
     pub(super) fn usable_log_blocks(&self) -> Result<u32> {
         self.geometry.ring.usable_blocks()
     }
