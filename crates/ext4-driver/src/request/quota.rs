@@ -17,7 +17,8 @@ use wdk_sys::FILE_QUOTA_INFORMATION;
 const SID_OFFSET: usize = core::mem::offset_of!(FILE_QUOTA_INFORMATION, Sid);
 /// Subsequent FILE_QUOTA_INFORMATION records begin on an eight-byte boundary.
 const ALIGNMENT: usize = 8;
-/// Byte windows for optional private reply growth; never preallocate the whole caller buffer.
+/// Granularity of the optional reserve hint after a record fits. The next boundary is clipped
+/// to the caller's limit; the reply still initializes only the records and padding it emits.
 const REPLY_RESERVE_WINDOW: usize = 1024;
 /// UID at which a restarted scan begins.
 const FIRST_USER: Ext4Uid = Ext4Uid::from_u32(0);
@@ -275,7 +276,8 @@ fn query_list(
     reply.completion(None, wdk_sys::STATUS_NO_QUOTAS_FOR_ACCOUNT)
 }
 
-/// Scans sparse numeric identities with a continuation that advances only over emitted records.
+/// Scans sparse numeric identities. A short page retries the first record that did not fit;
+/// exhaustion clears the continuation. The caller publishes it only after copying the reply.
 ///
 /// # Errors
 /// Propagates validation and storage failures without publishing an intermediate cursor.
