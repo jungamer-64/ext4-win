@@ -204,8 +204,8 @@ impl BarrierPermit {
 
 /// Events owned by the Windows executor, including failures with native status semantics.
 ///
-/// A volume failure only rejects an ungranted commit or a durability wait. It never revokes
-/// an issued commit/visibility/checkpoint lease or drops an in-flight lower operation.
+/// `VolumeFailed` reports a rejected grant or wait, including visibility and checkpoint
+/// requests after commit. It does not stand in for the return of a submitted lower request.
 #[derive(Debug)]
 pub(crate) enum CompletionEvent {
     /// A filesystem event with its original consuming grant or lower completion.
@@ -214,7 +214,7 @@ pub(crate) enum CompletionEvent {
     BarrierReleased(BarrierPermit),
     /// One PASSIVE_LEVEL native work item returned to the unique reactor owner.
     PassiveCompleted(crate::irp::PassiveWorkCompletion),
-    /// Returned discard owner; cancellation cannot hide acknowledged or uncertain physical progress.
+    /// Status returned by the lower snapshot hold. Deliver it even if cancellation raced it.
     SnapshotCompleted(wdk_sys::NTSTATUS),
     /// Returned discard owner; cancellation cannot hide physical progress.
     TrimCompleted {
@@ -223,7 +223,7 @@ pub(crate) enum CompletionEvent {
         /// Native or protocol failure status retained for the administrative response.
         status: wdk_sys::NTSTATUS,
     },
-    /// The volume can no longer satisfy a pre-effect commit or durability wait.
+    /// The volume rejected a pending grant or a barrier could no longer be satisfied.
     VolumeFailed(DriverError),
 }
 
