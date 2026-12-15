@@ -134,7 +134,7 @@ impl DirectoryScanCursor {
     /// Constructs the continuation after consuming one complete HTree key.
     /// # Errors
     ///
-    /// Returns an error when copying the name or incrementing the ordinal cannot be represented.
+    /// Rejects an ordinal overflow or a name that does not fit the cursor's inline storage.
     pub(crate) fn after_htree_entry(
         major: u32,
         minor: u32,
@@ -345,9 +345,12 @@ impl DirectoryLookup<'_> {
             }
         }
     }
-    /// Selects a verified candidate from one leaf.
+    /// Selects the first matching entry in a leaf, keeping its stored spelling.
     /// # Errors
-    /// Returns hash-provider failures while checking a digest query.
+    /// Plain lookups can fail while building comparison keys. Encrypted casefold lookups
+    /// require a stored hash on each non-dot entry and can fail decryption, component
+    /// validation or normalization. Keyless matching can fail in the digest provider.
+    /// An exact stored-key comparison needs neither projection nor a provider.
     pub(super) fn find(
         &self,
         entries: alloc::vec::Vec<crate::disk_format::dir::DirectoryEntry>,

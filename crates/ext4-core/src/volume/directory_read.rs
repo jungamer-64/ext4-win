@@ -272,7 +272,8 @@ impl DirectoryReader {
 
     /// Advances exactly one owned stage, keeping successful work across suspension.
     /// # Errors
-    /// Returns storage, allocation, malformed-directory or projection errors.
+    /// Propagates binding, cursor arithmetic, directory traversal and projection failures.
+    /// Target validation can suspend after name preparation; the pending entry is retained.
     fn step(
         &mut self,
         view: &mut EpochReadView<'_, '_>,
@@ -420,7 +421,9 @@ impl DirectoryReader {
 
     /// Revalidates the inode observation before reusing any retained traversal state.
     /// # Errors
-    /// Returns a read conflict when the recorded mount or inode version has changed.
+    /// Propagates observation errors and rejects a missing publication. A mount change or
+    /// an inode version mismatch conflicts. A binding made without an inode version also
+    /// requires the same publication sequence and an absent version.
     fn bind_epoch(&mut self, view: &mut EpochReadView<'_, '_>) -> Result<()> {
         view.observe_inode(self.directory.inode())?;
         let publication = view.published_epoch().ok_or(Error::DeviceIo)?;
@@ -461,7 +464,8 @@ impl DirectoryReader {
 
     /// Opens inline or mapped storage at the retained resume position.
     /// # Errors
-    /// Returns storage, allocation or malformed-directory errors.
+    /// Rejects verity on the directory. Propagates errors loading the inode, decoding inline
+    /// entries or preparing the extent cursor and directory layout.
     fn open_walk(
         &mut self,
         id: DirectoryNodeId,
@@ -744,7 +748,8 @@ impl HashWalk {
 impl EpochReadView<'_, '_> {
     /// Executes the same incremental engine inside an ephemeral synchronous read pass.
     /// # Errors
-    /// Returns read/validation failures; suspension preserves the supplied reader.
+    /// Returns the first traversal, projection or target-validation failure. Suspension
+    /// allows resumption; any other error becomes the reader's terminal failure.
     pub(super) fn next_directory_entry(
         &mut self,
         reader: &mut DirectoryReader,
@@ -815,8 +820,9 @@ impl DirectoryReadOperation {
     /// Namespace and inode versions remain attached through projection I/O. A changed dependency
     /// terminates the projection before any returned bytes are interpreted.
     /// # Errors
-    /// Returns allocation failure or an inode not identified by this walk before projection
-    /// ownership is transferred.
+    /// Rejects a different mount with `ReadConflict` and an unobserved target inode with
+    /// `InvalidInode`. Retaining directory, target and key-set observations for the new
+    /// read can fail allocation.
     pub fn entry_read(
         &self,
         profile: &MountedProfile,
