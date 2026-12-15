@@ -87,14 +87,20 @@ fn parse(text: &str) -> io::Result<Vec<Function<'_>>> {
                     return Err(invalid("duplicate IR basic block"));
                 }
             } else if !line.trim().is_empty() && !line.trim_start().starts_with(';') {
-                function
-                    .blocks
-                    .entry(block.clone())
-                    .or_default()
-                    .push(Instruction {
-                        line: line_number,
-                        text: line.trim(),
-                    });
+                let instruction = Instruction {
+                    line: line_number,
+                    text: line.trim(),
+                };
+                if let Some(sequence) = function.blocks.get_mut(block.as_str()) {
+                    sequence.push(instruction);
+                } else {
+                    // The first instruction of an implicit entry is the only miss.
+                    function
+                        .blocks
+                        .entry(block.clone())
+                        .or_default()
+                        .push(instruction);
+                }
             }
         }
     }
@@ -338,6 +344,7 @@ mod tests {
             "}",
             "define void @alpha() {",
             "",
+            "  %value = add i32 1, 2",
             "  ret void",
             "}",
         ]
@@ -354,20 +361,24 @@ mod tests {
             (second.name.as_str(), second.entry.as_str()),
             ("alpha", "entry")
         );
-        for (function, label, index, line) in [
-            (first, "start", 3, 4),
-            (first, "done", 5, 6),
-            (second, "entry", 9, 10),
+        for (function, label, locations) in [
+            (first, "start", [(3, 4)].as_slice()),
+            (first, "done", [(5, 6)].as_slice()),
+            (second, "entry", [(9, 10), (10, 11)].as_slice()),
         ] {
-            let Some([instruction]) = function.blocks.get(label).map(Vec::as_slice) else {
-                return Err(invalid("expected one instruction in the block"));
-            };
-            let source = ir
-                .lines()
-                .nth(index)
-                .ok_or_else(|| invalid("expected source line"))?;
-            assert_eq!(instruction.line, line);
-            assert!(core::ptr::eq(instruction.text, source.trim()));
+            let sequence = function
+                .blocks
+                .get(label)
+                .ok_or_else(|| invalid("expected instruction block"))?;
+            assert_eq!(sequence.len(), locations.len());
+            for (instruction, &(index, line)) in sequence.iter().zip(locations) {
+                let source = ir
+                    .lines()
+                    .nth(index)
+                    .ok_or_else(|| invalid("expected source line"))?;
+                assert_eq!(instruction.line, line);
+                assert!(core::ptr::eq(instruction.text, source.trim()));
+            }
         }
         Ok(())
     }
