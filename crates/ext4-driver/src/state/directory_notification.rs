@@ -540,7 +540,8 @@ impl DirectoryNotificationDirectoryName {
     /// Allocates one stable synthetic name for a directory CCB.
     /// # Errors
     ///
-    /// Returns an error when the stable descriptor allocation fails.
+    /// The byte length must fit `UNICODE_STRING` before allocation. The fixed encoding fits
+    /// that field; allocating the pinned descriptor can still fail.
     pub(super) fn try_new(directory: DirectoryNodeId) -> DriverResult<Pin<Box<Self>>> {
         let units = Self::encode(directory);
         let byte_length = u16::try_from(core::mem::size_of_val(&units))

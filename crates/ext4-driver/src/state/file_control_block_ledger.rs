@@ -839,7 +839,8 @@ impl FileControlBlockLedger {
     /// Opens an existing-node FCB and atomically records its share claim.
     /// # Errors
     ///
-    /// Returns an error when FCB allocation/reference growth or Windows share validation fails.
+    /// Propagates candidate construction or insertion failure, resident paging and reference
+    /// limits, and the operation and share checks for the requested open.
     fn open_existing(
         &self,
         request: ExistingFileControlBlockOpen,
@@ -858,7 +859,8 @@ impl FileControlBlockLedger {
     /// Opens a staged-new-node FCB and atomically records its share claim.
     /// # Errors
     ///
-    /// Returns an error when FCB allocation/reference growth or Windows share validation fails.
+    /// Rejects a staged node already in the ledger. Candidate construction, insertion or the
+    /// first share claim can also fail. An unexpected initial open count is terminal.
     #[expect(
         unsafe_code,
         reason = "the ledger resource serializes unique staged-node FCB insertion"
@@ -926,7 +928,9 @@ impl FileControlBlockLedger {
     /// Opens or creates one ledger entry and records the FILE_OBJECT share claim atomically.
     /// # Errors
     ///
-    /// Returns an error when allocation, reference growth, or share validation fails.
+    /// A resident FCB can reject paging-file use or reference growth. Otherwise constructing,
+    /// binding or inserting the first FCB can fail. Both paths enforce the existing-node
+    /// oplock policy, sharing checks and handle-count limit.
     #[expect(
         unsafe_code,
         reason = "opening borrows the VCB's pinned stream field through a raw pointer that the owning VCB keeps live"
@@ -1894,7 +1898,8 @@ impl FileControlBlockLedger {
     /// The snapshot grants no authority. A caller that defers a decision across a suspension
     /// takes a fresh snapshot before acting on it.
     /// # Errors
-    /// Returns allocation failure.
+    /// A link-count overflow returns `InvalidBufferSize`. If bulk reservation fails, the
+    /// second walk still tries incremental growth and propagates any failed insertion.
     pub(super) fn open_namespace_links(&self) -> DriverResult<DriverVec<OpenNamespaceLink>> {
         let tables = self.lock.acquire();
         let table = &tables.table;
@@ -1942,7 +1947,8 @@ impl VolumeControlBlock {
     /// Opens or reuses an existing node's FCB and records its share claim atomically.
     /// # Errors
     ///
-    /// Returns an error when FCB allocation/reference growth or Windows share validation fails.
+    /// Propagates FCB creation and registry failures on first open, paging and reference
+    /// limits on reuse, and the existing-node oplock, sharing and handle-capacity checks.
     #[expect(
         unsafe_code,
         reason = "reopening reaches the mounted stream owner through the actor-retained raw pointer and mutates the ledger under its own resource"
@@ -1976,7 +1982,8 @@ impl VolumeControlBlock {
 /// Records a share claim and then publishes one additional FILE_OBJECT reference.
 /// # Errors
 ///
-/// Returns an error without changing either count when reference growth or share validation fails.
+/// A resident paging file requires paging mode and a published length. Failure of that
+/// check, reference growth or share admission leaves the reference count unchanged.
 fn record_reused_file_control_block_open(
     table: &mut FcbRegistry,
     fcb: NonNull<FileControlBlock>,
@@ -2004,7 +2011,8 @@ fn record_reused_file_control_block_open(
 /// Records the first share claim on a newly inserted FCB.
 /// # Errors
 ///
-/// Returns an error when Windows rejects the requested share claim.
+/// Propagates active-handle exhaustion or a share conflict. Existing-node opens also
+/// check reserve-filter exclusion and the operation access before handle admission.
 fn record_file_control_block_share(
     table: &mut FcbRegistry,
     fcb: NonNull<FileControlBlock>,
@@ -2102,9 +2110,8 @@ fn find_file_control_block_in_table(
 
 /// Ledger-owned FCB open state is borrowed only through the registry that holds the FCB.
 ///
-/// The registry is reachable only through a ledger guard, so `&FcbRegistry` and
-/// `&mut FcbRegistry` carry the resource's shared and exclusive authority over every resident
-/// FCB's open state.
+/// The ledger guard holds the resource exclusively. Within that guard, `&FcbRegistry` permits
+/// shared observations and `&mut FcbRegistry` excludes other borrows of the resident open states.
 impl FcbRegistry {
     /// Returns a resident FCB after validating its membership in this registry.
     fn resident(&self, fcb: NonNull<FileControlBlock>) -> &FileControlBlock {
@@ -2119,7 +2126,7 @@ impl FcbRegistry {
     /// Borrows one resident FCB's open state for observation.
     #[expect(
         unsafe_code,
-        reason = "a resident FCB's open state lives in an UnsafeCell that only its guarded registry borrows"
+        reason = "membership lookup keeps the FCB resident and the shared registry borrow excludes mutation of its open-state cell"
     )]
     fn open_state(&self, fcb: NonNull<FileControlBlock>) -> &FileControlBlockOpenState {
         unsafe {
@@ -2132,7 +2139,7 @@ impl FcbRegistry {
     /// Borrows one resident FCB's open state for mutation.
     #[expect(
         unsafe_code,
-        reason = "a resident FCB's open state lives in an UnsafeCell that only its guarded registry borrows"
+        reason = "the registry verifies membership and its exclusive borrow permits one mutable view through the resident FCB's UnsafeCell"
     )]
     fn open_state_mut(&mut self, fcb: NonNull<FileControlBlock>) -> &mut FileControlBlockOpenState {
         unsafe {
@@ -2145,7 +2152,7 @@ impl FcbRegistry {
     /// Visits every resident FCB with its open state for observation.
     #[expect(
         unsafe_code,
-        reason = "a resident FCB's open state lives in an UnsafeCell that only its guarded registry borrows"
+        reason = "the iterator borrows the registry for the lifetime of every shared open-state view, excluding mutation and removal"
     )]
     fn open_states(&self) -> impl Iterator<Item = (&FileControlBlock, &FileControlBlockOpenState)> {
         self.iter().map(|entry| {
@@ -2162,7 +2169,7 @@ impl FcbRegistry {
     /// Visits every resident FCB with its open state for mutation.
     #[expect(
         unsafe_code,
-        reason = "a resident FCB's open state lives in an UnsafeCell that only its guarded registry borrows"
+        reason = "the exclusive registry borrow excludes other users, and distinct resident entries must yield disjoint mutable open states"
     )]
     fn open_states_mut(
         &mut self,

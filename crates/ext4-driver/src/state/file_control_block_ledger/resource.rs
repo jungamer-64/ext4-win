@@ -178,7 +178,7 @@ impl<T> Deref for FileControlBlockLedgerGuard<'_, T> {
 
     #[expect(
         unsafe_code,
-        reason = "the guarded state lives in an UnsafeCell whose exclusive access the held resource grants"
+        reason = "the nonrecursive ledger guard excludes other guards while a shared borrow prevents mutation through this guard"
     )]
     fn deref(&self) -> &T {
         unsafe {
@@ -192,7 +192,7 @@ impl<T> Deref for FileControlBlockLedgerGuard<'_, T> {
 impl<T> DerefMut for FileControlBlockLedgerGuard<'_, T> {
     #[expect(
         unsafe_code,
-        reason = "the guarded state lives in an UnsafeCell whose exclusive access the held resource grants"
+        reason = "the resource excludes competing guards, and the exclusive guard borrow prevents a second reference to the UnsafeCell contents"
     )]
     fn deref_mut(&mut self) -> &mut T {
         unsafe {

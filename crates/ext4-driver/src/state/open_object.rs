@@ -1091,10 +1091,11 @@ impl OpenedHandleState {
             .close_release_plan(close_kind, cleanup_complete)
     }
 
-    /// Allocates the stable directory-name descriptor retained by FsRtl after registration.
+    /// Reuses the descriptor retained by FsRtl or pins a synthetic name on the first request.
     /// # Errors
     ///
-    /// Returns an error when allocation of the CCB-owned descriptor fails.
+    /// A failed name preparation leaves the CCB unregistered. Reusing an installed descriptor
+    /// does not allocate or re-encode the directory identity.
     #[expect(
         unsafe_code,
         reason = "the notification name lives in a CCB cell whose address FsRtl retains, so it is written in place outside Rust borrowing under the device lane"
@@ -1914,7 +1915,7 @@ impl<'owner> OpenedFileObject<'owner> {
         }
     }
 
-    /// Seals the short-lived handle lifecycle capability used around fallible operation allocation.
+    /// Captures CCB identity, cleanup flag and close reason while the IRP retains the file.
     pub(crate) fn prepare_admission(self) -> PreparedHandleAdmission {
         match self {
             Self::Node(opened) => PreparedHandleAdmission {
@@ -1942,10 +1943,11 @@ enum PreparedHandleAdmissionTarget {
     Volume(NonNull<OpenedVolumeHandle>),
 }
 
-/// Short-lived capability that publishes a lifecycle transition only after operation allocation.
+/// Short-lived authority to publish a handle transition after admission.
 ///
-/// This value must not enter an operation or completion envelope. Its caller retains the unique
-/// top-level IRP until a successfully allocated operation has taken that ownership.
+/// Keep this capability out of operation and completion envelopes. Dispatch retains the IRP
+/// until it activates the preallocated cleanup or close continuation; that continuation must
+/// own the IRP before dispatch changes admission through the captured CCB.
 #[derive(Debug)]
 pub(crate) struct PreparedHandleAdmission {
     /// Stable FILE_OBJECT identity used by the per-handle reactor lane.
@@ -1984,20 +1986,20 @@ impl PreparedHandleAdmission {
         }
     }
 
-    /// Closes ordinary admission after the cleanup operation allocation succeeded.
+    /// Closes ordinary admission after the reserved cleanup continuation takes the IRP.
     #[expect(
         unsafe_code,
-        reason = "cleanup transfers the raw FILE_OBJECT and CCB into an allocated operation that retains them"
+        reason = "the activated cleanup continuation retains the file object while dispatch starts draining through its captured CCB pointer"
     )]
     pub(crate) fn begin_cleanup(self) {
         let state = match self.target {
             PreparedHandleAdmissionTarget::Node(handle) => unsafe {
-                // SAFETY: The allocated cleanup operation now retains the FILE_OBJECT and CCB.
+                // SAFETY: The reserved cleanup continuation now retains this node CCB.
                 handle.as_ref()
             }
             .begin_cleanup_admission(),
             PreparedHandleAdmissionTarget::Volume(handle) => unsafe {
-                // SAFETY: The allocated cleanup operation now retains the FILE_OBJECT and CCB.
+                // SAFETY: The reserved cleanup continuation now retains this volume CCB.
                 handle.as_ref()
             }
             .begin_cleanup_admission(),
@@ -2007,20 +2009,20 @@ impl PreparedHandleAdmission {
         }
     }
 
-    /// Closes every remaining admission after the close operation allocation succeeded.
+    /// Closes remaining admission after the reserved close continuation takes the IRP.
     #[expect(
         unsafe_code,
-        reason = "close transfers the raw FILE_OBJECT and CCB into an allocated operation that retains them"
+        reason = "the close continuation retains the file object while dispatch applies the captured close kind and cleanup flag to its CCB"
     )]
     pub(crate) fn begin_close(self) {
         match self.target {
             PreparedHandleAdmissionTarget::Node(handle) => unsafe {
-                // SAFETY: The allocated close operation now retains the FILE_OBJECT and CCB.
+                // SAFETY: The reserved close continuation now retains this node CCB.
                 handle.as_ref()
             }
             .begin_close_admission(self.close_kind, self.cleanup_complete),
             PreparedHandleAdmissionTarget::Volume(handle) => unsafe {
-                // SAFETY: The allocated close operation now retains the FILE_OBJECT and CCB.
+                // SAFETY: The reserved close continuation now retains this volume CCB.
                 handle.as_ref()
             }
             .begin_close_admission(self.close_kind, self.cleanup_complete),
@@ -2180,7 +2182,7 @@ impl<'owner> OpenedVolume<'owner> {
     /// Begins this handle's idempotent cleanup transition.
     #[expect(
         unsafe_code,
-        reason = "the volume handle is reached through the FILE_OBJECT's raw context pointer that decode validated"
+        reason = "the active volume file retains the decoded CCB while its lifecycle distinguishes first cleanup from an already completed one"
     )]
     pub(crate) fn begin_cleanup(&self) -> CleanupStart {
         unsafe {
@@ -2193,7 +2195,7 @@ impl<'owner> OpenedVolume<'owner> {
     /// Publishes completion after its share claim has been removed.
     #[expect(
         unsafe_code,
-        reason = "the volume handle is reached through the FILE_OBJECT's raw context pointer that decode validated"
+        reason = "the live volume file still pins its CCB after share removal, allowing cleanup completion to be published before close"
     )]
     pub(crate) fn finish_cleanup(&self) {
         unsafe {
@@ -2206,7 +2208,7 @@ impl<'owner> OpenedVolume<'owner> {
     /// Selects the only legal terminal close release.
     #[expect(
         unsafe_code,
-        reason = "the volume handle is reached through the FILE_OBJECT's raw context pointer that decode validated"
+        reason = "the decoded CCB and live file cleanup flag must be observed together to choose the terminal release before detaching contexts"
     )]
     pub(crate) fn close_release_plan(&self, close_kind: FileObjectCloseKind) -> CloseReleasePlan {
         unsafe {

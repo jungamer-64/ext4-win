@@ -607,9 +607,11 @@ impl FileControlBlockOpenState {
             && self.shares.active_handle_count() == 0
     }
 
-    /// Validates operation access and admits the returned FILE_OBJECT atomically.
+    /// Checks existing-node operation access, then admits the FILE_OBJECT share claim.
     /// # Errors
-    /// Returns deletion, oplock, sharing or capacity failures before admitting the open.
+    /// An existing handle excludes a reserve-filter open. Operation or handle sharing can
+    /// conflict, and the active-handle count can be exhausted. Delete-pending checks belong
+    /// to the selected namespace link, not this share record.
     pub(super) fn record_share_access(
         &mut self,
         file_object: KernelFileObject,
