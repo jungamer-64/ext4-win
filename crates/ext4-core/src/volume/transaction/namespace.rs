@@ -436,11 +436,13 @@ impl MutationResolvePass<'_, '_, '_> {
         })
     }
 
-    /// Creates a symbolic link under a directory.
+    /// Stores a symlink inline if its target is shorter than the inode field, or in extents
+    /// otherwise. The target must leave room for a terminator within one block.
     ///
     /// # Errors
-    /// Returns an error when the parent is not mutable, the name exists, no inode or data block
-    /// is free, or the target cannot fit below the filesystem block size, including its terminator.
+    /// Rejects a target at least one block long, an occupied name, an ineligible parent
+    /// or an encrypted directory. Propagates allocation, inode initialization, inherited
+    /// project and directory or payload staging failures.
     pub fn create_symlink(
         &mut self,
         parent: TransactionDirectory,

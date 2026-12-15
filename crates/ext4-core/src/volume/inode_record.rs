@@ -1399,10 +1399,11 @@ impl RawInodeRecord<Vec<u8>> {
         Ok(InodeRecordLayout::parse(&self.bytes)?.xattr_offset())
     }
 
-    /// Writes an inline symbolic link target into `i_block`.
+    /// Clears `i_block` and copies the target into its prefix, leaving at least one zero byte.
     /// # Errors
     ///
-    /// Returns an error when `target` exceeds inline capacity or the `i_block` storage is truncated.
+    /// Rejects a target as long as the field or longer. Also reports invalid field coordinates,
+    /// truncated inode storage or an inconsistent copy range.
     pub(super) fn set_inline_target(&mut self, target: &[u8]) -> Result<()> {
         if target.len() >= SymlinkTarget::INLINE_CAPACITY {
             return Err(Error::InvalidWriteRange);
