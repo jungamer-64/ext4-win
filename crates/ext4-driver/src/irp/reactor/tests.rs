@@ -86,12 +86,12 @@ fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation() {
         // SAFETY: This fixture retains its live device through reactor destruction.
         KernelDevice::from_raw(core::ptr::from_mut(&mut raw_device))
     }
-    .expect("fixture owns a non-null kernel identity");
+    .expect("the queue fixture owns a non-null device");
     let file = unsafe {
         // SAFETY: All queued IRPs refer to this fixture until their completion owners release.
         KernelFileObject::from_raw(core::ptr::from_mut(&mut raw_file))
     }
-    .expect("fixture owns a non-null kernel identity");
+    .expect("the queued IRPs share a live file object");
     let storage = UnsafeCell::new(MaybeUninit::<CompletionReactor>::uninit());
     let result = unsafe {
         // SAFETY: The fixture holds reactor storage at this address until final release.
@@ -121,8 +121,8 @@ fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation() {
         } else {
             super::DispatchMajor::Close
         };
-        stack.MajorFunction =
-            u8::try_from(major.table_index()).expect("fixture supplies a valid request stack");
+        stack.MajorFunction = u8::try_from(major.table_index())
+            .expect("create, cleanup and close codes fit the major byte");
         irp.Tail
             .Overlay
             .__bindgen_anon_2
@@ -132,7 +132,7 @@ fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation() {
             // SAFETY: Reactor dispatch receives unique IRP ownership; fixture storage remains live.
             super::ReceivedIrp::decode(device.as_ptr(), core::ptr::from_mut(irp))
         }
-        .expect("fixture supplies a valid request stack");
+        .expect("the queue fixture supplies a live device and IRP");
         let status = reactor.receive(received, major);
         if index == MAX_OPERATIONS {
             assert_eq!(status, DriverError::DeviceBusy.ntstatus());
@@ -202,12 +202,12 @@ fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
         // SAFETY: The fixture owns the device until actor release.
         KernelDevice::from_raw(&raw mut raw_device)
     }
-    .expect("device");
+    .expect("the ordered mutation fixture owns a live device");
     let file_object = unsafe {
         // SAFETY: Both slots retain this same stable identity through completion.
         KernelFileObject::from_raw(&raw mut raw_file)
     }
-    .expect("file");
+    .expect("both operations share a live file object");
     let storage = UnsafeCell::new(MaybeUninit::<CompletionReactor>::uninit());
     unsafe {
         // SAFETY: The model needs only initialized scheduler storage. No mounted access is
@@ -218,7 +218,7 @@ fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
             super::ReactorTarget::ControlDevice(crate::administration::ControlCatalog::empty()),
             OperationalTrace::host_test(),
         )
-        .expect("reactor");
+        .expect("the control reactor must initialize before reserving handle slots");
     }
     let reactor = unsafe {
         // SAFETY: Initialization succeeded in this retained storage.
@@ -227,7 +227,8 @@ fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
     for condition in [WaitCondition::JournalClean, WaitCondition::SessionDrain] {
         let major = super::DispatchMajor::SetVolumeInformation;
         let mut stack = wdk_sys::IO_STACK_LOCATION {
-            MajorFunction: u8::try_from(major.table_index()).expect("volume update"),
+            MajorFunction: u8::try_from(major.table_index())
+                .expect("SetVolumeInformation fits the major byte"),
             FileObject: file_object.as_ptr(),
             ..wdk_sys::IO_STACK_LOCATION::default()
         };
@@ -241,15 +242,19 @@ fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
             .CurrentStackLocation = &raw mut stack;
         let received = unsafe {
             // SAFETY: The device and IRP remain live until the test completes this request.
-            super::ReceivedIrp::decode(device.as_ptr(), &raw mut irp).expect("IRP")
+            super::ReceivedIrp::decode(device.as_ptr(), &raw mut irp)
+                .expect("the label update has a live device and IRP")
         };
-        let pending = super::PendingIrp::capture(received, major).expect("capture");
+        let pending = super::PendingIrp::capture(received, major)
+            .expect("the stack describes a file system label update");
         let owned = unsafe {
             // SAFETY: The queue transfer and reclamation are synchronous with the fixture's sole owner.
             super::OwnedIrp::from_queued_raw(device, pending.publish())
         };
         let prior = reactor.with_scheduler(|scheduler| {
-            let prior = scheduler.reserve(ExecutionClass::Ordinary).expect("first");
+            let prior = scheduler
+                .reserve(ExecutionClass::Ordinary)
+                .expect("the preceding handle operation needs an ordinary slot");
             let admission = Admission::Handle {
                 handle: HandleId::from_address(file_object.as_ptr().addr()),
                 lane: HandleOperationLane::Ordinary,
@@ -264,7 +269,7 @@ fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
         });
         let index = reactor
             .reserve_active_slot(ExecutionClass::Ordinary)
-            .expect("second");
+            .expect("the label update needs a separate ordinary slot");
         let mut target =
             super::ReactorTarget::ControlDevice(crate::administration::ControlCatalog::empty());
         let admitted = AdmittedRequest::mutation(
@@ -276,7 +281,7 @@ fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
             },
             &mut target,
         )
-        .expect("capture without a mounted session");
+        .expect("admission must capture the ordered label update without a mounted session");
         assert!(matches!(admitted, AdmittedRequest::OrderedMutation(_)));
         let AdmittedRequest::OrderedMutation(request) = admitted else {
             return;
@@ -292,7 +297,7 @@ fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
         reactor.grant_all_handle_turns();
         let (identity, payload) = reactor
             .with_slots(super::ActorSlots::take_ready)
-            .expect("handle grant");
+            .expect("completing the preceding operation must unblock the label update");
         assert_eq!(identity.index(), index);
         reactor.publish_slot(
             identity,
@@ -303,7 +308,7 @@ fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
         reactor.resume_after_snapshot(index);
         let (resumed, payload) = reactor
             .with_slots(super::ActorSlots::take_ready)
-            .expect("thaw");
+            .expect("reopening the snapshot gate must reschedule the same update");
         assert_eq!(identity, resumed);
         assert!(matches!(payload, SlotPayload::OrderedMutation(_)));
         let SlotPayload::OrderedMutation(request) = payload else {
@@ -339,7 +344,7 @@ fn oplock_saturation_preserves_runnable_writeback_and_file_order() {
         // SAFETY: The device outlives every IRP and the initialized actor.
         KernelDevice::from_raw(&raw mut raw_device)
     }
-    .expect("device");
+    .expect("the saturated queue needs a live device");
     let storage = UnsafeCell::new(MaybeUninit::<CompletionReactor>::uninit());
     unsafe {
         // SAFETY: This actor stays in final-address storage until the queue and scheduler are empty.
@@ -349,7 +354,7 @@ fn oplock_saturation_preserves_runnable_writeback_and_file_order() {
             super::ReactorTarget::ControlDevice(crate::administration::ControlCatalog::empty()),
             OperationalTrace::host_test(),
         )
-        .expect("reactor");
+        .expect("the control reactor must initialize before saturating the queue");
     }
     let reactor = unsafe {
         // SAFETY: The previous call initialized this exact storage.
@@ -368,7 +373,8 @@ fn oplock_saturation_preserves_runnable_writeback_and_file_order() {
         (super::DispatchMajor::FlushBuffers, &raw mut queued),
         (super::DispatchMajor::FlushBuffers, &raw mut owner),
     ]) {
-        stack.MajorFunction = u8::try_from(major.table_index()).expect("major");
+        stack.MajorFunction = u8::try_from(major.table_index())
+            .expect("flush and volume update codes fit the major byte");
         stack.FileObject = file;
         if matches!(major, super::DispatchMajor::SetVolumeInformation) {
             stack.Parameters.SetVolume.FsInformationClass =
@@ -384,7 +390,7 @@ fn oplock_saturation_preserves_runnable_writeback_and_file_order() {
             // SAFETY: The arrays retain distinct requests and stack locations through actor release.
             super::ReceivedIrp::decode(device.as_ptr(), runnable)
         }
-        .expect("request");
+        .expect("every queued request has its own live IRP and a shared device");
         assert_eq!(reactor.receive(received, major), wdk_sys::STATUS_PENDING);
     }
     assert_eq!(reactor.writeback_pending.load(Ordering::Acquire), 3);
@@ -398,7 +404,7 @@ fn oplock_saturation_preserves_runnable_writeback_and_file_order() {
         for index in ExecutionClass::Ordinary.slots() {
             let waiting = scheduler
                 .reserve(ExecutionClass::Ordinary)
-                .expect("ordinary");
+                .expect("each simulated oplock wait requires an ordinary slot");
             let admission = if index == 0 {
                 Admission::Handle {
                     handle: blocked,
@@ -427,7 +433,7 @@ fn oplock_saturation_preserves_runnable_writeback_and_file_order() {
     super::release_operation_reservation(reactor.pending_budget(owned.execution_class()));
     let reserve = reactor
         .with_scheduler(|scheduler| scheduler.reserve(ExecutionClass::Writeback))
-        .expect("reserve");
+        .expect("an independent flush must retain writeback capacity under saturation");
     assert!(
         reactor
             .remove_for_execution(ExecutionClass::Writeback)
@@ -442,7 +448,9 @@ fn oplock_saturation_preserves_runnable_writeback_and_file_order() {
     reactor.with_scheduler(|scheduler| {
         assert!(scheduler.complete(reserve));
         for index in ExecutionClass::Ordinary.slots() {
-            let waiting = scheduler.identity(index).expect("delegated");
+            let waiting = scheduler
+                .identity(index)
+                .expect("each ordinary slot must retain its identity across the oplock wait");
             assert!(scheduler.reclaim_oplock(waiting));
             assert!(scheduler.complete(waiting));
         }

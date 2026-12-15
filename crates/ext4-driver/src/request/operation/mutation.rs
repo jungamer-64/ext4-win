@@ -305,62 +305,64 @@ struct ResolutionAttempt {
     deletion: Option<crate::state::PreparedStreamDeletion>,
 }
 
-/// Exact write/flush phase awaiting one matching lower completion.
+/// One outstanding transfer before publication. Only its matching completion can advance
+/// the commit; a successful commit flush still leaves the visibility grant outstanding.
 #[derive(Debug)]
 enum CommitIoPhase {
-    /// Matching lower completion reveals the next OrderedWrite protocol state.
+    /// Ordered file data is being written to the filesystem.
     OrderedWrite {
-        /// Owned continuation bound to its exact transfer.
+        /// Remaining data writes, followed by the filesystem flush.
         pending: PendingStorageTransfer<StorageRequestSequence<OrderedDataDurability>>,
     },
-    /// Matching lower completion reveals the next OrderedFlush protocol state.
+    /// The filesystem must make ordered data durable before the journal payload is sent.
     OrderedFlush {
-        /// Owned continuation bound to its exact transfer.
+        /// Journal payload sequence and its pre-commit barrier.
         pending: PendingStorageTransfer<StorageRequestSequence<JournalPayloadDurability>>,
     },
-    /// Matching lower completion reveals the next JournalWrite protocol state.
+    /// A journal payload write is in flight, not the commit record.
     JournalWrite {
-        /// Owned continuation bound to its exact transfer.
+        /// Remaining journal writes and their pre-commit flush.
         pending: PendingStorageTransfer<StorageRequestSequence<JournalPayloadDurability>>,
     },
-    /// Matching lower completion reveals the next JournalFlush protocol state.
+    /// The journal payload must be durable before the commit record is written.
     JournalFlush {
-        /// Owned continuation bound to its exact transfer.
+        /// Commit record released for submission by this flush.
         pending: PendingStorageTransfer<CommitRecordPhase>,
     },
-    /// Matching lower completion reveals the next CommitWrite protocol state.
+    /// The commit record is being written, but is not yet durable.
     CommitWrite {
-        /// Owned continuation bound to its exact transfer.
+        /// Journal flush to issue once the record write completes.
         pending: PendingStorageTransfer<CommitDurability>,
     },
-    /// Matching lower completion reveals the next CommitFlush protocol state.
+    /// The final journal flush precedes the wait for visibility.
     CommitFlush {
-        /// Owned continuation bound to its exact transfer.
+        /// Proof of durability becomes available only on successful completion.
         pending: ext4_core::PendingCommitDurability,
     },
 }
 
-/// Detached checkpoint transfer awaiting its exact completion.
+/// Detached checkpoint I/O. Each transfer retains the next step until its matching
+/// completion, leaving the published overlay in place until the checkpoint is durable.
 #[derive(Debug)]
 enum CheckpointIoPhase {
-    /// Matching lower completion reveals the next HomeWrite protocol state.
+    /// A journaled block is being copied to its home location.
     HomeWrite {
-        /// Owned continuation bound to its exact transfer.
+        /// Remaining home writes and the filesystem barrier that follows them.
         pending: PendingStorageTransfer<StorageRequestSequence<HomeBlockDurability>>,
     },
-    /// Matching lower completion reveals the next HomeFlush protocol state.
+    /// The filesystem must make all home writes durable before the journal can be cleared.
     HomeFlush {
-        /// Owned continuation bound to its exact transfer.
+        /// Clean journal-superblock write held back until the home flush succeeds.
         pending: PendingStorageTransfer<CleanJournalRecordPhase>,
     },
-    /// Matching lower completion reveals the next CleanWrite protocol state.
+    /// The clean journal superblock is being written.
     CleanWrite {
-        /// Owned continuation bound to its exact transfer.
+        /// Final journal flush to submit after the clean record is accepted.
         pending: PendingStorageTransfer<CleanJournalDurability>,
     },
-    /// Matching lower completion reveals the next CleanFlush protocol state.
+    /// The journal flush must complete before the overlay-free epoch can be published.
     CleanFlush {
-        /// Owned continuation bound to its exact transfer.
+        /// Successful completion yields the checkpoint publication, not another write.
         pending: ext4_core::PendingCleanJournalDurability,
     },
 }

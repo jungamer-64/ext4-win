@@ -1024,9 +1024,7 @@ mod tests {
         Ok(())
     }
 
-    /// # Panics
-    /// Fails if bytes read can acknowledge a write or a matching write is rejected.
-    /// Allows the test to observe transcript reads without any covered overlay ranges.
+    /// Leaves every range uncovered so the test observes reads from the transcript.
     #[derive(Debug)]
     struct EmptyOverlay;
 
@@ -1525,6 +1523,8 @@ mod tests {
         Ok(())
     }
 
+    /// # Panics
+    /// Fails if a read acknowledges a write at the same offset or the matching write is rejected.
     #[test]
     fn completion_kind_is_part_of_the_transfer_identity() {
         let request = || StorageRequest::Write {

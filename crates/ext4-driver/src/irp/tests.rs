@@ -141,8 +141,8 @@ fn context_free_close_completes_at_admission() {
     let mut target = super::reactor::ReactorTarget::ControlDevice(
         crate::administration::ControlCatalog::empty(),
     );
-    let mut finalization =
-        crate::request::operation::prepare_finalization().expect("initial finalization reserve");
+    let mut finalization = crate::request::operation::prepare_finalization()
+        .expect("the fixture prepares a finalization reserve before dispatching close");
     for flags in [0, wdk_sys::FO_CLEANUP_COMPLETE, wdk_sys::FO_VOLUME_OPEN] {
         let mut file = wdk_sys::FILE_OBJECT {
             Flags: flags,
@@ -169,14 +169,15 @@ fn context_free_close_completes_at_admission() {
                 // SAFETY: Local device and IRP storage outlive this request's unique owner.
                 ReceivedIrp::decode(device.as_ptr(), core::ptr::from_mut(&mut irp))
             }
-            .expect("fixture dispatch target");
+            .expect("the close fixture supplies a live device and IRP");
             let captured = super::PendingIrp::capture(received, super::DispatchMajor::Close);
             if !file_present {
                 assert_eq!(captured.err(), Some(STATUS_INVALID_PARAMETER));
                 assert_eq!(irp_status(&irp), STATUS_INVALID_PARAMETER);
                 continue;
             }
-            let pending = captured.expect("Close capture requires no allocation");
+            let pending =
+                captured.expect("close with a file object needs no allocation during capture");
             let raw = pending.publish();
             let owned = unsafe {
                 // SAFETY: This fixture is the sole queue owner and reclaims its published IRP once.

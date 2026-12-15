@@ -332,14 +332,11 @@ impl ActiveIrp<'_> {
         Ok((output, file_object))
     }
 
-    /// Returns read-like IRP data bytes tied to this active owner borrow.
-    /// # Errors
+    /// Gets the write source address without forming a Rust reference before queuing.
     ///
-    /// Returns an error when neither a system buffer nor a mapped MDL can provide the input.
-    /// Returns a write input address without creating a Rust reference before queue publication.
     /// # Errors
-    ///
-    /// Returns an error when neither a system buffer nor a mapped MDL covers `length`.
+    /// Returns an error if the MDL is too short or cannot be mapped, or if a request
+    /// without an MDL has no usable buffered-I/O source.
     pub(crate) fn data_input_address(
         &self,
         length: IrpBufferLength,
@@ -347,14 +344,11 @@ impl ActiveIrp<'_> {
         self.data_buffer_address(length)
     }
 
-    /// Returns write-like IRP data bytes tied to this active owner borrow.
-    /// # Errors
+    /// Gets the read destination address without forming a mutable reference before queuing.
     ///
-    /// Returns an error when neither a system buffer nor a mapped MDL can provide the output.
-    /// Returns a read output address without creating a Rust reference before queue publication.
     /// # Errors
-    ///
-    /// Returns an error when neither a system buffer nor a mapped MDL covers `length`.
+    /// Returns an error if the MDL is too short or cannot be mapped, or if a request
+    /// without an MDL has no usable buffered-I/O destination.
     pub(crate) fn data_output_address(
         &self,
         length: IrpBufferLength,
@@ -407,19 +401,19 @@ impl ActiveIrp<'_> {
             .ok_or(DriverError::InvalidParameter)
     }
 
-    /// Returns a system-mapped read/write data-buffer address.
-    /// # Errors
+    /// Selects the system address for a data transfer. An MDL takes precedence even for
+    /// associated requests; without one, `IRP_BUFFERED_IO` must select `SystemBuffer`.
     ///
-    /// An MDL supplies the direct-I/O extent, including for associated requests. Without one,
-    /// only IRP_BUFFERED_IO establishes the SystemBuffer arm for data transfer.
-    /// Returns an error when the selected buffer is absent or the MDL is shorter than `length`.
+    /// # Errors
+    /// Rejects a short or unmappable MDL rather than falling back to buffered I/O.
+    /// Without an MDL, rejects a missing buffer, a master-IRP union arm or unbuffered I/O.
     #[expect(
         unsafe_code,
         reason = "the data buffer is selected from IRP transfer flags and C union fields that only raw projections of the live IRP can read"
     )]
     fn data_buffer_address(&self, length: IrpBufferLength) -> Result<NonNull<u8>, DriverError> {
         let mdl = unsafe {
-            // SAFETY: The completion owner remains borrowed for this view's entire lifetime.
+            // SAFETY: The active owner retains the IRP while we copy its MDL pointer.
             (*self.irp.as_ptr()).MdlAddress
         };
         if let Some(mdl) = NonNull::new(mdl) {
@@ -894,8 +888,8 @@ impl ReceivedIrp {
     /// Decodes raw WDK dispatch pointers into a received IRP.
     /// # Safety
     ///
-    /// The pointers must identify the live device and IRP supplied for the active WDK dispatch
-    /// callback.
+    /// Both pointers must identify the live device and IRP of this WDK dispatch. The caller
+    /// must retain both until the received owner transfers or consumes completion authority.
     /// # Errors
     ///
     /// Returns an error when either the device object or IRP pointer is null.
