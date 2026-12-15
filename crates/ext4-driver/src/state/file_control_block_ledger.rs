@@ -1895,7 +1895,19 @@ impl FileControlBlockLedger {
     pub(super) fn open_namespace_links(&self) -> DriverResult<DriverVec<OpenNamespaceLink>> {
         let tables = self.lock.acquire();
         let table = &tables.table;
-        let mut links = DriverVec::new();
+        // The guarded registry and the actor-owned links cannot change between these walks.
+        let mut count = 0_usize;
+        for (_, state) in table.open_states() {
+            state.locations.report_active_link_parents(|_| {
+                count = count.checked_add(1).ok_or(DriverError::InvalidBufferSize)?;
+                Ok(())
+            })?;
+        }
+        if count == 0 {
+            return Ok(DriverVec::new());
+        }
+        // An unsuccessful bulk reservation leaves the original incremental path available.
+        let mut links = DriverVec::try_with_capacity(count).unwrap_or_default();
         for (fcb, state) in table.open_states() {
             let node = fcb.node();
             state.locations.report_active_link_parents(|parent| {

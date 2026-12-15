@@ -297,6 +297,80 @@ mod index_tests {
     use ext4_core::DirectoryNodeId;
 
     #[test]
+    fn namespace_snapshot_reports_live_named_links_instead_of_handle_counts() -> DriverResult<()> {
+        use super::super::OpenNamespaceLink;
+        use crate::state::{OpenedLocation, OpenedLocationLease};
+
+        /// Drains the one staged FCB after the borrowed test locations drop.
+        struct FixtureFcb<'ledger>(&'ledger FileControlBlockLedger);
+        impl Drop for FixtureFcb<'_> {
+            fn drop(&mut self) {
+                let owner = self.0.lock.acquire().table.swap_remove(0);
+                drop(owner);
+            }
+        }
+
+        let volume_stream = VolumeStream::try_new_volume(
+            StreamSizes::EMPTY,
+            OperationalTrace::host_test(),
+            crate::kernel::io_reliability::IoReliabilityOwner::try_new()?.observe()?,
+        )?;
+        let ledger = FileControlBlockLedger::try_new()?;
+        assert!(ledger.open_namespace_links()?.is_empty());
+        let parent = DirectoryNodeId::ROOT;
+        let node = NodeId::Directory(DirectoryNodeId::ROOT);
+        let owner = ledger.staged_file_control_block(
+            NonNull::dangling(),
+            &volume_stream,
+            StagedNodeStreamMetadata {
+                node,
+                sizes: StreamSizes::EMPTY,
+            },
+            OperationalTrace::host_test(),
+        )?;
+        let fcb = NonNull::from(owner.as_ref().get_ref());
+        ledger
+            .lock
+            .acquire()
+            .table
+            .try_push_owned(owner)
+            .map_err(|failure| failure.into_parts().0)?;
+        let _fixture_fcb = FixtureFcb(&ledger);
+        let open = |name: &[u8]| {
+            ledger.acquire_opened_location(
+                fcb,
+                OpenedLocation::try_directory_entry(parent, &ext4_core::Ext4Name::new(name)?)?,
+            )
+        };
+        let deactivate = |handle: &OpenedLocationLease| {
+            let _guard = ledger.lock.acquire();
+            handle.cleanup();
+        };
+
+        let first = open(b"shared")?;
+        let repeated = open(b"shared")?;
+        let deactivated = open(b"already-cleaned")?;
+        let other = open(b"other-link")?;
+        deactivate(&deactivated);
+        let by_id = ledger.acquire_opened_location(
+            fcb,
+            OpenedLocation::FileReference(crate::metadata::WindowsFileId::from_u64(2)?),
+        )?;
+        let link = OpenNamespaceLink { node, parent };
+        let saved = ledger.open_namespace_links()?;
+        assert_eq!(saved.as_slice(), &[link, link]);
+        deactivate(&first);
+        assert_eq!(ledger.open_namespace_links()?.as_slice(), &[link, link]);
+        deactivate(&repeated);
+        assert_eq!(ledger.open_namespace_links()?.as_slice(), &[link]);
+        deactivate(&other);
+        assert!(ledger.open_namespace_links()?.is_empty());
+        assert_eq!(saved.as_slice(), &[link, link]);
+        drop(by_id);
+        Ok(())
+    }
+
+    #[test]
     fn inode_reuse_preserves_retired_streams_until_their_own_release() -> DriverResult<()> {
         let volume_stream = VolumeStream::try_new_volume(
             StreamSizes::EMPTY,
