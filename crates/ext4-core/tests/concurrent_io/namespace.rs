@@ -213,11 +213,13 @@ fn project_boundaries_inherit_and_survive_remount() -> Result<()> {
     let new_name = Ext4Name::new(b"new")?;
     let outside_name = Ext4Name::new(b"outside")?;
     let moved_name = Ext4Name::new(b"moved")?;
+    let symlink_name = Ext4Name::new(b"project-link")?;
+    let target = SymlinkTarget::new(new_name.bytes())?;
     let project = ProjectAttributes {
         id: Ext4ProjectId::from_u32(98_771),
         inherit: true,
     };
-    let (container, child, outside) = fixture.mutate(|pass| {
+    let (container, child, outside, symlink) = fixture.mutate(|pass| {
         let root = pass.directory(DirectoryNodeId::ROOT)?;
         let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
         let directory_meta =
@@ -228,7 +230,13 @@ fn project_boundaries_inherit_and_survive_remount() -> Result<()> {
         let child = pass.create_file(directory, &new_name, metadata)?;
         let directory_child = pass.create_directory(directory, &moved_name, directory_meta)?;
         let outside = pass.create_file(root, &outside_name, metadata)?;
-        Ok((directory_child.id(), child.id(), outside.id()))
+        let symlink = pass.create_symlink(
+            directory,
+            &symlink_name,
+            &target,
+            NewSymlinkMetadata::new(namespace_owner(), Ext4Permissions::new(0o777)?),
+        )?;
+        Ok((directory_child.id(), child.id(), outside.id(), symlink.id()))
     })?;
     fixture.remount()?;
     assert_eq!(
@@ -242,6 +250,17 @@ fn project_boundaries_inherit_and_survive_remount() -> Result<()> {
             inherit: false
         })
     );
+    fixture.read(|pass| {
+        assert_eq!(
+            pass.project_attributes(NodeId::Symlink(symlink))?,
+            Some(ProjectAttributes {
+                id: project.id,
+                inherit: false,
+            })
+        );
+        assert_eq!(pass.read_symlink(symlink)?, target.bytes());
+        Ok(())
+    })?;
     let rename = fixture.mutate(|pass| {
         let source = pass.directory(DirectoryNodeId::ROOT)?;
         let target = pass.directory(container)?;

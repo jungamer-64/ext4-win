@@ -159,6 +159,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 pass.mutation.volume.superblock.inode_timestamp_encoding(),
             )?;
             pass.inherit_project(&parent_raw, &mut raw_inode, InodeKind::File)?;
+            drop(parent_raw);
             pass.apply_fscrypt_context(&mut raw_inode, inherited_context)?;
             pass.mutation.inherit_acl(&parent_inode, &mut raw_inode)?;
             pass.mutation.initialize_inline_file(&mut raw_inode)?;
@@ -423,6 +424,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 raw_inode
             };
             pass.inherit_project(&parent_raw, &mut raw_inode, InodeKind::Directory)?;
+            drop(parent_raw);
             pass.apply_fscrypt_context(&mut raw_inode, inherited_context)?;
             pass.mutation.inherit_acl(&parent_inode, &mut raw_inode)?;
             let inode_id = raw_inode.id();
@@ -551,6 +553,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 raw_inode
             };
             pass.inherit_project(&parent_raw, &mut raw_inode, InodeKind::Symlink)?;
+            drop(parent_raw);
             let inode_id = raw_inode.id();
             pass.add_directory_entry(parent.inode(), name, inode_id, DirectoryEntryKind::Symlink)?;
             pass.mutation.inode_updates.insert(raw_inode.into())?;
