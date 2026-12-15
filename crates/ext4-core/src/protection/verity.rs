@@ -1164,7 +1164,7 @@ fn round_up_div_u64(value: u64, divisor: u64) -> Result<u64> {
         .ok_or(Error::ArithmeticOverflow)
 }
 
-/// Hashes every data block, padding the final block with zeroes.
+/// Hashes full data blocks in place and zero-pads only a short final block.
 /// # Errors
 ///
 /// Returns an error when a data chunk cannot be copied into its zero-padded Merkle block.
@@ -1185,14 +1185,20 @@ fn hash_data_blocks(
         let (chunk, tail) = remaining
             .split_at_checked(chunk_bytes)
             .ok_or(Error::InvalidVerityMetadata)?;
-        let mut block = memory::repeated_vec(0_u8, block_bytes)?;
-        memory::copy_exact(
-            block
-                .get_mut(..chunk.len())
-                .ok_or(Error::InvalidVerityMetadata)?,
-            chunk,
-        )?;
-        hashes.try_push(hash_block(algorithm, salt, &block, crypto)?)?;
+        let mut padded;
+        let block = if chunk.len() == block_bytes {
+            chunk
+        } else {
+            padded = memory::repeated_vec(0_u8, block_bytes)?;
+            memory::copy_exact(
+                padded
+                    .get_mut(..chunk.len())
+                    .ok_or(Error::InvalidVerityMetadata)?,
+                chunk,
+            )?;
+            padded.as_slice()
+        };
+        hashes.try_push(hash_block(algorithm, salt, block, crypto)?)?;
         remaining = tail;
     }
     Ok(hashes)
@@ -1253,19 +1259,22 @@ fn hash_block(
     block: &[u8],
     crypto: &mut dyn CryptographicOperation,
 ) -> Result<FsverityDigest> {
-    let mut input = Vec::new();
-    if !salt.is_empty() {
+    let mut salted;
+    let input = if salt.is_empty() {
+        block
+    } else {
         let padded_salt_bytes = algorithm.compression_input_bytes();
-        input = memory::repeated_vec(0_u8, padded_salt_bytes)?;
+        salted = memory::repeated_vec(0_u8, padded_salt_bytes)?;
         memory::copy_exact(
-            input
+            salted
                 .get_mut(..salt.bytes().len())
                 .ok_or(Error::InvalidVerityMetadata)?,
             salt.bytes(),
         )?;
-    }
-    input.try_extend_from_slice(block)?;
-    FsverityDigest::new(algorithm, hash_bytes(algorithm, &input, crypto)?)
+        salted.try_extend_from_slice(block)?;
+        salted.as_slice()
+    };
+    FsverityDigest::new(algorithm, hash_bytes(algorithm, input, crypto)?)
 }
 
 /// Hashes an arbitrary byte slice through the operation-owned provider.
@@ -1715,6 +1724,37 @@ mod tests {
             corrupted.verify_merkle_block(some!(tree.blocks().get(start..end)), &mut crypto),
             Err(Error::VerityMismatch)
         );
+    }
+
+    #[test]
+    fn fsverity_unsalted_tree_hashes_full_blocks_and_only_pads_the_tail() -> Result<()> {
+        let mut crypto = TestCryptographicOperation;
+        let block_size = FsverityBlockSize::new(1024)?;
+        let mut data = repeating_data(1024)?;
+        data.try_extend_from_slice(b"tail")?;
+        let mut tail = memory::repeated_vec(0_u8, 1024)?;
+        copy_into(&mut tail, 0, b"tail")?;
+
+        for algorithm in [FsverityHashAlgorithm::Sha256, FsverityHashAlgorithm::Sha512] {
+            let tree = FsverityMerkleTree::build(
+                &data,
+                algorithm,
+                block_size,
+                &FsveritySalt::empty(),
+                &mut crypto,
+            )?;
+            let mut parent = memory::repeated_vec(0_u8, 1024)?;
+            let full = hash_bytes(algorithm, &repeating_data(1024)?, &mut crypto)?;
+            let last = hash_bytes(algorithm, &tail, &mut crypto)?;
+            copy_into(&mut parent, 0, &full)?;
+            copy_into(&mut parent, full.len(), &last)?;
+            assert_eq!(tree.blocks(), parent);
+            assert_eq!(
+                tree.root_hash().digest_bytes(algorithm)?,
+                hash_bytes(algorithm, &parent, &mut crypto)?
+            );
+        }
+        Ok(())
     }
 
     #[test]
