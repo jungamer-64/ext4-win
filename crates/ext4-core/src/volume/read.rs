@@ -453,11 +453,12 @@ impl EpochReadView<'_, '_> {
         }
     }
 
-    /// Converts an on-disk child name to plaintext for a directory.
+    /// Copies ordinary names and dot entries unchanged. Other names in encrypted directories
+    /// are decrypted with the parent's filename key.
     /// # Errors
     ///
-    /// Returns an error when an encrypted parent lacks a filename key or the decrypted name is not a
-    /// valid ext4 component.
+    /// Copying a name can fail allocation. Decryption can also fail during context or key
+    /// lookup, the cryptographic operation or validation of the plaintext component.
     pub(super) fn decrypt_directory_child_name(
         &mut self,
         parent: &Inode,
@@ -1316,8 +1317,8 @@ impl EpochReadView<'_, '_> {
     /// Reads plaintext file data, decrypting fscrypt contents when needed.
     /// # Errors
     ///
-    /// Returns an error when extent traversal fails, encrypted contents cannot be decrypted, or the
-    /// requested output range cannot be represented.
+    /// Propagates range, mapping, allocation and device read errors. An encrypted read
+    /// that reaches file data can also fail key lookup, key derivation or decryption.
     pub(super) fn read_inode_plaintext_data(
         &mut self,
         inode: &Inode,
@@ -1350,11 +1351,12 @@ impl EpochReadView<'_, '_> {
         Ok(ReadBytes::from_usize(readable_len))
     }
 
-    /// Reads file data through the inode extent tree, zero-filling sparse ranges.
+    /// Reads inline or extent-backed data up to the end of the file. Holes and unwritten
+    /// extents read as zeroes.
     /// # Errors
     ///
-    /// Returns an error when the extent tree cannot be loaded, read range arithmetic fails, or a
-    /// mapped physical block cannot be read.
+    /// Rejects invalid range arithmetic or inline payload bounds. Extent cursor setup,
+    /// traversal and mapped reads can also fail.
     pub(super) fn read_inode_data(
         &mut self,
         inode: &Inode,
@@ -1507,8 +1509,8 @@ impl EpochReadView<'_, '_> {
     /// Reads bytes from an inode extent stream without applying `i_size` limits.
     /// # Errors
     ///
-    /// Returns an error when stream range arithmetic fails or a mapped physical block cannot be
-    /// read.
+    /// Propagates range and mapping errors or a failed physical read. Chunks already read
+    /// or zero-filled remain in the output if a later chunk fails.
     pub(super) fn read_inode_stream_range(
         &mut self,
         extent_tree: &mut ExtentMappingCursor,
@@ -1966,10 +1968,15 @@ mod tests {
         Ok(())
     }
 
+    /// Compares the lower reads for unused, initialized and implicitly free inode slots.
+    ///
     /// # Errors
-    /// Returns fixture I/O, checksum, geometry or replay failures.
+    /// Propagates fixture, inode lookup and replay failures, including a missing pending
+    /// read or an unexpected transfer type.
+    ///
     /// # Panics
-    /// Fails if a committed lookup reads an implicit bitmap or loses an initialized inode.
+    /// Fails if the group size, requested offsets or presence of an inode record differ
+    /// from the fixture.
     #[test]
     #[expect(
         clippy::panic_in_result_fn,
