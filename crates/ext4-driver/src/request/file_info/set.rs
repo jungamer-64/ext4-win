@@ -2952,15 +2952,15 @@ impl NamespaceTargetPath {
             return Err(DriverError::InvalidParameter);
         }
         let name_bytes = input_range(bytes, FILE_NAMESPACE_NAME_OFFSET, name_length)?;
+        let (units, remainder) = name_bytes.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return Err(DriverError::InvalidParameter);
+        }
         // The I/O Manager already resolved the destination parent. Ignore the captured
         // DOS/NT prefix and own only the final component, splitting on whole UTF-16 units.
         if let Some(parent) = target_parent {
-            let (name, remainder) = name_bytes.as_chunks::<2>();
-            if !remainder.is_empty() {
-                return Err(DriverError::InvalidParameter);
-            }
-            let leaf = name
-                .rsplit(|unit| *unit == UTF16_BACKSLASH.to_le_bytes())
+            let leaf = units
+                .rsplit(|unit| *unit == UTF16_BACKSLASH_LE)
                 .next()
                 .filter(|leaf| !leaf.is_empty())
                 .ok_or(DriverError::InvalidParameter)?;
@@ -2972,18 +2972,17 @@ impl NamespaceTargetPath {
                 },
             });
         }
-        let units = utf16_units_from_le_bytes(name_bytes)?;
-        let (parent, path_units) = match units.as_slice().split_first() {
-            Some((first, rest)) if *first == UTF16_BACKSLASH => (DirectoryNodeId::ROOT, rest),
-            Some(_) if units.as_slice().contains(&UTF16_BACKSLASH) => {
+        let (parent, path_units) = match units.split_first() {
+            Some((first, rest)) if *first == UTF16_BACKSLASH_LE => (DirectoryNodeId::ROOT, rest),
+            Some(_) if units.contains(&UTF16_BACKSLASH_LE) => {
                 return Err(DriverError::InvalidParameter);
             }
-            Some(_) => (opened_parent, units.as_slice()),
+            Some(_) => (opened_parent, units),
             None => return Err(DriverError::InvalidParameter),
         };
         Ok(Self {
             parent,
-            path: NonEmptyWindowsPath::from_utf16_path(path_units)?,
+            path: NonEmptyWindowsPath::from_utf16_le_path(path_units)?,
         })
     }
 
@@ -3104,33 +3103,33 @@ struct NonEmptyWindowsPath {
 }
 
 impl NonEmptyWindowsPath {
-    /// Splits the path remaining after the caller has selected the starting directory.
+    /// Splits borrowed little-endian units after the caller has selected the starting directory.
     /// The last component names the target; preceding components select its parent.
     /// # Errors
     ///
     /// Rejects empty input and leading, repeated or trailing separators. Windows name
     /// validation and allocation of the components or parent list can also fail.
-    fn from_utf16_path(units: &[u16]) -> DriverResult<Self> {
+    fn from_utf16_le_path(units: &[[u8; 2]]) -> DriverResult<Self> {
         if units.is_empty()
             || units
-                .split(|unit| *unit == UTF16_BACKSLASH)
-                .any(<[u16]>::is_empty)
+                .split(|unit| *unit == UTF16_BACKSLASH_LE)
+                .any(<[[u8; 2]]>::is_empty)
         {
             return Err(DriverError::InvalidParameter);
         }
-        let mut components = units.split(|unit| *unit == UTF16_BACKSLASH);
+        let mut components = units.split(|unit| *unit == UTF16_BACKSLASH_LE);
         let leaf = components
             .next_back()
             .ok_or(DriverError::InvalidParameter)?;
         let mut parents = DriverVec::new();
         for component in components {
             parents
-                .try_push_owned(WindowsName::from_utf16(component)?)
+                .try_push_owned(WindowsName::from_utf16_le(component)?)
                 .map_err(|error| error.into_parts().0)?;
         }
         Ok(Self {
             parents,
-            target_name: WindowsName::from_utf16(leaf)?,
+            target_name: WindowsName::from_utf16_le(leaf)?,
         })
     }
 
@@ -3160,6 +3159,8 @@ const SUPPORTED_RENAME_EX_FLAGS: wdk_sys::ULONG =
     wdk_sys::FILE_RENAME_IGNORE_READONLY_ATTRIBUTE | wdk_sys::FILE_RENAME_REPLACE_IF_EXISTS;
 /// UTF-16 backslash separator.
 pub(super) const UTF16_BACKSLASH: u16 = 0x005C;
+/// The same separator in the counted little-endian namespace input.
+const UTF16_BACKSLASH_LE: [u8; 2] = UTF16_BACKSLASH.to_le_bytes();
 
 /// Observes whether Windows supplied a root handle requiring a resolved target parent.
 /// # Errors
@@ -3173,28 +3174,6 @@ fn has_root_directory(bytes: &[u8]) -> DriverResult<bool> {
     )?
     .iter()
     .any(|byte| *byte != 0))
-}
-
-/// Copies complete little-endian code units without interpreting surrogate pairs.
-/// # Errors
-///
-/// Rejects a partial final unit. Reserving or filling the output vector can fail.
-fn utf16_units_from_le_bytes(bytes: &[u8]) -> DriverResult<DriverVec<u16>> {
-    if bytes.len() & 1 != 0 {
-        return Err(DriverError::InvalidParameter);
-    }
-    let (chunks, remainder) = bytes.as_chunks::<2>();
-    if !remainder.is_empty() {
-        return Err(DriverError::InvalidParameter);
-    }
-    let mut units = DriverVec::try_with_capacity(chunks.len())?;
-    for chunk in chunks {
-        let unit = u16::from_le_bytes(*chunk);
-        units
-            .push_reserved_owned(unit)
-            .map_err(|error| error.into_parts().0)?;
-    }
-    Ok(units)
 }
 
 /// Resolves the target parent directory and final ext4 name for a namespace mutation.

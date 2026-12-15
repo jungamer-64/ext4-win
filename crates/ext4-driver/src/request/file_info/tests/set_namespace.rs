@@ -333,6 +333,100 @@ fn long_unicode_namespace_target_preserves_exact_leaf() {
 }
 
 #[test]
+fn namespace_path_splits_only_whole_backslash_units() {
+    let result = (|| -> DriverResult<()> {
+        // The first two scalars contain a cross-unit 5c 00; the third starts with 5c.
+        let parent = "\u{5c41}\u{3000}\u{305c}";
+        let leaf = "\u{305c}\u{5c41}\u{3000}\u{1f4c4}";
+        let root = DirectoryNodeId::ROOT;
+        for (path, resolved, names) in [
+            (alloc::format!("\\{parent}\\{leaf}"), None, &[parent][..]),
+            (leaf.into(), None, &[][..]),
+            (
+                alloc::format!("\\??\\X:\\{parent}\\{leaf}"),
+                Some(root),
+                &[][..],
+            ),
+        ] {
+            let units: Vec<u16> = path.encode_utf16().collect();
+            let input = namespace_information_input(&units)
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            let decoded = super::NamespaceTargetPath::decode(&input, root, resolved)?;
+            assert_eq!(decoded.parent(), root);
+            assert_eq!(decoded.parents().len(), names.len());
+            for (component, expected) in decoded.parents().iter().zip(names) {
+                assert_eq!(component.to_ext4()?.bytes(), expected.as_bytes());
+            }
+            assert_eq!(decoded.target_name().to_ext4()?.bytes(), leaf.as_bytes());
+        }
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn unresolved_namespace_checks_framing_before_syntax_and_defers_conversion() {
+    let result = (|| -> DriverResult<()> {
+        let root = DirectoryNodeId::ROOT;
+        for (path, expected) in [
+            ("", DriverError::InvalidParameter),
+            ("\\", DriverError::InvalidParameter),
+            ("\\bad:\\\\leaf", DriverError::InvalidParameter),
+            ("\\dir\\", DriverError::InvalidParameter),
+            ("bad:\\leaf", DriverError::InvalidParameter),
+            ("\\bad:\\leaf", DriverError::InvalidName),
+            ("\\dir\\bad:", DriverError::InvalidName),
+        ] {
+            let units: Vec<u16> = path.encode_utf16().collect();
+            let input = namespace_information_input(&units)
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            assert_eq!(
+                super::NamespaceTargetPath::decode(&input, root, None),
+                Err(expected)
+            );
+        }
+
+        let mut odd = namespace_information_input(&[0x0061, 0x0062])
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        assert!(put_le_u32(
+            &mut odd,
+            super::FILE_NAMESPACE_NAME_LENGTH_OFFSET,
+            3
+        ));
+        assert_eq!(
+            super::NamespaceTargetPath::decode(&odd, root, None),
+            Err(DriverError::InvalidParameter)
+        );
+
+        let unpaired = namespace_information_input(&[0x005c, 0xd800, 0x005c, 0xdfff])
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        let decoded = super::NamespaceTargetPath::decode(&unpaired, root, None)?;
+        assert_eq!(
+            decoded.parents().first().map(WindowsName::utf16),
+            Some([0xd800].as_slice())
+        );
+        assert_eq!(decoded.target_name().utf16(), &[0xdfff]);
+        assert_eq!(
+            decoded.target_name().to_ext4(),
+            Err(DriverError::InvalidName)
+        );
+
+        let long: Vec<u16> = alloc::format!("\\parent\\{}", "\u{754c}".repeat(86))
+            .encode_utf16()
+            .collect();
+        let long =
+            namespace_information_input(&long).ok_or(DriverError::InternalInvariantViolation)?;
+        let decoded = super::NamespaceTargetPath::decode(&long, root, None)?;
+        assert_eq!(
+            decoded.target_name().to_ext4(),
+            Err(DriverError::from(ext4_core::Error::InvalidName))
+        );
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
 fn namespace_parent_load_preserves_suspension_and_operational_errors() {
     use ext4_core::Error;
 
