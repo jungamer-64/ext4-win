@@ -1028,7 +1028,8 @@ impl MountedVolumeAccess<'_> {
     /// Records one direct-volume FILE_OBJECT share claim.
     /// # Errors
     ///
-    /// Returns an error when an existing volume handle denies the requested sharing.
+    /// Propagates create admission, file-object count, handle capacity and sharing failures. The
+    /// volume's file-object count advances only after the share claim succeeds.
     pub(crate) fn open_volume_handle(
         &mut self,
         file_object: KernelFileObject,
@@ -1181,8 +1182,9 @@ impl MountedVolumeAccess<'_> {
     /// Validates a volume lock and prepares its post-durability publication.
     /// # Errors
     ///
-    /// Returns access denied while any other handle is active, volume dismounted after terminal
-    /// dismount.
+    /// Propagates durability and lifecycle failures. Requires exactly one active direct handle and
+    /// no active namespace handles. Allocating the drain plan or retaining streams can still fail
+    /// before the volume enters the locking state.
     pub(crate) fn prepare_lock_volume(
         &mut self,
         owner: KernelFileObject,
@@ -1209,7 +1211,8 @@ impl MountedVolumeAccess<'_> {
     /// Requires the prepared cache drain to have removed every non-handle stream resident.
     /// # Errors
     ///
-    /// Returns access denied for an outstanding operation or the native mapped-file conflict.
+    /// Rejects a drain from another ledger, a remaining handle or deferred operation, or a stream
+    /// still awaiting a native residency recheck.
     pub(crate) fn finish_volume_lock_cache_drain(
         &self,
         completed: crate::state::CompletedStreamCacheDrain,
@@ -1222,7 +1225,8 @@ impl MountedVolumeAccess<'_> {
     /// Releases a volume lock owned by the supplied direct-volume FILE_OBJECT.
     /// # Errors
     ///
-    /// Returns not-locked when this FILE_OBJECT is not the current lock owner.
+    /// Returns `DeviceBusy` during key removal. Otherwise preserves storage revocation or returns
+    /// `NotLocked` if this file object has no lock to release.
     pub(crate) fn unlock_volume(&mut self, owner: KernelFileObject) -> DriverResult<()> {
         if self.storage_access().key_removal_active() {
             return Err(DriverError::DeviceBusy);
@@ -1487,8 +1491,8 @@ impl MountedVolumeAccess<'_> {
     /// Retains one regular-file stream for paging I/O without consulting handle-local CCB state.
     /// # Errors
     ///
-    /// Returns an error when the FILE_OBJECT stream identity is malformed, belongs to another
-    /// mounted volume, is not a regular file, or the finite deferred-lease count is exhausted.
+    /// Paging admission can fail before the ledger is consulted. The file object must identify a
+    /// regular stream on this volume with a deferred lease available.
     pub(crate) fn acquire_paging_stream_lease(
         &self,
         file_object: ActiveFileObject<'_>,
@@ -1622,7 +1626,8 @@ impl MountedVolumeAccess<'_> {
     /// Retains a resident regular-file stream for an existing write-open image check.
     /// # Errors
     ///
-    /// Returns a finite deferred-lease failure before any MM call.
+    /// Rejects a non-file node or an FCB that no longer matches it. The lease count can also be
+    /// exhausted before the image check runs.
     pub(crate) fn prepare_stream_write_open(
         &self,
         fcb: NonNull<FileControlBlock>,
@@ -1635,7 +1640,8 @@ impl MountedVolumeAccess<'_> {
 
     /// Retains the exact file for the native stream freeze boundary.
     /// # Errors
-    /// Returns retention or malformed stream identity before freezing data for hashing.
+    /// Rejects a file that no longer matches the resident stream or an exhausted lease count. No
+    /// cache flush or section exclusion is attempted here.
     pub(crate) fn prepare_stream_freeze(
         &self,
         fcb: NonNull<FileControlBlock>,
@@ -1675,8 +1681,9 @@ impl MountedVolumeAccess<'_> {
     /// Produces one bounded raw transfer authority from lifecycle, access, and extent state.
     /// # Errors
     ///
-    /// Returns access denied unless the exact retained direct owner has the matching data right;
-    /// media writes require the filesystem session to have ended.
+    /// Rejects revoked storage, a foreign volume, or insufficient owner or handle authority. Writes
+    /// require an ended filesystem session, writable media and a retryable target. Sector-size
+    /// conversion can also fail.
     pub(crate) fn authorize_raw_volume_io(
         &self,
         target: RawVolumeTarget,
@@ -1930,7 +1937,8 @@ impl MountedVolumeAccess<'_> {
     /// Acquires one immutable committed epoch lease.
     /// # Errors
     ///
-    /// Returns an error when reads are no longer reliable or the bounded lease registry is full.
+    /// Propagates storage, ownership and read-reliability failures or exhaustion of the current
+    /// epoch's shared-reference count.
     pub(crate) fn acquire_epoch(&mut self) -> DriverResult<EpochLease> {
         self.authorize_storage()?;
         self.runtime.acquire_epoch()
@@ -2039,7 +2047,8 @@ impl MountedVolumeAccess<'_> {
 
     /// Resolves a validated key insertion against the current mounted key snapshot.
     /// # Errors
-    /// Returns storage removal, key conflict, or allocation failure.
+    /// Propagates storage, ownership and mutation admission failures. A stale epoch, duplicate
+    /// identifier or allocation failure prevents the proposed key snapshot from being prepared.
     pub(crate) fn resolve_key_addition(
         &self,
         ticket: u64,
@@ -2051,7 +2060,8 @@ impl MountedVolumeAccess<'_> {
 
     /// Resolves a key removal while its native namespace exclusion remains held.
     /// # Errors
-    /// Returns storage removal or snapshot allocation failure.
+    /// Propagates storage, ownership, mutation admission and snapshot failures. An already absent
+    /// identifier is not itself a removal error.
     pub(crate) fn resolve_key_removal(
         &self,
         ticket: u64,
@@ -2063,7 +2073,8 @@ impl MountedVolumeAccess<'_> {
 
     /// Preallocates a version-revalidated key publication under exclusive scheduler grants.
     /// # Errors
-    /// Returns stale grants or allocation failure before any key becomes visible.
+    /// Propagates a mismatched grant, stale key set or epoch, pending checkpoint or failure to
+    /// prepare the successor snapshot. No key becomes visible here.
     pub(crate) fn prepare_key_change(
         &mut self,
         change: ext4_core::ReservedKeyChange,
@@ -2079,7 +2090,7 @@ impl MountedVolumeAccess<'_> {
 
     /// Revalidates the key snapshot after the scheduler acquired its exclusive intent.
     /// # Errors
-    /// Returns a changed key version before commit admission.
+    /// Rejects a mismatched intent or ticket, or a key set changed since resolution.
     pub(crate) fn reserve_key_change(
         &self,
         change: ext4_core::ResolvedKeyChange,
@@ -2150,7 +2161,8 @@ impl MountedVolumeAccess<'_> {
     ///
     /// # Errors
     ///
-    /// Returns the volume failure without confusing terminal rejection with a pending grant.
+    /// Propagates storage, ownership, mutation and coordinator admission failures. Contention
+    /// returns `Ok(None)`, not a terminal error.
     #[cfg(not(test))]
     pub(crate) fn acquire_commit(&mut self, ticket: u64) -> DriverResult<Option<CommitLease>> {
         self.authorize_storage()?;
@@ -2303,7 +2315,9 @@ impl MountedVolumeAccess<'_> {
 
     /// Publishes the durable epoch and the matching native stream projection in one actor turn.
     /// # Errors
-    /// Returns ownership loss before publication, with the native guards still held by the caller.
+    /// Propagates failure to publish the durable epoch while the caller still holds its native
+    /// guards. Once it is visible, incomplete stream projection is part of the returned outcome,
+    /// not an error that rolls back the epoch.
     #[inline(never)]
     pub(crate) fn publish_durable(
         &mut self,
