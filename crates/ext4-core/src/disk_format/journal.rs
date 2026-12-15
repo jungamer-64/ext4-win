@@ -735,18 +735,3 @@ impl JournalData {
         self.location.offset_of(logical, block_size)
     }
 }
-
-/// Reads a logical journal block from an arbitrary journal location.
-/// # Errors
-///
-/// Returns an error when the location cannot map `logical` or the backing reader fails.
-fn read_journal_block(
-    reader: &mut OperationDevice<'_>,
-    location: &JournalLocation,
-    block_size: BlockSize,
-    logical: u32,
-    out: &mut [u8],
-) -> Result<()> {
-    let offset = location.offset_of(logical, block_size)?;
-    reader.read_exact_at(offset, out)
-}

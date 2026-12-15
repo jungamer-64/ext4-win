@@ -47,11 +47,8 @@ impl Journal<LoadedJournal> {
         {
             return Err(Error::JournalCorrupt);
         }
-        let mut raw = memory::repeated_vec(
-            0_u8,
-            usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
-        )?;
-        read_journal_block(reader, &location, block_size, 0, &mut raw)?;
+        let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+        let raw = reader.read_copied_mount_window(location.offset_of(0, block_size)?, width)?;
         let superblock = JournalSuperblock::parse_owned(raw)?;
         let profile = JournalProfile::from_superblock(&superblock)?;
         let geometry = JournalGeometry::from_superblock(
@@ -107,11 +104,10 @@ impl Journal<LoadedJournal> {
         let capacity_blocks =
             u32::try_from(device_blocks).map_err(|_| Error::UnsupportedJournal)?;
         let layout = ExternalJournalLayout::new(capacity_blocks, ext.superblock_block)?;
-        let mut journal_raw = memory::repeated_vec(
-            0_u8,
-            usize::try_from(ext.block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
-        )?;
-        reader.read_exact_at(layout.superblock_offset(ext.block_size)?, &mut journal_raw)?;
+        let width =
+            usize::try_from(ext.block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+        let journal_raw =
+            reader.read_copied_mount_window(layout.superblock_offset(ext.block_size)?, width)?;
         let superblock = JournalSuperblock::parse_owned(journal_raw)?;
         if superblock.uuid != expected_uuid.bytes()
             || superblock.nr_users != 1
