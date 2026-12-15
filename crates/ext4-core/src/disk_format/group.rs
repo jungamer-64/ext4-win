@@ -529,10 +529,12 @@ impl BlockGroupDescriptor {
         write_block_group_descriptor_checksum(superblock, group, &mut self.bytes)
     }
 
-    /// Records that the derived block bitmap is becoming authoritative on disk.
+    /// Clears `BG_BLOCK_UNINIT` in the staged descriptor and refreshes its checksum. An
+    /// already initialized block bitmap needs no descriptor edit here.
     /// # Errors
     ///
-    /// Returns an error when the descriptor flags or checksum cannot be rewritten.
+    /// Clearing the flag can fail. The byte image and in-memory state are updated before
+    /// checksum refresh, so a checksum error does not roll back that change.
     pub(crate) fn initialize_block_bitmap(
         &mut self,
         superblock: &Superblock,
@@ -546,10 +548,12 @@ impl BlockGroupDescriptor {
         write_block_group_descriptor_checksum(superblock, group, &mut self.bytes)
     }
 
-    /// Records that the derived inode bitmap is becoming authoritative on disk.
+    /// Clears `BG_INODE_UNINIT` in the staged descriptor and refreshes its checksum. An
+    /// already initialized inode bitmap needs no descriptor edit here.
     /// # Errors
     ///
-    /// Returns an error when the descriptor flags or checksum cannot be rewritten.
+    /// Clearing the flag can fail. The byte image and in-memory state are updated before
+    /// checksum refresh, so a checksum error does not roll back that change.
     pub(crate) fn initialize_inode_bitmap(
         &mut self,
         superblock: &Superblock,
@@ -845,7 +849,8 @@ fn apply_u32_delta(current: u32, delta: i64) -> Result<u32> {
 /// Computes the metadata checksum over the bitmap's semantic byte domain.
 /// # Errors
 ///
-/// Returns an error when the bitmap bit count is not byte-aligned or the image is truncated.
+/// Propagates the range and byte-alignment checks of `bitmap_payload`. Padding beyond
+/// that payload is not included in the CRC32C.
 fn bitmap_checksum(superblock: &Superblock, bitmap: &[u8], bitmap_bits: u32) -> Result<u32> {
     let payload = bitmap_payload(bitmap, bitmap_bits)?;
     Ok(ext4_crc32c(superblock.checksum_seed().as_u32(), payload))
@@ -854,7 +859,8 @@ fn bitmap_checksum(superblock: &Superblock, bitmap: &[u8], bitmap_bits: u32) -> 
 /// Returns the authoritative bytes for one allocation bitmap's semantic bit domain.
 /// # Errors
 ///
-/// Returns an error when the bitmap bit count is not byte-aligned or the image is truncated.
+/// Requires a whole number of bytes representable as `usize` and a bitmap containing
+/// at least that many bytes.
 fn bitmap_payload(bitmap: &[u8], bitmap_bits: u32) -> Result<&[u8]> {
     if bitmap_bits.checked_rem(8) != Some(0) {
         return Err(Error::InvalidSuperblock);

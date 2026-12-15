@@ -1492,8 +1492,8 @@ impl FeatureSet {
     /// Validates raw superblock feature flags for journaled read-write mode.
     ///
     /// # Errors
-    /// Returns an error when write-domain invariants cannot be maintained for
-    /// the advertised feature profile.
+    /// Requires a journal in addition to the feature checks for orphan cleanup, including
+    /// the exclusion of the read-only feature.
     pub(crate) fn read_write(compat: u32, incompat: u32, read_only_compat: u32) -> Result<Self> {
         Self::journaled_orphan_cleanup(compat, incompat, read_only_compat)
     }
@@ -2151,9 +2151,12 @@ impl Superblock {
         Ok(FilesystemUuid::from_bytes(uuid))
     }
 
-    /// Admits provisional geometry only when the selected mode can authenticate journal repair.
+    /// Checks the primary under the requested mount policy. Outside read-only `NoLoad`,
+    /// a checksum mismatch can produce provisional geometry for journal repair, not an
+    /// authenticated primary.
     /// # Errors
-    /// Returns read suspension, checksum, feature or geometry failures.
+    /// Propagates the primary read and field, feature or geometry failures. `NoLoad` also
+    /// propagates checksum mismatch instead of attempting the provisional parse.
     pub(crate) fn read_for_mount(
         device: &mut OperationDevice<'_>,
         access: crate::MountAccess,
@@ -2182,7 +2185,9 @@ impl Superblock {
         }
     }
 
-    /// Uses the same feature policy for bootstrap and the authenticated replacement.
+    /// Uses the same feature policy for bootstrap and replacement. Read-only memory recovery
+    /// requires journaled cleanup and applies the write-mode state check; read-only replay
+    /// and `NoLoad` use the read-only checks.
     /// # Errors
     /// Rejects unsupported features, malformed geometry or an invalid required checksum.
     fn parse_mount_primary(
@@ -2219,7 +2224,8 @@ impl Superblock {
     /// Parses and validates a 1024-byte superblock payload for read-write mode.
     ///
     /// # Errors
-    /// Returns an error when the payload cannot support journaled writes.
+    /// Requires a journal, a valid filesystem state and a supported write profile. Invalid
+    /// headers, checksums, metadata layouts or geometry also reject the image.
     pub fn parse_read_write(raw: &[u8]) -> Result<Self> {
         Self::parse_with_policy(
             raw,
@@ -2287,9 +2293,9 @@ impl Superblock {
     /// Parses a raw superblock with the supplied feature validation policy.
     /// # Errors
     ///
-    /// Returns an error when the payload is truncated, has invalid magic or dirty state, fails the
-    /// feature policy, selects an unsupported inode layout, contains invalid geometry, or carries
-    /// an invalid checksum/journal/hash field.
+    /// Requires a complete revision-one Linux superblock, accepted features and valid geometry
+    /// and metadata fields. Only write access requires the valid-state bit. The caller chooses
+    /// whether to check the primary checksum here or defer it to journal replay.
     fn parse_with_policy(
         raw: &[u8],
         validate_features: fn(u32, u32, u32) -> Result<FeatureSet>,
@@ -2839,7 +2845,8 @@ impl Superblock {
 
     /// Updates the superblock write clock; callers refresh its checksum after all edits.
     /// # Errors
-    /// Returns a truncated-field error without publishing any bytes.
+    /// Rejects a missing low word or high byte. A missing high byte can leave the new low
+    /// word in `raw`; this helper does not submit the image.
     pub(crate) fn update_write_time(raw: &mut [u8], unix_seconds: u64) -> Result<()> {
         Self::write_timestamp(raw, 0x30, 0x274, unix_seconds)
     }
@@ -2847,7 +2854,8 @@ impl Superblock {
     /// Superblock clocks are unsigned 40-bit Unix seconds, independent of inode timestamp encoding.
     /// Values beyond that domain saturate rather than wrapping into an earlier date.
     /// # Errors
-    /// Returns a truncated-field error before the image can be submitted.
+    /// Rejects overflow or a missing field. The low word is written before the high-byte
+    /// lookup, so callers must discard a partially updated image on error.
     fn write_timestamp(raw: &mut [u8], low: usize, high: usize, seconds: u64) -> Result<()> {
         let seconds = seconds.min(0xff_ffff_ffff).to_le_bytes();
         memory::copy_exact(
