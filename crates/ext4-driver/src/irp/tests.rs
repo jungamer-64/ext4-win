@@ -131,7 +131,7 @@ fn irp_status(irp: &wdk_sys::IRP) -> wdk_sys::NTSTATUS {
 )]
 #[expect(
     clippy::expect_used,
-    reason = "fixture construction and exact admission outcomes are asserted test preconditions"
+    reason = "the fixture must reach close admission; capture is expected to succeed only with a file object"
 )]
 fn context_free_close_completes_at_admission() {
     use crate::request::dispatch::{AdmittedRequest, admit_owned};
@@ -252,10 +252,10 @@ fn completion_status_coexists_with_independent_cancel_writes() {
     assert_eq!(irp.Cancel, 1);
 }
 
-/// Builds a lifetime-bound stack view from one live unit-test fixture.
-/// # Errors
+/// Builds a stack view from a live fixture in the same `Result` chain as the decoder.
 ///
-/// Returns an error when the fixture address is unexpectedly null.
+/// # Errors
+/// The mutable reference is already non-null. Only the subsequent stack decoder can fail.
 fn current_stack_fixture(
     stack: &mut wdk_sys::IO_STACK_LOCATION,
 ) -> Result<CurrentIrpStackLocation<'_>, DriverError> {

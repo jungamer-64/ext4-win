@@ -306,12 +306,12 @@ impl ActiveIrp<'_> {
         Ok(())
     }
 
-    /// Returns an opaque requestor-input range tied to this active owner borrow.
+    /// Borrows an opaque input range; only a copy into driver storage exposes the bytes.
+    /// An empty request requires no address.
     ///
-    /// The range can only be copied into driver-owned storage; it never becomes a Rust slice.
     /// # Errors
-    ///
-    /// Returns an error when neither a system buffer nor a mapped MDL covers `length`.
+    /// Propagates failure to obtain the mapping for a nonempty input. A supplied MDL has
+    /// priority; the system buffer is considered only when no MDL is present.
     pub(crate) fn requestor_input(
         &self,
         length: IrpBufferLength,
@@ -369,13 +369,14 @@ impl ActiveIrp<'_> {
         })
     }
 
-    /// Returns the buffered I/O system-buffer address.
-    /// # Errors
+    /// Reads the system buffer selected by the caller's buffered request contract.
     ///
-    /// Returns an error when the union holds a master IRP or there is no system buffer.
+    /// # Errors
+    /// Rejects the master-IRP union arm and a null buffer. The caller checks the operation
+    /// or transfer flags before selecting this accessor.
     #[expect(
         unsafe_code,
-        reason = "the system buffer is the AssociatedIrp arm of an IRP C union that only the buffered-I/O flags select, read without borrowing cancellation slots"
+        reason = "the caller selects buffered I/O; the active owner rules out MasterIrp before reading SystemBuffer"
     )]
     fn associated_system_buffer(&self) -> Result<NonNull<u8>, DriverError> {
         let flags = unsafe {
@@ -430,7 +431,8 @@ impl ActiveIrp<'_> {
         self.associated_system_buffer()
     }
 
-    /// Whether the I/O manager supplied an output buffer with IRP-long ownership.
+    /// Tests for the buffered-I/O flag or a supplied MDL. This does not check address,
+    /// length or mapping success.
     #[expect(
         unsafe_code,
         reason = "IRP transfer flags and MDL identity are immutable while dispatch owns the request"
@@ -484,10 +486,10 @@ pub(crate) struct RequestorInput<'owner> {
 }
 
 impl RequestorInput<'_> {
-    /// Binds an opaque range to the active completion-owner lifetime.
-    /// # Errors
+    /// Ties an already selected input mapping to the active owner without reading its bytes.
     ///
-    /// Returns an error when the opaque mapping does not satisfy the active input contract.
+    /// # Errors
+    /// This wrapper cannot fail. `requestor_buffer` resolves the mapping before this call.
     fn from_active(buffer: RequestorBuffer) -> DriverResult<Self> {
         Ok(Self {
             buffer,
@@ -495,13 +497,15 @@ impl RequestorInput<'_> {
         })
     }
 
-    /// Snapshots the complete input into equally sized driver-owned storage.
-    /// # Errors
+    /// Copies the input prefix that fills `destination`. A shorter destination selects a
+    /// shorter prefix; the requestor can change bytes during the copy.
     ///
-    /// Returns an error when the destination length differs or the mapped range is invalid.
+    /// # Errors
+    /// Rejects a destination longer than the mapping or a nonempty copy with no usable address
+    /// or an unrepresentable mapping extent.
     #[expect(
         unsafe_code,
-        reason = "the lifetime-bound IRP view discharges the raw mapped-range copy contract"
+        reason = "the active owner keeps the input mapping readable and opaque to the disjoint mutable destination"
     )]
     pub(crate) fn copy_to(&self, destination: &mut [u8]) -> DriverResult<()> {
         unsafe {
@@ -522,10 +526,10 @@ pub(crate) struct RequestorOutput<'owner> {
 }
 
 impl RequestorOutput<'_> {
-    /// Binds an opaque range to the active completion-owner lifetime.
-    /// # Errors
+    /// Wraps the output range under the active owner's exclusive borrow.
     ///
-    /// Returns an error when the opaque mapping does not satisfy the active output contract.
+    /// # Errors
+    /// This step adds no failure path. File-object lookup and output mapping precede it.
     fn from_active(buffer: RequestorBuffer) -> DriverResult<Self> {
         Ok(Self {
             buffer,
@@ -533,13 +537,14 @@ impl RequestorOutput<'_> {
         })
     }
 
-    /// Copies driver-owned bytes to `offset` in the requestor output.
-    /// # Errors
+    /// Publishes driver bytes at `offset` without borrowing the requestor memory as a slice.
     ///
-    /// Returns an error when the selected range exceeds the mapped output.
+    /// # Errors
+    /// Rejects range overflow or an end past the mapping. A nonempty copy also needs a writable
+    /// address and a mapping extent representable as a pointer offset.
     #[expect(
         unsafe_code,
-        reason = "the lifetime-bound IRP view discharges the raw mapped-range copy contract"
+        reason = "the exclusive owner keeps the output mapping writable and separate from the driver source"
     )]
     pub(crate) fn copy_from(&mut self, offset: usize, source: &[u8]) -> DriverResult<()> {
         unsafe {

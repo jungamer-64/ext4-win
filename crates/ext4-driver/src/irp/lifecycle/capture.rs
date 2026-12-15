@@ -169,11 +169,11 @@ impl PreparedRead {
         self.output.address()
     }
 
-    /// Copies driver-owned bytes into one checked output window.
-    /// # Errors
+    /// Publishes one output window into the mapping retained by this read.
     ///
-    /// Returns an invariant error when the selected range exceeds the captured read output or the
-    /// native copy boundary rejects it.
+    /// # Errors
+    /// Returns an invariant error for an invalid range or unusable nonempty mapping before
+    /// calling the native copy routine, which returns no status.
     pub(crate) fn copy_window(&mut self, offset: usize, source: &[u8]) -> DriverResult<()> {
         self.output.copy_window(offset, source)
     }
@@ -331,11 +331,11 @@ impl PreparedWrite {
         self.input.address()
     }
 
-    /// Snapshots one checked caller-input window into driver-owned storage.
-    /// # Errors
+    /// Copies a window from the captured write mapping into private driver storage.
     ///
-    /// Returns an invariant error when the selected range exceeds the captured write input or the
-    /// native copy boundary rejects it.
+    /// # Errors
+    /// Rejects overflow or a range beyond the original input before invoking the native copy.
+    /// The copy itself reports no status.
     pub(crate) fn copy_window(&self, offset: usize, destination: &mut [u8]) -> DriverResult<()> {
         self.input.copy_window(offset, destination)
     }

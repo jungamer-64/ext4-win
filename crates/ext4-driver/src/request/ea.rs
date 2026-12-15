@@ -853,11 +853,11 @@ fn authorize_knowledge(entries: &[WindowsEaRecord], no_ea_knowledge: bool) -> Dr
     Ok(())
 }
 
-/// Parses the set-EA input buffer.
-/// # Errors
+/// Snapshots the complete set-EA input before decoding records. An empty request needs no
+/// mapping or copy and returns an empty list.
 ///
-/// Returns an error when the IRP input buffer is unavailable or the FILE_FULL_EA_INFORMATION list is
-/// malformed.
+/// # Errors
+/// Propagates allocation, input mapping, checked copy and EA list decoding failures.
 fn parse_set_ea_entries(
     target: &ActiveIrp<'_>,
     stack: SetEaStack,

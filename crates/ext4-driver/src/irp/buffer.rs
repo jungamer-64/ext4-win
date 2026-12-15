@@ -298,14 +298,14 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         })
     }
 
-    /// Decodes one buffered device-control request without retaining an IRP stack pointer.
-    /// # Errors
+    /// Copies the raw IOCTL code and both lengths from `DeviceIoControl`. This decode does not
+    /// require a buffered method; `buffered_lengths` checks that before system-buffer access.
     ///
-    /// Returns an error when the FILE_OBJECT is absent or either buffer length is not
-    /// representable by the driver boundary.
+    /// # Errors
+    /// Rejects a missing file object or either length outside the supported buffer range.
     #[expect(
         unsafe_code,
-        reason = "IOCTL parameters are the DeviceControl arm of the stack-location C union, valid only for IRP_MJ_DEVICE_CONTROL"
+        reason = "IRP_MJ_DEVICE_CONTROL selects the DeviceIoControl union arm containing the code and both lengths"
     )]
     pub(crate) fn device_control(self) -> Result<DeviceControlStack, DriverError> {
         let stack = self.location();
@@ -472,14 +472,14 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         })
     }
 
-    /// Decodes set-file-information parameters.
-    /// # Errors
+    /// Decodes the operation before reading any class-specific inputs. Only link and rename
+    /// consult the optional target directory; only end-of-file selects `AdvanceOnly`.
     ///
-    /// Returns an error when the FILE_OBJECT is absent, the input length is invalid, or the file
-    /// information class is unsupported.
+    /// # Errors
+    /// Rejects a missing file object, unsupported class, unusable target or invalid input length.
     #[expect(
         unsafe_code,
-        reason = "set-information parameters, including the nested AdvanceOnly arm and target FILE_OBJECT, are C union fields valid only for IRP_MJ_SET_INFORMATION"
+        reason = "the SetFile class selects AdvanceOnly for end-of-file and the optional target for link or rename"
     )]
     pub(crate) fn set_file(self) -> Result<SetFileStack<'owner>, DriverError> {
         let stack = self.location();
@@ -554,11 +554,11 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         })
     }
 
-    /// Decodes query-directory parameters.
-    /// # Errors
+    /// Selects the directory cursor and emission mode. Independent enumeration takes priority
+    /// over an explicit index, then restart; otherwise the current cursor is used.
     ///
-    /// Returns an error when the FILE_OBJECT is absent, the output length is invalid, or the
-    /// directory information class is unsupported.
+    /// # Errors
+    /// Rejects a missing file object, invalid output length or unsupported record layout.
     #[expect(
         unsafe_code,
         reason = "directory query parameters are the QueryDirectory arm of the stack-location C union, valid only for IRP_MN_QUERY_DIRECTORY"
@@ -593,10 +593,12 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         })
     }
 
-    /// Returns the I/O Manager-captured filename descriptor for a queue-time owned copy.
-    /// # Errors
+    /// Projects the optional query pattern descriptor from the already selected directory
+    /// stack. A null pointer means no pattern was supplied.
     ///
-    /// Returns an error when the current stack location cannot be decoded.
+    /// # Errors
+    /// The projection returns `Ok` even for an absent pattern. Capture and decoding of the
+    /// pointed-to bytes are separate, fallible steps.
     #[expect(
         unsafe_code,
         reason = "the search pattern is a UNICODE_STRING pointer in the QueryDirectory union arm, read through the raw stack pointer during capture"
@@ -635,11 +637,11 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         })
     }
 
-    /// Decodes extended directory-change-notification parameters.
-    /// # Errors
+    /// Checks the extended notification filter and returns just the requested record layout.
     ///
-    /// Returns an error when the FILE_OBJECT is absent, the filter is invalid, or the requested
-    /// extended information class is not defined by the current WDK contract.
+    /// # Errors
+    /// Rejects a missing file object, invalid completion filter or class other than standard,
+    /// extended or full notification information.
     #[expect(
         unsafe_code,
         reason = "extended notification parameters are the NotifyDirectoryEx arm of the stack-location C union, valid only for IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX"
@@ -658,11 +660,11 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         DirectoryNotifyInformationClass::from_raw(notify.DirectoryNotifyInformationClass)
     }
 
-    /// Decodes query-EA parameters.
-    /// # Errors
+    /// Decodes the EA enumeration cursor, single-entry flag and reply capacity. An explicit
+    /// index takes precedence over restart; `query_ea_name_list` handles the list separately.
     ///
-    /// Returns an error when an EA name list pointer is missing, the FILE_OBJECT is absent, or
-    /// buffer lengths are invalid.
+    /// # Errors
+    /// Rejects a missing file object or an unrepresentable reply length.
     #[expect(
         unsafe_code,
         reason = "EA query parameters are the QueryEa arm of the stack-location C union, valid only for IRP_MJ_QUERY_EA"
@@ -735,10 +737,11 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         IrpBufferLength::from_ulong(parameters.Length)
     }
 
-    /// Returns the I/O Manager-captured EA-name list for a queue-time owned copy.
-    /// # Errors
+    /// Returns the source address and size for an owned EA selection copy. A zero length means
+    /// no list, regardless of the pointer value.
     ///
-    /// Returns an error when the list length is invalid or a non-empty list has no address.
+    /// # Errors
+    /// Rejects an unrepresentable length or a null address for a nonempty list.
     #[expect(
         unsafe_code,
         reason = "the EA name list is a raw pointer in the QueryEa union arm, read through the stack pointer during capture"
@@ -829,10 +832,11 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         })
     }
 
-    /// Decodes read parameters from the current stack location.
-    /// # Errors
+    /// Captures the read length, lock key and either an absolute offset or the current position.
     ///
-    /// Returns an error when the read stack has no FILE_OBJECT or an invalid byte count.
+    /// # Errors
+    /// Rejects a missing file object, invalid length or negative offset other than the
+    /// current-position marker. End-of-file is a write-only marker.
     #[expect(
         unsafe_code,
         reason = "read parameters and the QuadPart byte offset are C union fields of the stack location, valid only for IRP_MJ_READ"
@@ -856,10 +860,11 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         })
     }
 
-    /// Decodes write parameters from the current stack location.
-    /// # Errors
+    /// Captures the write length and lock key, leaving current-position and append markers
+    /// unresolved for the operation that owns the handle.
     ///
-    /// Returns an error when the write stack has no FILE_OBJECT or an invalid byte count.
+    /// # Errors
+    /// Rejects a missing file object, invalid length or any other negative offset.
     #[expect(
         unsafe_code,
         reason = "write parameters and the QuadPart byte offset are C union fields of the stack location, valid only for IRP_MJ_WRITE"
@@ -921,13 +926,15 @@ pub(super) fn mdl_data_buffer_address(
     Ok(address.cast())
 }
 
-/// Implements the address-selection behavior of `MmGetSystemAddressForMdlSafe`.
-/// # Errors
+/// Reuses the system address of an already mapped or nonpaged MDL. Only other MDLs
+/// reach the locked-page mapping call.
 ///
-/// Returns an error when an already-mapped MDL has no mapped address or mapping locked pages fails.
+/// # Errors
+/// Returns `InvalidParameter` for a missing advertised address or unusable mapping arguments,
+/// and `InsufficientResources` if a new mapping cannot be obtained.
 #[expect(
     unsafe_code,
-    reason = "mapping an MDL reads its flags and calls MmMapLockedPagesSpecifyCache, which mutates the descriptor outside any Rust reference"
+    reason = "raw field reads end before a new mapping can update the MDL; an existing mapping is reused"
 )]
 fn mapped_mdl_address(mdl: NonNull<wdk_sys::MDL>) -> Result<NonNull<c_void>, DriverError> {
     let flags = unsafe {

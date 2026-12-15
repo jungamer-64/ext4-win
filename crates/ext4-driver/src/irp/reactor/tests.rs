@@ -77,7 +77,7 @@ fn cancellation_preserves_native_completion() {
 )]
 #[expect(
     clippy::expect_used,
-    reason = "fixture-owned pointers and decoded request stacks are required test preconditions"
+    reason = "the saturation test needs live objects and decoded create, cleanup and close requests before queue admission"
 )]
 fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation() {
     let mut raw_device = wdk_sys::DEVICE_OBJECT::default();
@@ -190,7 +190,7 @@ fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation() {
 )]
 #[expect(
     clippy::expect_used,
-    reason = "the local IRP must be captured and both bounded slots must be available"
+    reason = "the label update must wait behind the first slot, then resume after the snapshot gate reopens"
 )]
 fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
     use crate::irp::scheduler::{Admission, AdmissionStart, HandleId, Phase, WaitCondition};
