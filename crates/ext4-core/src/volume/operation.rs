@@ -72,17 +72,18 @@ pub trait CommittedReadPass {
     ///
     /// Returns an error when the inode is not a live namespace inode or cannot be loaded.
     fn load_inode_metadata(&mut self, inode: InodeId) -> Result<super::NodeMetadataSnapshot>;
-    /// Reads every extended attribute attached to a typed node.
+    /// Reads the public xattr set of a typed node.
     /// # Errors
     ///
-    /// Returns an error when the inode or external attribute block is invalid or unavailable.
+    /// Propagates failures reading or validating the inode and its inline, block or
+    /// value-inode storage, or allocating the result.
     fn read_xattrs(&mut self, node: NodeId) -> Result<XattrSet>;
-    /// Reads one extended attribute attached to a typed node.
+    /// Returns an owned value for the selected public name, or `None` if absent.
     /// # Errors
     ///
-    /// Returns an error when attributes cannot be read or the selected value cannot be copied.
+    /// Propagates attribute read, validation and result storage failures.
     fn read_xattr(&mut self, node: NodeId, name: &XattrName) -> Result<Option<XattrValue>>;
-    /// Reads regular-file bytes into an exact caller-owned range.
+    /// Reads at most the caller's buffer length, stopping at the end of file.
     /// # Errors
     ///
     /// Returns an error when the range, extent mapping, encryption, verity proof, or storage read
@@ -112,10 +113,10 @@ pub trait CommittedReadPass {
     ///
     /// Returns an error when directory traversal or result allocation fails.
     fn read_hard_links(&mut self, target: HardLinkNodeId) -> Result<HardLinks>;
-    /// Looks up one exact ext4 child name.
+    /// Looks up a child with the directory's ext4 name semantics, including casefold.
     /// # Errors
     ///
-    /// Returns an error when the directory is invalid or its storage cannot be searched.
+    /// Propagates directory, name encoding, encryption context and child validation failures.
     fn lookup_child(&mut self, parent: DirectoryNodeId, name: &Ext4Name) -> Result<ChildLookup>;
 }
 
@@ -225,7 +226,8 @@ impl EpochReadPass<'_, '_, '_> {
     /// Observes a fully initialized, plain, contiguous regular-file payload in this epoch.
     /// This observation grants no allocation exclusion or direct-I/O authority.
     /// # Errors
-    /// Rejects empty, resident, sparse, unwritten, fragmented, protected or data-journaled files.
+    /// Rejects absent or unsuitable allocation, protected or data-journaled files and a
+    /// `security.capability` xattr. Inode, xattr and mapping reads can also fail.
     pub fn contiguous_file_storage(
         &mut self,
         file: FileNodeId,
@@ -273,7 +275,8 @@ impl EpochReadPass<'_, '_, '_> {
     /// Reads complete metadata of one namespace inode whose node kind is not yet known.
     /// # Errors
     ///
-    /// Returns an error when the inode does not identify a live namespace inode.
+    /// Rejects metadata-owned and invalid identities. Propagates inode reads, authentication
+    /// and parsing failures.
     pub fn load_inode_metadata(&mut self, inode: InodeId) -> Result<super::NodeMetadataSnapshot> {
         self.view.load_inode_metadata(inode)
     }
@@ -310,26 +313,29 @@ impl EpochReadPass<'_, '_, '_> {
         Ok((metadata, xattrs))
     }
 
-    /// Reads every extended attribute attached to one typed node.
+    /// Reads the public xattrs for the inode identified by `node`.
     /// # Errors
     ///
-    /// Returns an error when storage is incomplete or the xattr representation is invalid.
+    /// Propagates failures reading the inode or xattr storage, validating separately stored
+    /// values or allocating the public set.
     pub fn read_xattrs(&mut self, node: NodeId) -> Result<XattrSet> {
         self.view.read_inode_xattrs(node.inode())
     }
 
-    /// Reads one extended attribute attached to one typed node.
+    /// Looks up one name in a complete public xattr snapshot. An absent name returns `None`.
     /// # Errors
     ///
-    /// Returns an error when storage is incomplete or the xattr representation is invalid.
+    /// Propagates errors loading or validating any entry in the set, allocating the snapshot
+    /// or extracting a match from its checked position.
     pub fn read_xattr(&mut self, node: NodeId, name: &XattrName) -> Result<Option<XattrValue>> {
         self.view.read_inode_xattr(node.inode(), name)
     }
 
-    /// Reads regular-file bytes into an exact caller-owned range.
+    /// Reads up to `out.len()` bytes at the requested file offset, stopping at EOF.
     /// # Errors
     ///
-    /// Returns an error when storage is incomplete or the file mapping is invalid.
+    /// Propagates stale file identity, mapping and storage failures. Protected files can also
+    /// fail key lookup, decryption or verification of the requested blocks.
     pub fn read_file(
         &mut self,
         file: FileNodeId,
@@ -343,16 +349,18 @@ impl EpochReadPass<'_, '_, '_> {
     /// Reads one symbolic-link target into an owned byte vector.
     /// # Errors
     ///
-    /// Returns an error when storage is incomplete or the target is invalid.
+    /// Rejects a stale symlink or unsupported payload protection. Reading inline or mapped
+    /// bytes and allocating the target can fail.
     pub fn read_symlink(&mut self, symlink: SymlinkNodeId) -> Result<Vec<u8>> {
         let symlink = self.view.load_symlink(symlink)?;
         self.view.read_symlink(&symlink)
     }
 
-    /// Reads one bounded live-directory page.
+    /// Advances the reader to one projected live entry, or returns `None` at the end.
     /// # Errors
     ///
-    /// Returns an error when storage is incomplete or directory traversal/projection fails.
+    /// Propagates directory traversal, entry validation, name projection, storage and
+    /// allocation failures.
     pub fn next_directory_entry(
         &mut self,
         reader: &mut DirectoryReader,
@@ -363,15 +371,17 @@ impl EpochReadPass<'_, '_, '_> {
     /// Enumerates every reachable hard link to a non-directory inode.
     /// # Errors
     ///
-    /// Returns an error when storage is incomplete or namespace invariants fail.
+    /// Rejects a stale target, a directory visited twice, no matching entries or a link count
+    /// that disagrees with the scan. Directory reads, name projection and allocation can fail.
     pub fn read_hard_links(&mut self, target: HardLinkNodeId) -> Result<HardLinks> {
         self.view.read_hard_links(target, self.crypto)
     }
 
-    /// Looks up one exact ext4 child name.
+    /// Searches under the loaded parent using its ext4 comparison and encryption rules.
     /// # Errors
     ///
-    /// Returns an error when storage is incomplete or the directory is invalid.
+    /// Propagates parent and entry reads, name preparation or projection, and child validation
+    /// failures. A valid search with no match returns `ChildLookup::NotFound`.
     pub fn lookup_child(
         &mut self,
         parent: DirectoryNodeId,

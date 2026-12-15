@@ -379,19 +379,20 @@ impl EpochReadView<'_, '_> {
         }
     }
 
-    /// Reads all extended attributes attached to an inode.
+    /// Reads the live inode and returns its public attributes, excluding private ext4 slots.
     ///
     /// # Errors
-    /// Returns an error when the inode or its external xattr block is malformed.
+    /// Propagates live-inode, xattr decoding, value-inode, storage and allocation failures.
     pub(super) fn read_inode_xattrs(&mut self, inode_id: InodeId) -> Result<XattrSet> {
         let inode = self.read_live_inode_record(inode_id)?;
         Ok(self.read_inode_xattrs_from_live(&inode)?.into_public())
     }
 
-    /// Reads one extended attribute value by name.
+    /// Moves the matching value out of a temporary public attribute set. A missing name yields
+    /// `None`; removing it from the snapshot does not alter the inode.
     ///
     /// # Errors
-    /// Returns an error when the inode or its external xattr block is malformed.
+    /// Propagates errors reading the full set and checking the selected vector position.
     pub(super) fn read_inode_xattr(
         &mut self,
         inode_id: InodeId,
@@ -470,11 +471,12 @@ impl EpochReadView<'_, '_> {
             .decrypt_name(name, crypto)
     }
 
-    /// Rejects protected plaintext data access until crypto and verification paths exist.
+    /// Checks payload protection for the symlink path, which does not run the regular-file
+    /// decryption or Merkle verification pipeline.
     /// # Errors
     ///
-    /// Returns an error when the inode is encrypted or verity-protected, including the missing-key
-    /// case for encrypted payloads.
+    /// For encrypted data, key or context lookup errors take precedence over
+    /// `UnsupportedEncryption`. A verity-only payload returns `UnsupportedVerity`.
     pub(super) fn reject_unsupported_protected_payload_access(
         &mut self,
         inode: &Inode,
@@ -533,8 +535,9 @@ impl EpochReadView<'_, '_> {
 
     /// Validates an initialized, contiguous regular-file payload for an external fixed-map owner.
     /// # Errors
-    /// Rejects absent initialized allocation, resident data, sparse/unwritten or fragmented ranges,
-    /// protected files and data-journaled payloads.
+    /// Requires a published epoch and initialized, contiguous storage. Rejects
+    /// `security.capability`, resident data, holes, unwritten extents, protected files and
+    /// journaled data. Inode and xattr reads and extent mapping can fail before admission.
     pub(super) fn contiguous_file_storage(
         &mut self,
         id: FileNodeId,
@@ -637,10 +640,12 @@ impl EpochReadView<'_, '_> {
         }))
     }
 
-    /// Reads file bytes from a typed regular file node.
+    /// Reads file contents through Merkle verification when required, using the plaintext
+    /// reader otherwise.
     ///
     /// # Errors
-    /// Returns an error when the file extent mapping cannot be traversed.
+    /// Propagates range, storage, allocation and mapping errors. Protected files can require
+    /// key resolution, decryption, descriptor validation and proof verification.
     pub(super) fn read_file(
         &mut self,
         file: &FileNode,
@@ -654,10 +659,11 @@ impl EpochReadView<'_, '_> {
         self.read_inode_plaintext_data(file.inode(), offset, out, crypto)
     }
 
-    /// Reads a typed symlink target as bytes.
+    /// Copies a fast symlink from the inode or reads its mapped target from offset zero.
     ///
     /// # Errors
-    /// Returns an error when the symlink target cannot be read.
+    /// Rejects unsupported payload protection. Size conversion, inline bounds, target
+    /// allocation and mapped reads can fail.
     pub(super) fn read_symlink(&mut self, symlink: &SymlinkNode) -> Result<Vec<u8>> {
         self.reject_unsupported_protected_payload_access(symlink.inode())?;
         let len = symlink.size().to_usize()?;
@@ -858,12 +864,12 @@ impl EpochReadView<'_, '_> {
         }
     }
 
-    /// Reads only the requested fs-verity data blocks and authenticates each Merkle proof to the
-    /// descriptor root before publishing bytes to `out`.
+    /// Authenticates each requested fs-verity block to the descriptor root before copying its
+    /// requested bytes into `out`. If a later block fails, the verified prefix can remain in `out`.
     /// # Errors
     ///
-    /// Returns an error when metadata layout, encrypted plaintext recovery, proof traversal, or a
-    /// data/Merkle digest is invalid.
+    /// Propagates data or proof reads, decryption, allocation and hash-provider errors, and
+    /// rejects a malformed layout or a digest mismatch.
     pub(super) fn read_verified_file(
         &mut self,
         file: &FileNode,
@@ -999,11 +1005,12 @@ impl EpochReadView<'_, '_> {
         ))
     }
 
-    /// Reads and validates the fixed fs-verity descriptor without loading the stored Merkle tree.
+    /// Locates the descriptor from the post-EOF length tail and checks its image, including
+    /// signature framing, without loading the stored Merkle tree.
     /// # Errors
     ///
-    /// Returns an error when the post-EOF tail, descriptor slot, or descriptor-derived layout is
-    /// malformed.
+    /// Propagates descriptor reads, decryption and buffer allocation failures. Rejects a
+    /// malformed tail or descriptor, or a layout inconsistent with the file and metadata end.
     fn read_verity_descriptor(
         &mut self,
         file: &FileNode,
@@ -1061,7 +1068,8 @@ impl EpochReadView<'_, '_> {
     /// Authenticates one zero-padded data block through every stored Merkle level.
     /// # Errors
     ///
-    /// Returns `VerityMismatch` for any data, proof-slot, proof-block, or root mismatch.
+    /// A child or root digest mismatch returns `VerityMismatch`. Invalid proof geometry,
+    /// missing block data, decryption and provider failures remain distinct errors.
     fn verify_verity_data_block(
         &mut self,
         plan: &mut VerityReadPlan,
@@ -1113,13 +1121,12 @@ impl EpochReadView<'_, '_> {
 
     /// Enumerates the authoritative directory names of one hard-linkable inode.
     ///
-    /// Traversal is iterative so the future cannot retain an unbounded async recursion chain. The
-    /// completed scan is checked against the inode link count before it becomes a [`HardLinks`].
+    /// An explicit stack visits directories from the root. The scan must find at least one
+    /// link and exactly the count recorded on the target inode.
     ///
     /// # Errors
-    /// Returns an error when the target is stale, a directory cannot be read, the directory graph
-    /// contains a non-special cycle, allocation fails, or fewer reachable links exist than the
-    /// inode advertises.
+    /// Rejects a stale target, a directory reached twice outside the dot entries or any
+    /// link-count mismatch. Directory reads, name projection and result allocation can fail.
     pub(super) fn read_hard_links(
         &mut self,
         target: HardLinkNodeId,
@@ -1226,13 +1233,14 @@ impl EpochReadView<'_, '_> {
         )
     }
 
-    /// Looks up an exact ext4 child name under a directory.
+    /// Searches with the parent directory's ext4 comparison and encryption rules.
     ///
     /// A FIFO, socket or device child carries no fscrypt policy of its own, so an encrypted
     /// parent's policy constrains only regular, directory and symlink children.
     ///
     /// # Errors
-    /// Returns an error for unreadable directory entries or an incompatible child encryption policy.
+    /// Rejects verity on the parent, an invalid namespace target or an incompatible child
+    /// policy. Propagates name preparation, directory reads, projection and allocation failures.
     pub(super) fn lookup_child(
         &mut self,
         parent: &DirectoryNode,
@@ -1403,11 +1411,12 @@ impl EpochReadView<'_, '_> {
         }
     }
 
-    /// Reads and decrypts bytes from an fscrypt inode stream.
+    /// Decrypts initialized full blocks directly into the target. A span with a partial block
+    /// reserves one scratch block first. Holes and unwritten extents yield zeroes.
     /// # Errors
     ///
-    /// Returns an error when stream range arithmetic fails, a mapped block cannot be read, or block
-    /// decryption fails.
+    /// Propagates scratch allocation, coordinate, extent mapping, device read and decryption
+    /// failures. Earlier chunks can already have reached the output on error.
     pub(super) fn read_encrypted_inode_stream_range(
         &mut self,
         contents_key: &FscryptContentsKey,
@@ -1710,11 +1719,12 @@ impl EpochReadView<'_, '_> {
         self.read_inode_stream_range(&mut mapping, 0, &mut bytes)?;
         reference.admit_value(&header, bytes, self.superblock.checksum_seed().as_u32())
     }
-    /// Reads all xattr storage locations referenced by a live inode.
+    /// Resolves inline and external attributes, including values stored in separate inodes.
+    /// With xattrs disabled, returns an empty set without consulting those storage locations.
     /// # Errors
     ///
-    /// Returns an error when inline xattrs, the external xattr pointer, external block I/O, or
-    /// merged xattr namespaces are malformed.
+    /// Propagates storage and allocation failures, invalid regions, pointers or value-inode
+    /// references, checksum failures and conflicts merging inline and external entries.
     pub(super) fn read_inode_xattrs_from_live(
         &mut self,
         raw_inode: &LiveInodeRecord,
@@ -1825,7 +1835,7 @@ mod tests {
     /// Fails if a pass does not suspend or requests a different fixture offset or width.
     #[expect(
         clippy::panic_in_result_fn,
-        reason = "the harness compares completed reads and packed bits with the fixture"
+        reason = "the replay helper asserts suspension and each requested block range while fixture I/O errors propagate to the harness"
     )]
     fn replay_cluster_bitmap(
         image: &mut std::fs::File,
@@ -1867,6 +1877,7 @@ mod tests {
             .read_cluster_bitmap(start, output)
     }
 
+    /// Checks a short final group, clipping to a small output and packing across a group boundary.
     /// # Errors
     /// Returns fixture I/O, geometry, checksum or replay failures.
     /// # Panics
@@ -1874,7 +1885,7 @@ mod tests {
     #[test]
     #[expect(
         clippy::panic_in_result_fn,
-        reason = "the harness compares completed reads and packed bits with the fixture"
+        reason = "packed bits, the short-group tail and boundary alignment are fixture assertions rather than recoverable storage failures"
     )]
     fn cluster_bitmap_replays_a_full_group_and_packs_the_short_final_group() -> Result<()> {
         let (mut image, length, epoch) = two_group_image(false)?;
@@ -1911,6 +1922,7 @@ mod tests {
         Ok(())
     }
 
+    /// Checks complete groups and a byte-aligned partial first group with excess output space.
     /// # Errors
     /// Returns fixture I/O, geometry, checksum or replay failures.
     /// # Panics
