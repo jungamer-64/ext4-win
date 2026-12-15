@@ -88,7 +88,8 @@ pub(crate) fn directory_key(metadata: ext4_core::NodeMetadataSnapshot) -> u64 {
 }
 
 impl NameTunnel {
-    /// Allocates and initializes the native cache before the volume is published.
+    /// Initializes the volume tunnel before publication. The host stand-in retains no native cache
+    /// and always reports a lookup miss.
     /// # Errors
     /// Returns native nonpaged allocation failure.
     #[cfg_attr(
@@ -114,7 +115,8 @@ impl NameTunnel {
 
     /// Restores an advisory cache hit without granting any namespace or mutation authority.
     /// # Errors
-    /// Returns native lookup failure or a cached payload outside the Windows/ext4 codec domain.
+    /// Rejects an unrepresentable name length, a failed native lookup or malformed cached alias
+    /// data. An absent entry is `Ok(None)`, not a lookup failure.
     #[cfg_attr(
         not(test),
         expect(

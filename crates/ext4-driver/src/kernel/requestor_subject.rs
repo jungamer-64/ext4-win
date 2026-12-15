@@ -24,14 +24,16 @@ enum NotificationTraversalAuthority {
 }
 
 impl NotificationSubject {
-    /// Captures traversal bypass or the effective subject before queue publication.
+    /// Captures traversal authority before queueing. A successful null context means bypass,
+    /// not a missing or failed token capture.
     /// # Safety
     /// The active dispatch must retain the device and IRP through this call.
     /// # Errors
-    /// Returns a context or allocation failure before delegation to FsRtl.
+    /// Preserves a failed native status in `SecurityCheckFailed`. Host tests cannot capture a
+    /// requestor and return `NotSupported`.
     #[expect(
         unsafe_code,
-        reason = "native capture borrows the active IRP and device for effective-token capture"
+        reason = "the native notification helper borrows the live IRP and device and returns either a token context or a null bypass marker"
     )]
     pub(crate) unsafe fn capture(
         device: KernelDevice,
@@ -67,7 +69,8 @@ impl NotificationSubject {
         }
     }
 
-    /// Transfers the captured tokens and matching pool allocation to FsRtl at PASSIVE_LEVEL.
+    /// Returns null for bypass. Otherwise transfers the tokens and allocation to FsRtl at
+    /// `PASSIVE_LEVEL`, leaving no Rust owner to release them.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
@@ -102,7 +105,8 @@ impl RequestorSubject {
     /// # Safety
     /// The active dispatch must retain the device and IRP through this call.
     /// # Errors
-    /// Returns a context or allocation failure before taking ownership of the subject.
+    /// A native failure becomes `SecurityCheckFailed`. Unlike notification bypass, a successful
+    /// null output violates this capture contract. The host stub returns `NotSupported`.
     #[expect(
         unsafe_code,
         reason = "native capture retains tokens and a device-referenced release work item"
@@ -135,7 +139,9 @@ impl RequestorSubject {
 
     /// Evaluates the captured token as a user, independently of the rights requested at open.
     /// # Errors
-    /// Ordinary denials remove candidates. Descriptor, token and monitor errors fail the query.
+    /// Ordinary denials remove candidates; a final denial yields a zero mask. Descriptor or
+    /// monitor failures and inconsistent grant results fail the query. The host stub cannot
+    /// probe captured tokens.
     #[cfg_attr(
         not(test),
         expect(
@@ -227,7 +233,8 @@ impl RequestorSubject {
 
     /// Requires attribute-write access to the exact replacement descriptor using the captured subject.
     /// # Errors
-    /// Returns the Security Reference Monitor's denial; no namespace mutation has been staged.
+    /// Propagates descriptor preparation or native access-check failure before namespace changes.
+    /// Host fixtures return `NotSupported`.
     #[cfg_attr(
         not(test),
         expect(

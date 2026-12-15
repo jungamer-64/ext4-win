@@ -1088,7 +1088,8 @@ fn query_usize_property(algorithm: &OwnedAlgorithmHandle, property: &[u16]) -> D
 /// Sets one NUL-terminated UTF-16 algorithm property during mount construction.
 /// # Errors
 ///
-/// Returns an error when the property byte length is not representable or CNG rejects the value.
+/// A value too long for the native byte count returns `InvalidBufferSize`. CNG memory failures
+/// map to `InsufficientResources`; other failures become `Core(CryptographicFailure)`.
 #[expect(
     unsafe_code,
     reason = "property updates pass raw NUL-terminated UTF-16 strings to the CNG ABI"
@@ -1119,7 +1120,8 @@ fn set_wide_property(
 /// Sets one NUL-terminated UTF-16 key property in the ext4-core failure domain.
 /// # Errors
 ///
-/// Returns an error when the property byte length is not representable or CNG rejects the value.
+/// Returns `ArithmeticOverflow` if the UTF-16 value length in bytes does not fit the native
+/// count. Any rejected key update returns `CryptographicFailure`.
 #[expect(
     unsafe_code,
     reason = "property updates pass raw NUL-terminated UTF-16 strings to the CNG ABI for a generated key object"
@@ -1147,7 +1149,8 @@ fn set_wide_property_core(object: *mut c_void, property: &[u16], value: &[u16]) 
 /// Sets one `ULONG` key property in the ext4-core failure domain.
 /// # Errors
 ///
-/// Returns an error when the ABI length is not representable or CNG rejects the value.
+/// Fails with `ArithmeticOverflow` if the size of the scalar cannot be encoded, or with
+/// `CryptographicFailure` if CNG rejects the key update.
 #[expect(
     unsafe_code,
     reason = "property updates pass raw ULONG storage to the CNG ABI for a generated key object"
@@ -1200,7 +1203,7 @@ fn cng_status_to_core(status: NTSTATUS) -> Ext4Result<()> {
 /// Returns native random-source failure or a buffer length outside the native byte-count domain.
 #[expect(
     unsafe_code,
-    reason = "the synchronous CNG RNG boundary owns the exclusive output slice"
+    reason = "CNG borrows the exclusive output pointer for the checked byte count; no ownership of the slice is transferred"
 )]
 pub(crate) fn random_bytes(output: &mut [u8]) -> Ext4Result<()> {
     let output_bytes = u32::try_from(output.len()).map_err(|_| Error::ArithmeticOverflow)?;

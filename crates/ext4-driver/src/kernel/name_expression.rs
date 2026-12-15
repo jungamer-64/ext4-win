@@ -42,9 +42,11 @@ fn upcase(unit: u16) -> u16 {
     }
 }
 
-/// Evaluates an expression without changing either input; insensitive expressions are uppercase.
+/// Evaluates two immutable counted strings. For insensitive matching, the caller supplies an
+/// already uppercase expression; the candidate name need not be uppercase.
 /// # Errors
-/// Returns invalid-buffer-size for oversized counted strings or a native evaluation failure.
+/// Oversized inputs return `InvalidBufferSize`; a failed native evaluation instead preserves
+/// its status in `NameExpressionFailure`.
 #[expect(
     unsafe_code,
     reason = "bounded immutable UTF-16 slices remain live through the native expression call"
