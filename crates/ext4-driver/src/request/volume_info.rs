@@ -327,7 +327,8 @@ impl CallerCapacity {
 
     /// Intersects physical capacity with the hard limit and any expired soft limit.
     /// # Errors
-    /// Returns an invalid allocation-unit width or an unrepresentable projection.
+    /// Propagates allocation-unit conversion errors only when a limit applies. Without a hard limit
+    /// or expired soft limit, capacity is unchanged.
     fn apply_quota(
         &mut self,
         geometry: VolumeGeometry,
@@ -351,7 +352,9 @@ impl CallerCapacity {
 
     /// Converts the effective byte allowance to whole physical allocation units.
     /// # Errors
-    /// Returns an invalid allocation-unit width or an unrepresentable projection.
+    /// A zero cluster width or failed conversion back to `u64` is an invariant violation. Counts
+    /// are capped by the existing physical totals before narrowing; over-quota usage leaves zero
+    /// available units.
     fn apply_space_limit(
         &mut self,
         geometry: VolumeGeometry,
@@ -401,11 +404,11 @@ fn pack_capacity(
     }
 }
 
-/// Executes volume information mutations.
+/// Completes an unchanged label or stages a change with its pending VPB publication.
 /// # Errors
 ///
-/// Requires a live direct-volume open with `FILE_WRITE_DATA` on this mount, including for a
-/// request that leaves the current label unchanged.
+/// A live direct-volume open with `FILE_WRITE_DATA` on this mount is required even for an
+/// unchanged label. Propagates label decoding, mutation staging and VPB preparation failures.
 pub(crate) fn set(
     mut request: PendingIrpLease<'_>,
     operations: &MountedVolumeAccess<'_>,
