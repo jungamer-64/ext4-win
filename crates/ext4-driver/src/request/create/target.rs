@@ -714,11 +714,12 @@ fn resolve_final_node(
     }
 }
 
-/// Splits non-root path units into validated Windows components.
+/// Records each component and its unparsed suffix length. An empty path yields no
+/// components, and one separator after the final name adds no empty component.
 /// # Errors
 ///
-/// Returns an error when any component is empty or not representable in the Windows namespace
-/// domain.
+/// Rejects empty interior or invalid Windows components. Suffix length conversion and
+/// storage for names and component descriptors can also fail.
 fn path_components(units: &[u16]) -> DriverResult<DriverVec<CreatePathComponent>> {
     if units.is_empty() {
         return Ok(DriverVec::new());

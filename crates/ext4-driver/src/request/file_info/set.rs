@@ -3082,21 +3082,22 @@ impl RenameInformationFormat {
     }
 }
 
-/// Non-empty root-relative Windows path.
+/// Nonempty rename or hard-link path relative to the selected resolution base.
 #[derive(Debug, Eq, PartialEq)]
 struct NonEmptyWindowsPath {
-    /// Parent path components from root to target parent.
+    /// Intermediate directories between the selected base and the final name.
     parents: DriverVec<WindowsName>,
-    /// Final path component being renamed to.
+    /// Leaf name to create or replace.
     target_name: WindowsName,
 }
 
 impl NonEmptyWindowsPath {
-    /// Splits a root-relative UTF-16 path into validated Windows components.
+    /// Splits the path remaining after the caller has selected the starting directory.
+    /// The last component names the target; preceding components select its parent.
     /// # Errors
     ///
-    /// Returns an error when the path is empty after root separators are removed or any component is
-    /// not a valid Windows name.
+    /// Rejects empty input and leading, repeated or trailing separators. Windows name
+    /// validation and allocation of the components or parent list can also fail.
     fn from_utf16_path(units: &[u16]) -> DriverResult<Self> {
         if units.is_empty()
             || units
@@ -3121,7 +3122,7 @@ impl NonEmptyWindowsPath {
         })
     }
 
-    /// Parent path components from root to target parent.
+    /// Returns the components to traverse before resolving the leaf.
     fn parents(&self) -> &[WindowsName] {
         self.parents.as_slice()
     }
@@ -3162,10 +3163,10 @@ fn has_root_directory(bytes: &[u8]) -> DriverResult<bool> {
     .any(|byte| *byte != 0))
 }
 
-/// Decodes little-endian UTF-16 units from a byte buffer.
+/// Copies complete little-endian code units without interpreting surrogate pairs.
 /// # Errors
 ///
-/// Returns an error when `bytes` has an odd length or cannot be split into two-byte units.
+/// Rejects a partial final unit. Reserving or filling the output vector can fail.
 fn utf16_units_from_le_bytes(bytes: &[u8]) -> DriverResult<DriverVec<u16>> {
     if bytes.len() & 1 != 0 {
         return Err(DriverError::InvalidParameter);

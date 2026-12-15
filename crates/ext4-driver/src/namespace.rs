@@ -9,9 +9,9 @@ use ext4_core::{
     DirectoryScanCursor, Ext4Name, NodeId,
 };
 
-/// Resolves exact ext4 spelling before applying the caller's Windows comparison policy. A
-/// case-sensitive directory admits only that exact spelling, whatever the caller requested.
-/// Every path uses one restart-local read pass; no name or candidate survives an epoch change.
+/// Tries the parent's ext4 lookup first, including its own casefold rules. Only an allowed
+/// insensitive fallback scans visible names, then short aliases if no visible name matched.
+/// Each scan and final lookup use the same restart-local read pass.
 /// # Errors
 /// Returns encoding, ext4 traversal, allocation or ambiguous-name failures.
 pub(crate) fn lookup_child(
@@ -68,11 +68,12 @@ pub(crate) struct WindowsName {
 }
 
 impl WindowsName {
-    /// Validates and stores a Windows UTF-16 lookup component.
+    /// Checks Windows component syntax and retains a copy of the UTF-16 units. Unicode
+    /// decoding and the ext4 byte limit are deferred to conversion.
     ///
     /// # Errors
-    /// Returns an error when the requested component is empty or contains a
-    /// separator or wildcard character that is not a file-name component.
+    /// Rejects an empty component or a forbidden Windows code unit and propagates allocation
+    /// failure when storing the validated units.
     pub(crate) fn from_utf16(utf16: &[u16]) -> DriverResult<Self> {
         Self::validate_units(utf16.iter().copied())?;
         Ok(Self {
@@ -175,8 +176,8 @@ impl WindowsName {
     /// Converts this Windows name to the ext4 UTF-8 name stored on disk.
     ///
     /// # Errors
-    /// Returns an error when the Windows UTF-16 contains an unpaired surrogate
-    /// or the encoded ext4 name violates ext4 component limits.
+    /// Reports unpaired surrogates and length overflow during the first pass. Reserving the
+    /// encoded bytes, writing them and validating or copying the ext4 component can fail.
     pub(crate) fn to_ext4(&self) -> DriverResult<Ext4Name> {
         let (length, chars) = Self::ext4_chars(self.utf16.iter().copied())?;
         let mut bytes = DriverVec::try_with_capacity(length)?;
