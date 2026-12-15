@@ -2,7 +2,8 @@
 
 use super::*;
 
-/// Explicit ownership phase of one flush request.
+/// A file-specific oplock check can temporarily take the IRP. Cache writeback and lower
+/// flushes keep it here, alongside the scope needed to interpret completion.
 #[derive(Debug)]
 enum FlushOperationState {
     /// IRP target has not yet been validated on the reactor thread.
@@ -28,18 +29,18 @@ enum FlushOperationState {
         /// Validated durability scope resumed after successful cache writeback.
         scope: crate::state::VolumeFlushScope,
     },
-    /// IRP waits behind the selected volume durability barrier.
+    /// Filesystem scope waits for volume durability. Raw-device flushes bypass this wait.
     Waiting {
         /// Unique top-level completion authority.
         owned: OwnedIrp,
     },
-    /// One filesystem flush is owned by a lower completion envelope.
+    /// A lower flush is outstanding; the operation retains the original upper IRP.
     InFlight {
         /// Unique top-level completion authority.
         owned: OwnedIrp,
         /// Identity of the exact lower flush.
         expected: StorageRequestIdentity,
-        /// Mounted journal or terminal raw device whose flush is being observed.
+        /// Distinguishes filesystem errors from failures attributed to a raw-volume target.
         scope: crate::state::VolumeFlushScope,
     },
     /// Terminal completion consumed the IRP.

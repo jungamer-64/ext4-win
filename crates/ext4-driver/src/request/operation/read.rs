@@ -94,7 +94,8 @@ impl PreparedReadRequest {
     }
 }
 
-/// Explicit ownership phase of one top-level read operation.
+/// An oplock check takes the IRP but leaves the read transcript here. A cached read
+/// instead gives the worker the IRP and keeps the range needed to publish its result.
 #[derive(Debug)]
 enum ReadOperationState {
     /// A non-paging data read is ready to transfer its IRP to the stream oplock package.
@@ -165,7 +166,7 @@ struct ReadRequestOperation {
     direct_scratch: DirectReadScratch,
     /// One lazy output buffer for this operation's bitmap, retrieval, or range query.
     allocation_scratch: AllocationQueryScratch,
-    /// Explicit operation phase.
+    /// Range writeback and purge retain both the IRP and the transcript across the wait.
     state: ReadOperationState,
 }
 
