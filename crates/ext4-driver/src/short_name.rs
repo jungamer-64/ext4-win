@@ -493,13 +493,17 @@ fn available<R: CommittedReadPass>(
     mut sibling_alias: impl FnMut(&mut R, &Ext4Name, NodeId) -> DriverResult<Option<ShortName>>,
 ) -> DriverResult<bool> {
     let windows = alias.windows_name()?;
+    let lookup = NameCase::Insensitive.lookup(&windows);
     let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
     while let Some(entry) = read.next_directory_entry(&mut reader)? {
-        if entry.entry().name() == name {
+        let sibling = entry.entry().name();
+        if sibling == name {
             continue;
         }
-        if let Ok(long) = WindowsName::from_ext4(entry.entry().name())
-            && NameCase::Insensitive.lookup(&windows).matches(&long)
+        // Preserve the old projection admission on a hit, including skipping a
+        // failed allocation and continuing to the sibling's stored alias.
+        if lookup.matches_visible_ext4(sibling).unwrap_or_default()
+            && WindowsName::from_ext4(sibling).is_ok()
         {
             return Ok(false);
         }
