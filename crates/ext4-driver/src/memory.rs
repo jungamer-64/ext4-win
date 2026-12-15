@@ -188,7 +188,8 @@ pub(crate) struct SensitiveBytes<A: Allocator = Global> {
 impl SensitiveBytes<Global> {
     /// Captures secret bytes with the driver's nonpaged global allocator.
     /// # Errors
-    /// Returns invalid capacity or allocation failure without copying input bytes.
+    /// Capacity and allocation failures precede copying. If filling the reserved buffer
+    /// fails, the owner erases any initialized prefix before releasing it.
     pub(crate) fn try_copied_from_slice(source: &[u8]) -> DriverResult<Self> {
         Self::try_copied_from_slice_in(source, Global)
     }
@@ -271,7 +272,8 @@ impl<T> KernelVec<T, Global> {
     /// Copies a slice into a newly allocated vector.
     /// # Errors
     ///
-    /// Returns an error when reserving or filling the destination vector fails.
+    /// Propagates reservation or append failure from `try_copied_from_slice_in` with the
+    /// global allocator.
     pub(crate) fn try_copied_from_slice(source: &[T]) -> DriverResult<Self>
     where
         T: Copy,
@@ -282,7 +284,8 @@ impl<T> KernelVec<T, Global> {
     /// Builds a vector filled with `len` bitwise copies of `value`.
     /// # Errors
     ///
-    /// Returns an error when reserving or filling the destination vector fails.
+    /// Propagates reservation or fill failure from `try_repeated_copy_in` with the global
+    /// allocator.
     pub(crate) fn try_repeated_copy(value: T, len: usize) -> DriverResult<Self>
     where
         T: Copy,
@@ -436,7 +439,8 @@ where
     /// This does not call `Clone`. Elements are copied by value from the slice.
     /// # Errors
     ///
-    /// Returns an error when reservation fails or the reserved-capacity invariant is violated.
+    /// Reservation failure leaves the length unchanged. If a reserved push violates the
+    /// capacity invariant, earlier elements from this slice have already been appended.
     pub(crate) fn try_extend_from_copy_slice(&mut self, source: &[T]) -> DriverResult<()>
     where
         T: Copy,
@@ -456,8 +460,9 @@ where
     /// types cannot implement `Drop`.
     /// # Errors
     ///
-    /// Returns an error when growth reservation fails or the reserved-capacity invariant is
-    /// violated.
+    /// Shrinking cannot fail. Growth reserves the whole difference before appending;
+    /// reservation failure leaves the length unchanged. A capacity invariant failure
+    /// during filling can leave an appended prefix.
     pub(crate) fn try_resize_copy(&mut self, new_len: usize, value: T) -> DriverResult<()>
     where
         T: Copy,
@@ -503,7 +508,8 @@ where
     /// Copies a slice into a newly allocated vector using the provided allocator.
     /// # Errors
     ///
-    /// Returns an error when reserving or filling the destination vector fails.
+    /// Reserving space for the source can fail. A failed append drops the local vector
+    /// rather than returning a partial copy.
     pub(crate) fn try_copied_from_slice_in(source: &[T], allocator: A) -> DriverResult<Self>
     where
         T: Copy,
@@ -516,7 +522,8 @@ where
     /// Builds a vector filled with `len` bitwise copies of `value`.
     /// # Errors
     ///
-    /// Returns an error when reserving or filling the destination vector fails.
+    /// Reserving space for `len` values can fail. If filling the reserved slots fails,
+    /// the local vector is dropped rather than returned partially filled.
     pub(crate) fn try_repeated_copy_in(value: T, len: usize, allocator: A) -> DriverResult<Self>
     where
         T: Copy,
@@ -544,13 +551,14 @@ where
     }
 }
 
-/// Allocates one boxed value after the heap slot has already been reserved.
+/// Reserves a box slot before calling `build`, then writes the completed value into it.
 ///
 /// `build` is still arbitrary code. This function converts allocation failure and explicit builder
 /// failure into [`DriverError`]; it does not make `build` panic-free.
 /// # Errors
 ///
-/// Returns an error when box allocation fails or `build` returns an error.
+/// An allocation failure skips `build`. A builder error is propagated and the unused
+/// slot is released.
 pub(crate) fn boxed_try_with_in<T, A, F>(allocator: A, build: F) -> DriverResult<Box<T, A>>
 where
     A: Allocator,
