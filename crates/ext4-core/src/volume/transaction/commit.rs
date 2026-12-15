@@ -274,6 +274,11 @@ impl MetadataMutation<'_, '_> {
             let resource = MutationResource::inode(inode_id);
             observed.include(resource, coordinator.resource_version(resource))?;
         }
+        // Journal postimages and node projections now own their contents.
+        drop(self.inode_updates);
+        drop(self.extent_updates);
+        drop(self.xattr_updates);
+
         for delta in &self.group_deltas {
             let resource = MutationResource::block_group(delta.group);
             observed.include(resource, coordinator.resource_version(resource))?;
