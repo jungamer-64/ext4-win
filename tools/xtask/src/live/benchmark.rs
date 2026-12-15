@@ -104,7 +104,8 @@ fn open(path: &Path, mode: TransferMode) -> io::Result<File> {
 
 /// Seeds the independently generated fixture's fixed block body.
 /// # Errors
-/// Returns an unrepresentable host index.
+/// Propagates the checked byte conversion. Reducing each position modulo 251 bounds it to
+/// `0..=250`, even when the host index itself exceeds a byte.
 fn seed(bytes: &mut [u8]) -> io::Result<()> {
     for (position, byte) in bytes.iter_mut().enumerate() {
         *byte = u8::try_from(position % 251).map_err(io::Error::other)?;

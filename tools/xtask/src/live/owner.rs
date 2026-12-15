@@ -504,7 +504,9 @@ fn run_dif(command: Command, description: &str) -> TaskResult<()> {
 
 /// Releases this session's current-boot DIF settings after image departure.
 /// # Errors
-/// Leaves the boot ownership in place when Verifier does not confirm cleanup.
+/// Requires observed image departure before releasing a recorded effect. Boot queries, runtime
+/// cleanup, idle confirmation and phase publication can fail. A named selection from the current
+/// boot stays recorded until a reboot.
 fn release_runtime_verifier(session: &mut Session<LiveState>) -> TaskResult<()> {
     let Some(effect) = session.state().verifier_effect.as_ref() else {
         return Ok(());
