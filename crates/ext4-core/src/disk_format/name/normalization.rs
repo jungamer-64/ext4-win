@@ -234,14 +234,18 @@ mod tests {
         superblock::{DirectoryHashSeed, DirectoryHashSignedness, DirectoryHashVersion},
     };
 
+    /// Checks normalized key bytes and hashes without changing the stored spelling.
+    ///
     /// # Errors
     /// Returns a name admission, normalization or allocation failure.
+    ///
     /// # Panics
-    /// Fails if the normalized spelling or hash differs from the expected bytes.
+    /// Fails if a key is not Unicode, its bytes or hash differ from the expected expansion,
+    /// or the submitted spelling changes.
     #[test]
     #[expect(
         clippy::panic_in_result_fn,
-        reason = "fixture failures propagate and the harness reports assertion failures"
+        reason = "the harness must distinguish a key or hash mismatch from a normalization error"
     )]
     fn long_normalized_keys_preserve_order_expansion_and_hash_bytes() -> Result<()> {
         let names = NameSemantics::from_encoding(1, 1)?;

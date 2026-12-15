@@ -1687,14 +1687,17 @@ mod tests {
     use crate::disk::storage::StorageTranscript;
     use crate::protection::TestCryptographicOperation;
 
+    /// Retains an unwritten tail by one byte, by its exact end and by growing the reservation.
+    ///
     /// # Errors
-    /// Returns fixture geometry, extent or allocation failures.
+    /// Propagates fixture geometry, extent construction, allocation and retention errors.
+    ///
     /// # Panics
-    /// Fails if retaining every run replaces storage or stages any release.
+    /// Fails if the run list changes or moves, or if cluster or bitmap changes are staged.
     #[test]
     #[expect(
         clippy::panic_in_result_fn,
-        reason = "assertions report failures to the test harness"
+        reason = "storage identity and staged releases are assertions; constructing and retaining extents can fail"
     )]
     fn retaining_a_sparse_unwritten_tail_keeps_the_extent_storage() -> Result<()> {
         let geometry = super::super::allocation_range_tests::bigalloc_geometry()?;
