@@ -562,7 +562,10 @@ impl MetadataMutation<'_, '_> {
                 let inode = if let Some(record) = self.inode_updates.find(id) {
                     record.live()?.parse()?
                 } else {
-                    let raw = self.volume.read_raw_inode_record(id)?;
+                    // This position belongs to the same group as the authenticated descriptor.
+                    let raw = self
+                        .volume
+                        .read_raw_inode_record_with_table(id, Some(descriptor.inode_table()))?;
                     if raw.mode()? & 0xf000 != 0x4000 {
                         continue;
                     }

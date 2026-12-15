@@ -1608,10 +1608,11 @@ impl EpochReadView<'_, '_> {
         self.read_raw_inode_record_with_table(inode_id, None)
     }
 
-    /// Reuses a table address only from this lookup's authenticated allocation descriptor.
+    /// Reuses a supplied table address only from this view's authenticated descriptor for
+    /// the inode's exact group.
     /// # Errors
     /// Returns observation, inode geometry, I/O or checksum failures.
-    fn read_raw_inode_record_with_table(
+    pub(super) fn read_raw_inode_record_with_table(
         &mut self,
         inode_id: InodeId,
         table: Option<BlockAddress>,
