@@ -84,13 +84,16 @@ struct Properties {
     assigned: Vec<(u32, u32)>,
 }
 
-/// Serialized scalar mappings produced before the table header and ranges.
+/// Stable table magic followed by unfilled record and assigned-range counts.
+const TABLE_HEADER: [u8; 16] = *b"U121CF03\0\0\0\0\0\0\0\0";
+
+/// Serialized scalar mappings retained until the conformance checks are complete.
 struct GeneratedMappings {
-    /// Fixed-width records describing each non-identity scalar mapping.
-    records: Vec<u8>,
+    /// The table header followed by fixed-width records for changed mappings and combining classes.
+    header_and_records: Vec<u8>,
     /// UTF-8 mapping payload addressed by the records.
     payload: Vec<u8>,
-    /// Number of records emitted into `records`.
+    /// Number of records following the table header.
     count: u32,
 }
 
@@ -184,7 +187,7 @@ fn parse_properties(sources: &BTreeMap<&'static str, String>) -> GenerationResul
 /// Propagates normalization errors and rejects invalid mapped scalars or a payload offset,
 /// mapping length or record count that does not fit the table's `u32` fields.
 fn generate_mappings(properties: &Properties) -> GenerationResult<GeneratedMappings> {
-    let mut records = Vec::new();
+    let mut header_and_records = Vec::from(TABLE_HEADER);
     let mut payload = Vec::new();
     let mut count = 0_u32;
     let mut scratch = NormalizationScratch::default();
@@ -205,17 +208,17 @@ fn generate_mappings(properties: &Properties) -> GenerationResult<GeneratedMappi
         if mapping.as_bytes() == scalar.encode_utf8(&mut identity).as_bytes() && combining == 0 {
             continue;
         }
-        records.extend_from_slice(&cp.to_le_bytes());
-        records.extend_from_slice(&u32::try_from(payload.len())?.to_le_bytes());
-        records.extend_from_slice(&u32::try_from(mapping.len())?.to_le_bytes());
-        records.extend_from_slice(&[combining, 0, 0, 0]);
+        header_and_records.extend_from_slice(&cp.to_le_bytes());
+        header_and_records.extend_from_slice(&u32::try_from(payload.len())?.to_le_bytes());
+        header_and_records.extend_from_slice(&u32::try_from(mapping.len())?.to_le_bytes());
+        header_and_records.extend_from_slice(&[combining, 0, 0, 0]);
         payload.extend_from_slice(mapping.as_bytes());
         count = count
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Unicode record count overflow"))?;
     }
     Ok(GeneratedMappings {
-        records,
+        header_and_records,
         payload,
         count,
     })
@@ -270,19 +273,26 @@ fn validate_normalization(properties: &Properties, source: &str) -> GenerationRe
     Ok(())
 }
 
-/// Encodes the stable table header, assigned ranges, records and mapping payload.
+/// Fills the existing header and appends assigned ranges and the mapping payload.
 /// # Errors
-/// Fails if the assigned-range count does not fit the header's `u32` field.
+/// Rejects an incomplete header or an assigned-range count that does not fit its `u32` field.
 fn encode_table(assigned: &[(u32, u32)], mappings: GeneratedMappings) -> GenerationResult<Vec<u8>> {
-    let mut output = Vec::from(*b"U121CF03");
-    output.extend_from_slice(&mappings.count.to_le_bytes());
-    output.extend_from_slice(&u32::try_from(assigned.len())?.to_le_bytes());
-    output.extend_from_slice(&mappings.records);
+    let GeneratedMappings {
+        header_and_records: mut output,
+        payload,
+        count,
+    } = mappings;
+    // The first two four-byte words hold the magic; the next two hold the counts.
+    let [_, _, record_count, assigned_count, ..] = output.as_chunks_mut::<4>().0 else {
+        return Err(io::Error::other("missing Unicode table header").into());
+    };
+    *record_count = count.to_le_bytes();
+    *assigned_count = u32::try_from(assigned.len())?.to_le_bytes();
     for &(start, end) in assigned {
         output.extend_from_slice(&start.to_le_bytes());
         output.extend_from_slice(&end.to_le_bytes());
     }
-    output.extend_from_slice(&mappings.payload);
+    output.extend_from_slice(&payload);
     Ok(output)
 }
 /// Ordered normalization phases with distinct mapping authority.
@@ -457,6 +467,46 @@ fn range(value: &str) -> GenerationResult<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Checks the binary layout while allowing the record buffer to hold the whole table.
+    /// # Errors
+    /// Returns fixture reservation or table-header encoding failures.
+    /// # Panics
+    /// Panics when bytes, section boundaries, or the existing buffer change.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "layout or allocation identity mismatches should report the changed section"
+    )]
+    fn table_fills_its_record_buffer_header_and_keeps_the_wire_layout() -> GenerationResult<()> {
+        let records = b"A\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\
+                        \x15\x03\0\0\x01\0\0\0\x02\0\0\0\xe8\0\0\0";
+        let payload = b"a\xcc\x95";
+        let mut header_and_records = Vec::from(TABLE_HEADER);
+        header_and_records.try_reserve_exact(64)?;
+        header_and_records.extend_from_slice(records);
+        let original = header_and_records.as_ptr();
+        let table = encode_table(
+            &[(0x41, 0x5a), (0x61, 0x7a), (0x315, 0x315)],
+            GeneratedMappings {
+                header_and_records,
+                payload: payload.to_vec(),
+                count: 2,
+            },
+        )?;
+        assert_eq!(table.as_ptr(), original);
+        assert_eq!(
+            table.get(..16),
+            Some(b"U121CF03\x02\0\0\0\x03\0\0\0".as_slice())
+        );
+        assert_eq!(table.get(16..48), Some(records.as_slice()));
+        assert_eq!(
+            table.get(48..72),
+            Some(b"A\0\0\0Z\0\0\0a\0\0\0z\0\0\0\x15\x03\0\0\x15\x03\0\0".as_slice())
+        );
+        assert_eq!(table.get(72..), Some(payload.as_slice()));
+        Ok(())
+    }
 
     /// Scratch storage retains capacity but does not leak earlier mappings into later inputs.
     /// # Errors
