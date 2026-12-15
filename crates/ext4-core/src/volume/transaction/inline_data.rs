@@ -166,6 +166,8 @@ impl MetadataMutation<'_, '_> {
         let InodeStorage::InlineData(data) = inode.storage() else {
             return Ok(());
         };
+        // The parsed inode owns the payload; only the other xattr slots reach the new layout.
+        set.remove_inline_data();
         let block_size = self.volume.superblock.block_size();
         let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
         let context = self.volume.extent_tree_context(inode);
@@ -252,7 +254,6 @@ impl MetadataMutation<'_, '_> {
         // Establish a complete extent representation before any subsequent parser observes it.
         let empty = MutableExtentTree::from_extents(Vec::new())?.serialize(block_size, context)?;
         raw.replace_inline_storage(empty.inode_root())?;
-        set.remove_inline_data();
         raw.set_encoded_size(new_size)?;
         self.stage_extent_tree(raw, tree)
     }
