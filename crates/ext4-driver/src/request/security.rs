@@ -122,9 +122,9 @@ pub(crate) fn set(
     mutation.set_posix_security(node, security)?;
     Ok(SetSecurityOutcome::Staged)
 }
-/// Decoded query-security request.
+/// A query borrows the queued output and copies the encoded descriptor only if it fits.
 struct QuerySecurityRequest<'a> {
-    /// Opaque native target for the exact output descriptor length.
+    /// Captured destination. Its capacity may be smaller than the encoded descriptor.
     output: &'a mut CapturedRequestorOutput,
     /// Selected security descriptor components.
     selection: SecuritySelection,
@@ -153,11 +153,11 @@ impl<'a> QuerySecurityRequest<'a> {
     }
 }
 
-/// Decoded set-security request.
+/// A set operation reads the descriptor snapshot retained by the queued request.
 struct SetSecurityRequest<'a> {
     /// Selected security descriptor components.
     selection: SecuritySelection,
-    /// Owned descriptor bytes copied before the operation can suspend.
+    /// Immutable bytes borrowed from the capture for the duration of this request lease.
     descriptor: &'a [u8],
     /// ext4 node selected by the opened FILE_OBJECT.
     node: NodeId,
