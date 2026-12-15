@@ -499,9 +499,12 @@ impl InodeAllocation {
         Ok(())
     }
 
-    /// Prepares a proven reverse suffix release without copying retired charges.
+    /// Checks for a reverse suffix of singly owned blocks, returning `None` if that proof
+    /// is unavailable or a cluster spans multiple blocks. A compact ledger retains its
+    /// allocation; an oversized one copies only the surviving prefix.
     /// # Errors
-    /// Returns retained allocation, geometry or arithmetic failures.
+    /// Computing the remaining charge or copying a retained prefix can fail. A block that
+    /// does not match the suffix selects the general release path instead.
     pub(super) fn releasing_suffix(
         &self,
         superblock: Superblock,
@@ -550,7 +553,8 @@ impl InodeAllocation {
 
     /// Prepares an independent next charge before a cleanup batch can issue writes.
     /// # Errors
-    /// Returns an allocation error or underflow if a release was not owned by this inode.
+    /// Rejects an unmappable block, an absent charge or a reference underflow. Copying
+    /// or updating the independent charge ledger can also fail.
     pub(super) fn releasing(
         &self,
         superblock: Superblock,
@@ -764,10 +768,15 @@ mod tests {
         Superblock::parse_orphan_cleanup(&PRIMARY.ok_or(Error::DeviceRange)?)
     }
 
+    /// Compares the compacted prefix with a general release, including an empty prefix.
+    ///
     /// # Errors
-    /// Returns fixture geometry or orphan charge admission failures.
+    /// Propagates fixture, release and charge calculation errors. Requires the selected
+    /// suffix to produce a separate compacted ledger.
+    ///
     /// # Panics
-    /// Fails if an oversized ledger copies retired charges or loses retained ownership.
+    /// Fails if storage does not shrink, the original length changes, or retained charges
+    /// differ from the general release.
     #[test]
     fn oversized_reverse_suffix_copies_only_the_retained_orphan_charges() -> Result<()> {
         let superblock = orphan_superblock()?;
@@ -810,10 +819,16 @@ mod tests {
         Ok(())
     }
 
+    /// Checks that preparing a reverse suffix leaves the original ledger intact until the
+    /// queue advances, then truncates the same allocation.
+    ///
     /// # Errors
-    /// Returns fixture geometry or orphan charge admission failures.
+    /// Propagates fixture, release, charge calculation and queue preparation errors.
+    /// Requires a recognized suffix and an active target before and after advancement.
+    ///
     /// # Panics
-    /// Fails if the checkpoint changes ledger storage or the retained charge.
+    /// Fails if a nonsuffix qualifies, the suffix is copied or the retained storage,
+    /// length or charge differs from the expected result.
     #[test]
     fn reverse_suffix_advances_the_same_orphan_allocation_after_preparation() -> Result<()> {
         let superblock = orphan_superblock()?;

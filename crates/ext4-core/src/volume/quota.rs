@@ -150,8 +150,9 @@ impl QuotaStream {
 /// Reads quota payload through the metadata channel so committed and recovery overlays apply.
 ///
 /// # Errors
-/// A reachable quota page must map to initialized storage. Holes or unwritten extents
-/// would otherwise look like an empty routing page.
+/// Rejects invalid coordinates and pages in holes or unwritten extents instead of
+/// interpreting them as empty routes. Mapping, dependency tracking, offset arithmetic
+/// and the metadata read can also fail.
 fn read_page(
     view: &mut EpochReadView<'_, '_>,
     mapping: &mut ExtentMappingCursor,
@@ -204,7 +205,8 @@ impl EpochReadView<'_, '_> {
     /// Reads a subject in the current view after the caller establishes that replay was applied.
     ///
     /// # Errors
-    /// Distinguishes malformed quota metadata from an absent subject or quota stream.
+    /// Propagates quota stream, routing and storage failures. A missing stream or subject
+    /// returns `None`; corrupt metadata is not treated as an absent record.
     pub(super) fn quota_record(&mut self, subject: QuotaSubject) -> Result<Option<QuotaRecord>> {
         let Some(id) = self.superblock.quota_inode(subject.kind()) else {
             return Ok(None);

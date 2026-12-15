@@ -48,7 +48,8 @@ impl ClusterReferenceIndex {
         })
     }
 
-    /// Retains an unchanged snapshot or constructs one replacement for changed ownership.
+    /// Shares the current snapshot for an empty delta list or individually zero deltas.
+    /// Nonempty lists still require validation, even when the current snapshot is reused.
     /// # Errors
     /// Returns allocation, reference exhaustion, or cluster delta validation failures.
     pub(in crate::volume) fn successor_snapshot(
@@ -133,7 +134,8 @@ impl ClusterReferenceIndex {
     /// Checks deltas without allocating a successor snapshot. Commit always checks
     /// nonempty deltas against the current epoch, even when it can share that snapshot.
     /// # Errors
-    /// Rejects invalid deltas and reports failures allocating or sorting the delta scratch.
+    /// Rejects inconsistent counts, duplicate keys or overflowing output runs. If keys are
+    /// not strictly increasing, copying and sorting the delta list can also fail.
     pub(in crate::volume) fn validate_deltas(
         &self,
         deltas: &[ClusterReferenceDelta],
@@ -151,7 +153,9 @@ impl ClusterReferenceIndex {
 
     /// Emits unchanged and updated intervals through the same ordered delta walk.
     /// # Errors
-    /// Rejects conflicting deltas, arithmetic overflow, scratch allocation, or emission failure.
+    /// Rejects duplicate or conflicting deltas and arithmetic overflow. Strictly increasing
+    /// keys are borrowed; otherwise copying and sorting can fail. Propagates any error
+    /// returned by the interval consumer.
     fn walk_deltas(
         &self,
         deltas: &[ClusterReferenceDelta],
