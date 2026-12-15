@@ -396,6 +396,61 @@ fn discarding_large_xattr_snapshot_preserves_commit_and_readback() -> Result<()>
 }
 
 #[test]
+fn owner_change_without_an_acl_preserves_the_large_public_value_inode() -> Result<()> {
+    let mut fixture = fixture_with_incompatible_features(0x400)?;
+    let file = fixture.a;
+    let node = NodeId::File(file);
+    let name = XattrName::new(XattrNamespace::User, b"large-owner-note")?;
+    let mut value = vec![0x64; 16_385];
+    *value.last_mut().ok_or(Error::InvalidXattr)? = 0x42;
+    fixture.mutate(|pass| {
+        let node = pass.node(node)?;
+        pass.set_xattr(node, name.clone(), XattrValue::new(&value)?)
+    })?;
+    fixture.remount()?;
+    let binding = fixture_inode_offset(&fixture.disk, node)?
+        .checked_add(168)
+        .ok_or(Error::ArithmeticOverflow)?;
+    let value_inode = fixture_u32(&fixture.disk.filesystem, binding)?;
+    assert_ne!(value_inode, 0);
+    let free = fixture.epoch.geometry().free_cluster_count();
+    let (before, allocation) = fixture.read(|pass| {
+        let access = pass.load_access(node)?;
+        assert!(access.acl().is_none());
+        Ok((access.security(), pass.load_file(file)?.allocation_size()))
+    })?;
+    assert_eq!(before.owner(), namespace_owner());
+    let owner = Ext4Owner::new(Ext4Uid::from_u32(20_071), Ext4Gid::from_u32(27_181));
+    let security = Ext4Security::new(owner, Ext4Permissions::new(0o640)?);
+    fixture.mutate(|pass| {
+        let node = pass.node(node)?;
+        pass.set_posix_security(node, security)
+    })?;
+    fixture.remount()?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, binding)?, value_inode);
+    assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+    fixture.read(|pass| {
+        let access = pass.load_access(node)?;
+        assert_eq!(access.security(), security);
+        assert!(access.acl().is_none());
+        assert_eq!(pass.load_file(file)?.allocation_size(), allocation);
+        let public = pass.read_xattrs(node)?;
+        assert_eq!(public.entries().count(), 1);
+        assert_eq!(
+            public.get(&name).map(XattrValue::bytes),
+            Some(value.as_slice())
+        );
+        let mut payload = [0; 1];
+        assert_eq!(
+            pass.read_file(file, FileOffset::ZERO, &mut payload)?,
+            ReadBytes::from_usize(1)
+        );
+        assert_eq!(&payload, b"a");
+        Ok(())
+    })
+}
+
+#[test]
 fn attribute_value_charge_survives_orphan_truncation() -> Result<()> {
     let mut fixture = fixture_with_incompatible_features(0x400)?;
     let file = fixture.a;

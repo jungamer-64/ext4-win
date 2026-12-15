@@ -1274,14 +1274,17 @@ impl MutationResolvePass<'_, '_, '_> {
             let (edit, mut raw_inode) = pass.mutation.edit_live_inode(node.inode())?;
             let inode = raw_inode.parse()?;
             let _metadata = inode.metadata_mutation()?;
-            let mut xattrs = pass.mutation.xattr_set_for_raw_inode(&raw_inode)?;
-            if let Some(mut acl) = AclKind::Access.read(xattrs.public())? {
-                acl.chmod(security.permissions());
-                xattrs
-                    .public_mut()
-                    .insert(AclKind::Access.name()?, acl.value()?)?;
-                pass.mutation
-                    .store_xattr_set(&mut raw_inode, xattrs, None)?;
+            // Privilege retirement resolves its own attributes after the owner change.
+            {
+                let mut xattrs = pass.mutation.xattr_set_for_raw_inode(&raw_inode)?;
+                if let Some(mut acl) = AclKind::Access.read(xattrs.public())? {
+                    acl.chmod(security.permissions());
+                    xattrs
+                        .public_mut()
+                        .insert(AclKind::Access.name()?, acl.value()?)?;
+                    pass.mutation
+                        .store_xattr_set(&mut raw_inode, xattrs, None)?;
+                }
             }
             raw_inode.set_owner(security.owner())?;
             raw_inode.set_permissions(security.permissions())?;
