@@ -447,7 +447,9 @@ impl CapturedAuxiliaryInput {
     /// Captures a bounded EA name list before an IRP is queued.
     /// # Errors
     ///
-    /// Returns a completion preserving native capture failure or allocation validation failure.
+    /// Rejects an unrepresentable request length or a failed native capture. Success must
+    /// supply a non-null snapshot of exactly the requested nonzero length. The host stub
+    /// returns `InvalidDeviceRequest`.
     #[cfg_attr(
         not(test),
         expect(
@@ -519,7 +521,9 @@ impl CapturedAuxiliaryInput {
     /// Captures a query-directory filename pattern, returning `None` for an empty string.
     /// # Errors
     ///
-    /// Returns a completion preserving native capture failure or allocation validation failure.
+    /// Preserves native capture failures. A successful empty result must have no allocation;
+    /// a nonempty pattern requires both a pointer and a representable length. The host stub
+    /// returns `InvalidDeviceRequest`.
     #[cfg_attr(
         not(test),
         expect(

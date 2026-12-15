@@ -578,7 +578,9 @@ impl GrantedAccess {
 impl CreateAccessState<'_> {
     /// Maps the effective captured token's user and primary group before preparing a new inode.
     /// # Errors
-    /// Rejects unmapped principals and preserves token-query/resource failures.
+    /// Preserves token-query failure in `SecurityCheckFailed`. Out-of-range lengths violate
+    /// the capture contract; malformed SIDs and unmapped principals fail before inode creation.
+    /// The host stub returns `NotSupported`.
     #[cfg_attr(
         not(test),
         expect(
@@ -652,7 +654,9 @@ impl CreateAccessState<'_> {
     /// Authorizes and records the rights that become persistent handle authority.
     /// # Errors
     ///
-    /// Returns the exact Security Reference Monitor or privilege-recording failure.
+    /// Rejects an unrepresentable kernel-mode constant. A required descriptor check can fail
+    /// while preparing privilege storage, evaluating access or recording privilege use, before
+    /// the resulting handle mask is published.
     #[expect(
         unsafe_code,
         reason = "the access-state mutation and Security Reference Monitor call are confined to the active create owner"
@@ -770,7 +774,9 @@ impl CreateAccessState<'_> {
     /// Checks operation-only rights without turning them into returned handle authority.
     /// # Errors
     ///
-    /// Returns the exact Security Reference Monitor or privilege-recording failure.
+    /// Zero rights need no check. For nonzero rights, an invalid kernel-mode constant violates
+    /// an invariant. Kernel callers bypass the descriptor; other callers propagate the check
+    /// and privilege-recording failures.
     pub(crate) fn authorize_operation(
         &mut self,
         descriptor: SecurityDescriptorRef<'_>,
@@ -787,15 +793,17 @@ impl CreateAccessState<'_> {
         self.check(descriptor, required, 0).map(|_| ())
     }
 
-    /// Performs one descriptor check while retaining all privilege cleanup responsibility.
+    /// Checks one descriptor against a single locked subject. The lock spans every probe;
+    /// returned privilege sets are released even if publication to `ACCESS_STATE` fails.
     /// # Errors
     ///
-    /// Returns the native access denial or privilege-recording failure. Returned privilege
-    /// storage is released on every outcome before control returns to the create executor.
+    /// Reports privilege storage failure, denial, monitor failure or failed privilege append.
+    /// An incomplete successful grant violates an invariant. A refused check with no failing
+    /// status maps to `STATUS_INTERNAL_ERROR`.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "this is the audited Security Reference Monitor FFI boundary for a live create ACCESS_STATE"
+        reason = "the create IRP retains ACCESS_STATE through subject locking, native checks and privilege publication; the owner must free each returned set exactly once"
     )]
     fn check(
         &mut self,

@@ -497,7 +497,8 @@ impl ControlDeviceExtension {
     /// Initializes the extension attached to the control device.
     /// # Errors
     ///
-    /// Returns the native failure when extension, reactor or dormant discovery initialization fails.
+    /// Maps a missing extension or a reactor error to its driver status. A discovery startup
+    /// failure retires the unpublished reactor before returning the discovery status.
     #[expect(
         unsafe_code,
         reason = "the device extension is raw I/O Manager storage whose fields are initialized in place by raw projection before publication"
@@ -641,8 +642,9 @@ impl ControlDevice {
     /// Creates, secures, names, initializes, and registers the filesystem control device.
     /// # Errors
     ///
-    /// Returns the exact native failure status when secure creation or symbolic-link publication
-    /// fails, or the mapped driver failure when extension initialization fails.
+    /// Rejects an unrepresentable extension size or a successful creation with no device.
+    /// Propagates secure creation, extension startup and symbolic-link failures. A failed link
+    /// rolls back the initialized extension before the device is deleted.
     #[expect(
         unsafe_code,
         reason = "control-device creation calls the native device, symbolic-link and filesystem-registration routines and initializes the raw extension"

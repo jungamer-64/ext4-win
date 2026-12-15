@@ -788,11 +788,13 @@ pub(crate) fn publish_existing_mutation(
     open.complete(gate, operations)
 }
 
-/// Opens an existing path according to the requested disposition and options.
+/// Authorizes an existing target and selects the next oplock, paging or publication step.
+/// A request to check an oplock is a continuation, not a completed open.
 /// # Errors
 ///
-/// Returns an error when existing-node options conflict, create-only disposition collides, share
-/// access fails, or the target cannot satisfy the requested disposition.
+/// Propagates access and option failures, a create-only collision or an unsupported reset.
+/// Share and deletion checks, handle preparation, paging bounds or a remaining native
+/// or mutation gate can also fail before publication.
 pub(super) fn open_existing_node(
     owner: CreateCompletionOwner<'_>,
     create_ea: CreateEa,
@@ -941,11 +943,10 @@ impl ExistingLeafKind {
 
 /// Validates file-vs-directory options for an existing leaf.
 ///
-/// A directory-only create of an existing non-directory reports the occupied name, while a
-/// non-directory-only open of a directory reports the directory whatever the disposition.
 /// # Errors
 ///
-/// Returns an error when directory-only or non-directory-only create options contradict `leaf`.
+/// A non-directory leaf requested as a directory yields `ObjectNameCollision` for create-only
+/// and `NotADirectory` otherwise. The converse mismatch yields `FileIsDirectory`.
 fn validate_existing_leaf_options(
     leaf: ExistingLeafKind,
     requirement: CreateTargetRequirement,

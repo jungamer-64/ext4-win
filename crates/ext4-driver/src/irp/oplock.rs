@@ -323,9 +323,11 @@ impl CleanupOplock {
             requestor,
         }
     }
-    /// Native cleanup requires no acknowledgment and preserves driver completion ownership.
+    /// Releases byte-range locks, then runs oplock cleanup even if unlocking failed. The
+    /// worker keeps completion authority and continues with cache and handle releases.
     /// # Errors
-    /// Returns the exact synchronous FsRtl failure without suppressing later cache/handle releases.
+    /// A pending oplock result violates the synchronous contract. A negative oplock status
+    /// takes precedence over the unlock result; otherwise the unlock result is returned.
     #[cfg_attr(
         not(test),
         expect(
@@ -408,13 +410,14 @@ impl AtomicOplockReservation {
     /// Establishes the oplock encoded by the exact live create IRP.
     /// # Errors
     ///
-    /// Returns the exact FsRtl status when the atomic oplock cannot be granted, or an invariant
-    /// failure if a create-time request violates the documented synchronous contract.
+    /// Busy stream admission reports `STATUS_OPLOCK_NOT_GRANTED`. Only `STATUS_SUCCESS`
+    /// establishes the reservation. Pending violates the synchronous contract; every other
+    /// status is preserved in `OplockFailure`.
     #[cfg_attr(
         not(test),
         expect(
             unsafe_code,
-            reason = "the retained stream and borrowed live create IRP cross the audited FsRtl boundary"
+            reason = "the retained FCB includes this provisional share in open_count while the native reservation only borrows the create IRP and leaves completion with its owner"
         )
     )]
     pub(crate) fn acquire(
