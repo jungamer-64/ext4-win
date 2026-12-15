@@ -566,7 +566,8 @@ enum CreateAbortContinuation {
     Restart,
 }
 
-/// Explicit ownership phase of one journaled mutation operation.
+/// Follows a mutation from admission through visibility and checkpoint. A terminal request
+/// that needs only journal durability can be acknowledged while checkpoint work remains.
 #[derive(Debug)]
 enum MutationOperationState {
     /// The current create attempt was denied before new effects; retained claims and committed
@@ -741,11 +742,12 @@ enum MutationOperationState {
         /// Core state proven durable but not yet reader-visible.
         durable: DurableMutation,
     },
-    /// Durable values plus the consumed visibility grant await infallible publication.
+    /// Holds the durable mutation and its one-use visibility grant until publication.
+    /// A rejected swap records unknown durability. Stream projection is reported separately.
     PublishingDurable {
         /// Top-level and publication ownership consumed by the publish transition.
         context: CommitContext,
-        /// Core durable mutation moved into the committed epoch.
+        /// Durable core state awaiting a reader-visible epoch swap.
         durable: DurableMutation,
         /// One-use short visibility capability.
         visibility: ext4_core::VisibilityLease,
@@ -761,7 +763,8 @@ enum MutationOperationState {
         /// Visible overlay epoch being checkpointed.
         epoch: ext4_core::EpochSequence,
     },
-    /// Clean journal and overlay-free epoch await infallible publication.
+    /// Holds the clean journal and overlay-free epoch for publication after checkpoint I/O.
+    /// Rejection prevents a pending success acknowledgment.
     PublishingCheckpoint {
         /// Core clean-journal durability state.
         durability: CheckpointPublication,
@@ -829,7 +832,7 @@ pub(super) struct MutationRequestOperation {
     write_effect_observed: bool,
     /// Pre-cleanup failure returned only after cleanup-owned releases have completed.
     pub(super) cleanup_deferred_error: Option<DriverError>,
-    /// Current consuming state.
+    /// Checkpoint work can outlive the IRP. A deferred acknowledgment is kept separately.
     state: MutationOperationState,
 }
 
