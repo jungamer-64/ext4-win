@@ -554,13 +554,14 @@ fn decode_set_file_plan(request: &mut PendingIrpLease<'_>) -> DriverResult<SetFi
     })
 }
 
-/// Applies one supported set-file-information class.
+/// Resolves a set-information request, which can still need an oplock check or handle release.
 ///
 /// Rename resolution releases its scratch before any namespace edits are staged.
 /// # Errors
 ///
-/// Returns an error when the selected set-information class has invalid input or its ext4 metadata
-/// mutation cannot be committed.
+/// Rejects invalid input or a resumed disposition that no longer matches the request and
+/// prepared stream. Propagates access, namespace, handle-gate and staging failures; returning
+/// publication state does not commit the mutation.
 #[inline(never)]
 pub(super) fn set_file_information(
     mut request: PendingIrpLease<'_>,
@@ -1438,8 +1439,9 @@ fn decode_extended_disposition(flags: wdk_sys::ULONG) -> DriverResult<FileDispos
 /// Validates the exact parent/name/inode identity before publishing delete-pending.
 /// # Errors
 ///
-/// Returns cannot-delete when the link no longer identifies the opened inode or has the read-only
-/// attribute, directory-not-empty for a non-empty directory, or the underlying read error.
+/// Returns `CannotDelete` if the link no longer names the opened inode or if a read-only target
+/// lacks an authorized override. Nonempty directories are rejected. Lookup and
+/// metadata read failures propagate.
 pub(crate) fn validate_pending_deletion(
     read: &mut impl CommittedReadPass,
     node: NodeId,
@@ -1794,7 +1796,8 @@ impl PreparedHardLinkMutation {
     /// Stages the already authorized hard-link mutation.
     /// # Errors
     ///
-    /// Returns an error when the epoch state changed or the ext4 transaction cannot stage writes.
+    /// Propagates errors resolving either end of the link, staging the archive overlay, creating
+    /// or replacing the link, or preparing and storing its short name.
     fn apply(
         self,
         mutation: &mut DriverMutationPass<'_, '_, '_>,
@@ -2372,7 +2375,9 @@ impl PreparedRenameMutation {
     /// Stages the authorized rename and returns its allocation-free publication state.
     /// # Errors
     ///
-    /// Returns an error when the epoch state changed or the ext4 transaction cannot stage writes.
+    /// Propagates errors updating aliases, resolving parents, staging the move or coalescing links,
+    /// restoring a tunneled creation time, or preparing the handle's new location. A directory
+    /// cannot be coalesced.
     #[inline(never)]
     fn apply(
         self,
