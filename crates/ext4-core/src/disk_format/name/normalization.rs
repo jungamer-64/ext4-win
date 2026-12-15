@@ -12,6 +12,8 @@ use alloc::vec::Vec;
 const DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/casefold.bin"));
 /// One closed scalar mapping record, including its canonical combining class.
 const RECORD_BYTES: usize = 16;
+/// Minimum output byte lower bound that warrants a second scalar pass for reservation.
+const MIN_EXACT_OUTPUT_BYTES: usize = 32;
 
 /// Borrowed immutable table sections; offsets never escape their originating byte domain.
 #[derive(Clone, Copy, Debug)]
@@ -192,6 +194,16 @@ pub(super) fn fold(bytes: &[u8]) -> Result<NameKey<'_>> {
 /// Returns allocation failure.
 fn encode(prefix: &[u8], scalars: Vec<(char, u8)>) -> Result<Vec<u8>> {
     let mut output = Vec::new();
+    // Prefix-only and short keys do not need another scalar pass. A failed
+    // reservation leaves the unchanged fallible appends to decide the result.
+    if !scalars.is_empty()
+        && prefix.len().saturating_add(scalars.len()) >= MIN_EXACT_OUTPUT_BYTES
+        && let Some(length) = scalars.iter().try_fold(prefix.len(), |length, (cp, _)| {
+            length.checked_add(cp.len_utf8())
+        })
+    {
+        output.try_reserve_exact(length).unwrap_or_default();
+    }
     output.try_extend_from_slice(prefix)?;
     for (cp, _) in scalars {
         let mut bytes = [0; 4];
@@ -211,4 +223,49 @@ fn word(bytes: &[u8], offset: usize) -> Result<u32> {
             .try_into()
             .map_err(|_| Error::InvalidName)?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk_format::{
+        directory_hash::DirectoryHashScheme,
+        name::{Ext4Name, NameSemantics},
+        superblock::{DirectoryHashSeed, DirectoryHashSignedness, DirectoryHashVersion},
+    };
+
+    /// # Errors
+    /// Returns a name admission, normalization or allocation failure.
+    /// # Panics
+    /// Fails if the normalized spelling or hash differs from the expected bytes.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "fixture failures propagate and the harness reports assertion failures"
+    )]
+    fn long_normalized_keys_preserve_order_expansion_and_hash_bytes() -> Result<()> {
+        let names = NameSemantics::from_encoding(1, 1)?;
+        let scheme = DirectoryHashScheme::from_metadata(
+            DirectoryHashSeed::from_words([0; 4]),
+            DirectoryHashVersion::HalfMd4,
+            DirectoryHashSignedness::Unsigned,
+        );
+        let prefix = "p".repeat(48);
+        for (input, expected) in [
+            (
+                alloc::format!("{prefix}\u{6771}\u{301}\u{200d}\u{323}A\u{df}"),
+                alloc::format!("{prefix}\u{6771}\u{301}\u{323}ass"),
+            ),
+            ("\u{0390}".repeat(85), "\u{03b9}\u{0308}\u{0301}".repeat(85)),
+            (alloc::format!("{prefix}\u{200d}"), prefix.clone()),
+        ] {
+            let name = Ext4Name::new(input.as_bytes())?;
+            let key = names.key(name.bytes())?;
+            assert!(matches!(key, NameKey::Unicode(_)));
+            assert_eq!(key.bytes(), expected.as_bytes());
+            assert_eq!(names.hash(&name, scheme)?, scheme.hash(expected.as_bytes()));
+            assert_eq!(name.bytes(), input.as_bytes());
+        }
+        Ok(())
+    }
 }
