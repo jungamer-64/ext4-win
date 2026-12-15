@@ -1547,8 +1547,8 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Verifies file-data mutation policy with mount-scoped fscrypt keys.
     /// # Errors
     ///
-    /// Returns an error when an encrypted inode lacks a mounted key, encrypted mutation is not
-    /// supported for the inode kind, or the inode storage policy rejects payload mutation.
+    /// For encrypted payloads, checks the mounted key before rejecting a non-file or
+    /// verity-protected inode. Then propagates the inode's payload policy failure.
     pub(super) fn require_file_data_mutation(
         &mut self,
         inode: &Inode,
@@ -1565,8 +1565,8 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Verifies file-size mutation policy with mount-scoped fscrypt keys.
     /// # Errors
     ///
-    /// Returns an error when an encrypted inode lacks a mounted key, encrypted size mutation is not
-    /// supported for the inode kind, or the inode storage policy rejects size mutation.
+    /// For encrypted files, propagates key lookup before checking kind and verity. A valid
+    /// key does not bypass the independent inode size policy.
     pub(super) fn require_file_size_mutation(
         &mut self,
         inode: &Inode,
@@ -1580,11 +1580,13 @@ impl MutationResolvePass<'_, '_, '_> {
         inode.file_size_mutation()
     }
 
-    /// Stages zeroes for the remainder of a partially truncated data block.
+    /// Stages zeroes from the new EOF through the initialized block's end. A hole or
+    /// unwritten extent needs no write.
     /// # Errors
     ///
-    /// Returns an error when tail offset arithmetic fails or the zero-filled write length cannot be
-    /// represented.
+    /// Propagates invalid block coordinates and length overflow. An ordered write can fail
+    /// to allocate zeroes, while a partial journal update can fail to read the base image.
+    /// Either path can fail during staging.
     fn zero_truncated_tail(
         &mut self,
         persistence: FileDataPersistence,

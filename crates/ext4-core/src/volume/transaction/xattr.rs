@@ -274,7 +274,8 @@ impl MetadataMutation<'_, '_> {
 
     /// Stages a complete distinct value inode; value sharing is never inferred from equal bytes.
     /// # Errors
-    /// Propagates inode/block allocation, field encoding and payload staging failures.
+    /// Rejects an empty or oversized external value. Inode or block allocation, payload range
+    /// arithmetic, field encoding and write staging can also fail.
     fn create_attribute_value(
         &mut self,
         value: &[u8],

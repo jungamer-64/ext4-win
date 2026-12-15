@@ -43,9 +43,11 @@ impl MutationResolvePass<'_, '_, '_> {
 }
 
 impl MetadataMutation<'_, '_> {
-    /// Projects policy only over current inode-owned storage; the bitmap remains its sole owner.
+    /// Registers the current inode-owned ranges without retaining an extent tree or changing
+    /// bitmap ownership.
     /// # Errors
-    /// Returns invalid extents, storage reads, coordinate or allocation failures.
+    /// Propagates failures identifying data and metadata clusters, reading the xattr pointer
+    /// or recording retirement ranges.
     pub(super) fn register_zero_on_deallocation(&mut self, inode: &Inode) -> Result<()> {
         self.register_zero_on_deallocation_tree(inode, false)
             .map(drop)
@@ -62,9 +64,10 @@ impl MetadataMutation<'_, '_> {
             .map(drop)
     }
 
-    /// Registers retirement ranges and optionally keeps the tree for immediate release.
+    /// Returns the projected tree only when the policy is enabled, the inode uses extents
+    /// and the caller requested retention. The xattr block is tracked independently.
     /// # Errors
-    /// Returns invalid extents, storage reads, coordinate or allocation failures.
+    /// Propagates extent and xattr lookup, cluster conversion and range allocation failures.
     pub(super) fn register_zero_on_deallocation_tree(
         &mut self,
         inode: &Inode,
@@ -73,9 +76,11 @@ impl MetadataMutation<'_, '_> {
         self.project_zero_retirement_ranges(inode, retain_tree, None)
     }
 
-    /// Registers data and extent-node ranges before validating the xattr block pointer.
+    /// Skips unmarked inodes. For a marked inode, records extent ranges first, then locates
+    /// the xattr block from the supplied record, staged predecessor or live read, in that order.
     /// # Errors
-    /// Returns invalid extents, storage reads, coordinate or allocation failures.
+    /// Reading or validating the inode, tree or xattr pointer can fail. Cluster conversion
+    /// and storage for the range list are fallible throughout the walk.
     fn project_zero_retirement_ranges(
         &mut self,
         inode: &Inode,

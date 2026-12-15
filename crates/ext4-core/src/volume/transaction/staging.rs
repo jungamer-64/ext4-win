@@ -307,9 +307,11 @@ impl MetadataMutation<'_, '_> {
         Ok(())
     }
 
-    /// Stages initialized bytes, borrowing valid journaled writes until they reach the block image.
+    /// Borrows a short journal update or an aligned full block through staging. Other writes
+    /// copy the payload before passing ownership to the common range checks.
     /// # Errors
-    /// Returns invalid ranges, allocation failure or an unavailable partial-block base image.
+    /// Propagates copy and staging failures, including a range crossing a block boundary or
+    /// a partial journal update with no readable base image.
     pub(super) fn stage_borrowed_file_write(
         &mut self,
         persistence: FileDataPersistence,
@@ -340,7 +342,8 @@ impl MetadataMutation<'_, '_> {
 
     /// Stages a partial plaintext zero fill into the journal block image.
     /// # Errors
-    /// Returns invalid ranges, allocation failure, or an unavailable partial-block base image.
+    /// Rejects invalid block coordinates or a crossing range and propagates failure to obtain
+    /// or stage the journal image.
     pub(super) fn stage_journaled_partial_zeroes(
         &mut self,
         offset: ByteOffset,
@@ -353,9 +356,10 @@ impl MetadataMutation<'_, '_> {
         )
     }
 
-    /// Stages one block-owned range at its inode's persistence boundary.
+    /// Stages owned bytes as an ordered range or as part of one journaled block image.
     /// # Errors
-    /// Returns invalid ranges, allocation failure or an unavailable partial-block base image.
+    /// Propagates range and storage failures. Only a partial journal update with no staged
+    /// image needs a backing block read.
     pub(super) fn stage_file_write(
         &mut self,
         persistence: FileDataPersistence,
@@ -368,9 +372,11 @@ impl MetadataMutation<'_, '_> {
         )
     }
 
-    /// Validates one block range, then retains ordered bytes or patches its journal image.
+    /// Retains ordered bytes as a range. Journaled writes patch a staged image first; a new
+    /// full-block image needs no read, while a partial image starts from the current block.
     /// # Errors
-    /// Returns range, allocation, or backing block read failures.
+    /// Rejects invalid block geometry, arithmetic overflow or a range crossing the block.
+    /// Propagates allocation, base image read and payload copy failures.
     fn stage_file_write_payload(
         &mut self,
         persistence: FileDataPersistence,

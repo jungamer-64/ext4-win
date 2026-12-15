@@ -275,9 +275,11 @@ fn release_orphan_tail(
     Ok(released)
 }
 
-/// Withdraws tracking only for a fully reclaimed or truncated orphan.
+/// Removes the reclaimed or truncated inode from its recorded orphan-file slot or
+/// advances the legacy orphan chain in the primary superblock.
 /// # Errors
-/// Returns stale tracking, storage or primary checksum failures.
+/// Rejects a changed slot or chain head. Propagates metadata image reads and allocation,
+/// invalid block coordinates, checksum updates and superblock revalidation failures.
 fn clear_orphan_tracking(
     volume: &mut EpochReadView<'_, '_>,
     metadata: &mut Vec<JournalBlock>,
