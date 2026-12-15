@@ -2099,9 +2099,9 @@ impl MountedVolumeAccess<'_> {
         Ok(change.reserve(intent, self.runtime.coordinator())?)
     }
 
-    /// Reserves one immutable slot for a key-only publication.
+    /// Reserves space for one future key epoch without changing the visible key set.
     /// # Errors
-    /// Returns admission or allocation failure before publication.
+    /// Ownership, mutation admission and allocation must succeed before a slot is returned.
     pub(crate) fn reserve_key_publication(&self) -> DriverResult<EpochPublicationSlot> {
         self.runtime.reserve_key_publication()
     }
@@ -2142,7 +2142,8 @@ impl MountedVolumeAccess<'_> {
         self.runtime.prepare_mutation_commit(reserved, commit)
     }
 
-    /// Reserves both immutable epoch publication slots before the first lower write.
+    /// Reserves separate storage for durable visibility and the later checkpoint epoch before
+    /// the first lower write. Neither reservation installs an epoch.
     /// # Errors
     ///
     /// Returns an error when mutation is no longer authorized or stable storage cannot be

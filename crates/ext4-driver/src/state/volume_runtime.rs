@@ -196,16 +196,18 @@ impl EpochRegistry {
         })
     }
 
-    /// Reserves one immutable publication without implying a later checkpoint.
+    /// Reserves uninitialized shared storage for one epoch. The reservation by itself neither
+    /// publishes an epoch nor schedules a checkpoint.
     /// # Errors
-    /// Returns insufficient resources before publication can start.
+    /// Returns insufficient resources if the shared allocation cannot be reserved.
     fn reserve_slot(&self) -> DriverResult<EpochPublicationSlot> {
         Ok(EpochPublicationSlot {
             storage: SharedSlot::try_new()?,
         })
     }
 
-    /// Publishes one preallocated immutable epoch without a fallible post-commit step.
+    /// Initializes a reserved slot and installs its immutable epoch. This step needs no new
+    /// allocation and does not grant publication authority.
     fn publish(&mut self, publication: EpochPublicationSlot, epoch: CommittedEpoch) {
         self.current = publication.initialize(epoch);
     }
@@ -650,9 +652,11 @@ impl VolumeRuntime {
         }
     }
 
-    /// Reserves the single immutable epoch needed by a mount-local key publication.
+    /// Reserves storage for a key-only epoch. Unlike a journaled mutation, this change needs
+    /// no second slot for a home checkpoint.
     /// # Errors
-    /// Returns mutation admission or stable allocation failure.
+    /// Rejects lost ownership or a failed mutation admission before reserving the slot.
+    /// The shared allocation can also fail.
     pub(crate) fn reserve_key_publication(&self) -> DriverResult<EpochPublicationSlot> {
         self.authorize_ownership()?;
         self.failure.authorize_mutation()?;
