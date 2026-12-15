@@ -1542,7 +1542,7 @@ impl InodeFlags {
     /// Creates a directory entry mutation capability for these flags.
     ///
     /// # Errors
-    /// Returns an error when flags imply unsupported directory write semantics.
+    /// An immutable or append-only directory cannot grant entry mutation, even for insertion.
     pub fn directory_entry_mutation(self) -> Result<DirectoryEntryMutationCapability> {
         self.require_common_mutation()?;
         if self.0 & EXT4_APPEND_FL != 0 {
@@ -1554,7 +1554,8 @@ impl InodeFlags {
     /// Creates a file payload mutation capability for these flags.
     ///
     /// # Errors
-    /// Returns an error when flags imply unsupported data write semantics.
+    /// Rejects immutable, append-only, casefold and fs-verity flags. This check grants
+    /// payload access only; it does not authorize a size change.
     pub fn file_payload_mutation(self) -> Result<FilePayloadMutationCapability> {
         self.require_file_mutation()?;
         Ok(FilePayloadMutationCapability { _private: () })
@@ -1563,7 +1564,8 @@ impl InodeFlags {
     /// Creates a file size mutation capability for these flags.
     ///
     /// # Errors
-    /// Returns an error when flags imply unsupported size write semantics.
+    /// Applies the same immutable, append-only, casefold and fs-verity exclusions as payload
+    /// mutation, but grants a separate capability for changing the file length.
     pub fn file_size_mutation(self) -> Result<FileSizeMutationCapability> {
         self.require_file_mutation()?;
         Ok(FileSizeMutationCapability { _private: () })
@@ -1699,9 +1701,12 @@ pub enum InodeInlineData {
     },
 }
 impl InodeInlineData {
-    /// Interprets an inode-checksummed body without treating directory regions as one block.
+    /// Decodes the inode body and `system.data` tail after the caller checks the storage
+    /// flags. Directory regions remain separately bounded.
     /// # Errors
-    /// Rejects invalid size, missing system.data, symlink storage, or unsupported protection.
+    /// Requires a valid inline xattr tail. A file must fit the combined capacity, a directory
+    /// must occupy it and name a valid parent, and a symlink is not an inline-data inode.
+    /// Length arithmetic and copying the selected bytes can also fail.
     fn parse(kind: InodeKind, size: FileSize, block: [u8; 60], raw: &[u8]) -> Result<Self> {
         let offset = InodeRecordLayout::parse(raw)?.xattr_offset();
         let set = crate::disk_format::xattr::parse_inline_xattrs(
@@ -1747,7 +1752,8 @@ impl InodeInlineData {
     }
     /// Parses the two independently bounded directory regions and supplies implicit dot entries.
     /// # Errors
-    /// Rejects file storage, malformed records and explicit dot entries in inline regions.
+    /// Rejects non-directory storage, malformed records or explicit `.` and `..` in either
+    /// region. Owning the implicit and decoded entries can fail allocation.
     pub(crate) fn directory_entries(
         &self,
         id: InodeId,
@@ -1934,8 +1940,9 @@ impl InodeData {
     /// Parses storage facts without granting live namespace access.
     ///
     /// # Errors
-    /// Returns an error when the inode record is truncated or has an unsupported
-    /// inode kind.
+    /// Rejects truncated fields, unsupported mode or size encodings, and casefold outside a
+    /// casefold-enabled directory. Inline data requires feature admission and excludes
+    /// extents, indexed directories, encryption and verity. Inline decoding can also fail.
     pub(crate) fn parse(id: InodeId, raw: &[u8], encoding: InodeDataEncoding) -> Result<Self> {
         if raw.len() < 128 {
             return Err(Error::TruncatedStructure);
@@ -2025,7 +2032,9 @@ impl InodeData {
 impl Inode {
     /// Parses a live inode, rejecting records without a namespace link.
     /// # Errors
-    /// Returns an error for malformed storage facts or a zero link count.
+    /// Propagates storage, owner and timestamp errors. Attribute-value inodes and zero link
+    /// counts are not live namespace entries. A directory count of one is accepted only as
+    /// the uncounted marker for an indexed directory under that encoding.
     pub(crate) fn parse(id: InodeId, raw: &[u8], encoding: InodeDataEncoding) -> Result<Self> {
         let data = InodeData::parse(id, raw, encoding)?;
         if data.flags.is_attribute_value() {
@@ -2134,7 +2143,7 @@ impl Inode {
     /// Builds a metadata mutation capability for this inode.
     ///
     /// # Errors
-    /// Returns an error when this inode's flags reject metadata writes.
+    /// An immutable or append-only inode cannot grant this metadata capability.
     pub fn metadata_mutation(&self) -> Result<MetadataMutationCapability> {
         self.data.flags.metadata_mutation()
     }
@@ -2142,7 +2151,8 @@ impl Inode {
     /// Builds a directory-entry mutation capability for this inode.
     ///
     /// # Errors
-    /// Returns an error when this inode's flags reject directory entry writes.
+    /// Rejects immutable or append-only flags. This flag check does not verify the directory
+    /// kind or the target name.
     pub fn directory_entry_mutation(&self) -> Result<DirectoryEntryMutationCapability> {
         self.data.flags.directory_entry_mutation()
     }
@@ -2150,7 +2160,8 @@ impl Inode {
     /// Builds a file payload mutation capability for this inode.
     ///
     /// # Errors
-    /// Returns an error when this inode's flags reject file data writes.
+    /// Rejects immutable, append-only, casefold or fs-verity flags. Changing the file length
+    /// still requires the separate size capability.
     pub fn file_payload_mutation(&self) -> Result<FilePayloadMutationCapability> {
         self.data.flags.file_payload_mutation()
     }
@@ -2158,7 +2169,8 @@ impl Inode {
     /// Builds a file-size mutation capability for this inode.
     ///
     /// # Errors
-    /// Returns an error when this inode's flags reject file size writes.
+    /// Rejects immutable, append-only, casefold or fs-verity flags independently of payload
+    /// admission.
     pub fn file_size_mutation(&self) -> Result<FileSizeMutationCapability> {
         self.data.flags.file_size_mutation()
     }
@@ -2166,7 +2178,7 @@ impl Inode {
     /// Builds a namespace and link-count mutation capability for this inode.
     ///
     /// # Errors
-    /// Returns an error when this inode's flags reject namespace or link-count changes.
+    /// An immutable or append-only inode cannot grant a name or link-count change.
     pub fn namespace_mutation(&self) -> Result<NamespaceMutationCapability> {
         self.data.flags.namespace_mutation()
     }
