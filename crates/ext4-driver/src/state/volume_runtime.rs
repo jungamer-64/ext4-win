@@ -225,7 +225,8 @@ impl EpochLease {
     }
 }
 
-/// Preallocated storage for one infallible post-commit epoch publication.
+/// Reserved epoch storage. Initializing the slot cannot fail; publication still requires
+/// live media ownership and the matching coordinator grant.
 pub(crate) struct EpochPublicationSlot {
     /// Uninitialized shared allocation that becomes the published epoch owner.
     storage: SharedSlot<CommittedEpoch>,
@@ -410,7 +411,8 @@ impl VolumeRuntime {
 
     /// Observes discard admission without waiting for unrelated provisional mutation work.
     /// # Errors
-    /// Returns revoked ownership or unreliable writes instead of leaving an impossible wait pending.
+    /// Rejects revoked ownership, failed write admission or a read-only profile. An occupied
+    /// publication lane or an outstanding discard returns `Ok(false)` instead.
     pub(crate) fn trim_ready(&self) -> DriverResult<bool> {
         self.authorize_ownership()?;
         self.failure.authorize_mutation()?;
@@ -1013,7 +1015,8 @@ impl PendingCheckpoint {
         self.epoch
     }
 
-    /// Separates checkpoint I/O from its infallible publication target.
+    /// Returns the checkpoint operation, its reserved epoch storage and the visible epoch
+    /// sequence used to request checkpoint authority.
     pub(crate) fn into_parts(self) -> (CheckpointOperation, EpochPublicationSlot, EpochSequence) {
         (self.operation, self.publication, self.epoch)
     }

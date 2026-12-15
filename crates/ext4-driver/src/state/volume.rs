@@ -2247,9 +2247,11 @@ impl MountedVolumeAccess<'_> {
     ) -> DriverResult<()> {
         self.runtime.request_mmp_close(durability)
     }
-    /// Waits for ownership release without restoring journal or mutation authority.
+    /// Checks whether ownership release has finished without restoring journal or mutation
+    /// authority. `Ok(false)` leaves the close waiting.
     /// # Errors
-    /// Returns the first terminal ownership failure instead of an indefinite close wait.
+    /// Rejects unavailable storage before querying the ownership state. Otherwise returns the
+    /// first terminal ownership failure rather than waiting indefinitely.
     #[cfg(not(test))]
     pub(crate) fn mmp_close_ready(&self) -> DriverResult<bool> {
         self.authorize_storage()?;
@@ -2571,7 +2573,8 @@ impl PendingChildCreation {
     /// Sets or replaces one xattr on the staged child in this create transaction.
     /// # Errors
     ///
-    /// Returns an error when the staged node rejects xattr mutation.
+    /// Rejects an unreadable child, a kind mismatch or a disallowed metadata change. Checking
+    /// and storing the attributes can fail, as can updating permissions and accounting.
     pub(crate) fn set_xattr(
         &mut self,
         transaction: &mut MutationResolvePass<'_, '_, '_>,
