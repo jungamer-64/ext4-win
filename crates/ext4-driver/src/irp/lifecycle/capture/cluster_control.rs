@@ -8,7 +8,7 @@ use super::*;
     test,
     expect(
         dead_code,
-        reason = "successful embedded-handle capture requires the native Object Manager boundary"
+        reason = "the host capture stub returns NotSupported before decoding a move or mark request"
     )
 )]
 pub(crate) enum PreparedClusterControl {
@@ -35,7 +35,7 @@ pub(crate) enum PreparedClusterControl {
     test,
     expect(
         dead_code,
-        reason = "both effects are built only after native capture references the VolumeHandle"
+        reason = "only native capture constructs the marking effect, and an unchanged mark may omit the volume handle"
     )
 )]
 pub(crate) enum MarkHandleEffect {
@@ -44,8 +44,8 @@ pub(crate) enum MarkHandleEffect {
         /// Optional same-volume DASD handle reference.
         volume: Option<CapturedFileReference>,
     },
-    /// Idempotent protection lasting until this FILE_OBJECT consumes cleanup. Learn requires
-    /// the VolumeHandle and `SeManageVolumePrivilege` for this effect.
+    /// Protects clusters through FILE_OBJECT cleanup. Unlike a zero marking, this requires
+    /// both the volume handle and volume-management authorization.
     ProtectClusters {
         /// Required same-volume DASD handle reference.
         volume: CapturedFileReference,
@@ -53,7 +53,7 @@ pub(crate) enum MarkHandleEffect {
 }
 
 impl MarkHandleEffect {
-    /// Returns the captured VolumeHandle reference that must name the target's volume.
+    /// Borrows the supplied volume reference, if any, for the same-volume check.
     pub(crate) const fn volume(&self) -> Option<&CapturedFileReference> {
         match self {
             Self::Unchanged { volume } => volume.as_ref(),
@@ -101,7 +101,7 @@ impl Drop for CapturedFileReference {
     /// runs on a system worker.
     #[expect(
         unsafe_code,
-        reason = "the captured FILE_OBJECT reference is released through the native Object Manager dereference"
+        reason = "deferred dereference avoids making the reactor wait on its own close when the captured file reference is last"
     )]
     fn drop(&mut self) {
         unsafe {
@@ -113,20 +113,22 @@ impl Drop for CapturedFileReference {
 
 #[expect(
     unsafe_code,
-    reason = "a referenced FILE_OBJECT has stable identity until its sole reference owner drops"
+    reason = "the captured reference moves with the owner and keeps the FILE_OBJECT alive without transferring borrows"
 )]
 // SAFETY: The owning value moves without native field access; every observation is lifetime bounded.
 unsafe impl Send for CapturedFileReference {}
 
 impl PreparedClusterControl {
-    /// Captures handle identity before queue insertion and seals all meaningful scalar fields.
+    /// Decodes move or mark input in the requestor process and retains any supplied file reference.
     /// # Errors
-    /// Returns malformed ABI, unavailable handle, object type/access or unsupported marking flags.
+    ///
+    /// Rejects invalid fields, unsupported marks or codes, missing required handles, and native
+    /// capture or reference failures. The host stub returns `NotSupported`.
     #[cfg_attr(
         not(test),
         expect(
             unsafe_code,
-            reason = "native capture consumes only the retained original IRP and initialized scalar outputs"
+            reason = "native capture borrows the IRP and fills scalar outputs; only a supplied handle proceeds to the reference call"
         )
     )]
     pub(super) fn capture(

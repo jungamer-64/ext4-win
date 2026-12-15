@@ -4,18 +4,18 @@ use super::super::ActiveIrp;
 use crate::irp::lower::PhysicalIo;
 use core::{ffi::c_void, ptr::NonNull};
 
-/// Optional driver-owned process charge authority. Cc retains responsibility for its nested paging.
+/// Optional process charge. Nested background paging stays with Cc; user reads keep their origin.
 #[derive(Debug)]
 pub(crate) struct DiskAccounting {
-    /// One referenced process; no actor-thread fallback may recreate this request's origin.
+    /// One reference when attributed. An actor must not fill in a missing origin with its own.
     process: Option<ReferencedProcess>,
 }
 
 impl DiskAccounting {
-    /// Captures the original dispatch thread's accounting responsibility and process reference.
+    /// Resolves the charge before queueing; Cc-owned paging returns no process.
     #[expect(
         unsafe_code,
-        reason = "the original dispatch owns this IRP and captures one native process reference"
+        reason = "the native helper borrows the dispatch IRP and transfers one process reference only for a non-null result"
     )]
     pub(super) fn capture(target: &ActiveIrp<'_>) -> Self {
         let process = unsafe {
@@ -27,10 +27,10 @@ impl DiskAccounting {
         }
     }
 
-    /// Allocation-free CLEANUP/CLOSE retain only the IRP's own original process identity.
+    /// Uses only the CLEANUP/CLOSE requestor. A missing requestor never falls back to the worker.
     #[expect(
         unsafe_code,
-        reason = "the owned lifecycle IRP retains its associated requestor while one native reference is acquired"
+        reason = "the retained lifecycle IRP can yield a null requestor or transfer a reference independent of the worker thread"
     )]
     pub(super) fn capture_lifecycle(target: &ActiveIrp<'_>) -> Self {
         let process = unsafe {
@@ -42,7 +42,8 @@ impl DiskAccounting {
         }
     }
 
-    /// Records one successfully registered physical transfer immediately before lower submission.
+    /// Reports issued read/write bytes or one flush before submission when a process was retained.
+    /// Controls are skipped, and the native helper updates counters only if enabled.
     #[expect(
         unsafe_code,
         reason = "the slot retains its referenced process through this infallible native accounting call"
@@ -89,7 +90,7 @@ impl Drop for ReferencedProcess {
 
 #[expect(
     unsafe_code,
-    reason = "native capture transfers a process reference and accounting borrows it"
+    reason = "both capture helpers return nullable owned process references; accounting only borrows a live reference"
 )]
 unsafe extern "system" {
     fn ext4win_capture_disk_process(irp: wdk_sys::PIRP) -> *mut c_void;
