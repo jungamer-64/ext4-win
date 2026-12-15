@@ -769,16 +769,15 @@ impl ControlDevice {
 
     /// Unregisters and retires the control device before SCM asks the I/O Manager to unload.
     ///
-    /// A base filesystem must delete all its devices before `DriverUnload` can run. Existing
-    /// control handles retain only a closed dispatch gate and lifecycle tag after this request;
-    /// Cleanup/Close remain valid until their final I/O Manager reference releases the device.
-    /// Mounted volumes retire through their own dismount/last-close protocol, never DriverUnload;
-    /// this request is refused with device-busy until every mount has completed and every volume
-    /// device is deleted. It closes any open mount intake when the census is empty.
+    /// First close the empty mount census. Mounted volumes retire through their own dismount and
+    /// last-close protocol, not `DriverUnload`. After discovery stops, release registration, drain
+    /// the actor, withdraw the alias and request deletion. Existing handles pin the closed header
+    /// through Cleanup/Close. Repeating the request after retirement is a no-op.
     /// # Errors
     ///
-    /// Returns an error for a non-control device, an unpublished state, a pending mount, a live
-    /// or retiring volume, or a concurrent prepare request that still owns the transition.
+    /// Rejects an invalid target or unpublished device. A pending mount, live or retiring volume,
+    /// concurrent retirement or unfinished discovery stop returns `DeviceBusy`. If discovery has
+    /// not stopped, registration is retained for a retry; mount intake stays closed.
     #[expect(
         unsafe_code,
         reason = "unload retirement unregisters the filesystem, removes the symbolic link and tears down the raw extension through native routines"
