@@ -213,9 +213,11 @@ impl QuotaFileEdit {
         })
     }
 
-    /// Loads an existing page or a previously staged successor.
+    /// Copies the latest staged page, including a newly appended page without a physical
+    /// address. Falls back to the committed stream only when no staged page matches.
     /// # Errors
-    /// Rejects an unmapped page and propagates fallible I/O and allocation.
+    /// Copying a staged image can fail allocation. Without that image, propagates the
+    /// mapping, read and copy failures of `load_committed`.
     fn load(&mut self, view: &mut EpochReadView<'_, '_>, page: QuotaPage) -> Result<PageImage> {
         if let Some(staged) = self.pages.iter().find(|staged| staged.page == page) {
             return Ok(PageImage {
@@ -227,9 +229,10 @@ impl QuotaFileEdit {
         self.load_committed(view, page)
     }
 
-    /// Loads a page from its predecessor mapping when no staged image is available.
+    /// Reads the predecessor page into the stream buffer before allocating its owned copy.
     /// # Errors
-    /// Rejects an unmapped page and propagates fallible I/O and allocation.
+    /// Rejects a missing or unwritten mapping. Observation, metadata I/O or copying the
+    /// completed page can also fail.
     fn load_committed(
         &mut self,
         view: &mut EpochReadView<'_, '_>,
@@ -246,7 +249,7 @@ impl QuotaFileEdit {
 
     /// Keeps a sole successor for each page across subjects which share one data page.
     /// # Errors
-    /// Returns inability to retain a newly edited page.
+    /// Replacing an existing image needs no growth. Adding a page can fail allocation.
     fn store(&mut self, image: PageImage) -> Result<()> {
         if let Some(staged) = self
             .pages
@@ -286,7 +289,8 @@ impl QuotaFileEdit {
 
     /// Inserts usage in the available data page and advances its list when it fills.
     /// # Errors
-    /// Rejects corrupt list connections, duplicate subjects, and invalid charges.
+    /// Rejects invalid page links, route cycles, duplicate subjects and inadmissible
+    /// charges. Loading, allocating or retaining the edited pages can fail.
     fn insert(
         &mut self,
         view: &mut EpochReadView<'_, '_>,
@@ -691,10 +695,14 @@ impl InodeCharge {
 mod tests {
     use super::*;
 
+    /// Changes limits repeatedly for two subjects that share a staged page with a third.
+    ///
     /// # Errors
-    /// Returns quota fixture encoding, allocation or record validation failures.
+    /// Propagates fixture encoding, allocation, record editing and validation errors.
+    ///
     /// # Panics
-    /// Fails if updating existing records changes the staged page or loses another charge.
+    /// Fails if the page identity, backing buffer or location changes, the new limits do
+    /// not take effect, or unrelated usage or records change.
     #[test]
     fn terminal_quota_edits_reuse_staged_page_and_location() -> Result<()> {
         use crate::QuotaBlocks;
@@ -756,10 +764,16 @@ mod tests {
         Ok(())
     }
 
+    /// Follows committed and staged links, then snapshots missing routes on both mapped
+    /// and newly appended pages.
+    ///
     /// # Errors
-    /// Returns quota fixture encoding, page allocation or routing failures.
+    /// Propagates header, allocation and routing errors. A missing link must yield an
+    /// editable parent without rereading a staged page.
+    ///
     /// # Panics
-    /// Fails if an existing child is lost or a new link changes the original page.
+    /// Fails if overwriting the read buffer loses a route, a staged child is not found,
+    /// or a parent has the wrong physical location.
     #[test]
     fn quota_route_borrows_existing_links_and_snapshots_only_missing_parents() -> Result<()> {
         let mut info = [0_u8; 32];
