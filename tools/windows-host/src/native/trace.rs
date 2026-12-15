@@ -246,7 +246,8 @@ fn guid(value: &str) -> io::Result<GUID> {
 impl TraceSession {
     /// Starts one fixed-scalar provider session before the driver/provider is registered.
     /// # Errors
-    /// Returns schema, native session, output path, or consumer initialization errors.
+    /// Propagates schema, session-name, output-path, allocation, native setup and worker
+    /// startup failures from the shared capture setup.
     pub fn start(contract: &Path, directory: &Path) -> io::Result<Self> {
         Self::start_capture(contract, directory, None)
     }
@@ -255,7 +256,8 @@ impl TraceSession {
     ///
     /// Issue the synchronous operations being measured after this call and on this same thread.
     /// # Errors
-    /// Returns schema, native session, output path, or consumer initialization errors.
+    /// Uses the same fallible setup as `start`: schema, name, output path, allocation,
+    /// native trace setup and worker startup must all succeed.
     pub fn start_for_current_thread(contract: &Path, directory: &Path) -> io::Result<Self> {
         let thread = TraceThread {
             process_id: std::process::id(),
@@ -267,7 +269,8 @@ impl TraceSession {
 
     /// Starts the provider session and retains the observation scope in the callback context.
     /// # Errors
-    /// Returns schema, native session, output path, or consumer initialization errors.
+    /// Rejects malformed or conflicting schema entries. Clock, output-path and properties
+    /// preparation, starting the session or consumer, and spawning its worker can fail.
     fn start_capture(
         contract: &Path,
         directory: &Path,
@@ -450,7 +453,8 @@ impl TraceSession {
         }
     }
 
-    /// Stops capture, closes the native consumer, joins its worker and rejects record/buffer loss.
+    /// Stops capture and joins the worker, then copies the bounded recent-event list. Use
+    /// `finish_mounts` for the separate mount history.
     /// # Errors
     /// Returns controller, consumer, callback, worker or lost-event failures. Completion is
     /// synchronous; worker termination is observed before callback storage can be released.
@@ -466,7 +470,8 @@ impl TraceSession {
     /// Finishes the capture and returns the evidence for all mount activities.
     /// Other operational paths cannot evict mount events from this projection.
     /// # Errors
-    /// Returns native trace shutdown or observation loss failures.
+    /// Propagates shutdown and loss detection failures, including callback, worker or record
+    /// lock errors; a failed capture does not return partial mount history.
     pub fn finish_mounts(mut self) -> io::Result<Vec<TraceEvent>> {
         self.stop()?;
         let mut records = self

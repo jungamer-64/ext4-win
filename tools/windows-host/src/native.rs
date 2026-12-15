@@ -294,9 +294,11 @@ pub struct VolumeQuery {
     /// Synchronous call latency; there is no kernel-operation cancellation claim.
     pub milliseconds: f64,
 }
-/// Reads native volume identity, allocation and sector classes through an attribute-only handle.
+/// Reads identity, allocation and sector classes with one attribute-only handle. Each
+/// record carries the returned status and bytes, even when the class query fails.
 /// # Errors
-/// Returns open, malformed length, or explicit handle-release failures.
+/// Opening or accessing the handle, checking a returned byte count against its buffer or
+/// closing the handle can fail. A negative class status alone is not a transport error.
 pub fn volume_information(path: &Path) -> io::Result<Vec<VolumeQuery>> {
     let file = FileHandle::open(path, 0x80, FILE_FLAG_BACKUP_SEMANTICS)?;
     let result = (|| {
@@ -1349,7 +1351,7 @@ fn rename_file_link(file: &FileHandle, target: &Path, replace: bool) -> io::Resu
 
 /// Sets the Windows disposition of the selected link through a retained native handle.
 /// # Errors
-/// Returns the exact set-information failure.
+/// Rejects a consumed handle or propagates the last OS error from setting the disposition.
 fn delete_file_link(file: &FileHandle) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     let raw = file.raw()?;
@@ -1821,9 +1823,10 @@ pub fn verify_metadata(path: &Path, relative_name: &str, eof: u64) -> io::Result
     completed(result, first.close())
 }
 
-/// Queries one native volume class and preserves exact status and returned length.
+/// Checks the exact expected volume status and returns just the reported bytes.
 /// # Errors
-/// Returns an unexpected native status or a returned length outside the owned buffer.
+/// Rejects an unavailable handle, a capacity that cannot fit `usize`, a status different
+/// from `expected` or a byte count exceeding the buffer.
 fn volume_information_query(
     file: &FileHandle,
     class: i32,
@@ -1892,7 +1895,8 @@ fn sector_information(file: &FileHandle) -> io::Result<[u32; 7]> {
 
 /// Queries one native information class with an exact expected status and bounded output.
 /// # Errors
-/// Returns native failures, unexpected status, or an out-of-range returned byte count.
+/// Rejects an unavailable handle, a capacity outside `u32` or a byte count beyond the
+/// buffer. A native failure status is accepted only when it equals `expected`.
 fn file_information_query(
     file: &FileHandle,
     class: i32,

@@ -280,9 +280,11 @@ impl<'file> PendingOplock<'file> {
         })
     }
 
-    /// Waits a bounded time for the break, then cancels and drains an unbroken request.
+    /// Waits for a break. A completion that wins the race with cancellation still reports
+    /// `Broken`. A timed-out wait followed by the requested cancellation reports `TimedOut`.
     /// # Errors
-    /// Returns an oplock completion failure or a wait failure.
+    /// Requires an outstanding request. If the initial wait fails, the final drain determines
+    /// the outcome; other completion errors propagate.
     fn await_break(mut self, timeout_ms: u32) -> io::Result<HolderRelease> {
         let record = self.outstanding()?;
         let mut returned = 0;
@@ -334,7 +336,8 @@ impl<'file> PendingOplock<'file> {
 
     /// Cancels the request if it is still outstanding and blocks until its completion.
     /// # Errors
-    /// Returns the request's completion status, including cancellation.
+    /// Rejects an already settled request. The blocking wait, not the cancellation call,
+    /// supplies the final error, including an observed cancellation.
     fn cancel_and_drain(&mut self) -> io::Result<()> {
         let record = self.outstanding()?;
         let _cancelled = unsafe {
