@@ -94,9 +94,9 @@ impl<O> DeviceControlCommand<O> {
         }
     }
 
-    /// Prepares one native control; its continuation retains the selected observation or effect authority.
+    /// Prepares a mount probe or snapshot hold with an already acquired rundown lease.
     /// # Errors
-    /// Returns the unchanged command on allocation, native request or rundown preparation failure.
+    /// Returns the command, including its continuation, if the buffer or private IRP setup fails.
     #[cfg(not(test))]
     pub(crate) fn prepare<R>(
         query: DeviceControlKind,

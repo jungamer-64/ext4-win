@@ -948,7 +948,7 @@ unsafe impl Send for OplockEnvelope {}
 #[unsafe(no_mangle)]
 #[expect(
     unsafe_code,
-    reason = "FsRtl returns the exact stable continuation pointer and delegated IRP"
+    reason = "prepost borrows the raw FsRtl context to match the retained IRP and mark it posted before queueing"
 )]
 pub unsafe extern "system" fn ext4win_oplock_prepost(context: *mut c_void, irp: wdk_sys::PIRP) {
     let envelope = NonNull::new(context.cast::<OplockEnvelope>()).unwrap_or_else(|| {
@@ -975,7 +975,7 @@ pub unsafe extern "system" fn ext4win_oplock_prepost(context: *mut c_void, irp: 
 #[unsafe(no_mangle)]
 #[expect(
     unsafe_code,
-    reason = "FsRtl returns the exact stable continuation pointer and delegated IRP"
+    reason = "wait completion reads the matched IRP status, then transfers the completed envelope from FsRtl to the reactor"
 )]
 pub unsafe extern "system" fn ext4win_oplock_wait_complete(
     context: *mut c_void,

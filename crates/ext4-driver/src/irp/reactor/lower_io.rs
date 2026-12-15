@@ -30,10 +30,10 @@ type ReactorStorageCommand = StorageCommand<ScheduledStorageOperation>;
 #[cfg(not(test))]
 type ReactorStorageEnvelope =
     LowerCompletionEnvelope<ReactorStorageCommand, StorageCompletionRoute>;
-/// Driver-specific length query retaining one suspended mount operation.
+/// Mount probes, snapshot holds and trim commands carrying the operation to resume.
 #[cfg(not(test))]
 type ReactorDeviceControlCommand = DeviceControlCommand<SuspendedOperation>;
-/// Stable completion envelope linked into the separate length-query inbox.
+/// Completion envelope for the device-control inbox, separate from storage reads and writes.
 #[cfg(not(test))]
 type ReactorDeviceControlEnvelope =
     LowerCompletionEnvelope<ReactorDeviceControlCommand, DeviceControlCompletionRoute>;
@@ -46,7 +46,7 @@ pub(super) struct StorageCompletionRoute {
     reactor: NonNull<CompletionReactor>,
 }
 
-/// Stable, statically dispatched destination for device-length completions.
+/// Routes device controls to the reactor independently of storage-command completions.
 #[cfg(not(test))]
 #[derive(Clone, Copy)]
 pub(super) struct DeviceControlCompletionRoute {
@@ -93,7 +93,7 @@ unsafe impl Sync for DeviceControlCompletionRoute {}
 unsafe impl LowerCompletionRoute<ReactorStorageCommand> for StorageCompletionRoute {
     #[expect(
         unsafe_code,
-        reason = "publication receives the raw storage envelope the completion routine hands over exactly once"
+        reason = "normal completion or the cancel caller transfers the unlinked storage envelope exactly once to the storage inbox"
     )]
     unsafe fn publish(self, envelope: NonNull<ReactorStorageEnvelope>) {
         unsafe {
@@ -114,7 +114,7 @@ unsafe impl LowerCompletionRoute<ReactorStorageCommand> for StorageCompletionRou
 unsafe impl LowerCompletionRoute<ReactorDeviceControlCommand> for DeviceControlCompletionRoute {
     #[expect(
         unsafe_code,
-        reason = "publication receives the raw device-control envelope the completion routine hands over exactly once"
+        reason = "normal completion or the cancel caller transfers the unlinked control envelope exactly once to the control inbox"
     )]
     unsafe fn publish(self, envelope: NonNull<ReactorDeviceControlEnvelope>) {
         unsafe {
@@ -135,7 +135,7 @@ pub(super) enum PublishedReactorLower {
         /// Whether top-level cancellation may propagate to this private lower IRP.
         cancellation: EffectCancellation,
     },
-    /// One-shot length observation or effect-bearing discard.
+    /// One-shot mount probe, snapshot hold or discard.
     DeviceControl(PublishedLowerRequest<ReactorDeviceControlCommand, DeviceControlCompletionRoute>),
 }
 
@@ -163,14 +163,14 @@ impl fmt::Debug for PublishedReactorLower {
 
 #[cfg(not(test))]
 impl PublishedReactorLower {
-    /// Propagates cancellation to the published lower IRP without taking release authority.
+    /// Requests cancellation without taking release authority, except during one-way closing.
     /// # Safety
     ///
-    /// The active slot must still retain this exact published lower identity.
+    /// Hold the active-slot lock for this exact identity after `IoCallDriver` has returned.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "cancels the in-flight private IRP through its raw envelope, which only the caller's active slot keeps live"
+        reason = "the active-slot lock must exclude detachment while cancellation follows the published raw envelope pointer"
     )]
     pub(super) unsafe fn cancel(&self) {
         match self {
@@ -186,7 +186,7 @@ impl PublishedReactorLower {
                 cancellation: EffectCancellation::ContinueClosing,
             } => {}
             Self::DeviceControl(lower) => unsafe {
-                // SAFETY: The active slot retains the length envelope identity through this call.
+                // SAFETY: The active slot retains the control envelope through cancellation.
                 lower.cancel();
             },
         }
@@ -311,7 +311,7 @@ impl CompletionReactor {
         self.submit_prepared_storage(index, prepared);
     }
 
-    /// Builds, registers, and submits the private mount-time length query.
+    /// Submits a length probe, write-protection probe or snapshot hold; trim uses its own path.
     #[cfg(not(test))]
     pub(super) fn submit_device_control(
         &self,
@@ -646,7 +646,7 @@ impl CompletionReactor {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "links a raw storage envelope into the reactor's intrusive inbox under its spin lock from completion context"
+        reason = "the selected publisher links a raw storage node under the queue lock and holds a separate lease through wakeup"
     )]
     unsafe fn enqueue_storage(reactor: NonNull<Self>, envelope: NonNull<ReactorStorageEnvelope>) {
         let reactor = unsafe {
@@ -698,11 +698,11 @@ impl CompletionReactor {
         })
     }
 
-    /// Reclaims and routes all lower completions currently published to this reactor.
+    /// Reclaims storage completions, resuming the next transfer or routing the result to the actor.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "draining reclaims raw storage envelopes that completion published, restoring their unique ownership"
+        reason = "storage inbox removal and active-slot detachment together permit rebuilding the unique envelope Box"
     )]
     pub(super) fn drain_storage_completions(&self) -> bool {
         let mut progressed = false;
@@ -714,7 +714,7 @@ impl CompletionReactor {
                 Box::from_raw(envelope.as_ptr())
             };
             let completed = unsafe {
-                // SAFETY: Completion publication proves lower buffer use and cancel races ended.
+                // SAFETY: Publication ends lower use; slot detachment excludes cancellation.
                 LowerCompletionEnvelope::reclaim(envelope)
             };
             match completed.advance() {
@@ -783,7 +783,7 @@ impl CompletionReactor {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "links a raw device-control envelope into the reactor's intrusive inbox under its spin lock from completion context"
+        reason = "the selected publisher links a raw control node under the queue lock and holds a separate lease through wakeup"
     )]
     unsafe fn enqueue_device_control(
         reactor: NonNull<Self>,
@@ -842,7 +842,7 @@ impl CompletionReactor {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "draining reclaims raw device-control envelopes that completion published, restoring their unique ownership"
+        reason = "control inbox removal and active-slot detachment together permit rebuilding the unique envelope Box"
     )]
     pub(super) fn drain_device_control_completions(&self) -> bool {
         let mut progressed = false;
@@ -854,7 +854,7 @@ impl CompletionReactor {
                 Box::from_raw(envelope.as_ptr())
             };
             let completed = unsafe {
-                // SAFETY: Completion publication proves lower buffer use and cancel races ended.
+                // SAFETY: Publication ends lower use; slot detachment excludes cancellation.
                 LowerCompletionEnvelope::reclaim(envelope)
             };
             self.set_ready_control_completion(index, completed.finish_control());
