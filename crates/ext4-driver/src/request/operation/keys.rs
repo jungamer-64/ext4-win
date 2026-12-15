@@ -39,7 +39,7 @@ struct KeyContext {
     not(test),
     expect(
         clippy::missing_docs_in_private_items,
-        reason = "variant contracts and owned protocol types define the retained fields without duplicating their documentation"
+        reason = "KeyContext carries the same IRP and request through each grant; the variant docs identify the next key publication step"
     )
 )]
 enum KeyState {

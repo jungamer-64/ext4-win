@@ -72,7 +72,7 @@ impl CloseRequester {
     not(test),
     expect(
         clippy::missing_docs_in_private_items,
-        reason = "variant contracts describe payload ownership; per-field repetition would add no semantic contract"
+        reason = "owned and close keep their roles across variants; the state docs mark the handoff from reversible preparation to a sealed close"
     )
 )]
 enum CloseState {

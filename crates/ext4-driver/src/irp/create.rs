@@ -11,19 +11,19 @@ pub(crate) struct CreateParameters {
     desired_access: DesiredAccess,
     /// Share-access bits requested by the opener.
     share_access: ShareAccess,
-    /// Requested create disposition.
+    /// How to handle an existing name or a missing final component.
     disposition: CreateDisposition,
-    /// File-vs-directory create/open requirement.
+    /// Restricts the resolved target to a directory, a non-directory, or either.
     target_requirement: CreateTargetRequirement,
-    /// Write completion durability requested by create options.
+    /// Unbuffered and write-through opens both require flush-through completion.
     write_commitment: WriteCommitment,
-    /// Data transfer buffering requested by create options.
+    /// Whether the open permits intermediate buffering of file data.
     transfer_buffering: CreateTransferBuffering,
-    /// Oplock break or reservation behavior requested by create options.
+    /// Controls how a new open handles a conflicting oplock or requests a reservation.
     oplock_policy: OplockCreatePolicy,
-    /// Per-handle synchronous I/O mode requested by create options.
+    /// Whether this handle maintains a synchronous cursor and allows alertable waits.
     synchronization_mode: CreateSynchronizationMode,
-    /// Reparse-point opening mode requested by create options.
+    /// Whether to open the final reparse point itself rather than follow it.
     reparse_point_mode: CreateReparsePointMode,
     /// Interpretation of `FILE_OBJECT::FileName`.
     name_interpretation: CreateNameInterpretation,
@@ -53,8 +53,8 @@ impl CreateParameters {
     /// Decodes raw WDK create parameters at the IRP boundary.
     /// # Errors
     ///
-    /// Returns an error when share access, create disposition, or create options contain unsupported
-    /// values.
+    /// Rejects unsupported share bits, dispositions and option bits, as well as conflicting
+    /// flags or insufficient access for the selected synchronization, deletion or oplock mode.
     pub(super) fn decode(
         desired_access: wdk_sys::ACCESS_MASK,
         options: wdk_sys::ULONG,
@@ -135,7 +135,7 @@ impl CreateParameters {
         self.require_writable_exclusive
     }
 
-    /// Returns the desired access mask.
+    /// Access requested by the opener, before including any rights needed to reset a file.
     pub(crate) const fn desired_access(self) -> DesiredAccess {
         self.desired_access
     }
@@ -158,52 +158,52 @@ impl CreateParameters {
         }
     }
 
-    /// Returns the share access.
+    /// Which operations the opener permits other handles to perform concurrently.
     pub(crate) const fn share_access(self) -> ShareAccess {
         self.share_access
     }
 
-    /// Returns the create disposition.
+    /// Selects open, creation, truncation or replacement at the target name.
     pub(crate) const fn disposition(self) -> CreateDisposition {
         self.disposition
     }
 
-    /// Returns the target kind requirement.
+    /// Kind constraint the resolved target must satisfy before the open can proceed.
     pub(crate) const fn target_requirement(self) -> CreateTargetRequirement {
         self.target_requirement
     }
 
-    /// Returns write completion durability requested by create options.
+    /// Whether writes need a flush before completion rather than just a journal commit.
     pub(crate) const fn write_commitment(self) -> WriteCommitment {
         self.write_commitment
     }
 
-    /// Returns data transfer buffering requested at create/open.
+    /// Whether transfers may use intermediate buffering on this handle.
     pub(crate) const fn transfer_buffering(self) -> CreateTransferBuffering {
         self.transfer_buffering
     }
 
-    /// Returns create-time oplock break or reservation behavior.
+    /// Determines how the open interacts with an existing oplock or requests a reservation.
     pub(crate) const fn oplock_policy(self) -> OplockCreatePolicy {
         self.oplock_policy
     }
 
-    /// Returns synchronous I/O mode requested at create/open.
+    /// Selects asynchronous I/O or one of the two synchronous wait modes.
     pub(crate) const fn synchronization_mode(self) -> CreateSynchronizationMode {
         self.synchronization_mode
     }
 
-    /// Returns reparse-point opening mode requested at create/open.
+    /// Determines whether the final reparse point is followed or opened directly.
     pub(crate) const fn reparse_point_mode(self) -> CreateReparsePointMode {
         self.reparse_point_mode
     }
 
-    /// Returns how the create FILE_OBJECT name must be interpreted.
+    /// Selects path decoding or binary file-reference lookup for the supplied name.
     pub(crate) const fn name_interpretation(self) -> CreateNameInterpretation {
         self.name_interpretation
     }
 
-    /// Returns namespace deletion requested for the returned handle.
+    /// Identifies whether cleanup removes the link under handle or paging authority.
     pub(crate) const fn deletion(self) -> CreateDeletion {
         self.deletion
     }
@@ -1167,11 +1167,10 @@ pub(crate) enum CreateSharingCheck {
 }
 
 impl CreateDisposition {
-    /// Decodes the disposition stored in Create.Options.
+    /// Reads the disposition from the high byte of `Create.Options`.
     /// # Errors
     ///
-    /// Returns an error when the disposition bits do not name a supported Windows create
-    /// disposition.
+    /// Returns `InvalidParameter` if the high byte is not one of the six dispositions.
     fn from_options(options: wdk_sys::ULONG) -> Result<Self, DriverError> {
         match options >> CREATE_DISPOSITION_SHIFT {
             FILE_OPEN_DISPOSITION => Ok(Self::Open),
@@ -1286,7 +1285,7 @@ impl CreateSynchronizationMode {
     /// Decodes synchronous I/O create options.
     /// # Errors
     ///
-    /// Returns an error when both synchronous modes are set or `SYNCHRONIZE` access is absent.
+    /// Rejects both synchronous modes together, or either mode without `SYNCHRONIZE` access.
     fn from_options(options: wdk_sys::ULONG, desired_access: DesiredAccess) -> DriverResult<Self> {
         let alert = create_option_selected(options, wdk_sys::FILE_SYNCHRONOUS_IO_ALERT);
         let nonalert = create_option_selected(options, wdk_sys::FILE_SYNCHRONOUS_IO_NONALERT);
@@ -1411,27 +1410,28 @@ impl CreateTargetRequirement {
 /// Create options that survive raw Windows boundary decoding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CreateOptions {
-    /// File-vs-directory requirement.
+    /// Kind constraint derived from the two mutually exclusive target flags.
     target_requirement: CreateTargetRequirement,
-    /// Requested write completion durability.
+    /// Flush-through for write-through or unbuffered handles; commit-only otherwise.
     write_commitment: WriteCommitment,
-    /// Requested data transfer buffering.
+    /// Controls intermediate buffering independently of the durability decision.
     transfer_buffering: CreateTransferBuffering,
-    /// Requested synchronous I/O mode.
+    /// Synchronous modes have already passed the `SYNCHRONIZE` access check.
     synchronization_mode: CreateSynchronizationMode,
-    /// Requested reparse-point handling.
+    /// Applies to the final component, not intermediate path traversal.
     reparse_point_mode: CreateReparsePointMode,
-    /// Requested name interpretation.
+    /// Selects a binary file reference instead of a path for `FILE_OPEN_BY_FILE_ID`.
     name_interpretation: CreateNameInterpretation,
-    /// Requested namespace deletion lifecycle.
+    /// Distinguishes ordinary delete-on-close from cleanup owned by paging setup.
     deletion: CreateDeletion,
 }
 
 impl CreateOptions {
-    /// Decodes and normalizes raw `Create.Options`.
+    /// Normalizes the low option bits independently of the high-byte disposition.
     /// # Errors
     ///
-    /// Returns an error when create options include bits outside the accepted ext4win boundary.
+    /// Rejects unknown bits, conflicting target or synchronization flags, synchronous I/O
+    /// without `SYNCHRONIZE`, or ordinary delete-on-close without `DELETE`.
     fn decode(
         options: wdk_sys::ULONG,
         desired_access: DesiredAccess,
@@ -1470,37 +1470,37 @@ impl CreateOptions {
         })
     }
 
-    /// Returns the decoded file-vs-directory requirement.
+    /// Restricts the target kind without deciding whether it exists.
     const fn target_requirement(self) -> CreateTargetRequirement {
         self.target_requirement
     }
 
-    /// Returns decoded write completion durability.
+    /// Includes the flush requirement implied by unbuffered transfers.
     const fn write_commitment(self) -> WriteCommitment {
         self.write_commitment
     }
 
-    /// Returns decoded data transfer buffering.
+    /// Exposes buffering separately because write-through alone need not disable it.
     const fn transfer_buffering(self) -> CreateTransferBuffering {
         self.transfer_buffering
     }
 
-    /// Returns decoded synchronous I/O mode.
+    /// Distinguishes alertable and non-alertable waits from an asynchronous open.
     const fn synchronization_mode(self) -> CreateSynchronizationMode {
         self.synchronization_mode
     }
 
-    /// Returns decoded reparse-point handling.
+    /// Selects how to treat a reparse point at the final component.
     const fn reparse_point_mode(self) -> CreateReparsePointMode {
         self.reparse_point_mode
     }
 
-    /// Returns decoded name interpretation.
+    /// Determines whether the file name carries text or a binary identity.
     const fn name_interpretation(self) -> CreateNameInterpretation {
         self.name_interpretation
     }
 
-    /// Returns requested namespace deletion lifecycle.
+    /// Preserves which authority requested deletion, not just the flag value.
     const fn deletion(self) -> CreateDeletion {
         self.deletion
     }
@@ -1511,17 +1511,17 @@ const fn create_option_selected(options: wdk_sys::ULONG, option: wdk_sys::ULONG)
     options & option != 0
 }
 
-/// `FILE_SUPERSEDE` create disposition.
+/// `FILE_SUPERSEDE` replaces existing data or creates a missing target.
 pub(super) const FILE_SUPERSEDE_DISPOSITION: wdk_sys::ULONG = 0;
-/// `FILE_OPEN` create disposition.
+/// `FILE_OPEN` requires the named object to exist.
 pub(super) const FILE_OPEN_DISPOSITION: wdk_sys::ULONG = 1;
-/// `FILE_CREATE` create disposition.
+/// `FILE_CREATE` requires the final component to be absent.
 const FILE_CREATE_DISPOSITION: wdk_sys::ULONG = 2;
-/// `FILE_OPEN_IF` create disposition.
+/// `FILE_OPEN_IF` preserves existing data or creates a missing object.
 pub(super) const FILE_OPEN_IF_DISPOSITION: wdk_sys::ULONG = 3;
-/// `FILE_OVERWRITE` create disposition.
+/// `FILE_OVERWRITE` truncates an existing regular file.
 pub(super) const FILE_OVERWRITE_DISPOSITION: wdk_sys::ULONG = 4;
-/// `FILE_OVERWRITE_IF` create disposition.
+/// `FILE_OVERWRITE_IF` also permits creation when there is nothing to truncate.
 pub(super) const FILE_OVERWRITE_IF_DISPOSITION: wdk_sys::ULONG = 5;
 /// Shift for the create disposition stored in `Options`.
 pub(super) const CREATE_DISPOSITION_SHIFT: u32 = 24;

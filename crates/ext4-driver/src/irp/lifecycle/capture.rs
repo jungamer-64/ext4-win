@@ -1130,13 +1130,14 @@ impl MountAdmission {
     }
 }
 
-/// User FSCTLs whose raw code cannot stand in for requestor-context authorization.
+/// Controls routed by the actor after requestor-context checks. Retained handle references,
+/// locked allocation output and dedicated scheduling lanes use other `PreparedRequest` variants.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     not(test),
     expect(
         clippy::missing_docs_in_private_items,
-        reason = "each variant names its FSCTL; capture owns any additional admission contract"
+        reason = "ordinary unit variants mirror FsControlCode; capture_user_control handles privilege checks and special routes before queueing"
     )
 )]
 pub(crate) enum PreparedFsControl {
@@ -1153,6 +1154,7 @@ pub(crate) enum PreparedFsControl {
     /// Clear a bounded file interval.
     SetZeroData,
     GetReparsePoint,
+    /// Both set formats reach this route after the same symbolic-link privilege check.
     SetReparsePoint,
     DeleteReparsePoint,
     EnableVerity,
@@ -1163,6 +1165,7 @@ pub(crate) enum PreparedFsControl {
     IsVolumeMounted,
     IsPathnameValid,
     AllowExtendedDasdIo,
+    /// Purge-mode changes belong to synchronous dispatch, never to the queued actor.
     Unsupported,
 }
 
@@ -1200,14 +1203,14 @@ impl PreparedOplockControl {
     }
 }
 
-/// Complete set of requests accepted by the asynchronous device lane.
+/// Requests admitted to an asynchronous device lane after synchronous dispatch work.
 #[derive(Debug)]
 pub(crate) enum PreparedRequest {
     /// Owned validated administrator identity command.
     Administration(Option<crate::administration::AdministrationCommand>),
     /// Cache Manager page acquisition; release notifications bypass this cancellable lane.
     Mdl(super::MdlTransfer),
-    /// Create/open request.
+    /// A mounted open or create; the control endpoint completes its opens in dispatch.
     Create,
     /// Read request with its complete output contract captured.
     Read(PreparedRead),
@@ -1223,16 +1226,16 @@ pub(crate) enum PreparedRequest {
         /// Retained independently of the actor thread.
         subject: crate::kernel::requestor_subject::RequestorSubject,
     },
-    /// File information mutation.
+    /// Captures the ordinary, valid-data-length or deferred-error route for a set request.
     SetInformation(PreparedSetInformation),
     /// Memory Manager end-of-file extension from a synchronous paging requester, with the
     /// section synchronization that requester owned when it dispatched this IRP.
     SectionEndOfFile(crate::kernel::stream::RequesterSectionExclusion),
     /// Namespace mutations retain the original requestor for replacement checks.
     NamespaceInformation(crate::kernel::requestor_subject::RequestorSubject),
-    /// Volume information query.
+    /// Capacity queries may carry the requestor SID for a quota-limited projection.
     QueryVolumeInformation(Option<ext4_security::Sid>),
-    /// Volume information mutation.
+    /// A volume-label update. Control-policy changes use `SetQuotaControl` instead.
     SetVolumeInformation,
     /// Management privilege checked on the issuing thread before passive persistence.
     SetQuotaControl,
@@ -1269,7 +1272,7 @@ pub(crate) enum PreparedRequest {
         /// Unlock requests have independent capacity so a wait cannot starve them.
         releases: bool,
     },
-    /// Flush request.
+    /// File flushes can use writeback capacity; volume opens stay on the ordinary lane.
     FlushBuffers,
     /// Extended-attribute query with an owned selection list.
     QueryEa(PreparedQueryEa),
@@ -1277,7 +1280,7 @@ pub(crate) enum PreparedRequest {
     QueryQuota(PreparedQueryQuota),
     /// Native quota limit change for which the issuing subject held volume management privilege.
     SetQuota(PreparedSetQuota),
-    /// Extended-attribute mutation.
+    /// Changes Windows EAs as a metadata mutation; no selection list is needed for a set.
     SetEa,
     /// Query-security request with locked output pages and a system mapping.
     QuerySecurity {
@@ -1295,7 +1298,7 @@ pub(crate) enum PreparedRequest {
     },
     /// Volume shadow-copy consistency barrier; no requestor buffer is deferred.
     Snapshot,
-    /// Filesystem shutdown request.
+    /// Starts a device-scoped close, not a per-handle flush.
     Shutdown,
     /// Device-scoped reversible removal preparation; no FILE_OBJECT is required.
     QueryRemove,
@@ -1317,6 +1320,9 @@ impl PreparedRequest {
         }
     }
 
+    /// Resolves privilege checks, embedded handles and requestor-owned buffers before the actor
+    /// can lose the issuing thread's context.
+    ///
     /// # Errors
     /// Rejects requestor privilege, handle, or buffer capture failures before queueing.
     fn capture_user_control(
@@ -1536,7 +1542,7 @@ impl PreparedRequest {
                             .map_err(IrpCompletion::from_error)?;
                         #[expect(
                             unsafe_code,
-                            reason = "the active dispatch owns the device and IRP during synchronous capture"
+                            reason = "the notification subject is captured from the live device and IRP before the issuing thread yields to the actor"
                         )]
                         let subject = unsafe {
                             // SAFETY: The active request view retains both native objects during capture.

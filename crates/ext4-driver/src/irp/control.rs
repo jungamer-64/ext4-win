@@ -180,37 +180,37 @@ pub(crate) enum FsControlCode {
     QueryDirectoryCasefold,
     /// Change comparison state on an empty opened directory.
     SetDirectoryCasefold,
-    /// Windows `FSCTL_REQUEST_OPLOCK_LEVEL_1`.
+    /// Requests a legacy level-1 grant, which conflicts with an active stream mutation.
     RequestOplockLevel1,
-    /// Windows `FSCTL_REQUEST_OPLOCK_LEVEL_2`.
+    /// Requests a level-2 grant, distinct from accepting a downgrade during a break.
     RequestOplockLevel2,
-    /// Windows `FSCTL_REQUEST_BATCH_OPLOCK`.
+    /// Starts a batch oplock rather than acknowledging a pending close.
     RequestBatchOplock,
-    /// Windows `FSCTL_OPLOCK_BREAK_ACKNOWLEDGE`.
+    /// Acknowledges an existing break without waiting for new-grant admission.
     OplockBreakAcknowledge,
-    /// Windows `FSCTL_OPBATCH_ACK_CLOSE_PENDING`.
+    /// Reports that the batch holder is closing in response to a break.
     OplockBatchAckClosePending,
-    /// Windows `FSCTL_OPLOCK_BREAK_NOTIFY`.
+    /// Observes break completion without asking for another grant.
     OplockBreakNotify,
-    /// Windows `FSCTL_OPLOCK_BREAK_ACK_NO_2`.
+    /// Acknowledges the break without accepting a level-2 oplock.
     OplockBreakAckNoLevel2,
-    /// Windows `FSCTL_REQUEST_FILTER_OPLOCK`.
+    /// Requests a filter oplock through the same mutation gate as other new grants.
     RequestFilterOplock,
-    /// Windows `FSCTL_REQUEST_OPLOCK` structured request.
+    /// The buffered request flags distinguish a new oplock from a break acknowledgment.
     RequestOplock,
-    /// Windows `FSCTL_LOCK_VOLUME`.
+    /// Starts volume-lock notification and drain for the requesting handle.
     LockVolume,
-    /// Windows `FSCTL_UNLOCK_VOLUME`.
+    /// Releases the volume lock and reports the unlock on success.
     UnlockVolume,
-    /// Windows `FSCTL_DISMOUNT_VOLUME`.
+    /// Starts the volume-close protocol rather than simply releasing the lock.
     DismountVolume,
-    /// Windows `FSCTL_IS_VOLUME_MOUNTED`.
+    /// Checks the mounted session without changing lock ownership.
     IsVolumeMounted,
     /// Validates a counted Windows path against the mounted namespace codec.
     IsPathnameValid,
-    /// Windows `FSCTL_ALLOW_EXTENDED_DASD_IO`.
+    /// Enables extended raw I/O for one direct-volume handle; the request has no payload.
     AllowExtendedDasdIo,
-    /// Windows `FSCTL_GET_RETRIEVAL_POINTERS`.
+    /// Maps virtual cluster numbers to retrieval runs, including holes.
     GetRetrievalPointers,
     /// Number of retrieval runs including sparse runs.
     GetRetrievalPointerCount,
@@ -238,21 +238,21 @@ pub(crate) enum FsControlCode {
     SetZeroData,
     /// Kernel Filter Manager data-scan section lifetime.
     SetPurgeFailureMode,
-    /// Windows `FSCTL_GET_REPARSE_POINT`.
+    /// Reads reparse data for the opened node.
     GetReparsePoint,
-    /// Windows `FSCTL_SET_REPARSE_POINT`.
+    /// Sets reparse data after checking symbolic-link authority at dispatch.
     SetReparsePoint,
-    /// Compare the existing reparse tag within the set transaction.
+    /// Uses the same admission as a plain set but checks the existing tag in the transaction.
     SetReparsePointEx,
-    /// Windows `FSCTL_DELETE_REPARSE_POINT`.
+    /// Removes reparse data as a metadata mutation, not a link deletion.
     DeleteReparsePoint,
-    /// ext4win private fscrypt add-key control.
+    /// Adds a key to the mounted filesystem after a requestor-context privilege check.
     AddEncryptionKey,
-    /// ext4win private fscrypt remove-key control.
+    /// Removes a key through the serialized key-set publication path.
     RemoveEncryptionKey,
-    /// ext4win private fscrypt key-status control.
+    /// Reports key presence without publishing a new key set.
     GetEncryptionKeyStatus,
-    /// ext4win private fs-verity enable control.
+    /// Requests a verity tree for the selected file using a buffered enable argument.
     EnableVerity,
 }
 
@@ -321,9 +321,8 @@ impl FsControlCode {
 
     /// Classifies an oplock FSCTL without duplicating FsRtl's complete payload validation.
     ///
-    /// Malformed or truncated structured input is classified as a grant. FsRtl remains the
-    /// validation authority when no mutation barrier exists, while ambiguous input can never use
-    /// the break-continuation lane to bypass that barrier.
+    /// Only a complete flags field with ACK set and REQUEST clear selects the continuation
+    /// lane. All other flag combinations use grant admission. FsRtl validates the full request.
     /// # Errors
     ///
     /// Returns invalid-device-request for a non-oplock control code.
@@ -382,9 +381,9 @@ impl FsControlCode {
 const REQUEST_OPLOCK_FLAGS_OFFSET: usize = 8;
 /// Complete prefix required to inspect `REQUEST_OPLOCK_INPUT_BUFFER::Flags`.
 const REQUEST_OPLOCK_FLAGS_END: usize = 12;
-/// WDK `REQUEST_OPLOCK_INPUT_FLAG_REQUEST`.
+/// Selects a new grant, even when the acknowledgment bit is also present.
 const REQUEST_OPLOCK_INPUT_FLAG_REQUEST: u32 = 0x0000_0001;
-/// WDK `REQUEST_OPLOCK_INPUT_FLAG_ACK`.
+/// Selects a break acknowledgment only when the request bit is clear.
 const REQUEST_OPLOCK_INPUT_FLAG_ACK: u32 = 0x0000_0002;
 
 /// Selects the break-continuation lane only for an unambiguous structured ACK.
@@ -404,23 +403,23 @@ fn structured_oplock_action(input: &[u8]) -> OplockControlAction {
     }
 }
 
-/// `FSCTL_REQUEST_OPLOCK_LEVEL_1`.
+/// Legacy level-1 grant, carried by a buffered control rather than the structured request.
 const FSCTL_REQUEST_OPLOCK_LEVEL_1: wdk_sys::ULONG = buffered_file_system_control(0);
-/// `FSCTL_REQUEST_OPLOCK_LEVEL_2`.
+/// Legacy level-2 grant. Break acknowledgments use separate control codes.
 const FSCTL_REQUEST_OPLOCK_LEVEL_2: wdk_sys::ULONG = buffered_file_system_control(1);
-/// `FSCTL_REQUEST_BATCH_OPLOCK`.
+/// Batch grant sent to FsRtl, distinct from the close-pending acknowledgment.
 const FSCTL_REQUEST_BATCH_OPLOCK: wdk_sys::ULONG = buffered_file_system_control(2);
-/// `FSCTL_OPLOCK_BREAK_ACKNOWLEDGE`.
+/// Continues a pending break without asking the scheduler for a new grant.
 const FSCTL_OPLOCK_BREAK_ACKNOWLEDGE: wdk_sys::ULONG = buffered_file_system_control(3);
-/// `FSCTL_OPBATCH_ACK_CLOSE_PENDING`.
+/// Batch acknowledgment that reports a close in progress.
 const FSCTL_OPBATCH_ACK_CLOSE_PENDING: wdk_sys::ULONG = buffered_file_system_control(4);
-/// `FSCTL_OPLOCK_BREAK_NOTIFY`.
+/// Routes a break observer without reading a structured request buffer.
 const FSCTL_OPLOCK_BREAK_NOTIFY: wdk_sys::ULONG = buffered_file_system_control(5);
-/// `FSCTL_OPLOCK_BREAK_ACK_NO_2`.
+/// Break acknowledgment that declines conversion to level 2.
 const FSCTL_OPLOCK_BREAK_ACK_NO_2: wdk_sys::ULONG = buffered_file_system_control(20);
-/// `FSCTL_REQUEST_FILTER_OPLOCK`.
+/// Legacy filter grant, classified before the stream mutation check.
 const FSCTL_REQUEST_FILTER_OPLOCK: wdk_sys::ULONG = buffered_file_system_control(23);
-/// `FSCTL_REQUEST_OPLOCK`.
+/// Buffered grant or acknowledgment selected by `REQUEST_OPLOCK_INPUT_BUFFER::Flags`.
 const FSCTL_REQUEST_OPLOCK: wdk_sys::ULONG = buffered_file_system_control(144);
 
 /// `FSCTL_LOCK_VOLUME`, from `CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 6, METHOD_BUFFERED, FILE_ANY_ACCESS)`.
@@ -445,26 +444,26 @@ const FSCTL_QUERY_ALLOCATED_RANGES: u32 =
     neither_file_system_control(51) | (FILE_READ_ACCESS << 14);
 /// Optional FILE_REGION_INPUT and buffered FILE_REGION_OUTPUT.
 const FSCTL_QUERY_FILE_REGIONS: u32 = buffered_file_system_control(161);
-/// `FSCTL_GET_VOLUME_BITMAP`.
+/// The allocation bitmap uses requestor memory, not a buffered reply.
 const FSCTL_GET_VOLUME_BITMAP: wdk_sys::ULONG = neither_file_system_control(27);
-/// `FSCTL_GET_RETRIEVAL_POINTER_BASE`.
+/// Returns the physical sector offset of allocation cluster zero in a buffered reply.
 const FSCTL_GET_RETRIEVAL_POINTER_BASE: wdk_sys::ULONG = buffered_file_system_control(141);
-/// Standard buffered cluster-management controls.
+/// Carries the source handle and target cluster range for a privileged relocation.
 const FSCTL_MOVE_FILE: wdk_sys::ULONG = buffered_file_system_control(29);
-/// Standard buffered handle marking control.
+/// Marks the current file object, optionally protecting its clusters from relocation.
 const FSCTL_MARK_HANDLE: wdk_sys::ULONG = buffered_file_system_control(63);
-/// `FSCTL_IS_VOLUME_DIRTY`.
+/// Reads the persistent check status without requesting a change.
 const FSCTL_IS_VOLUME_DIRTY: wdk_sys::ULONG = buffered_file_system_control(30);
-/// `FSCTL_MARK_VOLUME_DIRTY`.
+/// Requests a persistent check marker after volume-management authorization.
 const FSCTL_MARK_VOLUME_DIRTY: wdk_sys::ULONG = buffered_file_system_control(12);
-/// Standard buffered physical zero-retirement control.
+/// Requests zeroing when the file releases allocated space.
 const FSCTL_SET_ZERO_ON_DEALLOCATION: wdk_sys::ULONG = buffered_file_system_control(101);
 /// Buffered sparse marker, with access checked against the open.
 const FSCTL_SET_SPARSE: wdk_sys::ULONG = buffered_file_system_control(49);
 /// Zeroing also requires FILE_WRITE_DATA in the control code.
 const FSCTL_SET_ZERO_DATA: wdk_sys::ULONG =
     buffered_file_system_control(50) | (wdk_sys::FILE_WRITE_DATA << 14);
-/// `FSCTL_SET_PURGE_FAILURE_MODE`.
+/// Mounted dispatch handles this synchronously, before ordinary FSCTL queueing.
 const FSCTL_SET_PURGE_FAILURE_MODE: wdk_sys::ULONG = buffered_file_system_control(156);
 /// `FSCTL_GET_REPARSE_POINT`, from `CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 42, METHOD_BUFFERED, FILE_ANY_ACCESS)`.
 const FSCTL_GET_REPARSE_POINT: wdk_sys::ULONG = 589_992;
@@ -475,17 +474,17 @@ const FSCTL_SET_REPARSE_POINT_EX: wdk_sys::ULONG = buffered_file_system_control(
 /// `FSCTL_DELETE_REPARSE_POINT`, from `CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 43, METHOD_BUFFERED, FILE_ANY_ACCESS)`.
 const FSCTL_DELETE_REPARSE_POINT: wdk_sys::ULONG = 589_996;
 
-/// Windows `FILE_DEVICE_FILE_SYSTEM`.
+/// Device type placed in the upper 16 bits of a filesystem control code.
 const FILE_DEVICE_FILE_SYSTEM: wdk_sys::ULONG = 0x0000_0009;
-/// Windows `METHOD_BUFFERED`.
+/// Transfer method for controls that use the shared system buffer.
 const METHOD_BUFFERED: wdk_sys::ULONG = 0;
-/// Windows `METHOD_NEITHER`.
+/// Transfer method for requestor addresses without an I/O Manager system buffer.
 const METHOD_NEITHER: wdk_sys::ULONG = 3;
-/// Windows `FILE_ANY_ACCESS`.
+/// No access bits in the control code; individual operations can still require privilege.
 const FILE_ANY_ACCESS: wdk_sys::ULONG = 0;
-/// Windows CTL_CODE data-read admission.
+/// Access field used for controls requiring a data read, such as verity enablement.
 const FILE_READ_ACCESS: wdk_sys::ULONG = 1;
-/// Windows CTL_CODE data-write admission.
+/// Access field required by key-set changes and zero-data requests.
 const FILE_WRITE_ACCESS: wdk_sys::ULONG = 2;
 /// ext4win private function code for adding an fscrypt key.
 const EXT4WIN_ADD_ENCRYPTION_KEY_FUNCTION: wdk_sys::ULONG = 0x900;
@@ -496,12 +495,12 @@ const EXT4WIN_GET_ENCRYPTION_KEY_STATUS_FUNCTION: wdk_sys::ULONG = 0x902;
 /// ext4win private function code for enabling fs-verity.
 const EXT4WIN_ENABLE_VERITY_FUNCTION: wdk_sys::ULONG = 0x903;
 
-/// Builds a buffered, unrestricted Windows filesystem control code.
+/// Builds a buffered control code with the access field clear for callers to specialize.
 const fn buffered_file_system_control(function: wdk_sys::ULONG) -> wdk_sys::ULONG {
     (FILE_DEVICE_FILE_SYSTEM << 16) | (FILE_ANY_ACCESS << 14) | (function << 2) | METHOD_BUFFERED
 }
 
-/// Builds an unrestricted Windows filesystem control code with no transfer buffer.
+/// Builds a `METHOD_NEITHER` code; callers add any required access bits separately.
 const fn neither_file_system_control(function: wdk_sys::ULONG) -> wdk_sys::ULONG {
     (FILE_DEVICE_FILE_SYSTEM << 16) | (FILE_ANY_ACCESS << 14) | (function << 2) | METHOD_NEITHER
 }
@@ -523,23 +522,23 @@ const FSCTL_EXT4WIN_ENABLE_VERITY: wdk_sys::ULONG =
 /// Decoded query-volume filesystem information class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum QueryVolumeInformationClass {
-    /// Windows `FileFsVolumeInformation`.
+    /// Volume serial derived from the mounted UUID and a counted UTF-16 label.
     Volume,
-    /// Windows `FileFsSizeInformation`.
+    /// Total and available allocation units visible to this caller.
     Size,
-    /// Windows `FileFsDeviceInformation`.
+    /// Device type and characteristics of the underlying medium.
     Device,
-    /// Windows `FileFsAttributeInformation`.
+    /// Filesystem capabilities, component length limit and filesystem name.
     Attribute,
-    /// Number of data copies maintained by the filesystem.
+    /// Number of maintained data copies. This driver reports one.
     DataCopy,
-    /// Windows `FileFsFullSizeInformation`.
+    /// Caller-limited capacity alongside the volume's full free cluster count.
     FullSize,
-    /// Windows `FileFsFullSizeInformationEx`.
+    /// Separates used and reserved clusters from physical and caller availability.
     FullSizeEx,
-    /// Windows `FileFsSectorSizeInformation`.
+    /// Sector sizes and alignment obtained through a passive storage query.
     SectorSize,
-    /// Windows `FileFsControlInformation` quota state.
+    /// Quota defaults and tracking or enforcement flags for this mount.
     Control,
 }
 
@@ -567,9 +566,9 @@ impl QueryVolumeInformationClass {
 /// Decoded set-volume filesystem information class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SetVolumeInformationClass {
-    /// Windows volume label.
+    /// Updates the UTF-16 label through the ordinary metadata transaction.
     Label,
-    /// Windows user quota settings.
+    /// Updates quota policy after a volume-management check on the issuing thread.
     Control,
 }
 
@@ -587,55 +586,55 @@ impl SetVolumeInformationClass {
     }
 }
 
-/// `FileFsVolumeInformation`.
+/// `FileFsVolumeInformation` selects the serial number and volume label reply.
 const FILE_FS_VOLUME_INFORMATION_CLASS: wdk_sys::FS_INFORMATION_CLASS = 1;
-/// `FileFsLabelInformation`.
+/// `FileFsLabelInformation` is accepted by the setter, not the volume query decoder.
 const FILE_FS_LABEL_INFORMATION_CLASS: wdk_sys::FS_INFORMATION_CLASS = 2;
-/// `FileFsSizeInformation`.
+/// `FileFsSizeInformation` reports the allocation units visible to the caller.
 const FILE_FS_SIZE_INFORMATION_CLASS: wdk_sys::FS_INFORMATION_CLASS = 3;
-/// `FileFsDeviceInformation`.
+/// `FileFsDeviceInformation` forwards the underlying device characteristics.
 const FILE_FS_DEVICE_INFORMATION_CLASS: wdk_sys::FS_INFORMATION_CLASS = 4;
-/// `FileFsAttributeInformation`.
+/// `FileFsAttributeInformation` reports the mounted filesystem's capabilities.
 const FILE_FS_ATTRIBUTE_INFORMATION_CLASS: wdk_sys::FS_INFORMATION_CLASS = 5;
-/// `FileFsFullSizeInformation`.
+/// `FileFsFullSizeInformation` also reports the physical free cluster count.
 const FILE_FS_FULL_SIZE_INFORMATION_CLASS: wdk_sys::FS_INFORMATION_CLASS = 7;
-/// `FileFsSectorSizeInformation`.
+/// `FileFsSectorSizeInformation` requires the sector and alignment record.
 const FILE_FS_SECTOR_SIZE_INFORMATION_CLASS: wdk_sys::FS_INFORMATION_CLASS = 11;
 
-/// Decoded query-file information class.
+/// File query shape, including variable-length names, streams and hard-link lists.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum QueryFileInformationClass {
     /// Enumerates the unnamed data stream without advertising named-stream support.
     Stream,
-    /// Windows `FileBasicInformation`.
+    /// Four Windows timestamps and the projected file attributes.
     Basic,
-    /// Windows `FileAllInformation`.
+    /// Combines metadata, stream sizes, handle position and the volume-relative name.
     All,
-    /// Windows `FileStandardInformation`.
+    /// Allocation, EOF, accessible link count and deletion state.
     Standard,
-    /// Windows `FileHardLinkInformation`.
+    /// Lists Windows-visible names and parent identities for a non-directory target.
     HardLink,
-    /// Windows `FileStandardLinkInformation`.
+    /// Distinguishes accessible links from the total, including deletion state.
     StandardLink,
-    /// Windows `FileInternalInformation`.
+    /// The file reference as a 64-bit index, without the volume serial.
     Internal,
-    /// Windows `FilePositionInformation`.
+    /// Current byte offset of the open file object, read without advancing it.
     Position,
-    /// Windows `FileEaInformation`.
+    /// Byte charge for persisted Windows extended attributes, not their values.
     Ea,
-    /// Windows `FileNetworkOpenInformation`.
+    /// Timestamps and attributes combined with the stream allocation and EOF.
     NetworkOpen,
-    /// Windows `FileNameInformation`.
+    /// Current volume-relative path, preferring the link selected at open.
     Name,
-    /// Windows `FileNormalizedNameInformation`.
+    /// Uses the same path resolver as `Name` after the normalized-name access check.
     NormalizedName,
-    /// Windows `FileAlternateNameInformation`, for the selected directory link.
+    /// Visible DOS alias of the selected link, with no fallback to a different link.
     AlternateName,
-    /// Windows `FileAttributeTagInformation`.
+    /// Attributes paired with the symbolic-link reparse tag or zero.
     AttributeTag,
-    /// Windows `FileIdInformation`.
+    /// Volume serial paired with the 128-bit file reference.
     Id,
-    /// Windows `FileStatBasicInformation`.
+    /// Stat prefix plus device characteristics, volume serial and 128-bit identity.
     StatBasic,
     /// Basic stat fields plus requestor effective access.
     Stat,
@@ -645,15 +644,14 @@ pub(crate) enum QueryFileInformationClass {
     Compression,
     /// Directory classification inherited on child creation.
     KnownFolder,
-    /// Windows `FileCaseSensitiveInformation`, for directory handles.
+    /// Reports the case-sensitive flag only for directories with that comparison policy.
     CaseSensitive,
 }
 
 impl QueryFileInformationClass {
-    /// Decodes a raw WDK file information class for fixed file queries.
+    /// Maps the WDK query class to its file-information plan.
     /// # Errors
-    ///
-    /// Returns an error when the file information class is not implemented for fixed file queries.
+    /// Returns `InvalidInfoClass` for a class without a supported file query.
     pub(super) fn from_raw(value: wdk_sys::FILE_INFORMATION_CLASS) -> Result<Self, DriverError> {
         match value {
             wdk_sys::_FILE_INFORMATION_CLASS::FileStreamInformation => Ok(Self::Stream),
@@ -688,32 +686,33 @@ impl QueryFileInformationClass {
     }
 }
 
-/// Decoded query-directory information class.
+/// Directory record shape. Extended layouts have a separate reparse tag; `Both`
+/// variants also reserve a DOS short-name field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DirectoryInformationClass {
-    /// Windows `FileDirectoryInformation`.
+    /// Basic entry metadata and a name, without an EA size or file ID.
     Directory,
-    /// Windows `FileFullDirectoryInformation`.
+    /// Adds the EA-size field to the basic directory entry.
     Full,
-    /// Windows `FileBothDirectoryInformation`.
+    /// Full entry with space for a short name but no file ID.
     Both,
-    /// Windows `FileNamesInformation`.
+    /// Names and enumeration fields only; no timestamps, sizes or attributes are packed.
     Names,
-    /// Windows `FileIdFullDirectoryInformation`.
+    /// Full entry with a 64-bit file reference and no short name.
     IdFull,
-    /// Windows `FileIdBothDirectoryInformation`.
+    /// Full entry with a 64-bit reference and short-name fields.
     IdBoth,
-    /// Windows `FileIdExtdDirectoryInformation`.
+    /// Extended entry with a 128-bit identity and a separate reparse tag.
     IdExtd,
-    /// Windows `FileIdExtdBothDirectoryInformation`.
+    /// Short-name variant of the 128-bit extended entry.
     IdExtdBoth,
-    /// Windows `FileId64ExtdDirectoryInformation`.
+    /// Extended entry with a 64-bit reference instead of a 128-bit identity.
     Id64Extd,
-    /// Windows `FileId64ExtdBothDirectoryInformation`.
+    /// Short-name variant of the 64-bit extended entry.
     Id64ExtdBoth,
-    /// Windows `FileIdAllExtdDirectoryInformation`.
+    /// Carries both 64-bit and 128-bit representations of the same file reference.
     IdAllExtd,
-    /// Windows `FileIdAllExtdBothDirectoryInformation`.
+    /// Combines both reference widths with the short-name fields.
     IdAllExtdBoth,
 }
 

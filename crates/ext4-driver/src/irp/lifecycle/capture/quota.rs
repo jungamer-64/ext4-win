@@ -279,6 +279,9 @@ fn capture_subject(
         .map_err(|_| invalid_sid())
 }
 
+/// Retains the requestor SID only for capacity queries that use a per-user quota.
+/// Volume-wide authority and queries unrelated to space accounting need no SID.
+///
 /// # Errors
 /// Returns query class, volume dispatch or requestor token capture failures.
 pub(super) fn capacity_subject(target: &ActiveIrp<'_>) -> Result<Option<Sid>, IrpCompletion> {
