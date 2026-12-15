@@ -24,10 +24,11 @@ pub(crate) fn prepare_cleanup_cache_lease(
     })
 }
 
-/// Captures one opened-handle lifecycle capability while the top-level IRP retains its contexts.
+/// Captures the opened handle for admission, or returns `None` if both contexts are absent.
 /// # Errors
 ///
-/// Returns an error when a non-empty filesystem context pair is malformed.
+/// Returns a stack or file-object error, or rejects a nonempty context pair that does not
+/// identify an opened handle.
 pub(crate) fn prepare_handle_admission(
     mut request: PendingIrpLease<'_>,
 ) -> DriverResult<Option<PreparedHandleAdmission>> {
@@ -42,11 +43,11 @@ pub(crate) fn prepare_handle_admission(
     })
 }
 
-/// Executes cleanup IRPs, including link-local deferred deletion.
+/// Begins cleanup and reports whether allocation release or link deletion still needs work.
 /// # Errors
 ///
-/// Returns an error when the IRP stack has no opened FILE_OBJECT, cleanup state is invalid, or a
-/// pending namespace deletion cannot be committed.
+/// Propagates failures to recover the file object, decode its open state or associate it with
+/// the volume. A pending deletion is returned as a plan; it has not been committed here.
 pub(crate) fn cleanup(
     mut request: PendingIrpLease<'_>,
     operations: &mut MountedVolumeAccess<'_>,
@@ -115,10 +116,10 @@ impl PreparedCleanupPublication {
 // token is moved only through reactor-owned operation state.
 unsafe impl Send for PreparedCleanupPublication {}
 
-/// Executes close IRPs and releases FILE_OBJECT contexts.
+/// Releases the close IRP's file contexts and schedules volume retirement if requested.
 /// # Errors
 ///
-/// Returns an error when the close stack has no FILE_OBJECT.
+/// Returns an error if the current stack location or its file object is unavailable.
 pub(crate) fn close(
     target: &mut ActiveIrp<'_>,
     operations: &mut MountedVolumeAccess<'_>,
@@ -599,8 +600,11 @@ fn release_file_contexts(
 mod tests {
     use super::*;
 
+    /// Checks that all 18 retained pointers still name their owned deletion targets in claim order.
+    ///
     /// # Errors
-    /// Returns allocation errors or an invariant failure if the batch loses target order.
+    /// Propagates name, disposition and collection-growth failures. A missing or reordered target
+    /// is an invariant violation.
     #[test]
     fn cleanup_target_batch_keeps_owned_targets_in_claim_order() -> DriverResult<()> {
         let mut pending = DriverVec::new();
