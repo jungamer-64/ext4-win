@@ -170,6 +170,9 @@ impl MetadataMutation<'_, '_> {
         let Some(default) = AclKind::Default.read(parent_xattrs.public())? else {
             return Ok(());
         };
+        // The decoded ACL owns its entries; the parent snapshots are no longer needed.
+        drop(parent_xattrs);
+        drop(raw_parent);
         let inode = raw_inode.parse()?;
         let directory_default = if inode.kind() == InodeKind::Directory {
             Some(default.try_clone()?)

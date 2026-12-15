@@ -754,6 +754,115 @@ fn posix_acl_mode_and_inheritance() -> Result<()> {
 }
 
 #[test]
+fn children_inherit_acl_without_changing_the_parents_external_xattrs() -> Result<()> {
+    // Independent on-disk ACLs: restrict owner/mask to each creation mode, retaining the named
+    // user and the unmasked owning group. Only directories inherit the unmodified default slot.
+    let default_acl = [
+        1, 0, 0, 0, 1, 0, 7, 0, 2, 0, 7, 0, 233, 3, 0, 0, 4, 0, 5, 0, 16, 0, 7, 0, 32, 0, 0, 0,
+    ];
+    let file_acl = [
+        1, 0, 0, 0, 1, 0, 6, 0, 2, 0, 7, 0, 233, 3, 0, 0, 4, 0, 5, 0, 16, 0, 4, 0, 32, 0, 0, 0,
+    ];
+    let directory_acl = [
+        1, 0, 0, 0, 1, 0, 7, 0, 2, 0, 7, 0, 233, 3, 0, 0, 4, 0, 5, 0, 16, 0, 5, 0, 32, 0, 0, 0,
+    ];
+    let mut fixture = Fixture::new()?;
+    let parent = DirectoryNodeId::ROOT;
+    let parent_node = NodeId::Directory(parent);
+    let access_name = XattrName::new(XattrNamespace::System, b"posix_acl_access")?;
+    let default_name = XattrName::new(XattrNamespace::System, b"posix_acl_default")?;
+    let external_name = XattrName::new(XattrNamespace::User, b"project-notes")?;
+    let large_value = [b'x'; 1024];
+    fixture.mutate(|pass| {
+        let node = pass.node(parent_node)?;
+        pass.set_xattr(
+            node,
+            XattrName::new(default_name.namespace(), default_name.local())?,
+            XattrValue::new(&default_acl)?,
+        )?;
+        pass.set_xattr(
+            node,
+            XattrName::new(external_name.namespace(), external_name.local())?,
+            XattrValue::new(&large_value)?,
+        )
+    })?;
+
+    // The parent has a real external block, not just the small ACL in its inode body.
+    let xattr_pointer = fixture_inode_offset(&fixture.disk, parent_node)?
+        .checked_add(104)
+        .ok_or(Error::ArithmeticOverflow)?;
+    let block = fixture_u32(&fixture.disk.filesystem, xattr_pointer)?;
+    assert_ne!(block, 0);
+    let start = usize::try_from(block)
+        .map_err(|_| Error::ArithmeticOverflow)?
+        .checked_mul(4096)
+        .ok_or(Error::ArithmeticOverflow)?;
+    let end = start.checked_add(4096).ok_or(Error::ArithmeticOverflow)?;
+    let parent_bytes = fixture
+        .disk
+        .filesystem
+        .get(start..end)
+        .ok_or(Error::DeviceRange)?
+        .to_vec();
+
+    let (file, directory) = fixture.mutate(|pass| {
+        let directory = pass.directory(parent)?;
+        let file = pass.create_file(
+            directory,
+            &Ext4Name::new(b"with-inherited-access")?,
+            NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+        )?;
+        let directory = pass.create_directory(
+            directory,
+            &Ext4Name::new(b"with-inherited-default")?,
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+        )?;
+        Ok((NodeId::File(file.id()), NodeId::Directory(directory.id())))
+    })?;
+    fixture.remount()?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, xattr_pointer)?, block);
+    assert_eq!(
+        fixture.disk.filesystem.get(start..end),
+        Some(parent_bytes.as_slice())
+    );
+    fixture.read(|pass| {
+        assert_eq!(
+            pass.read_xattr(parent_node, &external_name)?
+                .ok_or(Error::InvalidXattr)?
+                .bytes(),
+            &large_value
+        );
+        assert_eq!(
+            pass.read_xattr(parent_node, &default_name)?
+                .ok_or(Error::InvalidAcl)?
+                .bytes(),
+            &default_acl
+        );
+        for (node, mode, raw) in [(file, 0o640, &file_acl), (directory, 0o750, &directory_acl)] {
+            assert_eq!(
+                pass.load_access(node)?.security().permissions().as_u16(),
+                mode
+            );
+            assert_eq!(
+                pass.read_xattr(node, &access_name)?
+                    .ok_or(Error::InvalidAcl)?
+                    .bytes(),
+                raw
+            );
+            assert!(pass.read_xattr(node, &external_name)?.is_none());
+        }
+        assert!(pass.read_xattr(file, &default_name)?.is_none());
+        assert_eq!(
+            pass.read_xattr(directory, &default_name)?
+                .ok_or(Error::InvalidAcl)?
+                .bytes(),
+            &default_acl
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn malformed_acl_mutations_leave_committed_policy_unchanged() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;
