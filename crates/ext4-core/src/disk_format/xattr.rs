@@ -124,11 +124,11 @@ impl<'a> ValidatedXattrName<'a> {
 }
 
 impl XattrName {
-    /// Creates a validated xattr name.
+    /// Validates a public xattr name and copies its local part into owned storage.
     ///
     /// # Errors
-    /// Returns an error when the local name is empty, contains NUL, or the
-    /// fully qualified name is longer than ext4's 255-byte limit.
+    /// Rejects empty or NUL-containing local names, the reserved `system.data` slot and
+    /// qualified names longer than 255 bytes. Length arithmetic and allocation can fail.
     pub fn new(namespace: XattrNamespace, local: &[u8]) -> Result<Self> {
         ValidatedXattrName::new(namespace, local)?.into_owned()
     }
@@ -190,10 +190,11 @@ impl XattrValue {
     /// Maximum value length accepted by this domain.
     pub const MAX_BYTES: usize = 65_536;
 
-    /// Creates a validated value.
+    /// Copies a value into owned storage after checking its length.
     ///
     /// # Errors
-    /// Returns an error when the value is larger than the domain limit.
+    /// Returns `InvalidXattr` above `Self::MAX_BYTES`. An accepted value still requires
+    /// storage for the copy.
     pub fn new(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > Self::MAX_BYTES {
             return Err(Error::InvalidXattr);
@@ -205,7 +206,7 @@ impl XattrValue {
 
     /// Adopts an already-owned value without reallocating or copying its bytes.
     /// # Errors
-    /// Returns an error when the value is larger than the domain limit.
+    /// Returns `InvalidXattr` above `Self::MAX_BYTES`; adopting an accepted buffer is infallible.
     pub fn from_owned(bytes: Vec<u8>) -> Result<Self> {
         if bytes.len() > Self::MAX_BYTES {
             return Err(Error::InvalidXattr);
@@ -231,7 +232,8 @@ impl XattrSet {
     /// Creates a sorted unique set from entries.
     ///
     /// # Errors
-    /// Returns an error when duplicate names are present.
+    /// Rejects duplicate names. Converting the pairs into rows can exhaust memory, and
+    /// sorting checks its index arithmetic.
     pub fn from_entries(entries: Vec<(XattrName, XattrValue)>) -> Result<Self> {
         let mut converted = Vec::new();
         converted
@@ -384,7 +386,7 @@ impl InodeXattrSet {
         &self.public
     }
 
-    /// Moves public attributes out while retiring private encryption context storage.
+    /// Moves out the public set and drops the private fscrypt context and inline-data tail.
     pub(crate) fn into_public(self) -> XattrSet {
         self.public
     }
@@ -465,11 +467,12 @@ pub(crate) fn parse_inline_xattrs(region: &[u8]) -> Result<ParsedXattrs<'_>> {
     )
 }
 
-/// Serializes a complete xattr set into an in-inode xattr region.
+/// Builds a zero-filled inode region. An empty set needs no header; otherwise the header,
+/// entries and values share the supplied capacity.
 /// # Errors
 ///
-/// Returns an error when the region cannot hold the inline xattr header or the serialized entries
-/// and values.
+/// Propagates region allocation and entry encoding failures. A nonempty set that cannot
+/// fit the header or its payload returns `NoSpace`.
 pub(crate) fn serialize_inline_xattrs(set: &InodeXattrSet, capacity: usize) -> Result<Vec<u8>> {
     let mut bytes = memory::repeated_vec(0_u8, capacity)?;
     if set.is_empty() {
@@ -566,7 +569,8 @@ pub(crate) fn set_external_xattr_refcount(
 /// private slots.
 /// # Errors
 ///
-/// Returns an error when public xattr names collide or both sets contain a private fscrypt context.
+/// Rejects duplicate public names, two fscrypt contexts or two inline-data tails. Growing
+/// and sorting the combined public rows can also fail.
 pub(crate) fn merge_xattr_sets(left: InodeXattrSet, right: InodeXattrSet) -> Result<InodeXattrSet> {
     let mut entries = left.public.entries;
     let mut right_entries = right.public.entries;
@@ -1220,9 +1224,11 @@ pub(crate) struct BoundXattrs<'value> {
     capacity: usize,
 }
 impl<'value> XattrStoragePlan<'value> {
-    /// Computes entry and payload charges without staging any persistent resource.
+    /// Fits an aligned region without staging writes. If value inodes are allowed, moves the
+    /// largest eligible local values out first; `system.data` must remain in the region.
     /// # Errors
-    /// Rejects exhausted layout capacity or allocation failure.
+    /// An overfull region yields `NoSpace` if local storage is mandatory or no eligible value
+    /// remains. Entry preparation, checked sizing and allocation can also fail.
     fn prepare(
         set: &'value InodeXattrSet,
         capacity: usize,
@@ -1275,7 +1281,8 @@ impl<'value> XattrStoragePlan<'value> {
     }
     /// Selects an entire containing region before allocating any external value.
     /// # Errors
-    /// Returns no-space only after all admitted physical representations have been considered.
+    /// Retries a different region or storage policy only for `NoSpace`. Other planning
+    /// failures propagate immediately.
     pub(crate) fn for_inode(
         set: &'value InodeXattrSet,
         body: usize,

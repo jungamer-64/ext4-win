@@ -1029,14 +1029,14 @@ pub struct SymlinkTarget {
 }
 
 impl SymlinkTarget {
-    /// Maximum target size stored inline inside the inode `i_block` field.
+    /// Width of the inode `i_block` storage. An inline target must be shorter than this.
     pub const INLINE_CAPACITY: usize = 60;
 
     /// Validates and stores a symbolic link target.
     ///
     /// # Errors
-    /// Returns an error when the target is empty, contains a NUL byte, or is
-    /// too large for ext4's 32-bit low size field used by this domain.
+    /// Returns `InvalidName` for an empty target, embedded NUL or a length beyond the low
+    /// 32-bit size field. Copying a valid target into owned storage can also fail.
     pub fn new(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() || bytes.contains(&0) || u32::try_from(bytes.len()).is_err() {
             return Err(Error::InvalidName);
@@ -2223,10 +2223,11 @@ impl Inode {
     }
 }
 
-/// Combines the low and optional high inode UID fields.
+/// Combines the low UID with a complete high word, or zero-extends the low word if the
+/// optional field is absent or incomplete.
 /// # Errors
 ///
-/// Returns an error when the low UID field or present high UID field is outside the raw inode bytes.
+/// Rejects a truncated low UID or overflow computing the end of the high field.
 fn parse_uid(raw: &[u8]) -> Result<u32> {
     let low = u32::from(le_u16(raw, disk_offset(INODE_UID_LO_OFFSET))?);
     let high_offset_end = INODE_UID_HI_OFFSET
@@ -2240,10 +2241,11 @@ fn parse_uid(raw: &[u8]) -> Result<u32> {
     Ok(low | high)
 }
 
-/// Combines the low and optional high inode GID fields.
+/// Combines the low GID with a complete high word, or zero-extends the low word if the
+/// optional field is absent or incomplete.
 /// # Errors
 ///
-/// Returns an error when the low GID field or present high GID field is outside the raw inode bytes.
+/// Rejects a truncated low GID or overflow computing the end of the high field.
 fn parse_gid(raw: &[u8]) -> Result<u32> {
     let low = u32::from(le_u16(raw, disk_offset(INODE_GID_LO_OFFSET))?);
     let high_offset_end = INODE_GID_HI_OFFSET

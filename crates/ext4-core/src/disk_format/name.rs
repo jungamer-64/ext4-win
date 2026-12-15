@@ -55,7 +55,8 @@ impl Ext4Name {
     /// [`Self::new`] for user-provided names.
     /// # Errors
     ///
-    /// Returns an error when the on-disk name is empty or exceeds the ext4 component length limit.
+    /// Rejects an empty name or one longer than 255 bytes. Copying the raw bytes can fail
+    /// even though the plaintext checks are intentionally skipped.
     pub(crate) fn from_disk(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() || bytes.len() > 255 {
             return Err(Error::InvalidName);
