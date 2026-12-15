@@ -422,7 +422,8 @@ impl FscryptNoKeyName {
     /// The hint preserves stored keyed routing or a computed unkeyed route for abbreviated names.
     /// Complete ciphertext can be rehashed under the current unkeyed index profile.
     /// # Errors
-    /// Returns invalid ciphertext, allocation or hash-provider failure.
+    /// Rejects an invalid ciphertext length or reserved route. Up to 176 bytes are copied
+    /// as a complete name, which can fail allocation; longer names require a SHA-256 digest.
     pub(crate) fn from_ciphertext(
         ciphertext: &[u8],
         hash: crate::disk_format::directory_hash::DirectoryHash,
@@ -439,9 +440,12 @@ impl FscryptNoKeyName {
         Ok(Self { hash, identity })
     }
 
-    /// Parses canonical routed names with disjoint complete and digest framing.
+    /// Parses a complete or digest-form no-key name. A name without either prefix returns
+    /// `None` rather than a decoding error.
     /// # Errors
-    /// Returns invalid framing, canonical base64 or reserved routing values.
+    /// Rejects noncanonical base64url, invalid route fields, a digest frame other than 40
+    /// bytes or an invalid complete ciphertext name. Decoding or owning a name can fail to
+    /// allocate.
     pub(crate) fn from_display(display: &[u8]) -> Result<Option<Self>> {
         let (encoded, digest) = if let Some(encoded) = display.strip_prefix(b"_fscrypt_.") {
             (encoded, true)
@@ -521,7 +525,8 @@ impl FscryptNoKeyName {
 
     /// Verifies the complete ciphertext identity independently of the routing hint.
     /// # Errors
-    /// Returns hash-provider failure.
+    /// Only a digest comparison against ciphertext longer than 176 bytes invokes the hash
+    /// provider and can propagate its error. Other comparisons return a boolean directly.
     pub(crate) fn matches(
         &self,
         ciphertext: &[u8],
@@ -684,7 +689,8 @@ impl FscryptKeySet {
     /// Creates a unique key set from mount-supplied keys.
     ///
     /// # Errors
-    /// Returns an error when two keys have the same v2 identifier.
+    /// Rejects repeated v2 identifiers and propagates storage growth errors as the keys are
+    /// inserted into the new set.
     pub fn from_keys(keys: Vec<FscryptMasterKey>) -> Result<Self> {
         let mut set = Self::empty();
         for key in keys {
@@ -716,7 +722,8 @@ impl FscryptKeySet {
     /// Adds one mount-scoped key while preserving identifier uniqueness.
     ///
     /// # Errors
-    /// Returns an error when a key with the same identifier is already present.
+    /// A duplicate identifier yields `InvalidEncryptionContext` before insertion. Appending a
+    /// new key can fail to grow the key list.
     pub fn insert(&mut self, key: FscryptMasterKey) -> Result<()> {
         if self.contains(key.identifier()) {
             return Err(Error::InvalidEncryptionContext);
@@ -727,7 +734,8 @@ impl FscryptKeySet {
     /// Removes a key in place, preserving the insertion order of the remaining keys.
     /// # Errors
     ///
-    /// Returns [`Error::InvalidWriteRange`] if the matched position is out of bounds.
+    /// A missing identifier returns `None`. `InvalidWriteRange` means the checked removal
+    /// could not use the index found in that same key list.
     pub fn remove(&mut self, identifier: FscryptKeyIdentifier) -> Result<Option<FscryptMasterKey>> {
         let Some(index) = self
             .keys
@@ -1065,7 +1073,7 @@ fn base64url_nopad_len(len: usize) -> Result<usize> {
 /// Encodes bytes with URL-safe base64 and no padding.
 /// # Errors
 ///
-/// Returns an error when chunk slicing fails or a six-bit value is outside the base64url alphabet.
+/// Propagates chunk or alphabet indexing errors and failure to append encoded bytes.
 fn base64url_encode_nopad(bytes: &[u8], output: &mut Vec<u8>) -> Result<()> {
     let mut remaining = bytes;
     while remaining.len() >= 3 {
@@ -1101,7 +1109,7 @@ fn base64url_encode_nopad(bytes: &[u8], output: &mut Vec<u8>) -> Result<()> {
 /// Appends one base64url alphabet byte.
 /// # Errors
 ///
-/// Returns an error when `value` is outside the six-bit base64url alphabet range.
+/// Rejects values outside the six-bit alphabet and propagates output growth errors.
 fn push_base64url(output: &mut Vec<u8>, value: u8) -> Result<()> {
     output.try_push(base64url_alphabet_byte(value)?)?;
     Ok(())
@@ -1121,8 +1129,8 @@ fn base64url_alphabet_byte(value: u8) -> Result<u8> {
 /// Decodes URL-safe base64 without padding.
 /// # Errors
 ///
-/// Returns an error when the input length is not valid for unpadded base64url, contains a non
-/// alphabet byte, or has nonzero canonical pad bits.
+/// Rejects empty input, invalid lengths, bytes outside the alphabet and nonzero unused
+/// bits in the last group. Length arithmetic and allocating the decoded output can fail.
 fn base64url_decode_nopad(encoded: &[u8]) -> Result<Vec<u8>> {
     if encoded.is_empty() || encoded.len() % 4 == 1 {
         return Err(Error::InvalidName);
