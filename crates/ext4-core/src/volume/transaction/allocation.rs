@@ -50,7 +50,21 @@ impl AllocationExclusionSource {
                 })?;
             }
         }
+        Self::coalesce_recovery_ranges(ranges)
+    }
+
+    /// Canonicalizes the admitted, push-grown physical protections without changing membership.
+    /// # Errors
+    /// Returns a checked sort or merge allocation failure.
+    fn coalesce_recovery_ranges(mut ranges: Vec<ProtectedClusters>) -> Result<Self> {
         memory::heap_sort_by(&mut ranges, |a, b| a.first.cmp(&b.first))?;
+        // Without a merge the output would grow by the same pushes as the input.
+        if ranges
+            .array_windows::<2>()
+            .all(|[previous, next]| previous.end < next.first)
+        {
+            return Ok(Self::Recovery(ranges));
+        }
         let mut merged: Vec<ProtectedClusters> = Vec::new();
         for range in ranges {
             if let Some(previous) = merged.last_mut()
@@ -894,6 +908,62 @@ mod tests {
     use super::*;
     use crate::disk::storage::{OperationDevice, StorageTranscript};
     use crate::{CompletedStorageTransfer, StorageCompletion, StorageRequest, StorageTarget};
+
+    /// # Errors
+    /// Returns fixture allocation or range canonicalization failure.
+    /// # Panics
+    /// Checks exact sorted ranges, retained capacity and cluster membership.
+    #[test]
+    fn recovery_exclusions_preserve_disjoint_gaps_and_merge_touching_ranges() -> Result<()> {
+        type Ranges = &'static [(u64, u64)];
+        let cases: [(Ranges, Ranges); 6] = [
+            (&[], &[]),
+            (&[(4, 7)], &[(4, 7)]),
+            (
+                &[(19, 21), (4, 6), (13, 16), (8, 9), (23, 24)],
+                &[(4, 6), (8, 9), (13, 16), (19, 21), (23, 24)],
+            ),
+            (&[(6, 8), (4, 6), (20, 21)], &[(4, 8), (20, 21)]),
+            (&[(7, 12), (4, 8), (20, 21)], &[(4, 12), (20, 21)]),
+            (&[(4, 10), (4, 6), (20, 21)], &[(4, 10), (20, 21)]),
+        ];
+        for (source, expected) in cases {
+            let mut ranges = Vec::new();
+            for &(first, end) in source {
+                ranges.try_push(ProtectedClusters {
+                    first: ClusterAddress::new(first),
+                    end: ClusterAddress::new(end),
+                })?;
+            }
+            let source_capacity = ranges.capacity();
+            let source_storage = ranges.as_ptr();
+            let exclusion = AllocationExclusionSource::coalesce_recovery_ranges(ranges)?;
+            let AllocationExclusionSource::Recovery(canonical) = &exclusion else {
+                return Err(Error::ClusterReferenceConflict);
+            };
+            assert!(
+                canonical
+                    .iter()
+                    .map(|range| (range.first.get(), range.end.get()))
+                    .eq(expected.iter().copied())
+            );
+            if source.len() == expected.len() {
+                assert_eq!(canonical.capacity(), source_capacity);
+                assert_eq!(canonical.as_ptr(), source_storage);
+            } else {
+                assert_ne!(canonical.as_ptr(), source_storage);
+            }
+            for cluster in 0..=25 {
+                assert_eq!(
+                    exclusion.contains(ClusterAddress::new(cluster)),
+                    expected
+                        .iter()
+                        .any(|&(first, end)| first <= cluster && cluster < end)
+                );
+            }
+        }
+        Ok(())
+    }
 
     /// Observe descriptor lookups even when the transcript already has the full block.
     #[derive(Debug, Default)]
