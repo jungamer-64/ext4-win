@@ -76,8 +76,11 @@ struct UnpublishedMountedDevice {
 }
 
 impl UnpublishedMountedDevice {
+    /// Creates an unpublished filesystem device before the reactor and shutdown state exist.
+    ///
     /// # Errors
-    /// Returns native device allocation or extension-size failure.
+    /// Rejects an unrepresentable extension size, failed device allocation or a null result
+    /// from a successful create.
     #[expect(
         unsafe_code,
         reason = "mount exclusively owns the new device allocation"
@@ -2366,8 +2369,10 @@ mod tests {
     }
 
     impl VpbFixture {
+        /// Links the original VPB to its real device while keeping the mounted device separate.
+        ///
         /// # Errors
-        /// Returns device or VPB allocation failure before native publication.
+        /// Returns allocation failure for either fixture device or the original VPB.
         #[expect(
             unsafe_code,
             reason = "exclusive fixture construction initializes native associations before publication"
@@ -2388,8 +2393,10 @@ mod tests {
             })
         }
 
+        /// Borrows the stable address of the mounted fixture device, not its real backing device.
+        ///
         /// # Errors
-        /// Returns malformed fixture identity rather than constructing an invalid native device.
+        /// Returns `InvalidParameter` if the address cannot form a `KernelDevice`.
         #[expect(
             unsafe_code,
             reason = "the fixture retains its heap-stable mounted device through every native transition"
@@ -2402,8 +2409,12 @@ mod tests {
             .ok_or(DriverError::InvalidParameter)
         }
 
+        /// Publishes the original VPB with a fresh successor. The fixture relinquishes ownership
+        /// of the original allocation only after publication succeeds.
+        ///
         /// # Errors
-        /// Returns fixture identity, successor allocation or mount admission failure.
+        /// Rejects a missing original, an invalid device or label, successor allocation failure
+        /// or failed VPB publication.
         #[expect(
             unsafe_code,
             reason = "the fixture retains supplied native identities until reference finalization"

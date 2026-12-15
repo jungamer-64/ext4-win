@@ -136,8 +136,10 @@ impl LinkTable {
                 .then_some(index)
         })
     }
+    /// Pins an occupied slot without counting another active handle.
+    ///
     /// # Errors
-    /// Returns reference exhaustion without changing ownership.
+    /// Returns `InsufficientResources` if the reference count cannot grow; the count is unchanged.
     fn retain(&mut self, index: usize) -> DriverResult<()> {
         let slot = self.slot_mut(index);
         slot.references = slot
@@ -206,8 +208,11 @@ impl LinkTable {
         Some(intermediate)
     }
 
+    /// Acquires both a slot reference and an active handle for this spelling.
+    /// A deleted identity does not prevent a new live entry from using the same name.
+    ///
     /// # Errors
-    /// Returns deletion, allocation or counter exhaustion before admitting a handle.
+    /// Rejects pending deletion, exhausted counters or failure to grow the slot table.
     fn open(&mut self, location: OpenedLocation) -> DriverResult<usize> {
         if let Some(index) = self.find(&location) {
             let link = self.link(index);
@@ -311,8 +316,10 @@ impl OpenedLocations {
     pub(super) const fn new() -> Self {
         Self { table: None }
     }
+    /// Opens the link in a lazily allocated table and returns its active handle lease.
+    ///
     /// # Errors
-    /// Returns deletion, allocation or reference exhaustion before handle publication.
+    /// Rejects pending deletion or failure to allocate or retain the table, slot or handle.
     pub(super) fn acquire(
         &mut self,
         location: OpenedLocation,
@@ -337,8 +344,11 @@ impl OpenedLocations {
             paging_cleanup: RefCell::new(None),
         })
     }
+    /// Prepares a path-based rename only when the source already has a tracked link.
+    /// Returns `None` for an untracked source; this does not create a new link record.
+    ///
     /// # Errors
-    /// Returns reference exhaustion before staging a spelling change or coalescence.
+    /// Returns reference exhaustion while retaining the source or an existing destination.
     pub(super) fn prepare_rename(
         &self,
         source: &OpenedLocation,
@@ -377,8 +387,11 @@ impl OpenedLocations {
         }
         Ok(())
     }
+    /// Checks deletion status without opening a handle. A named lookup considers only the
+    /// matching namespace entry; a node-only lookup considers every tracked link.
+    ///
     /// # Errors
-    /// Rejects only the selected link; node-only checks apply to uniquely linked directories.
+    /// Returns `DeletePending` if a selected link is not live.
     pub(super) fn ensure_openable(&self, location: Option<&OpenedLocation>) -> DriverResult<()> {
         let Some(table) = &self.table else {
             return Ok(());
@@ -496,8 +509,10 @@ impl LinkLease {
             SlotReference::Transferred => corruption(),
         }
     }
+    /// Pairs a shared table reference with a slot reference released on drop unless transferred.
+    ///
     /// # Errors
-    /// Returns reference exhaustion without changing ownership.
+    /// Returns `InsufficientResources` if the slot reference count cannot grow.
     fn retain(table: Shared<RefCell<LinkTable>>, index: usize) -> DriverResult<Self> {
         borrow_mut(table.get()).retain(index)?;
         Ok(Self {
@@ -505,8 +520,11 @@ impl LinkLease {
             reference: SlotReference::Retained(index),
         })
     }
+    /// Holds the source and any tracked target until publication or rollback. An explicit
+    /// merge target selects the surviving identity independently of the final spelling.
+    ///
     /// # Errors
-    /// Returns reference exhaustion before namespace mutation.
+    /// Returns reference exhaustion if the existing target cannot be retained.
     fn prepare_rename(
         self,
         destination: OpenedLocation,
@@ -590,8 +608,10 @@ impl OpenedLocationLease {
         }
         link.deletion = LinkDeletion::Live;
     }
+    /// Prepares a rename from this handle, using the new spelling to look up a target.
+    ///
     /// # Errors
-    /// Returns reference exhaustion before a namespace write.
+    /// Returns reference exhaustion while pinning the source or an existing destination.
     pub(crate) fn prepare_rename(
         &self,
         destination: OpenedLocation,
@@ -599,8 +619,10 @@ impl OpenedLocationLease {
         LinkLease::retain(self.identity.table.try_acquire()?, self.identity.index())?
             .prepare_rename(destination, None)
     }
+    /// Looks up the surviving identity by `target` but publishes the spelling in `destination`.
+    ///
     /// # Errors
-    /// Returns reference exhaustion while binding a surviving link and its final spelling.
+    /// Returns reference exhaustion while retaining either identity for publication.
     pub(crate) fn prepare_merge(
         &self,
         target: &OpenedLocation,
@@ -679,8 +701,10 @@ mod tests {
     use super::*;
     use ext4_core::{DirectoryNodeId, Ext4Name};
 
+    /// Builds a test link relative to the root directory.
+    ///
     /// # Errors
-    /// Returns name validation or fixture allocation failure.
+    /// Propagates name validation and link-name allocation failures.
     fn location(name: &[u8]) -> DriverResult<OpenedLocation> {
         OpenedLocation::try_directory_entry(DirectoryNodeId::ROOT, &Ext4Name::new(name)?)
     }

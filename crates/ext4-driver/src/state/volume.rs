@@ -684,8 +684,10 @@ impl MountedVolumeAccess<'_> {
         }
     }
 
+    /// Reads the last confirmed user quota policy, or `None` when no ledger is bound.
+    ///
     /// # Errors
-    /// Returns busy while the durable quota settings are uncertain.
+    /// Returns `DeviceBusy` if the outcome of a previous save is still uncertain.
     pub(crate) fn quota_control(&self) -> DriverResult<Option<crate::quota_control::QuotaControl>> {
         self.runtime
             .quotas
@@ -694,8 +696,12 @@ impl MountedVolumeAccess<'_> {
             .transpose()
     }
 
+    /// Checks write authority and reserves the bound ledger for a passive policy save.
+    /// No registry write occurs during preparation.
+    ///
     /// # Errors
-    /// Rejects a missing ledger, read-only or revoked storage, or a concurrent registry update.
+    /// Rejects revoked, failed or read-only storage, an absent ledger, unencodable policy,
+    /// resource exhaustion or a save already in progress for this UUID.
     pub(crate) fn prepare_quota_control(
         &self,
         next: crate::quota_control::QuotaControl,
@@ -1381,8 +1387,12 @@ impl MountedVolumeAccess<'_> {
         self.end_volume_session(transition, Err(error))
     }
 
+    /// Publishes the close outcome while storage remains authorized. A failed close seals
+    /// writeback before recording failure; revocation skips both state transitions.
+    ///
     /// # Errors
-    /// Preserves a close failure or reports storage revocation before successful publication.
+    /// Preserves a close error even if authority was revoked. After a successful close,
+    /// reports revocation instead of publishing success.
     fn end_volume_session(
         &mut self,
         transition: SealedVolumeClose,
@@ -1412,37 +1422,41 @@ impl MountedVolumeAccess<'_> {
         outcome
     }
 
-    /// Reports whether the volume remains logically mounted.
-    /// # Errors
+    /// Checks storage authority before consulting the mount state. Locking or closing
+    /// alone does not end the mounted session.
     ///
-    /// Returns volume dismounted after a successful forced dismount.
+    /// # Errors
+    /// Propagates revocation or returns `VolumeDismounted` for a terminal dismount.
     pub(crate) fn ensure_mounted(&self) -> DriverResult<()> {
         self.authorize_storage()?;
         self.volume_control.state.ensure_mounted()
     }
 
-    /// Authorizes creation of a new FILE_OBJECT against the current volume state.
-    /// # Errors
+    /// Checks whether a new file object may enter the mounted namespace.
     ///
-    /// Returns access denied while locked or volume dismounted after terminal dismount.
+    /// # Errors
+    /// Propagates storage admission failure, returns `AccessDenied` during lock or close,
+    /// and returns `VolumeDismounted` after terminal dismount.
     pub(crate) fn authorize_create(&self) -> DriverResult<()> {
         self.storage_access().authorize_create()?;
         self.volume_control.state.authorize_create()
     }
 
-    /// Authorizes one ordinary handle operation against the current volume state.
-    /// # Errors
+    /// Admits ordinary handle operations on a mounted volume or for its completed lock owner.
     ///
-    /// Returns access denied when another handle owns the lock, or volume dismounted after
-    /// terminal logical dismount.
+    /// # Errors
+    /// Propagates revocation, rejects other handles while locked and all handles while locking
+    /// or closing, and returns `VolumeDismounted` after terminal dismount.
     pub(crate) fn authorize_handle(&self, file_object: KernelFileObject) -> DriverResult<()> {
         self.authorize_storage()?;
         self.volume_control.state.authorize_handle(file_object)
     }
 
-    /// Requires the completed cache/mapping drain owned by this exact volume FILE_OBJECT.
+    /// Requires the completed cache and mapping drain owned by this exact volume file object.
+    ///
     /// # Errors
-    /// Returns not-locked unless this handle owns the clean lock; close or removal revokes it.
+    /// Propagates storage and durability failures before checking the lock. Returns `NotLocked`
+    /// when this handle does not own the completed lock.
     pub(crate) fn authorize_key_removal(&self, owner: KernelFileObject) -> DriverResult<()> {
         self.authorize_storage()?;
         self.runtime.authorize_durability()?;

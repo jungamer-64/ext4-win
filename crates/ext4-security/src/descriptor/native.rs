@@ -16,8 +16,10 @@ pub(super) struct NativeImage {
 }
 
 impl NativeImage {
+    /// Rounds the backing storage up to whole zeroed DWORDs while retaining the exact byte length.
+    ///
     /// # Errors
-    /// Returns size overflow or physical allocation failure.
+    /// Returns `RecordTooLarge` on rounding overflow or propagates a reservation failure.
     fn zeroed(length: usize) -> Result<Self, Error> {
         let count = length.checked_add(3).ok_or(Error::RecordTooLarge)? / 4;
         let mut words = Vec::new();
@@ -43,12 +45,13 @@ impl NativeImage {
         self.words.as_mut_ptr().cast()
     }
 
+    /// Builds an owned self-relative descriptor from the selected owner, group and ACL.
     /// All component storage remains live and immutable until RTL has copied it.
     /// # Errors
     /// Returns allocation, size or exact RTL failure without publishing a partial image.
     #[expect(
         unsafe_code,
-        reason = "one synchronous RTL construction owns every input and output"
+        reason = "RTL borrows live component buffers and writes into a private, measured descriptor image"
     )]
     pub(super) fn build(
         owner: Sid,
@@ -116,8 +119,10 @@ pub(super) struct NativeAcl {
     image: NativeImage,
 }
 impl NativeAcl {
+    /// Initializes a revision 2 ACL in aligned storage with exactly `length` usable bytes.
+    ///
     /// # Errors
-    /// Returns length, allocation or native initialization failure.
+    /// Rejects unrepresentable lengths and propagates allocation or RTL initialization failures.
     #[expect(
         unsafe_code,
         reason = "RTL receives the exact initialized aligned ACL allocation"
@@ -231,8 +236,10 @@ impl AlignedSid {
     }
 }
 
+/// Accepts nonnegative NTSTATUS results, not just zero.
+///
 /// # Errors
-/// Preserves the exact failing NTSTATUS for the caller's native completion boundary.
+/// Wraps a negative status in `NativeFailure` without changing its value.
 fn native(status: i32) -> Result<(), Error> {
     if status < 0 {
         Err(Error::NativeFailure(status))

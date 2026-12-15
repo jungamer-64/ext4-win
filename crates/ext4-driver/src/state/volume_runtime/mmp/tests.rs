@@ -424,8 +424,11 @@ fn revocation_is_independent_of_reliability_and_rejects_late_completions() {
     assert_eq!(ownership.wakeup(), None);
 }
 
+/// Binds the fixture mount to its primary lower device and a host-only trace sink.
+/// The caller retains the native device until the mounted binding is released.
+///
 /// # Errors
-/// Returns fixture mount, native geometry or runtime allocation failure.
+/// Propagates mount, device geometry and binding construction failures.
 #[expect(
     unsafe_code,
     reason = "the caller retains the native device until the binding is dropped"
