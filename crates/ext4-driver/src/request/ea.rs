@@ -142,8 +142,8 @@ impl SetEaRequest {
     /// Decodes a set-EA request.
     /// # Errors
     ///
-    /// Returns an error when the current stack is not a set-EA stack or its FILE_OBJECT has no
-    /// opened ext4 context.
+    /// Propagates stack and opened-file failures, along with errors mapping, copying or
+    /// decoding the caller's EA list.
     fn decode(request: &mut PendingIrpLease<'_>) -> Result<Self, DriverError> {
         let (entries, node) = request.with_active(|active| {
             let current = active.current_stack()?;
@@ -183,8 +183,8 @@ impl CreateEa {
 
     /// Replaces the Windows EA set atomically with this create-time list.
     /// # Errors
-    /// Returns EAs-not-supported when a nonempty list targets a reparse point, or persisted EA
-    /// decoding, xattr conversion, or mutation failures.
+    /// A nonempty list on a reparse point returns `EasNotSupported`. Propagates reparse
+    /// lookup, storage encoding and xattr mutation failures.
     pub(crate) fn replace_existing(
         &self,
         node: ext4_core::NodeId,
@@ -208,11 +208,12 @@ impl CreateEa {
         self.entries.is_empty()
     }
 
-    /// Applies this create-time EA list to a pending child before the create transaction commits.
+    /// Encodes a nonempty create-time list as one `user.ext4win.eas` value. Individual
+    /// Windows EA names remain inside that value. An empty list leaves the child unchanged.
     /// # Errors
     ///
-    /// Returns an error when any EA name cannot be mapped to an ext4 xattr or the pending child
-    /// rejects the xattr mutation.
+    /// Propagates size, encoding and allocation failures, invalid storage key or value, and
+    /// failure to stage the pending child's xattr.
     pub(crate) fn apply_to_pending_child(
         self,
         creation: &mut PendingChildCreation,
@@ -239,10 +240,11 @@ struct WindowsEaName {
 }
 
 impl WindowsEaName {
-    /// Validates and stores a Windows EA name.
+    /// Validates a Windows EA name and uppercases its owned copy.
     /// # Errors
     ///
-    /// Rejects empty names, Windows-prohibited bytes, or names exceeding 254 bytes.
+    /// Rejects empty names, prohibited bytes or more than 254 bytes. Allocating the copy
+    /// can fail after validation.
     fn new(name: &[u8]) -> DriverResult<Self> {
         Self::validate(name)?;
         let mut bytes = DriverVec::try_copied_from_slice(name)?;
@@ -307,7 +309,8 @@ impl WindowsEaValue {
     /// Stores a Windows EA value representable by FILE_FULL_EA_INFORMATION.
     /// # Errors
     ///
-    /// Returns an error when the value exceeds the two-byte FILE_FULL_EA_INFORMATION value length.
+    /// Returns `EaTooLarge` when the length exceeds `u16`, or a storage error if the bytes
+    /// cannot be copied.
     fn new(value: &[u8]) -> DriverResult<Self> {
         Self::validate(value)?;
         Ok(Self {
@@ -401,11 +404,12 @@ enum EaEnumerationOrigin {
     Index,
 }
 
-/// Performs an EA query against mounted ext4 xattrs.
+/// Returns the largest fitting prefix of the selected EAs. A missing requested name
+/// produces an empty value. Enumeration advances its cursor only after the copy succeeds.
 /// # Errors
 ///
-/// Returns an error when selected EAs cannot be loaded, no EAs match, the output buffer is too
-/// small, or packed EA records cannot be emitted.
+/// Propagates snapshot, selection, packing and output failures. If no record fits, returns
+/// `BufferTooSmall`; a short multi-entry prefix instead completes with buffer overflow.
 fn query_ea(
     mut request: QueryEaRequest<'_>,
     read: &mut impl CommittedReadPass,
@@ -516,7 +520,8 @@ fn full_enumeration_bytes(
 /// Applies set-EA records to the Windows-owned EA set.
 /// # Errors
 ///
-/// Returns an error when the set-EA input list is malformed or the xattr update transaction fails.
+/// Rejects native symlinks and persisted Windows reparse points. Loading the canonical
+/// set, applying decoded changes, encoding its successor or staging the xattr edit can fail.
 fn set_ea(
     request: SetEaRequest,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
@@ -588,7 +593,8 @@ fn push_full_descriptor(
     }
 }
 
-/// Collects Windows EA entries in request order. Persisted canonical names are unique.
+/// Keeps the first request for each canonical name in caller order. Moves a stored match
+/// or pairs a missing name with an empty value.
 /// # Errors
 ///
 /// Returns an allocation failure or an invariant failure if a matched entry cannot be removed.
@@ -710,7 +716,8 @@ fn canonical_ea_bytes_match(entries: &[WindowsEaRecord], mut stored: &[u8]) -> D
 
 /// Windows-owned storage key, whose size does not depend on an EA name.
 /// # Errors
-/// Returns an error if the fixed key is outside the ext4 namespace contract.
+/// Validates the fixed `user.ext4win.eas` key and propagates allocation failure when
+/// copying its local name.
 fn ea_storage_name() -> DriverResult<XattrName> {
     Ok(XattrName::new(XattrNamespace::User, EA_XATTR_NAME)?)
 }
@@ -797,7 +804,8 @@ fn store_eas_with(
 
 /// Moves ordered EA updates into the canonical set; a zero-length value removes that name.
 /// # Errors
-/// Returns allocation failure while preparing the successor set.
+/// A matched record must still be removable at the selected index. Appending a nonempty
+/// replacement can exhaust descriptor storage.
 fn update_eas(
     mut current: DriverVec<WindowsEaRecord>,
     changes: impl IntoIterator<Item = WindowsEaRecord>,
