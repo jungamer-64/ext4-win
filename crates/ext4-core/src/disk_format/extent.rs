@@ -723,7 +723,24 @@ impl MutableExtentTree {
             *current = remaining;
             return Ok(physical);
         }
-        let mut replacement = memory::copied_slice(&self.extents)?;
+        // Each unwritten piece adds a slot when the initialized block replaces the selected run.
+        // If that reservation fails, preserve the original copy and append sequence.
+        let split_growth = match (prefix, suffix) {
+            (0, 0) => None,
+            (0, _) | (_, 0) => Some(1),
+            _ => Some(2),
+        };
+        let mut replacement = Vec::new();
+        if split_growth
+            .and_then(|extra| self.extents.len().checked_add(extra))
+            .is_some_and(|capacity| replacement.try_reserve_exact(capacity).is_ok())
+        {
+            for candidate in self.extents.iter().copied() {
+                replacement.try_push(candidate)?;
+            }
+        } else {
+            replacement = memory::copied_slice(&self.extents)?;
+        }
         replacement.retain(|candidate| *candidate != extent);
         if prefix != 0 {
             replacement.try_push(Extent::uninitialized(
@@ -2317,6 +2334,76 @@ mod tests {
                 assert_eq!(tree.extents.capacity(), capacity);
             } else {
                 assert!(tree.extents.capacity() < capacity);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unwritten_split_fallback_preserves_run_order_and_sparse_gaps() -> crate::Result<()> {
+        use super::BlockMapping;
+
+        let logical = LogicalBlock::from_u32;
+        let block = BlockAddress::new;
+        let one = ExtentLength::new(1)?;
+        let two = ExtentLength::new(2)?;
+        let three = ExtentLength::new(3)?;
+        let left = Extent::initialized(logical(0), two, block(40));
+        let reserved = Extent::uninitialized(logical(4), three, block(200));
+        let right = Extent::initialized(logical(9), two, block(70));
+        let tail = Extent::uninitialized(logical(12), two, block(500));
+
+        for (selected, physical, pieces) in [
+            (
+                4,
+                200,
+                [
+                    Extent::initialized(logical(4), one, block(200)),
+                    Extent::uninitialized(logical(5), two, block(201)),
+                ]
+                .as_slice(),
+            ),
+            (
+                5,
+                201,
+                [
+                    Extent::uninitialized(logical(4), one, block(200)),
+                    Extent::initialized(logical(5), one, block(201)),
+                    Extent::uninitialized(logical(6), one, block(202)),
+                ]
+                .as_slice(),
+            ),
+            (
+                6,
+                202,
+                [
+                    Extent::uninitialized(logical(4), two, block(200)),
+                    Extent::initialized(logical(6), one, block(202)),
+                ]
+                .as_slice(),
+            ),
+        ] {
+            let mut tree =
+                MutableExtentTree::from_extents(alloc::vec![left, reserved, right, tail])?;
+            assert_eq!(tree.initialize_block(logical(selected))?, block(physical));
+            assert!(
+                tree.extents()
+                    .iter()
+                    .eq(core::iter::once(&left).chain(pieces).chain([&right, &tail]))
+            );
+
+            for (index, physical) in [(4, 200), (5, 201), (6, 202)] {
+                assert_eq!(tree.allocated_block(logical(index))?, Some(block(physical)));
+                let expected = if index == selected {
+                    BlockMapping::Physical(block(physical))
+                } else {
+                    BlockMapping::Uninitialized
+                };
+                assert_eq!(tree.map_logical(logical(index)), expected);
+            }
+            for gap in [2, 3, 7, 8, 11, 14] {
+                assert_eq!(tree.map_logical(logical(gap)), BlockMapping::Hole);
+                assert_eq!(tree.allocated_block(logical(gap))?, None);
             }
         }
         Ok(())
