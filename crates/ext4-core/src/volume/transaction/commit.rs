@@ -106,7 +106,8 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
 
     /// Patches staged blocks and derived byte ranges into the same images in commit order.
     /// # Errors
-    /// Returns suspended source reads, serialization or pre-effect image allocation failure.
+    /// Propagates block address, metadata encoding and range patch errors. Patching may
+    /// suspend for a source read or fail while retaining a complete image.
     fn patch_metadata_images(
         &mut self,
         images: &mut super::super::metadata_image::MetadataImages,
@@ -132,8 +133,8 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
     /// Coalesces metadata byte ranges into full blocks for journaling.
     /// # Errors
     ///
-    /// Returns an error when a metadata write does not fit within one block or an original metadata
-    /// block cannot be read before patching.
+    /// Propagates errors deriving the staged ranges, reading or allocating their backing
+    /// images, and applying each patch in commit order.
     pub(super) fn metadata_images(
         &mut self,
         write_time: Option<Ext4Timestamp>,
@@ -146,7 +147,8 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
 
     /// Recovery has no precommit data writes: allocator zeroes and metadata share one full commit.
     /// # Errors
-    /// Returns suspended source reads, serialization or pre-effect image allocation failure.
+    /// Patching allocator writes can fail before the metadata pass begins. Both passes can
+    /// fail a range check, suspend for a source read or run out of image storage.
     pub(super) fn recovery_images(
         &mut self,
     ) -> Result<super::super::metadata_image::MetadataImages> {
@@ -163,8 +165,8 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
     /// Recovery preserves the replayed event clock instead of inventing a new write time.
     /// # Errors
     ///
-    /// Returns an error when the primary superblock cannot be read, free counters underflow or
-    /// overflow, the label cannot be written, or the checksum cannot be refreshed.
+    /// Propagates image allocation and primary read errors, invalid free counters, and
+    /// failures encoding the label, error flag, write time or final checksum.
     fn updated_superblock_bytes(&mut self, write_time: Option<Ext4Timestamp>) -> Result<Vec<u8>> {
         let mut bytes = memory::repeated_vec(0_u8, 1024)?;
         self.volume
@@ -209,8 +211,9 @@ impl MetadataMutation<'_, '_> {
     /// Completes a storage-resolved mutation without issuing any lower write.
     /// # Errors
     ///
-    /// Returns an error when metadata coalescing, staged allocation validation, resource discovery,
-    /// or any pre-write allocation fails.
+    /// Rejects revoked session authority or a different published epoch. Quota staging,
+    /// metadata assembly, ownership and counter checks, dependency tracking and building
+    /// the data and inode updates can also fail before any lower write.
     pub fn resolve(
         mut self,
         ticket: u64,
@@ -338,8 +341,9 @@ impl ReservedMutation {
     /// This must run only while the mutation's resource intents and global commit grant are held.
     /// # Errors
     ///
-    /// Returns an error when versions changed, the journal is not clean, serialization fails, or
-    /// any pre-publication allocation fails.
+    /// Rejects a revoked, foreign or mismatched commit grant. After acceptance, preparation
+    /// can fail on stale versions, journal state, accounting, allocation or cache fencing.
+    /// The cache fence is abandoned if preparation under the accepted claim fails.
     pub fn prepare_commit(
         self,
         commit: super::super::CommitLease,
@@ -362,7 +366,9 @@ impl ReservedMutation {
 
     /// Serializes and fences a mutation under its already consumed commit acquisition.
     /// # Errors
-    /// Returns stale resources, invalid journal state, serialization or allocation failure.
+    /// Rejects changed dependencies, an unavailable journal or absent writable ownership.
+    /// Version and cluster updates, epoch construction, journal serialization, request
+    /// allocation and cache range fencing can each fail.
     fn prepare_under_claim(
         self,
         coordinator: &mut MutationCoordinatorState,
@@ -474,7 +480,8 @@ impl CommitReadyMutation {
     /// Consumes an unstarted write plan and releases its journal acquisition and cache fence.
     /// Dropping the plan alone retains the acquisition, so forgotten cleanup cannot admit a second commit.
     /// # Errors
-    /// Returns the error and reusable plan for a foreign or mismatched coordinator.
+    /// A foreign or superseded claim returns the error and the unstarted plan. The cache
+    /// fence is released only after the coordinator accepts the abort.
     #[expect(
         clippy::result_large_err,
         reason = "rejected abort retains the owned write plan without allocating"
@@ -525,7 +532,8 @@ impl DurableMutation {
     /// authority; otherwise the mount owner must recover. No storage I/O is repeated, and this
     /// transition performs no allocation.
     /// # Errors
-    /// Returns the error and reusable durable state when the grant or current epoch mismatches.
+    /// Revoked authority, an invalid visibility lease or an unexpected successor returns
+    /// the error and the still-owned durable mutation.
     #[expect(
         clippy::result_large_err,
         reason = "rejection must return owned durable state without allocating after commit"
@@ -593,7 +601,8 @@ impl CheckpointPublication {
     ///
     /// This transition performs no allocation. Rejection retains the completed checkpoint proof.
     /// # Errors
-    /// Returns the error and reusable publication when the coordinator is not its pending epoch.
+    /// Revoked authority or an unmatched checkpoint returns the error with the completed
+    /// publication, including the clean journal.
     #[expect(
         clippy::result_large_err,
         reason = "rejection preserves completed checkpoint state without allocating after durability"
