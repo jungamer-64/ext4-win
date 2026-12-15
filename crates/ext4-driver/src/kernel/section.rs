@@ -317,11 +317,12 @@ impl core::fmt::Debug for SealedSectionMutation {
     }
 }
 
-/// Acquires under the predicate and rechecks admission while holding the resource.
+/// Checks admission before and after acquiring the resource. The flag tracks a phase wait or
+/// retry, not time spent acquiring the native resource itself.
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "the stream or native callback retains storage and same-thread APC_LEVEL execution"
+    reason = "the enclosing stream or callback retains the resource and establishes same-thread acquisition at or below APC_LEVEL"
 )]
 fn acquire_callback<'a>(
     state: &SectionSynchronization,
@@ -433,7 +434,7 @@ unsafe extern "system" fn ext4win_section_phase(state: *const SectionSynchroniza
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "native callback ownership encloses the resource/APC acquisition"
+    reason = "the callback lends the state and resource for exclusive acquisition and later same-thread release under the selected sync policy"
 )]
 #[unsafe(no_mangle)]
 unsafe extern "system" fn ext4win_section_acquire_sync(
@@ -465,14 +466,15 @@ unsafe extern "system" fn ext4win_section_acquire_sync(
     )
 }
 
-/// Acquires ordinary stream admission; the native release callback owns the successful resource/APC scope.
+/// Acquires ordinary stream admission and reports a phase wait or retry if requested.
+/// The native release callback owns the successful resource and APC scope.
 /// # Safety
 /// The callback retains `state` and `resource`, runs at <= APC_LEVEL, and pairs successful release
 /// on the same thread. Supplied `waited` storage is exclusive for this call.
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "the OS callback owns the native acquire/release lifetime and output storage"
+    reason = "the callback retains the resource through same-thread release and optionally lends a writable wait flag"
 )]
 #[unsafe(no_mangle)]
 unsafe extern "system" fn ext4win_section_acquire_main(
@@ -515,7 +517,7 @@ unsafe extern "system" fn ext4win_section_acquire_main(
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "native callback ownership encloses the resource/APC acquisition"
+    reason = "paging may enter during preparation but must transfer a successful resource guard to the paired native release callback"
 )]
 #[unsafe(no_mangle)]
 unsafe extern "system" fn ext4win_section_acquire_paging(

@@ -418,15 +418,16 @@ pub(crate) struct OperationalTraceRegistration {
 }
 
 impl OperationalTraceRegistration {
-    /// Registers the provider before any device or trace-capable stream is published.
+    /// Registers the operational provider first, then quota reporting, before publishing devices.
     /// # Errors
     ///
-    /// Returns the exact native registration status, or an invariant status for a zero handle.
+    /// Returns either registration failure, or `STATUS_INTERNAL_ERROR` if operational registration
+    /// succeeds without a handle. A failed quota registration drops the operational handle.
     #[cfg_attr(
         not(test),
         expect(
             unsafe_code,
-            reason = "DriverEntry owns the native ETW provider registration output"
+            reason = "DriverEntry receives the operational handle through a raw output slot and owns cleanup if quota registration then fails"
         )
     )]
     pub(crate) fn register() -> Result<Self, NTSTATUS> {
@@ -494,7 +495,7 @@ impl Drop for OperationalTraceRegistration {
 /// Sole driver-lifetime unregister authority; copied trace capabilities cannot reach this state.
 static PUBLISHED_OPERATIONAL_TRACE: AtomicU64 = AtomicU64::new(0);
 
-/// Consumes the registered provider only after every device and stream capability has retired.
+/// After device and stream retirement, takes the published handle once for both providers.
 pub(crate) fn unregister_published() {
     let handle = PUBLISHED_OPERATIONAL_TRACE.swap(0, Ordering::AcqRel);
     let handle = NonZeroU64::new(handle)
@@ -507,12 +508,13 @@ pub(crate) fn unregister_published() {
     unregister(handle);
 }
 
-/// Observes fallible finalization at the terminal driver lifecycle boundary.
+/// Unregisters quota reporting, if present, and the operational provider. Any native cleanup
+/// failure is a terminal teardown inconsistency.
 #[cfg_attr(
     not(test),
     expect(
         unsafe_code,
-        reason = "the unique provider owner consumes its native registration handle"
+        reason = "the native adapter consumes the operational handle and retires the associated quota registration if present"
     )
 )]
 fn unregister(handle: NonZeroU64) {

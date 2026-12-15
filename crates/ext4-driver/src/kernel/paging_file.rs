@@ -93,7 +93,9 @@ impl PagingFileReservation {
 
     /// Activates only an initialized, home-checkpointed projection over the same physical prefix.
     /// # Errors
-    /// Returns invalid representation/alignment or revoked native setup before map publication.
+    /// Rejects an unrepresentable size, an EOF mismatch, invalid mapping geometry or a lost
+    /// reservation. A failed header observation violates the invariant. The host stub cannot
+    /// activate native paging and returns `NotSupported` after size conversion.
     #[cfg_attr(
         not(test),
         expect(
@@ -331,7 +333,8 @@ impl PagingFile {
 
     /// Consumes setup into an initialized physical route, preserving any active prefix and leases.
     /// # Errors
-    /// Rejects changed physical identity, a shrinking prefix or mismatched reservation before publication.
+    /// Rejects invalid geometry, a stale reservation or an extension that moves or shrinks the
+    /// prefix or changes the lower device or sector size.
     #[cfg(not(test))]
     fn activate(
         &self,
@@ -410,7 +413,8 @@ impl PagingFile {
             _ => false,
         })
     }
-    /// Only the activating FILE_OBJECT may close admission and wait for original-IRP completion.
+    /// The matching owner can revoke initial setup, wait out an extension or close admission and
+    /// drain active transfers. Other file objects leave the phase unchanged.
     fn retire(&self, owner: KernelFileObject) {
         loop {
             let waiting = self.transition(|phase| match *phase {
@@ -438,7 +442,8 @@ impl PagingFile {
         }
     }
 
-    /// Validates the requested physical transfer and acquires one completion obligation atomically.
+    /// Selects fallback, local completion or forwarding under the phase lock. Only forwarding
+    /// acquires a completion obligation.
     fn begin(
         &self,
         offset: i64,
@@ -550,13 +555,14 @@ unsafe impl Send for PagingFile {}
 // SAFETY: Phase references never escape the shared lock; notifications support concurrent waiters.
 unsafe impl Sync for PagingFile {}
 
-/// Native transfer selection retains one in-flight obligation only for a forwarded request.
+/// Returns 0 for ordinary dispatch, 1 with a local completion status or 2 with a lower route
+/// and physical offset. Only 2 requires a later completion callback.
 /// # Safety
 /// `state` is retained by the FCB; outputs are exclusive initialized native local storage.
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "native transport borrows retained state and local route outputs"
+    reason = "the dispatch callback reads retained paging state and writes only the status or route outputs selected by the transfer decision"
 )]
 #[unsafe(no_mangle)]
 unsafe extern "system" fn ext4win_paging_begin(
@@ -606,13 +612,14 @@ unsafe extern "system" fn ext4win_paging_complete_transfer(state: *const PagingF
     unsafe { &*state }.complete();
 }
 
-/// Observes acknowledged physical query authority without granting setup or retirement rights.
+/// Writes the physical start only for a positive request within the acknowledged prefix;
+/// a failed query leaves the output untouched.
 /// # Safety
 /// Native dispatch retains `state` and lends exclusive local physical-coordinate storage.
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "query dispatch borrows only retained state and native local outputs"
+    reason = "the query borrows the IRP-retained state and writes one physical offset through the caller's exclusive output pointer only on success"
 )]
 #[unsafe(no_mangle)]
 unsafe extern "system" fn ext4win_paging_query_prefix(
