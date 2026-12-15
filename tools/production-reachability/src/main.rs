@@ -607,11 +607,13 @@ fn main() -> ExitCode {
     }
 }
 
-/// Executes artifact binding, parsing, analysis, and reporting.
+/// Binds the input artifacts, analyzes the production graph and prints the verdict.
+/// A completed audit with reported violations returns `Ok(false)`.
 ///
 /// # Errors
 ///
-/// Returns an artifact, I/O, or LLVM parsing error before a verdict can be produced.
+/// Returns an error if the arguments, artifact reads or validation, IR parsing or graph
+/// analysis prevent a verdict.
 fn run() -> GateResult<bool> {
     let bundle = ArtifactBundle::load(command_line_artifacts()?)?;
     let module = IrModule::parse(&bundle.ir)?;
@@ -677,8 +679,8 @@ impl ArtifactBundle {
     ///
     /// # Errors
     ///
-    /// Returns an I/O or artifact error when any input is absent, malformed, unsigned, or belongs
-    /// to another compilation.
+    /// Propagates read, parse and allocation failures. The IR and image identities must agree,
+    /// the map must describe the image and its stack frames must be decodable.
     fn load(paths: ArtifactPaths) -> GateResult<Self> {
         let ir = fs::read_to_string(&paths.ir).map_err(|source| GateError::Io {
             operation: "read LLVM IR",
@@ -863,12 +865,13 @@ fn linked_symbol_address(map: &str, symbol: &str, role: &'static str) -> GateRes
 }
 
 impl PeImage {
-    /// Parses and validates the final AMD64 native signed PE image.
+    /// Checks the AMD64 native PE layout and embedded certificate framing. This parser does
+    /// not verify the signature or establish trust in the signer.
     ///
     /// # Errors
     ///
-    /// Returns an artifact error for truncated headers, a non-driver image, or an absent embedded
-    /// Authenticode certificate table.
+    /// Rejects inconsistent headers, sections or certificate records and propagates failure to
+    /// reserve the section list.
     fn parse(image: &[u8]) -> GateResult<Self> {
         if !image.starts_with(b"MZ") {
             return Err(GateError::InvalidArtifact(
@@ -1505,11 +1508,12 @@ impl IrModule {
         Ok(())
     }
 
-    /// Applies the complete ext4win release contract to a resolved production graph.
+    /// Adds the release-contract violations to the production-root reachability report.
     ///
     /// # Errors
     ///
-    /// Returns an invalid-IR error if graph construction or a release boundary audit fails.
+    /// Returns an invalid-IR error if a graph node or path needed by the analysis cannot be
+    /// resolved. A reported contract violation does not itself cause an error.
     fn analyze_release(mut self) -> GateResult<AnalysisReport> {
         let mut report = self.analyze_root_reachability()?;
         self.audit_release_contracts(&mut report.violations)?;
@@ -1520,8 +1524,8 @@ impl IrModule {
     ///
     /// # Errors
     ///
-    /// Returns an invalid-IR error if graph construction produced a missing or
-    /// cyclic function node.
+    /// A reachable function must have a graph node. Displaying a violation also requires an
+    /// intact predecessor chain; a cycle in the call graph alone does not fail this walk.
     fn analyze_root_reachability(&mut self) -> GateResult<AnalysisReport> {
         let address_taken_by_signature = self.address_taken_by_signature();
         let mut unresolved = BTreeMap::<String, Vec<IndirectCall>>::new();

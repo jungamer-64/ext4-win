@@ -91,11 +91,11 @@ impl LinkedFrames {
         Ok(Self { table, symbols })
     }
 
-    /// Returns the fixed frame of one linked function; a leaf without a prolog has none.
+    /// Returns the fixed frame size of a linked entry, or zero for a leaf without a prolog.
     ///
     /// # Errors
     ///
-    /// Returns why the symbol has no unique function entry in the image.
+    /// Rejects missing or ambiguous link-map addresses and image lookup errors.
     fn fixed_bytes(&self, symbol: &str) -> Result<u64, String> {
         match self.symbols.get(symbol.trim_matches('"')) {
             None => Err("absent from the link map".to_owned()),
@@ -192,7 +192,8 @@ struct StackWalk<'module> {
 }
 
 impl IrModule {
-    /// Measures every expanded-stack callout and reports budget, recursion and coverage failures.
+    /// Returns the measured expanded-stack callouts. Records depth failures and skips those
+    /// sites; an over-budget measurement remains in the results alongside its violation.
     ///
     /// # Errors
     ///
