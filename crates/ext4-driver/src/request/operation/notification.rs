@@ -2,19 +2,20 @@
 
 use super::*;
 
-/// Explicit ownership phase of a directory-change delegation.
+/// Admission hands the IRP to directory notification handling. Cancellation before that
+/// handoff completes it locally without registering a notification.
 #[derive(Debug)]
 enum NotificationOperationState {
-    /// The IRP remains ext4win-owned until its admitted event transfers it to FsRtl.
+    /// The reactor owns the IRP until it takes the first event.
     Ready(OwnedIrp),
     /// FsRtl or terminal completion owns the IRP.
     Terminal,
 }
 
-/// One directory notification whose terminal ownership is delegated exactly once.
+/// One directory notification with no return path from a successful FsRtl delegation.
 #[derive(Debug)]
 struct NotificationOperation {
-    /// Current IRP authority phase.
+    /// Taking the ready IRP leaves `Terminal` on both the admission and cancellation paths.
     state: NotificationOperationState,
 }
 

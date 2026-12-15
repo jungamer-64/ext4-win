@@ -25,21 +25,22 @@ pub(crate) enum ImmediateRequestKind {
     GetEncryptionKeyStatus,
 }
 
-/// Explicit state of one immediate top-level operation.
+/// The first event consumes the IRP. Admission runs the selected handler; cancellation
+/// completes the request without calling it.
 #[derive(Debug)]
 enum ImmediateOperationState {
-    /// IRP is available for its sole admitted event.
+    /// IRP awaiting admission or cancellation.
     Ready(OwnedIrp),
-    /// IRP completion was consumed.
+    /// The operation no longer holds the IRP.
     Terminal,
 }
 
 /// One request that completes in a single reactor transition.
 #[derive(Debug)]
 struct ImmediateRequestOperation {
-    /// Concrete request semantics.
+    /// Selects the handler only on admission, never on a cancellation event.
     kind: ImmediateRequestKind,
-    /// Explicit ownership phase.
+    /// Set to `Terminal` before dispatch, including when the handler returns an error.
     state: ImmediateOperationState,
 }
 
