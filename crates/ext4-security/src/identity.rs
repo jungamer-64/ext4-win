@@ -14,7 +14,8 @@ pub struct Sid {
 impl Sid {
     /// Validates and copies a complete revision-one SID.
     /// # Errors
-    /// Rejects truncation, extra bytes or too many subauthorities.
+    /// Requires revision one, at most fifteen subauthorities and exactly the length encoded
+    /// by their count.
     pub fn parse(input: &[u8]) -> Result<Self, Error> {
         let count = *input.get(1).ok_or(Error::InvalidEncoding)?;
         let length = usize::from(count)
@@ -241,7 +242,8 @@ impl IdentityMap {
     }
     /// Establishes uniqueness before publication.
     /// # Errors
-    /// Rejects duplicate SIDs/numeric IDs or a record beyond the byte budget.
+    /// Rejects duplicate SIDs or numeric IDs within either table, a Unix SID bound to the
+    /// wrong domain or number, or a record that exceeds the byte budget.
     pub fn new(users: Vec<UserMapping>, groups: Vec<GroupMapping>) -> Result<Self, Error> {
         for (index, entry) in users.iter().enumerate() {
             if entry
@@ -311,7 +313,8 @@ impl IdentityMap {
     }
     /// Interprets an owner SID, including the presentation of an unmapped inode UID.
     /// # Errors
-    /// Rejects principals that are not configured or Unix UID SIDs.
+    /// Returns `UnmappedIdentity` unless the SID is configured or names a Unix UID that is
+    /// not already bound to another SID.
     pub fn uid(&self, sid: Sid) -> Result<Ext4Uid, Error> {
         self.users
             .iter()
@@ -326,7 +329,8 @@ impl IdentityMap {
     }
     /// Interprets a group SID, including unmapped inode GID presentation.
     /// # Errors
-    /// Rejects principals that are not configured or Unix GID SIDs.
+    /// Returns `UnmappedIdentity` unless the SID is configured or names a Unix GID that is
+    /// not already bound to another SID.
     pub fn gid(&self, sid: Sid) -> Result<Ext4Gid, Error> {
         self.groups
             .iter()

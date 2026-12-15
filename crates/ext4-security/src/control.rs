@@ -58,7 +58,8 @@ impl MappingState {
     }
     /// Decodes a complete observed state without collapsing commit phases into an error string.
     /// # Errors
-    /// Rejects malformed headers, phases or inconsistent applied generations.
+    /// Rejects a malformed status header or active mapping record and inconsistent saved,
+    /// active or outcome-specific generations.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         decode_state(bytes)
     }
@@ -102,7 +103,9 @@ impl MappingReply {
 }
 /// Parses one complete control observation.
 /// # Errors
-/// Rejects malformed headers, phases or inconsistent applied generations.
+/// Rejects an unknown outcome or malformed header and propagates snapshot decoding errors.
+/// The active generation must match the snapshot. The saved generation cannot lag it;
+/// `Applied` requires equality and `SavedNotApplied` requires a strictly newer save.
 fn decode_state(bytes: &[u8]) -> Result<MappingState, Error> {
     if bytes.get(..8) != Some(b"E4IS\x01\0\0\0") {
         return Err(Error::InvalidEncoding);
