@@ -415,9 +415,12 @@ impl QuotaFileEdit {
         // and routing page before loading a growth tree or staging any writes.
         drop(self.stream);
         let mut growth = if growing {
-            let raw = mutation.volume.read_live_inode_record(id)?;
-            let inode = raw.parse()?;
-            Some((raw, mutation.mutable_extent_tree(&inode)?))
+            let (raw, inode) = mutation
+                .volume
+                .read_raw_inode_record(id)?
+                .into_parsed_live()?;
+            let tree = mutation.mutable_extent_tree(&inode)?;
+            Some((raw, tree, inode.size()))
         } else {
             None
         };
@@ -425,7 +428,7 @@ impl QuotaFileEdit {
             let offset = if let Some(offset) = page.physical {
                 offset
             } else {
-                let (_, tree) = growth.as_mut().ok_or(Error::InvalidQuota)?;
+                let (_, tree, _) = growth.as_mut().ok_or(Error::InvalidQuota)?;
                 quota_page_growth_offset(mutation, tree, page.page)?
             };
             mutation.stage_file_write(
@@ -436,9 +439,8 @@ impl QuotaFileEdit {
                 },
             )?;
         }
-        if let Some((mut raw, tree)) = growth {
-            let current = raw.parse()?.size().bytes();
-            let size = FileSize::from_bytes(current.max(self.header.end().offset().get()));
+        if let Some((mut raw, tree, prior_size)) = growth {
+            let size = prior_size.max(FileSize::from_bytes(self.header.end().offset().get()));
             raw.set_encoded_size(
                 mutation
                     .volume

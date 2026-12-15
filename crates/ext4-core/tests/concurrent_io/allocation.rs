@@ -385,6 +385,16 @@ fn inode_size_limits_survive_commit_and_guard_mount_admission() -> Result<()> {
 
 #[test]
 fn user_quota_growth_and_limit_update_reopen_the_same_ledger() -> Result<()> {
+    for prior_eof in [2 * 1024, 8 * 1024] {
+        check_user_quota_growth(prior_eof)?;
+    }
+    Ok(())
+}
+
+/// Checks quota growth both beyond the prior EOF and within an already extended file.
+/// # Errors
+/// Returns quota fixture, page growth, commit, or checkpoint failures.
+fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
     use core::num::NonZeroU64;
     use ext4_core::{QuotaBlocks, QuotaSpaceLimits, QuotaSubject};
 
@@ -399,7 +409,11 @@ fn user_quota_growth_and_limit_update_reopen_the_same_ledger() -> Result<()> {
     }
     fixture.mutate(|pass| {
         let file = pass.file(ledger)?;
-        pass.write_file_range(file, FileOffset::ZERO, &bytes)
+        pass.write_file_range(file, FileOffset::ZERO, &bytes)?;
+        if prior_eof > 2 * 1024 {
+            pass.extend_file(file, FileSize::from_bytes(u64::from(prior_eof)))?;
+        }
+        Ok(())
     })?;
     let node = NodeId::File(ledger);
     let size = fixture_inode_offset(&fixture.disk, node)?
@@ -432,9 +446,12 @@ fn user_quota_growth_and_limit_update_reopen_the_same_ledger() -> Result<()> {
         assert_eq!(record.space_hard_limit, hard);
         assert_eq!(record.space_used.as_u64(), 0);
         assert_eq!(record.inodes_used.as_u64(), 0);
-        // Three new radix pages and one data page grow the file once, across
-        // a 4 KiB block boundary. Updating the same record needs no new block.
-        assert_eq!(fixture_u32(&fixture.disk.filesystem, size)?, 6 * 1024);
+        // The new pages cross a 4 KiB boundary, but must not shorten a larger EOF.
+        // Updating the same record needs no new block.
+        assert_eq!(
+            fixture_u32(&fixture.disk.filesystem, size)?,
+            prior_eof.max(6 * 1024)
+        );
         assert_eq!(
             fixture
                 .epoch
