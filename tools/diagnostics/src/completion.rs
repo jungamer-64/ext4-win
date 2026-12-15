@@ -110,15 +110,22 @@ fn parse(text: &str) -> io::Result<Vec<Function<'_>>> {
     Ok(functions)
 }
 
+/// Exact callee prefix for capturing the current marker.
+const CAPTURE_CALLEE: &str = "@IoGetTopLevelIrp(";
+/// Exact callee prefix for installing or restoring a marker.
+const SET_CALLEE: &str = "@IoSetTopLevelIrp(";
+/// Exact callee prefix for submitting an IRP completion.
+const COMPLETE_CALLEE: &str = "@wdk_sys_IoCompleteRequest(";
+
 /// Finds direct calls by exact callee spelling, without treating comments as instructions.
-fn calls(text: &str, name: &str) -> bool {
+fn calls(text: &str, callee: &'static str) -> bool {
     text.split_whitespace()
         .any(|word| matches!(word, "call" | "invoke"))
-        && text.contains(&format!("@{name}("))
+        && text.contains(callee)
 }
 /// Extracts the first pointer operand from a direct call.
-fn operand(text: &str, name: &str) -> Option<String> {
-    let (_, arguments) = text.split_once(&format!("@{name}("))?;
+fn operand(text: &str, callee: &'static str) -> Option<String> {
+    let (_, arguments) = text.split_once(callee)?;
     let first = arguments.split([',', ')']).next()?;
     if !first.trim_start().starts_with("ptr ") {
         return None;
@@ -131,21 +138,21 @@ fn operand(text: &str, name: &str) -> Option<String> {
 }
 /// Converts the supported context instructions into explicit semantic operations.
 fn operation(text: &str) -> Operation {
-    if calls(text, "IoGetTopLevelIrp") {
+    if calls(text, CAPTURE_CALLEE) {
         return text
             .split_once(" = ")
             .filter(|(_, call)| call.contains(" ptr @IoGetTopLevelIrp()"))
             .map(|(value, _)| Operation::Capture(value.into()))
             .unwrap_or(Operation::Unknown);
     }
-    if calls(text, "IoSetTopLevelIrp") {
-        return operand(text, "IoSetTopLevelIrp")
+    if calls(text, SET_CALLEE) {
+        return operand(text, SET_CALLEE)
             .filter(|_| text.contains("call void @IoSetTopLevelIrp"))
             .map(Operation::Set)
             .unwrap_or(Operation::Unknown);
     }
-    if calls(text, "wdk_sys_IoCompleteRequest") {
-        return operand(text, "wdk_sys_IoCompleteRequest")
+    if calls(text, COMPLETE_CALLEE) {
+        return operand(text, COMPLETE_CALLEE)
             .filter(|_| text.contains("call void @wdk_sys_IoCompleteRequest"))
             .map(Operation::Complete)
             .unwrap_or(Operation::Unknown);
@@ -190,10 +197,10 @@ pub(crate) fn check(text: &str, budget: usize) -> io::Result<Value> {
     for function in parse(text)? {
         for (label, sequence) in &function.blocks {
             for (position, instruction) in sequence.iter().enumerate() {
-                if calls(instruction.text, "wdk_sys_IoCompleteRequest") {
+                if calls(instruction.text, COMPLETE_CALLEE) {
                     sites.insert(instruction.line);
                 }
-                if !calls(instruction.text, "IoGetTopLevelIrp") {
+                if !calls(instruction.text, CAPTURE_CALLEE) {
                     continue;
                 }
                 let Operation::Capture(previous) = operation(instruction.text) else {
@@ -297,7 +304,7 @@ pub(crate) fn check(text: &str, budget: usize) -> io::Result<Value> {
                         && (predecessor != label && !region.contains(predecessor)
                             || block.iter().enumerate().any(|(index, candidate)| {
                                 (predecessor != label || index > position)
-                                    && calls(candidate.text, "wdk_sys_IoCompleteRequest")
+                                    && calls(candidate.text, COMPLETE_CALLEE)
                             }))
                     {
                         return Err(invalid("control flow bypasses context capture"));
@@ -381,6 +388,30 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// Call-site enumeration and modeled instructions use the same exact callee spelling.
+    #[test]
+    fn completion_probe_preserves_exact_call_and_invoke_recognition() {
+        let call = "tail call void @wdk_sys_IoCompleteRequest(ptr noundef %irp, i8 0)";
+        let invoke = "invoke void @wdk_sys_IoCompleteRequest(ptr %irp, i8 0) to label %ok unwind label %cleanup";
+        for instruction in [call, invoke] {
+            assert!(calls(instruction, COMPLETE_CALLEE));
+            assert_eq!(
+                operand(instruction, COMPLETE_CALLEE).as_deref(),
+                Some("%irp")
+            );
+        }
+        assert!(matches!(operation(call), Operation::Complete(irp) if irp == "%irp"));
+        assert!(matches!(operation(invoke), Operation::Unknown));
+        assert!(!calls(
+            "call void @wdk_sys_IoCompleteRequest_wrapper(ptr %irp, i8 0)",
+            COMPLETE_CALLEE
+        ));
+        assert!(!calls(
+            "declare void @wdk_sys_IoCompleteRequest(ptr, i8)",
+            COMPLETE_CALLEE
+        ));
     }
 
     /// Tests both initial contexts and independently malformed protocol paths.
