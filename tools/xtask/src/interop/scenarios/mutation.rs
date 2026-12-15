@@ -759,7 +759,8 @@ fn verify_payload_allocation(
 ///
 /// # Errors
 ///
-/// Returns an error only if the fixed name representation becomes invalid.
+/// The fixture validates `user.ext4win.interop` and allocates an owned copy of its
+/// local name; either step can fail.
 pub(super) fn mutation_xattr_name() -> ext4_core::Result<ext4_core::XattrName> {
     ext4_core::XattrName::new(ext4_core::XattrNamespace::User, b"ext4win.interop")
 }
