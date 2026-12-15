@@ -43,8 +43,8 @@ impl DiskOffset {
     /// Adds a checked raw byte count at the endian boundary.
     /// # Errors
     ///
-    /// Returns an error when the raw byte count cannot be represented as a checked disk length or
-    /// the resulting offset overflows.
+    /// Returns `ArithmeticOverflow` if adding `bytes` to the offset exceeds `usize`. Wrapping
+    /// the count in `DiskByteLen` is infallible.
     pub(crate) fn checked_add_bytes(self, bytes: usize) -> Result<Self> {
         self.checked_add(DiskByteLen::new(bytes))
     }
@@ -133,7 +133,8 @@ pub fn le_u32(bytes: &[u8], offset: DiskOffset) -> Result<u32> {
 
 /// Reads a complete little-endian 64-bit disk field.
 /// # Errors
-/// Returns truncation when the complete field is outside the input.
+/// Returns `ArithmeticOverflow` if the eight-byte end overflows, or `TruncatedStructure`
+/// if the computed range exceeds the input.
 pub(crate) fn le_u64(bytes: &[u8], offset: DiskOffset) -> Result<u64> {
     Ok(u64::from_le_bytes(fixed::<8>(bytes, offset)?))
 }

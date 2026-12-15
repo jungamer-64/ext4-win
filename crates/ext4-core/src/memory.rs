@@ -30,8 +30,8 @@ pub(crate) fn try_box<T>(value: T) -> Result<Box<T>> {
 /// Builds a vector filled with `len` copies after reserving its allocation.
 /// # Errors
 ///
-/// Returns [`Error::OutOfMemory`] when reserving the vector storage fails, or
-/// [`Error::ArithmeticOverflow`] when its length cannot be represented.
+/// Reservation failure, including a byte capacity the vector cannot represent, maps to
+/// [`Error::OutOfMemory`]. The checked pushes grow from zero to the given `usize` length.
 pub(crate) fn repeated_vec<T: Copy>(value: T, len: usize) -> Result<Vec<T>> {
     let mut output = Vec::new();
     output.try_reserve_exact(len).map_err(allocation_failed)?;
@@ -44,8 +44,8 @@ pub(crate) fn repeated_vec<T: Copy>(value: T, len: usize) -> Result<Vec<T>> {
 /// Copies one slice into a newly allocated vector.
 /// # Errors
 ///
-/// Returns [`Error::OutOfMemory`] when reserving the destination storage fails,
-/// or [`Error::ArithmeticOverflow`] when its length cannot be represented.
+/// Returns [`Error::OutOfMemory`] if the destination cannot reserve `source.len()`
+/// elements. No push extends the vector beyond that length.
 pub(crate) fn copied_slice<T: Copy>(source: &[T]) -> Result<Vec<T>> {
     let mut output = Vec::new();
     output
@@ -214,8 +214,8 @@ pub(crate) trait FallibleVec<T> {
     /// Extends from a copyable slice after reserving the exact additional length.
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] when reserving room for the copied elements
-    /// fails, or [`Error::ArithmeticOverflow`] at the maximum vector length.
+    /// Returns [`Error::ArithmeticOverflow`] if the combined length exceeds `usize`, or
+    /// [`Error::OutOfMemory`] if reserving the additional elements fails.
     fn try_extend_from_slice(&mut self, source: &[T]) -> Result<()>
     where
         T: Copy;

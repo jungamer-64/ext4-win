@@ -255,8 +255,8 @@ impl StorageRequestIdentity {
     /// Validates and consumes the matching completion after lower-buffer use has ended.
     /// # Errors
     ///
-    /// Returns an error for a failed, short, wrong-device, wrong-offset, or wrong-kind
-    /// completion.
+    /// Propagates lower failure or rejects an identity or size mismatch using the same
+    /// checks as `complete_transfer`. No completed buffer is returned to the caller.
     pub fn complete(self, completion: StorageCompletion) -> Result<()> {
         self.complete_transfer(completion).map(|_transfer| ())
     }
@@ -264,8 +264,9 @@ impl StorageRequestIdentity {
     /// Validates a matching completion and returns ownership of its completed transfer.
     /// # Errors
     ///
-    /// Returns an error for a failed, short, wrong-device, wrong-offset, or wrong-kind
-    /// completion.
+    /// Propagates lower failure first. Otherwise the transfer kind, target and offset must
+    /// match, and both the buffer size and reported count must equal the expected length.
+    /// A flush has no offset and expects zero bytes.
     pub fn complete_transfer(
         self,
         completion: StorageCompletion,
@@ -319,7 +320,7 @@ impl<Next> PendingStorageTransfer<Next> {
 
     /// Consumes one exact successful completion before exposing the successor.
     /// # Errors
-    /// Returns failed, short or mismatched transfer errors, consuming the successor.
+    /// Consumes the successor on lower failure or a transfer identity or length mismatch.
     pub fn complete(self, completion: StorageCompletion) -> Result<Next> {
         self.expected.complete(completion)?;
         Ok(self.next)
@@ -424,8 +425,8 @@ impl StorageTranscript {
     /// Reads an exact range from the retained transcript or requests one owned lower transfer.
     /// # Errors
     ///
-    /// Returns an error when the range is invalid, storage allocation fails, another request is
-    /// already outstanding, or the caller must suspend for the newly prepared lower read.
+    /// Rejects out-of-range reads. A transcript miss can fail allocation or suspend for a
+    /// new or outstanding read; an exact retained hit needs no new transfer.
     pub(crate) fn read_exact_at(
         &mut self,
         offset: ByteOffset,
@@ -439,8 +440,8 @@ impl StorageTranscript {
         Ok(read.stamp)
     }
 
-    /// Transfers a completed private mount window instead of replaying it through a copy.
-    /// A different retained read remains replayable, including any stamped metadata.
+    /// Moves the newest unstamped read only on an exact match while the transcript is idle.
+    /// Other retained matches are copied so they and their stamps remain replayable.
     /// # Errors
     /// Returns exact read, suspension, or fallback allocation failures.
     fn read_owned_mount_window(&mut self, offset: ByteOffset, length: usize) -> Result<Vec<u8>> {
@@ -524,7 +525,8 @@ impl StorageTranscript {
     /// Integrates the one matching lower completion into this transcript.
     /// # Errors
     ///
-    /// Returns an error for a failed, short, duplicate, wrong-device, or mismatched completion.
+    /// Requires one submitted read and consumes its slot before validating the completion.
+    /// Propagates transfer failure or mismatch and failure to retain the completed buffer.
     pub(crate) fn complete(&mut self, completion: StorageCompletion) -> Result<()> {
         let TranscriptRead::Submitted { expected, stamp } = self.read else {
             return Err(Error::DeviceIo);
@@ -609,10 +611,11 @@ impl<'transcript> OperationDevice<'transcript> {
         self.read_exact_with_stamp(offset, out, None)
     }
 
-    /// Acquires an inode table image for a non-replayed immutable mount scan.
-    /// Other device views keep the existing copying path, including cache and overlays.
+    /// Acquires a window for an immutable mount scan. Only a bare transcript can yield its
+    /// newest completed buffer; views with a cache or overlay copy the requested bytes.
     /// # Errors
-    /// Returns storage, range, suspension, or buffer allocation failures.
+    /// Propagates range, allocation and suspension errors, plus any overlay failure on the
+    /// copying path.
     pub(crate) fn read_owned_mount_window(
         &mut self,
         offset: ByteOffset,
@@ -761,9 +764,11 @@ impl<'transcript> OperationDevice<'transcript> {
         Ok(Some(memory::copied_slice(bytes)?))
     }
 
-    /// Reads raw metadata by complete filesystem blocks, with overlay preceding shared reuse.
+    /// Reads metadata with overlay precedence. With caching enabled, each chunk checks the
+    /// overlay before resident bytes and a whole-block lower read.
     /// # Errors
-    /// Returns range, allocation, short-completion or suspended lower-read failures.
+    /// Range, allocation, overlay or suspension errors can follow completed chunks. Lower
+    /// completion counts are checked when the transcript accepts the transfer.
     pub(crate) fn read_metadata_exact_at(
         &mut self,
         offset: ByteOffset,
