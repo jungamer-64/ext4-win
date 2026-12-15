@@ -393,8 +393,8 @@ fn pack_ea_information(output: &mut [u8], ea_size: u32) -> DriverResult<IrpCompl
     IrpCompletion::from_usize(size)
 }
 
-/// Traverses and packs every Windows-visible hard-link name without retaining caller memory across
-/// suspension points.
+/// Projects the full Windows-visible link set, then copies only the header and complete
+/// entries that fit. The caller's output is borrowed after all restartable reads finish.
 /// # Errors
 ///
 /// Returns an error when namespace traversal, name projection, allocation, packing, or caller
@@ -557,7 +557,9 @@ const HARD_LINK_ENTRY_NAME_LENGTH_OFFSET: usize = 16;
 /// Offset of FileName in FILE_LINK_ENTRY_INFORMATION.
 const HARD_LINK_ENTRY_NAME_OFFSET: usize = 20;
 
-/// Stages FILE_LINKS_INFORMATION and complete entries without allocating unused caller capacity.
+/// Stages `FILE_LINKS_INFORMATION` in the smaller of the caller's capacity and the full
+/// reply size. `BytesNeeded` covers every projected entry; `information` ends at the header
+/// or the last complete name, excluding any unused tail.
 /// # Errors
 ///
 /// Returns an error when the header is truncated, no entries were supplied, record arithmetic
