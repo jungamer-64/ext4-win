@@ -39,8 +39,10 @@ pub(super) fn quota_usage_oracle(
         })
 }
 
+/// Compares one subject's byte and inode charges against the independent `debugfs` view.
+///
 /// # Errors
-/// Reports a disagreeing byte or inode counter from the independent reader.
+/// Propagates command or record parsing failures and reports which counter pair disagrees.
 fn require_usage(
     linux: LinuxEnvironment,
     image: &Path,
@@ -191,8 +193,12 @@ fn verify_quota_growth_cuts(linux: LinuxEnvironment, baseline: &Path) -> TaskRes
     Ok(())
 }
 
+/// Tracks one sparse file across quota tree growth, a hard link and ownership transfer.
+/// Truncation releases its blocks; deleting the final name releases the inode charge.
+///
 /// # Errors
-/// Rejects an incomplete charge, double-charged hard link, or an invalid quota tree after growth.
+/// Propagates transaction and tool failures, unexpected space-limit behavior, and mismatches
+/// in user, group or project charges at each checked endpoint.
 fn verify_charges(linux: LinuxEnvironment, image: &Path, cluster: u64) -> TaskResult<()> {
     const UID: u32 = 0x1020_3040;
     const GID: u32 = 0x2010_4050;

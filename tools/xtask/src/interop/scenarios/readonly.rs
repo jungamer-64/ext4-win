@@ -527,8 +527,11 @@ fn verify_quota_orphan(
     require_quota_usage_on_media(linux, image, subjects, initial)
 }
 
+/// Checks that reclaim restored the original ID-zero usage for all three quota classes,
+/// then asks `e2fsck` to verify the persisted filesystem.
+///
 /// # Errors
-/// Reports a failed oracle or a persisted usage that diverges from the expected endpoint.
+/// Returns `debugfs` lookup failures, a usage mismatch or a failed consistency check.
 fn require_quota_usage_on_media(
     linux: LinuxEnvironment,
     image: &Path,

@@ -2684,6 +2684,9 @@ mod tests {
     use artifact_identity::{ArtifactIdentity, BuildIdentity, RECORD_LENGTH};
 
     /// Encodes one fixture production identity as its embedded record.
+    ///
+    /// # Errors
+    /// Maps a rejected identity to `GateError::InvalidArtifact`, retaining the parse diagnostic.
     fn identity_record(digits: &[u8]) -> Result<[u8; RECORD_LENGTH], GateError> {
         let identity = ArtifactIdentity::parse(digits)
             .map_err(|error| GateError::InvalidArtifact(error.to_string()))?;

@@ -1296,8 +1296,12 @@ fn set_file_allocation(file: &FileHandle, bound: i64) -> io::Result<()> {
     }
 }
 
+/// Renames the link selected by `file` using a counted UTF-16 path and the requested
+/// replacement flag. Only the populated prefix of the rename record is submitted.
+///
 /// # Errors
-/// Returns native rename failure or a path exceeding this bounded oracle's buffer.
+/// Rejects an unavailable handle, paths over 512 UTF-16 units and size conversion failures;
+/// otherwise reports a failed native rename.
 fn rename_file_link(file: &FileHandle, target: &Path, replace: bool) -> io::Result<()> {
     #[repr(C)]
     struct RenameRecord {
@@ -1404,8 +1408,12 @@ fn remove_namespace_link(path: &Path) -> io::Result<()> {
     completed(delete_file_link(&file), file.close())
 }
 
+/// Checks that deletion follows one link while another stays open, then renames a
+/// coalesced link through each of its original handles with and without replacement.
+///
 /// # Errors
-/// Returns native I/O, namespace or link-information disagreement, including explicit close failure.
+/// Reports I/O, explicit close or cleanup failures and mismatches in link counts,
+/// pending disposition, surviving names or file contents.
 fn hard_link_lifecycle(directory: &Path) -> io::Result<()> {
     let root = directory.join("link-contract");
     std::fs::create_dir(&root)?;
@@ -2807,8 +2815,10 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
     }
 
+    /// Runs the descriptor-based namespace denial scenario in the host temporary directory.
+    ///
     /// # Panics
-    /// Fails if NTFS, the reference for this contract, disagrees with the open-namespace scenario.
+    /// Fails on setup or cleanup errors or when the host filesystem disagrees with the scenario.
     #[test]
     fn native_open_namespace_denial_contract() {
         let result = (|| {

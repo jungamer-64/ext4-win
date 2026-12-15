@@ -130,8 +130,8 @@ fn overrides_build(name: &str) -> bool {
 ///
 /// # Errors
 ///
-/// Returns an error when a line is neither a comment, a `key = value` record, nor part of an
-/// open array.
+/// Rejects a non-comment record outside an array without a ` = ` separator, or an array
+/// that remains open at the end of the report.
 fn external_build_configuration(
     report: &str,
     is_repository_origin: impl Fn(&str) -> bool,
@@ -198,7 +198,11 @@ mod tests {
     /// Repository origin used by the report fixtures.
     const REPOSITORY: &str = "/work/ext4-win/.cargo/config.toml";
 
-    /// Classifies one fixture report against the fixture repository origin.
+    /// Lists distinct external build keys relative to the repository origin used in these tests.
+    /// Missing origins count as external rather than making the report unparseable.
+    ///
+    /// # Errors
+    /// Propagates malformed records and unterminated arrays from the report parser.
     fn external(report: &str) -> TaskResult<Vec<String>> {
         Ok(
             external_build_configuration(report, |origin| origin == REPOSITORY)?
