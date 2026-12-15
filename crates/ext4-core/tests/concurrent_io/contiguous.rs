@@ -3,6 +3,91 @@
 use super::*;
 
 #[test]
+fn whole_contiguous_eof_toggles_keep_the_run_and_payload_after_remount() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    let node = NodeId::File(file);
+    let capacity = FileSize::from_bytes(8192);
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.truncate_file(file, FileSize::from_bytes(0))
+    })?;
+    let storage = fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.initialize_contiguous_file_tail(file, capacity, None)
+    })?;
+    assert_eq!(storage.logical_size().bytes(), 0);
+    assert_eq!(storage.initialized_length(), capacity);
+    let inode = fixture_inode_offset(&fixture.disk, node)?;
+    let field = |disk: &Disk, offset| {
+        fixture_u32(
+            &disk.filesystem,
+            inode.checked_add(offset).ok_or(Error::ArithmeticOverflow)?,
+        )
+    };
+    assert_eq!(field(&fixture.disk, 40)? >> 16, 1);
+    assert_eq!(field(&fixture.disk, 56)? & 0xffff, 0x8002);
+    let charged_blocks = field(&fixture.disk, 28)?;
+    let free = fixture.epoch.geometry().free_cluster_count();
+
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        let full = pass.set_contiguous_file_eof(file, capacity, storage)?;
+        assert_eq!(full.physical(), storage.physical());
+        pass.write_file_range(file, FileOffset::ZERO, b"prefix")?;
+        pass.write_file_range(file, FileOffset::from_bytes(8190), b"xy")
+    })?;
+    fixture.remount()?;
+    assert_eq!(field(&fixture.disk, 40)? >> 16, 1);
+    assert_eq!(field(&fixture.disk, 56)? & 0xffff, 2);
+    let full = fixture.read(|pass| pass.contiguous_file_storage(file))?;
+    assert_eq!(full.physical(), storage.physical());
+    assert_eq!(full.logical_size(), capacity);
+    let mut visible = vec![0xa5; 8192];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut visible))?,
+        ReadBytes::from_usize(8192)
+    );
+    assert_eq!(visible.get(..6), Some(b"prefix".as_slice()));
+    assert!(
+        visible
+            .get(6..8190)
+            .ok_or(Error::DeviceRange)?
+            .iter()
+            .all(|&byte| byte == 0)
+    );
+    assert_eq!(visible.get(8190..), Some(b"xy".as_slice()));
+
+    let hidden = fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.set_contiguous_file_eof(file, FileSize::from_bytes(0), full)
+    })?;
+    assert_eq!(hidden.physical(), storage.physical());
+    assert_eq!(hidden.initialized_length(), capacity);
+    fixture.remount()?;
+    assert_eq!(field(&fixture.disk, 4)?, 0);
+    assert_eq!(field(&fixture.disk, 40)? >> 16, 1);
+    assert_eq!(field(&fixture.disk, 56)? & 0xffff, 0x8002);
+    assert_eq!(field(&fixture.disk, 28)?, charged_blocks);
+    assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+    let mut at_eof = [0xa5; 8];
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut at_eof))?,
+        ReadBytes::from_usize(0)
+    );
+    assert_eq!(at_eof, [0xa5; 8]);
+    let start = usize::try_from(hidden.physical().get()).map_err(|_| Error::ArithmeticOverflow)?;
+    let end = start
+        .checked_add(visible.len())
+        .ok_or(Error::ArithmeticOverflow)?;
+    assert_eq!(
+        fixture.disk.filesystem.get(start..end),
+        Some(visible.as_slice())
+    );
+    Ok(())
+}
+
+#[test]
 fn physical_initialization_observation_is_scoped_to_its_issuing_mount() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;

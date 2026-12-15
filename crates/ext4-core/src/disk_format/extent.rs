@@ -345,6 +345,27 @@ impl Extent {
         ))
     }
 
+    /// Constructs the next size-limited piece on one side of an initialization boundary.
+    /// # Errors
+    /// Rejects an invalid address, length or physical displacement before replacing a run.
+    fn initialization_piece(self, start: u64, end: u64, blocks: u64) -> Result<(Self, u64)> {
+        let initialized = start < blocks;
+        let boundary = if initialized { end.min(blocks) } else { end };
+        let count = boundary
+            .checked_sub(start)
+            .ok_or(Error::ArithmeticOverflow)?
+            .min(u64::from(EXTENT_LEN_UNINITIALIZED_MAX_U32));
+        let logical = LogicalBlock::try_from(start)?;
+        let physical = self.physical_at(logical)?;
+        let len = ExtentLength::new(u16::try_from(count).map_err(|_| Error::ArithmeticOverflow)?)?;
+        let piece = if initialized {
+            Self::initialized(logical, len, physical)
+        } else {
+            Self::uninitialized(logical, len, physical)
+        };
+        Ok((piece, count))
+    }
+
     /// Selects a nonempty logical subrange, keeping its physical displacement and state.
     /// # Errors
     /// Rejects empty, reversed or uncovered ranges, unrepresentable lengths and overflow when
@@ -598,27 +619,36 @@ impl MutableExtentTree {
     /// # Errors
     /// Preserves allocation, extent-length and coordinate overflow failures before publication.
     pub(crate) fn set_initialized_prefix(&mut self, blocks: u64) -> Result<()> {
+        if self.extents.capacity() <= INODE_ROOT_ENTRY_CAPACITY
+            && let [extent] = self.extents.as_mut_slice()
+        {
+            let start = extent.logical_start().as_u64();
+            let end = extent.end_logical();
+            let changes_whole_run = (blocks <= start
+                && extent.initialization() == ExtentInitialization::Initialized)
+                || (blocks >= end
+                    && extent.initialization() == ExtentInitialization::Uninitialized);
+            // A whole run within either encoding limit needs neither a split nor a merge.
+            if changes_whole_run
+                && end <= LOGICAL_BLOCK_EXCLUSIVE_END
+                && extent.len().as_u32() <= EXTENT_LEN_UNINITIALIZED_MAX_U32
+            {
+                let (piece, count) = extent.initialization_piece(start, end, blocks)?;
+                if start.checked_add(count).ok_or(Error::ArithmeticOverflow)? == end
+                    && already_normalized(core::slice::from_ref(&piece))
+                {
+                    *extent = piece;
+                    return Ok(());
+                }
+            }
+        }
         let mut replacement = Vec::new();
         for extent in &self.extents {
             let mut start = extent.logical_start().as_u64();
             let end = extent.end_logical();
             while start < end {
-                let initialized = start < blocks;
-                let boundary = if initialized { end.min(blocks) } else { end };
-                let count = boundary
-                    .checked_sub(start)
-                    .ok_or(Error::ArithmeticOverflow)?
-                    .min(u64::from(EXTENT_LEN_UNINITIALIZED_MAX_U32));
-                let logical = LogicalBlock::try_from(start)?;
-                let physical = extent.physical_at(logical)?;
-                let len = ExtentLength::new(
-                    u16::try_from(count).map_err(|_| Error::ArithmeticOverflow)?,
-                )?;
-                replacement.try_push(if initialized {
-                    Extent::initialized(logical, len, physical)
-                } else {
-                    Extent::uninitialized(logical, len, physical)
-                })?;
+                let (piece, count) = extent.initialization_piece(start, end, blocks)?;
+                replacement.try_push(piece)?;
                 start = start.checked_add(count).ok_or(Error::ArithmeticOverflow)?;
             }
         }
@@ -1712,6 +1742,94 @@ mod tests {
     use crate::error::Error;
     use crate::memory::FallibleVec;
     use alloc::vec::Vec;
+
+    #[test]
+    fn whole_initialized_prefix_reuses_one_run_at_the_logical_limit() -> crate::Result<()> {
+        use super::BlockMapping;
+
+        let logical = LogicalBlock::from_u32(u32::MAX - 32_767);
+        let last = LogicalBlock::from_u32(u32::MAX - 1);
+        let physical = BlockAddress::new(100);
+        let last_physical = BlockAddress::new(32_866);
+        let len = ExtentLength::new(32_767)?;
+        let unwritten = Extent::uninitialized(logical, len, physical);
+        let mut tree = MutableExtentTree::from_extents(alloc::vec![unwritten])?;
+        let original = tree.extents().as_ptr();
+        let capacity = tree.extents.capacity();
+
+        tree.set_initialized_prefix(u64::from(u32::MAX))?;
+        assert_eq!(tree.extents().as_ptr(), original);
+        assert_eq!(tree.extents.capacity(), capacity);
+        assert_eq!(
+            tree.extents(),
+            [Extent::initialized(logical, len, physical)]
+        );
+        assert_eq!(tree.map_logical(logical), BlockMapping::Physical(physical));
+        assert_eq!(
+            tree.map_logical(last),
+            BlockMapping::Physical(last_physical)
+        );
+
+        tree.set_initialized_prefix(logical.as_u64())?;
+        assert_eq!(tree.extents().as_ptr(), original);
+        assert_eq!(tree.extents.capacity(), capacity);
+        assert_eq!(tree.extents(), [unwritten]);
+        assert_eq!(tree.map_logical(last), BlockMapping::Uninitialized);
+        assert_eq!(tree.allocated_block(last)?, Some(last_physical));
+        assert_eq!(
+            tree.map_logical(LogicalBlock::from_u32(u32::MAX)),
+            BlockMapping::Hole
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn initialized_prefix_rebuilds_splits_and_releases_oversized_storage() -> crate::Result<()> {
+        let logical = LogicalBlock::from_u32;
+        let physical = BlockAddress::new;
+        let two = ExtentLength::new(2)?;
+        let four = ExtentLength::new(4)?;
+        let unwritten = Extent::uninitialized(logical(0), four, physical(100));
+        let mut split = MutableExtentTree::from_extents(alloc::vec![unwritten])?;
+        let original = split.extents().as_ptr();
+        split.set_initialized_prefix(2)?;
+        assert_ne!(split.extents().as_ptr(), original);
+        assert_eq!(
+            split.extents(),
+            [
+                Extent::initialized(logical(0), two, physical(100)),
+                Extent::uninitialized(logical(2), two, physical(102)),
+            ]
+        );
+
+        let mut oversized = MutableExtentTree::from_extents(alloc::vec![unwritten])?;
+        oversized
+            .extents
+            .try_reserve_exact(8)
+            .map_err(|_| Error::OutOfMemory)?;
+        oversized.set_initialized_prefix(4)?;
+        assert!(oversized.extents.capacity() <= super::INODE_ROOT_ENTRY_CAPACITY);
+        assert_eq!(
+            oversized.extents(),
+            [Extent::initialized(logical(0), four, physical(100))]
+        );
+
+        let max = Extent::initialized(
+            logical(0),
+            ExtentLength::new(EXTENT_LEN_INITIALIZED_MAX)?,
+            physical(100),
+        );
+        let mut max = MutableExtentTree::from_extents(alloc::vec![max])?;
+        max.set_initialized_prefix(0)?;
+        assert_eq!(
+            max.extents(),
+            [
+                Extent::uninitialized(logical(0), ExtentLength::new(32_767)?, physical(100)),
+                Extent::uninitialized(logical(32_767), ExtentLength::new(1)?, physical(32_867)),
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn contiguous_insert_reuses_the_tail_up_to_each_encoded_limit() -> crate::Result<()> {

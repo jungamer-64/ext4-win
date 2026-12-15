@@ -1942,6 +1942,48 @@ mod allocation_range_tests {
     }
 
     /// # Errors
+    /// Propagates geometry, extent construction or address resolution errors.
+    /// # Panics
+    /// Fails if the final three-block cluster changes physical coverage or initialization
+    /// replaces the singleton extent storage.
+    #[test]
+    fn whole_initialized_prefix_keeps_the_partial_bigalloc_cluster() -> Result<()> {
+        let geometry = bigalloc_geometry()?;
+        let last = BlockAddress::new(4094);
+        let cluster = geometry.cluster_of_block(last)?;
+        let start = geometry.first_block_of_cluster(cluster)?;
+        let blocks = geometry.blocks_in_cluster(cluster)?;
+        assert_eq!(blocks, 3);
+        let len = ExtentLength::new(u16::try_from(blocks).map_err(|_| Error::ArithmeticOverflow)?)?;
+        let logical = LogicalBlock::from_u32(0);
+        let mut tree = MutableExtentTree::from_extents(alloc::vec![Extent::uninitialized(
+            logical, len, start
+        )])?;
+        let storage = tree.extents().as_ptr();
+        for (prefix, state) in [
+            (u64::from(blocks), ExtentInitialization::Initialized),
+            (0, ExtentInitialization::Uninitialized),
+        ] {
+            tree.set_initialized_prefix(prefix)?;
+            assert_eq!(tree.extents().as_ptr(), storage);
+            let [extent] = tree.extents() else {
+                return Err(Error::InvalidExtentTree);
+            };
+            assert_eq!(
+                (
+                    extent.physical_start(),
+                    extent.len(),
+                    extent.initialization()
+                ),
+                (start, len, state)
+            );
+            assert_eq!(tree.allocated_block(LogicalBlock::from_u32(2))?, Some(last));
+            assert_eq!(geometry.cluster_of_block(extent.physical_start())?, cluster);
+        }
+        Ok(())
+    }
+
+    /// # Errors
     /// Returns an error if fixture setup or any allocation charge fails.
     /// # Panics
     /// Fails when overlapping coverage is charged twice or a physical gap or tail is mischarged.
