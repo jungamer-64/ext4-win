@@ -37,7 +37,8 @@ impl DirectoryInformationClass {
         }
     }
 
-    /// Returns the byte offset of the EA-size field when the wire class carries one.
+    /// Selects the EA slot. For a reparse point without a dedicated tag field, this slot
+    /// carries the tag instead of the EA byte count.
     const fn ea_size_offset(self) -> Option<usize> {
         match self {
             Self::Directory | Self::Names => None,
@@ -75,7 +76,7 @@ impl DirectoryInformationClass {
         }
     }
 
-    /// Returns the byte offset of the reparse-tag field when the class carries one.
+    /// Selects the separate tag slot used by the extended ID classes, leaving EA size intact.
     const fn reparse_tag_offset(self) -> Option<usize> {
         match self {
             Self::IdExtd
@@ -93,7 +94,7 @@ impl DirectoryInformationClass {
         }
     }
 
-    /// Returns the file-identity fields carried by the wire class.
+    /// Selects the 64-bit reference, its 128-bit encoding or both for the same file.
     const fn file_id_layout(self) -> Option<DirectoryFileIdLayout> {
         match self {
             Self::IdFull => Some(DirectoryFileIdLayout::U64(ID_FULL_DIRECTORY_FILE_ID_OFFSET)),
@@ -213,97 +214,99 @@ impl DirectoryRecordLayout {
     }
 }
 
-/// Bytes before FileName in FILE_DIRECTORY_INFORMATION.
+/// End of the basic metadata header; this class omits the EA size and file ID.
 const DIRECTORY_INFORMATION_NAME_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_DIRECTORY_INFORMATION, FileName);
-/// Bytes before FileName in FILE_FULL_DIR_INFORMATION.
+/// Long-name start after the extra EA or reparse-tag slot in a Full record.
 const FULL_DIRECTORY_INFORMATION_NAME_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_FULL_DIR_INFORMATION, FileName);
-/// Bytes before FileName in FILE_BOTH_DIR_INFORMATION.
+/// Long-name start after the reserved short name in a Both record.
 const BOTH_DIRECTORY_INFORMATION_NAME_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_BOTH_DIR_INFORMATION, FileName);
-/// Bytes before FileName in FILE_NAMES_INFORMATION.
+/// Names-only header ends after the link offset, file index and UTF-16 byte count.
 const NAMES_INFORMATION_NAME_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_NAMES_INFORMATION, FileName);
-/// Bytes before FileName in FILE_ID_FULL_DIR_INFORMATION.
+/// Long-name start in a Full record with a 64-bit file reference.
 const ID_FULL_DIRECTORY_INFORMATION_NAME_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_ID_FULL_DIR_INFORMATION, FileName);
-/// Bytes before FileName in FILE_ID_BOTH_DIR_INFORMATION.
+/// Long-name start in a Both record with short-name space and a 64-bit file reference.
 const ID_BOTH_DIRECTORY_INFORMATION_NAME_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_ID_BOTH_DIR_INFORMATION, FileName);
-/// Bytes before FileName in FILE_ID_EXTD_DIR_INFORMATION.
+/// Long-name start after the extended tag and 128-bit reference fields.
 const ID_EXTD_DIRECTORY_INFORMATION_NAME_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_ID_EXTD_DIR_INFORMATION, FileName);
-/// Bytes before FileName in FILE_ID_EXTD_BOTH_DIR_INFORMATION.
+/// Long-name start in an extended record with a 128-bit reference and short-name space.
 const ID_EXTD_BOTH_DIRECTORY_INFORMATION_NAME_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_ID_EXTD_BOTH_DIR_INFORMATION, FileName);
-/// Bytes before FileName in FILE_ID_64_EXTD_DIR_INFORMATION.
+/// Long-name start after the extended tag and 64-bit reference fields.
 const ID_64_EXTD_DIRECTORY_INFORMATION_NAME_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_ID_64_EXTD_DIR_INFORMATION, FileName);
-/// Bytes before FileName in FILE_ID_64_EXTD_BOTH_DIR_INFORMATION.
+/// Long-name start in an extended record with a 64-bit reference and short-name space.
 const ID_64_EXTD_BOTH_DIRECTORY_INFORMATION_NAME_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_ID_64_EXTD_BOTH_DIR_INFORMATION, FileName);
-/// Offset of the common NextEntryOffset field.
+/// Distance to the next packed record. The last record keeps zero until a successor fits.
 pub(super) const DIRECTORY_NEXT_ENTRY_OFFSET: usize = 0;
-/// Offset of the common FileIndex field.
+/// Live-scan ordinal, written as zero if it cannot be represented in 32 bits.
 pub(super) const DIRECTORY_FILE_INDEX_OFFSET: usize = 4;
-/// Offset of the common CreationTime field.
+/// Creation time in metadata records, falling back to the change time if absent.
 const DIRECTORY_CREATION_TIME_OFFSET: usize = 8;
-/// Offset of the common LastAccessTime field.
+/// Last access timestamp in the metadata header, absent from names-only records.
 const DIRECTORY_LAST_ACCESS_TIME_OFFSET: usize = 16;
-/// Offset of the common LastWriteTime field.
+/// Content modification time, distinct from the metadata change time that follows.
 const DIRECTORY_LAST_WRITE_TIME_OFFSET: usize = 24;
-/// Offset of the common ChangeTime field.
+/// Inode change time, also used as the fallback for a missing creation time.
 const DIRECTORY_CHANGE_TIME_OFFSET: usize = 32;
-/// Offset of the common EndOfFile field.
+/// Logical length in bytes, encoded as a checked signed 64-bit value.
 pub(super) const DIRECTORY_END_OF_FILE_OFFSET: usize = 40;
-/// Offset of the common AllocationSize field.
+/// Allocated bytes reported separately from the logical end of file.
 pub(super) const DIRECTORY_ALLOCATION_SIZE_OFFSET: usize = 48;
-/// Offset of the common FileAttributes field.
+/// Projected Windows attribute mask in records that include file metadata.
 const DIRECTORY_FILE_ATTRIBUTES_OFFSET: usize = 56;
-/// Offset of the common FileNameLength field.
+/// Long-name length in bytes for metadata records, excluding alignment padding.
 const DIRECTORY_FILE_NAME_LENGTH_OFFSET: usize = 60;
-/// Offset of FileNameLength in FILE_NAMES_INFORMATION.
+/// Names-only byte count at the position where metadata records store creation time.
 const NAMES_INFORMATION_FILE_NAME_LENGTH_OFFSET: usize = 8;
-/// Offset of EaSize in FILE_FULL_DIR_INFORMATION and FILE_BOTH_DIR_INFORMATION.
+/// Shared by Full, Both and all ID classes. A reparse tag replaces EA size here only
+/// when the record lacks a separate tag field.
 const DIRECTORY_EA_SIZE_OFFSET: usize = 64;
-/// Offset of ShortNameLength in FILE_BOTH_DIR_INFORMATION.
+/// Short-name byte count in Both records without a file ID. The UTF-16 units start two
+/// bytes later, past the count and reserved byte.
 const BOTH_DIRECTORY_SHORT_NAME_LENGTH_OFFSET: usize = 68;
-/// Offset of ShortNameLength in FILE_ID_BOTH_DIR_INFORMATION.
+/// Short-name byte count in the non-extended Both layout with a 64-bit file ID.
 const ID_BOTH_DIRECTORY_SHORT_NAME_LENGTH_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_ID_BOTH_DIR_INFORMATION, ShortNameLength);
-/// Offset of ShortNameLength in FILE_ID_EXTD_BOTH_DIR_INFORMATION.
+/// Short-name byte count in the extended Both layout with a 128-bit file ID.
 const ID_EXTD_BOTH_DIRECTORY_SHORT_NAME_LENGTH_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_ID_EXTD_BOTH_DIR_INFORMATION, ShortNameLength);
-/// Offset of ShortNameLength in FILE_ID_64_EXTD_BOTH_DIR_INFORMATION.
+/// Short-name byte count in the extended Both layout with a 64-bit file ID.
 const ID_64_EXTD_BOTH_DIRECTORY_SHORT_NAME_LENGTH_OFFSET: usize = core::mem::offset_of!(
     wdk_sys::FILE_ID_64_EXTD_BOTH_DIR_INFORMATION,
     ShortNameLength
 );
-/// Offset of ReparsePointTag in extended file-id directory classes.
+/// Separate reparse tag shared by extended records with either or both ID widths.
 const DIRECTORY_REPARSE_TAG_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_ID_EXTD_DIR_INFORMATION, ReparsePointTag);
-/// Offset of FileId in FILE_ID_FULL_DIR_INFORMATION.
+/// Eight-byte reference in an IdFull record, which has no short-name field.
 const ID_FULL_DIRECTORY_FILE_ID_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_ID_FULL_DIR_INFORMATION, FileId);
-/// Offset of FileId in FILE_ID_BOTH_DIR_INFORMATION.
+/// Eight-byte reference in an IdBoth record, which reserves short-name space.
 const ID_BOTH_DIRECTORY_FILE_ID_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_ID_BOTH_DIR_INFORMATION, FileId);
-/// Offset of FileId in FILE_ID_EXTD_DIR_INFORMATION.
+/// Sixteen-byte file ID in an extended record without a short name.
 const ID_EXTD_DIRECTORY_FILE_ID_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_ID_EXTD_DIR_INFORMATION, FileId);
-/// Offset of FileId in FILE_ID_EXTD_BOTH_DIR_INFORMATION.
+/// Sixteen-byte file ID in an extended record with a short-name field.
 const ID_EXTD_BOTH_DIRECTORY_FILE_ID_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_ID_EXTD_BOTH_DIR_INFORMATION, FileId);
-/// Offset of FileId in FILE_ID_64_EXTD_DIR_INFORMATION.
+/// Eight-byte file ID in an extended record without a short name.
 const ID_64_EXTD_DIRECTORY_FILE_ID_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_ID_64_EXTD_DIR_INFORMATION, FileId);
-/// Offset of FileId in FILE_ID_64_EXTD_BOTH_DIR_INFORMATION.
+/// Eight-byte file ID in an extended record with a short-name field.
 const ID_64_EXTD_BOTH_DIRECTORY_FILE_ID_OFFSET: usize =
     core::mem::offset_of!(wdk_sys::FILE_ID_64_EXTD_BOTH_DIR_INFORMATION, FileId);
-/// Windows directory query entry alignment.
+/// Spacing between record starts; final alignment padding does not count as output bytes.
 const DIRECTORY_ENTRY_ALIGNMENT: usize = 8;
-/// Projects the 64-bit live-scan ordinal into Windows' legacy directory index field.
+/// Projects the 64-bit live-scan ordinal into the legacy index, using zero on overflow.
 fn directory_file_index(ordinal: u64) -> u32 {
     u32::try_from(ordinal).unwrap_or(0)
 }
