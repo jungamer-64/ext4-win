@@ -1100,7 +1100,8 @@ impl MutationResolvePass<'_, '_, '_> {
             kind,
             self.crypto,
         )?;
-        match self.find_child_entry(parent, new_name) {
+        // The unfinished edit still exposes the predecessor copied into raw_parent.
+        match self.find_child_entry_in(&parent_inode, new_name) {
             Ok(target) if target.name() != source.name() => return Err(Error::NameAlreadyExists),
             Ok(_) | Err(Error::DirectoryEntryNotFound) => {}
             Err(error) => return Err(error),

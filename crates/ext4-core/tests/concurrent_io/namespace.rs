@@ -628,6 +628,25 @@ fn bytewise_inline_lookup_finds_both_regions_and_implicit_dots_after_remount() -
         )?;
         Ok((directory.id(), first_id, second_id))
     })?;
+    // The replacement refers to a link of the source inode in the first region,
+    // but the proposed spelling already belongs to a different inode in the tail.
+    let effects = fixture.disk.storage_effects;
+    assert_eq!(
+        fixture.mutate(|pass| {
+            let parent = pass.directory(directory)?;
+            let source = pass.hard_link_source(HardLinkNodeId::File(first_id))?;
+            pass.create_hard_link(
+                source,
+                parent,
+                &second,
+                NamespaceDestination::Replace {
+                    existing_name: &first,
+                },
+            )
+        }),
+        Err(Error::NameAlreadyExists)
+    );
+    assert_eq!(fixture.disk.storage_effects, effects);
     let dot = Ext4Name::new(b".")?;
     let dotdot = Ext4Name::new(b"..")?;
     for remount in [false, true] {
