@@ -465,7 +465,7 @@ pub(crate) struct PreparedAlias {
 /// Explicit changes must be durable on successful completion.
 #[derive(Clone, Copy, Debug)]
 enum AliasStorage {
-    /// Generated aliases never prevent creation of the long name.
+    /// Skip a generated alias if the link set or xattr layout is full. Other errors propagate.
     Optional,
     /// The alias is itself the requested mutation.
     Required,
