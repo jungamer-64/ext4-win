@@ -74,8 +74,8 @@ impl PendingFileDeletion {
     /// Copies a normal disposition target into stable link-owned storage.
     /// # Errors
     ///
-    /// Returns cannot-delete for root and file-reference handles, or an allocation error when the
-    /// exact directory-entry name cannot be retained.
+    /// Returns `CannotDelete` for root or file-reference opens. Copying the entry name and boxing
+    /// the deletion target are separate fallible allocations.
     pub(crate) fn try_from_disposition(location: &OpenedLocation) -> DriverResult<Self> {
         Self::try_from_location(location, FileDeletionCause::Disposition)
     }
@@ -83,8 +83,8 @@ impl PendingFileDeletion {
     /// Copies a mandatory delete-on-close target into stable link-owned storage.
     /// # Errors
     ///
-    /// Returns cannot-delete for root and file-reference handles, or an allocation error when the
-    /// exact directory-entry name cannot be retained.
+    /// Returns `CannotDelete` for root or file-reference opens. Copying the entry name and boxing
+    /// the deletion target are separate fallible allocations.
     pub(crate) fn try_from_delete_on_close(location: &OpenedLocation) -> DriverResult<Self> {
         Self::try_from_location(location, FileDeletionCause::DeleteOnClose)
     }
@@ -103,8 +103,8 @@ impl PendingFileDeletion {
     /// Copies an exact location and deletion cause into stable storage.
     /// # Errors
     ///
-    /// Returns cannot-delete when the location has no deletable directory entry, or an allocation
-    /// error when the exact entry name cannot be retained.
+    /// Returns `CannotDelete` for locations without a directory entry. Propagates allocation
+    /// failures for both the name and the stable deletion target.
     fn try_from_location(
         location: &OpenedLocation,
         cause: FileDeletionCause,
@@ -1336,7 +1336,8 @@ impl OpenedHandle {
 
     /// Requires either data or attribute write authority for this handle's reparse metadata.
     /// # Errors
-    /// Returns access denied if neither right was granted.
+    /// Returns `AccessDenied` without attribute-write access or a qualifying data right: positional
+    /// writes for a file or directory write-data access. Append-only file access does not suffice.
     pub(super) fn require_reparse_write_access(&self) -> DriverResult<()> {
         let write_data = match self.kind() {
             OpenedHandleKind::File { write_access, .. } => {
@@ -1546,7 +1547,8 @@ impl<'owner> OpenedObject<'owner> {
 
     /// Requires either data or attribute write rights retained by this exact opened handle.
     /// # Errors
-    /// Returns access denied unless at least one right was granted at create.
+    /// Returns `AccessDenied` without attribute-write or qualifying data-write access. Append-only
+    /// file access does not grant the latter.
     pub(crate) fn require_reparse_write_access(&self) -> DriverResult<()> {
         self.handle().require_reparse_write_access()
     }
@@ -2285,8 +2287,8 @@ impl<'owner> OpenedRegularFile<'owner> {
     /// Decodes an opened FILE_OBJECT and requires a regular-file node.
     ///
     /// # Errors
-    /// Returns an error when the FILE_OBJECT contexts are invalid or when the
-    /// opened node is not a regular file.
+    /// Propagates open-context failures. A non-file node returns `WrongInodeKind`; even a regular
+    /// file returns `NotSupported` when opened as a reparse point.
     pub(crate) fn decode(file_object: ActiveFileObject<'owner>) -> DriverResult<Self> {
         let opened = OpenedObject::decode(file_object)?;
         let NodeId::File(id) = opened.node() else {
@@ -2395,8 +2397,8 @@ impl<'owner> OpenedDirectory<'owner> {
     /// Decodes an opened FILE_OBJECT and requires a directory node.
     ///
     /// # Errors
-    /// Returns an error when the FILE_OBJECT contexts are invalid or when the
-    /// opened node is not a directory.
+    /// Propagates open-context failures. A non-directory returns `WrongInodeKind`, a reparse-point
+    /// open returns `NotSupported`, and missing search state returns `InvalidParameter`.
     pub(crate) fn decode(file_object: ActiveFileObject<'owner>) -> DriverResult<Self> {
         let opened = OpenedObject::decode(file_object)?;
         let NodeId::Directory(id) = opened.node() else {
