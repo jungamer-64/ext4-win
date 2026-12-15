@@ -86,8 +86,10 @@ impl VolumeNotification {
         Self::Mount(MountedEventDevice { device, trace })
     }
 
-    /// File events borrow the IRP's file. Mount events instead carry a stream reference across
-    /// completion, so a notification callback can open the volume without waiting on this IRP.
+    /// Delivers a file event before completing the IRP that retains its file. For a mount,
+    /// prepares an independent stream first and notifies after completion so the callback can
+    /// open the volume without waiting on that IRP. A preparation failure is traced without
+    /// undoing the mount.
     pub(crate) fn complete(self, finish: impl FnOnce()) {
         match self {
             Self::File { file, event } => {
@@ -158,7 +160,8 @@ impl VolumeEvent {
 impl MountedEventDevice {
     /// Takes the stream's independent VPB reference while the mount IRP still owns its association.
     /// # Errors
-    /// Returns native stream creation failure. Mount completion remains independently valid.
+    /// Preserves native creation failure. A successful call missing its stream reference returns
+    /// `STATUS_INTERNAL_ERROR`; neither failure invalidates the mount.
     #[expect(
         unsafe_code,
         reason = "the live mount pins the device and the native result transfers one stream reference"

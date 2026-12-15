@@ -52,9 +52,11 @@ impl VerificationDevice {
         unsafe { KernelDevice::from_raw(pointer) }.map(|device| Self { device })
     }
 
-    /// Invokes the I/O Manager outside actor/VPB/stream-resource ownership.
+    /// Invokes verification outside the actor, VPB lock and stream resources. A successful
+    /// observation grants no recovery or media-write authority; the host stub assumes success.
     /// # Errors
-    /// Returns the exact failed verify status; success grants no recovery or media-write authority.
+    /// Reports `STATUS_WRONG_VOLUME` as `WrongVolume` and preserves any other negative status
+    /// in `MediaVerificationFailed`.
     #[cfg_attr(
         not(test),
         expect(
@@ -85,7 +87,9 @@ impl VerificationDevice {
 /// The caller must run at PASSIVE_LEVEL, retain `owner` through creation, and transfer exclusive
 /// ownership of the valid context to `start` on success. The context stays with the caller on error.
 /// # Errors
-/// Returns the native thread-creation failure before the routine can run.
+/// An unrepresentable attributes size violates an invariant. A failed thread creation returns
+/// `MediaVerificationFailed` without transferring the context. Once created, failure to close
+/// the thread handle is terminal rather than a retryable start failure.
 #[cfg(not(test))]
 #[expect(
     unsafe_code,

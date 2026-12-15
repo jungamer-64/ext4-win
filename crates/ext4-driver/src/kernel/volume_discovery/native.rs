@@ -74,7 +74,9 @@ struct DiscoveryContext {
 impl VolumeDiscovery {
     /// Creates dormant discovery; the filesystem must be registered before activation.
     /// # Errors
-    /// Returns allocation, notification-registration or system-thread creation failure.
+    /// Reports channel or context allocation errors, missing driver identity, invalid attribute
+    /// size, or native subscription or thread creation failure. A successful native call without
+    /// its required registration or thread handle is a terminal inconsistency.
     #[expect(
         unsafe_code,
         reason = "pinned context publication is paired with unregister and join"
@@ -375,9 +377,11 @@ impl DiscoveryContext {
         }
     }
 
-    /// Streams one immutable PnP snapshot without retaining references between scans.
+    /// Scans one hidden-interface snapshot. An exchange still owned by the channel defers the
+    /// remaining work to a fresh snapshot.
     /// # Errors
-    /// Returns enumeration failure; individual candidate failures are reported independently.
+    /// Propagates enumeration or path decoding failures. Each candidate failure is reported
+    /// separately and does not become the scan result.
     fn scan(&self) -> Result<ScanProgress, NTSTATUS> {
         let mut volumes = VolumeInterfaces::enumerate(VolumeInterfaceClass::Hidden)?;
         while let Some(path) = volumes.next_path()? {
@@ -394,11 +398,13 @@ impl DiscoveryContext {
         Ok(ScanProgress::Complete)
     }
 
-    /// Performs read-only recognition before enabling the standard PnP volume interface.
+    /// Recognizes the volume without writing to it. While running, discovery can enable the
+    /// existing PDO's standard interface after a signature match. Publication is idempotent;
+    /// unload neither withdraws the interface nor removes shared mount points.
     /// # Errors
-    /// Preserves native I/O/publication failure; signature mismatch and ineligible GPT are not errors.
-    /// Publication is idempotent and tied to the existing PDO's PnP lifetime. Discovery never
-    /// removes shared mount points or disables the storage device's interface on driver unload.
+    ///
+    /// Ineligible GPT entries and signature mismatches are skipped. Invalid sector geometry,
+    /// buffer sizing or allocation, unusable prefix data, native I/O and publication can fail.
     #[expect(
         unsafe_code,
         reason = "referenced volume and owned buffers outlive each synchronous call"
@@ -539,10 +545,11 @@ struct ReferencedVolume {
 impl ReferencedVolume {
     /// Opens for attributes so recognition does not itself cause a filesystem mount.
     /// # Errors
-    /// Returns native open failure or a malformed success response.
+    /// Rejects an invalid counted path and preserves a failed native open. Missing file or device
+    /// output returns `STATUS_INVALID_DEVICE_STATE`; a file returned alone is released.
     #[expect(
         unsafe_code,
-        reason = "this boundary captures exactly one native file-object reference"
+        reason = "the native open transfers a file reference that must stay live with its related device or be released on incomplete success"
     )]
     fn open(path: &[u16]) -> Result<Self, NTSTATUS> {
         let mut name = unicode_string(path)?;
