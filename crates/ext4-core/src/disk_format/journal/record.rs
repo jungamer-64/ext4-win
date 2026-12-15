@@ -523,7 +523,8 @@ impl JournalData {
     /// Computes the JBD2 checksum for one journal data block.
     /// # Errors
     ///
-    /// Returns an error when the sequence number cannot be written into the checksum seed buffer.
+    /// Propagates errors from the checked big-endian write. Its four-byte buffer exactly
+    /// fits the sequence at offset zero; the CRC updates are infallible.
     pub(super) fn tag_checksum(&self, sequence: JournalSequence, data: &[u8]) -> Result<u32> {
         let mut sequence_bytes = [0_u8; 4];
         put_be_u32(&mut sequence_bytes, disk_offset(0), sequence.get())?;

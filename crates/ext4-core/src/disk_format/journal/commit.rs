@@ -7,9 +7,10 @@ use super::*;
 mod tests;
 
 impl JournalData {
-    /// Allocates both the write buffer and the successor cursor before any journal effects.
+    /// Prepares the clean successor and an independent superblock image for the lower write.
     /// # Errors
-    /// Returns a serialization or pre-effect allocation failure.
+    /// Propagates successor preparation errors and failure to copy the retained bytes into
+    /// the separately owned write buffer.
     pub(super) fn prepare_clean(
         &self,
         cursor: JournalCursor,
@@ -21,7 +22,8 @@ impl JournalData {
 
     /// Prepares the successor without allocating a separate superblock write image.
     /// # Errors
-    /// Returns a serialization or pre-effect allocation failure.
+    /// Propagates failure to encode the clean image or clone the journal location. The
+    /// encoded bytes become the successor's retained superblock.
     pub(super) fn prepare_clean_successor(
         &self,
         cursor: JournalCursor,
@@ -157,8 +159,9 @@ impl JournalData {
     /// Builds descriptor, escaped data blocks, and commit block for a transaction.
     /// # Errors
     ///
-    /// Returns an error when the transaction is too large, a payload block has the wrong size, data
-    /// escaping fails, or descriptor/commit serialization fails.
+    /// Rejects insufficient journal credits, mismatched payload widths, invalid targets and
+    /// duplicate destinations. Escaping and retaining payloads and serializing descriptors
+    /// and the commit block can also fail.
     pub(super) fn prepare_transaction(
         &self,
         block_size: BlockSize,

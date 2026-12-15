@@ -649,9 +649,10 @@ impl Journal<CleanJournal> {
         })
     }
 
-    /// Prepares one full JBD2 transaction from its complete block postimages.
+    /// Prepares a full JBD2 transaction, including the postimage overlay for publication.
     /// # Errors
-    /// Rejects a foreign block width or inconsistent journal state before any write.
+    /// Checks block width, clean journal state, target identity and log capacity. Serializing
+    /// the requests and allocating the publication and checkpoint images can fail before I/O.
     pub(crate) fn prepare_commit(
         &self,
         block_size: BlockSize,
@@ -665,9 +666,10 @@ impl Journal<CleanJournal> {
         )
     }
 
-    /// Prepares a full transaction consumed through checkpoint without an intervening epoch.
+    /// Prepares a transaction that goes straight to checkpoint without a published overlay.
     /// # Errors
-    /// Returns validation, serialization or allocation failures before any write.
+    /// Checks the journal, targets and log capacity as for `prepare_commit`. Request encoding
+    /// and checkpoint storage allocation can fail before I/O.
     pub(crate) fn prepare_checkpoint_commit(
         &self,
         block_size: BlockSize,

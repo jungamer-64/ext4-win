@@ -322,7 +322,8 @@ impl JournalRecoveryOperation {
     /// Starts bounded recovery from a fully validated loaded journal.
     /// # Errors
     ///
-    /// Returns an error when the block buffer or clean typestate cannot be allocated.
+    /// Requires a representable block width. A dirty journal also needs a scan buffer;
+    /// a clean journal starts in the completed phase without that allocation.
     pub(crate) fn new(
         journal: Journal<LoadedJournal>,
         recovery_state: RecoveryState,
@@ -342,7 +343,8 @@ impl JournalRecoveryOperation {
     /// superblock used for journal discovery.
     /// # Errors
     ///
-    /// Returns an error when the journal is already clean or recovery state cannot be allocated.
+    /// A clean journal cannot supply a replacement and yields `ChecksumMismatch`. Block
+    /// width conversion and allocation of the scan buffer can also fail.
     pub(crate) fn repairing_primary(
         journal: Journal<LoadedJournal>,
         access: crate::MountAccess,
@@ -358,8 +360,8 @@ impl JournalRecoveryOperation {
     /// Builds the common bounded recovery state with an explicit primary-repair contract.
     /// # Errors
     ///
-    /// Returns an error when recovery buffers or clean typestate cannot be allocated, or a repair
-    /// request has no dirty journal authority.
+    /// Rejects primary repair without a dirty journal. Checks the block width for both
+    /// paths, but allocates a scan buffer only when the journal needs inspection.
     fn new_with_primary_repair(
         journal: Journal<LoadedJournal>,
         policy: RecoveryPolicy,
@@ -890,7 +892,8 @@ impl JournalRecoveryOperation {
     /// Finishes pass one and reserves all address memory before any home write.
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] when bounded tag or revoke reservation fails.
+    /// Tag and revoke reservations can fail with [`Error::OutOfMemory`]. Deriving the
+    /// fast-commit area and initializing its replay authenticator can also fail.
     fn finish_scan(&mut self) -> Result<()> {
         self.tags
             .try_reserve_exact(self.summary.max_transaction_tags)

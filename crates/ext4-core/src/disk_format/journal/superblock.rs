@@ -68,17 +68,18 @@ impl JournalSuperblock {
     /// Parses and verifies a JBD2 superblock image.
     /// # Errors
     ///
-    /// Returns an error when the image is truncated, lacks a JBD2 superblock header, has an invalid
-    /// superblock checksum, or required fields are missing.
+    /// Rejects a truncated or unsupported header, missing fields or an invalid required
+    /// checksum. Keeping a copy of the borrowed image can fail allocation.
     #[cfg(test)]
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
         Self::parse_with_raw(bytes, memory::copied_slice)
     }
 
-    /// Parses and verifies a complete owned JBD2 superblock block without copying its bytes.
+    /// Validates an owned JBD2 superblock and retains its original buffer on success.
     /// # Errors
     ///
-    /// Returns the same structural and checksum errors as the borrowed parser.
+    /// Rejects the same malformed fields and checksum mismatches as `parse`, without a
+    /// separate allocation for the retained raw bytes.
     pub(super) fn parse_owned(raw: Vec<u8>) -> Result<Self> {
         let mut parsed = Self::parse_with_raw(&raw, |_| Ok(Vec::new()))?;
         parsed.raw = raw;
@@ -138,11 +139,11 @@ impl JournalSuperblock {
         Ok(superblock)
     }
 
-    /// Encodes a superblock image with updated sequence and start fields.
+    /// Copies the retained block and updates sequence, start and the version-two head field.
     /// # Errors
     ///
-    /// Returns an error when the retained raw superblock length does not match `block_size` or the
-    /// sequence/start/checksum fields cannot be rewritten.
+    /// Requires a representable width matching the retained image. Copying the block, writing
+    /// the selected fields or refreshing a required checksum can fail.
     fn encode_with_state(
         &self,
         block_size: BlockSize,
@@ -167,11 +168,12 @@ impl JournalSuperblock {
         Ok(block)
     }
 
-    /// Encodes a clean journal superblock with no pending transaction tail.
+    /// Marks the log clean with start zero and the previous sequence. Version two also
+    /// records the cursor head.
     /// # Errors
     ///
-    /// Returns an error when the clean sequence/start state cannot be encoded into a valid
-    /// superblock image.
+    /// Propagates retained-block size, allocation, field encoding and checksum errors from
+    /// `encode_with_state`.
     pub(super) fn encode_clean(
         &self,
         block_size: BlockSize,
@@ -180,11 +182,12 @@ impl JournalSuperblock {
         self.encode_with_state(block_size, cursor.sequence.previous(), 0, cursor.head)
     }
 
-    /// Encodes a dirty journal superblock pointing at a transaction descriptor.
+    /// Marks the log dirty with the transaction sequence and descriptor start, also using
+    /// the start as the version-two head.
     /// # Errors
     ///
-    /// Returns an error when the dirty sequence/start state cannot be encoded into a valid
-    /// superblock image.
+    /// Propagates retained-block size, allocation, field encoding and checksum errors from
+    /// `encode_with_state`.
     pub(super) fn encode_dirty(
         &self,
         block_size: BlockSize,
@@ -276,14 +279,19 @@ fn journal_superblock_checksum(block: &[u8]) -> Result<u32> {
 mod owned_image_tests {
     use super::*;
 
+    /// Checks that the owned parser keeps its input buffer and that rewriting the journal
+    /// header preserves the bytes beyond it.
+    ///
     /// # Errors
     /// Propagates fixture range, parse, allocation or encoding failures.
+    ///
     /// # Panics
-    /// Panics when retention or clean encoding changes the validated full block.
+    /// Fails if the parsers disagree, the buffer moves, the block tail changes or the new
+    /// sequence does not round-trip.
     #[test]
     #[expect(
         clippy::panic_in_result_fn,
-        reason = "assertion failures belong to the test harness"
+        reason = "assertions check buffer identity and re-encoding; parsing and allocation errors propagate"
     )]
     fn owned_journal_superblock_retains_the_full_validated_block() -> Result<()> {
         let v2 = include_bytes!(
