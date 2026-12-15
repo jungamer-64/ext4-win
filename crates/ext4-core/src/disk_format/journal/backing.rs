@@ -441,6 +441,19 @@ impl InternalJournalLayout {
         capacity_blocks: u32,
         filesystem_blocks: u64,
     ) -> Result<Self> {
+        // A single fully covering extent needs neither sorting nor overlap checks.
+        if let [extent] = extents
+            && extent.initialization() == ExtentInitialization::Initialized
+            && extent.logical_start().as_u32() == 0
+            && extent.len().as_u32() == capacity_blocks
+            && let Ok(run) =
+                JournalExtent::new(0, capacity_blocks, extent.physical_start(), capacity_blocks)
+            && run.physical_end <= filesystem_blocks
+        {
+            return Ok(Self {
+                extents: InternalJournalExtents::One(run),
+            });
+        }
         let mut mapped = Vec::new();
         mapped
             .try_reserve_exact(extents.len())
