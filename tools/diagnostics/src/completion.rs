@@ -44,9 +44,10 @@ enum Operation {
     Unknown,
 }
 
-/// Parses only function and basic-block structure, preserving every instruction for rejection.
+/// Groups retained IR lines by function and block. Instruction text borrows the trimmed
+/// source line; the parser, not the call-site probe, filters standalone comments.
 /// # Errors
-/// Returns malformed definitions or duplicate blocks.
+/// Rejects unsupported or unterminated definitions, duplicate block labels and line overflow.
 fn parse(text: &str) -> io::Result<Vec<Function<'_>>> {
     let mut functions = Vec::new();
     let mut current: Option<Function<'_>> = None;
@@ -117,13 +118,14 @@ const SET_CALLEE: &str = "@IoSetTopLevelIrp(";
 /// Exact callee prefix for submitting an IRP completion.
 const COMPLETE_CALLEE: &str = "@wdk_sys_IoCompleteRequest(";
 
-/// Finds direct calls by exact callee spelling, without treating comments as instructions.
+/// Probes a retained line for a `call` or `invoke` word and the callee prefix.
+/// This counts candidate sites before [`operation`] checks the supported instruction form.
 fn calls(text: &str, callee: &'static str) -> bool {
     text.split_whitespace()
         .any(|word| matches!(word, "call" | "invoke"))
         && text.contains(callee)
 }
-/// Extracts the first pointer operand from a direct call.
+/// Reads a `null` or `%` value from the first `ptr` argument after the callee prefix.
 fn operand(text: &str, callee: &'static str) -> Option<String> {
     let (_, arguments) = text.split_once(callee)?;
     let first = arguments.split([',', ')']).next()?;
@@ -186,7 +188,8 @@ fn operation(text: &str) -> Operation {
 
 /// Checks both possible initial contexts with finite instruction traversal and bypass analysis.
 /// # Errors
-/// Returns unprotected completion, unmodeled instructions, invalid control flow or budget errors.
+/// Propagates IR parsing errors and rejects a zero or exhausted budget, unsupported protocol
+/// steps or control flow, and missing or incompletely covered completion sites.
 pub(crate) fn check(text: &str, budget: usize) -> io::Result<Value> {
     if budget == 0 {
         return Err(invalid("block budget must be positive"));
@@ -390,7 +393,7 @@ mod tests {
         Ok(())
     }
 
-    /// Call-site enumeration and modeled instructions use the same exact callee spelling.
+    /// Both forms count as candidate sites; only the direct `call` models a completion.
     #[test]
     fn completion_probe_preserves_exact_call_and_invoke_recognition() {
         let call = "tail call void @wdk_sys_IoCompleteRequest(ptr noundef %irp, i8 0)";
