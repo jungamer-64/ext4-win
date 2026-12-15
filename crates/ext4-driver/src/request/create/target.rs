@@ -45,7 +45,8 @@ pub(crate) enum CreateQuotaAdmission {
 impl CreateQuotaAdmission {
     /// A resumed existing open has no fresh target and is always a namespace operation.
     /// # Errors
-    /// Returns busy unless the decoded target proves that recovery cannot charge quota.
+    /// During direct-volume-only admission, returns `DeviceBusy` for a missing target or
+    /// any non-volume target. Normal admission accepts both fresh and resumed requests.
     pub(super) fn check(self, target: Option<&CreateTarget>) -> DriverResult<()> {
         match (self, target) {
             (Self::Normal, _) | (Self::DirectVolumeOnly, Some(CreateTarget::Volume)) => Ok(()),
@@ -294,11 +295,12 @@ struct CreatePathName {
 }
 
 impl CreatePathName {
-    /// Decodes the captured create name into a rooted component sequence.
+    /// Decodes the captured name into a rooted or relative component sequence. An empty
+    /// name is relative with no components.
     /// # Errors
     ///
-    /// Returns an error when the name contains an empty path component or a component not
-    /// representable in the Windows namespace domain.
+    /// Propagates invalid component syntax, suffix length conversion and allocation
+    /// failures from `path_components`.
     fn decode(units: &[u16]) -> DriverResult<Self> {
         if units.is_empty() {
             return Ok(Self {

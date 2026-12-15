@@ -76,10 +76,13 @@ impl CreatePass for ext4_core::EpochReadPass<'_, '_, '_> {
     }
 }
 
-/// Executes a decoded create/open IRP.
+/// Resumes a pending existing open or decodes a fresh create request and selects its
+/// next resolution step.
 /// # Errors
 ///
-/// Returns an error when create stack decoding or ext4 open/create handling rejects the request.
+/// Both paths check quota admission. A resumed open can fail revalidation; a fresh
+/// request can fail decoding, read-only checks, target resolution, authorization or
+/// preparation of the selected open or creation.
 pub(crate) fn execute<'a, P: CreatePass>(
     request: PendingIrpLease<'a>,
     operations: &MountedVolumeAccess<'_>,
@@ -201,9 +204,11 @@ impl RequestedCreationMetadata {
         Ok(())
     }
 
-    /// Validates and applies metadata only after a target has been selected for creation.
+    /// Checks the allocation value, reserves space for ordinary files only and applies the
+    /// creation attributes to the selected node.
     /// # Errors
-    /// Returns invalid allocation or ext4 mutation failures.
+    /// Rejects an unrepresentable allocation. Selecting the file, reserving allocation
+    /// and staging the attributes can also fail.
     fn apply(
         self,
         node: NodeId,

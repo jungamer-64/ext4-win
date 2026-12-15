@@ -92,11 +92,13 @@ impl<'a> AuthorizedChildCreation<'a> {
         NamespaceOplockPlan::single(self.parent, NamespaceParentOplockEffect::Change)
     }
 
-    /// Creates a missing final path component.
+    /// Stages the missing child and its metadata and returns a pending publication. This
+    /// step retains the file-object identity; it does not commit or attach the handle.
     /// # Errors
     ///
-    /// Returns an error when the disposition requires an existing name, missing-child creation cannot
-    /// be staged or committed, or the new file object cannot be initialized.
+    /// Rejects an existing-only disposition, invalid EA or paging requirements and an
+    /// incompatible handle policy. Parent lookup, creation, notification and metadata
+    /// staging, stream projection and capturing the file object can also fail.
     pub(super) fn stage(
         self,
         create_ea: CreateEa,
