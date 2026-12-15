@@ -308,7 +308,9 @@ pub(crate) struct ExtentAllocationCursor {
 impl ExtentAllocationCursor {
     /// Retains the validated inode root before any external-node I/O.
     /// # Errors
-    /// Returns malformed-root or allocation errors.
+    /// Rejects an invalid root header, depth, entry order or leaf range. This cursor copies
+    /// the fixed inode root and starts with an empty external path; it allocates no path
+    /// storage here.
     pub(crate) fn new(
         root: &InodeExtentRoot,
         block_size: BlockSize,
@@ -861,7 +863,8 @@ pub(crate) struct ExtentMappingCursor {
 impl ExtentMappingCursor {
     /// Validates and retains the inode root, without loading external extent nodes.
     /// # Errors
-    /// Returns invalid-root or allocation failures.
+    /// Rejects a malformed root and propagates allocation failures when decoding its entries
+    /// or inserting the decoded node into the path.
     pub(crate) fn new(
         root: &InodeExtentRoot,
         block_size: BlockSize,
@@ -900,7 +903,8 @@ impl ExtentMappingCursor {
 
     /// Maps one block through the same allocation traversal used for bounded runs.
     /// # Errors
-    /// Returns suspended I/O, checksum, malformed routing, or allocation failures.
+    /// Propagates the traversal and storage errors of `map_run`. A hole or uninitialized
+    /// block is a successful mapping, not an error.
     pub(crate) fn map(
         &mut self,
         logical: LogicalBlock,
@@ -916,7 +920,8 @@ impl ExtentMappingCursor {
     }
     /// Reads only the missing descendants of the selected coordinate.
     /// # Errors
-    /// Returns suspended I/O, checksum, malformed routing, or allocation failures.
+    /// Rejects invalid routing, cyclic paths and inconsistent run bounds. Loading a missing
+    /// descendant can require allocation, suspend on a read or fail checksum verification.
     pub(crate) fn map_run(
         &mut self,
         logical: LogicalBlock,

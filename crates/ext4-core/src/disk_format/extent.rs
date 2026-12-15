@@ -347,7 +347,8 @@ impl Extent {
 
     /// Selects a nonempty logical subrange, keeping its physical displacement and state.
     /// # Errors
-    /// Rejects a reversed or uncovered range before the physical address can be used for release.
+    /// Rejects empty, reversed or uncovered ranges, unrepresentable lengths and overflow when
+    /// translating the first logical block to its physical address.
     pub(crate) fn subrange(self, first: u64, end: u64) -> Result<Self> {
         if first >= end || end > self.end_logical() {
             return Err(Error::InvalidExtentTree);
@@ -402,8 +403,8 @@ impl ExtentTree {
     /// Loads an extent tree, following external index blocks up to the ext4 depth limit.
     ///
     /// # Errors
-    /// Returns an error when the tree is malformed, too deep, has a bad
-    /// metadata checksum, or an index block cannot be read.
+    /// Propagates node reads, depth and routing checks and checksum verification failures.
+    /// Collecting metadata addresses and leaf runs, then normalizing them, can also fail.
     pub fn load_inode_tree(
         root: &InodeExtentRoot,
         block_size: BlockSize,
@@ -444,10 +445,12 @@ pub struct MutableExtentTree {
 }
 
 impl MutableExtentTree {
-    /// Creates a mutable tree from normalized extents.
+    /// Sorts and normalizes the supplied extents to build a mutable tree.
     ///
     /// # Errors
-    /// Returns an error when the extents overlap or cannot be merged safely.
+    /// Rejects overlap or a run beyond the logical address domain. Sorting, checking
+    /// adjacency and allocating the normalized list can fail; runs too long to combine
+    /// remain separate.
     pub fn from_extents(mut extents: Vec<Extent>) -> Result<Self> {
         normalize_extents(&mut extents)?;
         Ok(Self {
@@ -494,7 +497,8 @@ impl MutableExtentTree {
     /// Replaces the leaf extents and restores normalized order.
     ///
     /// # Errors
-    /// Returns an error when the replacement extents overlap.
+    /// Normalization rejects overlap and out-of-domain runs and can fail arithmetic or
+    /// allocation. The existing leaves are replaced only after normalization succeeds.
     pub(crate) fn replace_extents(&mut self, mut extents: Vec<Extent>) -> Result<()> {
         normalize_extents(&mut extents)?;
         self.extents = extents;
@@ -512,7 +516,8 @@ impl MutableExtentTree {
     /// Inserts one initialized logical block mapping, extending adjacent extents when possible.
     ///
     /// # Errors
-    /// Returns an error when the insertion overlaps an existing mapping.
+    /// Rejects overlapping or out-of-range mappings. When an in-place tail extension is not
+    /// possible, growing and normalizing the run list can fail.
     pub fn insert_or_extend_initialized(
         &mut self,
         logical_block: LogicalBlock,
@@ -540,7 +545,8 @@ impl MutableExtentTree {
 
     /// Reserves one zero-readable block without claiming initialized disk contents.
     /// # Errors
-    /// Returns allocation or extent overlap failures.
+    /// Propagates overlap, range, arithmetic and allocation errors while inserting or
+    /// normalizing the unwritten block.
     pub(crate) fn insert_uninitialized(
         &mut self,
         logical: LogicalBlock,
@@ -785,8 +791,8 @@ impl MutableExtentTree {
     /// Serializes this tree into an inode root plus external extent metadata blocks.
     ///
     /// # Errors
-    /// Returns an error when the reserved metadata block count does not match
-    /// the required tree shape or the tree exceeds the supported ext4 depth.
+    /// Requires the exact metadata block count for the tree shape. Depth and layout checks,
+    /// node encoding, checksums and retaining external images can also fail.
     pub fn serialize(
         &self,
         block_size: BlockSize,
@@ -1072,8 +1078,8 @@ fn load_external_extent_nodes(
 /// Pushes a validated index node's children in reverse so stack traversal preserves disk order.
 /// # Errors
 ///
-/// Returns an error when an index entry is truncated, its child pointer is zero, or its parent
-/// depth cannot select a child.
+/// Rejects invalid depth, missing or zero child pointers and invalid child intervals.
+/// Growing the pending-node stack can fail.
 fn push_index_children(
     raw: &[u8],
     depth: u16,
@@ -1123,9 +1129,9 @@ pub(super) fn index_child(raw: &[u8], index: usize) -> Result<BlockAddress> {
 /// lie in the routed interval, and a non-root node begins exactly at its index key.
 /// # Errors
 ///
-/// Returns an error when the header magic is wrong, the depth is unsupported or differs from the
-/// parent, the capacity or entry count is outside the node, an index node is empty, entries are
-/// unordered or leave the routed interval, or a leaf entry is invalid.
+/// Rejects invalid header, depth, capacity or count fields, an empty index, unordered or
+/// out-of-route entries, and malformed extents. The first error from the leaf visitor
+/// stops parsing.
 fn parse_node(
     raw: &[u8],
     expected_depth: Option<u16>,
@@ -1294,8 +1300,9 @@ fn map_extents(extents: &[Extent], logical_block: LogicalBlock) -> BlockMapping 
 /// Restores logical order, merges adjacent compatible extents, and rejects overlaps.
 /// # Errors
 ///
-/// Returns an error when extents overlap, adjacency calculations overflow, or a merged length cannot
-/// be represented as an ext4 extent length.
+/// Rejects overlapping or out-of-domain runs. Sorting, adjacency arithmetic and allocating
+/// the replacement list can fail. A combined length above the format limit leaves two
+/// valid runs separate.
 fn normalize_extents(extents: &mut Vec<Extent>) -> Result<()> {
     memory::heap_sort_by(extents, |left, right| {
         left.logical_start().cmp(&right.logical_start())
@@ -1338,7 +1345,8 @@ fn already_normalized(extents: &[Extent]) -> bool {
 
 /// Checks overlap and computes a merge only for adjacent runs with the same initialization state.
 /// # Errors
-/// Returns an error for overlap, physical offset overflow or a length calculation failure.
+/// Rejects overlap or arithmetic overflow. If the combined length exceeds the limit for
+/// its initialization state, returns `None` rather than rejecting the two runs.
 fn merge_adjacent_extents(last: Extent, extent: Extent) -> Result<Option<Extent>> {
     let last_end = last.end_logical();
     if extent.logical_start().as_u64() < last_end {
