@@ -518,7 +518,8 @@ fn available<R: CommittedReadPass>(
     Ok(true)
 }
 
-/// Assigns exactly the requested alias to the opened live link.
+/// Sets the requested alias, or removes it for `None`, after checking the opened link
+/// still identifies this node and the parent is not encrypted.
 /// # Errors
 /// Rejects stale links, encrypted parents, collisions and insufficient xattr capacity.
 pub(crate) fn assign(
@@ -557,9 +558,11 @@ pub(crate) fn assign(
     )
 }
 
-/// Selects a collision-free alias before staging the namespace mutation.
+/// Tries the preferred alias before generated candidates. Returns `None` for an
+/// encrypted parent, an unrepresentable Windows name or no available candidate.
 /// # Errors
-/// Returns committed namespace, stored-alias, encoding or allocation failures.
+/// Propagates namespace reads, alias metadata errors and failures allocating or
+/// encoding candidates. A collision advances the search rather than failing it.
 pub(crate) fn prepare(
     read: &mut impl CommittedReadPass,
     parent: DirectoryNodeId,
@@ -620,9 +623,11 @@ fn prepared_sibling_alias(
     alias_in_value(value.as_ref(), parent, generation, name)
 }
 
-/// Publishes the projection in the same journal mutation as its namespace link.
+/// Stages the alias in the link's namespace mutation. An absent candidate is a no-op.
 /// # Errors
-/// Returns malformed existing records or a staged storage failure; layout exhaustion admits no alias.
+/// Malformed existing records, allocation and xattr staging can fail. If the link set
+/// or xattr layout has no room, an optional alias is skipped and a required alias
+/// returns `NoSpace`.
 pub(crate) fn store(
     mutation: &mut DriverMutationPass<'_, '_, '_>,
     parent: DirectoryNodeId,

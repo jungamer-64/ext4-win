@@ -689,7 +689,8 @@ impl WindowsCaseSensitiveDirectory {
 
     /// Removes the marker from a staged directory.
     /// # Errors
-    /// Returns ext4 mutation failures before commit.
+    /// The marker name may fail to allocate. Propagates xattr removal and inode update
+    /// errors even when the marker was not present.
     pub(crate) fn remove(
         mutation: &mut DriverMutationPass<'_, '_, '_>,
         node: TransactionNode,
@@ -726,7 +727,8 @@ fn decode_private_word(value: Option<&XattrValue>) -> DriverResult<u32> {
 
 /// Avoids issuing a remove for an absent marker and preserves the original change time on no-op.
 /// # Errors
-/// Fails if the current record is malformed or the xattr edit cannot be staged.
+/// Propagates failures reading or decoding the staged word. On a change, selecting
+/// the node, encoding a nonzero value or staging the xattr edit can also fail.
 fn set_private_word(
     mutation: &mut DriverMutationPass<'_, '_, '_>,
     node: NodeId,
