@@ -653,6 +653,9 @@ pub(crate) fn store(
     {
         return prepared.storage.exhausted();
     }
+    // Reserve only the final record's bytes. If the hint fails, the original
+    // fieldwise appends still decide whether serialization succeeds.
+    bytes.try_reserve_exact(record_length).unwrap_or_default();
     bytes.try_extend_from_copy_slice(&NodeId::Directory(parent).inode().as_u32().to_le_bytes())?;
     bytes.try_extend_from_copy_slice(&prepared.generation.to_le_bytes())?;
     bytes.try_extend_from_copy_slice(
