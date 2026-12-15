@@ -167,6 +167,100 @@ fn bounded_identity_codec() -> Result<(), Error> {
     assert_eq!(MappingState::decode(&state.encode()?)?, state);
     Ok(())
 }
+
+/// The reply's status header and table suffix retain independent wire contracts.
+#[test]
+fn mapping_replies_match_the_standalone_record_and_status() -> Result<(), Error> {
+    for (bindings, outcome, tag, status, saved_generation) in [
+        (
+            IdentityMap::empty(),
+            PublicationOutcome::NotSaved,
+            0_u32,
+            -5_i32,
+            7_u64,
+        ),
+        (
+            IdentityMap::new(alloc_users()?, vec![])?,
+            PublicationOutcome::SavedNotApplied,
+            1,
+            -7,
+            8,
+        ),
+        (
+            IdentityMap::new(vec![], alloc_groups()?)?,
+            PublicationOutcome::Applied,
+            2,
+            0,
+            7,
+        ),
+        (map()?, PublicationOutcome::Unknown, 3, -11, 8),
+        (map()?, PublicationOutcome::Conflict, 4, -17, 8),
+    ] {
+        let active = MappingSnapshot {
+            uuid: FilesystemUuid::from_bytes([3; 16]),
+            generation: 7,
+            map: bindings,
+        };
+        let record = active.encode()?;
+        let expected = [
+            b"E4IS\x01\0\0\0".as_slice(),
+            &tag.to_le_bytes(),
+            &status.to_le_bytes(),
+            &saved_generation.to_le_bytes(),
+            &active.generation.to_le_bytes(),
+            &record,
+        ]
+        .concat();
+        let reply = MappingReply::prepare(&active)?;
+        assert_eq!(reply.required_length(), expected.len());
+        let bytes = reply.complete(outcome, status, saved_generation);
+        assert_eq!(bytes, expected);
+        assert_eq!(bytes.get(CONTROL_REPLY_BYTES..), Some(record.as_slice()));
+        let state = MappingState {
+            outcome,
+            status,
+            saved_generation,
+            active,
+        };
+        assert_eq!(MappingState::decode(&bytes)?, state);
+        assert_eq!(state.encode()?, bytes);
+    }
+    Ok(())
+}
+
+/// The full record budget excludes the control status header.
+#[test]
+fn mapping_reply_keeps_the_full_record_budget() -> Result<(), Error> {
+    // The 40-byte record header and 2,729 24-byte user bindings fill 65,536 bytes.
+    let users = (1..=2729_u32)
+        .map(|id| {
+            Ok(UserMapping {
+                uid: Ext4Uid::from_u32(id),
+                sid: Sid::unix(1, id)?,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let active = MappingSnapshot {
+        uuid: FilesystemUuid::from_bytes([3; 16]),
+        generation: 7,
+        map: IdentityMap::new(users, vec![])?,
+    };
+    let record = active.encode()?;
+    assert_eq!(record.len(), MAX_MAPPING_BYTES);
+    let reply = MappingReply::prepare(&active)?;
+    assert_eq!(
+        reply.required_length(),
+        MAX_MAPPING_BYTES + CONTROL_REPLY_BYTES
+    );
+    assert_eq!(
+        reply
+            .complete(PublicationOutcome::Applied, 0, active.generation)
+            .get(CONTROL_REPLY_BYTES..),
+        Some(record.as_slice())
+    );
+    Ok(())
+}
+
 /// Creation uses effective UID and primary GID; setgid changes only inherited GID and directory bit.
 #[test]
 fn creation_metadata() -> Result<(), Error> {

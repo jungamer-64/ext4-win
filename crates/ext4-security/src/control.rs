@@ -1,5 +1,5 @@
 //! Bounded control replies distinguish persistence from live publication and acknowledgement.
-use crate::{Error, MappingSnapshot, append_reserved, reserve};
+use crate::{Error, MappingSnapshot, append_reserved};
 use alloc::vec::Vec;
 
 /// Fixed versioned status header preceding the complete active table.
@@ -75,18 +75,11 @@ impl MappingReply {
     /// # Errors
     /// Returns allocation or record-size failure.
     pub fn prepare(active: &MappingSnapshot) -> Result<Self, Error> {
-        let record = active.encode()?;
-        let mut bytes = Vec::new();
-        reserve(
-            &mut bytes,
-            CONTROL_REPLY_BYTES
-                .checked_add(record.len())
-                .ok_or(Error::RecordTooLarge)?,
-        )?;
+        let mut bytes = active.reserve_encoding(CONTROL_REPLY_BYTES)?;
         append_reserved(&mut bytes, b"E4IS\x01\0\0\0")?;
         append_reserved(&mut bytes, &[0; 16])?;
         append_reserved(&mut bytes, &active.generation.to_le_bytes())?;
-        append_reserved(&mut bytes, &record)?;
+        active.append_encoding(&mut bytes)?;
         Ok(Self { bytes })
     }
     /// Exact native output admission charge for this prepared table.

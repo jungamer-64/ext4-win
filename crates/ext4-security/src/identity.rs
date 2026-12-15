@@ -389,18 +389,35 @@ impl MappingSnapshot {
     /// # Errors
     /// Returns size, arithmetic or allocation failures before any external effect.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut bytes = self.reserve_encoding(0)?;
+        self.append_encoding(&mut bytes)?;
+        Ok(bytes)
+    }
+    /// Reserves the complete record and any caller-owned prefix in a single buffer.
+    /// # Errors
+    /// Returns size, arithmetic or allocation failures. The record limit excludes the prefix.
+    pub(super) fn reserve_encoding(&self, prefix_length: usize) -> Result<Vec<u8>, Error> {
         let length = self.map.encoded_length()?;
         if length > MAX_MAPPING_BYTES {
             return Err(Error::RecordTooLarge);
         }
+        let capacity = prefix_length
+            .checked_add(length)
+            .ok_or(Error::RecordTooLarge)?;
         let mut bytes = Vec::new();
-        reserve(&mut bytes, length)?;
-        append_reserved(&mut bytes, b"E4IM\x01\0\0\0")?;
-        append_reserved(&mut bytes, &self.generation.to_le_bytes())?;
-        append_reserved(&mut bytes, &self.uuid.bytes())?;
+        reserve(&mut bytes, capacity)?;
+        Ok(bytes)
+    }
+    /// Appends the record to storage reserved for this snapshot by `Self::reserve_encoding`.
+    /// # Errors
+    /// Returns record-too-large if a count or field cannot fit.
+    pub(super) fn append_encoding(&self, bytes: &mut Vec<u8>) -> Result<(), Error> {
+        append_reserved(bytes, b"E4IM\x01\0\0\0")?;
+        append_reserved(bytes, &self.generation.to_le_bytes())?;
+        append_reserved(bytes, &self.uuid.bytes())?;
         for count in [self.map.users.len(), self.map.groups.len()] {
             append_reserved(
-                &mut bytes,
+                bytes,
                 &u32::try_from(count)
                     .map_err(|_| Error::RecordTooLarge)?
                     .to_le_bytes(),
@@ -413,11 +430,11 @@ impl MappingSnapshot {
             .map(|e| (e.uid.as_u32(), e.sid))
             .chain(self.map.groups.iter().map(|e| (e.gid.as_u32(), e.sid)))
         {
-            append_reserved(&mut bytes, &id.to_le_bytes())?;
-            append_reserved(&mut bytes, &u32::from(sid.length).to_le_bytes())?;
-            append_reserved(&mut bytes, sid.bytes())?;
+            append_reserved(bytes, &id.to_le_bytes())?;
+            append_reserved(bytes, &u32::from(sid.length).to_le_bytes())?;
+            append_reserved(bytes, sid.bytes())?;
         }
-        Ok(bytes)
+        Ok(())
     }
     /// Validates one complete persistent/control record before establishing table authority.
     /// # Errors
