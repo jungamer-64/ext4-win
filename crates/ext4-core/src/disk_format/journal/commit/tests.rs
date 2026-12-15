@@ -17,14 +17,17 @@ use super::super::tests::{TEST_UUID, test_external_journal, test_superblock};
 #[test]
 fn descriptor_capacity_drives_multi_descriptor_credits() {
     let outcome = (|| -> Result<()> {
+        let first_home = 0x1_0000_0000_u64;
         let journal = test_external_journal::<LoadedJournal>(
             0,
             JBD2_FEATURE_INCOMPAT_CSUM_V3 | JBD2_FEATURE_INCOMPAT_64BIT,
             1_024,
-            11,
+            u32::MAX - 1,
             0,
-            3,
-            1_000_000,
+            1023,
+            first_home
+                .checked_add(1_000_000)
+                .ok_or(Error::ArithmeticOverflow)?,
         )?;
         let capacity = journal.data.descriptor_tag_capacity()?;
         let payloads = capacity.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
@@ -43,38 +46,60 @@ fn descriptor_capacity_drives_multi_descriptor_credits() {
             .try_reserve_exact(payloads)
             .map_err(|_| Error::OutOfMemory)?;
         for index in 0..payloads {
+            let mut bytes = vec![u8::try_from(index).map_err(|_| Error::ArithmeticOverflow)?; 1024];
+            if index == 0 || index == capacity {
+                put_be_u32(&mut bytes, disk_offset(0), JBD2_MAGIC)?;
+            }
             metadata
                 .push_within_capacity(JournalBlock::new(
                     BlockAddress::new(
-                        100_u64
+                        first_home
                             .checked_add(
                                 u64::try_from(index).map_err(|_| Error::ArithmeticOverflow)?,
                             )
                             .ok_or(Error::ArithmeticOverflow)?,
                     ),
-                    vec![u8::try_from(index).map_err(|_| Error::ArithmeticOverflow)?; 1024],
+                    bytes,
                 ))
                 .map_err(|_metadata| Error::OutOfMemory)?;
         }
         let prepared = journal
             .data
             .prepare_transaction(journal.data.geometry.block_size, &metadata)?;
-        let mut descriptors = 0_usize;
-        let mut payloads = metadata.iter();
-        for block in &prepared.log_blocks {
-            if let Ok(header) = super::Jbd2Header::parse(block)
-                && header.block_type() == super::JBD2_DESCRIPTOR_BLOCK
-            {
-                descriptors = descriptors
-                    .checked_add(1)
-                    .ok_or(Error::ArithmeticOverflow)?;
-            } else {
-                let original = payloads.next().ok_or(Error::InvalidWriteRange)?;
-                assert_eq!(block.as_slice(), original.bytes());
-            }
+        assert_eq!((prepared.descriptor, prepared.commit), (1023, 67));
+        assert_eq!(prepared.next_cursor.head, 68);
+        assert_eq!(prepared.next_cursor.sequence, JournalSequence::new(0));
+        let (first, second) = prepared
+            .log_blocks
+            .split_at_checked(capacity.checked_add(1).ok_or(Error::ArithmeticOverflow)?)
+            .ok_or(Error::JournalCorrupt)?;
+        let mut original = metadata.iter();
+        for (group, count) in [(first, capacity), (second, 1)] {
+            let (descriptor, payloads) = group.split_first().ok_or(Error::JournalCorrupt)?;
+            let header = Jbd2Header::parse(descriptor)?;
+            assert_eq!(header.block_type(), JBD2_DESCRIPTOR_BLOCK);
+            assert_eq!(header.sequence(), prepared.sequence.get());
+            let mut payloads = payloads.iter();
+            let tags = journal.data.for_each_descriptor_tag(descriptor, |tag| {
+                let home = original.next().ok_or(Error::InvalidWriteRange)?;
+                let payload = payloads.next().ok_or(Error::InvalidWriteRange)?;
+                assert_eq!(tag.block, home.block());
+                let escaped = starts_with_jbd2_magic(home.bytes());
+                assert_eq!(tag.flags & JBD2_TAG_FLAG_ESCAPE != 0, escaped);
+                if escaped {
+                    assert_eq!(be_u32(payload, disk_offset(0))?, 0);
+                    assert_eq!(payload.get(4..), home.bytes().get(4..));
+                } else {
+                    assert_eq!(payload.as_slice(), home.bytes());
+                }
+                journal
+                    .data
+                    .verify_tag_checksum(prepared.sequence, &tag, payload)
+            })?;
+            assert_eq!(tags, count);
+            assert_eq!(payloads.next(), None);
         }
-        assert_eq!(payloads.next(), None);
-        assert_eq!(descriptors, 2);
+        assert_eq!(original.next(), None);
         assert_eq!(
             super::Jbd2Header::parse(&prepared.commit_block)?.block_type(),
             super::JBD2_COMMIT_BLOCK

@@ -184,18 +184,6 @@ impl JournalData {
                 return Err(Error::JournalCorrupt);
             }
         }
-        let mut data_blocks = Vec::new();
-        data_blocks
-            .try_reserve_exact(journal_blocks.len())
-            .map_err(|_| Error::OutOfMemory)?;
-        for metadata in journal_blocks {
-            let mut data = memory::copied_slice(metadata.bytes())?;
-            if starts_with_jbd2_magic(&data) {
-                put_be_u32(&mut data, disk_offset(0), 0)?;
-            }
-            data_blocks.try_push(data)?;
-        }
-
         let sequence = self.cursor.sequence;
         let descriptor = self.cursor.head;
         let log_capacity = credits
@@ -209,33 +197,42 @@ impl JournalData {
         let mut first = 0_usize;
         while first < journal_blocks.len() {
             let end = self.descriptor_group_end(first, journal_blocks.len(), block_size)?;
-            log_blocks.try_push(
-                self.encode_descriptor_block(
-                    sequence,
-                    journal_blocks
-                        .get(first..end)
-                        .ok_or(Error::InvalidWriteRange)?,
-                    data_blocks
-                        .get(first..end)
-                        .ok_or(Error::InvalidWriteRange)?,
-                    block_size,
-                )?,
-            )?;
-            // The descriptor has checksummed this group. Move its escaped payloads
-            // into the log rather than allocating another copy of each block.
-            for data in data_blocks
-                .get_mut(first..end)
+            // Keep one descriptor slot before each group's payloads in the final log array.
+            log_blocks.try_push(Vec::new())?;
+            for metadata in journal_blocks
+                .get(first..end)
                 .ok_or(Error::InvalidWriteRange)?
             {
-                log_blocks.try_push(core::mem::take(data))?;
+                let mut data = memory::copied_slice(metadata.bytes())?;
+                if starts_with_jbd2_magic(&data) {
+                    put_be_u32(&mut data, disk_offset(0), 0)?;
+                }
+                log_blocks.try_push(data)?;
             }
             first = end;
         }
-        if log_blocks.len()
-            != credits
-                .descriptors
-                .checked_add(credits.payloads)
-                .ok_or(Error::ArithmeticOverflow)?
+
+        // Finish escaping all data before encoding descriptors. Each slot is filled using the
+        // same contiguous payloads that will follow it on disk and their matching home blocks.
+        let mut remaining = log_blocks.as_mut_slice();
+        let mut first = 0_usize;
+        while first < journal_blocks.len() {
+            let end = self.descriptor_group_end(first, journal_blocks.len(), block_size)?;
+            let homes = journal_blocks
+                .get(first..end)
+                .ok_or(Error::InvalidWriteRange)?;
+            let (slot, after_slot) = remaining
+                .split_first_mut()
+                .ok_or(Error::InvalidWriteRange)?;
+            let (escaped, tail) = after_slot
+                .split_at_mut_checked(homes.len())
+                .ok_or(Error::InvalidWriteRange)?;
+            *slot = self.encode_descriptor_block(sequence, homes, escaped, block_size)?;
+            remaining = tail;
+            first = end;
+        }
+        if !remaining.is_empty()
+            || log_blocks.len() != log_capacity
             || credits.total
                 != u32::try_from(
                     log_blocks
