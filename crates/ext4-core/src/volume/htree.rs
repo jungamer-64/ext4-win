@@ -50,6 +50,88 @@ pub(super) struct HtreePath<Location = ()> {
     descend_major: u32,
 }
 
+/// A collision start kept within the read walk that captured it.
+#[derive(Debug)]
+pub(super) struct HtreeReadRewind(
+    /// The route representation selected when the run begins.
+    ReadRewindRoute,
+);
+
+/// Retains only the parts of the starting route that a later advance might discard.
+#[derive(Debug)]
+enum ReadRewindRoute {
+    /// Coordinates in the still-resident leaf-only root.
+    Root(ResidentRootRewind),
+    /// Independently owned tables when a descent can replace resident levels.
+    Full(HtreePath),
+}
+
+/// A root-level selection and the identity of the root that owns it.
+struct ResidentRootRewind {
+    /// Identity of the live root level, compared only while the walk owns that allocation.
+    resident_root: usize,
+    /// Original child selected in the root.
+    selected: usize,
+    /// Original descent hash, before later route advances reset it.
+    descend_major: u32,
+}
+
+impl core::fmt::Debug for ResidentRootRewind {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ResidentRootRewind")
+            .field("selected", &self.selected)
+            .field("descend_major", &self.descend_major)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HtreePath<()> {
+    /// Captures a route for a collision page in the current bound reader.
+    ///
+    /// Only that same walk may restore a root bookmark. Its one-level path never loads
+    /// interior tables, and route advances preserve the resident root allocation.
+    /// # Errors
+    /// Propagates allocation failure when copying a route that needs independent tables.
+    pub(super) fn capture_read_rewind(&self) -> Result<HtreeReadRewind> {
+        if let (0, [root]) = (self.depth, self.levels.as_slice())
+            && root.logical.as_u64() == 0
+            && root.index.entry(root.selected).is_some()
+        {
+            return Ok(HtreeReadRewind(ReadRewindRoute::Root(ResidentRootRewind {
+                resident_root: core::ptr::from_ref(root).addr(),
+                selected: root.selected,
+                descend_major: self.descend_major,
+            })));
+        }
+        Ok(HtreeReadRewind(ReadRewindRoute::Full(self.try_clone()?)))
+    }
+
+    /// Restores the original collision route without changing directory-read admission.
+    /// # Errors
+    /// Rejects a root bookmark that does not belong to the current live root or selected entry.
+    /// A full-route restore can fail to allocate its resident tables.
+    pub(super) fn restore_read_rewind(&mut self, rewind: &HtreeReadRewind) -> Result<()> {
+        match &rewind.0 {
+            ReadRewindRoute::Root(saved) => {
+                let (0, [root]) = (self.depth, self.levels.as_mut_slice()) else {
+                    return Err(Error::InvalidDirectoryEntry);
+                };
+                if root.logical.as_u64() != 0
+                    || core::ptr::from_ref(root).addr() != saved.resident_root
+                    || root.index.entry(saved.selected).is_none()
+                {
+                    return Err(Error::InvalidDirectoryEntry);
+                }
+                root.selected = saved.selected;
+                self.descend_major = saved.descend_major;
+            }
+            ReadRewindRoute::Full(saved) => *self = saved.try_clone()?,
+        }
+        Ok(())
+    }
+}
+
 impl<Location: Copy> HtreePath<Location> {
     /// Begins a root-to-leaf route by selecting the initial root child.
     /// # Errors
@@ -265,6 +347,77 @@ impl<Location: Copy> HtreePath<Location> {
 mod tests {
     use super::*;
     use crate::disk_format::dir::DirectoryChecksum;
+
+    #[test]
+    fn shallow_rewind_requires_its_resident_root_and_restores_a_nonzero_selection() -> Result<()> {
+        let root = DxIndex::root(
+            1024,
+            DirectoryChecksum::None,
+            alloc::vec![
+                DxEntry::new(0, 7)?,
+                DxEntry::new(2, 8)?,
+                DxEntry::new(3, 9)?
+            ],
+        )?;
+        let mut path = HtreePath::new(root, 0, 2, ())?;
+        let rewind = path.capture_read_rewind()?;
+        assert!(matches!(&rewind.0, ReadRewindRoute::Root(_)));
+        let mut identical_other = path.try_clone()?;
+        assert_eq!(
+            identical_other.restore_read_rewind(&rewind),
+            Err(Error::InvalidDirectoryEntry)
+        );
+
+        let resident = path.levels.as_ptr();
+        assert_eq!(path.leaf()?, LogicalBlock::try_from(8_u64)?);
+        assert!(path.advance_route()?);
+        assert_eq!(path.leaf()?, LogicalBlock::try_from(9_u64)?);
+        assert_eq!(path.descend_major, 0);
+        path.restore_read_rewind(&rewind)?;
+        assert_eq!(path, identical_other);
+        assert_eq!(path.levels.as_ptr(), resident);
+        Ok(())
+    }
+
+    #[test]
+    fn deep_rewind_retains_the_replaced_interior_table() -> Result<()> {
+        let root = DxIndex::root(
+            1024,
+            DirectoryChecksum::None,
+            alloc::vec![DxEntry::new(0, 7)?, DxEntry::new(4, 8)?],
+        )?;
+        let mut path = HtreePath::new(root, 1, 2, ())?;
+        path.append_index(
+            LogicalBlock::try_from(7_u64)?,
+            DxIndex::root(
+                1024,
+                DirectoryChecksum::None,
+                alloc::vec![DxEntry::new(0, 19)?],
+            )?,
+            (),
+        )?;
+        let expected = path.try_clone()?;
+        let rewind = path.capture_read_rewind()?;
+        assert!(matches!(&rewind.0, ReadRewindRoute::Full(_)));
+
+        assert!(path.advance_route()?);
+        let next = LogicalBlock::try_from(8_u64)?;
+        assert_eq!(path.pending_index()?, Some(next));
+        path.append_index(
+            next,
+            DxIndex::root(
+                1024,
+                DirectoryChecksum::None,
+                alloc::vec![DxEntry::new(0, 20)?],
+            )?,
+            (),
+        )?;
+        assert_eq!(path.leaf()?, LogicalBlock::try_from(20_u64)?);
+        path.restore_read_rewind(&rewind)?;
+        assert_eq!(path, expected);
+        assert_eq!(path.leaf()?, LogicalBlock::try_from(19_u64)?);
+        Ok(())
+    }
 
     #[test]
     fn advance_resumes_at_the_next_selected_subtree_and_rejects_back_edges() -> Result<()> {

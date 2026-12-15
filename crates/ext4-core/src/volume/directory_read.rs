@@ -1,6 +1,6 @@
 //! Bounded directory walks with owned continuation across lower-I/O completions.
 
-use super::htree::HtreePath;
+use super::htree::{HtreePath, HtreeReadRewind};
 use super::read::raw_directory_name_is_visible;
 use super::scope::*;
 use crate::disk::storage::{StorageTarget, StorageTranscript};
@@ -97,8 +97,8 @@ struct LinearWalk {
 /// Cross-leaf collision selection with a fixed candidate budget.
 #[derive(Debug)]
 struct Collision {
-    /// Route at the first leaf in the run, retained for another bounded selection pass.
-    start: HtreePath,
+    /// Route at the first leaf, retained with the same bound walk for later selection passes.
+    start: HtreeReadRewind,
     /// Primary hash shared by this run.
     major: u32,
     /// Smallest remaining candidates, descending so pop yields the next entry.
@@ -651,7 +651,7 @@ impl HashWalk {
                     && leaf.last().is_none_or(|entry| entry.hash.major >= major)
                 {
                     self.phase = HashPhase::Collect(Collision {
-                        start: self.path.try_clone()?,
+                        start: self.path.capture_read_rewind()?,
                         major,
                         candidates: Vec::new(),
                         overflow: false,
@@ -705,7 +705,7 @@ impl HashWalk {
                     return Err(Error::InvalidDirectoryEntry);
                 };
                 if collision.overflow {
-                    self.path = collision.start.try_clone()?;
+                    self.path.restore_read_rewind(&collision.start)?;
                     self.leaf = None;
                     collision.overflow = false;
                     self.phase = HashPhase::Collect(collision);
@@ -992,18 +992,19 @@ mod tests {
     fn collision_selection_preserves_minor_hash_and_name_across_pages() -> Result<()> {
         let mut after = None;
         let mut actual = Vec::new();
+        let path = HtreePath::new(
+            DxIndex::root(
+                1024,
+                DirectoryChecksum::None,
+                alloc::vec![DxEntry::new(0, 1)?],
+            )?,
+            0,
+            2,
+            (),
+        )?;
         for _page in 0..3 {
             let mut collision = Collision {
-                start: HtreePath::new(
-                    DxIndex::root(
-                        1024,
-                        DirectoryChecksum::None,
-                        alloc::vec![DxEntry::new(0, 1)?],
-                    )?,
-                    0,
-                    2,
-                    (),
-                )?,
+                start: path.capture_read_rewind()?,
                 major: 2,
                 candidates: Vec::new(),
                 overflow: false,
@@ -1055,7 +1056,8 @@ mod tests {
             DirectoryHashSeed, DirectoryHashSignedness, DirectoryHashVersion,
         };
         let routes = alloc::vec![
-            DxEntry::new(0, 1)?,
+            DxEntry::new(0, 5)?,
+            DxEntry::new(2, 1)?,
             DxEntry::new(3, 2)?,
             DxEntry::new(3, 3)?,
             DxEntry::new(4, 4)?
@@ -1069,7 +1071,7 @@ mod tests {
             path: HtreePath::new(
                 DxIndex::root(1024, DirectoryChecksum::None, routes)?,
                 0,
-                0,
+                2,
                 (),
             )?,
             dots: Vec::new().into_iter(),
@@ -1078,6 +1080,7 @@ mod tests {
             phase: HashPhase::Ordinary,
         };
         let mut actual = Vec::new();
+        let mut leaf_reads = Vec::new();
         let mut drained_ordinary = false;
         let mut drained_collision = false;
         for _stage in 0..1000 {
@@ -1086,6 +1089,7 @@ mod tests {
             }
             if walk.leaf.is_none() {
                 let leaf = walk.path.leaf()?;
+                leaf_reads.try_push(leaf.as_u64())?;
                 let mut candidates = Vec::new();
                 for input in 0..301_u32 {
                     let index = input * 173 % 301;
@@ -1126,6 +1130,7 @@ mod tests {
         }
         assert!(matches!(walk.phase, HashPhase::End));
         assert!(drained_ordinary && drained_collision);
+        assert_eq!(leaf_reads, [1, 2, 3, 1, 2, 3, 1, 2, 3, 4]);
         let mut expected = Vec::new();
         for minor in 0..7 {
             for index in 0..300 {
