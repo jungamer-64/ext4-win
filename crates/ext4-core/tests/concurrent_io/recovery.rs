@@ -320,6 +320,100 @@ fn track_legacy_chain_head(disk: &mut Disk, node: NodeId) -> Result<()> {
 }
 
 #[test]
+fn legacy_orphan_chain_preserves_linked_attribute_values() -> Result<()> {
+    let mut fixture = fixture_with_incompatible_features(0x400)?;
+    let width = u64::from(fixture.epoch.geometry().block_size().bytes());
+    let files = [(fixture.a, 3, b'a', 0x71), (fixture.b, 5, b'b', 0x72)];
+    let key = XattrName::new(XattrNamespace::User, b"chain-attribute")?;
+    fixture.mutate(|pass| {
+        for (file, released, _, value) in files {
+            let target = pass.file(file)?;
+            pass.reserve_file_allocation(
+                target,
+                FileAllocationSize::from_bytes((1 + released) * width),
+            )?;
+            let node = pass.node(NodeId::File(file))?;
+            pass.set_xattr(
+                node,
+                XattrName::new(XattrNamespace::User, b"chain-attribute")?,
+                XattrValue::new(&[value; 4097])?,
+            )?;
+        }
+        Ok(())
+    })?;
+    let free = fixture.epoch.geometry().free_cluster_count().as_u64();
+    let mut prior = Vec::new();
+    for (file, _, _, _) in files {
+        prior.push(fixture.read(|pass| pass.load_node_metadata(NodeId::File(file)))?);
+    }
+
+    // The first linked file was truncating with the second still tracked behind it.
+    let head = NodeId::File(fixture.a);
+    let successor = NodeId::File(fixture.b).inode().as_u32();
+    let head_record = fixture_inode_offset(&fixture.disk, head)?;
+    let next = head_record.checked_add(20).ok_or(Error::DeviceRange)?;
+    let end = next.checked_add(4).ok_or(Error::DeviceRange)?;
+    for (byte, value) in fixture
+        .disk
+        .filesystem
+        .get_mut(next..end)
+        .ok_or(Error::DeviceRange)?
+        .iter_mut()
+        .zip(successor.to_le_bytes())
+    {
+        *byte = value;
+    }
+    let flags = fixture_u32(
+        &fixture.disk.filesystem,
+        head_record.checked_add(32).ok_or(Error::DeviceRange)?,
+    )?;
+    fixture.disk.encode_inode(head, flags, None)?;
+    track_legacy_chain_head(&mut fixture.disk, head)?;
+
+    let mut heads = Vec::new();
+    fixture
+        .disk
+        .mount_observing(MountAccess::ReadWrite, |disk, boundary, _| {
+            if matches!(
+                boundary,
+                MountBoundary::Lower(StorageRequest::Flush {
+                    target: StorageTarget::Filesystem,
+                })
+            ) {
+                let committed = fixture_u32(&disk.filesystem, 1256)?;
+                if heads.last() != Some(&committed) {
+                    heads.push(committed);
+                }
+            }
+            Ok(())
+        })?;
+    assert_eq!(heads, [head.inode().as_u32(), successor, 0]);
+    fixture.remount()?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, 1256)?, 0);
+    assert_eq!(
+        fixture.epoch.geometry().free_cluster_count().as_u64(),
+        free + 8
+    );
+    for ((file, released, marker, value), before) in files.into_iter().zip(prior) {
+        let node = NodeId::File(file);
+        let after = fixture.read(|pass| pass.load_node_metadata(node))?;
+        assert_eq!(after.size(), before.size());
+        assert_eq!(
+            after.allocation_size().bytes(),
+            before.allocation_size().bytes() - released * width
+        );
+        let mut actual = [0];
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?;
+        assert_eq!(actual, [marker]);
+        let attribute = fixture
+            .read(|pass| pass.read_xattr(node, &key))?
+            .ok_or(Error::InvalidOrphanTracking)?;
+        assert_eq!(attribute.bytes(), &[value; 4097]);
+    }
+    Ok(())
+}
+
+#[test]
 fn terminal_empty_orphan_reclaims_only_its_inode_once() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let root = DirectoryNodeId::ROOT;

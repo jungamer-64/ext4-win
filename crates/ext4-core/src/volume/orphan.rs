@@ -122,7 +122,9 @@ impl ValidatedOrphanInventory {
             entries: Vec::new(),
             head: volume.superblock.last_orphan(),
         };
-        visit_orphan_file(volume, |volume, entry| inventory.insert(volume, entry))?;
+        visit_orphan_file(volume, |volume, entry| {
+            inventory.insert(volume, entry, None)
+        })?;
         let mut current = inventory.head;
         while let Some(inode) = current {
             validate_recovery_identity(
@@ -143,6 +145,7 @@ impl ValidatedOrphanInventory {
                     inode,
                     source: OrphanSource::Chain { next },
                 },
+                Some(raw),
             )?;
             current = next;
         }
@@ -150,9 +153,15 @@ impl ValidatedOrphanInventory {
     }
 
     /// Adds a unique, allocated, checksum-valid recovery target.
+    /// A legacy chain entry may use the same record already authenticated for its next pointer.
     /// # Errors
     /// Returns corruption for duplicate/cyclic identities or invalid targets, or an I/O/allocation error.
-    fn insert(&mut self, volume: &mut EpochReadView<'_, '_>, entry: TrackedOrphan) -> Result<()> {
+    fn insert(
+        &mut self,
+        volume: &mut EpochReadView<'_, '_>,
+        entry: TrackedOrphan,
+        chain_record: Option<RawInodeRecord<Vec<u8>>>,
+    ) -> Result<()> {
         let insertion = match self
             .entries
             .binary_search_by_key(&entry.inode, |entry| entry.tracking.inode)
@@ -165,9 +174,16 @@ impl ValidatedOrphanInventory {
             entry.inode,
             volume.superblock.orphan_file().map(|file| file.inode),
         )?;
-        let raw = volume
-            .read_allocated_inode_record(entry.inode)?
-            .ok_or(Error::InvalidOrphanTracking)?;
+        let raw = if let Some(raw) = chain_record {
+            if !matches!(entry.source, OrphanSource::Chain { .. }) || raw.id() != entry.inode {
+                return Err(Error::InvalidOrphanTracking);
+            }
+            raw
+        } else {
+            volume
+                .read_allocated_inode_record(entry.inode)?
+                .ok_or(Error::InvalidOrphanTracking)?
+        };
         if raw.flags()?.zero_on_deallocation() {
             require_zero_retirement_profile(volume.superblock)?;
         }
