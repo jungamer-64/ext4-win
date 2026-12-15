@@ -218,7 +218,8 @@ pub(super) fn debugfs_require_file(
 ///
 /// # Errors
 ///
-/// Returns an error when debugfs fails or reports an existing inode.
+/// Rejects an existing inode or any failure to establish absence, including an inconclusive
+/// `debugfs` response.
 pub(super) fn debugfs_require_absent(
     linux: LinuxEnvironment,
     image: &Path,
@@ -235,7 +236,8 @@ pub(super) fn debugfs_require_absent(
 ///
 /// # Errors
 ///
-/// Returns an error when debugfs cannot inspect the image.
+/// Propagates path conversion and command failures. Only an explicit missing-path response
+/// means `false`; silent, partial or conflicting output is an error.
 pub(super) fn debugfs_path_exists(
     linux: LinuxEnvironment,
     image: &Path,

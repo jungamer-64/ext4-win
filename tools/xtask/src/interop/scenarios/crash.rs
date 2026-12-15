@@ -331,7 +331,8 @@ pub(super) fn verify_external_journal_fault_matrix(
 ///
 /// # Errors
 ///
-/// Returns an error when either host copy fails. A failed second copy rolls back the first.
+/// Propagates either copy failure. If the journal copy fails, removal of the filesystem copy is
+/// attempted; a failed rollback is reported alongside the original error.
 fn copy_fault_pair(
     matrix_root: &Path,
     stem: &str,
