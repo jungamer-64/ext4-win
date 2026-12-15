@@ -1114,12 +1114,20 @@ fn collect_resize_branch_ranges(
         let (pointers, remaining) = unread.split_at_checked(width).ok_or(Error::DeviceIo)?;
         unread = remaining;
         ranges.try_push(AllocationRange::new(branch, 1, BlockOwnership::Exclusive)?)?;
-        for reserved in parse_resize_pointer_block(pointers)? {
-            ranges.try_push(AllocationRange::new(
-                reserved,
-                1,
-                BlockOwnership::Exclusive,
-            )?)?;
+        // Check the complete branch width before streaming any of its reserved pointers.
+        let (words, tail) = pointers.as_chunks::<4>();
+        if !tail.is_empty() {
+            return Err(Error::UnsupportedBlockMap);
+        }
+        for word in words {
+            let reserved = u32::from_le_bytes(*word);
+            if reserved != 0 {
+                ranges.try_push(AllocationRange::new(
+                    BlockAddress::new(u64::from(reserved)),
+                    1,
+                    BlockOwnership::Exclusive,
+                )?)?;
+            }
         }
     }
     Ok(count)
@@ -1773,11 +1781,25 @@ mod tests {
             StorageTarget::Filesystem,
             DeviceLength::from_bytes(4096 * 1024),
         );
-        // The root names 65 adjacent branches and two later branches. Each branch
-        // names a different reserved block, so decoding only the first is detectable.
+        // The root names 65 adjacent branches and two later branches. Cover a dense branch in
+        // descending wire order, sparse pointers separated by zeroes, and an empty branch.
         let mut scan = InodeAllocationScan::ResizeRoot(BlockAddress::new(90));
         let mut ranges = Vec::new();
         let branches = (100..165_u32).chain(170..172);
+        let pointers = |branch: u32| {
+            (0_usize..256).filter_map(move |index| {
+                let reserved = match (branch, index) {
+                    (100, _) => 3000_u32.checked_sub(u32::try_from(index).ok()?)?,
+                    (164, 0) => 1164,
+                    (164, 17) => 2306,
+                    (164, 255) => 1593,
+                    (171, _) => return None,
+                    (_, 0) => branch.checked_add(1000)?,
+                    _ => return None,
+                };
+                Some((index, reserved))
+            })
+        };
         for (start, blocks) in [(90, 1), (100, 64), (164, 1), (170, 2)] {
             let before = ranges.len();
             assert_eq!(
@@ -1803,8 +1825,14 @@ mod tests {
                 }
             } else {
                 let branch = u32::try_from(start).map_err(|_| Error::ArithmeticOverflow)?;
-                for (offset, pointer) in (0..).step_by(1024).zip(branch..).take(blocks) {
-                    put_le_u32(buffer, disk_offset(offset), pointer + 1000)?;
+                for (offset, branch) in (0_usize..).step_by(1024).zip(branch..).take(blocks) {
+                    for (index, reserved) in pointers(branch) {
+                        let at = index
+                            .checked_mul(4)
+                            .and_then(|relative| offset.checked_add(relative))
+                            .ok_or(Error::ArithmeticOverflow)?;
+                        put_le_u32(buffer, disk_offset(at), reserved)?;
+                    }
                 }
             }
             let lower = buffer.as_ptr();
@@ -1838,11 +1866,16 @@ mod tests {
             &mut ranges,
         )?;
         assert!(matches!(scan, InodeAllocationScan::Next));
+        let starts = branches.flat_map(|branch| {
+            core::iter::once(u64::from(branch))
+                .chain(pointers(branch).map(|(_, reserved)| u64::from(reserved)))
+        });
+        assert_eq!(ranges.len(), 390);
         assert!(
             ranges
                 .iter()
-                .map(|range| range.start.get())
-                .eq(branches.flat_map(|branch| [u64::from(branch), u64::from(branch) + 1000]))
+                .map(|range| (range.start.get(), Some(range.end.get()), range.ownership))
+                .eq(starts.map(|start| (start, start.checked_add(1), BlockOwnership::Exclusive)))
         );
         Ok(())
     }
