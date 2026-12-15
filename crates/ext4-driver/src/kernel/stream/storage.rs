@@ -249,7 +249,7 @@ impl VolumeStorageAccess {
     }
     /// Claims independent create exclusion while a clean locked volume removes a key.
     /// # Errors
-    /// Returns device busy if a key-removal lease already owns the exclusion.
+    /// Checks media revocation first. A competing key-removal lease yields `DeviceBusy`.
     pub(crate) fn begin_key_removal(self) -> DriverResult<KeyRemovalLease> {
         self.authorize()?;
         if self.state().begin_key_removal() {
@@ -314,7 +314,8 @@ impl VolumeStorageAccess {
 
     /// Requires media presence, open filesystem admission and no reversible query exclusion.
     /// # Errors
-    /// Returns media revocation or create exclusion without granting mutation authority.
+    /// Propagates storage revocation or `MediaAdmissionRequired`. A closed create gate reports
+    /// `AccessDenied` only after rechecking media presence.
     pub(crate) fn authorize_create(self) -> DriverResult<()> {
         self.authorize()?;
         if self.state().verification_required() {
@@ -352,7 +353,8 @@ impl VolumeStorageAccess {
 
     /// Holds media admission through the return of IoCallDriver on the acquiring thread.
     /// # Errors
-    /// Returns revocation or resource contention before any lower submission.
+    /// Reports `DeviceRemoved` if native acquisition fails. After acquisition, the media check
+    /// preserves the revocation cause and drops the lease on failure.
     #[cfg_attr(
         not(test),
         expect(
@@ -439,7 +441,8 @@ impl VolumeStream {
     /// # Safety
     /// The pinned mounted VCB must outlive the returned preparation and all uses of its header.
     /// # Errors
-    /// Returns device removed for lost storage, or device busy for another removal preparation.
+    /// Preserves `DeviceRemoved` or `MediaReplaced` on revocation. A busy gate returns `DeviceBusy`
+    /// only after a second media check.
     #[expect(
         unsafe_code,
         reason = "query-removal preparation reaches the pinned volume's native admission state, which only the caller's PnP boundary keeps live"

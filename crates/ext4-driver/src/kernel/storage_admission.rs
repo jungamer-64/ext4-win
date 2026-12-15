@@ -127,7 +127,7 @@ impl StorageAdmission {
 
     /// Publishes the real device exactly once before mounted admission is exposed.
     /// # Errors
-    /// Rejects duplicate initialization while retaining the supplied reference for destruction.
+    /// Duplicate initialization leaves the original slot intact and drops the incoming reference.
     pub(super) fn bind_verification_device(
         &self,
         device: super::volume_verify::VerificationDevice,
@@ -413,7 +413,7 @@ unsafe extern "system" fn ext4win_storage_section_io(
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "native dispatch borrows the retained volume admission allocation"
+    reason = "paging dispatch borrows the volume state to check the requested direction without taking transition ownership"
 )]
 #[unsafe(no_mangle)]
 unsafe extern "system" fn ext4win_storage_paging_io(
@@ -424,13 +424,14 @@ unsafe extern "system" fn ext4win_storage_paging_io(
     u8::from(unsafe { &*state }.paging_io_admitted(write != 0))
 }
 
-/// Returns a cached-I/O observation with physical verification folded into Rust policy.
+/// Reports cached I/O unavailable during verification or snapshot exclusion. Otherwise returns
+/// the reliability policy, without changing it.
 /// # Safety
 /// The enclosing volume retains `state` throughout this callback.
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "native dispatch borrows the retained volume admission allocation"
+    reason = "the native cache callback borrows live admission state to combine physical verification, snapshot phase and reliability"
 )]
 #[unsafe(no_mangle)]
 unsafe extern "system" fn ext4win_storage_cached_policy(state: *const StorageAdmission) -> u8 {
@@ -464,7 +465,8 @@ unsafe extern "system" fn ext4win_storage_close_phase(state: *const StorageAdmis
     state.close() as u8
 }
 
-/// Observes reliability without acquiring actor or filesystem resources.
+/// Returns the raw reliability policy without applying the separate verification and snapshot
+/// gates used for cached I/O.
 /// # Safety
 /// `state` is retained by the enclosing volume through every native callback.
 #[cfg(not(test))]

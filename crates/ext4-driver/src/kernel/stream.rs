@@ -513,7 +513,9 @@ impl StreamContext {
     /// Successful return authorizes another attempt only after a mapped-section conflict and
     /// scan release. I/O errors, stale plans and uncertain writeback are never retried here.
     /// # Errors
-    /// Returns the original failure or the Filter Manager retry status for an eligible request.
+    /// Without an active scan and an eligible conflict the original error is preserved.
+    /// `FilterRetry` reports `STATUS_PURGE_FAILED`; `DestructiveCreate` reports
+    /// `STATUS_USER_MAPPED_FILE`. Only `WaitForScans` can return success to retry.
     fn await_scan_conflict(
         &self,
         error: DriverError,
@@ -639,7 +641,8 @@ impl NodeStream {
     /// The caller must retain this exact FCB and original FILE_OBJECT through reservation consumption.
     /// Initial setup must own the first-open claim before publishing a FILE_OBJECT or section.
     /// # Errors
-    /// Returns competing setup, native residency, or non-writable volume admission failures.
+    /// Rejects revoked storage, denied write admission or a conflicting reservation. Only an
+    /// initial claim requires the stream to have no native residency.
     #[expect(
         unsafe_code,
         reason = "the deferred FCB owner retains the shared state through reservation consumption"
@@ -727,7 +730,7 @@ impl NodeStream {
     /// Rejects an unbound header or another native owner kind.
     #[expect(
         unsafe_code,
-        reason = "the owner is decoded from an opaque native header pointer that only the caller can attest is live"
+        reason = "the node tag selects an FCB, but only the caller's file object or lease keeps that typed pointer live"
     )]
     pub(crate) unsafe fn decode_owner(
         header: NonNull<c_void>,
@@ -857,7 +860,7 @@ impl VolumeStream {
     /// Rejects an unbound header or another native owner kind.
     #[expect(
         unsafe_code,
-        reason = "the owner is decoded from an opaque native header pointer that only the caller can attest is live"
+        reason = "the volume tag selects a VCB whose lifetime still depends on the caller's retained header and mount"
     )]
     pub(crate) unsafe fn decode_owner(
         header: NonNull<c_void>,
@@ -934,7 +937,7 @@ impl StreamContext {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "the retained stream and borrowed live create IRP cross the audited FsRtl boundary"
+        reason = "the provisional share claim contributes to open_count while FsRtl borrows the raw create IRP without taking completion"
     )]
     pub(crate) unsafe fn reserve_create_oplock(
         &self,
@@ -1007,7 +1010,7 @@ impl StreamContext {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "the live create IRP and retained stream cross the audited native FsRtl boundary"
+        reason = "backout must use the same live create IRP and provisional share claim that established the atomic oplock"
     )]
     pub(crate) unsafe fn backout_atomic_oplock(&self, irp: NonNull<wdk_sys::IRP>) -> NTSTATUS {
         unsafe {
@@ -1081,7 +1084,8 @@ impl StreamContext {
         cleanup_unlock_status(status)
     }
 
-    /// Returns the `FSRTL_ADVANCED_FCB_HEADER` address stored in `FILE_OBJECT::FsContext`.
+    /// Returns the native header stored in `FILE_OBJECT::FsContext`. Host fixtures use this
+    /// stream context's own address instead and must keep it stable while the pointer is live.
     pub(crate) fn header(&self) -> NonNull<c_void> {
         #[cfg(not(test))]
         {
@@ -1321,10 +1325,12 @@ impl NodeStream {
         }
     }
 
-    /// Copies cached bytes into one system-addressable IRP buffer.
+    /// Copies the planned cached range into the retained IRP mapping. Empty reads bypass Cc.
     /// # Errors
     ///
-    /// Returns the exact Cache Manager status or an input representation failure.
+    /// Rejects an invalid length, offset or mapping. If the range no longer fits committed EOF,
+    /// returns `PlanRevalidationRequired`. Cache setup, media admission and the native read may
+    /// also fail; the host stub cannot perform a nonempty read.
     #[cfg_attr(
         not(test),
         expect(
@@ -1385,17 +1391,18 @@ impl NodeStream {
         Err(DriverError::NotSupported)
     }
 
-    /// Accepts one within-EOF write into the FILE_OBJECT cache map.
-    /// Cache pressure returns CANT_WAIT before copying; the retaining executor retries with
-    /// cancellation and a finite admission budget. Storage and EOF are revalidated before copy.
+    /// Copies a nonempty write only after Cc admits it both before and under `MainResource`.
+    /// An empty write succeeds without cache setup.
     /// # Errors
     ///
-    /// Returns the exact Cache Manager status or an input representation failure.
+    /// A failed nonblocking check returns `NativeAdmissionDenied` before copying. A stale EOF
+    /// range or lost cached-write eligibility requires plan revalidation. Invalid input, cache
+    /// setup, media admission and the native copy can fail independently. Host tests do not copy.
     #[cfg_attr(
         not(test),
         expect(
             unsafe_code,
-            reason = "cached writes check Cache Manager admission and copy from the raw requestor mapping inside the SEH-protected boundary"
+            reason = "the retained file spans both Cc admission checks; only the native copy reads the sealed requestor mapping"
         )
     )]
     pub(crate) fn cached_write(
@@ -1496,12 +1503,15 @@ impl NodeStream {
         cache_status(status)
     }
 
-    /// Executes an already captured MDL IRP without borrowing requestor byte memory.
+    /// Acquires a Cache Manager MDL chain on an IRP whose chain slot must be empty. A zero-length
+    /// request returns after cache setup, without acquiring pages. A successful nonempty transfer
+    /// leaves the chain on the IRP; the native helpers clean up a partial acquisition on failure.
     /// # Errors
     ///
-    /// Returns the exact native status; writes extending the committed EOF are rejected.
-    /// On success the IRP carries the Cache Manager-owned output chain. Failure releases
-    /// any partially acquired chain before returning.
+    /// Rejects an occupied slot, unavailable storage or cache, a read at EOF or a write extending
+    /// past it. Write backpressure returns `NativeAdmissionDenied`, distinct from `NotSupported`
+    /// when cached writes are ineligible. Native setup or transfer failures retain their status.
+    /// The host stub returns `NotSupported`.
     #[cfg_attr(
         not(test),
         expect(
@@ -1611,7 +1621,9 @@ impl NodeStream {
 
     /// Acquires one operation-specific, uniquely owned section gate through committed publication.
     /// # Errors
-    /// Returns invalid execution context, storage removal, mapped/image conflict or the exact Cc/MM failure.
+    /// Rejects a mutation incompatible with an active paging map or a failed preparation.
+    /// Mapped-section conflicts follow the scan policy; storage, resource, execution-context
+    /// and native Cc/MM failures propagate without retry.
     pub(crate) fn prepare_section_mutation(
         &self,
         operation: SectionMutationOperation,
@@ -1795,7 +1807,8 @@ impl StreamContext {
 
     /// Flushes terminal cached data under exclusive stream ownership without closing handles.
     /// # Errors
-    /// Returns native writeback failure or mapped/pinned-page conflict.
+    /// Propagates storage, resource or native writeback failures after handling eligible scan
+    /// conflicts. A retained view alone does not veto dismount.
     pub(crate) fn close_cache_writeback(&self) -> DriverResult<()> {
         loop {
             match self.close_cache_attempt() {
@@ -1805,9 +1818,10 @@ impl StreamContext {
         }
     }
 
-    /// Releases every native resource before a mapped-section conflict may wait for scan release.
+    /// Flushes under exclusive stream ownership and requests a purge. A successful native status
+    /// is enough even when the purge releases no pages. Resources are dropped before a scan wait.
     /// # Errors
-    /// Returns the exact native writeback or purge status.
+    /// Returns storage or resource failures and preserves a failing flush or purge status.
     #[cfg_attr(
         not(test),
         expect(
@@ -1857,7 +1871,9 @@ impl StreamContext {
     /// Flushes and purges cached data before a coherent direct mutation or size change.
     /// # Errors
     ///
-    /// Returns the exact Cache Manager coherency status.
+    /// Reports invalid execution context, resource or storage failure, and purge conflicts under
+    /// the selected scan policy. Even a successful purge requires plan revalidation if section
+    /// admission had to wait or retry.
     pub(crate) fn coherency_flush_and_purge(&self, policy: PurgeFailurePolicy) -> DriverResult<()> {
         loop {
             match self.coherency_attempt() {
@@ -1904,7 +1920,8 @@ impl StreamContext {
     /// Flushes cached data and rejects any live data or image section before volume lock.
     /// # Errors
     ///
-    /// Returns the exact Cache Manager exception or mapped-section conflict status.
+    /// Returns a setup or native failure, or a mapped-section conflict if an image cannot be
+    /// flushed or residency remains after purge. Eligible scan conflicts wait before retry.
     pub(crate) fn drain_cache_for_volume_lock(&self) -> DriverResult<()> {
         loop {
             match self.drain_cache_attempt() {
@@ -1914,9 +1931,11 @@ impl StreamContext {
         }
     }
 
-    /// Drains one retained native section set without retaining resources after failure.
+    /// Skips an empty residency observation. Otherwise excludes ordinary transfers while flushing
+    /// the image, purging sections and rechecking residency.
     /// # Errors
-    /// Returns the exact native flush failure or a mapped-section conflict.
+    /// Rejects the wrong execution context or an invalid stream resource, preserves native
+    /// failures, and reports a conflict if sections cannot be drained.
     fn drain_cache_attempt(&self) -> DriverResult<()> {
         #[cfg(not(test))]
         {
@@ -2231,7 +2250,7 @@ impl StreamContext {
     /// lease must retain both that context and its bound owner while the returned pointer is used.
     #[expect(
         unsafe_code,
-        reason = "the owner is decoded from an opaque native header pointer that only the caller can attest is live"
+        reason = "the native decoder checks the owner tag through a raw header; host fixtures instead project a retained StreamContext and load its owner"
     )]
     unsafe fn decode_owner(
         header: NonNull<c_void>,
@@ -2295,7 +2314,7 @@ pub(crate) fn fast_io_dispatch(
 
 #[expect(
     unsafe_code,
-    reason = "the opaque native header uses internally synchronized resources and immutable owner identity after publication"
+    reason = "moving an unpublished owner transfers teardown authority, not the native header allocation; host fixtures retain the owner while its address is exposed"
 )]
 // SAFETY: FsRtl and the native resources synchronize shared header state. The containing node or
 // volume owner destroys the header before releasing the allocations it borrows.
@@ -2303,7 +2322,7 @@ unsafe impl Send for StreamContext {}
 
 #[expect(
     unsafe_code,
-    reason = "the opaque native header uses internally synchronized resources and immutable owner identity after publication"
+    reason = "native resources serialize shared header state; test projections use atomics and mutexes and retain section pointers behind the fixture boundary"
 )]
 // SAFETY: See the `Send` rationale; mutation is confined to native synchronization protocols.
 unsafe impl Sync for StreamContext {}
