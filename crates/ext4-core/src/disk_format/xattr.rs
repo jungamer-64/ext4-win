@@ -899,9 +899,8 @@ fn parse_xattr_entries<'a>(
     let mut cursor = entry_offset;
     let mut parsed: Vec<ParsedDiskXattr<'a>> = Vec::new();
     let mut previous_key = None;
-    let entries_end;
 
-    loop {
+    let (mut entry, entries_end, mut remaining) = loop {
         if cursor
             .checked_add(EXT4_XATTR_TERMINATOR_BYTES)
             .ok_or(Error::ArithmeticOverflow)?
@@ -910,12 +909,18 @@ fn parse_xattr_entries<'a>(
             return Err(Error::InvalidXattr);
         }
         if le_u32(storage, disk_offset(cursor))? == 0 {
-            entries_end = align_up(
+            let entries_end = align_up(
                 cursor
                     .checked_add(EXT4_XATTR_TERMINATOR_BYTES)
                     .ok_or(Error::ArithmeticOverflow)?,
             )?;
-            break;
+            let mut remaining = parsed.into_iter();
+            let Some(entry) = remaining.next() else {
+                return Ok(ParsedXattrs {
+                    entries: Vec::new(),
+                });
+            };
+            break (entry, entries_end, remaining);
         }
 
         let header_end = cursor
@@ -991,12 +996,22 @@ fn parse_xattr_entries<'a>(
         {
             return Err(Error::InvalidXattr);
         }
-        parsed.try_push(ParsedDiskXattr { slot, value })?;
+        let entry = ParsedDiskXattr { slot, value };
+        // A complete terminator proves this first header is the entire table.
+        // Otherwise preserve the original push and the next header's error order.
+        if parsed.is_empty()
+            && let Ok(next) = align_up(name_end)
+            && let Some(end) = next.checked_add(EXT4_XATTR_TERMINATOR_BYTES)
+            && storage.get(next..end) == Some(&[0; EXT4_XATTR_TERMINATOR_BYTES])
+        {
+            break (entry, align_up(end)?, parsed.into_iter());
+        }
+        parsed.try_push(entry)?;
         cursor = align_up(name_end)?;
-    }
+    };
 
     let mut entries = Vec::new();
-    for entry in parsed {
+    loop {
         let value = match entry.value {
             ParsedDiskValue::Inode(reference) => ParsedValue::Inode(reference),
             ParsedDiskValue::Local {
@@ -1036,6 +1051,10 @@ fn parse_xattr_entries<'a>(
             slot: entry.slot,
             value,
         })?;
+        let Some(next) = remaining.next() else {
+            break;
+        };
+        entry = next;
     }
     Ok(ParsedXattrs { entries })
 }
@@ -1758,9 +1777,88 @@ mod tests {
     }
 
     #[test]
+    fn single_inline_entries_preserve_slots_and_borrow_the_same_value_bytes() -> crate::Result<()> {
+        use super::{POSIX_ACL_ACCESS_NAME, ParsedValue};
+        use crate::Error;
+
+        let acl = [1, 0, 0, 0, 1, 0, 7, 0, 4, 0, 5, 0, 32, 0, 5, 0];
+        // Each value starts at byte 48, or 44 bytes after the inode-body header.
+        for (key, disk_name, value, hash, public) in [
+            (0x002c_0704, b"data".as_slice(), b"tail".as_slice(), 0, None),
+            (
+                0x002c_0200,
+                b"".as_slice(),
+                acl.as_slice(),
+                0,
+                Some((XattrNamespace::System, POSIX_ACL_ACCESS_NAME)),
+            ),
+            (
+                0x002c_0101,
+                b"a".as_slice(),
+                b"123".as_slice(),
+                0x0052_3231,
+                Some((XattrNamespace::User, b"a".as_slice())),
+            ),
+        ] {
+            let mut body = [0_u8; 64];
+            put_le_u32(&mut body, disk_offset(0), EXT4_XATTR_MAGIC)?;
+            put_le_u32(&mut body, disk_offset(4), key)?;
+            put_le_u32(
+                &mut body,
+                disk_offset(12),
+                u32::try_from(value.len()).map_err(|_| Error::ArithmeticOverflow)?,
+            )?;
+            put_le_u32(&mut body, disk_offset(16), hash)?;
+            let (name_storage, value_storage) =
+                body.split_at_mut_checked(48).ok_or(Error::InvalidXattr)?;
+            memory::copy_exact(
+                name_storage
+                    .get_mut(20..)
+                    .and_then(|storage| storage.get_mut(..disk_name.len()))
+                    .ok_or(Error::InvalidXattr)?,
+                disk_name,
+            )?;
+            memory::copy_exact(
+                value_storage
+                    .get_mut(..value.len())
+                    .ok_or(Error::InvalidXattr)?,
+                value,
+            )?;
+            let borrowed = value_storage
+                .get(..value.len())
+                .ok_or(Error::InvalidXattr)?;
+            let expected_pointer = borrowed.as_ptr();
+
+            let parsed = parse_inline_xattrs(&body)?;
+            assert_eq!(parsed.entries.len(), 1);
+            let ParsedValue::Local(bytes) =
+                parsed.entries.first().ok_or(Error::InvalidXattr)?.value
+            else {
+                return Err(Error::InvalidXattr);
+            };
+            assert_eq!(bytes.as_ptr(), expected_pointer);
+            assert_eq!(bytes, value);
+            assert_eq!(parsed.attribute_references().count(), 0);
+
+            let mut expected = InodeXattrSet::empty();
+            if let Some((namespace, name)) = public {
+                expected
+                    .public_mut()
+                    .insert(XattrName::new(namespace, name)?, XattrValue::new(value)?)?;
+            } else {
+                assert_eq!(parsed.inline_data(), Some(value));
+                expected.set_inline_data(XattrValue::new(value)?);
+            }
+            assert_eq!(parsed.resolve(|_| Err(Error::InvalidXattr))?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mixed_xattr_wire_offsets_match_fixed_inline_and_external_images() -> crate::Result<()> {
         use super::{
             AttributeValueLocation, AttributeValueStorage, XattrStoragePlan, XattrValuePlacement,
+            parse_xattr_entries,
         };
         use crate::{Error, InodeId};
 
@@ -1877,7 +1975,54 @@ mod tests {
                 }
             }
             assert_eq!(actual, expected);
+            let parsed = parse_xattr_entries(&expected, entry_offset, base, placement)?;
+            assert_eq!(parsed.attribute_references().count(), 1);
+            let mut called = false;
+            let actual = parsed.resolve(|reference| {
+                assert!(!core::mem::replace(&mut called, true));
+                assert_eq!(reference.inode, InodeId::try_from(42)?);
+                assert_eq!(reference.size, 8192);
+                reference.verify_checksum(0x1122_3344)?;
+                XattrValue::new(
+                    set.public()
+                        .get_by_components(XattrNamespace::User, b"c")
+                        .ok_or(Error::InvalidXattr)?
+                        .bytes(),
+                )
+            })?;
+            assert!(called);
+            assert_eq!(actual, set);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn single_external_entry_preserves_its_value_inode_and_fingerprint() -> crate::Result<()> {
+        use super::{XattrValuePlacement, parse_xattr_entries};
+        use crate::{Error, InodeId};
+
+        let mut block = [0_u8; 64];
+        for (offset, word) in [
+            (0, EXT4_XATTR_MAGIC),
+            (4, 1),
+            (8, 1),
+            (32, 0x0000_0101),
+            (36, 42),
+            (40, 8192),
+            (44, 0x1141_3344),
+            (48, u32::from(b'c')),
+        ] {
+            put_le_u32(&mut block, disk_offset(offset), word)?;
+        }
+        let parsed = parse_xattr_entries(&block, 32, 0, XattrValuePlacement::ExternalBlock)?;
+        assert_eq!(parsed.entries.len(), 1);
+        let reference = parsed
+            .attribute_references()
+            .next()
+            .ok_or(Error::InvalidXattr)?;
+        assert_eq!(reference.inode, InodeId::try_from(42)?);
+        assert_eq!(reference.size, 8192);
+        reference.verify_checksum(0x1122_3344)?;
         Ok(())
     }
 
