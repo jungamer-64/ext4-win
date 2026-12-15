@@ -416,7 +416,9 @@ pub(crate) fn query(
 /// Physical discontinuities do not split a logical data range. Inline data has no extent
 /// record, but its bytes below EOF must remain visible to a sparse-aware copier.
 /// # Errors
-/// Rejects non-progressing maps and preserves a complete record prefix on output exhaustion.
+/// Rejects invalid block arithmetic or a map that makes no progress. Propagates observation,
+/// record staging and length errors. Running out of whole record slots returns an overflow
+/// completion for the complete prefix.
 fn allocated_ranges_into(
     scratch: &mut AllocationQueryScratch,
     start: FileOffset,
@@ -519,9 +521,12 @@ fn region_window(start: i64, length: i64, usage: u32) -> DriverResult<(i64, i64)
     }
 }
 
-/// Every byte below EOF has defined contents including sparse holes and unwritten blocks.
+/// Reports the interval below EOF as one region, including holes and unwritten blocks. A
+/// query at the origin of an empty stream still returns one zero-length region; other empty
+/// intersections return only the 16-byte header.
 /// # Errors
-/// Requires a complete header and one record even for an empty intersection.
+/// Returns `BufferTooSmall` unless the buffer can hold all 40 bytes, even when only the header
+/// will be written. Propagates interval arithmetic and field or length encoding failures.
 fn pack_regions(output: &mut [u8], start: i64, end: i64, eof: i64) -> DriverResult<IrpCompletion> {
     let record = output.get_mut(..40).ok_or(DriverError::BufferTooSmall)?;
     let stop = end.min(eof);
