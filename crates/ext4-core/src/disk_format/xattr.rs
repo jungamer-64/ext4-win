@@ -718,7 +718,7 @@ pub(crate) struct ParsedXattrs<'a> {
     /// Entry identities and local bounds are immutable until consumed by resolution.
     entries: Vec<ParsedAttribute<'a>>,
 }
-impl ParsedXattrs<'_> {
+impl<'a> ParsedXattrs<'a> {
     /// Owner allocation charged for each value reference, even when its storage is shared.
     /// Value lengths round independently to complete mounted allocation clusters; the value
     /// inode's extent metadata belongs to that inode and does not increase this owner charge.
@@ -750,8 +750,8 @@ impl ParsedXattrs<'_> {
             ParsedValue::Local(_) => None,
         })
     }
-    /// Borrows only the local inode-body payload; public external values need not be loaded.
-    pub(crate) fn inline_data(&self) -> Option<&[u8]> {
+    /// Borrows the private payload from the original inode body without resolving other values.
+    pub(crate) fn inline_data(&self) -> Option<&'a [u8]> {
         self.entries
             .iter()
             .find_map(|entry| match (&entry.slot, &entry.value) {
@@ -2115,9 +2115,14 @@ mod tests {
         }
         assert_eq!(serialize_inline_xattrs(&set, body.len())?, body);
         let parsed = parse_inline_xattrs(&body)?;
-        assert_eq!(parsed.inline_data(), Some(b"tail".as_slice()));
+        let payload = parsed.inline_data().ok_or(Error::InvalidXattr)?;
         assert_eq!(parsed.attribute_references().count(), 0);
         assert_eq!(parsed.resolve(|_| Err(Error::InvalidXattr))?, set);
+        assert_eq!(payload, b"tail");
+        assert!(core::ptr::eq(
+            payload,
+            body.get(124..).ok_or(Error::InvalidXattr)?
+        ));
 
         // An undersized body falls back to a block with absolute offsets and entry hashes.
         set.remove_inline_data();

@@ -1713,6 +1713,8 @@ impl InodeInlineData {
             raw.get(offset..).ok_or(Error::InvalidInode)?,
         )?;
         let tail = set.inline_data().ok_or(Error::InvalidInode)?;
+        // The tail refers to the raw inode, not to the parsed entries.
+        drop(set);
         let capacity = block
             .len()
             .checked_add(tail.len())
