@@ -65,10 +65,12 @@ static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
 /// Driver entry point called by the Windows kernel loader.
 ///
 /// # Safety
-/// The kernel must pass a valid `DRIVER_OBJECT` for the lifetime of this call.
+/// The loader must retain a live driver object throughout this call and grant exclusive access
+/// while dispatch is installed. Keep `registry_path` and its counted service path readable
+/// through synchronous restoration of the identity, policy and quota catalogs.
 #[expect(
     unsafe_code,
-    reason = "DriverEntry is the audited Windows loader ABI and initial device-ownership boundary"
+    reason = "initialization borrows the loader's driver object for dispatch installation and its counted service path for synchronous catalog reads"
 )]
 #[cfg_attr(not(test), unsafe(export_name = "DriverEntry"))]
 pub unsafe extern "system" fn driver_entry(
