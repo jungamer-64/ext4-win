@@ -3285,9 +3285,8 @@ impl BasicAttributeUpdate {
     }
 }
 
-/// Attributes an application may assign directly (MS-FSA ValidSetAttributes): the mode-derived
-/// read-only bit and every overlay bit. The object store owns all other bits, such as directory,
-/// reparse-point, sparse or compression state, so a request carrying them leaves them unchanged.
+/// Mode-derived read-only and overlay bits eligible for assignment. Basic-information
+/// requests also check the node kind and preserve protected root attributes.
 const ASSIGNABLE_ATTRIBUTES: u32 =
     wdk_sys::FILE_ATTRIBUTE_READONLY | WindowsAttributes::SUPPORTED_MASK;
 
@@ -3314,11 +3313,13 @@ impl BasicAttributeTarget {
     }
 }
 
-/// Builds overlay metadata from FILE_BASIC_INFORMATION attributes. Zero leaves attributes
-/// unchanged; any other value replaces every assignable bit, ignoring the rest.
+/// Derives POSIX permission and Windows overlay updates from `FILE_BASIC_INFORMATION`.
+/// Zero requests no change. Otherwise select assignable bits, retaining the root's current
+/// hidden and system bits even when the request specifies different values.
 /// # Errors
 ///
-/// Returns invalid parameter when the request contradicts the opened node kind.
+/// Rejects a directory bit on a non-directory or a temporary bit on a directory. Propagates
+/// failures to encode the adjusted permissions or overlay.
 fn set_basic_attributes(
     metadata: FileMetadata,
     target: BasicAttributeTarget,
