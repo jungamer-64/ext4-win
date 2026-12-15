@@ -2,9 +2,11 @@
 //! A successful check applies only to those exact bytes through subsequent interpretation.
 use super::status::{DriverError, DriverResult};
 
-/// Validates FILE_FULL_EA_INFORMATION without interpreting names or mutating the filesystem.
+/// Validates FILE_FULL_EA_INFORMATION without interpreting names or changing the filesystem.
+///
 /// # Errors
-/// Preserves the I/O Manager's invalid-entry offset for IRP completion.
+/// Rejects lengths outside `u32`. On native rejection, preserves the invalid entry offset
+/// for IRP completion.
 #[expect(
     unsafe_code,
     reason = "the immutable initialized snapshot outlives native validation"
@@ -24,8 +26,10 @@ pub(crate) fn full_ea(bytes: &[u8]) -> DriverResult<()> {
 }
 
 /// Validates a complete buffered reparse representation before interpreting its tag.
+///
 /// # Errors
-/// Returns the exact FsRtl status; malformed input has caused no filesystem effect.
+/// Rejects lengths outside `u32` before calling FsRtl. Native validation failures retain
+/// their exact status without applying a filesystem change.
 #[expect(
     unsafe_code,
     reason = "FsRtl borrows one bounded immutable kernel-owned snapshot"
@@ -54,14 +58,18 @@ unsafe extern "system" {
     fn validate_reparse(bytes: *const u8, length: u32) -> i32;
 }
 
+/// Stops host fixtures from inventing an invalid-entry offset for native EA validation.
+///
 /// # Safety
-/// Retains the production ABI; host fixtures must decode prepared semantic inputs directly.
+/// The native call requires `length` initialized bytes and a writable offset output for
+/// the duration of validation. The stub accesses neither pointer.
+///
 /// # Panics
-/// Host processes cannot execute I/O Manager kernel validation.
+/// Always panics; host tests exercise prepared semantic inputs instead.
 #[cfg(test)]
 #[expect(
     unsafe_code,
-    reason = "the host stand-in keeps the `unsafe fn` signature of the `extern` declaration it replaces, so callers compile unchanged under `cfg(test)`"
+    reason = "callers must still provide raw EA bytes and a writable offset to the native validator"
 )]
 #[expect(
     clippy::panic,
@@ -72,14 +80,18 @@ unsafe fn validate_full_ea(_bytes: *const u8, _length: u32, _offset: *mut u32) -
     panic!("EA format admission requires the I/O Manager")
 }
 
+/// Prevents host tests from treating a local reparse decoder as FsRtl validation.
+///
 /// # Safety
-/// Retains the production ABI; host fixtures must decode prepared semantic inputs directly.
+/// Production supplies an immutable snapshot readable for `length` bytes until return.
+/// The host stub never dereferences that pointer.
+///
 /// # Panics
-/// Host processes cannot execute FsRtl kernel validation.
+/// Always panics; kernel reparse validation is unavailable in host tests.
 #[cfg(test)]
 #[expect(
     unsafe_code,
-    reason = "the host stand-in keeps the `unsafe fn` signature of the `extern` declaration it replaces, so callers compile unchanged under `cfg(test)`"
+    reason = "the production FsRtl wrapper borrows a raw pointer to the full buffered snapshot"
 )]
 #[expect(
     clippy::panic,

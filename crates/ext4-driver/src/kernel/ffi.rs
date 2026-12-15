@@ -49,14 +49,18 @@ pub(crate) use wdk_sys::ntddk::{
     IoCreateSymbolicLink, IoDeleteSymbolicLink, IoRegisterFileSystem, IoUnregisterFileSystem,
 };
 
+/// Stops host tests before they can create a filesystem device.
+///
 /// # Safety
-/// Retains the I/O Manager ABI; host fixtures cannot create kernel device objects.
+/// Production callers retain the driver and provide writable device output. This stub
+/// never dereferences the arguments or supplies an output device.
+///
 /// # Panics
-/// Fails if a host fixture attempts native device creation.
+/// Always panics because host fixtures cannot allocate a kernel device.
 #[cfg(test)]
 #[expect(
     unsafe_code,
-    reason = "the host stand-in keeps the `unsafe fn` signature of the native import it replaces, so callers compile unchanged under `cfg(test)`"
+    reason = "the create stub preserves the unsafe call site that passes the driver and device output slot"
 )]
 #[expect(
     non_snake_case,
@@ -79,14 +83,18 @@ pub(crate) unsafe fn IoCreateDevice(
     panic!("native device creation requires the I/O Manager")
 }
 
+/// Detects an attempt to retire a native device in a host fixture.
+///
 /// # Safety
-/// Retains the I/O Manager ABI; host fixtures never own deletable kernel device objects.
+/// The production caller must own the final deletion after releasing device resources.
+/// The host stub does not dereference the device.
+///
 /// # Panics
-/// Fails if a host fixture attempts native device deletion.
+/// Always panics; no host fixture acquires a kernel device to delete.
 #[cfg(test)]
 #[expect(
     unsafe_code,
-    reason = "the host stand-in keeps the `unsafe fn` signature of the native import it replaces, so callers compile unchanged under `cfg(test)`"
+    reason = "device retirement must remain an unsafe ownership transfer at the production call site"
 )]
 #[expect(
     non_snake_case,
@@ -101,14 +109,18 @@ pub(crate) unsafe fn IoDeleteDevice(_device: wdk_sys::PDEVICE_OBJECT) {
     panic!("native device deletion requires the I/O Manager")
 }
 
+/// Prevents a host test from treating a share check or update as native admission.
+///
 /// # Safety
-/// Retains the native sharing boundary; host fixtures cannot establish kernel share claims.
+/// The driver retains the file object and serializes access to the share record.
+/// This stub neither inspects nor updates that record.
+///
 /// # Panics
-/// Fails if a host fixture attempts native share admission.
+/// Always panics because the I/O Manager must decide native share access.
 #[cfg(test)]
 #[expect(
     unsafe_code,
-    reason = "the host stand-in keeps the `unsafe fn` signature of the native import it replaces, so callers compile unchanged under `cfg(test)`"
+    reason = "both checking and updating the shared access record require an unsafe native call"
 )]
 #[expect(
     non_snake_case,
@@ -129,14 +141,18 @@ pub(crate) unsafe fn IoCheckShareAccess(
     panic!("native share admission requires the I/O Manager")
 }
 
+/// Stops host cleanup from acting as if a native share claim had been acquired.
+///
 /// # Safety
-/// Retains the native sharing boundary; host fixtures cannot own kernel share claims.
+/// Production cleanup consumes the claim for this exact file object once. The host stub
+/// never accesses the file or its share record.
+///
 /// # Panics
-/// Fails if a host fixture attempts native share removal.
+/// Always panics rather than simulating a share removal.
 #[cfg(test)]
 #[expect(
     unsafe_code,
-    reason = "the host stand-in keeps the `unsafe fn` signature of the native import it replaces, so callers compile unchanged under `cfg(test)`"
+    reason = "the removal call site must still account for the native claim owned by the file object"
 )]
 #[expect(
     non_snake_case,
@@ -154,14 +170,17 @@ pub(crate) unsafe fn IoRemoveShareAccess(
     panic!("native share removal requires the I/O Manager")
 }
 
+/// Keeps wall-clock sampling out of host fixtures that supply their own timestamps.
+///
 /// # Safety
-/// Retains the kernel clock ABI without synthesizing a native time observation.
+/// The kernel call requires writable `LARGE_INTEGER` storage. The stub leaves it untouched.
+///
 /// # Panics
-/// Fails if a host fixture reaches the kernel-only clock boundary.
+/// Always panics instead of returning a synthetic system time.
 #[cfg(test)]
 #[expect(
     unsafe_code,
-    reason = "the host stand-in keeps the `unsafe fn` signature of the native import it replaces, so callers compile unchanged under `cfg(test)`"
+    reason = "production passes a raw output pointer for the kernel to initialize a LARGE_INTEGER"
 )]
 #[expect(
     non_snake_case,
@@ -176,14 +195,17 @@ pub(crate) unsafe fn KeQuerySystemTimePrecise(_time: wdk_sys::PLARGE_INTEGER) {
     panic!("kernel clock observation requires a loaded driver")
 }
 
+/// Rejects a request for the kernel monotonic clock in a host test.
+///
 /// # Safety
-/// Retains the kernel clock ABI; host fixtures must supply clock observations explicitly.
+/// The kernel call requires a writable counter output. The stub does not write it.
+///
 /// # Panics
-/// Fails if a host fixture reaches this kernel-only boundary.
+/// Always panics so the caller cannot mistake a fixture value for elapsed kernel time.
 #[cfg(test)]
 #[expect(
     unsafe_code,
-    reason = "the host stand-in keeps the `unsafe fn` signature of the native import it replaces, so callers compile unchanged under `cfg(test)`"
+    reason = "the monotonic clock call site supplies a raw counter output as well as reading the return value"
 )]
 #[expect(
     non_snake_case,
@@ -201,15 +223,18 @@ pub(crate) unsafe fn KeQueryInterruptTimePrecise(_counter: *mut u64) -> u64 {
 #[cfg(not(test))]
 pub(crate) use wdk_sys::ntddk::MmMapLockedPagesSpecifyCache;
 
-/// Host fixtures can describe already mapped buffers but cannot map physical kernel pages.
+/// Host fixtures must supply an already mapped buffer for an MDL transfer.
+///
 /// # Safety
-/// Retains the production argument contract; reaching this kernel-only branch fails the host test.
+/// Production calls require an active IRP with locked pages and no conflicting borrow of
+/// its MDL while the mapping changes. This stub does not access the MDL.
+///
 /// # Panics
-/// Always fails if a host test reaches the physical-page mapping boundary.
+/// Always panics rather than attempting to map physical pages from a host process.
 #[cfg(test)]
 #[expect(
     unsafe_code,
-    reason = "the host stand-in keeps the `unsafe fn` signature of the native import it replaces, so callers compile unchanged under `cfg(test)`"
+    reason = "the production call may update mapping fields through a raw MDL pointer"
 )]
 #[expect(
     non_snake_case,
@@ -299,20 +324,21 @@ unsafe extern "system" {
 #[cfg(test)]
 #[expect(
     unsafe_code,
-    reason = "the host stand-in keeps the `unsafe fn` signature of the native import it replaces, so callers compile unchanged under `cfg(test)`"
+    reason = "the secure create call site still passes raw device, security descriptor string and GUID pointers"
 )]
 #[expect(
     non_snake_case,
-    reason = "the host stand-in keeps the kernel export's identifier so `cfg(test)` substitutes it for the `wdk_sys` import by name"
+    reason = "the test stub replaces the wdmsec declaration of `WdmlibIoCreateDeviceSecure` by name"
 )]
 #[expect(
     clippy::too_many_arguments,
     reason = "the stand-in mirrors every parameter of the external `WdmlibIoCreateDeviceSecure` ABI"
 )]
-/// Host-test stand-in for a kernel-library boundary that production links and checks separately.
-/// # Safety
+/// Returns `STATUS_NOT_SUPPORTED` without creating a control device in host tests.
 ///
-/// The arguments retain the production FFI shape but are never dereferenced by this stand-in.
+/// # Safety
+/// Production callers keep the driver, generated strings and class GUID live and supply a
+/// writable device output. This stub neither reads the inputs nor writes the output.
 pub(crate) unsafe fn WdmlibIoCreateDeviceSecure(
     _driver: wdk_sys::PDRIVER_OBJECT,
     _extension_size: wdk_sys::ULONG,

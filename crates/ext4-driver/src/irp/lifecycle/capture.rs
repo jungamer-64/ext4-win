@@ -2536,7 +2536,7 @@ mod tests {
             };
             stack.Parameters.Read.Length = 8192;
             let target = unsafe {
-                // SAFETY: Local fixture allocations and their buffers outlive every request use.
+                // SAFETY: The local file, IRP and stack stay fixed through MDL completion.
                 build_target(&raw mut device, &raw mut irp, &raw mut stack)
             }
             .ok_or(DriverError::InvalidParameter)?;
@@ -2596,7 +2596,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "the test retains initialized native fixture allocations through all request access"
+        reason = "each cleanup or close target borrows local device, file and IRP identities through capture"
     )]
     fn lifecycle_requests_capture_allocation_free_identities() {
         let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -2612,7 +2612,7 @@ mod tests {
                 ..wdk_sys::IO_STACK_LOCATION::default()
             };
             let target = unsafe {
-                // SAFETY: Local fixture allocations and their buffers outlive every request use.
+                // SAFETY: The file and each local IRP stack outlive cleanup or close capture.
                 build_target(&raw mut device, &raw mut irp, &raw mut stack)
             };
             assert!(target.is_some());
@@ -2636,7 +2636,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "the test retains initialized native fixture allocations through all request access"
+        reason = "the captured lock key compares raw file addresses kept live by this fixture"
     )]
     fn lock_control_capture_is_file_scoped() {
         let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -2649,7 +2649,7 @@ mod tests {
             ..wdk_sys::IO_STACK_LOCATION::default()
         };
         let target = unsafe {
-            // SAFETY: Local fixture allocations and their buffers outlive every request use.
+            // SAFETY: The local lock stack and its file remain live through key comparison.
             build_target(&raw mut device, &raw mut irp, &raw mut stack)
         };
         assert!(target.is_some());
@@ -2678,7 +2678,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "the test retains initialized native fixture allocations through all request access"
+        reason = "the fixture keeps each published stack live while comparing captured and later dispatch codes"
     )]
     fn prepared_major_and_minor_classification_is_sealed() {
         let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -2691,7 +2691,7 @@ mod tests {
             ..wdk_sys::IO_STACK_LOCATION::default()
         };
         let target = unsafe {
-            // SAFETY: Local fixture allocations and their buffers outlive every request use.
+            // SAFETY: The read stack stays in place; its major changes only after capture.
             build_target(&raw mut device, &raw mut irp, &raw mut stack)
         };
         assert!(target.is_some());
@@ -2725,7 +2725,7 @@ mod tests {
             ..Default::default()
         };
         let target = unsafe {
-            // SAFETY: Local fixture allocations and their buffers outlive every request use.
+            // SAFETY: The query arm is initialized and the stack outlives both minor checks.
             build_target(&raw mut device, &raw mut irp, &raw mut stack)
         };
         assert!(target.is_some());
@@ -2756,7 +2756,7 @@ mod tests {
             ..wdk_sys::IO_STACK_LOCATION::default()
         };
         let target = unsafe {
-            // SAFETY: Local fixture allocations and their buffers outlive every request use.
+            // SAFETY: The mount stack remains live; only the later minor value is changed.
             build_target(&raw mut device, &raw mut irp, &raw mut stack)
         };
         assert!(target.is_some());
@@ -2824,7 +2824,7 @@ mod tests {
                 }
                 let stack_address = &raw mut stack;
                 let received = unsafe {
-                    // SAFETY: Local fixture allocations and their buffers outlive every request use.
+                    // SAFETY: The file and buffered prefix outlive all transfer borrows.
                     build_target(&raw mut device, &raw mut irp, stack_address)
                 }
                 .ok_or(DriverError::InvalidParameter)?;
@@ -2933,7 +2933,7 @@ mod tests {
         let irp_address = &raw mut irp;
         let stack_address = &raw mut stack;
         let target = unsafe {
-            // SAFETY: Local fixture allocations and their buffers outlive every request use.
+            // SAFETY: The saved IRP and stack addresses and the output stay live through the read.
             build_target(&raw mut device, irp_address, stack_address)
         };
         assert!(target.is_some());
@@ -3009,7 +3009,7 @@ mod tests {
         let irp_address = &raw mut irp;
         let stack_address = &raw mut stack;
         let target = unsafe {
-            // SAFETY: Local fixture allocations and their buffers outlive every request use.
+            // SAFETY: The input and raw stack pointers stay live; no copy overlaps a fixture write.
             build_target(&raw mut device, irp_address, stack_address)
         };
         assert!(target.is_some());
@@ -3084,7 +3084,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "the test retains initialized native fixture allocations through all request access"
+        reason = "each local MDL points into the retained input array for the entire write-window copy"
     )]
     fn prepared_write_requires_an_exactly_covering_mdl_mapping() {
         let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -3121,7 +3121,7 @@ mod tests {
                 ..Default::default()
             };
             let target = unsafe {
-                // SAFETY: Local fixture allocations and their buffers outlive every request use.
+                // SAFETY: The local IRP, MDL and its input array remain live through the copy.
                 build_target(&raw mut device, &raw mut irp, &raw mut stack)
             };
             assert!(target.is_some());
@@ -3155,7 +3155,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "the test retains initialized native fixture allocations through all request access"
+        reason = "the fixture retains the write stack and IRP through capture without supplying a data mapping"
     )]
     fn prepared_write_mapping_is_required_exactly_for_nonempty_input() {
         let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -3176,7 +3176,7 @@ mod tests {
                 ..Default::default()
             };
             let target = unsafe {
-                // SAFETY: Local fixture allocations and their buffers outlive every request use.
+                // SAFETY: This stack stays live; capture receives no MDL or system buffer.
                 build_target(&raw mut device, &raw mut irp, &raw mut stack)
             };
             assert!(target.is_some());
@@ -3227,7 +3227,7 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "the test retains initialized native fixture allocations through all request access"
+        reason = "the fixture keeps both file addresses distinct and live when checking file and device cancellation keys"
     )]
     fn cancellation_key_filters_file_and_device_requests() {
         let mut device = wdk_sys::DEVICE_OBJECT::default();
@@ -3240,7 +3240,7 @@ mod tests {
             ..wdk_sys::IO_STACK_LOCATION::default()
         };
         let target = unsafe {
-            // SAFETY: Local fixture allocations and their buffers outlive every request use.
+            // SAFETY: The create stack retains the local file address through both key checks.
             build_target(&raw mut device, &raw mut irp, &raw mut stack)
         };
         assert!(target.is_some());
@@ -3272,7 +3272,7 @@ mod tests {
                 ..wdk_sys::IO_STACK_LOCATION::default()
             };
             let target = unsafe {
-                // SAFETY: Local fixture allocations and their buffers outlive every request use.
+                // SAFETY: The device and local stack outlive the request; no file is supplied.
                 build_target(&raw mut device, &raw mut irp, &raw mut stack)
             };
             assert!(target.is_some());
@@ -3552,7 +3552,7 @@ mod tests {
             ..wdk_sys::IO_STACK_LOCATION::default()
         };
         let target = unsafe {
-            // SAFETY: Local fixture allocations and their buffers outlive every request use.
+            // SAFETY: The local create stack and IRP remain fixed until queue context removal.
             build_target(&raw mut device, &raw mut irp, &raw mut stack)
         };
         let kernel_irp = unsafe {
