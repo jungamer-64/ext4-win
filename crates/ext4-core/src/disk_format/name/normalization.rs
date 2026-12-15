@@ -15,6 +15,29 @@ const RECORD_BYTES: usize = 16;
 /// Minimum output byte lower bound that warrants a second scalar pass for reservation.
 const MIN_EXACT_OUTPUT_BYTES: usize = 32;
 
+/// A temporary scalar and its canonical ordering class in one word.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct OrderedScalar(u32);
+
+impl OrderedScalar {
+    /// The valid scalar fits below bit 24, leaving the high byte for the class.
+    fn new(scalar: char, class: u8) -> Self {
+        Self(u32::from(scalar) | (u32::from(class) << 24))
+    }
+
+    /// Reads the stored combining class without decoding the scalar.
+    const fn class(self) -> u8 {
+        let [_, _, _, class] = self.0.to_le_bytes();
+        class
+    }
+
+    /// Recovers the admitted scalar through checked Unicode decoding.
+    const fn scalar(self) -> Option<char> {
+        char::from_u32(self.0 & 0x00ff_ffff)
+    }
+}
+
 /// Borrowed immutable table sections; offsets never escape their originating byte domain.
 #[derive(Clone, Copy, Debug)]
 struct Table {
@@ -117,7 +140,7 @@ impl Table {
     /// # Errors
     /// Preserves allocation, malformed artifact and invalid Unicode errors.
     fn apply(self, input: &str) -> Result<NameKey<'_>> {
-        let mut output = Vec::new();
+        let mut output = Vec::<OrderedScalar>::new();
         let mut segment_start = 0_usize;
         let mut first_record = None;
         for (offset, cp) in input.char_indices() {
@@ -152,16 +175,17 @@ impl Table {
                 let mut at = output.len();
                 if class != 0 {
                     while at > segment_start {
-                        let (_, prior) = output
+                        let prior = output
                             .get(at.checked_sub(1).ok_or(Error::ArithmeticOverflow)?)
-                            .ok_or(Error::InvalidName)?;
-                        if *prior == 0 || *prior <= class {
+                            .ok_or(Error::InvalidName)?
+                            .class();
+                        if prior == 0 || prior <= class {
                             break;
                         }
                         at = at.checked_sub(1).ok_or(Error::ArithmeticOverflow)?;
                     }
                 }
-                output.try_insert(at, (mapped, class))?;
+                output.try_insert(at, OrderedScalar::new(mapped, class))?;
                 if class == 0 {
                     segment_start = output.len();
                 }
@@ -191,21 +215,22 @@ pub(super) fn fold(bytes: &[u8]) -> Result<NameKey<'_>> {
 }
 /// Appends the ordered suffix to the unchanged prefix through fallible byte growth.
 /// # Errors
-/// Returns allocation failure.
-fn encode(prefix: &[u8], scalars: Vec<(char, u8)>) -> Result<Vec<u8>> {
+/// Returns allocation failure or an invalid scalar in the scratch buffer.
+fn encode(prefix: &[u8], scalars: Vec<OrderedScalar>) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     // Prefix-only and short keys do not need another scalar pass. A failed
     // reservation leaves the unchanged fallible appends to decide the result.
     if !scalars.is_empty()
         && prefix.len().saturating_add(scalars.len()) >= MIN_EXACT_OUTPUT_BYTES
-        && let Some(length) = scalars.iter().try_fold(prefix.len(), |length, (cp, _)| {
-            length.checked_add(cp.len_utf8())
+        && let Some(length) = scalars.iter().try_fold(prefix.len(), |length, row| {
+            length.checked_add(row.scalar()?.len_utf8())
         })
     {
         output.try_reserve_exact(length).unwrap_or_default();
     }
     output.try_extend_from_slice(prefix)?;
-    for (cp, _) in scalars {
+    for row in scalars {
+        let cp = row.scalar().ok_or(Error::InvalidName)?;
         let mut bytes = [0; 4];
         output.try_extend_from_slice(cp.encode_utf8(&mut bytes).as_bytes())?;
     }
@@ -234,6 +259,18 @@ mod tests {
         superblock::{DirectoryHashSeed, DirectoryHashSignedness, DirectoryHashVersion},
     };
 
+    /// # Panics
+    /// Fails if a scratch row exceeds four bytes or unpacking changes either field.
+    #[test]
+    fn ordered_scalar_round_trips_in_one_word() {
+        assert_eq!(core::mem::size_of::<OrderedScalar>(), 4);
+        for (scalar, class) in [('\0', 0), ('\u{0301}', 230), ('\u{10ffff}', u8::MAX)] {
+            let row = OrderedScalar::new(scalar, class);
+            assert_eq!(row.scalar(), Some(scalar));
+            assert_eq!(row.class(), class);
+        }
+    }
+
     /// Checks normalized key bytes and hashes without changing the stored spelling.
     ///
     /// # Errors
@@ -261,6 +298,10 @@ mod tests {
                 alloc::format!("{prefix}\u{6771}\u{301}\u{323}ass"),
             ),
             ("\u{0390}".repeat(85), "\u{03b9}\u{0308}\u{0301}".repeat(85)),
+            (
+                "A\u{0301}\u{0308}\u{0323}".into(),
+                "a\u{0323}\u{0301}\u{0308}".into(),
+            ),
             (alloc::format!("{prefix}\u{200d}"), prefix.clone()),
         ] {
             let name = Ext4Name::new(input.as_bytes())?;
