@@ -1441,24 +1441,54 @@ fn zero_range_keeps_inline_bytes_and_rejects_reversed_bounds() -> Result<()> {
 
 #[test]
 fn reinitializing_a_zeroed_block_never_exposes_retired_payload() -> Result<()> {
+    for flags in [0x0008_0000, 0x0008_4000] {
+        check_reinitializing_a_zeroed_block(flags)?;
+    }
+    Ok(())
+}
+
+/// Checks full-block retained zeroing and subsequent writes in both data persistence modes.
+fn check_reinitializing_a_zeroed_block(flags: u32) -> Result<()> {
     use ext4_core::ZeroRangeAllocation;
     let mut fixture = Fixture::new()?;
     let id = fixture.a;
+    let node = NodeId::File(id);
+    fixture.disk.encode_inode(node, flags, None)?;
+    fixture.cache = MetadataCache::try_new(&fixture.epoch)?;
     let width = fixture.epoch.geometry().block_size().bytes();
     let mut contents = vec![0x77; usize::try_from(width).map_err(|_| Error::ArithmeticOverflow)?];
     fixture.mutate(|pass| {
         let file = pass.file(id)?;
         pass.write_file_range(file, FileOffset::ZERO, &contents)
     })?;
+    let before = fixture.read(|pass| pass.load_node_metadata(node))?;
+    let allocation = fixture
+        .read(|pass| pass.node_data_allocation(node, FileOffset::ZERO))?
+        .ok_or(Error::InvalidExtentTree)?;
+    assert!(allocation.physical().is_some());
+    assert_eq!(allocation.end(), FileOffset::from_bytes(u64::from(width)));
     fixture.mutate(|pass| {
         let file = pass.file(id)?;
         pass.zero_file_range(
             file,
             FileOffset::ZERO,
-            FileOffset::from_bytes(u64::from(width)),
+            FileOffset::from_bytes(u64::MAX),
             ZeroRangeAllocation::Retain,
         )
     })?;
+    fixture.remount()?;
+    let after = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(after.size(), before.size());
+    assert_eq!(after.allocation_size(), before.allocation_size());
+    assert_eq!(
+        fixture.read(|pass| pass.node_data_allocation(node, FileOffset::ZERO))?,
+        Some(allocation)
+    );
+    assert_eq!(
+        fixture.read(|pass| pass.read_file(id, FileOffset::ZERO, &mut contents))?,
+        ReadBytes::from_usize(contents.len())
+    );
+    assert!(contents.iter().all(|&byte| byte == 0));
     fixture.mutate(|pass| {
         let file = pass.file(id)?;
         pass.write_file_range(file, FileOffset::from_bytes(5), b"Z")

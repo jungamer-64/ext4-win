@@ -619,6 +619,28 @@ impl MutableExtentTree {
     /// # Errors
     /// Preserves allocation, extent-length and coordinate overflow failures before publication.
     pub(crate) fn set_initialized_prefix(&mut self, blocks: u64) -> Result<()> {
+        if self.try_set_initialized_prefix_in_place(blocks)? {
+            return Ok(());
+        }
+        let mut replacement = Vec::new();
+        for extent in &self.extents {
+            let mut start = extent.logical_start().as_u64();
+            let end = extent.end_logical();
+            while start < end {
+                let (piece, count) = extent.initialization_piece(start, end, blocks)?;
+                replacement.try_push(piece)?;
+                start = start.checked_add(count).ok_or(Error::ArithmeticOverflow)?;
+            }
+        }
+        normalize_extents(&mut replacement)?;
+        self.extents = replacement;
+        Ok(())
+    }
+
+    /// Changes a bounded singleton run without reallocating, leaving the tree untouched on a miss.
+    /// # Errors
+    /// Preserves checked logical and physical coordinates and the extent length before replacement.
+    pub(crate) fn try_set_initialized_prefix_in_place(&mut self, blocks: u64) -> Result<bool> {
         if self.extents.capacity() <= INODE_ROOT_ENTRY_CAPACITY
             && let [extent] = self.extents.as_mut_slice()
         {
@@ -638,23 +660,11 @@ impl MutableExtentTree {
                     && already_normalized(core::slice::from_ref(&piece))
                 {
                     *extent = piece;
-                    return Ok(());
+                    return Ok(true);
                 }
             }
         }
-        let mut replacement = Vec::new();
-        for extent in &self.extents {
-            let mut start = extent.logical_start().as_u64();
-            let end = extent.end_logical();
-            while start < end {
-                let (piece, count) = extent.initialization_piece(start, end, blocks)?;
-                replacement.try_push(piece)?;
-                start = start.checked_add(count).ok_or(Error::ArithmeticOverflow)?;
-            }
-        }
-        normalize_extents(&mut replacement)?;
-        self.extents = replacement;
-        Ok(())
+        Ok(false)
     }
 
     /// Splits an unwritten run to initialize exactly one block. The owning transaction stages

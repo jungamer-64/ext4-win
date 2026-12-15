@@ -745,8 +745,19 @@ impl MutationResolvePass<'_, '_, '_> {
         {
             return Ok(());
         }
+        // Retaining the only run wholly covered by the zero range can change just
+        // its initialization state. Split and oversized runs still rebuild below.
+        if allocation == ZeroRangeAllocation::Retain
+            && let [extent] = extents
+            && first <= extent.logical_start().as_u64()
+            && extent.end_logical() <= stop
+            && extent.initialization() == ExtentInitialization::Initialized
+            && tree.try_set_initialized_prefix_in_place(0)?
+        {
+            return Ok(());
+        }
         let mut kept = Vec::new();
-        for extent in extents.iter().copied() {
+        for extent in tree.extents().iter().copied() {
             let start = extent.logical_start().as_u64();
             let end = extent.end_logical();
             let left = first.max(start);
@@ -1693,6 +1704,71 @@ mod tests {
     use super::*;
     use crate::disk::storage::StorageTranscript;
     use crate::protection::TestCryptographicOperation;
+
+    /// Changes a fully covered initialized run to unwritten without replacing its allocation.
+    ///
+    /// # Errors
+    /// Propagates fixture geometry and checked extent construction or zeroing failures.
+    ///
+    /// # Panics
+    /// Fails if a whole run moves, a partial range changes either neighbor, or storage is released.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "pointer identity and unchanged neighboring mappings are assertions over fallible extent edits"
+    )]
+    fn whole_retained_zero_range_reuses_the_extent_slot() -> Result<()> {
+        let geometry = super::super::allocation_range_tests::bigalloc_geometry()?;
+        let mut transcript = StorageTranscript::new(
+            crate::StorageTarget::Filesystem,
+            DeviceLength::from_bytes(4095 * 1024),
+        );
+        let keys = FscryptKeySet::empty();
+        let clusters = ClusterReferenceIndex::empty_fixture();
+        let view = EpochReadView::recovery(
+            OperationDevice::new(&mut transcript),
+            geometry,
+            &keys,
+            Some(&clusters),
+        );
+        let mut crypto = TestCryptographicOperation;
+        let mut pass = MutationResolvePass::begin(
+            view,
+            Ext4Timestamp::from_seconds(0),
+            &mut crypto,
+            crate::volume::trim::AllocationExclusions::unreserved(),
+        );
+        let start = LogicalBlock::from_u32(4);
+        let length = ExtentLength::new(3)?;
+        let physical = BlockAddress::new(100);
+        let run = Extent::initialized(start, length, physical);
+        let mut tree = MutableExtentTree::from_extents(memory::copied_slice(&[run])?)?;
+        let storage = tree.extents().as_ptr();
+        pass.zero_covered_blocks(&mut tree, 2, 8, ZeroRangeAllocation::Retain)?;
+        assert_eq!(tree.extents().as_ptr(), storage);
+        assert_eq!(
+            tree.extents(),
+            [Extent::uninitialized(start, length, physical)]
+        );
+
+        let mut partial = MutableExtentTree::from_extents(memory::copied_slice(&[run])?)?;
+        pass.zero_covered_blocks(&mut partial, 5, 6, ZeroRangeAllocation::Retain)?;
+        assert_eq!(
+            partial.extents(),
+            [
+                run.subrange(4, 5)?,
+                Extent::uninitialized(
+                    LogicalBlock::from_u32(5),
+                    ExtentLength::new(1)?,
+                    BlockAddress::new(101),
+                ),
+                run.subrange(6, 7)?,
+            ]
+        );
+        assert!(pass.mutation.cluster_deltas.is_empty());
+        assert!(pass.mutation.block_bitmap_updates.is_empty());
+        Ok(())
+    }
 
     /// Retains an unwritten tail by one byte, by its exact end and by growing the reservation.
     ///
