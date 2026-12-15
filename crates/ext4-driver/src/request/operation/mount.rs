@@ -2,7 +2,8 @@
 
 use super::*;
 
-/// Explicit ownership phase of one mount request.
+/// Retains the mount IRP across the primary probe and any external-journal discovery.
+/// Shared candidate probes and exclusive revalidation use separate device contexts.
 #[derive(Debug)]
 enum MountRequestState {
     /// Independent physical write observation after primary geometry, before UUID policy selection.
@@ -145,10 +146,11 @@ struct ExclusiveExternalProbeContext {
     lease: ExternalJournalStorage,
 }
 
-/// Mount admission driven entirely by private-IRP completion events.
+/// Mount admission resumes on lower completions and, for an external journal, on the
+/// worker result from opening the selected candidate.
 #[derive(Debug)]
 struct MountRequestOperation {
-    /// Current consuming ownership phase.
+    /// Retains the mount IRP while the open worker handles only the selected journal.
     state: MountRequestState,
     /// Mount admission retained across lower I/O until publication transfers census membership.
     reservation: crate::state::MountReservation<'static>,
