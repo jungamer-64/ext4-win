@@ -848,7 +848,8 @@ impl FscryptContentsKey {
     /// Encrypts one fscrypt contents data unit in place.
     ///
     /// # Errors
-    /// Returns an error when the data unit is smaller than one AES block or CNG rejects it.
+    /// Rejects a data unit shorter than one AES block, then propagates XTS encryption errors
+    /// from the supplied provider.
     pub(crate) fn encrypt_block(
         &self,
         logical_block: u64,
@@ -864,7 +865,8 @@ impl FscryptContentsKey {
     /// Decrypts one fscrypt contents data unit in place.
     ///
     /// # Errors
-    /// Returns an error when the data unit is smaller than one AES block or CNG rejects it.
+    /// Rejects a data unit shorter than one AES block, then propagates XTS decryption errors
+    /// from the supplied provider.
     pub(crate) fn decrypt_block(
         &self,
         logical_block: u64,
@@ -903,7 +905,8 @@ impl FscryptFilenamesKey {
     /// Encrypts a plaintext filename using fscrypt AES-256-CBC-CS3.
     ///
     /// # Errors
-    /// Returns an error when the name, allocation, or CNG operation fails.
+    /// Requires 1 to 255 plaintext bytes. Padding arithmetic, allocation or the supplied
+    /// provider's CBC-CS3 encryption can fail.
     pub(crate) fn encrypt_filename(
         &self,
         plaintext: &[u8],
@@ -925,8 +928,8 @@ impl FscryptFilenamesKey {
     /// Decrypts a ciphertext filename using fscrypt AES-256-CBC-CS3.
     ///
     /// # Errors
-    /// Returns an error when the ciphertext, allocation, CNG operation, or recovered padding is
-    /// invalid.
+    /// Requires 16 to 255 bytes of ciphertext. Scratch allocation or provider decryption can
+    /// fail. After stripping trailing zeros, the name must be nonempty and contain no NUL.
     pub(crate) fn decrypt_filename(
         &self,
         ciphertext: &[u8],
