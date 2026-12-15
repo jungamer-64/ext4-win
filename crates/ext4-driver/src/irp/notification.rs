@@ -413,7 +413,8 @@ impl Drop for NotificationPermit {
 
 /// Copies terminal ownership out and releases callback storage before upper-driver reentry.
 /// # Safety
-/// Context must be the unique slot published once through NotificationPermit::queue_job.
+/// `context` must identify the unique occupied slot published by `NotificationPermit::queue_job`.
+/// The worker or DPC must take that job and its rundown lease exactly once.
 #[expect(
     unsafe_code,
     reason = "native callback entry owns all reserved payloads until atomic slot release"
@@ -449,9 +450,10 @@ unsafe fn take_notification(context: wdk_sys::PVOID) -> (NotificationJob, Comple
     (job, lease)
 }
 
-/// Executes terminal notification at PASSIVE_LEVEL while the volume actor remains available.
+/// Completes an IRP or forwards a query-remove request on the passive worker.
 /// # Safety
-/// `context` must be the unique slot queued by NotificationPermit::queue.
+/// `context` must be the worker slot transferred by `NotificationPermit::queue_job` with a
+/// completion, volume event or query-remove job and its live rundown lease.
 #[expect(
     unsafe_code,
     reason = "the I/O Manager transfers the queued permit to this PASSIVE_LEVEL callback"
@@ -552,7 +554,8 @@ impl IrpNotification {
 
 /// Completes IRPs that native workers may be waiting on, including I/O Manager verify.
 /// # Safety
-/// The native DPC must return the final-address slot initialized by NotificationSlot.
+/// `context` must be the resident DPC slot published for a `Complete` job with its rundown
+/// lease. Volume notifications and query-remove forwarding belong to the passive worker.
 #[expect(
     unsafe_code,
     reason = "the DPC owns a status-prepared IRP and resident notification slot"
