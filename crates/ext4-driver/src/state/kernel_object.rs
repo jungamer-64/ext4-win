@@ -100,7 +100,8 @@ impl KernelDevice {
     /// Returns the device transfer buffer alignment advertised by the I/O Manager.
     /// # Errors
     ///
-    /// Returns an error when the device object is invalid or its alignment mask is malformed.
+    /// Rejects a mask that cannot be converted to a power-of-two byte alignment. The device is
+    /// already retained; this call reads its alignment field rather than validating the device.
     #[expect(
         unsafe_code,
         reason = "reads the alignment requirement of the I/O Manager-owned DEVICE_OBJECT through its raw pointer"
@@ -307,7 +308,8 @@ impl DataTransferMode {
     /// Validates one read/write byte range for this handle.
     /// # Errors
     ///
-    /// Returns an error when no-intermediate buffering requires stricter alignment.
+    /// Direct I/O rejects a byte offset or length that is not a whole number of sectors. Cached
+    /// I/O imposes no sector constraint here.
     pub(crate) fn validate_range(self, byte_offset: u64, byte_count: usize) -> DriverResult<()> {
         match self {
             Self::Cached => Ok(()),
@@ -318,7 +320,8 @@ impl DataTransferMode {
     /// Validates one persistent FILE_OBJECT byte position for this handle.
     /// # Errors
     ///
-    /// Returns an error when no-intermediate buffering requires sector alignment.
+    /// Direct I/O returns `InvalidParameter` for a position between sector boundaries. Cached
+    /// positions bypass this check.
     pub(crate) fn validate_position(self, byte_offset: u64) -> DriverResult<()> {
         match self {
             Self::Cached => Ok(()),
@@ -329,7 +332,8 @@ impl DataTransferMode {
     /// Validates a non-empty transfer buffer for this handle.
     /// # Errors
     ///
-    /// Returns an error when no-intermediate buffering requires stricter alignment.
+    /// Direct I/O rejects a buffer address that violates the device alignment mask. Cached I/O
+    /// bypasses this address check.
     pub(crate) fn validate_buffer(self, address: NonNull<u8>) -> DriverResult<()> {
         match self {
             Self::Cached => Ok(()),
