@@ -109,6 +109,94 @@ fn initialized_overwrites_preserve_charge_and_read_back_after_remount() -> Resul
 }
 
 #[test]
+fn mixed_overwrite_fills_a_hole_or_unwritten_extent_without_extending() -> Result<()> {
+    const WIDTH: usize = 4096;
+    let at = |bytes| {
+        u64::try_from(bytes)
+            .map(FileOffset::from_bytes)
+            .map_err(|_| Error::ArithmeticOverflow)
+    };
+    let gap = at(2 * WIDTH)?;
+    let start = WIDTH - 1;
+    let payload = vec![b'W'; 2 * WIDTH + 2];
+    let end = start + payload.len();
+    let eof = 11 * WIDTH + b"right".len();
+
+    for reserved in [false, true] {
+        let mut fixture = Fixture::new()?;
+        let file = fixture.a;
+        let node = NodeId::File(file);
+        fixture.mutate(|pass| {
+            let target = pass.file(file)?;
+            if reserved {
+                pass.reserve_file_allocation(
+                    target,
+                    FileAllocationSize::from_bytes(at(12 * WIDTH)?.bytes()),
+                )?;
+            }
+            pass.write_file_range(target, FileOffset::ZERO, &[b'L'; 2 * WIDTH])?;
+            for block in [3, 5, 7, 9, 11] {
+                pass.write_file_range(target, at(block * WIDTH)?, b"right")?;
+            }
+            Ok(())
+        })?;
+        fixture.remount()?;
+        let depth = fixture_inode_offset(&fixture.disk, node)?
+            .checked_add(46)
+            .ok_or(Error::ArithmeticOverflow)?;
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, depth)? & 0xffff, 1);
+
+        let mapping = |fixture: &mut Fixture| {
+            fixture
+                .read(|pass| pass.node_data_allocation(node, gap))?
+                .ok_or(Error::InvalidExtentTree)
+        };
+        let before = fixture.read(|pass| pass.load_node_metadata(node))?;
+        let before_gap = mapping(&mut fixture)?;
+        assert_eq!(before.size().bytes(), at(eof)?.bytes());
+        assert_eq!(before_gap.physical().is_some(), reserved);
+
+        let mut expected = vec![0xff; eof];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut expected))?,
+            ReadBytes::from_usize(eof)
+        );
+        assert_eq!(
+            expected.get(2 * WIDTH - 2..2 * WIDTH + 2),
+            Some(b"LL\0\0".as_slice())
+        );
+        expected
+            .get_mut(start..end)
+            .ok_or(Error::DeviceRange)?
+            .fill(b'W');
+        fixture.mutate(|pass| {
+            let target = pass.file(file)?;
+            pass.write_file_range(target, at(start)?, &payload)
+        })?;
+        fixture.remount()?;
+
+        let after = fixture.read(|pass| pass.load_node_metadata(node))?;
+        let after_gap = mapping(&mut fixture)?;
+        assert_eq!(after.size(), before.size());
+        assert_eq!(
+            after.allocation_size().bytes(),
+            before.allocation_size().bytes() + if reserved { 0 } else { at(WIDTH)?.bytes() }
+        );
+        assert!(after_gap.physical().is_some());
+        if reserved {
+            assert_eq!(after_gap.physical(), before_gap.physical());
+        }
+        let mut actual = vec![0xff; eof];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+            ReadBytes::from_usize(eof)
+        );
+        assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn repeated_sparse_writes_publish_the_latest_external_extent_tree() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;

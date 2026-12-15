@@ -202,6 +202,12 @@ impl MutationResolvePass<'_, '_, '_> {
                 match cursor.map(logical, &mut source)? {
                     BlockMapping::Physical(physical) => physical,
                     BlockMapping::Uninitialized | BlockMapping::Hole => {
+                        if !blocks.is_empty() {
+                            // The allocation path reloads the extent tree and never consumes
+                            // this decoded route or the partially mapped overwrite.
+                            drop(blocks);
+                            drop(cursor);
+                        }
                         return Ok(FileWritePlan::AllocationChange(
                             self.mutation.mutable_extent_tree(inode)?,
                         ));
