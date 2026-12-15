@@ -235,12 +235,12 @@ impl QuotaFileEdit {
         view: &mut EpochReadView<'_, '_>,
         page: QuotaPage,
     ) -> Result<PageImage> {
-        let mut bytes = memory::repeated_vec(0, QUOTA_PAGE_BYTES)?;
-        let physical = self.stream.load_page(view, page, &mut bytes)?;
+        // Allocate the owned postimage only after the exact read completes.
+        let (physical, bytes) = self.stream.buffered_page(view, page)?;
         Ok(PageImage {
             page,
             physical: Some(physical),
-            bytes,
+            bytes: memory::copied_slice(bytes)?,
         })
     }
 

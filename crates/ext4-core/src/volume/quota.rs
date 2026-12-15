@@ -92,19 +92,7 @@ impl QuotaStream {
         })
     }
 
-    /// Resolves and loads an existing initialized page in the immutable epoch.
-    /// # Errors
-    /// Returns an invalid mapping, suspends for lower I/O, or propagates a lower failure.
-    pub(super) fn load_page(
-        &mut self,
-        view: &mut EpochReadView<'_, '_>,
-        page: QuotaPage,
-        bytes: &mut [u8],
-    ) -> Result<ByteOffset> {
-        read_page(view, &mut self.mapping, page, bytes)
-    }
-
-    /// Borrows a committed routing page until the stream's next read.
+    /// Borrows a committed page until the stream's next read.
     /// # Errors
     /// Propagates mapping, observation and metadata I/O failures.
     pub(super) fn buffered_page(
