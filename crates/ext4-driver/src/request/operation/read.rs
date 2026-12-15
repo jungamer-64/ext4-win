@@ -203,8 +203,8 @@ impl ReadRequestOperation {
     /// Allocates and initializes one read operation while preserving IRP ownership on failure.
     /// # Errors
     ///
-    /// Returns the still-owned IRP when mounted-state lookup, crypto acquisition, or
-    /// operation allocation fails.
+    /// Returns the IRP to the caller if request preparation, the initial oplock lease,
+    /// crypto acquisition or operation allocation fails. FsRtl has not taken the IRP.
     fn try_new(
         mut owned: OwnedIrp,
         kind: ReadRequestKind,
