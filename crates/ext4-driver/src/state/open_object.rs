@@ -255,7 +255,7 @@ impl NormalizedNameAccess {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Cleanup lifecycle of one successfully opened FILE_OBJECT.
-enum HandleLifecycleState {
+pub(crate) enum HandleLifecycleState {
     /// The share claim and cleanup-owned resources are active.
     OpenHandle,
     /// Cleanup owns the one-way release transition.
@@ -279,21 +279,6 @@ impl HandleLifecycleState {
             Self::ClosedHandle => 4,
         }
     }
-}
-
-/// Admission-visible projection of one FILE_OBJECT lifecycle.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum HandleAdmissionState {
-    /// Ordinary handle requests remain legal.
-    OpenHandle,
-    /// CLEANUP closed ordinary admission and waits for terminal release effects.
-    CleanupDraining,
-    /// CLEANUP completed; only typed post-cleanup requests and CLOSE remain legal.
-    CleanedHandle,
-    /// CLOSE owns terminal context detachment.
-    ClosingHandle,
-    /// CLOSE consumed the handle; no further request is legal.
-    ClosedHandle,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -363,32 +348,21 @@ impl HandleLifecycle {
     }
 
     /// Closes ordinary request admission at CLEANUP dispatch entry.
-    fn begin_cleanup_admission(&self) -> HandleAdmissionState {
+    fn begin_cleanup_admission(&self) -> HandleLifecycleState {
         match self.state.compare_exchange(
             HandleLifecycleState::OpenHandle.as_raw(),
             HandleLifecycleState::CleanupDraining.as_raw(),
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => HandleAdmissionState::CleanupDraining,
+            Ok(_) => HandleLifecycleState::CleanupDraining,
             Err(value) if value == HandleLifecycleState::CleanupDraining.as_raw() => {
-                HandleAdmissionState::CleanupDraining
+                HandleLifecycleState::CleanupDraining
             }
             Err(value) if value == HandleLifecycleState::CleanedHandle.as_raw() => {
-                HandleAdmissionState::CleanedHandle
+                HandleLifecycleState::CleanedHandle
             }
             Err(_) => KernelWideInconsistency::file_object_lifecycle_corruption().bugcheck(),
-        }
-    }
-
-    /// Returns the lifecycle projection used by ordinary/post-cleanup admission.
-    fn admission_state(&self) -> HandleAdmissionState {
-        match self.state() {
-            HandleLifecycleState::OpenHandle => HandleAdmissionState::OpenHandle,
-            HandleLifecycleState::CleanupDraining => HandleAdmissionState::CleanupDraining,
-            HandleLifecycleState::CleanedHandle => HandleAdmissionState::CleanedHandle,
-            HandleLifecycleState::ClosingHandle => HandleAdmissionState::ClosingHandle,
-            HandleLifecycleState::ClosedHandle => HandleAdmissionState::ClosedHandle,
         }
     }
 
@@ -753,41 +727,6 @@ impl OpenedVolumeHandle {
         }
     }
 
-    /// Closes ordinary admission before cleanup joins the active handle lane.
-    fn begin_cleanup_admission(&self) -> HandleAdmissionState {
-        self.lifecycle.begin_cleanup_admission()
-    }
-
-    /// Returns the admission-visible handle lifecycle.
-    fn admission_state(&self) -> HandleAdmissionState {
-        self.lifecycle.admission_state()
-    }
-
-    /// Begins this volume handle's idempotent cleanup transition.
-    fn begin_cleanup(&self) -> CleanupStart {
-        self.lifecycle.begin_cleanup()
-    }
-
-    /// Publishes completion after its share claim has been removed.
-    fn finish_cleanup(&self) {
-        self.lifecycle.finish_cleanup();
-    }
-
-    /// Closes post-cleanup admission before close joins the active handle lane.
-    fn begin_close_admission(&self, close_kind: FileObjectCloseKind, cleanup_complete: bool) {
-        self.lifecycle
-            .begin_close_admission(close_kind, cleanup_complete);
-    }
-
-    /// Selects the legal terminal close release.
-    fn close_release_plan(
-        &self,
-        close_kind: FileObjectCloseKind,
-        cleanup_complete: bool,
-    ) -> CloseReleasePlan {
-        self.lifecycle
-            .close_release_plan(close_kind, cleanup_complete)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1055,42 +994,6 @@ impl OpenedHandleState {
         self.data_transfer_mode
     }
 
-    /// Closes ordinary admission before cleanup joins the active handle lane.
-    fn begin_cleanup_admission(&self) -> HandleAdmissionState {
-        self.lifecycle.begin_cleanup_admission()
-    }
-
-    /// Returns the admission-visible handle lifecycle.
-    fn admission_state(&self) -> HandleAdmissionState {
-        self.lifecycle.admission_state()
-    }
-
-    /// Begins the idempotent cleanup transition.
-    fn begin_cleanup(&self) -> CleanupStart {
-        self.lifecycle.begin_cleanup()
-    }
-
-    /// Publishes completion after every cleanup-owned release has finished.
-    fn finish_cleanup(&self) {
-        self.lifecycle.finish_cleanup();
-    }
-
-    /// Closes post-cleanup admission before close joins the active handle lane.
-    fn begin_close_admission(&self, close_kind: FileObjectCloseKind, cleanup_complete: bool) {
-        self.lifecycle
-            .begin_close_admission(close_kind, cleanup_complete);
-    }
-
-    /// Selects the legal terminal release for close.
-    fn close_release_plan(
-        &self,
-        close_kind: FileObjectCloseKind,
-        cleanup_complete: bool,
-    ) -> CloseReleasePlan {
-        self.lifecycle
-            .close_release_plan(close_kind, cleanup_complete)
-    }
-
     /// Reuses the descriptor retained by FsRtl or pins a synthetic name on the first request.
     /// # Errors
     ///
@@ -1250,45 +1153,6 @@ impl OpenedHandle {
     /// Returns retained `FILE_WRITE_ATTRIBUTES` authority.
     const fn file_attributes_write_access(&self) -> FileAttributesWriteAccess {
         self.state.file_attributes_write_access()
-    }
-
-    /// Closes ordinary admission before cleanup joins the active handle lane.
-    pub(super) fn begin_cleanup_admission(&self) -> HandleAdmissionState {
-        self.state.begin_cleanup_admission()
-    }
-
-    /// Returns the admission-visible handle lifecycle.
-    pub(super) fn admission_state(&self) -> HandleAdmissionState {
-        self.state.admission_state()
-    }
-
-    /// Begins this handle's idempotent cleanup transition.
-    pub(super) fn begin_cleanup(&self) -> CleanupStart {
-        self.state.begin_cleanup()
-    }
-
-    /// Publishes cleanup completion after every release has finished.
-    pub(super) fn finish_cleanup(&self) {
-        self.state.finish_cleanup();
-    }
-
-    /// Closes post-cleanup admission before close joins the active handle lane.
-    pub(super) fn begin_close_admission(
-        &self,
-        close_kind: FileObjectCloseKind,
-        cleanup_complete: bool,
-    ) {
-        self.state
-            .begin_close_admission(close_kind, cleanup_complete);
-    }
-
-    /// Selects the legal terminal release for close.
-    pub(super) fn close_release_plan(
-        &self,
-        close_kind: FileObjectCloseKind,
-        cleanup_complete: bool,
-    ) -> CloseReleasePlan {
-        self.state.close_release_plan(close_kind, cleanup_complete)
     }
 
     /// Returns the stable CCB-owned descriptor needed by FsRtl directory notifications.
@@ -1917,119 +1781,6 @@ impl<'owner> OpenedFileObject<'owner> {
         }
     }
 
-    /// Captures CCB identity, cleanup flag and close reason while the IRP retains the file.
-    pub(crate) fn prepare_admission(self) -> PreparedHandleAdmission {
-        match self {
-            Self::Node(opened) => PreparedHandleAdmission {
-                file_object: opened.file_object(),
-                target: PreparedHandleAdmissionTarget::Node(opened.handle),
-                cleanup_complete: opened.file_object.cleanup_complete(),
-                close_kind: opened.file_object.close_kind_or_bugcheck(),
-            },
-            Self::Volume(opened) => PreparedHandleAdmission {
-                file_object: opened.file_object(),
-                target: PreparedHandleAdmissionTarget::Volume(opened.handle),
-                cleanup_complete: opened.file_object.cleanup_complete(),
-                close_kind: opened.file_object.close_kind_or_bugcheck(),
-            },
-        }
-    }
-}
-
-/// Address-stable handle context selected while its top-level IRP still retains FILE_OBJECT life.
-#[derive(Debug)]
-enum PreparedHandleAdmissionTarget {
-    /// Namespace-node CCB.
-    Node(NonNull<OpenedHandle>),
-    /// Direct-volume CCB.
-    Volume(NonNull<OpenedVolumeHandle>),
-}
-
-/// Short-lived authority to publish a handle transition after admission.
-///
-/// Keep this capability out of operation and completion envelopes. Dispatch retains the IRP
-/// until it activates the preallocated cleanup or close continuation; that continuation must
-/// own the IRP before dispatch changes admission through the captured CCB.
-#[derive(Debug)]
-pub(crate) struct PreparedHandleAdmission {
-    /// Stable FILE_OBJECT identity used by the per-handle reactor lane.
-    file_object: KernelFileObject,
-    /// Exact CCB type selected from the FILE_OBJECT flag and context pair.
-    target: PreparedHandleAdmissionTarget,
-    /// Windows cleanup publication observed while the active IRP retained the FILE_OBJECT.
-    cleanup_complete: bool,
-    /// Windows close reason observed at the same boundary.
-    close_kind: FileObjectCloseKind,
-}
-
-impl PreparedHandleAdmission {
-    /// Returns the stable FILE_OBJECT identity without exposing the CCB pointer.
-    pub(crate) const fn file_object(&self) -> KernelFileObject {
-        self.file_object
-    }
-
-    /// Returns the current admission-visible lifecycle.
-    #[expect(
-        unsafe_code,
-        reason = "admission state is read through the FILE_OBJECT context pointer that the caller's IRP retains"
-    )]
-    pub(crate) fn state(&self) -> HandleAdmissionState {
-        match self.target {
-            PreparedHandleAdmissionTarget::Node(handle) => unsafe {
-                // SAFETY: The caller still owns the IRP retaining this exact FILE_OBJECT context.
-                handle.as_ref()
-            }
-            .admission_state(),
-            PreparedHandleAdmissionTarget::Volume(handle) => unsafe {
-                // SAFETY: The caller still owns the IRP retaining this exact FILE_OBJECT context.
-                handle.as_ref()
-            }
-            .admission_state(),
-        }
-    }
-
-    /// Closes ordinary admission after the reserved cleanup continuation takes the IRP.
-    #[expect(
-        unsafe_code,
-        reason = "the activated cleanup continuation retains the file object while dispatch starts draining through its captured CCB pointer"
-    )]
-    pub(crate) fn begin_cleanup(self) {
-        let state = match self.target {
-            PreparedHandleAdmissionTarget::Node(handle) => unsafe {
-                // SAFETY: The reserved cleanup continuation now retains this node CCB.
-                handle.as_ref()
-            }
-            .begin_cleanup_admission(),
-            PreparedHandleAdmissionTarget::Volume(handle) => unsafe {
-                // SAFETY: The reserved cleanup continuation now retains this volume CCB.
-                handle.as_ref()
-            }
-            .begin_cleanup_admission(),
-        };
-        if state != HandleAdmissionState::CleanupDraining {
-            KernelWideInconsistency::file_object_lifecycle_corruption().bugcheck();
-        }
-    }
-
-    /// Closes remaining admission after the reserved close continuation takes the IRP.
-    #[expect(
-        unsafe_code,
-        reason = "the close continuation retains the file object while dispatch applies the captured close kind and cleanup flag to its CCB"
-    )]
-    pub(crate) fn begin_close(self) {
-        match self.target {
-            PreparedHandleAdmissionTarget::Node(handle) => unsafe {
-                // SAFETY: The reserved close continuation now retains this node CCB.
-                handle.as_ref()
-            }
-            .begin_close_admission(self.close_kind, self.cleanup_complete),
-            PreparedHandleAdmissionTarget::Volume(handle) => unsafe {
-                // SAFETY: The reserved close continuation now retains this volume CCB.
-                handle.as_ref()
-            }
-            .begin_close_admission(self.close_kind, self.cleanup_complete),
-        }
-    }
 }
 
 /// Direct user volume open decoded from its typed FILE_OBJECT context pair.

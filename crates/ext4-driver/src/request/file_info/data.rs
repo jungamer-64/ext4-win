@@ -556,17 +556,6 @@ enum RawVolumeStartingPoint {
     CurrentPosition,
 }
 
-/// Returns whether a captured read/write targets the mounted volume rather than an ext4 node.
-/// # Errors
-///
-/// Returns an error when the active FILE_OBJECT context pair is malformed.
-pub(crate) fn is_direct_volume_data(mut request: PendingIrpLease<'_>) -> DriverResult<bool> {
-    request.with_active(|active| {
-        let opened = OpenedFileObject::decode(active.current_stack()?.file_object()?)?;
-        Ok(matches!(opened, OpenedFileObject::Volume(_)))
-    })
-}
-
 /// Validates and snapshots one direct-volume request before lower I/O.
 /// # Errors
 ///

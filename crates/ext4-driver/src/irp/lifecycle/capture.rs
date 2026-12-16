@@ -640,10 +640,8 @@ enum VerificationBudget {
 pub(super) enum QueueContextOwnership {
     /// Heap-owned request classification and requestor-context capture.
     Captured(Box<QueueContext>),
-    /// Allocation-free cleanup barrier executed after earlier file requests.
-    Cleanup,
-    /// Allocation-free terminal FILE_OBJECT release executed after cleanup.
-    Close,
+    /// Allocation-free handle barrier retained in the queue marker.
+    Finalize(crate::irp::FinalizationRequest),
 }
 
 impl QueueContextOwnership {

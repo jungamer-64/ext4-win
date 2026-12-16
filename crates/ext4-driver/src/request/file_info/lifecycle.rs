@@ -24,25 +24,6 @@ pub(crate) fn prepare_cleanup_cache_lease(
     })
 }
 
-/// Captures the opened handle for admission, or returns `None` if both contexts are absent.
-/// # Errors
-///
-/// Returns a stack or file-object error, or rejects a nonempty context pair that does not
-/// identify an opened handle.
-pub(crate) fn prepare_handle_admission(
-    mut request: PendingIrpLease<'_>,
-) -> DriverResult<Option<PreparedHandleAdmission>> {
-    request.with_active(|active| {
-        let file_object = active.current_stack()?.file_object()?;
-        if file_object.has_no_file_system_contexts() {
-            return Ok(None);
-        }
-        OpenedFileObject::decode(file_object)
-            .map(OpenedFileObject::prepare_admission)
-            .map(Some)
-    })
-}
-
 /// Begins cleanup and reports whether allocation release or link deletion still needs work.
 /// # Errors
 ///

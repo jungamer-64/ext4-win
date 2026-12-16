@@ -1075,10 +1075,8 @@ impl DelegatedIrp {
 pub(crate) enum ActorRequest<'a> {
     /// Request whose complete classification and requestor state were captured at dispatch.
     Captured(&'a PreparedRequest),
-    /// FILE_OBJECT cleanup barrier.
-    Cleanup,
-    /// Terminal FILE_OBJECT close.
-    Close,
+    /// Allocation-free lifecycle work has its own reserved operation and execution slot.
+    Finalize(super::FinalizationRequest),
 }
 
 /// Exclusive borrow of one pending IRP while its executor task decodes or awaits request state.

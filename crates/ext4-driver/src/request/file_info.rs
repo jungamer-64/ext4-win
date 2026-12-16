@@ -31,7 +31,7 @@ use crate::state::{
     HandleReleaseGeneration, HandleTimestampPolicy, LinkDeletionInformation, MountedVolumeAccess,
     MountedVolumeDevice, NodeHandleOccupancy, OpenedDirectory, OpenedFileObject, OpenedLocation,
     OpenedObject, OpenedRegularFile, PagingStreamLease, PendingFileDeletion,
-    PreparedFilePositionPublication, PreparedHandleAdmission, PreparedLinkRename,
+    PreparedFilePositionPublication, PreparedLinkRename,
     PreparedStreamDeletion, RawVolumeOperationKind, RawVolumeTarget, VolumeHandleCleanup,
     VolumeRetirement, release_cancelled_file_control_block, release_file_control_block,
 };
