@@ -581,7 +581,7 @@ fn retained_directory_resolution_rejects_a_replacement_epoch() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let mut reader = DirectoryReader::new(DirectoryNodeId::ROOT, DirectoryScanCursor::start());
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (_resolved, _entry) = fixture.disk.resolve_change(
+    let (outcome, _entry) = fixture.disk.resolve(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -589,6 +589,7 @@ fn retained_directory_resolution_rejects_a_replacement_epoch() -> Result<()> {
         &mut PlainCrypto,
         |pass| pass.next_directory_entry(&mut reader),
     )?;
+    assert!(matches!(outcome, MutationResolution::Unchanged));
     fixture.mutate(|pass| {
         let root = pass.directory(DirectoryNodeId::ROOT)?;
         let metadata = NewFileMetadata::new(
@@ -600,7 +601,7 @@ fn retained_directory_resolution_rejects_a_replacement_epoch() -> Result<()> {
     })?;
     let ticket = fixture.coordinator.admit_mutation()?;
     assert!(matches!(
-        fixture.disk.resolve_change(
+        fixture.disk.resolve(
             &fixture.profile,
             &fixture.epoch,
             &fixture.coordinator,
@@ -641,17 +642,14 @@ fn committed_directory_reads_are_revalidated_before_publication() -> Result<()> 
                         CommittedReadPass::next_directory_entry(pass, &mut reader)?;
                     }
                 }
-                Ok(())
+                // The label needs no directory blocks. A conflict with an inode-only
+                // update therefore comes from the observed namespace dependency.
+                pass.set_volume_label(Ext4VolumeLabel::new(b"observed")?)
             },
         )?;
         fixture.mutate(|pass| {
-            let root = pass.directory(DirectoryNodeId::ROOT)?;
-            pass.create_directory(
-                root,
-                &child,
-                NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
-            )?;
-            Ok(())
+            let root = pass.node(NodeId::Directory(DirectoryNodeId::ROOT))?;
+            pass.touch_change_time(root)
         })?;
         assert!(matches!(
             resolved.reserve(
