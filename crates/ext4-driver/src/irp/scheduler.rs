@@ -327,13 +327,6 @@ struct HeldIntent {
     resources: DriverVec<MutationResource>,
 }
 
-/// Serialized commit ownership retained until publication or abandonment.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct HeldCommit {
-    /// Stable FIFO ticket.
-    ticket: u64,
-}
-
 /// One pointer-free bounded operation slot.
 #[derive(Debug)]
 struct Slot {
@@ -342,7 +335,7 @@ struct Slot {
     /// Resource set held through mutation visibility publication.
     intent: Option<HeldIntent>,
     /// Commit grant held through mutation publication.
-    commit: Option<HeldCommit>,
+    commit: Option<ext4_core::CommitAcquisition>,
     /// Published cancellation not yet consumed.
     cancel_pending: bool,
     /// Cancellation remains legal before the effect boundary.
@@ -922,7 +915,12 @@ impl Scheduler {
     }
 
     /// Records a runtime-granted commit and enters actor ownership.
-    pub(crate) fn grant_commit(&mut self, identity: SlotId, ticket: u64) -> bool {
+    pub(crate) fn grant_commit(
+        &mut self,
+        identity: SlotId,
+        acquisition: ext4_core::CommitAcquisition,
+    ) -> bool {
+        let ticket = acquisition.ticket();
         let Some(slot) = self.slot_mut(identity) else {
             return false;
         };
@@ -931,7 +929,7 @@ impl Scheduler {
         {
             return false;
         }
-        slot.commit = Some(HeldCommit { ticket });
+        slot.commit = Some(acquisition);
         slot.phase = Phase::Actor;
         true
     }
@@ -952,11 +950,11 @@ impl Scheduler {
     }
 
     /// Removes a pre-write commit grant for return to the runtime.
-    pub(crate) fn abandon_commit(&mut self, identity: SlotId) -> Option<u64> {
-        self.slot_mut(identity)?
-            .commit
-            .take()
-            .map(|commit| commit.ticket)
+    pub(crate) fn abandon_commit(
+        &mut self,
+        identity: SlotId,
+    ) -> Option<ext4_core::CommitAcquisition> {
+        self.slot_mut(identity)?.commit.take()
     }
 
     /// Returns whether any queued or held commit remains.
@@ -1099,7 +1097,7 @@ impl Scheduler {
         let intent = slot.intent.take();
         let commit = slot.commit.take();
         matches!(intent, Some(HeldIntent { ticket: held, .. }) if held == ticket)
-            && commit == Some(HeldCommit { ticket })
+            && commit.is_some_and(|grant| grant.ticket() == ticket)
     }
 
     /// Verifies that checkpoint publication owns no mutation grants.
@@ -1215,6 +1213,21 @@ mod tests {
             };
             value
         }};
+    }
+
+    /// Issue a real mount-scoped acquisition for the actor being scheduled.
+    fn acquire(
+        ticket: u64,
+    ) -> Result<ext4_core::CommitAcquisition, crate::kernel::status::DriverError> {
+        use crate::kernel::status::DriverError;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/xtask/fixtures/journal/external-4k-v3-64.filesystem.img");
+        let image = std::fs::read(path).map_err(|_| DriverError::InvalidParameter)?;
+        let (_, _, mut coordinator, _) = crate::mount_fixture::mount_fixture(&image)?.into_parts();
+        Ok(coordinator
+            .acquire_commit(ticket)?
+            .ok_or(DriverError::InternalInvariantViolation)?
+            .acquisition())
     }
 
     /// Initializes one scheduler in place and takes ordinary ownership of it.
@@ -1341,9 +1354,10 @@ mod tests {
         assert!(scheduler.begin_observation_timer(slot));
         assert!(scheduler.enter_retry(slot));
         assert!(scheduler.request_commit(slot, 1));
-        assert!(scheduler.grant_commit(slot, 1));
+        let grant = require_some!(acquire(1).ok());
+        assert!(scheduler.grant_commit(slot, grant));
         assert!(!scheduler.begin_observation_timer(slot));
-        assert_eq!(scheduler.abandon_commit(slot), Some(1));
+        assert_eq!(scheduler.abandon_commit(slot), Some(grant));
         assert!(scheduler.begin_observation_timer(slot));
         assert_eq!(
             scheduler.request_cancel(slot.index()),
@@ -1408,14 +1422,15 @@ mod tests {
             scheduler.next_commit_candidate(&attempted),
             Some((later, 20))
         );
-        assert!(scheduler.grant_commit(earlier, 10));
+        let grant = require_some!(acquire(10).ok());
+        assert!(scheduler.grant_commit(earlier, grant));
         assert!(scheduler.has_commit_work());
         assert!(!scheduler.reject_commit(later, 10));
         assert!(scheduler.reject_commit(later, 20));
         assert_eq!(scheduler.abandon_commit(later), None);
         assert!(scheduler.has_commit_work());
         assert!(!scheduler.reject_commit(earlier, 10));
-        assert_eq!(scheduler.abandon_commit(earlier), Some(10));
+        assert_eq!(scheduler.abandon_commit(earlier), Some(grant));
         assert!(!scheduler.has_commit_work());
     }
 
@@ -1485,7 +1500,8 @@ mod tests {
             }
             let live = require_some!(scheduler.identity(slot.index()));
             assert!(scheduler.release_intent(live));
-            let _abandoned_commit: Option<u64> = scheduler.abandon_commit(live);
+            let _abandoned_commit: Option<ext4_core::CommitAcquisition> =
+                scheduler.abandon_commit(live);
             let _entered_phase: Option<SlotId> = scheduler.enter_phase(slot.index(), |_| true);
             let identity = require_some!(scheduler.identity(slot.index()));
             assert!(scheduler.complete(identity));
@@ -2041,7 +2057,8 @@ mod tests {
             scheduler.next_commit_candidate(&[false; MAX_OPERATIONS]),
             Some((mutation, 7))
         );
-        assert!(scheduler.grant_commit(mutation, 7));
+        let grant = require_some!(acquire(7).ok());
+        assert!(scheduler.grant_commit(mutation, grant));
         assert!(!scheduler.set_phase(mutation, Phase::Passive));
         // A lower write reaches verification only after the shell consumed its pre-effect
         // cancellation boundary. The issued commit must finish or report its physical failure.

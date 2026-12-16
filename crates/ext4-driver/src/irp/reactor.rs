@@ -2034,9 +2034,11 @@ impl CompletionReactor {
         let Some(identity) = self.with_scheduler(|scheduler| scheduler.identity(index)) else {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
         };
-        if let Some(ticket) = self.with_scheduler(|scheduler| scheduler.abandon_commit(identity)) {
+        if let Some(acquisition) =
+            self.with_scheduler(|scheduler| scheduler.abandon_commit(identity))
+        {
             self.with_mounted_access(|access| {
-                access.abandon_commit(ticket);
+                access.abandon_commit(acquisition);
             });
         }
     }
@@ -2135,7 +2137,7 @@ impl CompletionReactor {
             let grant = self.with_mounted_access(|access| access.acquire_commit(ticket));
             let (operation, event) = match grant {
                 Ok(Some(grant)) => self.with_slots(|slots| {
-                    if !slots.scheduler.grant_commit(identity, ticket) {
+                    if !slots.scheduler.grant_commit(identity, grant.acquisition()) {
                         KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
                     }
                     (

@@ -35,35 +35,72 @@ impl MutationLease {
 
 /// The identity of one commit acquisition. A scheduler can cancel precisely
 /// this acquisition while it is unprepared, even after delivering its lease.
-#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CommitAcquisition {
     /// Issuing filesystem session.
-    mount:MountIdentity,
+    mount: MountIdentity,
     /// Operation retaining the resource reservation.
-    ticket:u64,
+    ticket: u64,
     /// Unique within the issuing session.
-    generation:CommitGeneration,
+    generation: CommitGeneration,
+}
+
+impl CommitAcquisition {
+    /// Scheduler identity for FIFO arbitration. Multiple acquisitions may
+    /// correspond to one operation after re-resolution.
+    #[must_use]
+    pub const fn ticket(self) -> u64 {
+        self.ticket
+    }
+}
+
+/// Monotonic acquisition sequence private to one coordinator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct CommitGeneration(u64);
+
+impl CommitGeneration {
+    /// Never issue an identity that could alias a prior grant after wraparound.
+    pub(super) fn issue(
+        &mut self,
+        mount: MountIdentity,
+        ticket: u64,
+    ) -> crate::Result<CommitAcquisition> {
+        let generation = *self;
+        self.0 = self
+            .0
+            .checked_add(1)
+            .ok_or(crate::Error::ArithmeticOverflow)?;
+        Ok(CommitAcquisition {
+            mount,
+            ticket,
+            generation,
+        })
+    }
 }
 
 /// Exclusive authority to occupy the current journal commit slot.
 #[derive(Debug)]
 pub struct CommitLease {
-    /// Mount whose coordinator issued this authority.
-    mount: MountIdentity,
     /// FIFO mutation ticket selected by commit arbitration.
-    claim: CommitClaim,
+    claim: CommitAcquisition,
 }
 
 impl CommitLease {
+    /// Identifies the grant to withdraw if the scheduler cancels before preparation.
+    #[must_use]
+    pub const fn acquisition(&self) -> CommitAcquisition {
+        self.claim
+    }
+
     /// Constructed only by the coordinator after reserving the matching state transition.
-    pub(super) fn new(mount: MountIdentity, claim: CommitClaim) -> Self {
-        Self { mount, claim }
+    pub(super) fn new(claim: CommitAcquisition) -> Self {
+        Self { claim }
     }
     /// Checks the issuing session; either outcome consumes this lease.
     /// # Errors
     /// Returns a conflict if the grant belongs to another mount.
-    pub(super) fn consume(self, mount: &MountIdentity) -> crate::Result<CommitClaim> {
-        if &self.mount != mount {
+    pub(super) fn consume(self, mount: &MountIdentity) -> crate::Result<CommitAcquisition> {
+        if &self.claim.mount != mount {
             return Err(crate::Error::ClusterReferenceConflict);
         }
         Ok(self.claim)
@@ -79,22 +116,20 @@ impl CommitLease {
 /// Short exclusive authority to swap one durable epoch into reader visibility.
 #[derive(Debug)]
 pub struct VisibilityLease {
-    /// Mount whose coordinator issued this authority.
-    mount: MountIdentity,
     /// FIFO mutation ticket whose durable values may be published.
-    claim: CommitClaim,
+    claim: CommitAcquisition,
 }
 
 impl VisibilityLease {
     /// Constructed only by the coordinator after reserving the matching state transition.
-    pub(super) fn new(mount: MountIdentity, claim: CommitClaim) -> Self {
-        Self { mount, claim }
+    pub(super) fn new(claim: CommitAcquisition) -> Self {
+        Self { claim }
     }
     /// Checks the issuing session; either outcome consumes this lease.
     /// # Errors
     /// Returns a conflict if the grant belongs to another mount.
-    pub(super) fn consume(self, mount: &MountIdentity) -> crate::Result<CommitClaim> {
-        if &self.mount != mount {
+    pub(super) fn consume(self, mount: &MountIdentity) -> crate::Result<CommitAcquisition> {
+        if &self.claim.mount != mount {
             return Err(crate::Error::ClusterReferenceConflict);
         }
         Ok(self.claim)

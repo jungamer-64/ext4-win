@@ -56,8 +56,8 @@ pub use protection::verity::{
 pub use volume::{
     CheckpointLease, CheckpointOperation, CheckpointPublication, ChildLookup, CleanCloseDurability,
     CleanCloseOperation, CleanCloseTransition, CleanJournalDurability, CleanJournalRecordPhase,
-    CommitDurability, CommitLease, CommitReadyMutation, CommitRecordPhase, CommittedEpoch,
-    CommittedOpenContext, CommittedReadContext, CommittedReadPass, CompletedMount,
+    CommitAcquisition, CommitDurability, CommitLease, CommitReadyMutation, CommitRecordPhase,
+    CommittedEpoch, CommittedOpenContext, CommittedReadContext, CommittedReadPass, CompletedMount,
     ContiguousFileStorage, DataAllocationRun, DeviceWriteAccess, DirectoryChild, DirectoryEntry,
     DirectoryEntryTarget, DirectoryNode, DirectoryNodeId, DirectoryReadOperation,
     DirectoryReadTransition, DirectoryReader, DirectoryScanCursor, DurableMutation,

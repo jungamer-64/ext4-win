@@ -22,6 +22,8 @@ mod lifecycle_control {
 }
 mod memory;
 mod metadata;
+#[cfg(test)]
+mod mount_fixture;
 mod namespace;
 mod request;
 mod security_descriptor;

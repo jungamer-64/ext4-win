@@ -705,8 +705,8 @@ impl VolumeRuntime {
 
     /// Revokes a grant that has not been consumed by core preparation.
     #[cfg(not(test))]
-    pub(crate) fn abandon_commit(&mut self, ticket: u64) {
-        self.coordinator.revoke_unprepared_commit(ticket);
+    pub(crate) fn abandon_commit(&mut self, acquisition: ext4_core::CommitAcquisition) {
+        self.coordinator.revoke_unprepared_commit(acquisition);
     }
 
     /// Grants the short visibility swap independently of checkpoint I/O.

@@ -2172,8 +2172,8 @@ impl MountedVolumeAccess<'_> {
 
     /// Returns an unused pre-write commit grant to the runtime.
     #[cfg(not(test))]
-    pub(crate) fn abandon_commit(&mut self, ticket: u64) {
-        self.runtime.abandon_commit(ticket);
+    pub(crate) fn abandon_commit(&mut self, acquisition: ext4_core::CommitAcquisition) {
+        self.runtime.abandon_commit(acquisition);
     }
 
     /// Grants the short durable-visibility publication lane.

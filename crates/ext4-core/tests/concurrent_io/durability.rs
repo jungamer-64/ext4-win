@@ -900,11 +900,15 @@ fn journal_acquisition_revocation_and_preparation_are_exclusive() -> Result<()> 
         .acquire_commit(ticket)?
         .ok_or(Error::DeviceIo)?;
     assert!(fixture.coordinator.acquire_commit(ticket)?.is_none());
-    fixture.coordinator.revoke_unprepared_commit(ticket);
+    let cancelled = old.acquisition();
+    fixture.coordinator.revoke_unprepared_commit(cancelled);
     let current = fixture
         .coordinator
         .acquire_commit(ticket)?
         .ok_or(Error::DeviceIo)?;
+    let acquired = current.acquisition();
+    fixture.coordinator.revoke_unprepared_commit(cancelled);
+    assert!(fixture.coordinator.acquire_commit(ticket)?.is_none());
     assert!(matches!(
         resolve(&mut fixture)?.prepare_commit(
             old,
@@ -920,7 +924,7 @@ fn journal_acquisition_revocation_and_preparation_are_exclusive() -> Result<()> 
         &fixture.epoch,
         &mut fixture.cache,
     )?;
-    fixture.coordinator.revoke_unprepared_commit(ticket);
+    fixture.coordinator.revoke_unprepared_commit(acquired);
     assert!(fixture.coordinator.acquire_commit(ticket)?.is_none());
     prepared
         .abort(&mut fixture.coordinator, &mut fixture.cache)

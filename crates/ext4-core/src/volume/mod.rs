@@ -66,17 +66,18 @@ pub use operation::{
     MutationResolveReady, MutationResolveTransition, ReadTransition,
 };
 pub use session::{
-    CheckpointLease, CommitLease, CommittedEpoch, CommittedOpenContext, CommittedReadContext,
-    EpochSequence, MountedProfile, MutationCoordinatorState, MutationLease, MutationResolveContext,
-    MutationResource, ObservedResourceVersionSet, ResourceVersion, VisibilityLease, VolumeGeometry,
-    VolumeIdentity,
+    CheckpointLease, CommitAcquisition, CommitLease, CommittedEpoch, CommittedOpenContext,
+    CommittedReadContext, EpochSequence, MountedProfile, MutationCoordinatorState, MutationLease,
+    MutationResolveContext, MutationResource, ObservedResourceVersionSet, ResourceVersion,
+    VisibilityLease, VolumeGeometry, VolumeIdentity,
 };
 pub use transaction::{
     CheckpointOperation, CheckpointPublication, CleanJournalDurability, CleanJournalRecordPhase,
     CommitDurability, CommitReadyMutation, CommitRecordPhase, DurableMutation, HomeBlockDurability,
-    JournalPayloadDurability, MutationCompletionDurability, MutationResolvePass,
-    NamespaceDestination, OrderedDataDurability, PendingCleanJournalDurability,
-    PendingCommitDurability, PublishedMutation, MutationResolution, ReservedMutation, ResolvedMutation,
-    StorageRequestSequence, StorageRequestSequenceStep, TransactionDirectory, TransactionFile,
-    TransactionHardLinkSource, TransactionNode, TransactionSymlink, ZeroRangeAllocation,
+    JournalPayloadDurability, MutationCompletionDurability, MutationResolution,
+    MutationResolvePass, NamespaceDestination, OrderedDataDurability,
+    PendingCleanJournalDurability, PendingCommitDurability, PublishedMutation, ReservedMutation,
+    ResolvedMutation, StorageRequestSequence, StorageRequestSequenceStep, TransactionDirectory,
+    TransactionFile, TransactionHardLinkSource, TransactionNode, TransactionSymlink,
+    ZeroRangeAllocation,
 };

@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use crate::memory;
 use crate::protection::fscrypt::{FscryptKeyIdentifier, FscryptKeySet, FscryptMasterKey};
 use crate::volume::session::{
-    CommitClaim, CommittedEpoch, MutationCoordinatorState, MutationResource,
+    CommitAcquisition, CommittedEpoch, MutationCoordinatorState, MutationResource,
     ObservedResourceVersionSet, ResourceVersionPublication,
 };
 use alloc::vec::Vec;
@@ -133,7 +133,7 @@ impl ReservedKeyChange {
         self,
         coordinator: &mut MutationCoordinatorState,
         current: &CommittedEpoch,
-        claim: CommitClaim,
+        claim: CommitAcquisition,
     ) -> Result<PreparedKeyChange> {
         if !coordinator.revalidate(&self.resolved.observed) {
             return Err(Error::ClusterReferenceConflict);
@@ -166,7 +166,7 @@ impl ReservedKeyChange {
 #[derive(Debug)]
 pub struct PreparedKeyChange {
     /// Mutation whose exclusive grants protect this publication.
-    claim: CommitClaim,
+    claim: CommitAcquisition,
     /// Published epoch that must still be current at the consuming transition.
     expected_epoch: PublishedEpochId,
     /// Complete successor requiring no allocation during the swap.

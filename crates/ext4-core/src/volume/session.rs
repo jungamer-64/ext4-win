@@ -17,8 +17,7 @@ use crate::protection::fscrypt::{FscryptKeyIdentifier, FscryptKeyPresence, Fscry
 use crate::{Error, Result};
 
 mod grant;
-pub(super) use grant::CommitClaim;
-pub use grant::{CheckpointLease, CommitLease, MutationLease, VisibilityLease};
+pub use grant::{CheckpointLease, CommitAcquisition, CommitLease, MutationLease, VisibilityLease};
 
 /// Process-local origin of one mount attempt, independent of UUIDs and allocation lifetimes.
 /// Copying this identity grants no access to mounted state and performs no allocation or counting.
@@ -747,11 +746,11 @@ enum CommitAdmission {
     /// No journal or mount-key operation owns the commit lane.
     Available,
     /// One unprepared lease can be consumed or explicitly revoked.
-    Granted(CommitClaim),
+    Granted(CommitAcquisition),
     /// The preparation owns all subsequent commit/publication authority.
-    Prepared(CommitClaim),
+    Prepared(CommitAcquisition),
     /// One visibility lease has been issued for that preparation.
-    Publishing(CommitClaim),
+    Publishing(CommitAcquisition),
 }
 
 /// Checkpoint admission cannot be reconstructed after its lease is issued.
@@ -989,7 +988,7 @@ impl MutationCoordinatorState {
                 epoch: current.publication_id(),
             },
             next_ticket: 0,
-            next_claim: 0,
+            next_claim: Default::default(),
             resource_versions: ResourceVersionTable::empty(),
         }
     }
@@ -1097,26 +1096,18 @@ impl MutationCoordinatorState {
         else {
             return Ok(None);
         };
-        let claim = CommitClaim {
-            ticket,
-            generation: self.next_claim,
-        };
-        let next = self
-            .next_claim
-            .checked_add(1)
-            .ok_or(Error::ArithmeticOverflow)?;
+        let claim = self.next_claim.issue(self.mount(), ticket)?;
         if let PublicationState::Ready { admission, .. } = &mut self.journal {
             *admission = CommitAdmission::Granted(claim);
         }
-        self.next_claim = next;
-        Ok(Some(CommitLease::new(self.mount(), claim)))
+        Ok(Some(CommitLease::new(claim)))
     }
 
     /// Revokes an unprepared grant; a stale lease stays invalid after reacquisition.
     /// Prepared, durable, and checkpoint authority can only be retired by their owning values.
     pub fn revoke_unprepared_commit(&mut self, acquisition: CommitAcquisition) {
         if let PublicationState::Ready { admission, .. } = &mut self.journal
-            && matches!(admission, CommitAdmission::Granted(claim) if claim.ticket == ticket)
+            && matches!(admission, CommitAdmission::Granted(claim) if *claim == acquisition)
         {
             *admission = CommitAdmission::Available;
         }
@@ -1133,11 +1124,11 @@ impl MutationCoordinatorState {
         let CommitAdmission::Prepared(claim) = *admission else {
             return None;
         };
-        if claim.ticket != ticket {
+        if claim.ticket() != ticket {
             return None;
         }
         *admission = CommitAdmission::Publishing(claim);
-        Some(VisibilityLease::new(self.mount(), claim))
+        Some(VisibilityLease::new(claim))
     }
 
     /// Acquires checkpoint authority exactly once for the currently visible dirty epoch.
@@ -1169,10 +1160,10 @@ impl MutationCoordinatorState {
     /// Consumes only the acquisition currently reserved for this preparation.
     /// # Errors
     /// Returns a revoked, foreign or mismatched lease; no unrelated authority is released.
-    fn accept_commit(&self, lease: CommitLease, ticket: u64) -> Result<CommitClaim> {
+    fn accept_commit(&self, lease: CommitLease, ticket: u64) -> Result<CommitAcquisition> {
         self.require_session_authority()?;
         let claim = lease.consume(&self.mount())?;
-        if claim.ticket != ticket
+        if claim.ticket() != ticket
             || !matches!(self.journal, PublicationState::Ready { admission: CommitAdmission::Granted(current), .. } if current == claim)
         {
             return Err(Error::ClusterReferenceConflict);
@@ -1187,7 +1178,7 @@ impl MutationCoordinatorState {
         &mut self,
         lease: CommitLease,
         ticket: u64,
-        prepare: impl FnOnce(&mut Self, CommitClaim) -> Result<T>,
+        prepare: impl FnOnce(&mut Self, CommitAcquisition) -> Result<T>,
     ) -> Result<T> {
         let claim = self.accept_commit(lease, ticket)?;
         let result = prepare(self, claim);
@@ -1203,7 +1194,7 @@ impl MutationCoordinatorState {
     /// Consumes one visibility lease against its session, preparation and acquisition.
     /// # Errors
     /// Distinguishes revoked media ownership from foreign or superseded grants.
-    fn validate_visibility(&self, lease: VisibilityLease, claim: CommitClaim) -> Result<()> {
+    fn validate_visibility(&self, lease: VisibilityLease, claim: CommitAcquisition) -> Result<()> {
         self.require_session_authority()?;
         if lease.consume(&self.mount())? != claim
             || !matches!(self.journal, PublicationState::Ready { admission: CommitAdmission::Publishing(current), .. } if current == claim)
@@ -1219,7 +1210,7 @@ impl MutationCoordinatorState {
     pub(super) fn abort_prepared(
         &mut self,
         mount: MountIdentity,
-        claim: CommitClaim,
+        claim: CommitAcquisition,
     ) -> Result<()> {
         self.require_session_authority()?;
         if self.mount() != mount {
@@ -1335,7 +1326,7 @@ impl MutationCoordinatorState {
     pub(super) fn publish_keys(
         &mut self,
         visibility: VisibilityLease,
-        claim: CommitClaim,
+        claim: CommitAcquisition,
         predecessor: PublishedEpochId,
         successor: &CommittedEpoch,
         versions: ResourceVersionPublication,
@@ -1367,7 +1358,7 @@ impl MutationCoordinatorState {
     pub(super) fn publish_durable(
         &mut self,
         visibility: VisibilityLease,
-        claim: CommitClaim,
+        claim: CommitAcquisition,
         successor: &CommittedEpoch,
         versions: ResourceVersionPublication,
     ) -> core::result::Result<(), (Error, ResourceVersionPublication)> {
@@ -1550,7 +1541,7 @@ mod tests {
                 },
             },
             next_ticket: 0,
-            next_claim: 0,
+            next_claim: Default::default(),
             resource_versions,
         })
     }
