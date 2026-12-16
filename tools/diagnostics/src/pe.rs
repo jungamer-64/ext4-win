@@ -51,7 +51,8 @@ pub(crate) fn frames(bytes: &[u8], map: &str) -> io::Result<Vec<Frame>> {
             begin: frame.begin,
             end: frame.end,
             stack: frame.fixed_bytes,
-            symbols: symbols.get(&frame.begin).cloned().unwrap_or_default(),
+            // Decoded frame starts are distinct, so each alias list is used once.
+            symbols: symbols.remove(&frame.begin).unwrap_or_default(),
         })
         .collect();
     #[expect(
