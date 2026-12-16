@@ -29,7 +29,7 @@ impl NameCase {
     unsafe_code,
     reason = "namespace evaluation at PASSIVE_LEVEL supplies and receives one UTF-16 value"
 )]
-fn upcase(unit: u16) -> u16 {
+pub(crate) fn upcase(unit: u16) -> u16 {
     #[cfg(not(test))]
     unsafe {
         // SAFETY: The native mapping accepts every UTF-16 code unit by value.

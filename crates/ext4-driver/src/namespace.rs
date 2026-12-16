@@ -215,19 +215,19 @@ impl WindowsName {
     pub(crate) fn utf16(&self) -> &[u16] {
         self.utf16.as_slice()
     }
+}
 
-    /// Compares a validated component with the same Windows mapping for each UTF-16 unit.
-    fn matches_upcased(
-        &self,
-        units: usize,
-        candidate: impl Iterator<Item = u16>,
-        upcase: fn(u16) -> u16,
-    ) -> bool {
-        units == self.utf16.len()
-            && candidate
-                .zip(self.utf16.iter())
-                .all(|(left, right)| upcase(left) == upcase(*right))
-    }
+/// Compares validated units with the same Windows mapping on each side.
+fn matches_upcased(
+    name: &[u16],
+    units: usize,
+    candidate: impl Iterator<Item = u16>,
+    upcase: fn(u16) -> u16,
+) -> bool {
+    units == name.len()
+        && candidate
+            .zip(name)
+            .all(|(left, right)| upcase(left) == upcase(*right))
 }
 
 /// Requested Windows-visible spelling and the caller's comparison authority.
@@ -261,7 +261,7 @@ impl<'name> WindowsNameLookup<'name> {
         match self {
             Self::Exact(name) => candidate.eq(name.utf16.iter().copied()),
             Self::CaseInsensitive { name, upcase } => {
-                name.matches_upcased(units, candidate, upcase)
+                matches_upcased(name.utf16(), units, candidate, upcase)
             }
         }
     }
@@ -286,12 +286,38 @@ impl<'name> WindowsNameLookup<'name> {
     /// # Errors
     /// Propagates failures other than an unrepresentable spelling.
     pub(crate) fn matches_visible_ext4(self, candidate: &Ext4Name) -> DriverResult<bool> {
-        let (text, units) = match WindowsName::ext4_text(candidate) {
-            Ok(projected) => projected,
-            Err(DriverError::InvalidName) => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        Ok(self.matches_units(units, text.encode_utf16()))
+        compare_visible_ext4(candidate, |text, units| {
+            self.matches_units(units, text.encode_utf16())
+        })
+    }
+}
+
+/// Borrows a Windows component for repeated insensitive visibility checks.
+/// # Errors
+/// Rejects an empty component or forbidden unit before constructing the matcher.
+pub(crate) fn insensitive_visible_ext4_matcher(
+    name: &[u16],
+    upcase: fn(u16) -> u16,
+) -> DriverResult<impl Fn(&Ext4Name) -> DriverResult<bool> + '_> {
+    WindowsName::validate_units(name.iter().copied())?;
+    Ok(move |candidate: &Ext4Name| {
+        compare_visible_ext4(candidate, |text, units| {
+            matches_upcased(name, units, text.encode_utf16(), upcase)
+        })
+    })
+}
+
+/// Checks the complete sibling spelling before applying the caller's comparison policy.
+/// # Errors
+/// Treats unrepresentable spellings as invisible; other projection failures propagate.
+fn compare_visible_ext4(
+    candidate: &Ext4Name,
+    compare: impl FnOnce(&str, usize) -> bool,
+) -> DriverResult<bool> {
+    match WindowsName::ext4_text(candidate) {
+        Ok((text, units)) => Ok(compare(text, units)),
+        Err(DriverError::InvalidName) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -389,6 +415,52 @@ pub(crate) fn directory_parent(
 )]
 mod tests {
     use super::WindowsName;
+
+    #[test]
+    fn borrowed_dos_visibility_matches_the_owned_windows_component() -> super::DriverResult<()> {
+        use super::{Ext4Name, WindowsNameLookup, insensitive_visible_ext4_matcher};
+        use crate::kernel::status::DriverError;
+        use crate::short_name::ShortName;
+
+        let upcase = |unit| match unit {
+            0x0061..=0x007a => unit ^ 0x0020,
+            0x017f => 0x0053,
+            _ => unit,
+        };
+        let long = "界".repeat(85);
+        for (alias, sibling, shadows) in [
+            ("LONGDO~1.FIL", b"longdo~1.fil".as_slice(), true),
+            ("LONGDO~1.FIL", b"longdo~1.fi", false),
+            ("LONGDO~1.FIL", b"longdo~1.file", false),
+            ("REPORT.S", "report.\u{017f}".as_bytes(), true),
+            ("REPORT.S", b"report:s", false),
+            ("REPORT.S", b"report.\xff", false),
+            ("A", "a\u{1f4c1}".as_bytes(), false),
+            ("A", long.as_bytes(), false),
+            ("A", b"a", true),
+        ] {
+            let old = WindowsName::from_ext4(&Ext4Name::new(alias.as_bytes())?)?;
+            let short = ShortName::from_utf16(old.utf16())?;
+            let mut storage = [u16::MAX; 12];
+            let bytes = short.copy_utf16(&mut storage);
+            let units = storage
+                .get(..usize::from(bytes / 2))
+                .ok_or(DriverError::InvalidWindowsMetadata)?;
+            let matches = insensitive_visible_ext4_matcher(units, upcase)?;
+            let sibling = Ext4Name::new(sibling)?;
+            assert_eq!(matches(&sibling)?, shadows);
+            assert_eq!(
+                WindowsNameLookup::CaseInsensitive { name: &old, upcase }
+                    .matches_visible_ext4(&sibling)?,
+                shadows,
+            );
+        }
+        assert!(matches!(
+            insensitive_visible_ext4_matcher(&[], upcase),
+            Err(DriverError::InvalidName)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn lookup_policy_uses_the_supplied_mapping_without_normalization() -> super::DriverResult<()> {

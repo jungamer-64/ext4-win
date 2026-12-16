@@ -6,10 +6,10 @@
 //! one. Encrypted directories never publish or persist plaintext aliases. Layout exhaustion
 //! admits a link without an alias; failures after storage admission abort the whole mutation.
 
-use crate::kernel::name_expression::NameCase;
+use crate::kernel::name_expression::{NameCase, upcase};
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::memory::DriverVec;
-use crate::namespace::WindowsName;
+use crate::namespace::{WindowsName, insensitive_visible_ext4_matcher};
 use crate::request::DriverMutationPass;
 use ext4_core::{
     CommittedReadPass, DirectoryNodeId, DirectoryReader, DirectoryScanCursor, Ext4Name, NodeId,
@@ -409,7 +409,7 @@ pub(crate) fn visible_alias(
     node: NodeId,
 ) -> DriverResult<Option<ShortName>> {
     let alias = read_alias(read, parent, name, node)?;
-    visible_alias_candidate(read, parent, name, alias)
+    visible_alias_candidate(read, parent, name, alias, upcase)
 }
 
 /// Resolves visibility using the directory walk's retained parent and child observations.
@@ -424,7 +424,7 @@ pub(crate) fn visible_alias_from_xattrs(
     let alias = alias_in_xattrs(xattrs, parent, name, || {
         unencrypted_alias_parent(read, parent)
     })?;
-    visible_alias_candidate(read, parent, name, alias)
+    visible_alias_candidate(read, parent, name, alias, upcase)
 }
 
 /// Checks a projected alias against all other visible long names under the same parent.
@@ -435,18 +435,23 @@ fn visible_alias_candidate(
     parent: DirectoryNodeId,
     name: &Ext4Name,
     alias: Option<ShortName>,
+    upcase: fn(u16) -> u16,
 ) -> DriverResult<Option<ShortName>> {
     let Some(alias) = alias else {
         return Ok(None);
     };
-    let windows = alias.windows_name()?;
-    let lookup = NameCase::Insensitive.lookup(&windows);
+    let mut storage = [0_u16; 12];
+    let bytes = alias.copy_utf16(&mut storage);
+    let units = storage
+        .get(..usize::from(bytes / 2))
+        .ok_or(DriverError::InvalidWindowsMetadata)?;
+    let matches = insensitive_visible_ext4_matcher(units, upcase)?;
     let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
     while let Some(entry) = read.next_directory_entry(&mut reader)? {
         if entry.entry().name() == name {
             continue;
         }
-        if lookup.matches_visible_ext4(entry.entry().name())? {
+        if matches(entry.entry().name())? {
             return Ok(None);
         }
     }
