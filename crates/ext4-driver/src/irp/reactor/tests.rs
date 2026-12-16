@@ -10,7 +10,8 @@ use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Sender};
 
-use crate::irp::reactor::DispatchEvent;
+use crate::irp::FinalizationRequest;
+use crate::irp::reactor::{Barrier, BarrierPermit, DispatchEvent};
 
 use crate::kernel::operational_trace::OperationalTrace;
 use crate::kernel::status::DriverError;
@@ -224,7 +225,10 @@ fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
         // SAFETY: Initialization succeeded in this retained storage.
         &*storage.get().cast::<CompletionReactor>()
     };
-    for condition in [WaitCondition::JournalClean, WaitCondition::SessionDrain] {
+    for condition in [
+        WaitCondition::Barrier(Barrier::JournalClean),
+        WaitCondition::Barrier(Barrier::SessionDrain),
+    ] {
         let major = super::DispatchMajor::SetVolumeInformation;
         let mut stack = wdk_sys::IO_STACK_LOCATION {
             MajorFunction: u8::try_from(major.table_index())
@@ -488,28 +492,29 @@ fn durability_wait_distinguishes_pending_grant_and_volume_failure() {
         CompletionEvent::SnapshotCompleted(wdk_sys::STATUS_SUCCESS).prefer_cancellation(true),
         CompletionEvent::SnapshotCompleted(wdk_sys::STATUS_SUCCESS)
     ));
-    assert!(CompletionEvent::durability_wait(1, Ok(false)).is_none());
-    let released = CompletionEvent::durability_wait(1, Ok(true));
-    assert!(matches!(
-        &released,
-        Some(CompletionEvent::BarrierReleased(_))
-    ));
-    let Some(CompletionEvent::BarrierReleased(permit)) = released else {
-        return;
-    };
-    assert_eq!(permit.into_identity(), 1);
     let error = DriverError::CacheManagerFailure(wdk_sys::STATUS_IO_DEVICE_ERROR);
-    assert!(matches!(
-        CompletionEvent::durability_wait(1, Err(error)),
-        Some(CompletionEvent::VolumeFailed(failure)) if failure == error
-    ));
+    for barrier in [
+        Barrier::VolumeDurability,
+        Barrier::JournalClean,
+        Barrier::SnapshotDrain,
+    ] {
+        assert!(BarrierPermit::resolve(barrier, Ok(false)).is_none());
+        assert!(matches!(
+            BarrierPermit::resolve(barrier, Ok(true)),
+            Some(CompletionEvent::BarrierReleased(BarrierPermit(released))) if released == barrier
+        ));
+        assert!(matches!(
+            BarrierPermit::resolve(barrier, Err(error)),
+            Some(CompletionEvent::VolumeFailed(failure)) if failure == error
+        ));
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
 enum Observed {
     Admitted,
     Cancelled,
-    Released(u64),
+    Finalized(FinalizationRequest),
     Failure(StorageFailureClass),
     ReturnedWrite,
 }
@@ -517,20 +522,15 @@ enum Observed {
 #[derive(Debug)]
 struct ObservingOperation {
     events: Sender<Observed>,
-    barrier: Option<u64>,
 }
 
 impl ObservingOperation {
     /// # Errors
     /// Fails if the suspended operation cannot be allocated before reserving its actor slot.
-    fn boxed(
-        events: &Sender<Observed>,
-        barrier: Option<u64>,
-    ) -> Result<SuspendedOperation, DriverError> {
+    fn boxed(events: &Sender<Observed>) -> Result<SuspendedOperation, DriverError> {
         Ok(memory::boxed_try_with(|| {
             Ok(Self {
                 events: events.clone(),
-                barrier,
             })
         })?)
     }
@@ -549,22 +549,14 @@ impl CompletionOperation for ObservingOperation {
         match event {
             CompletionEvent::Dispatch(DispatchEvent::Admitted) => {
                 self.observe(Observed::Admitted);
-                return match self.barrier {
-                    Some(identity) => OperationTransition::Wait {
-                        condition: super::WaitCondition::Barrier { identity },
-                        suspended: self,
-                    },
-                    None => OperationTransition::WaitForTimer {
-                        seconds: 1,
-                        suspended: self,
-                    },
+                return OperationTransition::WaitForTimer {
+                    seconds: 1,
+                    suspended: self,
                 };
             }
+            CompletionEvent::HandleDrained(kind) => self.observe(Observed::Finalized(kind)),
             CompletionEvent::Dispatch(DispatchEvent::CancelRequested) => {
                 self.observe(Observed::Cancelled)
-            }
-            CompletionEvent::BarrierReleased(permit) => {
-                self.observe(Observed::Released(permit.into_identity()))
             }
             CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(completion)) => {
                 let (transfer, information, result) = completion.into_parts();
@@ -641,7 +633,7 @@ fn with_actor(
 #[test]
 #[expect(
     clippy::panic_in_result_fn,
-    reason = "the event sequence must show cancellation before the cleanup permit and then an independent close permit"
+    reason = "the actor must deliver cancellation before cleanup and a separate non-cancellable close turn"
 )]
 #[expect(
     unsafe_code,
@@ -656,8 +648,8 @@ fn cleanup_cancels_observation_before_terminal_barriers_release() -> Result<(), 
     .ok_or(DriverError::InvalidParameter)?;
     with_actor(|reactor| {
         let (events, observed) = mpsc::channel();
-        let install = |class, lane, barrier| {
-            let operation = ObservingOperation::boxed(&events, barrier)?;
+        let install = |class, lane| {
+            let operation = ObservingOperation::boxed(&events)?;
             let index = reactor.reserve_active_slot(class)?;
             reactor.install_admitted_at(
                 index,
@@ -665,38 +657,22 @@ fn cleanup_cancels_observation_before_terminal_barriers_release() -> Result<(), 
             );
             Ok::<_, DriverError>(())
         };
-        install(
-            ExecutionClass::Ordinary,
-            HandleOperationLane::Ordinary,
-            None,
-        )?;
+        install(ExecutionClass::Ordinary, HandleOperationLane::Ordinary)?;
         assert!(reactor.drive_ready_operations());
         assert!(!reactor.drive_ready_operations());
         assert_eq!(observed.try_recv(), Ok(Observed::Admitted));
-        install(
-            ExecutionClass::Finalization,
-            HandleOperationLane::Cleanup,
-            Some(super::CLEANUP_HANDLE_BARRIER),
-        )?;
-        assert!(reactor.drive_ready_operations());
-        assert_eq!(observed.try_recv(), Ok(Observed::Cancelled));
-        assert_eq!(observed.try_recv(), Ok(Observed::Admitted));
-        assert_eq!(
-            observed.try_recv(),
-            Ok(Observed::Released(super::CLEANUP_HANDLE_BARRIER))
-        );
-        assert!(!reactor.has_active());
-        install(
-            ExecutionClass::Finalization,
-            HandleOperationLane::PostCleanup(super::PostCleanupRequest::Close),
-            Some(super::CLOSE_HANDLE_BARRIER),
-        )?;
-        assert!(reactor.drive_ready_operations());
-        assert_eq!(observed.try_recv(), Ok(Observed::Admitted));
-        assert_eq!(
-            observed.try_recv(),
-            Ok(Observed::Released(super::CLOSE_HANDLE_BARRIER))
-        );
+        for kind in [FinalizationRequest::Cleanup, FinalizationRequest::Close] {
+            install(
+                ExecutionClass::Finalization,
+                HandleOperationLane::Finalize(kind),
+            )?;
+            assert!(reactor.drive_ready_operations());
+            if kind == FinalizationRequest::Cleanup {
+                assert_eq!(observed.try_recv(), Ok(Observed::Cancelled));
+            }
+            assert_eq!(observed.try_recv(), Ok(Observed::Finalized(kind)));
+            assert!(!reactor.has_active());
+        }
         assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Empty));
         Ok(())
     })
@@ -713,8 +689,8 @@ fn active_cancel_is_consumed_by_one_exact_slot() -> Result<(), DriverError> {
     with_actor(|reactor| {
         let (events, observed) = mpsc::channel();
         let (peer_events, peer_observed) = mpsc::channel();
-        let peer = ObservingOperation::boxed(&peer_events, None)?;
-        let operation = ObservingOperation::boxed(&events, None)?;
+        let peer = ObservingOperation::boxed(&peer_events)?;
+        let operation = ObservingOperation::boxed(&events)?;
         let peer_index = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
         let index = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
         reactor
@@ -751,7 +727,7 @@ fn active_cancel_is_consumed_by_one_exact_slot() -> Result<(), DriverError> {
 fn failed_write_reports_progress_before_returning_the_buffer() -> Result<(), DriverError> {
     with_actor(|reactor| {
         let (events, observed) = mpsc::channel();
-        let operation = ObservingOperation::boxed(&events, None)?;
+        let operation = ObservingOperation::boxed(&events)?;
         let index = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
         let failure = StorageFailureClass::DurabilityUnknown { completed: 128 };
         let request = ext4_core::StorageRequest::Write {

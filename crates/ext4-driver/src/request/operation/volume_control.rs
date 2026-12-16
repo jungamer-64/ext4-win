@@ -173,7 +173,7 @@ impl VolumeControlOperation {
             devices,
         };
         OperationTransition::Wait {
-            condition: WaitCondition::JournalClean,
+            condition: WaitCondition::Barrier(Barrier::JournalClean),
             suspended: self,
         }
     }
@@ -235,7 +235,7 @@ impl MountedVolumeOperation for VolumeControlOperation {
                     crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
                 };
 
-                if permit.into_identity() != 1 {
+                if permit.into_barrier() != Barrier::JournalClean {
                     return Self::fail_transition(
                         owned,
                         transition,
@@ -292,7 +292,9 @@ impl MountedVolumeOperation for VolumeControlOperation {
                     Err(error) => Self::fail_lock_cache_drain(owned, transition, error, access),
                 };
             }
-            CompletionEvent::SnapshotCompleted(_) | CompletionEvent::TrimCompleted { .. } => {
+            CompletionEvent::HandleDrained(_)
+            | CompletionEvent::SnapshotCompleted(_)
+            | CompletionEvent::TrimCompleted { .. } => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption(
                 )
                 .bugcheck();

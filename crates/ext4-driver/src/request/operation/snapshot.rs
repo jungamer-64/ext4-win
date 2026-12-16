@@ -201,7 +201,7 @@ impl SnapshotOperation {
                 work: SnapshotPhaseWork::Clean,
             };
             OperationTransition::Wait {
-                condition: WaitCondition::SnapshotDrain,
+                condition: WaitCondition::Barrier(Barrier::SnapshotDrain),
                 suspended: self,
             }
         }
@@ -246,7 +246,7 @@ impl MountedVolumeOperation for SnapshotOperation {
                     work: SnapshotPhaseWork::Drain,
                 };
                 OperationTransition::Wait {
-                    condition: WaitCondition::SnapshotDrain,
+                    condition: WaitCondition::Barrier(Barrier::SnapshotDrain),
                     suspended: self,
                 }
             }
@@ -264,7 +264,7 @@ impl MountedVolumeOperation for SnapshotOperation {
                 },
                 CompletionEvent::BarrierReleased(permit),
             ) => {
-                if permit.into_identity() != 1 {
+                if permit.into_barrier() != Barrier::SnapshotDrain {
                     return Self::finish(
                         owned,
                         lease,
@@ -298,7 +298,7 @@ impl MountedVolumeOperation for SnapshotOperation {
                 },
                 CompletionEvent::BarrierReleased(permit),
             ) => {
-                if permit.into_identity() != 1 {
+                if permit.into_barrier() != Barrier::SnapshotDrain {
                     return Self::finish(
                         owned,
                         lease,

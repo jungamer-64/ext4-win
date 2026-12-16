@@ -889,7 +889,9 @@ impl MutationRequestOperation {
                     }
                     self.state = MutationOperationState::AwaitingHandleRelease { owned };
                     return MutationStep::Transition(OperationTransition::Wait {
-                        condition: WaitCondition::HandleRelease { observed: releases },
+                        condition: WaitCondition::Barrier(Barrier::HandleRelease {
+                            observed: releases,
+                        }),
                         suspended: self,
                     });
                 }

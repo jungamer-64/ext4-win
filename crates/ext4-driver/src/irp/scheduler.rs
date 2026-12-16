@@ -166,16 +166,15 @@ impl Admission {
         )
     }
 
-    /// Returns whether cancellation must not preempt this terminal operation.
-    pub(crate) const fn is_terminal_barrier(self) -> bool {
-        matches!(
-            self,
+    /// A terminal turn owns all preceding releases and cannot be preempted by cancellation.
+    pub(super) const fn finalization(self) -> Option<super::FinalizationRequest> {
+        match self {
             Self::Handle {
-                lane: HandleOperationLane::Cleanup
-                    | HandleOperationLane::PostCleanup(PostCleanupRequest::Close),
+                lane: HandleOperationLane::Finalize(kind),
                 ..
-            }
-        )
+            } => Some(kind),
+            _ => None,
+        }
     }
 
     /// Releases bypass ordered work; terminal lifecycle operations drain every earlier request.
@@ -194,12 +193,10 @@ impl Admission {
         handle == earlier_handle
             && match lane {
                 HandleOperationLane::Release => false,
-                HandleOperationLane::Ordinary
-                | HandleOperationLane::PostCleanup(PostCleanupRequest::FlushBuffers) => {
+                HandleOperationLane::Ordinary | HandleOperationLane::Flush => {
                     !matches!(earlier_lane, HandleOperationLane::Release)
                 }
-                HandleOperationLane::Cleanup
-                | HandleOperationLane::PostCleanup(PostCleanupRequest::Close) => true,
+                HandleOperationLane::Finalize(_) => true,
             }
     }
 }
@@ -575,7 +572,7 @@ impl Scheduler {
         {
             return None;
         }
-        let terminal = admission.is_terminal_barrier();
+        let terminal = admission.finalization().is_some();
         slot.cancel_enabled = slot.cancel_enabled && !terminal;
         slot.cancel_pending = cancelled && slot.cancel_enabled;
         slot.admission = Some(admission);
@@ -973,9 +970,12 @@ impl Scheduler {
 
     /// At most the unique snapshot lease holder can be draining the journal.
     pub(super) fn snapshot_waiter(&self) -> Option<usize> {
-        self.slots
-            .iter()
-            .position(|slot| matches!(slot.phase, Phase::Waiting(WaitCondition::SnapshotDrain)))
+        self.slots.iter().position(|slot| {
+            matches!(
+                slot.phase,
+                Phase::Waiting(WaitCondition::Barrier(Barrier::SnapshotDrain))
+            )
+        })
     }
 
     /// FsRtl can need ordinary owner writeback before acknowledging a break. A reversible
@@ -1157,12 +1157,13 @@ mod tests {
 
     use ext4_core::MutationResource;
 
+    use crate::irp::FinalizationRequest;
     use crate::memory::DriverVec;
 
     use super::{
-        Admission, AdmissionStart, CLEANUP_HANDLE_BARRIER, CancelDisposition, ExecutionClass,
-        HandleId, HandleOperationLane, IntentRequest, MAX_OPERATIONS, Phase, PostCleanupRequest,
-        Scheduler, SlotId, WaitCondition,
+        Admission, AdmissionStart, Barrier, CancelDisposition, ExecutionClass, HandleId,
+        HandleOperationLane, IntentRequest, MAX_OPERATIONS, Phase, Scheduler, SlotId,
+        WaitCondition,
     };
 
     /// Extracts required fixture state while preserving assertion-based test failure.
@@ -1494,9 +1495,8 @@ mod tests {
                     core::mem::MaybeUninit::zeroed().assume_init()
                 },
             },
-            WaitCondition::VolumeDurability,
-            WaitCondition::JournalClean,
-            WaitCondition::Barrier { identity: 13 },
+            WaitCondition::Barrier(Barrier::VolumeDurability),
+            WaitCondition::Barrier(Barrier::JournalClean),
         ] {
             let waiting = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
             assert!(scheduler.request_wait(waiting, condition));
@@ -1534,7 +1534,7 @@ mod tests {
             scheduler.request_cancel(slot.index()),
             CancelDisposition::AwaitRegistration
         );
-        let condition = WaitCondition::JournalClean;
+        let condition = WaitCondition::Barrier(Barrier::JournalClean);
         assert!(scheduler.request_closing_wait(slot, condition));
         assert_eq!(scheduler.wait_condition(slot.index()), Some(condition));
         assert!(!scheduler.cancellation_is_pending(slot.index(), true));
@@ -1551,13 +1551,19 @@ mod tests {
             let snapshot = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
             let opening = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
             if snapshot_first {
-                assert!(scheduler.request_wait(snapshot, WaitCondition::SnapshotDrain));
+                assert!(
+                    scheduler
+                        .request_wait(snapshot, WaitCondition::Barrier(Barrier::SnapshotDrain))
+                );
                 assert_eq!(scheduler.snapshot_waiter(), Some(snapshot.index()));
                 assert_eq!(scheduler.snapshot_ready(false), Ok(false));
             }
             assert!(scheduler.set_phase(opening, Phase::Oplock));
             if !snapshot_first {
-                assert!(scheduler.request_wait(snapshot, WaitCondition::SnapshotDrain));
+                assert!(
+                    scheduler
+                        .request_wait(snapshot, WaitCondition::Barrier(Barrier::SnapshotDrain))
+                );
             }
             assert_eq!(
                 scheduler.snapshot_ready(false),
@@ -1577,13 +1583,17 @@ mod tests {
     fn failed_close_can_join_ownership_after_retirement_starts() {
         let mut scheduler = initialized_scheduler();
         let close = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
-        assert!(scheduler.request_closing_wait(close, WaitCondition::JournalClean));
+        assert!(
+            scheduler.request_closing_wait(close, WaitCondition::Barrier(Barrier::JournalClean))
+        );
         assert_eq!(scheduler.grant_wait(close.index()), Some(close));
         assert!(scheduler.set_phase(close, Phase::Lower));
         let renewal = require_some!(scheduler.reserve_ownership());
         scheduler.begin_drain();
         assert!(scheduler.reclaim_phase(close, |phase| matches!(phase, Phase::Lower)));
-        assert!(scheduler.request_closing_wait(close, WaitCondition::SessionDrain));
+        assert!(
+            scheduler.request_closing_wait(close, WaitCondition::Barrier(Barrier::SessionDrain))
+        );
         assert_eq!(
             scheduler.request_cancel(close.index()),
             CancelDisposition::Ignored
@@ -1664,7 +1674,7 @@ mod tests {
                 terminal,
                 Admission::Handle {
                     handle: HandleId::from_address(23),
-                    lane: HandleOperationLane::Cleanup,
+                    lane: HandleOperationLane::Finalize(FinalizationRequest::Cleanup),
                 },
                 false,
             ),
@@ -1731,7 +1741,7 @@ mod tests {
                 cleanup,
                 Admission::Handle {
                     handle,
-                    lane: HandleOperationLane::Cleanup,
+                    lane: HandleOperationLane::Finalize(FinalizationRequest::Cleanup),
                 },
                 false,
             ),
@@ -1743,7 +1753,7 @@ mod tests {
                 independent,
                 Admission::Handle {
                     handle: other,
-                    lane: HandleOperationLane::PostCleanup(PostCleanupRequest::FlushBuffers),
+                    lane: HandleOperationLane::Flush,
                 },
                 false,
             ),
@@ -1753,7 +1763,6 @@ mod tests {
             scheduler.handle_cleanup_cancel_mask(cleanup.index(), handle),
             1_u64 << first.index()
         );
-        assert!(!scheduler.terminal_barrier_is_releasable(cleanup.index(), CLEANUP_HANDLE_BARRIER));
         assert_eq!(
             scheduler.request_cancel(first.index()),
             CancelDisposition::ResumeOperation
@@ -1766,20 +1775,7 @@ mod tests {
         assert_eq!(scheduler.ready_handle_turns(), 1_u64 << cleanup.index());
         let cleanup_actor = require_some!(scheduler.grant_handle_turn(cleanup.index()));
         assert_eq!(cleanup_actor, cleanup);
-        assert!(scheduler.request_wait(
-            cleanup_actor,
-            WaitCondition::Barrier {
-                identity: CLEANUP_HANDLE_BARRIER,
-            },
-        ));
-        assert!(scheduler.terminal_barrier_is_releasable(cleanup.index(), CLEANUP_HANDLE_BARRIER));
-        assert_eq!(
-            scheduler.wait_condition(cleanup.index()),
-            Some(WaitCondition::Barrier {
-                identity: CLEANUP_HANDLE_BARRIER,
-            })
-        );
-        assert_eq!(scheduler.grant_wait(cleanup.index()), Some(cleanup));
+        assert!(scheduler.complete(cleanup_actor));
     }
 
     #[test]
@@ -1838,13 +1834,8 @@ mod tests {
 
     #[test]
     fn terminal_handle_admission_drains_ordered_work_and_releases() {
-        for (lane, barrier) in [
-            (HandleOperationLane::Cleanup, CLEANUP_HANDLE_BARRIER),
-            (
-                HandleOperationLane::PostCleanup(PostCleanupRequest::Close),
-                super::CLOSE_HANDLE_BARRIER,
-            ),
-        ] {
+        for kind in [FinalizationRequest::Cleanup, FinalizationRequest::Close] {
+            let lane = HandleOperationLane::Finalize(kind);
             let mut scheduler = initialized_scheduler();
             let handle = HandleId::from_address(1);
             let release = require_some!(scheduler.reserve(ExecutionClass::Release));
@@ -1907,7 +1898,6 @@ mod tests {
                 scheduler.grant_handle_turn(terminal.index()),
                 Some(terminal)
             );
-            assert!(scheduler.terminal_barrier_is_releasable(terminal.index(), barrier));
             assert!(scheduler.complete(terminal));
             assert_eq!(
                 scheduler.enter_phase(reused.index(), |phase| matches!(phase, Phase::Lower)),

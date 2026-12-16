@@ -16,8 +16,7 @@ use super::operation::{
     AdmitOperationError, ImmediateRequestKind, MutationRequestKind, ReadRequestKind,
 };
 use crate::irp::reactor::{
-    AdmittedOperation, CompletionOperation, HandleOperationLane, OperationAdmission,
-    PostCleanupRequest, ReactorTarget,
+    AdmittedOperation, CompletionOperation, HandleOperationLane, OperationAdmission, ReactorTarget,
 };
 use crate::state::{DriverDeviceKind, HandleAdmissionState};
 
@@ -731,14 +730,11 @@ fn open_handle_lane(
 /// # Errors
 ///
 /// Returns `FileClosed` after CLOSE has begun consuming the handle lane.
-fn post_cleanup_lane(
-    state: HandleAdmissionState,
-    request: PostCleanupRequest,
-) -> DriverResult<HandleOperationLane> {
+fn flush_lane(state: HandleAdmissionState) -> DriverResult<HandleOperationLane> {
     match state {
         HandleAdmissionState::OpenHandle
         | HandleAdmissionState::CleanupDraining
-        | HandleAdmissionState::CleanedHandle => Ok(HandleOperationLane::PostCleanup(request)),
+        | HandleAdmissionState::CleanedHandle => Ok(HandleOperationLane::Flush),
         HandleAdmissionState::ClosingHandle | HandleAdmissionState::ClosedHandle => {
             Err(DriverError::FileClosed)
         }
@@ -751,7 +747,7 @@ enum HandleRequestClass {
     /// Ordinary handle operation using the selected execution class.
     Ordinary,
     /// Operation allowed after cleanup but before close.
-    PostCleanup(PostCleanupRequest),
+    Flush,
     /// Cleanup transition for the handle.
     Cleanup,
     /// Close transition for the handle.
@@ -1162,9 +1158,7 @@ fn classify_handle_request(
         }
         Admission::Cleanup => Some(HandleRequestClass::Cleanup),
         Admission::Mutation(_) => Some(HandleRequestClass::Ordinary),
-        Admission::Flush => Some(HandleRequestClass::PostCleanup(
-            PostCleanupRequest::FlushBuffers,
-        )),
+        Admission::Flush => Some(HandleRequestClass::Flush),
         // Cc already retains the stream, so its notification bypasses handle ordering.
         Admission::Immediate(ImmediateRequestKind::AdvanceValidDataLength) => None,
         Admission::VolumeClose(super::operation::VolumeCloseRequest::Shutdown) => None,
@@ -1209,10 +1203,7 @@ fn prepare_handle_lane(
             open_handle_lane(state, owned.execution_class())?,
             LifecyclePublication::None,
         ),
-        HandleRequestClass::PostCleanup(request) => (
-            post_cleanup_lane(state, request)?,
-            LifecyclePublication::None,
-        ),
+        HandleRequestClass::Flush => (flush_lane(state)?, LifecyclePublication::None),
         HandleRequestClass::Cleanup => {
             if !matches!(
                 state,
@@ -1221,12 +1212,12 @@ fn prepare_handle_lane(
                 return Err(DriverError::FileClosed);
             }
             (
-                HandleOperationLane::Cleanup,
+                HandleOperationLane::Finalize(crate::irp::FinalizationRequest::Cleanup),
                 LifecyclePublication::Cleanup(prepared),
             )
         }
         HandleRequestClass::Close => (
-            HandleOperationLane::PostCleanup(PostCleanupRequest::Close),
+            HandleOperationLane::Finalize(crate::irp::FinalizationRequest::Close),
             LifecyclePublication::Close(prepared),
         ),
     };
@@ -1410,17 +1401,12 @@ mod tests {
         );
     }
     use crate::{
-        irp::{
-            DispatchMajor, ExecutionClass,
-            reactor::{HandleOperationLane, PostCleanupRequest},
-        },
+        irp::{DispatchMajor, ExecutionClass, reactor::HandleOperationLane},
         kernel::status::DriverError,
         state::{DriverDeviceKind, HandleAdmissionState},
     };
 
-    use super::{
-        DispatchPolicy, ImmediateDispatch, dispatch_policy, open_handle_lane, post_cleanup_lane,
-    };
+    use super::{DispatchPolicy, ImmediateDispatch, dispatch_policy, flush_lane, open_handle_lane};
 
     #[test]
     fn open_handle_admission_preserves_release_progress_and_lifecycle() {
@@ -1490,27 +1476,19 @@ mod tests {
     }
 
     #[test]
-    fn post_cleanup_requests_keep_one_lane_for_the_whole_live_handle() {
-        for request in [PostCleanupRequest::FlushBuffers] {
-            for state in [
-                HandleAdmissionState::OpenHandle,
-                HandleAdmissionState::CleanupDraining,
-                HandleAdmissionState::CleanedHandle,
-            ] {
-                assert!(matches!(
-                    post_cleanup_lane(state, request),
-                    Ok(HandleOperationLane::PostCleanup(observed)) if observed == request
-                ));
-            }
-            for state in [
-                HandleAdmissionState::ClosingHandle,
-                HandleAdmissionState::ClosedHandle,
-            ] {
-                assert!(matches!(
-                    post_cleanup_lane(state, request),
-                    Err(DriverError::FileClosed)
-                ));
-            }
+    fn flush_remains_ordered_until_close_starts() {
+        for state in [
+            HandleAdmissionState::OpenHandle,
+            HandleAdmissionState::CleanupDraining,
+            HandleAdmissionState::CleanedHandle,
+        ] {
+            assert!(matches!(flush_lane(state), Ok(HandleOperationLane::Flush)));
+        }
+        for state in [
+            HandleAdmissionState::ClosingHandle,
+            HandleAdmissionState::ClosedHandle,
+        ] {
+            assert!(matches!(flush_lane(state), Err(DriverError::FileClosed)));
         }
     }
 }

@@ -1,6 +1,5 @@
 //! Administrative free-space discard stays joined to its physical completion and volume actor.
 use super::*;
-use crate::irp::reactor::TRIM_ADMISSION_BARRIER;
 use ext4_core::{
     TrimAdmission, TrimCursor, TrimFailure, TrimIoOutcome, TrimScanOperation, TrimScanTransition,
     TrimSelection,
@@ -176,7 +175,7 @@ impl TrimOperation {
     ) -> OperationTransition {
         self.state = TrimState::Waiting { owned, selection };
         OperationTransition::Wait {
-            condition: WaitCondition::TrimAvailable,
+            condition: WaitCondition::Barrier(Barrier::TrimAvailable),
             suspended: self,
         }
     }
@@ -287,7 +286,7 @@ impl MountedVolumeOperation for TrimOperation {
                 self.scan(owned, scan, event, access)
             }
             (TrimState::Waiting { owned, selection }, CompletionEvent::BarrierReleased(permit)) => {
-                if permit.into_identity() != TRIM_ADMISSION_BARRIER {
+                if permit.into_barrier() != Barrier::TrimAvailable {
                     crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
                 }
                 match selection {

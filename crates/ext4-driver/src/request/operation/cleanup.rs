@@ -2,7 +2,6 @@
 //! journal failure cannot suppress share, lock, notification, or private-cache-map release.
 
 use super::{mutation::MutationRequestOperation, *};
-use crate::irp::reactor::CLEANUP_HANDLE_BARRIER;
 
 /// Tracks the cleanup IRP through the handle barrier and optional native work. Handle
 /// release can finish locally or pass the request to a separate mutation.
@@ -12,8 +11,6 @@ enum CleanupState {
     Dormant,
     /// Wait for earlier requests on this FILE_OBJECT before releasing its resources.
     Ready(OwnedIrp),
-    /// The per-handle barrier owns ordering through cleanup.
-    Waiting(OwnedIrp),
     /// The operation retains the IRP while a worker notifies FsRtl of cleanup.
     Notifying(OwnedIrp),
     /// The cache-uninitialization worker holds the IRP and returns it with the result.
@@ -239,45 +236,30 @@ impl MountedVolumeOperation for CleanupOperation {
                 CleanupState::Releasing(owned),
                 CompletionEvent::Dispatch(DispatchEvent::Admitted | DispatchEvent::CancelRequested),
             ) => self.release(owned, access),
-            (CleanupState::Ready(owned), CompletionEvent::Dispatch(DispatchEvent::Admitted)) => {
-                self.state = CleanupState::Waiting(owned);
-                OperationTransition::Wait {
-                    condition: WaitCondition::Barrier {
-                        identity: CLEANUP_HANDLE_BARRIER,
-                    },
-                    suspended: self,
-                }
-            }
-            (CleanupState::Waiting(mut owned), CompletionEvent::BarrierReleased(permit)) => {
-                if permit.into_identity() != CLEANUP_HANDLE_BARRIER {
-                    crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-                }
-                match Self::prepare_oplock(&mut owned, access) {
-                    Ok(Some(prepared)) => {
-                        match prepared.exclusion {
-                            CleanupGrantExclusion::Reserved(mutation) => {
-                                self.mutation = Some(mutation)
-                            }
-                            CleanupGrantExclusion::Rejected(error) => {
-                                self.record_failure(Err(error))
-                            }
-                        }
-                        let work = owned.request().with_active(|active| {
-                            crate::irp::PassiveWork::cleanup_oplock(prepared.check, active)
-                        });
-                        self.state = CleanupState::Notifying(owned);
-                        OperationTransition::SubmitPassiveWork {
-                            work,
-                            suspended: self,
-                        }
+            (
+                CleanupState::Ready(mut owned),
+                CompletionEvent::HandleDrained(crate::irp::FinalizationRequest::Cleanup),
+            ) => match Self::prepare_oplock(&mut owned, access) {
+                Ok(Some(prepared)) => {
+                    match prepared.exclusion {
+                        CleanupGrantExclusion::Reserved(mutation) => self.mutation = Some(mutation),
+                        CleanupGrantExclusion::Rejected(error) => self.record_failure(Err(error)),
                     }
-                    Ok(None) => self.uninitialize(owned, access),
-                    Err(error) => {
-                        self.record_failure(Err(error));
-                        self.uninitialize(owned, access)
+                    let work = owned.request().with_active(|active| {
+                        crate::irp::PassiveWork::cleanup_oplock(prepared.check, active)
+                    });
+                    self.state = CleanupState::Notifying(owned);
+                    OperationTransition::SubmitPassiveWork {
+                        work,
+                        suspended: self,
                     }
                 }
-            }
+                Ok(None) => self.uninitialize(owned, access),
+                Err(error) => {
+                    self.record_failure(Err(error));
+                    self.uninitialize(owned, access)
+                }
+            },
             (
                 CleanupState::Notifying(owned),
                 CompletionEvent::PassiveCompleted(

@@ -15,9 +15,9 @@ use ext4_core::{
 use wdk_sys::STATUS_SUCCESS;
 
 use crate::irp::reactor::{
-    CLOSE_HANDLE_BARRIER, CompletionEvent, CompletionOperation, ControlDeviceOperation,
-    DispatchEvent, IntentRequest, MMP_RELEASE_BARRIER, MountedVolumeOperation, OperationTransition,
-    PreparedPublication, PublicationAuthority, PublicationOutcome, ReactorTarget, WaitCondition,
+    Barrier, CompletionEvent, CompletionOperation, ControlDeviceOperation, DispatchEvent,
+    IntentRequest, MountedVolumeOperation, OperationTransition, PreparedPublication,
+    PublicationAuthority, PublicationOutcome, ReactorTarget, WaitCondition,
 };
 use crate::irp::{
     AtomicOplockReservation, CreateCompletion, IrpCompletion, NamespaceOplockPlan, OplockCheck,

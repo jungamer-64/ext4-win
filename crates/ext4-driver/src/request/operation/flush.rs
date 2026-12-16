@@ -207,7 +207,7 @@ impl FlushRequestOperation {
         }
         self.state = FlushOperationState::Waiting { owned };
         OperationTransition::Wait {
-            condition: WaitCondition::VolumeDurability,
+            condition: WaitCondition::Barrier(Barrier::VolumeDurability),
             suspended: self,
         }
     }
@@ -267,7 +267,7 @@ impl MountedVolumeOperation for FlushRequestOperation {
                     crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
                 };
 
-                if permit.into_identity() != 0 {
+                if permit.into_barrier() != Barrier::VolumeDurability {
                     return Self::complete(owned, Err(DriverError::InternalInvariantViolation));
                 }
                 let request = StorageRequest::Flush {
@@ -303,7 +303,9 @@ impl MountedVolumeOperation for FlushRequestOperation {
                     }
                 };
             }
-            CompletionEvent::SnapshotCompleted(_) | CompletionEvent::TrimCompleted { .. } => {
+            CompletionEvent::HandleDrained(_)
+            | CompletionEvent::SnapshotCompleted(_)
+            | CompletionEvent::TrimCompleted { .. } => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption(
                 )
                 .bugcheck();

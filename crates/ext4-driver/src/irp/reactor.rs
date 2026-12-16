@@ -72,8 +72,7 @@ use super::scheduler::{
     Admission as SchedulerAdmission, AdmissionStart, CancelDisposition, HandleId, IntentDisposition,
 };
 pub(crate) use super::scheduler::{
-    Barrier, HandleOperationLane, IntentRequest,
-    MAX_OPERATIONS, WaitCondition,
+    Barrier, HandleOperationLane, IntentRequest, MAX_OPERATIONS, WaitCondition,
 };
 use super::scheduler::{ExecutionClass, Phase, Scheduler, SlotId};
 use super::{
@@ -246,6 +245,27 @@ impl DispatchEvent {
     }
 }
 
+/// Issued by the actor from the same predicate it evaluated for the suspended slot.
+#[derive(Debug)]
+pub(crate) struct BarrierPermit(Barrier);
+
+impl BarrierPermit {
+    /// Only a successful readiness check releases the predicate. A revoked volume must
+    /// still wake the waiter even when other work has not drained.
+    fn resolve(barrier: Barrier, readiness: DriverResult<bool>) -> Option<CompletionEvent> {
+        match readiness {
+            Ok(true) => Some(CompletionEvent::BarrierReleased(Self(barrier))),
+            Ok(false) => None,
+            Err(error) => Some(CompletionEvent::VolumeFailed(error)),
+        }
+    }
+
+    /// Consuming the permit resumes only the matching operation phase.
+    pub(crate) const fn into_barrier(self) -> Barrier {
+        self.0
+    }
+}
+
 /// Events owned by the Windows executor, including failures with native status semantics.
 ///
 /// `VolumeFailed` reports a rejected grant or wait, including visibility and checkpoint
@@ -254,7 +274,9 @@ impl DispatchEvent {
 pub(crate) enum CompletionEvent {
     /// A reactor stimulus carrying its original consuming grant or lower completion.
     Dispatch(DispatchEvent),
-    /// A handle or durability barrier has released this operation.
+    /// Terminal handle turn granted after the last predecessor released its lane.
+    HandleDrained(super::FinalizationRequest),
+    /// The mounted session satisfied the specific predicate requested by this operation.
     BarrierReleased(BarrierPermit),
     /// One PASSIVE_LEVEL native work item returned to the unique reactor owner.
     PassiveCompleted(crate::irp::PassiveWorkCompletion),
@@ -275,9 +297,10 @@ impl CompletionEvent {
     /// Native completion must return its resources before cancellation can retire the request.
     fn prefer_cancellation(self, cancelled: bool) -> Self {
         match self {
-            Self::PassiveCompleted(_) | Self::TrimCompleted { .. } | Self::SnapshotCompleted(_) => {
-                self
-            }
+            Self::HandleDrained(_)
+            | Self::PassiveCompleted(_)
+            | Self::TrimCompleted { .. }
+            | Self::SnapshotCompleted(_) => self,
             _ if cancelled => Self::Dispatch(DispatchEvent::CancelRequested),
             _ => self,
         }
@@ -288,7 +311,8 @@ impl CompletionEvent {
     pub(crate) fn into_dispatch(self) -> DispatchEvent {
         match self {
             Self::Dispatch(event) => event,
-            Self::BarrierReleased(_)
+            Self::HandleDrained(_)
+            | Self::BarrierReleased(_)
             | Self::PassiveCompleted(_)
             | Self::VolumeFailed(_)
             | Self::TrimCompleted { .. }
@@ -1277,22 +1301,23 @@ impl CompletionReactor {
         };
         self.with_slots(|slots| {
             slots.publish(identity, |scheduler| {
-                let start =
-                    scheduler.install(identity, admission.scheduler_admission(), cancelled)?;
-                Some(SlotPayload::Ready {
-                    operation,
-                    event: CompletionEvent::Dispatch(if start == AdmissionStart::Cancelled {
-                        DispatchEvent::CancelRequested
-                    } else {
-                        DispatchEvent::Admitted
-                    }),
-                })
+                let admission = admission.scheduler_admission();
+                let start = scheduler.install(identity, admission, cancelled)?;
+                // HandleTurn keeps this payload inaccessible until the last dependency retires.
+                let event = match admission.finalization() {
+                    Some(kind) => CompletionEvent::HandleDrained(kind),
+                    None if start == AdmissionStart::Cancelled => {
+                        CompletionEvent::Dispatch(DispatchEvent::CancelRequested)
+                    }
+                    None => CompletionEvent::Dispatch(DispatchEvent::Admitted),
+                };
+                Some(SlotPayload::Ready { operation, event })
             });
         });
 
         if let OperationAdmission::Handle {
             file_object,
-            lane: HandleOperationLane::Cleanup,
+            lane: HandleOperationLane::Finalize(super::FinalizationRequest::Cleanup),
         } = admission
         {
             self.cancel_active_ordinary_for_cleanup(index, file_object);
@@ -2174,6 +2199,40 @@ impl CompletionReactor {
         }
     }
 
+    /// Evaluates each predicate under the sole actor, without nesting scheduler and volume borrows.
+    /// # Errors
+    /// Propagates failed durability, discard or ownership checks and an oplock conflict
+    /// that requires the snapshot owner to release its reversible freeze.
+    fn barrier_ready(&self, barrier: Barrier) -> DriverResult<bool> {
+        match barrier {
+            Barrier::VolumeDurability | Barrier::JournalClean => {
+                let has_commit_work = self.with_scheduler(|scheduler| scheduler.has_commit_work());
+                self.with_mounted_access(|access| {
+                    access.authorize_durability()?;
+                    Ok(!has_commit_work
+                        && (barrier == Barrier::VolumeDurability || access.publication_is_idle()))
+                })
+            }
+            Barrier::SnapshotDrain => {
+                let idle = self.with_mounted_access(|access| -> DriverResult<bool> {
+                    access.authorize_durability()?;
+                    Ok(access.publication_is_idle())
+                })?;
+                self.with_scheduler(|scheduler| scheduler.snapshot_ready(idle))
+            }
+            Barrier::SessionDrain => {
+                let ownership_drained = self.with_scheduler(|scheduler| scheduler.ownership_idle());
+                let drained = self.with_mounted_access(|access| access.session_work_drained());
+                Ok(ownership_drained && drained)
+            }
+            Barrier::TrimAvailable => self.with_mounted_access(|access| access.trim_ready()),
+            Barrier::MmpRelease => self.with_mounted_access(|access| access.mmp_close_ready()),
+            Barrier::HandleRelease { observed } => Ok(self
+                .with_mounted_access(|access| access.handle_release_generation())
+                != observed),
+        }
+    }
+
     /// Grants one already-satisfied non-I/O gate without probing its operation.
     fn grant_wait_if_ready(&self, index: usize) {
         let Some(condition) = self.with_scheduler(|scheduler| scheduler.wait_condition(index))
@@ -2191,6 +2250,9 @@ impl CompletionReactor {
                     CompletionEvent::Dispatch(DispatchEvent::CheckpointGranted(grant))
                 })
             }),
+            WaitCondition::Barrier(barrier) => {
+                BarrierPermit::resolve(barrier, self.barrier_ready(barrier))
+            }
             WaitCondition::SnapshotOpen => {
                 if self.snapshot_open() {
                     self.resume_after_snapshot(index);

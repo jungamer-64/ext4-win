@@ -243,7 +243,7 @@ impl VolumeCloseOperation {
             close,
         };
         OperationTransition::Wait {
-            condition: WaitCondition::SessionDrain,
+            condition: WaitCondition::Barrier(Barrier::SessionDrain),
             suspended: self,
         }
     }
@@ -319,7 +319,7 @@ impl VolumeCloseOperation {
             error,
         };
         OperationTransition::WaitForClosingDrain {
-            condition: WaitCondition::SessionDrain,
+            condition: WaitCondition::Barrier(Barrier::SessionDrain),
             suspended: self,
         }
     }
@@ -390,7 +390,7 @@ impl VolumeCloseOperation {
                 close,
             };
             OperationTransition::WaitForClosingDrain {
-                condition: WaitCondition::JournalClean,
+                condition: WaitCondition::Barrier(Barrier::JournalClean),
                 suspended: self,
             }
         }
@@ -426,7 +426,7 @@ impl VolumeCloseOperation {
                 }
                 self.state = CloseState::ReleasingOwnership { owned, transition };
                 OperationTransition::WaitForClosingDrain {
-                    condition: WaitCondition::MmpRelease,
+                    condition: WaitCondition::Barrier(Barrier::MmpRelease),
                     suspended: self,
                 }
             }
@@ -524,7 +524,7 @@ impl MountedVolumeOperation for VolumeCloseOperation {
                 },
                 CompletionEvent::BarrierReleased(permit),
             ) => {
-                if permit.into_identity() != crate::irp::reactor::SESSION_DRAIN_BARRIER {
+                if permit.into_barrier() != Barrier::SessionDrain {
                     crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
                 }
                 let exclusion = access.finish_abandoned_session();
@@ -554,7 +554,7 @@ impl MountedVolumeOperation for VolumeCloseOperation {
                 },
                 CompletionEvent::BarrierReleased(permit),
             ) => {
-                if permit.into_identity() != crate::irp::reactor::SESSION_DRAIN_BARRIER {
+                if permit.into_barrier() != Barrier::SessionDrain {
                     return self.fail_preparation(
                         owned,
                         preparation,
@@ -602,7 +602,7 @@ impl MountedVolumeOperation for VolumeCloseOperation {
                 },
                 CompletionEvent::BarrierReleased(permit),
             ) => {
-                if permit.into_identity() != 1 {
+                if permit.into_barrier() != Barrier::JournalClean {
                     return self.fail(
                         owned,
                         transition,
@@ -634,7 +634,7 @@ impl MountedVolumeOperation for VolumeCloseOperation {
                 CloseState::ReleasingOwnership { owned, transition },
                 CompletionEvent::BarrierReleased(permit),
             ) => {
-                if permit.into_identity() != MMP_RELEASE_BARRIER {
+                if permit.into_barrier() != Barrier::MmpRelease {
                     return self.fail(
                         owned,
                         transition,

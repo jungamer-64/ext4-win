@@ -2,16 +2,13 @@
 use super::*;
 use crate::irp::{FinalizationOperation, FinalizationRequest};
 
-/// A reusable close slot holds the IRP from activation through the wait for the close
-/// barrier. Only its matching permit authorizes context reclamation.
+/// The reserved continuation retains the IRP until the scheduler grants its Close turn.
 #[derive(Debug)]
 enum CloseState {
     /// The reactor owns an idle preallocated continuation.
     Dormant,
     /// Prior handle work must finish before contexts can be released.
     Ready(OwnedIrp),
-    /// The exact Close barrier retains reclamation authority.
-    Waiting(OwnedIrp),
 }
 
 /// Sole owner of context reclamation; it has no epoch or mutation admission dependency.
@@ -55,19 +52,10 @@ impl MountedVolumeOperation for CloseOperation {
     ) -> OperationTransition {
         let state = core::mem::replace(&mut self.state, CloseState::Dormant);
         match (state, event) {
-            (CloseState::Ready(owned), CompletionEvent::Dispatch(DispatchEvent::Admitted)) => {
-                self.state = CloseState::Waiting(owned);
-                OperationTransition::Wait {
-                    condition: WaitCondition::Barrier {
-                        identity: CLOSE_HANDLE_BARRIER,
-                    },
-                    suspended: self,
-                }
-            }
-            (CloseState::Waiting(mut owned), CompletionEvent::BarrierReleased(permit)) => {
-                if permit.into_identity() != CLOSE_HANDLE_BARRIER {
-                    crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-                }
+            (
+                CloseState::Ready(mut owned),
+                CompletionEvent::HandleDrained(crate::irp::FinalizationRequest::Close),
+            ) => {
                 let result = owned
                     .request()
                     .with_active(|active| crate::request::file_info::close(active, access));

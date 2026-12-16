@@ -1506,7 +1506,7 @@ impl MutationRequestOperation {
         let state = core::mem::replace(&mut self.state, MutationOperationState::Terminal);
         match state {
             MutationOperationState::AwaitingHandleRelease { owned }
-                if permit.into_identity() == crate::irp::reactor::HANDLE_RELEASE_BARRIER =>
+                if matches!(permit.into_barrier(), Barrier::HandleRelease { .. }) =>
             {
                 self.restart_resolution(owned, None, None, access)
             }
@@ -1535,7 +1535,9 @@ impl MutationRequestOperation {
             CompletionEvent::PassiveCompleted(completion) => {
                 return self.advance_passive_completion(completion, access);
             }
-            CompletionEvent::SnapshotCompleted(_) | CompletionEvent::TrimCompleted { .. } => {
+            CompletionEvent::HandleDrained(_)
+            | CompletionEvent::SnapshotCompleted(_)
+            | CompletionEvent::TrimCompleted { .. } => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption(
                 )
                 .bugcheck();
