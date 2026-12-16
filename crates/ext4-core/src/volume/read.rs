@@ -1284,6 +1284,9 @@ impl EpochReadView<'_, '_> {
             {
                 return Err(Error::InvalidEncryptionContext);
             }
+            // Only the typed identity survives name projection, not either child inode image.
+            drop(record);
+            let node = LoadedNode::from_inode(inode).id();
             let folded = parent.inode().flags().has_casefold();
             let stored = if folded && !raw_directory_name_is_visible(parent, &raw) {
                 self.project_directory_name(parent, &raw, crypto)?
@@ -1298,7 +1301,7 @@ impl EpochReadView<'_, '_> {
             return Ok(ChildLookup::Found(super::DirectoryChild::new(
                 parent.id(),
                 stored,
-                LoadedNode::from_inode(inode).id(),
+                node,
             )));
         }
         Ok(ChildLookup::NotFound)
