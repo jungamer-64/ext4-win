@@ -617,8 +617,10 @@ fn main() -> ExitCode {
 fn run() -> GateResult<bool> {
     let bundle = ArtifactBundle::load(command_line_artifacts()?)?;
     let module = IrModule::parse(&bundle.ir)?;
+    drop(bundle.ir);
     let mut stack_violations = Vec::new();
     let expanded_stacks = module.audit_expanded_stacks(&bundle.frames, &mut stack_violations)?;
+    drop(bundle.frames);
     let mut report = module.analyze_release()?;
     report.violations.extend(stack_violations);
 
