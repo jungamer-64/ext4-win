@@ -671,6 +671,61 @@ mod tests {
     }
 
     #[test]
+    fn singleton_leaf_stays_inline_with_the_same_sparse_run_boundaries() -> Result<()> {
+        let start = LogicalBlock::from_u32(2);
+        let length = ExtentLength::new(3)?;
+        let physical = BlockAddress::new(100);
+        let two = NonZeroU64::new(2).ok_or(Error::ArithmeticOverflow)?;
+        let maximum = NonZeroU64::new(4).ok_or(Error::ArithmeticOverflow)?;
+        let mut reader = NodeImages {
+            images: Vec::new(),
+            reads: Vec::new(),
+        };
+        for (extent, mapped) in [
+            (
+                Extent::initialized(start, length, physical),
+                ExtentBlockRun::Initialized {
+                    physical_start: BlockAddress::new(101),
+                    blocks: two,
+                },
+            ),
+            (
+                Extent::uninitialized(start, length, physical),
+                ExtentBlockRun::Uninitialized {
+                    physical_start: BlockAddress::new(101),
+                    blocks: two,
+                },
+            ),
+        ] {
+            let root = InodeExtentRoot::from_bytes(serialize_extent_root(&[extent])?);
+            let mut cursor = ExtentMappingCursor::new(
+                &root,
+                BlockSize::from_superblock_log(0)?,
+                ExtentTreeContext::none(),
+            )?;
+            assert!(matches!(
+                cursor.path.first().map(|node| &node.entries),
+                Some(MappingEntries::SingleLeaf(inline)) if *inline == extent
+            ));
+            assert_eq!(
+                cursor.map_run(LogicalBlock::from_u32(0), maximum, &mut reader)?,
+                ExtentBlockRun::Hole { blocks: two }
+            );
+            assert_eq!(
+                cursor.map_run(LogicalBlock::from_u32(3), maximum, &mut reader)?,
+                mapped
+            );
+            assert_eq!(
+                cursor.map_run(LogicalBlock::from_u32(5), maximum, &mut reader)?,
+                ExtentBlockRun::Hole { blocks: maximum }
+            );
+            assert_eq!(cursor.allocation_end(&mut reader)?, 5);
+        }
+        assert!(reader.reads.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn mapping_reuses_the_decoded_branch_and_only_reads_each_selected_leaf_once() -> Result<()> {
         let mut root = [0; 60];
         write_header(&mut root, 1, 4, 2)?;
@@ -707,6 +762,10 @@ mod tests {
         }
         assert_eq!(cursor.allocation_end(&mut reader)?, 12);
         assert_eq!(reader.reads, [1, 2, 3]);
+        assert!(matches!(
+            cursor.path.last().map(|node| &node.entries),
+            Some(MappingEntries::SingleLeaf(_))
+        ));
         Ok(())
     }
 
@@ -802,16 +861,33 @@ enum MappingEntries {
     Branch(Vec<(u32, BlockAddress)>),
     /// Ordered non-overlapping extents for direct binary selection.
     Leaf(Vec<Extent>),
+    /// Exactly one validated, inline extent.
+    SingleLeaf(Extent),
 }
+
+impl MappingEntries {
+    /// Borrows leaf entries without exposing their storage representation.
+    fn leaf_slice(&self) -> Option<&[Extent]> {
+        match self {
+            Self::Leaf(extents) => Some(extents.as_slice()),
+            Self::SingleLeaf(extent) => Some(core::slice::from_ref(extent)),
+            Self::Branch(_) => None,
+        }
+    }
+}
+
 impl MappingNode {
+    /// A failed capacity hint falls through to ordinary checked growth.
+    fn reserve_entry_hint<T>(entries: &mut Vec<T>, count: usize) {
+        let _hint = entries.try_reserve_exact(count);
+    }
+
     /// Hints at the validated count only after the first complete entry is decoded.
     /// # Errors
     /// Returns header or ordinary fallible insertion errors.
     fn push_entry<T>(bytes: &[u8], entries: &mut Vec<T>, entry: T) -> Result<()> {
         if entries.is_empty() {
-            // A failed hint must not preempt validation of later entries. Fall back to
-            // the same checked growth as a node without a reservation.
-            let _hint = entries.try_reserve_exact(header_entries(bytes)?);
+            Self::reserve_entry_hint(entries, header_entries(bytes)?);
         }
         entries.try_push(entry)
     }
@@ -825,26 +901,34 @@ impl MappingNode {
         route: NodeRoute,
         expected_depth: Option<u16>,
     ) -> Result<Self> {
-        let mut leaves = Vec::new();
+        let mut entries = MappingEntries::Leaf(Vec::new());
         let depth = parse_node(bytes, expected_depth, route, |extent| {
-            Self::push_entry(bytes, &mut leaves, extent)
+            let MappingEntries::Leaf(leaves) = &mut entries else {
+                return Err(Error::InvalidExtentTree);
+            };
+            if leaves.is_empty() {
+                let count = header_entries(bytes)?;
+                if count == 1 {
+                    entries = MappingEntries::SingleLeaf(extent);
+                    return Ok(());
+                }
+                Self::reserve_entry_hint(leaves, count);
+            }
+            leaves.try_push(extent)
         })?;
-        let mut branches = Vec::new();
         if depth != 0 {
+            let mut branches = Vec::new();
             for index in 0..header_entries(bytes)? {
                 let key = le_u32(bytes, disk_offset(entry_offset(index)?))?;
                 Self::push_entry(bytes, &mut branches, (key, index_child(bytes, index)?))?;
             }
+            entries = MappingEntries::Branch(branches);
         }
         Ok(Self {
             block,
             depth,
             upper: route.end(),
-            entries: if depth == 0 {
-                MappingEntries::Leaf(leaves)
-            } else {
-                MappingEntries::Branch(branches)
-            },
+            entries,
         })
     }
 }
@@ -893,12 +977,8 @@ impl ExtentMappingCursor {
             reader,
         )?;
         let node = self.path.last().ok_or(Error::InvalidExtentTree)?;
-        match &node.entries {
-            MappingEntries::Leaf(extents) => {
-                Ok(extents.last().map_or(0, |extent| extent.end_logical()))
-            }
-            MappingEntries::Branch(_) => Err(Error::InvalidExtentTree),
-        }
+        let extents = node.entries.leaf_slice().ok_or(Error::InvalidExtentTree)?;
+        Ok(extents.last().map_or(0, |extent| extent.end_logical()))
     }
 
     /// Maps one block through the same allocation traversal used for bounded runs.
@@ -932,7 +1012,9 @@ impl ExtentMappingCursor {
         loop {
             let node = self.path.get(level).ok_or(Error::InvalidExtentTree)?;
             let branches = match &node.entries {
-                MappingEntries::Leaf(extents) => {
+                MappingEntries::Branch(branches) => branches,
+                entries => {
+                    let extents = entries.leaf_slice().ok_or(Error::InvalidExtentTree)?;
                     let index = extents.partition_point(|extent| {
                         extent.logical_start().as_u32() <= logical.as_u32()
                     });
@@ -981,7 +1063,6 @@ impl ExtentMappingCursor {
                     .ok_or(Error::InvalidExtentTree)?;
                     return Ok(ExtentBlockRun::Hole { blocks });
                 }
-                MappingEntries::Branch(branches) => branches,
             };
             let index = branches.partition_point(|(key, _)| *key <= logical.as_u32());
             let Some(selected) = index.checked_sub(1) else {
