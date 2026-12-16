@@ -675,6 +675,19 @@ impl EpochReadView<'_, '_> {
         if let Ok(inline) = symlink.inode().fast_symlink() {
             return memory::copied_slice(inline.prefix(symlink.size())?);
         }
+        let block_size = self.superblock.block_size();
+        if len != 0
+            && len <= MAX_READ_WINDOW_BYTES
+            && symlink.size().bytes() <= u64::from(block_size.bytes())
+            && self.device.exact_reads_are_passthrough()
+            && let InodeStorage::Extents(root) = symlink.inode().storage()
+            && let Some(block) = ExtentMappingCursor::single_initialized_root_origin(root)
+        {
+            // At logical zero the stream would read just this prefix, not the block's padding.
+            return self
+                .device
+                .read_copied_exact_unstamped(len, || block_size.offset_of(block));
+        }
         let mut target = memory::repeated_vec(0_u8, len)?;
         let _bytes_read = self.read_inode_data(symlink.inode(), FileOffset::ZERO, &mut target)?;
         Ok(target)

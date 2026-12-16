@@ -975,6 +975,23 @@ impl ExtentMappingCursor {
         })
     }
 
+    /// Finds the physical block for logical zero in a fully validated singleton inode leaf.
+    /// An inconclusive probe leaves the caller's normal mapping and error path in place.
+    pub(crate) fn single_initialized_root_origin(root: &InodeExtentRoot) -> Option<BlockAddress> {
+        let bytes = root.bytes();
+        if header_entries(bytes).ok()? != 1 {
+            return None;
+        }
+        // A depth-zero singleton decodes without allocating a route or an entry vector.
+        let node = MappingNode::decode(bytes, None, NodeRoute::ROOT, Some(0)).ok()?;
+        let MappingEntries::SingleLeaf(extent) = node.entries else {
+            return None;
+        };
+        (extent.logical_start().as_u64() == 0
+            && extent.initialization() == ExtentInitialization::Initialized)
+            .then_some(extent.physical_start())
+    }
+
     /// Reads the rightmost validated route to find the exclusive payload allocation boundary.
     /// # Errors
     /// Returns malformed ancestor intervals, checksum, allocation, or backing-read failures.

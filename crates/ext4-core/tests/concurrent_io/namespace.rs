@@ -1291,6 +1291,10 @@ fn long_symlink_orders_one_zero_terminated_block_before_publication() -> Result<
         .into_parts();
     fixture.cache.publish(&epoch);
     fixture.epoch = epoch;
+    assert_eq!(
+        fixture.read(|pass| pass.read_symlink(link))?,
+        target.bytes()
+    );
     drop(checkpoint);
     fixture.remount()?;
     assert_eq!(
