@@ -1159,8 +1159,13 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Returns an error if the inode was deleted, storage cannot be read, or metadata is invalid.
     pub fn staged_node_metadata(&mut self, node: NodeId) -> Result<NodeMetadataSnapshot> {
         self.edit(|pass| {
-            let record = pass.mutation.raw_inode_for_policy(node.inode())?;
-            pass.mutation.node_metadata_snapshot(&record)
+            let mutation = &mut pass.mutation;
+            let id = node.inode();
+            if let Some(record) = mutation.inode_updates.find(id) {
+                return mutation.node_metadata_snapshot(record.live()?);
+            }
+            let record = mutation.volume.read_live_inode_record(id)?;
+            mutation.node_metadata_snapshot(&record)
         })
     }
 

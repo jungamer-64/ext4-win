@@ -1089,9 +1089,15 @@ fn append_only_inode_retains_its_names_and_link_count() -> Result<()> {
 fn public_selectors_observe_new_staged_inodes_before_publication() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let committed = fixture.a;
+    let committed_node = NodeId::File(committed);
+    let committed_metadata = fixture.read(|pass| pass.load_node_metadata(committed_node))?;
     let alias = Ext4Name::new(b"alias")?;
     let target = SymlinkTarget::new(b"payload")?;
-    let (directory, file, symlink) = fixture.mutate(|pass| {
+    let (directory, file, symlink, staged) = fixture.mutate(|pass| {
+        assert_eq!(
+            pass.staged_node_metadata(committed_node)?,
+            committed_metadata
+        );
         assert_eq!(pass.file(committed)?.id(), committed);
         let root = pass.directory(DirectoryNodeId::ROOT)?;
         let directory = pass
@@ -1128,9 +1134,13 @@ fn public_selectors_observe_new_staged_inodes_before_publication() -> Result<()>
             )?
             .id();
         assert_eq!(pass.symlink(symlink)?.id(), symlink);
-        Ok((directory, file, symlink))
+        Ok((directory, file, symlink, snapshot))
     })?;
     fixture.remount()?;
+    assert_eq!(
+        fixture.read(|pass| pass.load_node_metadata(NodeId::File(file)))?,
+        staged
+    );
     assert!(matches!(
         fixture.read(|pass| pass.lookup_child(directory, &alias))?,
         ChildLookup::Found(child) if *child.node() == NodeId::File(file)

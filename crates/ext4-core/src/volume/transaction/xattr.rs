@@ -230,7 +230,7 @@ impl MetadataMutation<'_, '_> {
     ///
     /// Returns an error when the staged inode is malformed.
     pub(super) fn node_metadata_snapshot(
-        &mut self,
+        &self,
         raw_inode: &LiveInodeRecord,
     ) -> Result<NodeMetadataSnapshot> {
         let superblock = self.volume.superblock;
