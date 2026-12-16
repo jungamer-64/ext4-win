@@ -1454,3 +1454,113 @@ fn user_xattr_values_remain_opaque_through_metadata_and_content_mutation() -> Re
     assert_eq!(&bytes, b"Z");
     Ok(())
 }
+
+#[test]
+fn mixed_metadata_projection_preserves_staged_inode_order() -> Result<()> {
+    let mut fixture = fixture_with_incompatible_features(0x400)?;
+    let root = NodeId::Directory(DirectoryNodeId::ROOT);
+    let first = NodeId::File(fixture.b);
+    let second = NodeId::File(fixture.a);
+    let retired_name = Ext4Name::new(b"retire-me")?;
+    let retired = fixture.mutate(|pass| {
+        let directory = pass.directory(DirectoryNodeId::ROOT)?;
+        let file = pass.create_file(
+            directory,
+            &retired_name,
+            NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+        )?;
+        Ok(NodeId::File(file.id()))
+    })?;
+    let name = XattrName::new(XattrNamespace::User, b"payload")?;
+    let first_value = vec![0x5a; 4097];
+    let second_value = vec![0x6b; 8193];
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let (resolved, ()) = fixture.disk.resolve_change(
+        &fixture.profile,
+        &fixture.epoch,
+        &fixture.coordinator,
+        ticket,
+        &mut PlainCrypto,
+        |pass| {
+            let target = pass.node(first)?;
+            pass.set_xattr(target, name.clone(), XattrValue::new(&first_value)?)?;
+            let target = pass.node(second)?;
+            pass.set_xattr(target, name.clone(), XattrValue::new(&second_value)?)?;
+            let directory = pass.directory(DirectoryNodeId::ROOT)?;
+            pass.unlink_file(directory, &retired_name)
+        },
+    )?;
+    let reserved = resolved.reserve(
+        fixture.coordinator.grant_intent(ticket),
+        &fixture.coordinator,
+    )?;
+    let updates = reserved.node_metadata_updates();
+    let [
+        NodeMetadataUpdate::Live {
+            metadata: first_metadata,
+            xattrs: first_xattrs,
+        },
+        NodeMetadataUpdate::Live {
+            metadata: second_metadata,
+            xattrs: second_xattrs,
+        },
+        NodeMetadataUpdate::Live {
+            metadata: root_metadata,
+            xattrs: root_xattrs,
+        },
+        NodeMetadataUpdate::Retired { inode },
+    ] = updates
+    else {
+        return Err(Error::InvalidInode);
+    };
+    assert_eq!(first_metadata.node(), first);
+    assert_eq!(second_metadata.node(), second);
+    assert_eq!(root_metadata.node(), root);
+    assert_eq!(*inode, retired.inode());
+    assert!(root_xattrs.is_empty());
+    for (projected, value) in [(first_xattrs, &first_value), (second_xattrs, &second_value)] {
+        assert_eq!(projected.entries().len(), 1);
+        assert_eq!(
+            projected.get(&name).map(XattrValue::bytes),
+            Some(value.as_slice())
+        );
+    }
+    let ready = reserved.prepare_commit(
+        fixture
+            .coordinator
+            .acquire_commit(ticket)?
+            .ok_or(Error::ClusterReferenceConflict)?,
+        &mut fixture.coordinator,
+        &fixture.epoch,
+        &mut fixture.cache,
+    )?;
+    fixture.epoch =
+        fixture
+            .disk
+            .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+    fixture.remount()?;
+    for (node, expected) in [(first, first_value), (second, second_value)] {
+        let actual = fixture.read(|pass| pass.read_xattr(node, &name))?;
+        assert_eq!(
+            actual.as_ref().map(XattrValue::bytes),
+            Some(expected.as_slice())
+        );
+    }
+    // The independently stored values must occupy distinct private inode slots.
+    let value_inode = |node| {
+        let offset = fixture_inode_offset(&fixture.disk, node)?
+            .checked_add(168)
+            .ok_or(Error::ArithmeticOverflow)?;
+        fixture_u32(&fixture.disk.filesystem, offset)
+    };
+    let first_value_inode = value_inode(first)?;
+    let second_value_inode = value_inode(second)?;
+    assert_ne!(first_value_inode, 0);
+    assert_ne!(second_value_inode, 0);
+    assert_ne!(first_value_inode, second_value_inode);
+    assert_eq!(
+        fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &retired_name))?,
+        ChildLookup::NotFound
+    );
+    Ok(())
+}

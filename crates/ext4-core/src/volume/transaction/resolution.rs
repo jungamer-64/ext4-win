@@ -4,6 +4,30 @@ use super::*;
 use crate::disk_format::inode::FileDataPersistence;
 use crate::volume::inode_record::StagedInodeRecord;
 
+/// Publication role selected without decoding a staged inode's raw bytes.
+enum MetadataUpdateKind {
+    /// The staged namespace inode publishes its live metadata and attributes.
+    Live,
+    /// The retired allocation invalidates a previous inode identity.
+    Retired,
+}
+
+/// Selects the update emitted for an inode while excluding private live quota and value records.
+fn metadata_update_kind(
+    inode: &StagedInodeRecord,
+    superblock: &Superblock,
+) -> Option<MetadataUpdateKind> {
+    match inode {
+        StagedInodeRecord::Live(_) if !superblock.is_quota_inode(inode.id()) => {
+            Some(MetadataUpdateKind::Live)
+        }
+        StagedInodeRecord::Deleted(_) => Some(MetadataUpdateKind::Retired),
+        StagedInodeRecord::Live(_)
+        | StagedInodeRecord::Recovering(_)
+        | StagedInodeRecord::Attribute(_) => None,
+    }
+}
+
 impl MetadataMutation<'_, '_> {
     /// Completes a storage-resolved mutation without issuing any lower write.
     /// # Errors
@@ -53,9 +77,16 @@ impl MetadataMutation<'_, '_> {
             let resource = MutationResource::journal_block(*bitmap);
             observed.include(resource, coordinator.resource_version(resource))?;
         }
+        // The completed metadata images required sealed inode slots. Counting their
+        // publication roles needs no additional inode decoding or reads.
+        let update_count = self
+            .inode_updates
+            .records()
+            .filter(|inode| metadata_update_kind(inode, &self.volume.superblock).is_some())
+            .count();
         let mut node_metadata_updates = Vec::new();
         node_metadata_updates
-            .try_reserve_exact(self.inode_updates.len())
+            .try_reserve_exact(update_count)
             .map_err(|_| Error::OutOfMemory)?;
         for index in 0..self.inode_updates.len() {
             let inode = self
@@ -63,18 +94,16 @@ impl MetadataMutation<'_, '_> {
                 .record_at(index)
                 .ok_or(Error::InvalidInode)?;
             let inode_id = inode.id();
-            match inode {
-                StagedInodeRecord::Live(_) if !self.volume.superblock.is_quota_inode(inode_id) => {
+            match metadata_update_kind(inode, &self.volume.superblock) {
+                Some(MetadataUpdateKind::Live) => {
                     let record = self.raw_inode_for_policy(inode_id)?;
                     node_metadata_updates.try_push(self.node_metadata_update(&record)?)?;
                 }
-                StagedInodeRecord::Deleted(_) => {
+                Some(MetadataUpdateKind::Retired) => {
                     node_metadata_updates
                         .try_push(NodeMetadataUpdate::Retired { inode: inode_id })?;
                 }
-                StagedInodeRecord::Live(_)
-                | StagedInodeRecord::Recovering(_)
-                | StagedInodeRecord::Attribute(_) => {}
+                None => {}
             }
             let resource = MutationResource::inode(inode_id);
             observed.include(resource, coordinator.resource_version(resource))?;

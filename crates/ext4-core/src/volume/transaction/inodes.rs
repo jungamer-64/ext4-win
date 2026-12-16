@@ -62,6 +62,11 @@ impl StagedInodes {
         self.records.get(position).map(|slot| &slot.record)
     }
 
+    /// Borrows records in insertion order without changing their edit admission.
+    pub(super) fn records(&self) -> impl Iterator<Item = &StagedInodeRecord> {
+        self.records.iter().map(|slot| &slot.record)
+    }
+
     /// Iterates postimages for serialization once no private edit remains.
     /// # Errors
     /// Rejects finalization with an outstanding inode edit.
@@ -73,7 +78,7 @@ impl StagedInodes {
         {
             return Err(Error::InvalidInode);
         }
-        Ok(self.records.iter().map(|slot| &slot.record))
+        Ok(self.records())
     }
 
     /// Registers a new staged identity, including initial orphan recovery records.
