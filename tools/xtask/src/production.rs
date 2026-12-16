@@ -329,11 +329,8 @@ fn require_production_host() -> TaskResult<()> {
     Ok(())
 }
 
-/// Runs the release umbrella: every source gate, then one bundle built from the gated source.
-///
-/// The bundle's own source snapshot must equal the snapshot that bracketed the gates, so the
-/// gate results and the signed artifacts describe the same source inputs.
-///
+/// Accepts the signed bundle only if its source matches the snapshot checked by the
+/// local release gates. CI assembles its evidence separately for a single commit.
 /// # Errors
 ///
 /// Returns an error on non-Windows hosts, any portable, driver or interoperability gate failure,

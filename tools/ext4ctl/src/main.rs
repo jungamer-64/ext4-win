@@ -1,7 +1,8 @@
-//! Administrator CLI for UUID-scoped identity and future-mount policy configuration.
+//! Windows ext4 volume administration and per-directory comparison controls.
 use std::process::ExitCode;
 
-/// Resolves parsed updates against one observed policy before acquiring persistence authority.
+/// Explicit read-only access starts with replay. Only an omitted access mode
+/// inherits the observed recovery selection before applying overrides.
 /// # Errors
 /// Rejects recovery options on RW and memory budgets outside the memory recovery mode.
 #[cfg(any(windows, test))]
@@ -73,7 +74,7 @@ enum Command {
     Show(String),
     /// Observe the durable selection for subsequent mounts.
     PolicyShow(String),
-    /// Preserve unspecified policy fields and compare the observed generation before saving.
+    /// Conditional update against the generation read immediately before replacement.
     PolicySet {
         /// Exact UUID or mounted volume path.
         target: String,

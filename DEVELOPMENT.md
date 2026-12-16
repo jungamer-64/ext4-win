@@ -18,7 +18,7 @@ Cargo commands for a canonical gate.
 | `cargo xtask verify-ro-interop` | Native Linux or Windows with WSL; e2fsprogs and Linux root loop-mount authority | Compares RO acceptance, recovery state, orphan cleanup and file observations with native Linux mounts of disposable image copies. |
 | `cargo xtask verify-htree-interop` | Native Linux or Windows with WSL; e2fsprogs and root loop-mount authority | Exercises bounded HTree lookup, paging, and local mutation against independently generated ext4 images. |
 | `cargo xtask verify-journal-fixture-provenance` | Native Linux or Windows with WSL; root loop-device authority and the manifest-pinned e2fsprogs release | Regenerates the tracked external-journal fixtures and requires byte-for-byte and digest equality. |
-| `cargo xtask verify-production-driver` | Windows with MSVC, WDK, `cargo-wdk`, WSL/e2fsprogs, and WSL root loop-mount authority | Runs the development and interoperability gates, builds and signs one identity-bound package, and verifies release reachability. |
+| `cargo xtask verify-production-driver` | Windows with MSVC, WDK, `cargo-wdk`, WSL/e2fsprogs, and WSL root loop-mount authority | Runs portable, driver and interoperability checks, builds and signs one package, and verifies release reachability. |
 | `cargo xtask check-hosted-driver-host` | Elevated Windows host with `TESTSIGNING`, PnPUtil, SCM, and no existing ext4win package/service | Performs the read-only preflight for a kernel-load smoke session. |
 | `cargo xtask prepare-hosted-driver-load <session-id>` | A host that passes the hosted preflight and trusts the production signer in LocalMachine Root and Trusted Publishers; a fresh 32-digit lowercase hexadecimal session ID | Builds one signed production bundle without running the source gates and binds its installed service in the stopped state. |
 | `cargo xtask verify-hosted-driver-load <session-id>` | The same host with a prepared session and unchanged source inputs | Completes demand-start driver initialization and requires service/package cleanup. |
@@ -105,225 +105,138 @@ cancel a pending kernel operation.
 
 ## Volume control operations
 
-`ext4ctl` uses the secured control endpoint, which accepts only Administrators and
-SYSTEM; run it from an elevated shell. Durable control replacements report an outcome
-phase. A communication failure or cancellation is not evidence that the operation had
-no effect, and the CLI never retries an unacknowledged mutation automatically. Query or
-observe the target before deciding on another mutation.
+Run `cargo run -p ext4ctl -- --help` for commands and arguments. Use `volumes`
+to find a mounted filesystem's UUID and `whoami` to inspect the effective user
+and primary group.
+
+Identity and mount policy changes use the secured control device. Run them
+as SYSTEM or an elevated administrator. Copies with the same filesystem UUID
+share these [settings](crates/ext4-driver/native/configuration_registry.c).
+Each replacement must match the generation observed by the CLI. After an
+interrupted or unacknowledged change, run `identity show` or `policy show`
+to reconcile the outcome before retrying.
+Resolve `Unknown` before replacing the value or mounting with that policy.
+The CLI never retries a mutation automatically.
 
 ### Identity mapping
 
-```console
-cargo run -p ext4ctl -- volumes
-cargo run -p ext4ctl -- whoami
-cargo run -p ext4ctl -- identity show <volume-path-or-ext4-uuid>
-cargo run -p ext4ctl -- identity replace <volume-path-or-ext4-uuid> --user <account-or-SID> <UID> --group <account-or-SID> <GID>
-cargo run -p ext4ctl -- identity clear <volume-path-or-ext4-uuid>
-```
+`identity replace` replaces the entire table. Repeat `--user` and `--group` for
+additional mappings. `identity clear` saves an empty table. Within each domain,
+SIDs and numeric IDs must be unique. Synthetic UNIX SIDs for unmapped inode
+owners cannot alias a different configured ID. UID 0 has no bypass.
 
-UID and GID values are explicit filesystem identities, with no UID 0 bypass. Repeat
-`--user` and `--group` for additional principals. Replacement contains the entire table;
-clear durably replaces it with an empty table. Both SID and numeric ID must be unique
-within each identity domain. Synthetic UNIX SIDs identify otherwise unmapped inode
-metadata and cannot alias another configured numeric identity. New inode creation
-requires explicit mappings for both effective token principals. New files use creation
-mode 0644 and directories 0755.
+Creation requires mappings for both effective principals. New files use mode
+0644 and directories 0755. Existing handles retain their granted rights.
+[Windows access checks](crates/ext4-security/src/rights.rs) project POSIX
+ownership, mode and ACLs. POSIX rwx alone never grants `DELETE`. Backup and
+restore privileges apply only to backup-intent opens. Arbitrary DACL edits
+are unsupported.
 
-Configuration is keyed by ext4 UUID, shared by mounts of that UUID, and stored as the
-`Table` REG_BINARY value under the service's `Parameters\IdentityMappings\<UUID>` key.
-Invalid saved records prevent driver initialization. Replacement affects subsequent
-operations; existing handles retain their previously granted rights.
-
-`show` reports saved and applied generations, the last native status, and the commit
-phase. Replacement requires the observed generation. NotSaved means no table effect was
-accepted; SavedNotApplied is a durable successor awaiting publication; Unknown requires
-query reconciliation, which reads and flushes uncertain storage before publishing a
-validated result.
-
-Windows access is a projection of POSIX ownership, mode and ACLs. POSIX rwx does not
-grant DELETE, so applications requesting it can receive access denied. Maximum-access
-queries do not implicitly explore WRITE_OWNER, ACCESS_SYSTEM_SECURITY or namespace
-deletion; explicit ownership and security privilege requests are checked by Windows.
-Backup-intent opens evaluate enabled backup and restore privileges; ordinary opens do
-not receive these grants. Without traversal-bypass privilege, recursive directory
-watches return a descendant name only when every crossed directory grants
-`FILE_TRAVERSE` to the watcher. Security mutations accept owner/group changes and the
-mode projection; an inode with an access ACL accepts only an unchanged projected DACL,
-and arbitrary Windows ACL edits are rejected.
+Invalid saved mappings prevent driver initialization. Compare the saved and
+applied generations in `identity show`. `NotSaved` means no change was accepted.
+`SavedNotApplied` means the durable table still awaits publication.
 
 ### Mounted-session policy
 
-```console
-cargo run -p ext4ctl -- policy show <volume-path-or-ext4-uuid>
-cargo run -p ext4ctl -- policy set <volume-path-or-ext4-uuid> --access read-only
-cargo run -p ext4ctl -- policy set <volume-path-or-ext4-uuid> --access read-only --recovery noload
-cargo run -p ext4ctl -- policy set <volume-path-or-ext4-uuid> --access read-only --recovery memory --recovery-memory 67108864
-cargo run -p ext4ctl -- policy set <volume-path-or-ext4-uuid> --access read-write
-```
+`policy set` affects subsequent mounts. Omitting `--access` retains the observed
+access mode. **Specifying `--access read-only` alone selects `replay`**, even
+if the saved policy used `memory`. Read-write access rejects recovery options.
 
-Saving policy requires a matching predecessor generation. Each mount selects one durable
-snapshot before recovery; saving policy does not remount a volume or switch an existing
-session between read-only and read-write. The service's
-`Parameters\MountPolicies\<UUID>\Table` binary value stores one complete policy, and the
-shared [control codec](crates/ext4-control/src/lib.rs) owns its wire layout and defaults.
-An Unknown outcome must be reconciled by query before another replacement or mount
-selection can proceed.
+| Read-only recovery | Media effects and requirements |
+| --- | --- |
+| `replay` | Required recovery writes must reach writable media before mount. A damaged primary checksum requires a valid committed replacement in the journal. |
+| `noload` | Requires a valid primary checksum and skips journal discovery and replay. Without internal quotas, orphan cleanup can still write to writable media if no filesystem error is recorded. |
+| `memory` | Replays into a private view without writing or flushing the device, even at close. A nonzero byte budget bounds recovery independently of allocation failure. |
 
-After read-only publication, direct volume and existing-object opens use a
-committed read pass. Only ordinary named-object `FILE_OPEN` requests are admitted;
-paging setup, delete-on-close, writable-exclusive opens and requests for the parent
-directory are not. Share flags do not grant access. Both the requested rights and
-the final grant must be read/execute-only: if `MAXIMUM_ALLOWED` resolves to
-modifying rights, the open fails rather than silently reducing the grant. Request
-explicit read access for a read-only handle.
+Neither `replay` nor `noload` checks or claims MMP ownership. Use
+`--recovery-memory` only when selecting or retaining `memory`. A budget alone
+does not select the mode. After a [mount failure](crates/ext4-core/src/volume/mount.rs),
+check for partial or uncertain writes before retrying.
 
-`--access read-only` selects ordinary journal replay; `--recovery replay` selects it
-explicitly. Required recovery writes reach media before read-only publication, so
-write-protected media cannot admit required journal recovery. Replay admits a damaged
-primary checksum only through a valid committed replacement in the journal. The
-recovery markers are cleared through a journal checkpoint after orphan cleanup.
-Standard RO does not claim or inspect MMP ownership. `noload` requires a valid
-primary checksum and skips journal loading, including external-journal discovery. On
-volumes without internal quotas, it permits independently admitted orphan cleanup,
-which requires writable media and no recorded filesystem error and uses home writes
-without a journal. With internal quotas, replay and private recovery publish each
-orphan's allocation retirement and quota release in the same recovery batch.
-
-`memory` selects private recovery and bounded primary-checksum rescue through
-authenticated journal replay. It issues no lower media write or flush, including at
-close. Recovery memory is a nonzero logical byte budget; exhaustion is distinct from
-physical allocation failure. A budget alone does not select this mode. Unspecified access
-retains its observed value; an access-only RO update selects replay. Budgets can be
-changed only while selecting or retaining memory recovery, and saving RW with recovery
-options is rejected. Failed recovery reports whether media was unchanged, partially
-updated or has an uncertain effect; it is not retried or switched to another mode.
+For read-only access to named objects, use `FILE_OPEN` with explicit read or
+execute rights. The open fails if `MAXIMUM_ALLOWED` would grant modifying rights.
+Paging setup, delete-on-close, writable-exclusive opens and parent-directory
+requests are unavailable.
 
 ### Directory comparison
 
-```console
-cargo run -p ext4ctl -- casefold show <directory>
-cargo run -p ext4ctl -- casefold set <directory> on
-cargo run -p ext4ctl -- casefold set <directory> off
-```
+Changing either setting requires an empty directory and attribute-write access.
+The two settings are mutually exclusive.
 
-Changing comparison requires attribute-write access to the directory handle, a filesystem
-with a declared casefold encoding, and an empty directory.
+- `casefold` uses the filesystem's declared encoding and forces case-insensitive lookup.
+- `case-sensitive` requires exact spelling on Windows. Directories created through
+  Windows inherit the marker. Linux ignores it. Without the marker or casefold,
+  ordinary Windows lookup tries exact spelling before case-insensitive or short-name matches.
 
-```console
-cargo run -p ext4ctl -- case-sensitive show <directory>
-cargo run -p ext4ctl -- case-sensitive set <directory> on
-cargo run -p ext4ctl -- case-sensitive set <directory> off
-```
-
-Windows per-directory case sensitivity (`FileCaseSensitiveInformation`) is Windows-only
-metadata in the `user.ext4win.case_sensitive` xattr. Without it, a Windows lookup first tries
-the exact ext4 spelling and, unless the request is case-sensitive, then a case-insensitive or
-short-name match. A marked directory accepts only the exact spelling. Changing the marker
-requires attribute-write access and an empty directory; directories created through Windows
-inherit it, and Linux neither honors nor inherits it. A casefold directory always reports case
-insensitivity, and the marker and casefold cannot be enabled together. Each directory
-search expression retains the comparison used when it was selected. Restart with a
-nonempty expression selects a new search. An independent query starts at the beginning
-with its own search expression and preserves the handle's published search.
+An ongoing [directory search](crates/ext4-driver/src/state/directory_search.rs)
+retains the comparison selected with its expression.
 
 ### Declared filesystem features
 
-```console
-cargo run -p ext4ctl -- features <volume-path>
-```
-
-The observation contains the filesystem UUID, the complete compatible, incompatible and
-read-only-compatible masks, and the media access admitted before recovery. Named entries
-describe on-disk declarations, not current mutation permission; an independent ownership
-or reliability failure can prevent writes after writable mount admission. Memory recovery
-reports its committed private metadata view; noload observes home metadata.
+`features` reports the UUID, all three feature masks and media access admitted
+before recovery. Feature declarations cannot establish current write permission.
+Memory recovery reports the committed private view. `noload` reports home metadata.
 
 ### Native user quota controls
 
-On a volume with an internal user quota file, Windows exposes
-`FILE_VOLUME_QUOTAS`, the mounted quota state in `FileFsControlInformation`, and the
-committed user records through `NtQueryQuotaInformationFile`. The effective user
-may query their own SID explicitly. Enumerating the ledger or querying another SID
-requires enabled `SeManageVolumePrivilege`. A scan resumes on the same file object
-in ext4 UID order. The UID mapping in effect at admission selects both the queried
-identity and the returned SID.
+With an internal user quota file, `NtQueryQuotaInformationFile` permits explicit
+queries for the effective user's SID. Other SIDs and enumeration require enabled
+`SeManageVolumePrivilege`. Resume a scan on the same file object in UID order.
+Pending recovery on a `noload` mount makes quota queries report a dirty volume.
 
-Writable mounts enforce group and project limits. User quotas start in enforcement
-mode. Setting `FileFsControlInformation` requires enabled `SeManageVolumePrivilege`
-and a writable direct-volume handle. Tracking mode records usage and deadlines
-while allowing additional user usage. Disabling accounting is unsupported.
-The service stores mode, notification flags and default byte limits in
-`Parameters\UserQuotas\<UUID>\Table`. Mounts share the durable settings for that UUID.
-A mutation retains its admission snapshot through retries. New settings take effect
-after registry flush. If a failed save cannot be reconciled by reading and flushing
-the value, new quota-dependent mutations return busy until an explicit replacement
-succeeds. Direct volume opens remain available for this recovery; namespace opens
-remain blocked and the normal access and privilege checks still apply.
-Only a new user record created by charging inherits defaults.
+Writable mounts enforce group and project limits. User quotas default to
+enforcement. Tracking records usage and grace deadlines without enforcing
+user limits. Accounting cannot be disabled. In enforcement mode,
+available space reflects the caller's hard limit and expired soft limit.
+Physical capacity fields remain volume-wide.
 
-The Application log uses the separate `ext4win-Quota` provider. Register its manifest
-from an elevated shell using the installed driver's absolute path for both resources.
+- Set `FileFsControlInformation` with a writable direct-volume handle and enabled
+  `SeManageVolumePrivilege`. Mode, notifications and defaults take effect across
+  mounts of the UUID after registry flush. Only new records created by charging
+  inherit defaults. If a failed save cannot be reconciled, use a direct-volume
+  handle to replace the settings. Namespace opens and quota-dependent mutations
+  remain blocked until recovery succeeds.
+- `NtSetQuotaInformationFile` requires the same privilege and a writable mount.
+  The whole SID batch is validated before journaling. Use positive multiples
+  of 1 KiB or `-1` for unlimited. Updates preserve usage and inode limits.
+  Reapplying an exceeded soft limit preserves its grace deadline.
+
+Paging files are unsupported on quota volumes. Cached and mapped writes require
+[initialized storage through EOF](crates/ext4-core/src/volume/node.rs) and no
+file capability that would require retirement on write.
+
+To enable Application log notifications, register the `ext4win-Quota` provider
+from an elevated shell with the installed driver's absolute path.
 
 ```powershell
 wevtutil im crates\ext4-driver\quota.man /rf:"$DriverPath" /mf:"$DriverPath"
 ```
 
-Before removing that image, unregister with `wevtutil um crates\ext4-driver\quota.man`.
-The threshold flag reports a newly exceeded soft limit. The limit flag reports a
-newly exceeded hard limit or a rejected user charge. Events identify the filesystem
-UUID and UID. Only committed charges produce crossing events. Delivery is best
-effort and cannot change the outcome of I/O.
-
-Allocation and ownership charges commit with the inode and allocation metadata, including growth of a
-quota file. Cached writes and writable mappings require proof of initialized
-coverage through EOF in the inode-resident extent root. A file capability prevents
-cached admission because retiring it can allocate attribute storage. Paging-file
-opens are unsupported on quota volumes.
-
-The native soft and hard limits are expressed in bytes, with `-1` for unlimited.
-On writable mounts, `NtSetQuotaInformationFile` requires enabled
-`SeManageVolumePrivilege` and validates the complete SID batch before journaling
-the updates together. Finite limits must be positive multiples of 1 KiB. Changing
-the space limits leaves inode limits and usage intact. Reapplying the same soft
-limit, including a hard-only update, preserves any active or expired grace deadline
-while usage remains above the soft limit.
-In enforcement mode, capacity queries on writable quota volumes limit the calling UID's allocation
-units by its hard limit and any expired soft limit. The physical fields in the
-full-size information classes remain volume-wide.
-The change time is zero because the ext4 record carries grace deadlines but no
-record modification time. On a `noload` mount with pending journal recovery, quota
-queries return a volume-dirty status.
+Before removing the image, run `wevtutil um crates\ext4-driver\quota.man`.
+Threshold and limit events identify the UUID and UID for committed soft and
+hard limit crossings. The limit flag also reports rejected user charges.
+Delivery is best effort and cannot change the I/O outcome.
 
 ### Free-space discard
 
-```console
-cargo run -p ext4ctl -- trim <volume-path-or-ext4-uuid>
-```
+`trim` requires a writable mount and enabled `SeManageVolumePrivilege`.
+A UUID must resolve to exactly one mounted volume. Cancellation, unsupported
+discard or a lower error ends the scan. The reply separates acknowledged
+bytes from bytes with an uncertain outcome. The scan never retries a batch.
 
-The mounted volume must be writable, and the requester's SeManageVolumePrivilege authorizes
-the scan. The reply retains acknowledged bytes and the bytes in a batch whose result is
-uncertain. Cancellation, unsupported discard and lower errors stop the scan without
-resubmission. A UUID target is resolved on each invocation; an unmounted UUID or multiple
-mounted copies of that UUID fail before discard.
-
-Periodic TRIM belongs to Windows Task Scheduler; mounted-session policy contains no
-scheduling state. Build `ext4ctl` with `cargo build --release --package ext4ctl` and install
-the executable in a stable directory writable only by administrators and SYSTEM. From an
-elevated PowerShell session, use the [task registration script](tools/ext4ctl/trim-schedule.ps1)
-with the UUID reported by `ext4ctl volumes`:
+For periodic TRIM, build with `cargo build --release --package ext4ctl` and
+install the executable in a stable directory writable only by administrators
+and SYSTEM. From elevated PowerShell, use the
+[Task Scheduler script](tools/ext4ctl/trim-schedule.ps1).
 
 ```powershell
 .\tools\ext4ctl\trim-schedule.ps1 -Action Register -FilesystemUuid <ext4-uuid> -Executable <installed-ext4ctl.exe>
-.\tools\ext4ctl\trim-schedule.ps1 -Action Show -FilesystemUuid <ext4-uuid>
-.\tools\ext4ctl\trim-schedule.ps1 -Action Remove -FilesystemUuid <ext4-uuid>
 ```
 
-Registration creates `ext4win-TRIM-<ext4-uuid>` without replacing an existing task or
-starting it; `-Action Export` returns the task XML without registration. The script defines
-the default weekly trigger and task settings; later cadence changes and execution history
-belong to Task Scheduler. Each invocation runs one `ext4ctl trim <ext4-uuid>` as SYSTEM and
-starts a fresh metadata scan; it never resumes an uncertain batch. Removing a task prevents
-future starts and lets an existing scan finish.
+Registration creates a weekly task without replacing an existing task or
+starting a scan. Each run resolves the UUID and starts a fresh scan as SYSTEM.
+Use `-Action Show` to inspect the task or `-Action Remove` to prevent future runs
+without interrupting a running scan. `-Action Export` emits the XML without registration.
 
 ## Ext4 durability and interoperability
 
@@ -359,17 +272,13 @@ Volume feature, geometry, and journal acceptance are determined by
 
 ## Production release evidence
 
-`verify-production-driver` runs every source gate, then builds and signs one bundle
-whose source snapshot must equal the one the gates observed, and verifies release
-reachability. A bundle alone establishes only artifact properties: signatures,
-catalog membership, reachability and its source snapshot. The session preparation
-tasks build such a bundle without the source gates, so a bundle they publish is a
-release artifact only when the source gates passed for the same snapshot.
-The [production workflow](tools/xtask/src/production.rs) defines the composed gates,
-artifact checks and manifest bindings; the
-[reachability gate](tools/production-reachability/src/main.rs) defines the
-allocation-free durable-publication audit and required native boundaries.
-Linked entry points do not establish live behavior.
+The [local release checks](tools/xtask/src/production.rs) bind one signed
+bundle to the same source snapshot throughout verification and signing.
+Session preparation verifies the artifact independently. Release evidence
+requires passing source checks for the snapshot recorded in the bundle.
+The [reachability audit](tools/production-reachability/src/main.rs) checks
+allocation-free durable publication and required native entry points. Live
+behavior requires separate execution.
 
 Successful bundles are atomically published below
 `target/verified-production/<artifact-id>/`, with a manifest binding the produced
@@ -385,19 +294,16 @@ are not published separately.
 
 ## Live-driver validation and recovery
 
-`prepare-hosted-driver-load` leaves the installed service stopped so the package
-and session record can be collected before the first SCM start. The caller retains
-responsibility for verification or explicit session cleanup after installation
-intent is committed. `verify-hosted-driver-load` establishes package and
-configured-image identity, successful demand-start initialization, and cleanup.
-Use the live VHDX scenario to verify volume discovery, mount and filesystem I/O.
+Both preparation commands install the service stopped for evidence collection
+before the first SCM start. Only `prepare-live-vhdx` also creates and retains
+attached storage. Once installation intent is committed, the caller must verify
+the session or run its cleanup command. `verify-hosted-driver-load` covers package
+and configured-image identity, demand-start initialization and cleanup.
 
-Successful preparation retains the attached VHDX and stopped installation until
-verification or explicit session cleanup completes; it does not establish kernel
-execution. Initial activation consumes the prepared session's permission before SCM
-start, so an interrupted start requires reconciliation rather than repeating activation.
-Artifact bytes, signer trust, service configuration, storage scope and source identity
-are revalidated before start. Cleanup remains possible after source changes.
+Activation revalidates artifact bytes, signer trust, service configuration,
+storage scope and source identity. It consumes the session's permission before
+SCM start. Reconcile an interrupted start before doing any further work.
+Cleanup remains possible after source changes.
 
 `verify-live-vhdx` starts from a pending committed internal-journal transaction.
 The first Windows read must observe the replayed data. The workload also requires
