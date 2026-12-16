@@ -234,6 +234,50 @@ impl DirectoryEntry {
         Ok(entries)
     }
 
+    /// Visits live IDs in the two inline regions without owning their names or implicit dots.
+    /// # Errors
+    /// Reports framing and explicit-dot errors from each complete region before any visitor call.
+    /// Once both regions pass, returns the first visitor error.
+    pub(crate) fn visit_inline_child_ids(
+        regions: [&[u8]; 2],
+        mut visit: impl FnMut(InodeId) -> Result<ControlFlow<()>>,
+    ) -> Result<ControlFlow<()>> {
+        for region in regions {
+            let mut offset = 0_usize;
+            let mut explicit_dot = false;
+            while offset < region.len() {
+                let record = decode_record_at(region, offset, DirectoryEntryEncoding::Standard)?;
+                explicit_dot |= record
+                    .entry
+                    .is_some_and(|entry| matches!(entry.name(), b"." | b".."));
+                offset = offset
+                    .checked_add(record.length)
+                    .ok_or(Error::ArithmeticOverflow)?;
+            }
+            // The owned path completes framing for this region before rejecting its dots.
+            if explicit_dot {
+                return Err(Error::InvalidDirectoryEntry);
+            }
+        }
+
+        // The same immutable regions were fully checked, including each live name's u8 length.
+        for region in regions {
+            let mut offset = 0_usize;
+            while offset < region.len() {
+                let record = decode_record_at(region, offset, DirectoryEntryEncoding::Standard)?;
+                if let Some(entry) = record.entry
+                    && visit(entry.inode)?.is_break()
+                {
+                    return Ok(ControlFlow::Break(()));
+                }
+                offset = offset
+                    .checked_add(record.length)
+                    .ok_or(Error::ArithmeticOverflow)?;
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
     /// Finds one bytewise inline directory entry after validating both regions.
     /// # Errors
     /// Returns invalid record or dot-entry errors, or failure to own the selected name.
@@ -1672,6 +1716,113 @@ mod tests {
                 );
                 assert_eq!(block.contains_name(&name)?, expected.is_some());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inline_child_visits_keep_live_ids_in_region_order() -> Result<()> {
+        let entry = |id, name: &[u8]| {
+            DirectoryEntry::new(inode(id)?, &Ext4Name::new(name)?, DirectoryEntryKind::File)
+        };
+        let mut first = [0; 56];
+        write_entry(&mut first, 0, 12, &entry(12, b"head")?)?;
+        put_le_u16(&mut first, disk_offset(16), 12)?;
+        write_entry(&mut first, 24, 32, &entry(14, b"next")?)?;
+        let mut second = [0; 32];
+        write_entry(&mut second, 0, 16, &entry(12, b"alias")?)?;
+        write_entry(&mut second, 16, 16, &entry(15, b"tail")?)?;
+
+        let mut seen = Vec::new();
+        assert_eq!(
+            DirectoryEntry::visit_inline_child_ids([&first, &second], |id| {
+                seen.try_push(id)?;
+                Ok(ControlFlow::Continue(()))
+            })?,
+            ControlFlow::Continue(())
+        );
+        assert_eq!(seen, [inode(12)?, inode(14)?, inode(12)?, inode(15)?]);
+
+        seen.clear();
+        assert_eq!(
+            DirectoryEntry::visit_inline_child_ids([&first, &[]], |id| {
+                seen.try_push(id)?;
+                Ok(ControlFlow::Break(()))
+            })?,
+            ControlFlow::Break(())
+        );
+        assert_eq!(seen, [inode(12)?]);
+
+        seen.clear();
+        assert_eq!(
+            DirectoryEntry::visit_inline_child_ids([&first, &second], |id| {
+                seen.try_push(id)?;
+                Err(Error::NoSpace)
+            }),
+            Err(Error::NoSpace)
+        );
+        assert_eq!(seen, [inode(12)?]);
+
+        let mut empty = [0; 56];
+        put_le_u16(&mut empty, disk_offset(4), 56)?;
+        assert_eq!(
+            DirectoryEntry::visit_inline_child_ids([&empty, &[]], |_| Err(Error::NoSpace))?,
+            ControlFlow::Continue(())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_child_visits_preserve_region_validation_before_callbacks() -> Result<()> {
+        use super::super::inode::InodeInlineData;
+
+        let file = DirectoryEntry::new(
+            inode(12)?,
+            &Ext4Name::new(b"file")?,
+            DirectoryEntryKind::File,
+        )?;
+        let dot = DirectoryEntry::new(
+            inode(11)?,
+            &Ext4Name::new(b".")?,
+            DirectoryEntryKind::Directory,
+        )?;
+        let mut first = [0; 56];
+        write_entry(&mut first, 0, 12, &file)?;
+        write_entry(&mut first, 12, 44, &file)?;
+        let mut first_with_dot = first;
+        write_entry(&mut first_with_dot, 0, 12, &dot)?;
+        let mut first_with_late_error = first_with_dot;
+        *first_with_late_error
+            .get_mut(18)
+            .ok_or(Error::InvalidDirectoryEntry)? = 0;
+        let mut second_with_dot = [0; 24];
+        write_entry(&mut second_with_dot, 0, 24, &dot)?;
+        let mut second_with_error = [0; 24];
+        write_entry(&mut second_with_error, 0, 24, &file)?;
+        *second_with_error
+            .get_mut(6)
+            .ok_or(Error::InvalidDirectoryEntry)? = 0;
+
+        for (first, second, error) in [
+            (first, second_with_dot, Error::InvalidDirectoryEntry),
+            (first, second_with_error, Error::InvalidName),
+            (
+                first_with_dot,
+                second_with_error,
+                Error::InvalidDirectoryEntry,
+            ),
+            (first_with_late_error, second_with_dot, Error::InvalidName),
+        ] {
+            let data = InodeInlineData::Directory {
+                parent: inode(2)?,
+                first,
+                second: memory::copied_slice(&second)?,
+            };
+            assert_eq!(data.directory_entries(inode(11)?), Err(error));
+            assert_eq!(
+                DirectoryEntry::visit_inline_child_ids([&first, &second], |_| Err(Error::NoSpace)),
+                Err(error)
+            );
         }
         Ok(())
     }

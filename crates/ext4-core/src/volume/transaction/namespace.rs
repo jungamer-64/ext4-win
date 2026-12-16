@@ -1936,6 +1936,15 @@ impl MetadataMutation<'_, '_> {
             return Err(Error::WrongInodeKind);
         }
         if let InodeStorage::InlineData(data) = inode.storage() {
+            // Inode admission already excludes indexed and encrypted inline storage.
+            if !inode.flags().has_casefold()
+                && let InodeInlineData::Directory { first, second, .. } = data
+            {
+                return RawDirectoryEntry::visit_inline_child_ids(
+                    [first.as_slice(), second.as_slice()],
+                    |id| visit(self, id),
+                );
+            }
             return self
                 .visit_owned_directory_children(data.directory_entries(inode.id())?, &mut visit);
         }
