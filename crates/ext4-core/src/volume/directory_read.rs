@@ -615,7 +615,9 @@ impl HashWalk {
                 view.read_directory_logical_block(directory.inode(), mapping, self.path.leaf()?)?;
             let range = self.path.hash_range()?;
             let mut candidates = Vec::new();
-            for raw in block.entries()? {
+            let entries = block.entries()?;
+            drop(block);
+            for raw in entries {
                 if matches!(raw.name().bytes(), b"." | b"..") {
                     return Err(Error::InvalidDirectoryEntry);
                 }
