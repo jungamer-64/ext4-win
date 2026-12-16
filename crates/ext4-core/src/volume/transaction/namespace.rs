@@ -1601,6 +1601,8 @@ impl MetadataMutation<'_, '_> {
         };
         if leaf.insert(&entry)? {
             drop(entries);
+            // The owned root image and route tables are only needed to propagate a split.
+            drop(context);
             self.stage_directory_block(leaf_physical, leaf.into_bytes())?;
             return Ok(());
         }
