@@ -14,11 +14,11 @@ mod timers;
 use cancellation::publish_active_cancel;
 #[cfg(not(test))]
 use lifecycle::ExpandedReactorStack;
-use lower_io::EffectCancellation;
 #[cfg(not(test))]
 use lower_io::PublishedReactorLower;
 #[cfg(not(test))]
 pub(crate) use lower_io::ScheduledStorageOperation;
+use lower_io::{EffectCancellation, StorageSubmission};
 #[cfg(not(test))]
 pub(super) use media_verification::MediaVerification;
 #[cfg(test)]
@@ -1650,15 +1650,13 @@ impl CompletionReactor {
                     devices,
                     request,
                     suspended,
-                } => {
-                    self.submit_storage(
-                        index,
-                        devices,
-                        request,
-                        suspended,
-                        EffectCancellation::Ownership,
-                    );
-                }
+                } => self.submit_storage(
+                    index,
+                    devices,
+                    request,
+                    suspended,
+                    StorageSubmission::Mounted(EffectCancellation::Ownership),
+                ),
                 OperationTransition::WaitForTimer { seconds, suspended } => {
                     let Some(suspended) = self.resume_cancel_if_requested(index, suspended) else {
                         return;
@@ -1709,58 +1707,46 @@ impl CompletionReactor {
                     devices,
                     request,
                     suspended,
-                } => {
-                    let Some(suspended) = self.resume_cancel_if_requested(index, suspended) else {
-                        drop(request);
-                        return;
-                    };
-                    self.submit_storage(
-                        index,
-                        devices,
-                        request,
-                        suspended,
-                        EffectCancellation::AbortBeforeEffect,
-                    );
-                }
+                } => self.submit_storage(
+                    index,
+                    devices,
+                    request,
+                    suspended,
+                    StorageSubmission::Mounted(EffectCancellation::AbortBeforeEffect),
+                ),
                 OperationTransition::SubmitMountLower {
                     devices,
                     request,
                     suspended,
-                } => {
-                    if !self.with_target(|target| matches!(target, ReactorTarget::ControlDevice(_)))
-                    {
-                        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-                    }
-                    let Some(suspended) = self.resume_cancel_if_requested(index, suspended) else {
-                        drop(request);
-                        return;
-                    };
-                    self.submit_mount_storage(index, devices, request, suspended);
-                }
+                } => self.submit_storage(
+                    index,
+                    devices,
+                    request,
+                    suspended,
+                    StorageSubmission::MountRecovery,
+                ),
                 OperationTransition::SubmitVerificationRead {
                     devices,
                     request,
                     suspended,
-                } => {
-                    let Some(suspended) = self.resume_cancel_if_requested(index, suspended) else {
-                        drop(request);
-                        return;
-                    };
-                    self.submit_verification_read(index, devices, request, suspended);
-                }
+                } => self.submit_storage(
+                    index,
+                    devices,
+                    request,
+                    suspended,
+                    StorageSubmission::VerifyMedia,
+                ),
                 OperationTransition::SubmitClosingLower {
                     devices,
                     request,
                     suspended,
-                } => {
-                    self.submit_storage(
-                        index,
-                        devices,
-                        request,
-                        suspended,
-                        EffectCancellation::ContinueClosing,
-                    );
-                }
+                } => self.submit_storage(
+                    index,
+                    devices,
+                    request,
+                    suspended,
+                    StorageSubmission::Mounted(EffectCancellation::ContinueClosing),
+                ),
                 OperationTransition::SubmitPassiveWork { work, suspended } => {
                     self.submit_passive_work(index, work, suspended);
                     self.grant_available_intents();

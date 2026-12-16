@@ -94,23 +94,14 @@ impl MediaVerification {
                     // Revocation outranks the association outcome it caused.
                     access.authorize_storage()?;
                     result.and_then(|()| association.confirmed())?;
-                    access.authorize_storage_resumption(command.request())
+                    access.authorize_storage_resumption(command.requirement())
                 });
-                let (scheduled, request, error) = match result {
-                    Ok(()) => match command.verified() {
-                        Ok(prepared) => {
-                            return OperationTransition::ResumeVerifiedStorage { prepared };
-                        }
-                        Err(error) => {
-                            let (error, scheduled, request) = error.into_parts();
-                            (scheduled, request, error)
-                        }
-                    },
-                    Err(error) => {
-                        let (scheduled, request) = command.into_parts();
-                        (scheduled, request, error)
-                    }
+                let Err(error) = result else {
+                    return OperationTransition::ResumeVerifiedStorage {
+                        prepared: command.verified(),
+                    };
                 };
+                let (scheduled, request) = command.into_parts();
                 OperationTransition::DeliverEvent {
                     operation: scheduled.into_operation(),
                     event: CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(

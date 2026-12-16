@@ -863,14 +863,13 @@ impl MountedVolumeAccess<'_> {
     #[cfg(not(test))]
     pub(crate) fn authorize_storage_resumption(
         &self,
-        request: &ext4_core::StorageRequest,
+        requirement: crate::kernel::storage::StorageRequirement,
     ) -> DriverResult<()> {
+        use crate::kernel::storage::StorageRequirement;
         self.authorize_storage()?;
-        match request {
-            ext4_core::StorageRequest::Read { .. } => self.runtime.authorize_media_read(),
-            ext4_core::StorageRequest::Write { .. } | ext4_core::StorageRequest::Flush { .. } => {
-                self.runtime.authorize_durability()
-            }
+        match requirement {
+            StorageRequirement::MediaRead => self.runtime.authorize_media_read(),
+            StorageRequirement::Durability => self.runtime.authorize_durability(),
         }
     }
 

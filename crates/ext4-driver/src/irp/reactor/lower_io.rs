@@ -1,6 +1,17 @@
 //! Private lower IRP submission and reclamation through typed completion inboxes.
 
 use super::*;
+use crate::kernel::storage::{StorageOrigin, VolumeIo};
+
+/// Authority selected by the operation before cancellation and lower allocation.
+pub(super) enum StorageSubmission {
+    /// Normal, ownership, and final closing I/O share ordinary lower-stack flags.
+    Mounted(EffectCancellation),
+    /// Control-device mount recognition or recovery.
+    MountRecovery,
+    /// One-shot observation during media verification.
+    VerifyMedia,
+}
 
 #[cfg(not(test))]
 use super::pending_irps::{insert_tail_list, remove_head_list};
@@ -231,6 +242,54 @@ impl CompletionReactor {
             .is_none()
         {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+        }
+    }
+
+    /// Applies cancellation before allocation and preserves the owner on preparation failure.
+    pub(super) fn submit_storage(
+        &self,
+        index: usize,
+        devices: MountedStorageRoute,
+        request: StorageRequest,
+        suspended: SuspendedOperation,
+        submission: StorageSubmission,
+    ) {
+        let (origin, cancellation) = match submission {
+            StorageSubmission::Mounted(policy) => {
+                (StorageOrigin::Volume(VolumeIo::Mounted), policy)
+            }
+            StorageSubmission::MountRecovery => {
+                if !self.with_target(|target| matches!(target, ReactorTarget::ControlDevice(_))) {
+                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+                }
+                (
+                    StorageOrigin::Volume(VolumeIo::MountRecovery),
+                    EffectCancellation::AbortBeforeEffect,
+                )
+            }
+            StorageSubmission::VerifyMedia => (
+                StorageOrigin::VerifyMedia,
+                EffectCancellation::AbortBeforeEffect,
+            ),
+        };
+        let operation = if cancellation == EffectCancellation::AbortBeforeEffect {
+            let Some(operation) = self.resume_cancel_if_requested(index, suspended) else {
+                return;
+            };
+            operation
+        } else {
+            suspended
+        };
+        let scheduled = ScheduledStorageOperation {
+            operation,
+            cancellation,
+        };
+        match PreparedStorageCommand::prepare(devices, origin, request, scheduled) {
+            Ok(prepared) => self.submit_prepared_storage(index, prepared),
+            Err(error) => {
+                let (error, scheduled, request) = error.into_parts();
+                self.set_ready_storage_failure(index, scheduled.into_operation(), request, error);
+            }
         }
     }
 

@@ -656,11 +656,7 @@ impl CompletionReactor {
                 );
                 continue;
             }
-            let prepared = match retry.permitted() {
-                Ok(prepared) => prepared,
-                Err(_) => KernelWideInconsistency::completion_reactor_state_corruption().bugcheck(),
-            };
-            self.submit_prepared_storage(index, prepared);
+            self.submit_prepared_storage(index, retry.permitted());
         }
         true
     }
