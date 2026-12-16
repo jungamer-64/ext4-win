@@ -233,6 +233,141 @@ mod cursor_tests {
         Ok(())
     }
     #[test]
+    fn singleton_branch_keeps_a_checked_external_leaf_across_resume_and_gaps() -> Result<()> {
+        let block_size = BlockSize::from_superblock_log(0)?;
+        let context = ExtentTreeContext::metadata_csum(0x37aa_851a, InodeId::try_from(12)?, 4);
+        let child = BlockAddress::new(7);
+        let mut root = [0; 60];
+        write_header(&mut root, 1, 4, 1)?;
+        put_le_u32(&mut root, disk_offset(12), 3)?;
+        put_le_u32(&mut root, disk_offset(16), 7)?;
+        let root = InodeExtentRoot::from_bytes(root);
+        let mut cursor = ExtentMappingCursor::new(&root, block_size, context)?;
+        assert!(matches!(
+            cursor.path.first().map(|node| &node.entries),
+            Some(MappingEntries::SingleBranch((3, block))) if *block == child
+        ));
+
+        let extent = |logical, len, physical, initialization| -> Result<Extent> {
+            Ok(Extent::from_parts(
+                LogicalBlock::from_u32(logical),
+                ExtentLength::new(len)?,
+                BlockAddress::new(physical),
+                initialization,
+            ))
+        };
+        let extents = [
+            extent(3, 2, 100, ExtentInitialization::Initialized)?,
+            extent(7, 1, 200, ExtentInitialization::Uninitialized)?,
+            extent(11, 2, 220, ExtentInitialization::Initialized)?,
+            extent(15, 1, 400, ExtentInitialization::Initialized)?,
+            extent(19, 2, 500, ExtentInitialization::Uninitialized)?,
+        ];
+        let width = 1024;
+        let leaf = serialize_external_extent_node(block_size, 0, &extents, context)?;
+        let run = |count| NonZeroU64::new(count).ok_or(Error::ArithmeticOverflow);
+        let maximum = run(4)?;
+        let mut transcript = StorageTranscript::new(
+            StorageTarget::Filesystem,
+            DeviceLength::from_bytes(32 * 1024),
+        );
+        assert_eq!(
+            cursor.map_run(
+                LogicalBlock::from_u32(0),
+                maximum,
+                &mut OperationDevice::new(&mut transcript)
+            )?,
+            ExtentBlockRun::Hole { blocks: run(3)? }
+        );
+        assert!(matches!(
+            transcript.take_pending_request(),
+            Err(Error::DeviceIo)
+        ));
+
+        assert_eq!(
+            cursor.map_run(
+                LogicalBlock::from_u32(4),
+                maximum,
+                &mut OperationDevice::new(&mut transcript)
+            ),
+            Err(Error::OperationSuspended)
+        );
+        let mut request = transcript.take_pending_request()?;
+        assert_eq!(
+            (request.target(), request.offset(), request.byte_count()),
+            (
+                StorageTarget::Filesystem,
+                Some(block_size.offset_of(child)?),
+                width
+            )
+        );
+        let StorageRequest::Read { buffer, .. } = &mut request else {
+            return Err(Error::DeviceIo);
+        };
+        memory::copy_exact(buffer, &leaf)?;
+        transcript.complete(StorageCompletion::success(
+            CompletedStorageTransfer::from_request(request),
+            width,
+        ))?;
+        assert_eq!(
+            cursor.map_run(
+                LogicalBlock::from_u32(4),
+                maximum,
+                &mut OperationDevice::new(&mut transcript)
+            )?,
+            ExtentBlockRun::Initialized {
+                physical_start: BlockAddress::new(101),
+                blocks: NonZeroU64::MIN
+            }
+        );
+        transcript.retire_decoded_stage(0)?;
+        for (logical, expected) in [
+            (5, ExtentBlockRun::Hole { blocks: run(2)? }),
+            (
+                7,
+                ExtentBlockRun::Uninitialized {
+                    physical_start: BlockAddress::new(200),
+                    blocks: NonZeroU64::MIN,
+                },
+            ),
+            (
+                11,
+                ExtentBlockRun::Initialized {
+                    physical_start: BlockAddress::new(220),
+                    blocks: run(2)?,
+                },
+            ),
+            (13, ExtentBlockRun::Hole { blocks: run(2)? }),
+            (
+                20,
+                ExtentBlockRun::Uninitialized {
+                    physical_start: BlockAddress::new(501),
+                    blocks: NonZeroU64::MIN,
+                },
+            ),
+            (21, ExtentBlockRun::Hole { blocks: maximum }),
+        ] {
+            assert_eq!(
+                cursor.map_run(
+                    LogicalBlock::from_u32(logical),
+                    maximum,
+                    &mut OperationDevice::new(&mut transcript)
+                )?,
+                expected
+            );
+        }
+        assert_eq!(
+            cursor.allocation_end(&mut OperationDevice::new(&mut transcript))?,
+            21
+        );
+        assert!(matches!(
+            transcript.take_pending_request(),
+            Err(Error::DeviceIo)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn mapping_retains_selected_path_across_suspension_and_gaps() -> Result<()> {
         for second_start in [8, 7] {
             let allocation = two_leaf_cursor()?;
@@ -859,6 +994,8 @@ struct MappingNode {
 enum MappingEntries {
     /// Ordered logical lower bounds and corresponding physical child blocks.
     Branch(Vec<(u32, BlockAddress)>),
+    /// One validated lower bound and external child stored in the node itself.
+    SingleBranch((u32, BlockAddress)),
     /// Ordered non-overlapping extents for direct binary selection.
     Leaf(Vec<Extent>),
     /// Exactly one validated, inline extent.
@@ -871,7 +1008,7 @@ impl MappingEntries {
         match self {
             Self::Leaf(extents) => Some(extents.as_slice()),
             Self::SingleLeaf(extent) => Some(core::slice::from_ref(extent)),
-            Self::Branch(_) => None,
+            Self::Branch(_) | Self::SingleBranch(_) => None,
         }
     }
 }
@@ -917,12 +1054,18 @@ impl MappingNode {
             leaves.try_push(extent)
         })?;
         if depth != 0 {
-            let mut branches = Vec::new();
-            for index in 0..header_entries(bytes)? {
-                let key = le_u32(bytes, disk_offset(entry_offset(index)?))?;
-                Self::push_entry(bytes, &mut branches, (key, index_child(bytes, index)?))?;
+            let count = header_entries(bytes)?;
+            if count == 1 {
+                let key = le_u32(bytes, disk_offset(entry_offset(0)?))?;
+                entries = MappingEntries::SingleBranch((key, index_child(bytes, 0)?));
+            } else {
+                let mut branches = Vec::new();
+                for index in 0..count {
+                    let key = le_u32(bytes, disk_offset(entry_offset(index)?))?;
+                    Self::push_entry(bytes, &mut branches, (key, index_child(bytes, index)?))?;
+                }
+                entries = MappingEntries::Branch(branches);
             }
-            entries = MappingEntries::Branch(branches);
         }
         Ok(Self {
             block,
@@ -1041,7 +1184,8 @@ impl ExtentMappingCursor {
         loop {
             let node = self.path.get(level).ok_or(Error::InvalidExtentTree)?;
             let branches = match &node.entries {
-                MappingEntries::Branch(branches) => branches,
+                MappingEntries::Branch(branches) => branches.as_slice(),
+                MappingEntries::SingleBranch(branch) => core::slice::from_ref(branch),
                 entries => {
                     let extents = entries.leaf_slice().ok_or(Error::InvalidExtentTree)?;
                     let index = extents.partition_point(|extent| {
