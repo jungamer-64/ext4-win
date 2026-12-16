@@ -153,21 +153,3 @@ mod flush;
 pub(crate) use flush::flush;
 mod mutation;
 pub(crate) use mutation::{MutationRequestKind, mutation};
-
-#[cfg(test)]
-mod tests {
-    use crate::irp::OwnedIrp;
-    use crate::kernel::status::DriverError;
-
-    use super::AdmitOperationError;
-
-    fn split_admission_error(error: AdmitOperationError) -> (DriverError, OwnedIrp) {
-        error.into_parts()
-    }
-
-    /// Keeps the ownership-preserving admission error consumer in the unit-test production graph.
-    #[test]
-    fn admission_error_boundary_remains_linked() {
-        let _split: fn(AdmitOperationError) -> (DriverError, OwnedIrp) = split_admission_error;
-    }
-}

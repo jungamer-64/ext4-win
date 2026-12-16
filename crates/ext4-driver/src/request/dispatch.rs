@@ -1452,43 +1452,20 @@ mod tests {
         }
     }
 
-    /// Keeps the production operation-construction graph inside the unit-test reachability set.
     #[test]
-    fn operation_admission_boundary_remains_linked() {
-        let boundary = super::admit_owned;
-        let _ = boundary;
-    }
-
-    #[test]
-    fn shutdown_is_queued_for_passive_level_flush() {
-        assert_eq!(
-            dispatch_policy(DriverDeviceKind::MountedVolume, DispatchMajor::Shutdown),
-            DispatchPolicy::Queued
-        );
-    }
-
-    #[test]
-    fn lock_control_is_queued_for_stream_synchronization() {
-        assert_eq!(
-            dispatch_policy(DriverDeviceKind::MountedVolume, DispatchMajor::LockControl),
-            DispatchPolicy::Queued
-        );
-    }
-
-    #[test]
-    fn cleanup_runs_on_actor_after_pending_irps_are_cancelled() {
-        assert_eq!(
-            dispatch_policy(DriverDeviceKind::MountedVolume, DispatchMajor::Cleanup),
-            DispatchPolicy::Queued
-        );
-    }
-
-    #[test]
-    fn close_runs_after_prior_file_object_operations() {
-        assert_eq!(
-            dispatch_policy(DriverDeviceKind::MountedVolume, DispatchMajor::Close),
-            DispatchPolicy::Queued
-        );
+    fn mounted_lifecycle_and_lock_requests_enter_the_actor_queue() {
+        for major in [
+            DispatchMajor::Shutdown,
+            DispatchMajor::LockControl,
+            DispatchMajor::Cleanup,
+            DispatchMajor::Close,
+        ] {
+            assert_eq!(
+                dispatch_policy(DriverDeviceKind::MountedVolume, major),
+                DispatchPolicy::Queued,
+                "{major:?}"
+            );
+        }
     }
 
     #[test]

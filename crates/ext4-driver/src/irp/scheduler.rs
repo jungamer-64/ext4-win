@@ -1792,8 +1792,14 @@ mod tests {
             1_u64 << first.index()
         );
         assert!(!scheduler.terminal_barrier_is_releasable(cleanup.index(), CLEANUP_HANDLE_BARRIER));
+        assert_eq!(
+            scheduler.request_cancel(first.index()),
+            CancelDisposition::ResumeOperation
+        );
         let first_actor = require_some!(scheduler.take_ready());
         assert_eq!(first_actor, first);
+        assert!(scheduler.cancellation_is_pending(first.index(), false));
+        assert_eq!(scheduler.grant_handle_turn(cleanup.index()), None);
         assert!(scheduler.complete(first_actor));
         assert_eq!(scheduler.ready_handle_turns(), 1_u64 << cleanup.index());
         let cleanup_actor = require_some!(scheduler.grant_handle_turn(cleanup.index()));

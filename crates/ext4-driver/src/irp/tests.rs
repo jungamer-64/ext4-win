@@ -131,9 +131,10 @@ fn irp_status(irp: &wdk_sys::IRP) -> wdk_sys::NTSTATUS {
 )]
 #[expect(
     clippy::expect_used,
-    reason = "the fixture must reach close admission; capture is expected to succeed only with a file object"
+    reason = "terminal admission requires a prepared finalization pool and a captured IRP with a live file object"
 )]
-fn context_free_close_completes_at_admission() {
+fn context_free_close_completes_and_cleanup_returns_the_irp_to_its_caller()
+-> Result<(), DriverError> {
     use crate::request::dispatch::{AdmittedRequest, admit_owned};
 
     let mut raw_device = wdk_sys::DEVICE_OBJECT::default();
@@ -148,10 +149,13 @@ fn context_free_close_completes_at_admission() {
             Flags: flags,
             ..wdk_sys::FILE_OBJECT::default()
         };
-        for file_present in [true, false] {
+        for (major, file_present) in [
+            (super::DispatchMajor::Close, false),
+            (super::DispatchMajor::Close, true),
+            (super::DispatchMajor::Cleanup, true),
+        ] {
             let mut stack = wdk_sys::IO_STACK_LOCATION {
-                MajorFunction: u8::try_from(wdk_sys::IRP_MJ_CLOSE)
-                    .expect("Close major fits the ABI"),
+                MajorFunction: u8::try_from(major.table_index()).expect("major fits the ABI"),
                 FileObject: if file_present {
                     core::ptr::from_mut(&mut file)
                 } else {
@@ -160,6 +164,7 @@ fn context_free_close_completes_at_admission() {
                 ..wdk_sys::IO_STACK_LOCATION::default()
             };
             let mut irp = wdk_sys::IRP::default();
+            irp.IoStatus.__bindgen_anon_1.Status = wdk_sys::STATUS_PENDING;
             irp.Tail
                 .Overlay
                 .__bindgen_anon_2
@@ -169,15 +174,15 @@ fn context_free_close_completes_at_admission() {
                 // SAFETY: Local device and IRP storage outlive this request's unique owner.
                 ReceivedIrp::decode(device.as_ptr(), core::ptr::from_mut(&mut irp))
             }
-            .expect("the close fixture supplies a live device and IRP");
-            let captured = super::PendingIrp::capture(received, super::DispatchMajor::Close);
+            .expect("the fixture supplies a live device and IRP");
+            let captured = super::PendingIrp::capture(received, major);
             if !file_present {
                 assert_eq!(captured.err(), Some(STATUS_INVALID_PARAMETER));
                 assert_eq!(irp_status(&irp), STATUS_INVALID_PARAMETER);
                 continue;
             }
             let pending =
-                captured.expect("close with a file object needs no allocation during capture");
+                captured.expect("terminal requests retain the file object through capture");
             let raw = pending.publish();
             let owned = unsafe {
                 // SAFETY: This fixture is the sole queue owner and reclaims its published IRP once.
@@ -189,15 +194,24 @@ fn context_free_close_completes_at_admission() {
                 crate::kernel::operational_trace::OperationalTrace::host_test(),
                 &mut finalization,
             );
-            assert!(matches!(admitted, Ok(AdmittedRequest::Complete(_))));
-            let Ok(AdmittedRequest::Complete(completion)) = admitted else {
-                return;
+            assert_eq!(irp_status(&irp), wdk_sys::STATUS_PENDING);
+            let (completion, expected) = if major == super::DispatchMajor::Cleanup {
+                let failure = admitted.expect_err("cleanup requires a handle context");
+                let (error, owned) = failure.into_parts();
+                assert_eq!(error, DriverError::InvalidParameter);
+                (owned.prepare_result(Err(error)), STATUS_INVALID_PARAMETER)
+            } else {
+                let Ok(AdmittedRequest::Complete(completion)) = admitted else {
+                    return Err(DriverError::InternalInvariantViolation);
+                };
+                (completion, wdk_sys::STATUS_SUCCESS)
             };
-            assert_eq!(completion.notify(), wdk_sys::STATUS_SUCCESS);
-            assert_eq!(irp_status(&irp), wdk_sys::STATUS_SUCCESS);
+            assert_eq!(completion.notify(), expected);
+            assert_eq!(irp_status(&irp), expected);
             assert!(file.FsContext.is_null() && file.FsContext2.is_null());
         }
     }
+    Ok(())
 }
 
 #[test]
