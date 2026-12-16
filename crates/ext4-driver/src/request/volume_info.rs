@@ -166,20 +166,6 @@ impl MountedVolumeOperation for VolumeQueryOperation {
     }
 }
 
-impl CompletionOperation for VolumeQueryOperation {
-    fn advance(
-        self: Box<Self>,
-        event: CompletionEvent,
-        target: &mut ReactorTarget,
-    ) -> OperationTransition {
-        target.with_mounted_access(|access| self.advance_mounted(event, access))
-    }
-
-    fn record_storage_failure(&mut self, failure: StorageFailureClass, target: &mut ReactorTarget) {
-        target.with_mounted_access(|access| self.record_mounted_storage_failure(failure, access));
-    }
-}
-
 #[expect(
     unsafe_code,
     reason = "unique IRP authority moves only through the reactor and an owned work envelope"

@@ -87,8 +87,6 @@ impl MountedVolumeOperation for NotificationOperation {
 // FsRtl notification package.
 unsafe impl Send for NotificationOperation {}
 
-impl_mounted_operation_adapter!(NotificationOperation);
-
 /// Allocates one directory-change notification delegation.
 /// # Errors
 ///

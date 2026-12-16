@@ -50,35 +50,6 @@ fn record_cache_coherency_failure(error: DriverError, access: &mut MountedVolume
     }
 }
 
-/// Implements the shell adapter that alone projects a mounted-volume access capability.
-macro_rules! impl_mounted_operation_adapter {
-    ($operation:ty) => {
-        impl CompletionOperation for $operation {
-            #[cfg(not(test))]
-            fn storage_submission_source(&self) -> crate::state::StorageSubmissionSource {
-                MountedVolumeOperation::storage_submission_source(self)
-            }
-            fn advance(
-                self: Box<Self>,
-                event: CompletionEvent,
-                target: &mut ReactorTarget,
-            ) -> OperationTransition {
-                target.with_mounted_access(|access| self.advance_mounted(event, access))
-            }
-
-            fn record_storage_failure(
-                &mut self,
-                failure: StorageFailureClass,
-                target: &mut ReactorTarget,
-            ) {
-                target.with_mounted_access(|access| {
-                    self.record_mounted_storage_failure(failure, access);
-                });
-            }
-        }
-    };
-}
-
 mod notification;
 mod snapshot;
 pub(crate) use snapshot::{snapshot, snapshot_should_wait, wait_for_snapshot};

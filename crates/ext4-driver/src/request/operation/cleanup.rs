@@ -327,8 +327,6 @@ impl crate::irp::FinalizationOperation for CleanupOperation {
     }
 }
 
-impl_mounted_operation_adapter!(CleanupOperation);
-
 #[expect(
     unsafe_code,
     reason = "the FILE_OBJECT and passive/oplock envelopes retain all cleanup identities until the reactor consumes them"

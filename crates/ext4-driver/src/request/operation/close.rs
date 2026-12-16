@@ -91,4 +91,3 @@ impl MountedVolumeOperation for CloseOperation {
             .bugcheck();
     }
 }
-impl_mounted_operation_adapter!(CloseOperation);

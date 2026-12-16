@@ -142,8 +142,6 @@ impl MountedVolumeOperation for VerifyOperation {
 // live through the original I/O Manager IRP, and only the owning reactor advances the operation.
 unsafe impl Send for VerifyOperation {}
 
-impl_mounted_operation_adapter!(VerifyOperation);
-
 /// The original request stays captured while an I/O Manager verify may reenter this actor.
 #[derive(Debug)]
 enum VerifyAdmissionState {
@@ -238,4 +236,3 @@ impl MountedVolumeOperation for VerifyAdmissionOperation {
             .bugcheck();
     }
 }
-impl_mounted_operation_adapter!(VerifyAdmissionOperation);

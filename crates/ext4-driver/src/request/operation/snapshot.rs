@@ -96,8 +96,6 @@ impl MountedVolumeOperation for SnapshotWait {
             .bugcheck();
     }
 }
-impl_mounted_operation_adapter!(SnapshotWait);
-
 /// Each phase owns the work that must end before freeze authority may be released.
 #[derive(Debug)]
 enum SnapshotPhaseWork {
@@ -381,4 +379,3 @@ impl MountedVolumeOperation for SnapshotOperation {
         }
     }
 }
-impl_mounted_operation_adapter!(SnapshotOperation);

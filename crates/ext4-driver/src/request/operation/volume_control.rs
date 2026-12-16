@@ -493,8 +493,6 @@ impl MountedVolumeOperation for VolumeControlOperation {
 // moves only by value between the sole reactor thread and stable lower envelopes.
 unsafe impl Send for VolumeControlOperation {}
 
-impl_mounted_operation_adapter!(VolumeControlOperation);
-
 /// Allocates one barrier-driven direct-volume lifecycle operation.
 /// # Errors
 ///

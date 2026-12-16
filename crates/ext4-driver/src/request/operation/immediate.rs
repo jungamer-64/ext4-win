@@ -217,8 +217,6 @@ impl MountedVolumeOperation for ImmediateRequestOperation {
 // SAFETY: Unique IRP authority is moved only by the reactor thread.
 unsafe impl Send for ImmediateRequestOperation {}
 
-impl_mounted_operation_adapter!(ImmediateRequestOperation);
-
 /// Allocates one concrete single-transition operation.
 /// # Errors
 ///

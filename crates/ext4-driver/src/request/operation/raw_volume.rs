@@ -389,8 +389,6 @@ impl MountedVolumeOperation for RawVolumeOperation {
 // operation state moves only through the sole reactor and stable lower completion envelopes.
 unsafe impl Send for RawVolumeOperation {}
 
-impl_mounted_operation_adapter!(RawVolumeOperation);
-
 /// Allocates one direct-volume lower I/O operation without acquiring an ext4 epoch.
 /// # Errors
 ///

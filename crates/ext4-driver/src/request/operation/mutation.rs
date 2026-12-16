@@ -1922,8 +1922,6 @@ impl MountedVolumeOperation for MutationRequestOperation {
 // retaining its original VPB; only the actor inspects that association under the global VPB lock.
 unsafe impl Send for MutationRequestOperation {}
 
-impl_mounted_operation_adapter!(MutationRequestOperation);
-
 /// Allocates one concrete journaled mutation operation.
 /// # Errors
 ///

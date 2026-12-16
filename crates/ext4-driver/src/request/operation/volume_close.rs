@@ -712,8 +712,6 @@ impl MountedVolumeOperation for VolumeCloseOperation {
     }
 }
 
-impl_mounted_operation_adapter!(VolumeCloseOperation);
-
 #[expect(
     unsafe_code,
     reason = "the reactor and retained IRP pin the volume, device and close authority across worker transfers"

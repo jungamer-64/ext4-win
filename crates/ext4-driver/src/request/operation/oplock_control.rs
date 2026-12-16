@@ -161,8 +161,6 @@ impl MountedVolumeOperation for OplockControlOperation {
 // completes the IRP or consumes it into the stream-owned FsRtl package.
 unsafe impl Send for OplockControlOperation {}
 
-impl_mounted_operation_adapter!(OplockControlOperation);
-
 /// Allocates stream oplock delegation with independent admission for break responses.
 /// # Errors
 ///

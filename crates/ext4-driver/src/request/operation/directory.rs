@@ -135,7 +135,6 @@ impl DirectoryRequestOperation {
         OperationTransition::Complete(self.owned.prepare_result(result))
     }
 }
-impl_mounted_operation_adapter!(DirectoryRequestOperation);
 impl MountedVolumeOperation for DirectoryRequestOperation {
     fn advance_mounted(
         mut self: Box<Self>,

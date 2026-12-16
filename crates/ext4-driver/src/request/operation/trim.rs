@@ -356,4 +356,3 @@ impl MountedVolumeOperation for TrimOperation {
         }
     }
 }
-impl_mounted_operation_adapter!(TrimOperation);

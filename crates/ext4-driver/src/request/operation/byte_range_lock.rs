@@ -194,8 +194,6 @@ impl MountedVolumeOperation for ByteRangeLockOperation {
 // stable until reactor drain, and the operation is reclaimed before the sole reactor advances it.
 unsafe impl Send for ByteRangeLockOperation {}
 
-impl_mounted_operation_adapter!(ByteRangeLockOperation);
-
 /// Allocates byte-range lock delegation with independent admission for unlocks.
 /// # Errors
 ///

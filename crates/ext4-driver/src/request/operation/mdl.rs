@@ -269,5 +269,3 @@ impl OplockContinuation for MdlOperation {
 )]
 // SAFETY: The same scheduler slot retains every FILE_OBJECT and IRP until its native effect returns.
 unsafe impl Send for MdlOperation {}
-
-impl_mounted_operation_adapter!(MdlOperation);

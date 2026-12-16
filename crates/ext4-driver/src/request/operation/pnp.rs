@@ -281,8 +281,6 @@ impl MountedVolumeOperation for QueryRemoveOperation {
     }
 }
 
-impl_mounted_operation_adapter!(QueryRemoveOperation);
-
 #[expect(
     unsafe_code,
     reason = "the reactor and owned native envelopes retain all query gate, stream, and IRP identities through terminal ownership transfer"

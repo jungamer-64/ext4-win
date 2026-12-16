@@ -670,8 +670,6 @@ impl MountedVolumeOperation for ReadRequestOperation {
 // between this box and completion envelopes.
 unsafe impl Send for ReadRequestOperation {}
 
-impl_mounted_operation_adapter!(ReadRequestOperation);
-
 /// Allocates one concrete read operation.
 /// # Errors
 ///

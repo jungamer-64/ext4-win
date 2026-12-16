@@ -358,5 +358,3 @@ impl PreparedPublication for KeyRequestOperation {
         }
     }
 }
-
-impl_mounted_operation_adapter!(KeyRequestOperation);

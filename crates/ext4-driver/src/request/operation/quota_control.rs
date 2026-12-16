@@ -75,5 +75,3 @@ impl MountedVolumeOperation for ControlOperation {
             .bugcheck();
     }
 }
-
-impl_mounted_operation_adapter!(ControlOperation);

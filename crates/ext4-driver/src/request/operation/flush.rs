@@ -452,8 +452,6 @@ impl MountedVolumeOperation for FlushRequestOperation {
 // only by value between the reactor and stable completion envelopes.
 unsafe impl Send for FlushRequestOperation {}
 
-impl_mounted_operation_adapter!(FlushRequestOperation);
-
 /// Allocates one concrete durability-barrier and lower-flush operation.
 /// # Errors
 ///
