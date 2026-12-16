@@ -37,18 +37,14 @@ enum KeySetDependency {
 pub(super) struct EpochReadView<'storage, 'epoch> {
     /// Retains key usage across the remainder of mutation resolution, including plaintext staging.
     key_dependency: KeySetDependency,
-    /// Read dependencies; mount and mutation resolution have separate admission protocols.
-    observation: Option<ReadObservation<'storage, 'epoch>>,
+    /// Only a live observing pass can record resource versions.
+    origin: ViewOrigin<'storage,'epoch>,
     /// Concrete operation storage view.
     pub(super) device: OperationDevice<'storage>,
     /// Current validated superblock snapshot.
     pub(super) superblock: Superblock,
     /// Immutable key snapshot selected by the epoch lease.
     pub(super) fscrypt_keys: &'epoch FscryptKeySet,
-    /// Publication provenance, present only for a committed view.
-    publication: Option<PublishedEpochId>,
-    /// Allocation ownership snapshot used only by mutation resolution.
-    clusters: Option<&'epoch ClusterReferenceIndex>,
 }
 
 impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {

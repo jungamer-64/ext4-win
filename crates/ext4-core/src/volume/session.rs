@@ -939,7 +939,7 @@ pub struct MutationCoordinatorState {
     /// Monotonic FIFO ticket assigned to the next mutation admission.
     next_ticket: u64,
     /// Next non-reusable commit acquisition identity.
-    next_claim: u64,
+    next_claim: grant::CommitGeneration,
     /// Indexed committed resource versions, expanded before commit I/O.
     resource_versions: ResourceVersionTable,
 }
@@ -1114,7 +1114,7 @@ impl MutationCoordinatorState {
 
     /// Revokes an unprepared grant; a stale lease stays invalid after reacquisition.
     /// Prepared, durable, and checkpoint authority can only be retired by their owning values.
-    pub fn revoke_unprepared_commit(&mut self, ticket: u64) {
+    pub fn revoke_unprepared_commit(&mut self, acquisition: CommitAcquisition) {
         if let PublicationState::Ready { admission, .. } = &mut self.journal
             && matches!(admission, CommitAdmission::Granted(claim) if claim.ticket == ticket)
         {

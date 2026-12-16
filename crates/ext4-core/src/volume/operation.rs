@@ -298,7 +298,7 @@ impl EpochReadPass<'_, '_, '_> {
     }
 }
 
-impl CommittedReadPass for EpochReadPass<'_, '_, '_> {
+impl<'storage,'epoch, Pass: ReadSource<'storage,'epoch>> CommittedReadPass for Pass {
     fn load_access(&mut self, node: NodeId) -> Result<Ext4Access> {
         self.view.load_access(node)
     }

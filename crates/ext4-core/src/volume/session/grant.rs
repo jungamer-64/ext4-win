@@ -33,13 +33,16 @@ impl MutationLease {
     }
 }
 
-/// Identity of one coordinator acquisition, distinct from a reusable scheduler ticket.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::volume) struct CommitClaim {
-    /// Scheduler operation retaining the reservation.
-    pub(super) ticket: u64,
-    /// Acquisition generation; revocation never makes an older claim current again.
-    pub(super) generation: u64,
+/// The identity of one commit acquisition. A scheduler can cancel precisely
+/// this acquisition while it is unprepared, even after delivering its lease.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct CommitAcquisition {
+    /// Issuing filesystem session.
+    mount:MountIdentity,
+    /// Operation retaining the resource reservation.
+    ticket:u64,
+    /// Unique within the issuing session.
+    generation:CommitGeneration,
 }
 
 /// Exclusive authority to occupy the current journal commit slot.

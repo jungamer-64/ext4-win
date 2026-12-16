@@ -650,63 +650,6 @@ impl CheckpointPublication {
     }
 }
 
-/// Extends the serialized Merkle tree into the ext4 post-EOF verity metadata image.
-/// # Errors
-///
-/// Returns allocation errors, inconsistent layout offsets or out-of-range metadata slices.
-pub(super) fn verity_metadata_image(
-    layout: Ext4VerityMetadataLayout,
-    mut image: Vec<u8>,
-    descriptor: &[u8],
-) -> Result<Vec<u8>> {
-    let metadata_bytes = usize::try_from(
-        layout
-            .metadata_end()
-            .checked_sub(layout.merkle_tree_offset())
-            .ok_or(Error::InvalidVerityMetadata)?,
-    )
-    .map_err(|_| Error::ArithmeticOverflow)?;
-    // Only the alignment gap, descriptor slot and size tail need initialization.
-    let suffix = metadata_bytes
-        .checked_sub(image.len())
-        .ok_or(Error::InvalidVerityMetadata)?;
-    image
-        .try_reserve_exact(suffix)
-        .map_err(|_| Error::OutOfMemory)?;
-    for _ in 0..suffix {
-        image.try_push(0)?;
-    }
-    let descriptor_offset = usize::try_from(
-        layout
-            .descriptor_offset()
-            .checked_sub(layout.merkle_tree_offset())
-            .ok_or(Error::InvalidVerityMetadata)?,
-    )
-    .map_err(|_| Error::ArithmeticOverflow)?;
-    let descriptor_end = descriptor_offset
-        .checked_add(descriptor.len())
-        .ok_or(Error::ArithmeticOverflow)?;
-    memory::copy_exact(
-        image
-            .get_mut(descriptor_offset..descriptor_end)
-            .ok_or(Error::InvalidVerityMetadata)?,
-        descriptor,
-    )?;
-    let tail_offset = usize::try_from(
-        layout
-            .descriptor_size_offset()
-            .checked_sub(layout.merkle_tree_offset())
-            .ok_or(Error::InvalidVerityMetadata)?,
-    )
-    .map_err(|_| Error::ArithmeticOverflow)?;
-    put_le_u32(
-        &mut image,
-        DiskOffset::new(tail_offset),
-        u32::try_from(descriptor.len()).map_err(|_| Error::ArithmeticOverflow)?,
-    )?;
-    Ok(image)
-}
-
 /// Converts an inode kind into the directory entry file-type byte domain.
 pub(super) const fn directory_entry_kind(kind: InodeKind) -> DirectoryEntryKind {
     match kind {
