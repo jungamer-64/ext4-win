@@ -704,19 +704,30 @@ fn visit_orphan_file(
         {
             return Err(Error::InvalidOrphanTracking);
         }
+        let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+        if !file.present && volume.device.exact_reads_are_passthrough() {
+            // A clean tracker can only reject nonzero slots, never invoke a visitor that
+            // needs the device. Authenticate each complete retained read before testing it.
+            for block in physical_blocks {
+                let bytes = volume
+                    .device
+                    .read_exact_for_inspection(width, || block_size.offset_of(block))?;
+                for entry in orphan_block_entries(context, &bytes, block)? {
+                    if le_u32(entry, disk_offset(0))? != 0 {
+                        return Err(Error::InvalidOrphanTracking);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         // A successful exact read fills every byte before a block is authenticated and visited.
-        let mut bytes = memory::repeated_vec(
-            0,
-            usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
-        )?;
+        let mut bytes = memory::repeated_vec(0, width)?;
         for block in physical_blocks {
             volume
                 .device
                 .read_exact_at(block_size.offset_of(block)?, &mut bytes)?;
-            let (entries, remainder) = context.entries(&bytes, block)?.as_chunks::<4>();
-            if !remainder.is_empty() {
-                return Err(Error::InvalidOrphanTracking);
-            }
+            let entries = orphan_block_entries(context, &bytes, block)?;
             for (slot, entry) in entries.iter().enumerate() {
                 let value = le_u32(entry, disk_offset(0))?;
                 if value == 0 {
@@ -741,6 +752,21 @@ fn visit_orphan_file(
         }
     }
     Ok(())
+}
+
+/// Authenticates the complete tracker block before exposing its individual slots.
+/// # Errors
+/// Returns invalid block framing, magic or checksum.
+fn orphan_block_entries(
+    context: OrphanBlockContext,
+    bytes: &[u8],
+    block: BlockAddress,
+) -> Result<&[[u8; 4]]> {
+    let (entries, remainder) = context.entries(bytes, block)?.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err(Error::InvalidOrphanTracking);
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]
