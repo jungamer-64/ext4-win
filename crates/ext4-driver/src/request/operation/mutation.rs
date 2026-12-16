@@ -598,25 +598,11 @@ enum MutationOperationState {
         resume: OplockResume,
     },
     /// FsRtl owns the raw top-level IRP and the external envelope owns this operation.
-    #[cfg_attr(
-        test,
-        expect(
-            dead_code,
-            reason = "host tests cannot execute the WDK callback that consumes this continuation"
-        )
-    )]
     OplockDelegated {
         /// Exact continuation retained until IRP ownership returns.
         resume: OplockResume,
     },
     /// The reactor restored driver IRP/cancel authority after FsRtl completion.
-    #[cfg_attr(
-        test,
-        expect(
-            dead_code,
-            reason = "host tests cannot execute the WDK callback that constructs this resumed state"
-        )
-    )]
     OplockReady {
         owned: OwnedIrp,
         /// Exact immediate or callback-published oplock status.

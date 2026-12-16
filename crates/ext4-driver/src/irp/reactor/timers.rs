@@ -3,7 +3,6 @@
 use super::*;
 
 /// Native relative timer units selected before arming an address-stable envelope.
-#[cfg(not(test))]
 pub(super) enum TimerDelay {
     /// Bounded storage/native admission retry.
     Retry(StorageRetryDelay),
@@ -64,13 +63,14 @@ impl OperationTimerEnvelope {
     }
 
     /// Records the slot generation and arms a one-shot retry or observation interval.
-    #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "arming calls KeSetTimer on the address-stable native timer and DPC"
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "arming calls KeSetTimer on the address-stable native timer and DPC"
+        )
     )]
     pub(super) fn arm(&self, generation: u64, delay: TimerDelay) {
-        self.generation.store(generation, Ordering::Release);
         let hundred_nanoseconds = match delay {
             TimerDelay::Retry(StorageRetryDelay::TenMilliseconds) => -100_000_i64,
             TimerDelay::Retry(StorageRetryDelay::HundredMilliseconds) => -1_000_000_i64,
@@ -78,6 +78,19 @@ impl OperationTimerEnvelope {
                 .saturating_mul(10_000_000)
                 .saturating_neg(),
         };
+        #[cfg(test)]
+        let already_armed = {
+            if hundred_nanoseconds >= 0 {
+                unexpected_actor_action(format_args!(
+                    "expected a relative timer for slot {}",
+                    self.index
+                ));
+            }
+            self.generation.swap(generation, Ordering::AcqRel)
+        };
+        #[cfg(not(test))]
+        self.generation.store(generation, Ordering::Release);
+        #[cfg(not(test))]
         let already_armed = unsafe {
             // SAFETY: This one-shot timer is armed only while its slot is in `Retry`.
             ffi::KeSetTimer(
@@ -93,12 +106,20 @@ impl OperationTimerEnvelope {
         }
     }
     /// Removes an unexpired observation timer; a false result leaves the queued DPC as sole owner.
-    #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "the actor cancels the exact address-stable one-shot timer"
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the actor cancels the exact address-stable one-shot timer"
+        )
     )]
     pub(super) fn cancel(&self) -> bool {
+        #[cfg(test)]
+        {
+            // No DPC races the host actor for the armed generation.
+            self.generation.swap(0, Ordering::AcqRel) != 0
+        }
+        #[cfg(not(test))]
         unsafe {
             // SAFETY: The slot and reactor remain owned until cancellation succeeds or the DPC drains.
             ffi::KeCancelTimer(self.timer.get()) != 0

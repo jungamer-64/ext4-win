@@ -683,7 +683,6 @@ impl VolumeRuntime {
     }
 
     /// Converts successful scheduler intent arbitration into this mount's capability.
-    #[cfg(not(test))]
     pub(crate) fn grant_intent(&mut self, ticket: u64) -> ext4_core::MutationLease {
         self.coordinator.grant_intent(ticket)
     }
@@ -693,7 +692,6 @@ impl VolumeRuntime {
     ///
     /// Propagates ownership, mutation and coordinator admission failures, including exhausted claim
     /// identities. An occupied lane returns `Ok(None)` without replacing the existing grant.
-    #[cfg(not(test))]
     pub(crate) fn acquire_commit(
         &mut self,
         ticket: u64,
@@ -704,7 +702,6 @@ impl VolumeRuntime {
     }
 
     /// Revokes a grant that has not been consumed by core preparation.
-    #[cfg(not(test))]
     pub(crate) fn abandon_commit(&mut self, acquisition: ext4_core::CommitAcquisition) {
         self.coordinator.revoke_unprepared_commit(acquisition);
     }
@@ -712,7 +709,6 @@ impl VolumeRuntime {
     /// Grants the short visibility swap independently of checkpoint I/O.
     /// # Errors
     /// Rejects revoked ownership separately from ordinary visibility contention.
-    #[cfg(not(test))]
     pub(crate) fn try_grant_visibility(
         &mut self,
         ticket: u64,
@@ -724,7 +720,6 @@ impl VolumeRuntime {
     /// Grants the detached checkpoint operation after durable visibility publication.
     /// # Errors
     /// Rejects revoked ownership separately from an occupied checkpoint lane.
-    #[cfg(not(test))]
     pub(crate) fn try_grant_checkpoint(
         &mut self,
         epoch: EpochSequence,
@@ -866,7 +861,6 @@ impl VolumeRuntime {
     /// Readiness for the native close, retaining terminal failure separately from a pending release.
     /// # Errors
     /// Returns the first ownership failure while a close acknowledgment is pending.
-    #[cfg(not(test))]
     pub(crate) fn mmp_close_ready(&self) -> DriverResult<bool> {
         self.ownership.close_ready()
     }

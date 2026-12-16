@@ -502,13 +502,6 @@ impl Drop for AtomicOplockReservation {
 }
 
 /// Operation boundary that receives the unique IRP only after FsRtl returns completion routing.
-#[cfg_attr(
-    test,
-    expect(
-        dead_code,
-        reason = "host tests type-check this boundary but cannot invoke the WDK completion callback"
-    )
-)]
 pub(crate) trait OplockContinuation: fmt::Debug + Send + 'static {
     /// Restores operation state with the exact IRP and machine-readable oplock result.
     fn resume_after_oplock(

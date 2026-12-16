@@ -1388,13 +1388,6 @@ pub(crate) enum AdmittedRequest {
     /// The scheduler must grant this handle before filesystem admission.
     OrderedMutation(OrderedMutation),
     /// An opened handle or device request retains its operation and scheduler lane.
-    #[cfg_attr(
-        test,
-        expect(
-            dead_code,
-            reason = "the native reactor consumes scheduled operations; host admission tests inspect terminal completions"
-        )
-    )]
     Operation(AdmittedOperation),
     /// A context-free Close has no handle resources or predecessor barrier to drain.
     Complete(PreparedIrpCompletion),

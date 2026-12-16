@@ -8,6 +8,7 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Sender};
 
 use crate::irp::reactor::DispatchEvent;
 
@@ -474,9 +475,6 @@ fn oplock_saturation_preserves_runnable_writeback_and_file_order() {
     }
 }
 
-#[derive(Debug)]
-struct TestOperation;
-
 #[test]
 fn delayed_close_timer_has_one_explicit_arming_obligation() {
     let armed = ActorTimerState::Idle.arm(());
@@ -507,157 +505,273 @@ fn durability_wait_distinguishes_pending_grant_and_volume_failure() {
     ));
 }
 
-impl CompletionOperation for TestOperation {
+#[derive(Debug, Eq, PartialEq)]
+enum Observed {
+    Admitted,
+    Cancelled,
+    Released(u64),
+    Failure(StorageFailureClass),
+    ReturnedWrite,
+}
+
+#[derive(Debug)]
+struct ObservingOperation {
+    events: Sender<Observed>,
+    barrier: Option<u64>,
+}
+
+impl ObservingOperation {
+    /// # Errors
+    /// Fails if the suspended operation cannot be allocated before reserving its actor slot.
+    fn boxed(
+        events: &Sender<Observed>,
+        barrier: Option<u64>,
+    ) -> Result<SuspendedOperation, DriverError> {
+        Ok(memory::boxed_try_with(|| {
+            Ok(Self {
+                events: events.clone(),
+                barrier,
+            })
+        })?)
+    }
+
+    fn observe(&self, event: Observed) {
+        assert!(self.events.send(event).is_ok());
+    }
+}
+
+impl CompletionOperation for ObservingOperation {
     fn advance(
         self: Box<Self>,
-        _event: CompletionEvent,
+        event: CompletionEvent,
         _target: &mut super::ReactorTarget,
     ) -> OperationTransition {
+        match event {
+            CompletionEvent::Dispatch(DispatchEvent::Admitted) => {
+                self.observe(Observed::Admitted);
+                return match self.barrier {
+                    Some(identity) => OperationTransition::Wait {
+                        condition: super::WaitCondition::Barrier { identity },
+                        suspended: self,
+                    },
+                    None => OperationTransition::WaitForTimer {
+                        seconds: 1,
+                        suspended: self,
+                    },
+                };
+            }
+            CompletionEvent::Dispatch(DispatchEvent::CancelRequested) => {
+                self.observe(Observed::Cancelled)
+            }
+            CompletionEvent::BarrierReleased(permit) => {
+                self.observe(Observed::Released(permit.into_identity()))
+            }
+            CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(completion)) => {
+                let (transfer, information, result) = completion.into_parts();
+                assert_eq!(result, Err(ext4_core::Error::DeviceIo));
+                assert_eq!(information, 0);
+                assert!(
+                    matches!(transfer, ext4_core::CompletedStorageTransfer::Write {
+                    target: ext4_core::StorageTarget::Filesystem, offset, buffer
+                } if offset == ext4_core::ByteOffset::new(512) && buffer == [0x35; 512])
+                );
+                self.observe(Observed::ReturnedWrite);
+            }
+            unexpected => super::unexpected_actor_action(format_args!(
+                "unexpected reactor event {unexpected:?}"
+            )),
+        }
         OperationTransition::Retired
     }
 
     fn record_storage_failure(
         &mut self,
-        _failure: StorageFailureClass,
+        failure: StorageFailureClass,
         _target: &mut super::ReactorTarget,
     ) {
+        self.observe(Observed::Failure(failure));
     }
 }
 
-macro_rules! test_operation {
-    () => {
-        match memory::boxed_try_with(|| Ok(TestOperation)) {
-            Ok(operation) => {
-                let operation: SuspendedOperation = operation;
-                operation
-            }
-            Err(_) => return,
-        }
-    };
-}
-
-#[test]
+/// # Errors
+/// Propagates control-device initialization and scenario failures after checking that no slot remains active.
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "teardown requires a drained actor and must reject a fixture that strands a suspended operation"
+)]
 #[expect(
     unsafe_code,
-    reason = "the test wraps a stack-local FILE_OBJECT fixture as the raw kernel handle that handle admission consumes"
+    reason = "the device and reactor remain in their final stack locations until the synchronous actor has drained and returned its target"
 )]
-fn handle_admission_and_terminal_barriers_are_typed() {
-    let mut raw_file = wdk_sys::FILE_OBJECT::default();
-    let Some(file_object) = (unsafe {
-        // SAFETY: The stack-local FILE_OBJECT remains live throughout this test.
-        KernelFileObject::from_raw(core::ptr::addr_of_mut!(raw_file))
-    }) else {
-        return;
-    };
-    let ordinary = OperationAdmission::Handle {
-        file_object,
-        lane: HandleOperationLane::Ordinary,
-    };
-    let cleanup = OperationAdmission::Handle {
-        file_object,
-        lane: HandleOperationLane::Cleanup,
-    };
-    assert_ne!(ordinary, cleanup);
-
-    let selection = PendingIrpSelection::cleanup(file_object);
-    assert!(matches!(selection, PendingIrpSelection::Cleanup(selected) if selected == file_object));
-
-    let admitted = AdmittedOperation::new(test_operation!(), cleanup);
-    let (operation, admission) = admitted.into_parts();
-    assert_eq!(admission, cleanup);
-    let mut target =
-        super::ReactorTarget::ControlDevice(crate::administration::ControlCatalog::empty());
-    assert!(matches!(
-        operation.advance(
-            CompletionEvent::Dispatch(DispatchEvent::Admitted),
-            &mut target
-        ),
-        OperationTransition::Retired
-    ));
-}
-
-#[test]
-#[expect(
-    unsafe_code,
-    reason = "the test initializes, quiesces and releases a reactor in place in stable stack storage, as the device extension does"
-)]
-fn active_cancel_is_consumed_by_one_exact_slot() {
+fn with_actor(
+    run: impl FnOnce(&CompletionReactor) -> Result<(), DriverError>,
+) -> Result<(), DriverError> {
     let mut raw_device = wdk_sys::DEVICE_OBJECT::default();
-    let Some(device) = (unsafe {
+    let device = unsafe {
         // SAFETY: The stack-local device remains live until reactor release.
-        KernelDevice::from_raw(core::ptr::addr_of_mut!(raw_device))
-    }) else {
-        return;
-    };
+        KernelDevice::from_raw(core::ptr::from_mut(&mut raw_device))
+    }
+    .ok_or(DriverError::InvalidParameter)?;
     let storage = UnsafeCell::new(MaybeUninit::<CompletionReactor>::uninit());
-    let initialized = unsafe {
-        // SAFETY: Stack storage stays fixed until `release_at` destroys the reactor in place.
+    unsafe {
+        // SAFETY: Stack storage stays fixed until release destroys the reactor in place.
         CompletionReactor::initialize_at(
             storage.get().cast(),
             device,
             super::ReactorTarget::ControlDevice(crate::administration::ControlCatalog::empty()),
             OperationalTrace::host_test(),
-        )
-    };
-    assert!(initialized.is_ok());
-    if initialized.is_err() {
-        return;
+        )?;
     }
     let reactor = unsafe {
         // SAFETY: Initialization wrote a complete reactor value.
         &*storage.get().cast::<CompletionReactor>()
     };
-    let index = reactor.reserve_active_slot(ExecutionClass::Ordinary);
-    assert_eq!(index, Ok(0));
-    let Ok(index) = index else {
-        return;
-    };
-    reactor
-        .cancel_ready
-        .store(slot_bit(index), Ordering::Release);
-    assert!(reactor.cancellation_is_pending(index));
-    assert_eq!(reactor.cancel_ready.load(Ordering::Acquire), 0);
-    let resumed = reactor.resume_cancel_if_requested(index, test_operation!());
-    assert!(resumed.is_none());
-    let Some((identity, payload)) = reactor.with_slots(super::ActorSlots::take_ready) else {
-        return;
-    };
-    let SlotPayload::Ready { operation, event } = payload else {
-        return;
-    };
-    assert!(matches!(
-        event,
-        CompletionEvent::Dispatch(DispatchEvent::CancelRequested)
-    ));
-    drop(operation);
-    reactor.retire_cancel_slot(index);
-    assert!(reactor.with_scheduler(|scheduler| scheduler.release_intent(identity)));
-    assert!(
-        reactor
-            .with_scheduler(|scheduler| scheduler.abandon_commit(identity))
-            .is_none()
-    );
-    assert!(reactor.with_scheduler(|scheduler| scheduler.release_handle_lane(identity)));
-    assert!(reactor.with_scheduler(|scheduler| scheduler.complete(identity)));
-
-    let mut raw_file = wdk_sys::FILE_OBJECT::default();
-    let Some(file_object) = (unsafe {
-        // SAFETY: The stack-local FILE_OBJECT remains live through reactor release.
-        KernelFileObject::from_raw(core::ptr::addr_of_mut!(raw_file))
-    }) else {
-        return;
-    };
-    reactor.cancel_pending_ordinary(file_object);
-    unsafe {
-        // SAFETY: No pending, active, or completion-owned work remains, and the stable test
-        // storage remains live after this quiesce boundary.
-        CompletionReactor::quiesce_at(storage.get().cast());
-    }
+    let result = run(reactor);
+    assert!(!reactor.has_active());
     let target = unsafe {
-        // SAFETY: The preceding transition quiesced the reactor at this stable address.
-        CompletionReactor::release_quiesced_at(storage.get().cast())
+        // SAFETY: All operations retired and no native work was submitted by the host actor.
+        CompletionReactor::release_at(storage.get().cast())
     };
     assert!(matches!(target, super::ReactorTarget::ControlDevice(_)));
+    result
+}
+
+/// # Errors
+/// Propagates failure to reserve the ordinary operation or either terminal admission.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "the event sequence must show cancellation before the cleanup permit and then an independent close permit"
+)]
+#[expect(
+    unsafe_code,
+    reason = "one FILE_OBJECT supplies a stable handle identity across the suspended request, cleanup and close"
+)]
+fn cleanup_cancels_observation_before_terminal_barriers_release() -> Result<(), DriverError> {
+    let mut raw_file = wdk_sys::FILE_OBJECT::default();
+    let file_object = unsafe {
+        // SAFETY: This stack fixture outlives the actor and all handle admissions.
+        KernelFileObject::from_raw(core::ptr::from_mut(&mut raw_file))
+    }
+    .ok_or(DriverError::InvalidParameter)?;
+    with_actor(|reactor| {
+        let (events, observed) = mpsc::channel();
+        let install = |class, lane, barrier| {
+            let operation = ObservingOperation::boxed(&events, barrier)?;
+            let index = reactor.reserve_active_slot(class)?;
+            reactor.install_admitted_at(
+                index,
+                AdmittedOperation::new(operation, OperationAdmission::Handle { file_object, lane }),
+            );
+            Ok::<_, DriverError>(())
+        };
+        install(
+            ExecutionClass::Ordinary,
+            HandleOperationLane::Ordinary,
+            None,
+        )?;
+        assert!(reactor.drive_ready_operations());
+        assert!(!reactor.drive_ready_operations());
+        assert_eq!(observed.try_recv(), Ok(Observed::Admitted));
+        install(
+            ExecutionClass::Finalization,
+            HandleOperationLane::Cleanup,
+            Some(super::CLEANUP_HANDLE_BARRIER),
+        )?;
+        assert!(reactor.drive_ready_operations());
+        assert_eq!(observed.try_recv(), Ok(Observed::Cancelled));
+        assert_eq!(observed.try_recv(), Ok(Observed::Admitted));
+        assert_eq!(
+            observed.try_recv(),
+            Ok(Observed::Released(super::CLEANUP_HANDLE_BARRIER))
+        );
+        assert!(!reactor.has_active());
+        install(
+            ExecutionClass::Finalization,
+            HandleOperationLane::PostCleanup(super::PostCleanupRequest::Close),
+            Some(super::CLOSE_HANDLE_BARRIER),
+        )?;
+        assert!(reactor.drive_ready_operations());
+        assert_eq!(observed.try_recv(), Ok(Observed::Admitted));
+        assert_eq!(
+            observed.try_recv(),
+            Ok(Observed::Released(super::CLOSE_HANDLE_BARRIER))
+        );
+        assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Empty));
+        Ok(())
+    })
+}
+
+/// # Errors
+/// Propagates allocation and slot reservation failures before publishing cancellation.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "the actor must consume a pre-admission cancel exactly once and deliver no normal admission event"
+)]
+fn active_cancel_is_consumed_by_one_exact_slot() -> Result<(), DriverError> {
+    with_actor(|reactor| {
+        let (events, observed) = mpsc::channel();
+        let (peer_events, peer_observed) = mpsc::channel();
+        let peer = ObservingOperation::boxed(&peer_events, None)?;
+        let operation = ObservingOperation::boxed(&events, None)?;
+        let peer_index = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
+        let index = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
+        reactor
+            .cancel_ready
+            .store(slot_bit(index), Ordering::Release);
+        reactor.install_admitted_at(
+            peer_index,
+            AdmittedOperation::new(peer, OperationAdmission::Device),
+        );
+        reactor.install_admitted_at(
+            index,
+            AdmittedOperation::new(operation, OperationAdmission::Device),
+        );
+        assert_eq!(reactor.cancel_ready.load(Ordering::Acquire), 0);
+        assert!(reactor.drive_ready_operations());
+        assert_eq!(observed.try_recv(), Ok(Observed::Cancelled));
+        assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(peer_observed.try_recv(), Ok(Observed::Admitted));
+        assert_eq!(peer_observed.try_recv(), Err(mpsc::TryRecvError::Empty));
+        reactor.request_active_cancel(peer_index);
+        assert!(reactor.drive_ready_operations());
+        assert_eq!(peer_observed.try_recv(), Ok(Observed::Cancelled));
+        Ok(())
+    })
+}
+
+/// # Errors
+/// Returns preparation failures before the terminal write completion can be delivered.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "the operation must see uncertain progress before regaining the failed write buffer"
+)]
+fn failed_write_reports_progress_before_returning_the_buffer() -> Result<(), DriverError> {
+    with_actor(|reactor| {
+        let (events, observed) = mpsc::channel();
+        let operation = ObservingOperation::boxed(&events, None)?;
+        let index = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
+        let failure = StorageFailureClass::DurabilityUnknown { completed: 128 };
+        let request = ext4_core::StorageRequest::Write {
+            target: ext4_core::StorageTarget::Filesystem,
+            offset: ext4_core::ByteOffset::new(512),
+            buffer: alloc::vec![0x35; 512],
+        };
+        reactor.resume_storage_failure(
+            index,
+            operation,
+            request,
+            ext4_core::Error::DeviceIo,
+            failure,
+        );
+        assert_eq!(observed.try_recv(), Ok(Observed::Failure(failure)));
+        assert!(reactor.drive_ready_operations());
+        assert_eq!(observed.try_recv(), Ok(Observed::ReturnedWrite));
+        assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Empty));
+        Ok(())
+    })
 }
 
 #[test]

@@ -703,7 +703,6 @@ impl<O> PreparedStorageCommand<O> {
     }
 
     /// Borrows the suspended scheduler payload without exposing command representation.
-    #[cfg(not(test))]
     pub(crate) const fn suspended(&self) -> &O {
         self.command.suspended()
     }
@@ -941,7 +940,6 @@ impl<O> PreparedStorageCommand<O> {
 
 impl<O> StorageCommand<O> {
     /// Borrows the suspended operation carried through every lower phase and retry.
-    #[cfg(not(test))]
     pub(crate) const fn suspended(&self) -> &O {
         match self {
             Self::Read { suspended, .. }

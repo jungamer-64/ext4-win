@@ -2,10 +2,8 @@
 
 mod cancellation;
 mod lifecycle;
-#[cfg(not(test))]
 mod lower_io;
 mod media_verification;
-#[cfg(not(test))]
 mod passive_work;
 mod pending_irps;
 #[cfg(test)]
@@ -16,10 +14,11 @@ mod timers;
 use cancellation::publish_active_cancel;
 #[cfg(not(test))]
 use lifecycle::ExpandedReactorStack;
+use lower_io::EffectCancellation;
+#[cfg(not(test))]
+use lower_io::PublishedReactorLower;
 #[cfg(not(test))]
 pub(crate) use lower_io::ScheduledStorageOperation;
-#[cfg(not(test))]
-use lower_io::{EffectCancellation, PublishedReactorLower};
 #[cfg(not(test))]
 pub(super) use media_verification::MediaVerification;
 #[cfg(test)]
@@ -33,7 +32,6 @@ use pending_irps::{insert_tail_list, remove_head_list};
 use pending_irps::{irp_from_list_entry, irp_list_entry};
 use pending_irps::{list_is_empty, release_operation_reservation};
 use timers::ActorTimerState;
-#[cfg(not(test))]
 use timers::TimerDelay;
 use timers::{ActorTimerEnvelope, ActorTimerPurpose, OperationTimerEnvelope};
 
@@ -70,7 +68,6 @@ use super::oplock::{OplockCheck, OplockContinuation};
 use super::oplock::{OplockEnvelope, OplockSubmission, PublishedOplockRequest};
 #[cfg(not(test))]
 use super::passive::PassiveWorkEnvelope;
-#[cfg(not(test))]
 use super::scheduler::{
     Admission as SchedulerAdmission, AdmissionStart, CancelDisposition, HandleId, IntentDisposition,
 };
@@ -83,13 +80,29 @@ use super::{
     ActiveCancelEnvelope, DispatchMajor, KernelIrp, OwnedIrp, PendingIrp, ReceivedIrp,
     lower::CompletionRundown,
 };
+use crate::kernel::storage::{
+    DeviceControlCommand, DeviceControlCompletion, MountedStorageRoute, PreparedStorageCommand,
+    StorageFailureClass, StorageRetryDelay, failed_unsubmitted_request,
+};
 #[cfg(not(test))]
 use crate::kernel::storage::{
-    DeviceControlCommand, DeviceControlCompletion, PreparedStorageCommand, RetryingStorageCommand,
-    StorageCommand, StorageCommandStep, StorageRetryDecision, StorageRetryDelay,
-    StorageRetryPolicy, VerifyingStorageCommand, failed_unsubmitted_request,
+    RetryingStorageCommand, StorageCommand, StorageCommandStep, StorageRetryDecision,
+    StorageRetryPolicy, VerifyingStorageCommand,
 };
-use crate::kernel::storage::{MountedStorageRoute, StorageFailureClass};
+
+/// Fails the host scenario at the first event or kernel handoff it cannot service.
+/// # Panics
+/// A host run cannot complete outstanding native requests or manufacture their callbacks.
+#[cfg(test)]
+#[track_caller]
+#[expect(
+    clippy::panic,
+    clippy::disallowed_macros,
+    reason = "abort only the host test with the attempted actor handoff before any native object would escape"
+)]
+fn unexpected_actor_action(action: fmt::Arguments<'_>) -> ! {
+    panic!("{action}")
+}
 
 /// The filesystem close barrier precedes the independent physical ownership-release barrier.
 pub(crate) const MMP_RELEASE_BARRIER: u64 = 4;
@@ -117,7 +130,6 @@ pub(crate) enum OperationAdmission {
 
 impl OperationAdmission {
     /// Converts the WDK boundary identity into the pointer-free scheduler admission.
-    #[cfg(not(test))]
     fn scheduler_admission(self) -> SchedulerAdmission {
         match self {
             Self::Device => SchedulerAdmission::Device,
@@ -640,14 +652,12 @@ impl ReactorState {
 /// WDK-shell payload ownership paired with the pointer-free scheduler slot at the same index.
 enum SlotPayload {
     /// One operation waiting for a complete monotonic observation interval.
-    #[cfg(not(test))]
     Observation(Box<dyn CompletionOperation>),
     /// Scheduler or the sole actor owns no shell payload in this slot.
     Empty,
     /// A captured update with handle ordering but no filesystem activity.
     OrderedMutation(crate::request::dispatch::OrderedMutation),
     /// Operation parked behind a scheduler grant or timer.
-    #[cfg(not(test))]
     Waiting(SuspendedOperation),
     /// Next event, retained unchanged until handle dependencies have cleared.
     Ready {
@@ -684,11 +694,9 @@ enum SlotPayload {
 impl fmt::Debug for SlotPayload {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            #[cfg(not(test))]
             Self::Observation(_) => formatter.write_str("Observation"),
             Self::Empty => formatter.write_str("Empty"),
             Self::OrderedMutation(_) => formatter.write_str("OrderedMutation"),
-            #[cfg(not(test))]
             Self::Waiting(_) => formatter.write_str("Waiting"),
             Self::Ready { .. } => formatter.write_str("Ready"),
             #[cfg(not(test))]
@@ -768,7 +776,6 @@ impl ActorSlots {
     }
 
     /// Relinquishes a parked operation after its dependency resolved.
-    #[cfg(not(test))]
     fn take_waiting(&mut self, identity: SlotId) -> SuspendedOperation {
         let SlotPayload::Waiting(operation) =
             core::mem::replace(&mut self.slot_mut(identity).payload, SlotPayload::Empty)
@@ -779,7 +786,6 @@ impl ActorSlots {
     }
 
     /// Takes a retry carrier only after the exact timer generation returns.
-    #[cfg(not(test))]
     fn take_retry(&mut self, identity: SlotId) -> SlotPayload {
         if !self.scheduler.enter_retry(identity) {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
@@ -1211,7 +1217,6 @@ impl CompletionReactor {
         unsafe_code,
         reason = "the sole actor serializes all finalization reserve transitions"
     )]
-    #[cfg(not(test))]
     fn with_finalization<R>(
         &self,
         transition: impl FnOnce(&mut super::FinalizationPool) -> R,
@@ -1262,7 +1267,6 @@ impl CompletionReactor {
     }
 
     /// Installs an operation after cancellation was bound to its reserved fixed slot.
-    #[cfg(not(test))]
     fn install_admitted_at(&self, index: usize, admitted: AdmittedOperation) {
         let (operation, admission) = admitted.into_parts();
         let cancelled = self.take_cancel_bit(index);
@@ -1294,8 +1298,26 @@ impl CompletionReactor {
         }
     }
 
+    /// The continuation must observe the effect classification before processing its returned buffer.
+    fn resume_storage_failure(
+        &self,
+        index: usize,
+        mut suspended: SuspendedOperation,
+        request: StorageRequest,
+        error: ext4_core::Error,
+        class: StorageFailureClass,
+    ) {
+        self.with_target(|target| suspended.record_storage_failure(class, target));
+        self.set_ready_operation_event(
+            index,
+            suspended,
+            CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(failed_unsubmitted_request(
+                request, error,
+            ))),
+        );
+    }
+
     /// Installs one resumed event, giving an already-published legal cancel precedence.
-    #[cfg(not(test))]
     fn set_ready_operation_event(
         &self,
         index: usize,
@@ -1348,7 +1370,6 @@ impl CompletionReactor {
     }
 
     /// Enters the mounted binding for one non-suspending sole-actor transition.
-    #[cfg(not(test))]
     fn with_mounted_access<R>(
         &self,
         transition: impl FnOnce(&mut MountedVolumeAccess<'_>) -> R,
@@ -1357,7 +1378,6 @@ impl CompletionReactor {
     }
 
     /// Executes one non-suspending transition against device-specific shell authority.
-    #[cfg(not(test))]
     #[expect(
         unsafe_code,
         reason = "device authority lives in an UnsafeCell that only the dedicated reactor thread mutates, so access is asserted rather than locked"
@@ -1491,7 +1511,6 @@ impl CompletionReactor {
     }
 
     /// The snapshot can start between handle installation and ready delivery.
-    #[cfg(not(test))]
     fn snapshot_open(&self) -> bool {
         self.with_mounted_access(|access| {
             access.storage_access().snapshot_phase()
@@ -1500,7 +1519,6 @@ impl CompletionReactor {
     }
 
     /// Advances every slot that already owns one concrete event, never probing waiting slots.
-    #[cfg(not(test))]
     fn drive_ready_operations(&self) -> bool {
         let mut progressed = false;
         loop {
@@ -1546,6 +1564,7 @@ impl CompletionReactor {
                 SlotPayload::Ready { operation, event } => {
                     self.with_target(|target| operation.advance(event, target))
                 }
+                #[cfg(not(test))]
                 SlotPayload::Verification {
                     verification,
                     event,
@@ -1558,7 +1577,6 @@ impl CompletionReactor {
     }
 
     /// Applies one operation transition without executing any unrelated operation.
-    #[cfg(not(test))]
     fn apply_transition(&self, index: usize, mut transition: OperationTransition) {
         loop {
             match transition {
@@ -1715,14 +1733,15 @@ impl CompletionReactor {
                     );
                 }
                 OperationTransition::SubmitPassiveWork { work, suspended } => {
-                    self.submit_passive_work(
-                        index,
-                        work,
-                        PassiveContinuation::Operation(suspended),
-                    );
+                    self.submit_passive_work(index, work, suspended);
                     self.grant_available_intents();
                 }
                 OperationTransition::VerifyMedia { device, suspended } => {
+                    #[cfg(test)]
+                    unexpected_actor_action(format_args!(
+                        "unexpected native media verification {device:?} for {suspended:?}"
+                    ));
+                    #[cfg(not(test))]
                     self.submit_native_verification(
                         index,
                         device,
@@ -1781,6 +1800,7 @@ impl CompletionReactor {
                     });
                     self.grant_available_commit();
                 }
+                #[cfg(not(test))]
                 OperationTransition::DeliverEvent { operation, event } => {
                     let Some(identity) = self.with_scheduler(|scheduler| scheduler.identity(index))
                     else {
@@ -1811,9 +1831,11 @@ impl CompletionReactor {
                             TimerDelay::Retry(StorageRetryDelay::TenMilliseconds),
                         );
                 }
+                #[cfg(not(test))]
                 OperationTransition::ArmRetry { retry } => {
                     self.arm_retry(index, retry);
                 }
+                #[cfg(not(test))]
                 OperationTransition::ResumeVerifiedStorage { prepared } => {
                     self.submit_prepared_storage(index, prepared);
                 }
@@ -1928,12 +1950,12 @@ impl CompletionReactor {
     }
 
     /// Relinquishes the request's actor scheduling authority before invoking upper drivers.
-    #[cfg(not(test))]
     fn retire_operation(&self, index: usize) {
         self.release_intent(index);
         self.abandon_commit(index);
         self.release_handle_lane(index);
         self.retire_cancel_slot(index);
+        #[cfg(not(test))]
         self.release_disk_accounting(index);
         let Some(identity) = self.with_scheduler(|scheduler| scheduler.identity(index)) else {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
@@ -1978,7 +2000,6 @@ impl CompletionReactor {
     }
 
     /// Detaches one top-level FILE_OBJECT lane while a post-publication checkpoint may continue.
-    #[cfg(not(test))]
     fn release_handle_lane(&self, index: usize) {
         let Some(identity) = self.with_scheduler(|scheduler| scheduler.identity(index)) else {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
@@ -2018,7 +2039,6 @@ impl CompletionReactor {
     }
 
     /// Releases any resource set retained by one slot.
-    #[cfg(not(test))]
     fn release_intent(&self, index: usize) {
         let Some(identity) = self.with_scheduler(|scheduler| scheduler.identity(index)) else {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
@@ -2029,7 +2049,6 @@ impl CompletionReactor {
     }
 
     /// Returns a pre-write commit grant to its mounted runtime.
-    #[cfg(not(test))]
     fn abandon_commit(&self, index: usize) {
         let Some(identity) = self.with_scheduler(|scheduler| scheduler.identity(index)) else {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
@@ -2044,7 +2063,6 @@ impl CompletionReactor {
     }
 
     /// Consumes scheduler grants before one allocation-free, revocable publication attempt.
-    #[cfg(not(test))]
     fn consume_publication_authority(&self, index: usize, authority: PublicationAuthority) {
         match authority {
             PublicationAuthority::Mutation { ticket } => {
@@ -2073,25 +2091,21 @@ impl CompletionReactor {
     }
 
     /// Grants newly unblocked resource sets in stable FIFO order.
-    #[cfg(not(test))]
     fn grant_available_intents(&self) {
         self.grant_intents_in_fifo_order();
     }
 
     /// Grants the sole commit slot when checkpoint/journal-space state permits it.
-    #[cfg(not(test))]
     fn grant_available_commit(&self) {
         self.grant_next_commit();
     }
 
     /// Grants an already-satisfied visibility/checkpoint/barrier wait without probing its operation.
-    #[cfg(not(test))]
     fn grant_available_wait(&self, index: usize) {
         self.grant_wait_if_ready(index);
     }
 
     /// Rechecks every concrete gate after commit/checkpoint ownership changes.
-    #[cfg(not(test))]
     fn grant_all_available_waits(&self) {
         for index in 0..MAX_OPERATIONS {
             self.grant_wait_if_ready(index);
@@ -2100,7 +2114,6 @@ impl CompletionReactor {
 
     /// Grants every resource request that is conflict-free without bypassing an earlier
     /// conflicting FIFO ticket.
-    #[cfg(not(test))]
     fn grant_intents_in_fifo_order(&self) {
         loop {
             let Some((identity, ticket, operation)) = self.with_slots(|slots| {
@@ -2120,7 +2133,6 @@ impl CompletionReactor {
     }
 
     /// Attempts every queued per-volume commit in FIFO order without blocking other volumes.
-    #[cfg(not(test))]
     fn grant_next_commit(&self) {
         let mut attempted = [false; MAX_OPERATIONS];
         loop {
@@ -2161,7 +2173,6 @@ impl CompletionReactor {
     }
 
     /// Grants one already-satisfied non-I/O gate without probing its operation.
-    #[cfg(not(test))]
     fn grant_wait_if_ready(&self, index: usize) {
         let Some(condition) = self.with_scheduler(|scheduler| scheduler.wait_condition(index))
         else {

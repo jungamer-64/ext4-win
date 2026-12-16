@@ -194,11 +194,11 @@ fn context_free_close_completes_and_cleanup_returns_the_irp_to_its_caller()
                 crate::kernel::operational_trace::OperationalTrace::host_test(),
                 &mut finalization,
             );
-            assert_eq!(irp_status(&irp), wdk_sys::STATUS_PENDING);
             let (completion, expected) = if major == super::DispatchMajor::Cleanup {
                 let failure = admitted.expect_err("cleanup requires a handle context");
                 let (error, owned) = failure.into_parts();
                 assert_eq!(error, DriverError::InvalidParameter);
+                assert_eq!(irp_status(&irp), wdk_sys::STATUS_PENDING);
                 (owned.prepare_result(Err(error)), STATUS_INVALID_PARAMETER)
             } else {
                 let Ok(AdmittedRequest::Complete(completion)) = admitted else {
@@ -206,6 +206,7 @@ fn context_free_close_completes_and_cleanup_returns_the_irp_to_its_caller()
                 };
                 (completion, wdk_sys::STATUS_SUCCESS)
             };
+            assert_eq!(irp_status(&irp), expected);
             assert_eq!(completion.notify(), expected);
             assert_eq!(irp_status(&irp), expected);
             assert!(file.FsContext.is_null() && file.FsContext2.is_null());

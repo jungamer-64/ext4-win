@@ -23,7 +23,6 @@ pub(super) unsafe fn publish_active_cancel(context: NonNull<c_void>, index: usiz
 
 impl CompletionReactor {
     /// Publishes cancellation to every active ordinary operation preceding one CLEANUP barrier.
-    #[cfg(not(test))]
     pub(super) fn cancel_active_ordinary_for_cleanup(
         &self,
         cleanup_index: usize,
@@ -78,7 +77,6 @@ impl CompletionReactor {
     ///
     /// A callback publication observed by the atomic exchange wins the boundary. A publication
     /// after that exchange is ordered after effect authority was consumed and is retired later.
-    #[cfg(not(test))]
     pub(super) fn consume_cancellation_before_effect(&self, index: usize) -> bool {
         let published = self.take_cancel_bit(index);
         self.with_scheduler(|scheduler| scheduler.consume_cancel_before_effect(index, published))
@@ -134,10 +132,12 @@ impl CompletionReactor {
     }
 
     /// Publishes cancellation into one active slot or its exact published lower request.
-    #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "active cancellation calls IoCancelIrp or FsRtl oplock cancellation on raw identities that the active phase retains"
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "active cancellation calls IoCancelIrp or FsRtl oplock cancellation on raw identities that the active phase retains"
+        )
     )]
     pub(super) fn request_active_cancel(&self, index: usize) {
         let disposition = self.with_slots(|slots| {
@@ -147,12 +147,17 @@ impl CompletionReactor {
                     KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
                 });
                 let slot = slots.slot_mut(identity);
-                let cancelled = CompletionEvent::Dispatch(DispatchEvent::CancelRequested);
+                let replace = |event: &mut CompletionEvent| {
+                    let previous = core::mem::replace(
+                        event,
+                        CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
+                    );
+                    *event = previous.prefer_cancellation(true);
+                };
                 match &mut slot.payload {
-                    SlotPayload::Ready { event, .. } | SlotPayload::Verification { event, .. } => {
-                        let previous = core::mem::replace(event, cancelled);
-                        *event = previous.prefer_cancellation(true);
-                    }
+                    SlotPayload::Ready { event, .. } => replace(event),
+                    #[cfg(not(test))]
+                    SlotPayload::Verification { event, .. } => replace(event),
                     // The first turn reads the scheduler's sticky cancellation before admission.
                     SlotPayload::OrderedMutation(_) => {}
                     SlotPayload::Waiting(_) => {
@@ -164,7 +169,7 @@ impl CompletionReactor {
                         };
                         slot.payload = SlotPayload::Ready {
                             operation,
-                            event: cancelled,
+                            event: CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
                         };
                     }
                     _ => KernelWideInconsistency::completion_reactor_state_corruption().bugcheck(),
@@ -206,6 +211,13 @@ impl CompletionReactor {
                 }
             }
             CancelDisposition::ResumeOperation => {}
+            #[cfg(test)]
+            CancelDisposition::CancelLower | CancelDisposition::CancelOplock => {
+                unexpected_actor_action(format_args!(
+                    "a host slot cannot own a pending native IRP"
+                ));
+            }
+            #[cfg(not(test))]
             CancelDisposition::CancelLower => {
                 self.with_slots(|slots| {
                     let payloads = &mut slots.payloads;
@@ -221,6 +233,7 @@ impl CompletionReactor {
                     }
                 });
             }
+            #[cfg(not(test))]
             CancelDisposition::CancelOplock => {
                 self.with_slots(|slots| {
                     let payloads = &mut slots.payloads;

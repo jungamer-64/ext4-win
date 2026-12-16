@@ -6,7 +6,6 @@ use super::*;
 use super::pending_irps::{insert_tail_list, remove_head_list};
 
 /// Scheduler metadata retained with an operation through lower phases and retries.
-#[cfg(not(test))]
 #[derive(Debug)]
 pub(crate) struct ScheduledStorageOperation {
     /// Suspended filesystem operation that consumes the lower completion.
@@ -15,7 +14,6 @@ pub(crate) struct ScheduledStorageOperation {
     pub(super) cancellation: EffectCancellation,
 }
 
-#[cfg(not(test))]
 impl ScheduledStorageOperation {
     /// Recovers the suspended filesystem operation after lower-command ownership ends.
     pub(super) fn into_operation(self) -> SuspendedOperation {
@@ -140,7 +138,6 @@ pub(super) enum PublishedReactorLower {
 }
 
 /// Cancellation semantics at an effect-bearing lower-storage boundary.
-#[cfg(not(test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum EffectCancellation {
     /// Ownership operations retain cancellation and reconcile failed effects without blind retries.
@@ -238,7 +235,6 @@ impl CompletionReactor {
     }
 
     /// Builds, registers, and submits one lower storage command with ownership-preserving errors.
-    #[cfg(not(test))]
     pub(super) fn submit_storage(
         &self,
         index: usize,
@@ -263,7 +259,6 @@ impl CompletionReactor {
     }
 
     /// Submits only the fresh mount's core-authorized recognition or recovery effect.
-    #[cfg(not(test))]
     pub(super) fn submit_mount_storage(
         &self,
         index: usize,
@@ -288,7 +283,6 @@ impl CompletionReactor {
 
     /// Submits a physical verification read through the normal retained completion owner.
     /// It holds no actor borrow or native resource while the lower driver owns the request.
-    #[cfg(not(test))]
     pub(super) fn submit_verification_read(
         &self,
         index: usize,
@@ -312,7 +306,6 @@ impl CompletionReactor {
     }
 
     /// Submits a length probe, write-protection probe or snapshot hold; trim uses its own path.
-    #[cfg(not(test))]
     pub(super) fn submit_device_control(
         &self,
         index: usize,
@@ -360,40 +353,47 @@ impl CompletionReactor {
                 return;
             }
         };
-        let destination = DeviceControlCompletionRoute {
-            reactor: NonNull::from(self),
-        };
-        let lower = match DeviceControlCommand::prepare(
-            query,
-            completion_owner,
-            target,
-            suspended,
-            destination,
-            rundown,
-        ) {
-            Ok(lower) => lower,
-            Err(error) => {
-                let (error, probe) = error.into_parts();
-                self.set_ready_control_completion(index, probe.unsubmitted(error));
-                return;
-            }
-        };
-        let cancellation = lower.cancellation_identity();
-        self.begin_registering(index);
-        match lower.register_and_submit(
-            |probe| self.acquire_operation_submission(probe.suspended().as_ref()),
-            |transfer| self.record_physical_io(index, transfer),
-        ) {
-            Ok(()) => {
-                self.finish_registering_lower(
-                    index,
-                    PublishedReactorLower::DeviceControl(cancellation),
-                );
-            }
-            Err(error) => {
-                let (error, probe) = error.into_parts();
-                self.recover_registering(index);
-                self.set_ready_control_completion(index, probe.unsubmitted(error));
+        #[cfg(test)]
+        unexpected_actor_action(format_args!(
+            "unexpected device control {query:?} for {completion_owner:?} on {target:?} with {rundown:?}"
+        ));
+        #[cfg(not(test))]
+        {
+            let destination = DeviceControlCompletionRoute {
+                reactor: NonNull::from(self),
+            };
+            let lower = match DeviceControlCommand::prepare(
+                query,
+                completion_owner,
+                target,
+                suspended,
+                destination,
+                rundown,
+            ) {
+                Ok(lower) => lower,
+                Err(error) => {
+                    let (error, probe) = error.into_parts();
+                    self.set_ready_control_completion(index, probe.unsubmitted(error));
+                    return;
+                }
+            };
+            let cancellation = lower.cancellation_identity();
+            self.begin_registering(index);
+            match lower.register_and_submit(
+                |probe| self.acquire_operation_submission(probe.suspended().as_ref()),
+                |transfer| self.record_physical_io(index, transfer),
+            ) {
+                Ok(()) => {
+                    self.finish_registering_lower(
+                        index,
+                        PublishedReactorLower::DeviceControl(cancellation),
+                    );
+                }
+                Err(error) => {
+                    let (error, probe) = error.into_parts();
+                    self.recover_registering(index);
+                    self.set_ready_control_completion(index, probe.unsubmitted(error));
+                }
             }
         }
     }
@@ -421,7 +421,6 @@ impl CompletionReactor {
     }
 
     /// Submits one discard or returns its physical owner with a provably unsubmitted outcome.
-    #[cfg(not(test))]
     pub(super) fn submit_trim(
         &self,
         index: usize,
@@ -451,41 +450,48 @@ impl CompletionReactor {
                 return;
             }
         };
-        let DeviceControlCommand::Trim { request, suspended } = command else {
-            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-        };
-        let destination = DeviceControlCompletionRoute {
-            reactor: NonNull::from(self),
-        };
-        let lower =
-            match DeviceControlCommand::trim(devices, request, suspended, destination, rundown) {
-                Ok(lower) => lower,
+        #[cfg(test)]
+        unexpected_actor_action(format_args!(
+            "unexpected trim for {devices:?} with {rundown:?}"
+        ));
+        #[cfg(not(test))]
+        {
+            let DeviceControlCommand::Trim { request, suspended } = command else {
+                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+            };
+            let destination = DeviceControlCompletionRoute {
+                reactor: NonNull::from(self),
+            };
+            let lower =
+                match DeviceControlCommand::trim(devices, request, suspended, destination, rundown)
+                {
+                    Ok(lower) => lower,
+                    Err(error) => {
+                        let (error, command) = error.into_parts();
+                        self.set_ready_control_completion(index, command.unsubmitted(error));
+                        return;
+                    }
+                };
+            let cancellation = lower.cancellation_identity();
+            self.begin_registering(index);
+            match lower.register_and_submit(
+                |command| self.acquire_operation_submission(command.suspended().as_ref()),
+                |transfer| self.record_physical_io(index, transfer),
+            ) {
+                Ok(()) => self.finish_registering_lower(
+                    index,
+                    PublishedReactorLower::DeviceControl(cancellation),
+                ),
                 Err(error) => {
                     let (error, command) = error.into_parts();
+                    self.recover_registering(index);
                     self.set_ready_control_completion(index, command.unsubmitted(error));
-                    return;
                 }
-            };
-        let cancellation = lower.cancellation_identity();
-        self.begin_registering(index);
-        match lower.register_and_submit(
-            |command| self.acquire_operation_submission(command.suspended().as_ref()),
-            |transfer| self.record_physical_io(index, transfer),
-        ) {
-            Ok(()) => self.finish_registering_lower(
-                index,
-                PublishedReactorLower::DeviceControl(cancellation),
-            ),
-            Err(error) => {
-                let (error, command) = error.into_parts();
-                self.recover_registering(index);
-                self.set_ready_control_completion(index, command.unsubmitted(error));
             }
         }
     }
 
     /// Sends one completely prepared command through a fresh private IRP.
-    #[cfg(not(test))]
     pub(super) fn submit_prepared_storage(
         &self,
         index: usize,
@@ -524,44 +530,60 @@ impl CompletionReactor {
                 return;
             }
         };
-        let destination = StorageCompletionRoute {
-            reactor: NonNull::from(self),
-        };
-        let lower = match prepared.build_lower(destination, rundown) {
-            Ok(lower) => lower,
-            Err(error) => {
-                let (error, command) = error.into_parts();
-                let (scheduled, request) = command.into_parts();
-                self.set_ready_storage_failure(index, scheduled.into_operation(), request, error);
-                return;
-            }
-        };
-        let cancellation_identity = lower.cancellation_identity();
-        self.begin_registering(index);
-        match lower.register_and_submit(
-            |command| self.acquire_operation_submission(command.suspended().operation.as_ref()),
-            |transfer| self.record_physical_io(index, transfer),
-        ) {
-            Ok(()) => {
-                self.finish_registering_lower(
-                    index,
-                    PublishedReactorLower::Storage {
-                        lower: cancellation_identity,
-                        cancellation,
-                    },
-                );
-            }
-            Err(error) => {
-                let (error, command) = error.into_parts();
-                let (scheduled, request) = command.into_parts();
-                self.recover_registering(index);
-                self.set_ready_storage_failure(index, scheduled.into_operation(), request, error);
+        #[cfg(test)]
+        unexpected_actor_action(format_args!(
+            "unexpected storage I/O {prepared:?} with {rundown:?}"
+        ));
+        #[cfg(not(test))]
+        {
+            let destination = StorageCompletionRoute {
+                reactor: NonNull::from(self),
+            };
+            let lower = match prepared.build_lower(destination, rundown) {
+                Ok(lower) => lower,
+                Err(error) => {
+                    let (error, command) = error.into_parts();
+                    let (scheduled, request) = command.into_parts();
+                    self.set_ready_storage_failure(
+                        index,
+                        scheduled.into_operation(),
+                        request,
+                        error,
+                    );
+                    return;
+                }
+            };
+            let cancellation_identity = lower.cancellation_identity();
+            self.begin_registering(index);
+            match lower.register_and_submit(
+                |command| self.acquire_operation_submission(command.suspended().operation.as_ref()),
+                |transfer| self.record_physical_io(index, transfer),
+            ) {
+                Ok(()) => {
+                    self.finish_registering_lower(
+                        index,
+                        PublishedReactorLower::Storage {
+                            lower: cancellation_identity,
+                            cancellation,
+                        },
+                    );
+                }
+                Err(error) => {
+                    let (error, command) = error.into_parts();
+                    let (scheduled, request) = command.into_parts();
+                    self.recover_registering(index);
+                    self.set_ready_storage_failure(
+                        index,
+                        scheduled.into_operation(),
+                        request,
+                        error,
+                    );
+                }
             }
         }
     }
 
     /// Converts a never-submitted driver error into one concrete core completion event.
-    #[cfg(not(test))]
     pub(super) fn set_ready_storage_failure(
         &self,
         index: usize,
@@ -580,7 +602,6 @@ impl CompletionReactor {
     }
 
     /// Converts an unsubmitted length-query failure into its concrete mount event.
-    #[cfg(not(test))]
     fn set_ready_length_failure(
         &self,
         index: usize,
@@ -597,7 +618,6 @@ impl CompletionReactor {
     }
 
     /// Routes a returned native command without dropping effect-bearing completion ownership.
-    #[cfg(not(test))]
     fn set_ready_control_completion(
         &self,
         index: usize,
@@ -755,16 +775,12 @@ impl CompletionReactor {
                         StorageRetryDecision::Terminal(failed) => {
                             let domain_error = failed.domain_error();
                             let (scheduled, request, class) = failed.into_failure();
-                            let mut suspended = scheduled.into_operation();
-                            self.with_target(|target| {
-                                suspended.record_storage_failure(class, target)
-                            });
-                            self.set_ready_operation_event(
+                            self.resume_storage_failure(
                                 index,
-                                suspended,
-                                CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(
-                                    failed_unsubmitted_request(request, domain_error),
-                                )),
+                                scheduled.into_operation(),
+                                request,
+                                domain_error,
+                                class,
                             );
                         }
                     }

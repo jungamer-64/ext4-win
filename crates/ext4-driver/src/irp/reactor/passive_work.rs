@@ -14,101 +14,122 @@ pub(in crate::irp) enum PassiveContinuation {
 
 impl CompletionReactor {
     /// Allocates and queues one PASSIVE_LEVEL native call outside actor ownership.
-    #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "the sole actor transfers its preallocated finalization worker reserve"
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the sole actor transfers its preallocated finalization worker reserve"
+        )
     )]
     pub(super) fn submit_passive_work(
         &self,
         index: usize,
         work: crate::irp::PassiveWork,
-        suspended: PassiveContinuation,
+        suspended: SuspendedOperation,
     ) {
         if let Err(error) =
             work.authorize_storage(|| self.with_mounted_access(|access| access.authorize_storage()))
         {
-            self.set_ready_continuation(
+            self.set_ready_operation_event(
                 index,
                 suspended,
                 CompletionEvent::PassiveCompleted(work.failed(error)),
             );
             return;
         }
-        let Some(identity) = self.with_scheduler(|scheduler| scheduler.identity(index)) else {
-            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-        };
-        if matches!(work, crate::irp::PassiveWork::CloseExternalJournal(_)) {
-            let prepared = unsafe {
-                // SAFETY: Only the actor's unique terminal close may consume this mount-time reserve.
-                (&mut *self.journal_close_work.get()).take()
+        #[cfg(test)]
+        match work.execute() {
+            crate::irp::PassiveWorkCompletion::Retry(work) => unexpected_actor_action(
+                format_args!("host actor cannot schedule a worker retry for {work:?}"),
+            ),
+            crate::irp::PassiveWorkCompletion::MediaVerificationRequired(work) => {
+                unexpected_actor_action(format_args!(
+                    "host actor cannot verify cached work {work:?}"
+                ))
             }
-            .unwrap_or_else(|| {
-                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-            });
+            completion => self.set_ready_operation_event(
+                index,
+                suspended,
+                CompletionEvent::PassiveCompleted(completion),
+            ),
+        }
+        #[cfg(not(test))]
+        {
+            let suspended = PassiveContinuation::Operation(suspended);
+            let Some(identity) = self.with_scheduler(|scheduler| scheduler.identity(index)) else {
+                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+            };
+            if matches!(work, crate::irp::PassiveWork::CloseExternalJournal(_)) {
+                let prepared = unsafe {
+                    // SAFETY: Only the actor's unique terminal close may consume this mount-time reserve.
+                    (&mut *self.journal_close_work.get()).take()
+                }
+                .unwrap_or_else(|| {
+                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
+                });
+                let prepared = prepared.bind(NonNull::from(self), identity, work, suspended);
+                self.publish_slot(identity, Phase::Passive, SlotPayload::Empty);
+                PassiveWorkEnvelope::queue(prepared);
+                return;
+            }
+            if ExecutionClass::Finalization.slots().contains(&index) {
+                let reserve = unsafe {
+                    // SAFETY: The sole finalization slot and actor own this preallocated worker reserve.
+                    (&mut *self.finalization_work.get()).take()
+                }
+                .unwrap_or_else(|| {
+                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
+                });
+                let prepared = reserve.bind(NonNull::from(self), identity, work, suspended);
+                self.publish_slot(identity, Phase::Passive, SlotPayload::Empty);
+                PassiveWorkEnvelope::queue(prepared);
+                return;
+            }
+            let rundown = match self.completion_rundown.acquire() {
+                Ok(Some(rundown)) => rundown,
+                Ok(None) => {
+                    self.set_ready_continuation(
+                        index,
+                        suspended,
+                        CompletionEvent::PassiveCompleted(
+                            work.failed(DriverError::InvalidDeviceRequest),
+                        ),
+                    );
+                    return;
+                }
+                Err(error) => {
+                    self.set_ready_continuation(
+                        index,
+                        suspended,
+                        CompletionEvent::PassiveCompleted(work.failed(error)),
+                    );
+                    return;
+                }
+            };
+            let prepared = match PassiveWorkEnvelope::prepare_request(self.device, rundown) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.set_ready_continuation(
+                        index,
+                        suspended,
+                        CompletionEvent::PassiveCompleted(work.failed(error)),
+                    );
+                    return;
+                }
+            };
             let prepared = prepared.bind(NonNull::from(self), identity, work, suspended);
+            if self.cancellation_is_pending(index) {
+                let (work, suspended) = PassiveWorkEnvelope::cancel_before_queue(prepared);
+                self.set_ready_continuation(index, suspended, work.cancel_before_execution());
+                return;
+            }
             self.publish_slot(identity, Phase::Passive, SlotPayload::Empty);
             PassiveWorkEnvelope::queue(prepared);
-            return;
         }
-        if ExecutionClass::Finalization.slots().contains(&index) {
-            let reserve = unsafe {
-                // SAFETY: The sole finalization slot and actor own this preallocated worker reserve.
-                (&mut *self.finalization_work.get()).take()
-            }
-            .unwrap_or_else(|| {
-                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-            });
-            let prepared = reserve.bind(NonNull::from(self), identity, work, suspended);
-            self.publish_slot(identity, Phase::Passive, SlotPayload::Empty);
-            PassiveWorkEnvelope::queue(prepared);
-            return;
-        }
-        let rundown = match self.completion_rundown.acquire() {
-            Ok(Some(rundown)) => rundown,
-            Ok(None) => {
-                self.set_ready_continuation(
-                    index,
-                    suspended,
-                    CompletionEvent::PassiveCompleted(
-                        work.failed(DriverError::InvalidDeviceRequest),
-                    ),
-                );
-                return;
-            }
-            Err(error) => {
-                self.set_ready_continuation(
-                    index,
-                    suspended,
-                    CompletionEvent::PassiveCompleted(work.failed(error)),
-                );
-                return;
-            }
-        };
-        let prepared = match PassiveWorkEnvelope::prepare_request(self.device, rundown) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.set_ready_continuation(
-                    index,
-                    suspended,
-                    CompletionEvent::PassiveCompleted(work.failed(error)),
-                );
-                return;
-            }
-        };
-        let prepared = prepared.bind(NonNull::from(self), identity, work, suspended);
-        if self.cancellation_is_pending(index) {
-            let (work, suspended) = PassiveWorkEnvelope::cancel_before_queue(prepared);
-            self.set_ready_continuation(index, suspended, work.cancel_before_execution());
-            return;
-        }
-        self.publish_slot(identity, Phase::Passive, SlotPayload::Empty);
-        PassiveWorkEnvelope::queue(prepared);
     }
 
     /// Allocates one stable continuation and delegates an IRP without retaining driver completion
     /// authority while FsRtl owns an oplock-break wait.
-    #[cfg(not(test))]
     pub(super) fn submit_oplock_check(
         &self,
         index: usize,
@@ -141,39 +162,46 @@ impl CompletionReactor {
                 return;
             }
         };
-        let prepared = match OplockEnvelope::try_new(
-            NonNull::from(self),
-            identity,
-            check,
-            owned,
-            suspended,
-            rundown,
-        ) {
-            Ok(prepared) => prepared,
-            Err(failure) => {
-                let (error, _check, owned, suspended) = failure.into_parts();
-                let operation = suspended.resume_after_oplock(owned, error.ntstatus());
+        #[cfg(test)]
+        unexpected_actor_action(format_args!(
+            "unexpected oplock check {check:?} for {identity:?} with {rundown:?}"
+        ));
+        #[cfg(not(test))]
+        {
+            let prepared = match OplockEnvelope::try_new(
+                NonNull::from(self),
+                identity,
+                check,
+                owned,
+                suspended,
+                rundown,
+            ) {
+                Ok(prepared) => prepared,
+                Err(failure) => {
+                    let (error, _check, owned, suspended) = failure.into_parts();
+                    let operation = suspended.resume_after_oplock(owned, error.ntstatus());
+                    self.set_ready_operation_event(
+                        index,
+                        operation,
+                        CompletionEvent::Dispatch(DispatchEvent::Admitted),
+                    );
+                    return;
+                }
+            };
+            // FsRtl delegation starts a cancellable wait, not an effect-bearing write. Observing no
+            // cancellation now must leave later cancellation enabled until the IRP is returned.
+            if self.cancellation_is_pending(index) {
+                let (_check, owned, suspended) = OplockEnvelope::cancel_before_submit(prepared);
+                let operation = suspended.resume_after_oplock(owned, STATUS_SUCCESS);
                 self.set_ready_operation_event(
                     index,
                     operation,
-                    CompletionEvent::Dispatch(DispatchEvent::Admitted),
+                    CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
                 );
                 return;
             }
-        };
-        // FsRtl delegation starts a cancellable wait, not an effect-bearing write. Observing no
-        // cancellation now must leave later cancellation enabled until the IRP is returned.
-        if self.cancellation_is_pending(index) {
-            let (_check, owned, suspended) = OplockEnvelope::cancel_before_submit(prepared);
-            let operation = suspended.resume_after_oplock(owned, STATUS_SUCCESS);
-            self.set_ready_operation_event(
-                index,
-                operation,
-                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
-            );
-            return;
+            self.submit_prepared_oplock(index, prepared);
         }
-        self.submit_prepared_oplock(index, prepared);
     }
 
     /// Delegates only after restoring exact slot and cancellation ownership.

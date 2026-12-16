@@ -1863,7 +1863,6 @@ impl MountedVolumeAccess<'_> {
     }
 
     /// Returns the generation that advances whenever a releasing handle removes its share claim.
-    #[cfg(not(test))]
     pub(crate) fn handle_release_generation(&self) -> HandleReleaseGeneration {
         self.volume.file_control_blocks.handle_release_generation()
     }
@@ -2153,7 +2152,6 @@ impl MountedVolumeAccess<'_> {
     }
 
     /// Issues the session-bound intent after the reactor scheduler acquired the resource set.
-    #[cfg(not(test))]
     pub(crate) fn grant_intent(&mut self, ticket: u64) -> MutationLease {
         self.runtime.grant_intent(ticket)
     }
@@ -2164,14 +2162,12 @@ impl MountedVolumeAccess<'_> {
     ///
     /// Propagates storage, ownership, mutation and coordinator admission failures. Contention
     /// returns `Ok(None)`, not a terminal error.
-    #[cfg(not(test))]
     pub(crate) fn acquire_commit(&mut self, ticket: u64) -> DriverResult<Option<CommitLease>> {
         self.authorize_storage()?;
         self.runtime.acquire_commit(ticket)
     }
 
     /// Returns an unused pre-write commit grant to the runtime.
-    #[cfg(not(test))]
     pub(crate) fn abandon_commit(&mut self, acquisition: ext4_core::CommitAcquisition) {
         self.runtime.abandon_commit(acquisition);
     }
@@ -2179,7 +2175,6 @@ impl MountedVolumeAccess<'_> {
     /// Grants the short durable-visibility publication lane.
     /// # Errors
     /// Returns removed storage or revoked ownership separately from contention.
-    #[cfg(not(test))]
     pub(crate) fn try_grant_visibility(
         &mut self,
         ticket: u64,
@@ -2191,7 +2186,6 @@ impl MountedVolumeAccess<'_> {
     /// Grants the detached checkpoint lane for one visible epoch.
     /// # Errors
     /// Returns removed storage or revoked ownership separately from checkpoint contention.
-    #[cfg(not(test))]
     pub(crate) fn try_grant_checkpoint(
         &mut self,
         epoch: ext4_core::EpochSequence,
@@ -2253,7 +2247,6 @@ impl MountedVolumeAccess<'_> {
     /// # Errors
     /// Rejects unavailable storage before querying the ownership state. Otherwise returns the
     /// first terminal ownership failure rather than waiting indefinitely.
-    #[cfg(not(test))]
     pub(crate) fn mmp_close_ready(&self) -> DriverResult<bool> {
         self.authorize_storage()?;
         self.runtime.mmp_close_ready()
