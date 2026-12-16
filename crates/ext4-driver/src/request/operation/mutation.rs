@@ -280,7 +280,6 @@ enum TopLevelCompletion {
 /// State retained throughout one durable commit while the top-level IRP remains owned.
 #[derive(Debug)]
 struct CommitContext {
-    /// Unique top-level completion authority.
     owned: OwnedIrp,
     /// Effect and notifications prepared before commit I/O. They are applied only after the
     /// core epoch is visible; stream projection reports its own outcome.
@@ -589,13 +588,9 @@ enum MutationOperationState {
         continuation: CreateAbortContinuation,
     },
     /// Atomic backout completed; the next actor event may restart resolution or honor cancellation.
-    RestartingAfterAbort {
-        /// Original create completion owner.
-        owned: OwnedIrp,
-    },
+    RestartingAfterAbort { owned: OwnedIrp },
     /// A handle mutation is ready to transfer its IRP to the stream oplock package.
     CheckingOplock {
-        /// Unique top-level completion authority before FsRtl delegation.
         owned: OwnedIrp,
         /// Stream lease and normalized check flags.
         check: OplockCheck,
@@ -623,7 +618,6 @@ enum MutationOperationState {
         )
     )]
     OplockReady {
-        /// Unique top-level completion authority returned by FsRtl.
         owned: OwnedIrp,
         /// Exact immediate or callback-published oplock status.
         status: wdk_sys::NTSTATUS,
@@ -637,7 +631,6 @@ enum MutationOperationState {
     },
     /// A journaled write waits for shared-cache flush and purge.
     CachePurging {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
         /// Immutable epoch pinned for the first resolve attempt.
         epoch: EpochLease,
@@ -646,7 +639,6 @@ enum MutationOperationState {
     },
     /// Basic information waits for all previously accepted cached data before assigning metadata.
     MetadataFlushing {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
         /// Epoch pinned before the explicit assignment's resolve attempt.
         epoch: EpochLease,
@@ -655,7 +647,6 @@ enum MutationOperationState {
     },
     /// A resolved size mutation establishes its native cache/section gate outside the actor.
     PreparingSizeChange {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
         /// Preallocated gates derived under an intent that has already been released.
         plan: crate::state::StreamSizeChangePlan,
@@ -664,16 +655,12 @@ enum MutationOperationState {
     },
     /// A disposition or cleanup deletion flushes image/data sections outside the actor.
     PreparingDeletion {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
         /// Size gates already retained for other streams.
         size_changes: Option<crate::state::PreparedStreamSizeChanges>,
     },
     /// An existing regular-file create flushes its executable image outside the actor.
-    PreparingWriteOpen {
-        /// Unique top-level create completion authority.
-        owned: OwnedIrp,
-    },
+    PreparingWriteOpen { owned: OwnedIrp },
     /// Dirty pages and mappings drain before resolution may access the file.
     FreezingStream {
         /// Completion authority retained while the passive worker owns the stream preparation.
@@ -686,13 +673,9 @@ enum MutationOperationState {
     },
     /// A namespace change waits for a releasing handle to remove its share claim, retaining
     /// every oplock exclusion it established, and then resolves against a fresh epoch.
-    AwaitingHandleRelease {
-        /// Unique top-level completion authority.
-        owned: OwnedIrp,
-    },
+    AwaitingHandleRelease { owned: OwnedIrp },
     /// Read-only resolution against one immutable epoch.
     Resolving {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
         /// Immutable epoch pinned for this resolve attempt.
         epoch: EpochLease,
@@ -705,7 +688,6 @@ enum MutationOperationState {
     },
     /// Resolved resources await atomic intent acquisition.
     AwaitingIntent {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
         /// Resource-version-bearing resolved mutation.
         resolved: ResolvedMutation,
@@ -718,7 +700,6 @@ enum MutationOperationState {
     },
     /// Revalidated reservation and all publication allocations await commit serialization.
     AwaitingCommit {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
         /// Intent-protected core mutation.
         reserved: ReservedMutation,
@@ -842,7 +823,6 @@ pub(super) struct MutationRequestOperation {
 enum CheckpointAcknowledgment {
     /// Upper completion requires physical home writes after its semantic publication.
     Terminal {
-        /// Sole terminal authority.
         owned: OwnedIrp,
         /// Already published result.
         completion: TopLevelCompletion,
@@ -886,7 +866,6 @@ enum MutationStep {
     Resolve {
         /// Admitted operation retaining request and publication ownership.
         operation: Box<MutationRequestOperation>,
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
         /// Epoch and native coherency gates for this attempt.
         attempt: ResolutionAttempt,

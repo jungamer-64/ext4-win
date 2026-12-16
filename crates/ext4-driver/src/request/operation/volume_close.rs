@@ -68,13 +68,6 @@ impl CloseRequester {
 
 /// Preparation can release exclusion; sealing transfers completion to the terminal protocol.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::missing_docs_in_private_items,
-        reason = "owned and close keep their roles across variants; the state docs mark the handoff from reversible preparation to a sealed close"
-    )
-)]
 enum CloseState {
     /// All core continuation storage exists before ordinary admission is revoked.
     Ready {

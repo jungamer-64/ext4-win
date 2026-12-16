@@ -25,7 +25,6 @@ impl KeyRequest {
 /// Owned top-level request and acknowledgment retained until its key snapshot is published.
 #[derive(Debug)]
 struct KeyContext {
-    /// Unique upper completion authority.
     owned: OwnedIrp,
     /// Native resources that cannot retire before publication or cancellation.
     request: KeyRequest,
@@ -35,13 +34,6 @@ struct KeyContext {
 
 /// Explicit key publication protocol; no state carries a storage-transfer capability.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::missing_docs_in_private_items,
-        reason = "KeyContext carries the same IRP and request through each grant; the variant docs identify the next key publication step"
-    )
-)]
 enum KeyState {
     /// Captured request awaiting its first scheduler turn.
     Ready {

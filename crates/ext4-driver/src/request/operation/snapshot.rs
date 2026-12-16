@@ -119,7 +119,6 @@ enum SnapshotState {
     Ready(OwnedIrp),
     /// Original request, unique freeze authority and the current native/lower phase.
     Active {
-        /// Sole upper completion owner.
         owned: OwnedIrp,
         /// Reversible exclusion retained until every admitted native/lower access ends.
         lease: SnapshotLease,

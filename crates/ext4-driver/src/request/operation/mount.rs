@@ -8,9 +8,7 @@ use super::*;
 enum MountRequestState {
     /// Independent physical write observation after primary geometry, before UUID policy selection.
     QueryPrimaryWriteAccess {
-        /// Top-level completion authority.
         owned: OwnedIrp,
-        /// Stable native identities.
         admission: MountAdmission,
         /// Primary storage retained through the query.
         devices: MountedStorage,
@@ -19,25 +17,20 @@ enum MountRequestState {
     QueryExternalWriteAccess {
         /// Geometry already observed from this exclusively opened device.
         length: ext4_core::DeviceLength,
-        /// Unique mount/discovery ownership.
         context: ExclusiveExternalProbeContext,
         /// Exact journal identity being revalidated.
         requirement: ExternalJournalRequirement,
     },
     /// The mount IRP retains its VPB while a private length query is constructed.
     QueryLength {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
-        /// Stable kernel identities captured from the mount stack.
         admission: MountAdmission,
     },
     /// Primary reads precede UUID-scoped policy selection and any recovery effect.
     Probing {
         /// Physical primary availability, independent of the selected mount policy.
         device_access: ext4_core::DeviceWriteAccess,
-        /// Unique mount completion owner.
         owned: OwnedIrp,
-        /// Stable kernel identities.
         admission: MountAdmission,
         /// Lower primary geometry.
         devices: MountedStorage,
@@ -46,9 +39,7 @@ enum MountRequestState {
     },
     /// Core mount resolution or recovery I/O owns the next concrete event.
     Mounting {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
-        /// Stable kernel identities captured from the mount stack.
         admission: MountAdmission,
         /// Concrete lower storage geometry used by core requests.
         devices: MountedStorage,
@@ -71,9 +62,7 @@ enum MountRequestState {
     },
     /// Mount authority retained while a native worker opens the unique journal.
     OpeningExternalJournal {
-        /// Unique mount completion owner.
         owned: OwnedIrp,
-        /// Stable mount admission identities.
         admission: MountAdmission,
         /// Primary storage owner.
         devices: MountedStorage,
@@ -84,9 +73,7 @@ enum MountRequestState {
     },
     /// The unique matching interface has been reopened exclusively and awaits its length.
     QueryExclusiveJournalLength {
-        /// Top-level mount IRP.
         owned: OwnedIrp,
-        /// Stable mount admission identities.
         admission: MountAdmission,
         /// Primary storage owner, not yet carrying the external lease.
         devices: MountedStorage,
@@ -111,9 +98,7 @@ enum MountRequestState {
 /// Shared ownership carried while all distinct volume candidates are probed.
 #[derive(Debug)]
 struct ExternalMountContext {
-    /// Unique top-level mount completion authority.
     owned: OwnedIrp,
-    /// Stable filesystem device and VPB identities.
     admission: MountAdmission,
     /// Primary storage lifetime owner.
     devices: MountedStorage,
@@ -132,9 +117,7 @@ struct ExternalMountContext {
 struct ExclusiveExternalProbeContext {
     /// Actual write availability of the exclusively opened journal.
     device_access: ext4_core::DeviceWriteAccess,
-    /// Unique top-level mount completion authority.
     owned: OwnedIrp,
-    /// Stable filesystem device and VPB identities.
     admission: MountAdmission,
     /// Primary storage lifetime owner, not yet carrying the external lease.
     devices: MountedStorage,

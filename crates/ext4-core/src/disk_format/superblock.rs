@@ -158,83 +158,55 @@ const SIGNED_DIRECTORY_HASH: u32 = 1;
 /// Unsigned interpretation takes precedence when the selector is present.
 const UNSIGNED_DIRECTORY_HASH: u32 = 2;
 
-/// Builds a typed superblock field offset.
 const fn disk_offset(offset: usize) -> DiskOffset {
     DiskOffset::new(offset)
 }
 
 // Compatible feature bits can usually be ignored for reads, but the write domain
 // requires an explicit supported set because mutation changes their invariants.
-/// Compatible feature bit for a filesystem journal.
 const COMPAT_HAS_JOURNAL: u32 = 0x0004;
-/// Compatible feature bit for extended attributes.
 const COMPAT_EXT_ATTR: u32 = 0x0008;
-/// Compatible feature bit for reserved resize inode support.
 const COMPAT_RESIZE_INODE: u32 = 0x0010;
-/// Compatible feature bit for hashed directory indexes.
 const COMPAT_DIR_INDEX: u32 = 0x0020;
-/// Compatible feature bit for fast commit journal areas.
 const COMPAT_FAST_COMMIT: u32 = 0x0400;
-/// Compatible feature bit for orphan file tracking.
 const COMPAT_ORPHAN_FILE: u32 = 0x1000;
 
 // Incompatible feature bits affect core interpretation and must be accepted or
 // rejected before constructing a mounted volume.
-/// Incompatible feature bit for directory entry file types.
 const INCOMPAT_FILETYPE: u32 = 0x0002;
-/// Incompatible feature bit indicating pending journal recovery.
+/// Set while the journal may contain committed changes absent from home blocks.
 const INCOMPAT_RECOVER: u32 = 0x0004;
-/// Incompatible feature bit for external journal devices.
 const INCOMPAT_JOURNAL_DEV: u32 = 0x0008;
-/// Incompatible feature bit for meta block groups.
 const INCOMPAT_META_BG: u32 = 0x0010;
-/// Incompatible feature bit for extent-based file mapping.
 const INCOMPAT_EXTENTS: u32 = 0x0040;
-/// Incompatible feature bit for 64-bit block group descriptors.
+/// Enables the high block counts and extended group descriptors.
 const INCOMPAT_64BIT: u32 = 0x0080;
-/// Incompatible feature bit for multiple-mount protection.
 const INCOMPAT_MMP: u32 = 0x0100;
-/// Incompatible feature bit for flexible block groups.
 const INCOMPAT_FLEX_BG: u32 = 0x0200;
-/// Incompatible feature bit for extended-attribute inodes.
 const INCOMPAT_EA_INODE: u32 = 0x0400;
-/// Incompatible feature bit for an explicit metadata checksum seed.
 const INCOMPAT_CSUM_SEED: u32 = 0x2000;
-/// Incompatible feature bit for large directory formats.
 const INCOMPAT_LARGEDIR: u32 = 0x4000;
-/// Incompatible feature bit for inline file data.
 const INCOMPAT_INLINE_DATA: u32 = 0x8000;
-/// Incompatible feature bit for encrypted filenames or file data.
 const INCOMPAT_ENCRYPT: u32 = 0x0001_0000;
-/// Incompatible feature bit for casefolded directory lookup.
 const INCOMPAT_CASEFOLD: u32 = 0x0002_0000;
+
 // Read-only compatible feature bits are safe for read traversal but still need
 // write-domain screening before metadata can be changed.
-/// Read-only compatible feature bit for sparse superblock backups.
 const RO_COMPAT_SPARSE_SUPER: u32 = 0x0001;
-/// Read-only compatible feature bit for files larger than 2 GiB.
+// LARGE_FILE permits sizes over 2 GiB. HUGE_FILE changes allocation count encoding.
 const RO_COMPAT_LARGE_FILE: u32 = 0x0002;
-/// Read-only compatible feature bit for huge file block counts.
 const RO_COMPAT_HUGE_FILE: u32 = 0x0008;
-/// Read-only compatible feature bit for legacy GDT checksums.
 const RO_COMPAT_GDT_CSUM: u32 = 0x0010;
-/// Read-only compatible feature bit for directory link counts beyond 65000.
+/// An indexed directory can use one to represent an uncounted link total.
 const RO_COMPAT_DIR_NLINK: u32 = 0x0020;
-/// Read-only compatible feature bit for extended inode extra size.
 const RO_COMPAT_EXTRA_ISIZE: u32 = 0x0040;
-/// Read-only compatible feature bit for quota inodes.
 const RO_COMPAT_QUOTA: u32 = 0x0100;
-/// Read-only compatible feature bit for cluster-based allocation.
 const RO_COMPAT_BIGALLOC: u32 = 0x0200;
-/// Read-only compatible feature bit for metadata CRC32C checksums.
 const RO_COMPAT_METADATA_CSUM: u32 = 0x0400;
-/// Read-only compatible feature bit that forces read-only mounts.
 const RO_COMPAT_READONLY: u32 = 0x1000;
-/// Read-only compatible feature bit for project quotas.
 const RO_COMPAT_PROJECT: u32 = 0x2000;
-/// Read-only compatible feature bit for fs-verity protected files.
 const RO_COMPAT_VERITY: u32 = 0x8000;
-/// Read-only compatible feature bit indicating orphan cleanup is required.
+/// Signals pending cleanup independently of the orphan file feature.
 const RO_COMPAT_ORPHAN_PRESENT: u32 = 0x0001_0000;
 
 /// Total number of inodes recorded by a validated superblock.

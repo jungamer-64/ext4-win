@@ -12,6 +12,9 @@ allow-large-stack-frames-in-tests = false
 allow-unwrap-in-consts = false
 allow-expect-in-consts = false
 
+# Document shared interfaces per item and private state invariants at their owner.
+# Error and panic checks also cover functions confined to one module.
+missing-docs-in-crate-items = true
 check-private-items = true
 
 disallowed-methods = [

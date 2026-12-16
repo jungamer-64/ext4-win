@@ -12,7 +12,6 @@ use crate::state::{DataTransferMode, OpenedRegularFile};
 enum MdlState {
     /// FsRtl must break a handle oplock before pages may be exposed.
     Checking {
-        /// Unique IRP authority before FsRtl delegation.
         owned: OwnedIrp,
         /// Stream retained through the break check.
         check: OplockCheck,
@@ -21,7 +20,6 @@ enum MdlState {
     Delegated,
     /// FsRtl returned sole completion authority and its exact result.
     Returned {
-        /// Unique IRP authority returned by the external completion callback.
         owned: OwnedIrp,
         /// Native break outcome that gates subsequent page acquisition.
         status: wdk_sys::NTSTATUS,

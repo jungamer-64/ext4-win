@@ -100,7 +100,6 @@ impl PreparedReadRequest {
 enum ReadOperationState {
     /// A non-paging data read is ready to transfer its IRP to the stream oplock package.
     CheckingOplock {
-        /// Unique top-level completion authority before FsRtl delegation.
         owned: OwnedIrp,
         /// Operation-owned storage transcript that has not observed an epoch.
         read: EpochReadOperation,
@@ -114,7 +113,6 @@ enum ReadOperationState {
     },
     /// The reactor restored the data-read IRP after FsRtl completion.
     OplockReady {
-        /// Unique top-level completion authority returned by FsRtl.
         owned: OwnedIrp,
         /// Operation-owned storage transcript that has not observed an epoch.
         read: EpochReadOperation,
@@ -123,9 +121,7 @@ enum ReadOperationState {
     },
     /// IRP and transcript are available for one concrete event.
     Running {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
-        /// Operation-owned storage transcript.
         read: EpochReadOperation,
     },
     /// The cached-read worker owns the IRP; the actor retains only its publication range.
@@ -144,7 +140,6 @@ enum ReadOperationState {
     },
     /// Direct read waits for Cache Manager coherency before entering the ext4 read path.
     Purging {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
         /// Immutable read transcript retained without being advanced.
         read: EpochReadOperation,

@@ -25,35 +25,25 @@ enum VolumeControlOperationState {
     Announcing(crate::request::file_system_control::DirectVolumeTarget),
     /// The lock operation retains the remaining leases while a worker drains one stream.
     CacheDraining {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
-        /// Stable direct-volume identities.
         target: crate::request::file_system_control::DirectVolumeTarget,
         /// Reversible lock publication retained through the full durability sequence.
         transition: VolumeLockTransition,
-        /// Concrete lower devices already selected from the mounted runtime.
         devices: MountedStorageRoute,
         /// Remaining preallocated shared-stream cache leases.
         drain: crate::state::PreparedStreamCacheDrain,
     },
     /// A prevalidated state transition waits until checkpointing leaves a clean journal.
     Waiting {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
-        /// Stable direct-volume identities.
         target: crate::request::file_system_control::DirectVolumeTarget,
-        /// State publication prepared before suspension.
         transition: VolumeLockTransition,
-        /// Concrete lower devices already selected from the mounted runtime.
         devices: MountedStorageRoute,
     },
     /// The clean-journal barrier released and one lower device flush is in flight.
     Flushing {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
-        /// Stable direct-volume identities.
         target: crate::request::file_system_control::DirectVolumeTarget,
-        /// State publication prepared before suspension.
         transition: VolumeLockTransition,
         /// Exact lower completion identity.
         expected: StorageRequestIdentity,

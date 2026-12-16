@@ -8,7 +8,6 @@ use super::*;
 enum OplockControlOperationState {
     /// The reactor still owns the initial request or a deferred delegation attempt.
     Ready {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
         /// FCB identity captured from the queued request at operation construction.
         file_control_block: core::ptr::NonNull<crate::state::FileControlBlock>,

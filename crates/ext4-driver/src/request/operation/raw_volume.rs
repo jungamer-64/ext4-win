@@ -13,7 +13,6 @@ enum RawVolumeOperationState {
     Prepared(crate::request::file_info::PreparedRawVolumeTransfer),
     /// One whole-sector read or write is owned by the lower completion envelope.
     Transferring {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
         /// Direct-volume handle whose policy authorized the request.
         target: RawVolumeTarget,
@@ -26,7 +25,6 @@ enum RawVolumeOperationState {
     },
     /// A completed raw write waits for its required lower-device flush.
     Flushing {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
         /// Direct-volume handle whose write retry authority may be consumed.
         target: RawVolumeTarget,

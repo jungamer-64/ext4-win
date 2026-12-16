@@ -45,61 +45,42 @@ pub(crate) mod fast_commit;
 use fast_commit::{DeltaProgram, FrameAuthenticator, ProgramDecoder, ScanStep};
 
 // Common JBD2 block header fields. JBD2 stores its control structures big-endian.
-/// Magic value that prefixes every JBD2 control block.
 const JBD2_MAGIC: u32 = 0xC03B_3998;
-/// JBD2 block type for transaction descriptors.
 const JBD2_DESCRIPTOR_BLOCK: u32 = 1;
-/// JBD2 block type for transaction commits.
 const JBD2_COMMIT_BLOCK: u32 = 2;
-/// JBD2 block type for v1 journal superblocks.
 const JBD2_SUPERBLOCK_V1: u32 = 3;
-/// JBD2 block type for v2 journal superblocks.
 const JBD2_SUPERBLOCK_V2: u32 = 4;
-/// JBD2 block type for revoke records.
 const JBD2_REVOKE_BLOCK: u32 = 5;
-/// Compatible feature bit for the legacy transaction checksum format.
+
+/// Legacy transaction checksums use the compatible feature mask.
 const JBD2_FEATURE_COMPAT_CHECKSUM: u32 = 0x0001;
 
-/// Builds a JBD2 control-structure field offset.
 const fn disk_offset(offset: usize) -> DiskOffset {
     DiskOffset::new(offset)
 }
 
 // Incompatible feature bits are validated before replay because unsupported
 // features can change transaction interpretation.
-/// Incompatible feature bit for revoke records.
 const JBD2_FEATURE_INCOMPAT_REVOKE: u32 = 0x0001;
-/// Incompatible feature bit for 64-bit journal block tags.
 const JBD2_FEATURE_INCOMPAT_64BIT: u32 = 0x0002;
-/// Incompatible feature bit for asynchronous commit checksums.
 const JBD2_FEATURE_INCOMPAT_ASYNC_COMMIT: u32 = 0x0004;
-/// Incompatible feature bit for v2 journal checksums.
 const JBD2_FEATURE_INCOMPAT_CSUM_V2: u32 = 0x0008;
-/// Incompatible feature bit for v3 journal checksums.
 const JBD2_FEATURE_INCOMPAT_CSUM_V3: u32 = 0x0010;
-/// Incompatible feature bit for fast commit areas.
 const JBD2_FEATURE_INCOMPAT_FAST_COMMIT: u32 = 0x0020;
-/// JBD2 incompatible feature mask supported by replay and commit.
 const JBD2_SUPPORTED_INCOMPAT: u32 = JBD2_FEATURE_INCOMPAT_REVOKE
     | JBD2_FEATURE_INCOMPAT_64BIT
     | JBD2_FEATURE_INCOMPAT_CSUM_V2
     | JBD2_FEATURE_INCOMPAT_CSUM_V3
     | JBD2_FEATURE_INCOMPAT_FAST_COMMIT;
 
-// Descriptor tag flags define how following payload blocks are decoded.
-/// Descriptor tag flag for escaped data blocks that begin with the JBD2 magic.
+// Descriptor tags. Escaping protects a payload whose first word matches JBD2_MAGIC.
 const JBD2_TAG_FLAG_ESCAPE: u32 = 0x0001;
-/// Descriptor tag flag omitting the repeated filesystem UUID.
 const JBD2_TAG_FLAG_SAME_UUID: u32 = 0x0002;
-/// Descriptor tag flag marking the following payload block as deleted.
 const JBD2_TAG_FLAG_DELETED: u32 = 0x0004;
-/// Descriptor tag flag marking the final tag in a descriptor block.
 const JBD2_TAG_FLAG_LAST_TAG: u32 = 0x0008;
 
 // JBD2 checksum and layout constants used by both replay and new commits.
-/// JBD2 checksum type value for CRC32C.
 const JBD2_CHECKSUM_CRC32C: u8 = 4;
-/// Bytes occupied by the common JBD2 control block header.
 const JOURNAL_HEADER_BYTES: usize = 12;
 /// Byte offset of the checksum that authenticates a metadata-checksummed commit block.
 const JOURNAL_COMMIT_CHECKSUM_OFFSET: usize = 0x10;
@@ -107,25 +88,20 @@ const JOURNAL_COMMIT_CHECKSUM_OFFSET: usize = 0x10;
 const JOURNAL_COMMIT_SECONDS_OFFSET: usize = 0x30;
 /// Full commit-header storage, including the trailing alignment bytes before block padding.
 const JOURNAL_COMMIT_HEADER_BYTES: usize = 0x40;
-/// Bytes occupied by the JBD2 superblock payload.
 const JOURNAL_SUPERBLOCK_BYTES: usize = 1024;
 /// One descriptor block and one commit block are the minimum transaction overhead.
 const JOURNAL_MIN_TRANSACTION_BLOCKS: u32 = 2;
-/// Byte offset of the ext-family superblock on an external journal device.
+
+// An external journal device carries an ext superblock in addition to its JBD2 superblock.
 const EXTERNAL_EXT_SUPERBLOCK_OFFSET: u64 = 1024;
-/// ext-family superblock byte length.
 const EXTERNAL_EXT_SUPERBLOCK_BYTES: usize = 1024;
-/// ext-family superblock magic.
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
-/// ext-family incompatible feature selecting a dedicated journal device.
 const EXT4_FEATURE_INCOMPAT_JOURNAL_DEV: u32 = 0x0008;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Complete filesystem block participating in a journal transaction.
 pub(crate) struct JournalBlock {
-    /// Filesystem block address.
     block: BlockAddress,
-    /// Complete block bytes.
     bytes: Vec<u8>,
 }
 

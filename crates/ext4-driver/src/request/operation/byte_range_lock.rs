@@ -8,7 +8,6 @@ use super::*;
 enum ByteRangeLockOperationState {
     /// The driver owns the IRP and its prevalidated stream oplock check.
     CheckingOplock {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
         /// Stream lifetime and normalized FsRtl check flags.
         check: OplockCheck,

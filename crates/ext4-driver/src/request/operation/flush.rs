@@ -15,7 +15,6 @@ enum FlushOperationState {
     },
     /// The reactor restored the file-specific flush IRP after FsRtl completion.
     OplockReady {
-        /// Unique top-level completion authority returned by FsRtl.
         owned: OwnedIrp,
         /// Exact immediate or callback-published oplock status.
         status: wdk_sys::NTSTATUS,
@@ -24,19 +23,14 @@ enum FlushOperationState {
     },
     /// One file stream is flushing dirty Cache Manager pages outside the actor.
     CacheFlushing {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
         /// Validated durability scope resumed after successful cache writeback.
         scope: crate::state::VolumeFlushScope,
     },
     /// Filesystem scope waits for volume durability. Raw-device flushes bypass this wait.
-    Waiting {
-        /// Unique top-level completion authority.
-        owned: OwnedIrp,
-    },
+    Waiting { owned: OwnedIrp },
     /// A lower flush is outstanding; the operation retains the original upper IRP.
     InFlight {
-        /// Unique top-level completion authority.
         owned: OwnedIrp,
         /// Identity of the exact lower flush.
         expected: StorageRequestIdentity,
