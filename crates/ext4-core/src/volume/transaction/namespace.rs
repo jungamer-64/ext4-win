@@ -1532,16 +1532,17 @@ impl MetadataMutation<'_, '_> {
         let new_physical = self.allocate_extent_block(&tree, logical_block)?;
         tree.insert_or_extend_initialized(logical_block, new_physical)?;
 
-        let mut block = DirectoryBlock::empty(
+        // This fresh leaf has no predecessor records to search or authenticate.
+        let block = DirectoryBlock::from_entries(
             usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
             self.volume.directory_checksum(&parent_inode),
+            core::slice::from_ref(&entry),
             DirectoryEntryEncoding::for_inode(&parent_inode),
-        )?;
-        block.initialize_free_space()?;
-        let inserted = block.insert(&entry)?;
-        if !inserted {
-            return Err(Error::InvalidDirectoryEntry);
-        }
+        )
+        .map_err(|error| match error {
+            Error::NoSpace => Error::InvalidDirectoryEntry,
+            error => error,
+        })?;
         self.stage_directory_block(new_physical, block.into_bytes())?;
         let new_parent_size = FileSize::from_bytes(
             parent_inode

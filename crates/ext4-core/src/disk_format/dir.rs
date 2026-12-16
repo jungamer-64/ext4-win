@@ -2225,6 +2225,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fresh_single_entry_leaves_match_inserting_into_an_empty_block() -> Result<()> {
+        let entries = [
+            (
+                DirectoryEntryEncoding::Standard,
+                DirectoryEntry::new(
+                    inode(12)?,
+                    &Ext4Name::new(&[b'n'; 255])?,
+                    DirectoryEntryKind::File,
+                )?,
+            ),
+            (
+                DirectoryEntryEncoding::EncryptedCasefold,
+                DirectoryEntry::encrypted_casefold(
+                    inode(12)?,
+                    &Ext4Name::from_disk(&[0xad; 17])?,
+                    DirectoryEntryKind::File,
+                    DirectoryHash {
+                        major: 0x4000_0000,
+                        minor: 0x1234_5678,
+                    },
+                )?,
+            ),
+        ];
+        for block_size in [1024_usize, 4096, 65_536] {
+            for checksum in [
+                DirectoryChecksum::None,
+                DirectoryChecksum::Crc32c {
+                    inode_seed: 0x1234_5678,
+                },
+            ] {
+                let live_limit = checksum.dirent_live_limit(block_size)?;
+                let encoded_length = if live_limit == 65_536 {
+                    u16::MAX
+                } else {
+                    u16::try_from(live_limit).map_err(|_| Error::InvalidDirectoryEntry)?
+                };
+                for (encoding, entry) in &entries {
+                    let mut prior = DirectoryBlock::empty(block_size, checksum, *encoding)?;
+                    prior.initialize_free_space()?;
+                    assert!(prior.insert(entry)?);
+                    let packed = DirectoryBlock::from_entries(
+                        block_size,
+                        checksum,
+                        core::slice::from_ref(entry),
+                        *encoding,
+                    )?;
+                    assert_eq!(packed.bytes(), prior.bytes());
+                    assert_eq!(le_u16(packed.bytes(), disk_offset(4))?, encoded_length);
+                    assert_eq!(packed.entries()?.as_slice(), core::slice::from_ref(entry));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn taking_an_unhashed_name_reuses_its_allocation() -> Result<()> {
         let name = Ext4Name::new(b"ordinary-name")?;
         let entry = DirectoryEntry::new(inode(12)?, &name, DirectoryEntryKind::File)?;
