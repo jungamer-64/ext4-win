@@ -35,7 +35,6 @@ mod orphan;
 mod quota;
 mod read;
 mod recovery;
-mod scope;
 mod session;
 mod session_marker;
 mod transaction;

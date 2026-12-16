@@ -214,24 +214,6 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
         self.volume
             .superblock
             .apply_free_cluster_delta_to_raw(&mut bytes, self.free_clusters_delta)?;
-        if self.free_inodes_delta != 0 {
-            let current = u64::from(le_u32(&bytes, disk_offset(SUPERBLOCK_FREE_INODES_OFFSET))?);
-            let raw_delta = self.free_inodes_delta;
-            let updated = if raw_delta.is_negative() {
-                current
-                    .checked_sub(raw_delta.unsigned_abs())
-                    .ok_or(Error::InvalidSuperblock)?
-            } else {
-                current
-                    .checked_add(u64::try_from(raw_delta).map_err(|_| Error::ArithmeticOverflow)?)
-                    .ok_or(Error::ArithmeticOverflow)?
-            };
-            put_le_u32(
-                &mut bytes,
-                disk_offset(SUPERBLOCK_FREE_INODES_OFFSET),
-                u32::try_from(updated).map_err(|_| Error::ArithmeticOverflow)?,
-            )?;
-        }
         if let Some(label) = self.volume_label_update {
             label.write_to(&mut bytes)?;
         }
@@ -666,18 +648,6 @@ impl CheckpointPublication {
         }
         Ok(self.checkpointed_epoch)
     }
-}
-
-/// Maps a logical block through an ordered extent list.
-pub(super) fn map_extents(extents: &[Extent], logical_block: LogicalBlock) -> BlockMapping {
-    for extent in extents {
-        match extent.map_logical(logical_block) {
-            BlockMapping::Physical(block) => return BlockMapping::Physical(block),
-            BlockMapping::Uninitialized => return BlockMapping::Uninitialized,
-            BlockMapping::Hole => {}
-        }
-    }
-    BlockMapping::Hole
 }
 
 /// Extends the serialized Merkle tree into the ext4 post-EOF verity metadata image.

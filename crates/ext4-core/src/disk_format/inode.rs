@@ -16,23 +16,6 @@ const MODE_DIRECTORY: u16 = 0x4000;
 const MODE_REGULAR: u16 = 0x8000;
 /// ext4 symlink file-type bits in `i_mode`.
 const MODE_SYMLINK: u16 = 0xA000;
-/// Low UID field offset inside an inode record.
-const INODE_UID_LO_OFFSET: usize = 2;
-/// Low GID field offset inside an inode record.
-const INODE_GID_LO_OFFSET: usize = 24;
-/// High UID field offset inside a large inode record.
-const INODE_UID_HI_OFFSET: usize = 120;
-/// High GID field offset inside a large inode record.
-const INODE_GID_HI_OFFSET: usize = 122;
-/// Access time field offset inside an inode record.
-const INODE_ATIME_OFFSET: usize = 8;
-/// Change time field offset inside an inode record.
-const INODE_CTIME_OFFSET: usize = 12;
-/// Modification time field offset inside an inode record.
-const INODE_MTIME_OFFSET: usize = 16;
-/// Creation time field offset inside a large inode record.
-const INODE_CRTIME_OFFSET: usize = 144;
-
 /// Builds an inode-record field offset.
 const fn disk_offset(offset: usize) -> DiskOffset {
     DiskOffset::new(offset)

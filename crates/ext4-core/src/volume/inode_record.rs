@@ -1274,24 +1274,6 @@ impl RawInodeRecord<Vec<u8>> {
         self.set_timestamp_field(now, INODE_MTIME_OFFSET, INODE_MTIME_EXTRA_OFFSET)
     }
 
-    /// Writes one time only within this inode's declared field storage.
-    /// # Errors
-    /// Returns invalid timestamp when its epoch cannot fit, or a malformed inode layout.
-    fn set_timestamp_field(
-        &mut self,
-        time: Ext4Timestamp,
-        base: usize,
-        extra: usize,
-    ) -> Result<()> {
-        let layout = InodeRecordLayout::parse(&self.bytes)?;
-        let (seconds, extension) = time.encode(layout.contains(extra, 4))?;
-        put_le_u32(&mut self.bytes, disk_offset(base), seconds)?;
-        if let Some(extension) = extension {
-            put_le_u32(&mut self.bytes, disk_offset(extra), extension)?;
-        }
-        Ok(())
-    }
-
     /// Writes creation time when the inode declares that field.
     /// # Errors
     /// Returns malformed storage or a timestamp outside the available epoch range.
@@ -1598,56 +1580,6 @@ impl<Bytes: AsRef<[u8]>> RawInodeRecord<Bytes> {
         } else {
             Err(Error::ChecksumMismatch)
         }
-    }
-
-    /// Calculates the inode CRC with only checksum fields excluded, preserving extra-isize.
-    /// # Errors
-    /// Returns an error for a truncated or out-of-range extra-inode layout.
-    fn checksum(&self, superblock: &Superblock) -> Result<(u32, bool)> {
-        let high =
-            InodeRecordLayout::parse(self.bytes.as_ref())?.contains(INODE_CHECKSUM_HI_OFFSET, 2);
-        let seed = ext4_crc32c(
-            superblock.checksum_seed().as_u32(),
-            &self.id.as_u32().to_le_bytes(),
-        );
-        let seed = ext4_crc32c(
-            seed,
-            &le_u32(self.bytes.as_ref(), disk_offset(INODE_GENERATION_OFFSET))?.to_le_bytes(),
-        );
-        let mut checksum = ext4_crc32c(
-            seed,
-            self.bytes
-                .as_ref()
-                .get(..124)
-                .ok_or(Error::TruncatedStructure)?,
-        );
-        checksum = ext4_crc32c(checksum, &[0, 0]);
-        if high {
-            checksum = ext4_crc32c(
-                checksum,
-                self.bytes
-                    .as_ref()
-                    .get(126..130)
-                    .ok_or(Error::TruncatedStructure)?,
-            );
-            checksum = ext4_crc32c(checksum, &[0, 0]);
-            checksum = ext4_crc32c(
-                checksum,
-                self.bytes
-                    .as_ref()
-                    .get(132..)
-                    .ok_or(Error::TruncatedStructure)?,
-            );
-        } else {
-            checksum = ext4_crc32c(
-                checksum,
-                self.bytes
-                    .as_ref()
-                    .get(126..)
-                    .ok_or(Error::TruncatedStructure)?,
-            );
-        }
-        Ok((checksum, high))
     }
 
     /// Returns the raw inode mode field without imposing a supported kind.

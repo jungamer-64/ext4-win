@@ -26,7 +26,7 @@ mod xattr;
 pub(super) use orphan::{OrphanBatchCompletion, prepare_orphan_batch};
 
 use commit::{
-    directory_entry_kind, map_extents, reject_reserved_directory_name, verity_metadata_image,
+    directory_entry_kind, reject_reserved_directory_name, verity_metadata_image,
 };
 use staging::{
     BitmapInitializationTransition, BlockImage, EncryptedBlockBase, GroupDelta, RangeWrite,
