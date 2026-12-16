@@ -202,83 +202,93 @@ impl EpochReadView<'_, '_> {
             self.observe_resource(MutationResource::block_group(group))?;
             let descriptor =
                 BlockGroupDescriptor::read_from(&mut self.device, &self.superblock, group)?;
-            let bitmap = match descriptor.block_bitmap_initialization() {
-                AllocationBitmapInitialization::Initialized => {
-                    if let Some((target, next)) = full_cluster_bitmap_target(
-                        &self.superblock,
-                        group,
-                        address,
-                        cursor,
-                        count,
-                        output,
-                    ) {
-                        descriptor.read_block_bitmap_into(
-                            &mut self.device,
-                            &self.superblock,
-                            target,
-                        )?;
-                        cursor = next;
-                        continue;
+            let superblock = &self.superblock;
+            let initialization = descriptor.block_bitmap_initialization();
+            if initialization == AllocationBitmapInitialization::Initialized
+                && let Some((target, next)) =
+                    full_cluster_bitmap_target(superblock, group, address, cursor, count, output)
+            {
+                descriptor.read_block_bitmap_into(&mut self.device, superblock, target)?;
+                cursor = next;
+                continue;
+            }
+
+            let mut pack = |bitmap: &[u8]| -> Result<()> {
+                if needs_clear {
+                    // Only whole, byte-aligned reads have advanced the cursor before this point.
+                    clear_cluster_bitmap_suffix(output, cursor)?;
+                    needs_clear = false;
+                }
+                let first = superblock.cluster_bit_in_group(address, group)?;
+                let available = superblock
+                    .clusters_in_group(group)?
+                    .checked_sub(first)
+                    .ok_or(Error::InvalidClusterGeometry)?;
+                let take = u64::from(available).min(
+                    count
+                        .as_u64()
+                        .checked_sub(cursor)
+                        .ok_or(Error::ArithmeticOverflow)?,
+                );
+                if take == 0 {
+                    return Err(Error::InvalidClusterGeometry);
+                }
+                for bit in 0..take {
+                    let source = first
+                        .checked_add(u32::try_from(bit).map_err(|_| Error::ArithmeticOverflow)?)
+                        .ok_or(Error::ArithmeticOverflow)?;
+                    if cluster_bitmap_bit_state(bitmap, ClusterBitmapPosition::new(group, source))?
+                        == BitmapBitState::Used
+                    {
+                        let target = cursor.checked_add(bit).ok_or(Error::ArithmeticOverflow)?;
+                        let index =
+                            usize::try_from(target / 8).map_err(|_| Error::ArithmeticOverflow)?;
+                        let value = output.get_mut(index).ok_or(Error::DeviceRange)?;
+                        *value |= 1_u8
+                            .checked_shl(
+                                u32::try_from(target % 8).map_err(|_| Error::ArithmeticOverflow)?,
+                            )
+                            .ok_or(Error::ArithmeticOverflow)?;
                     }
-                    descriptor.read_bitmap(
+                }
+                cursor = cursor.checked_add(take).ok_or(Error::ArithmeticOverflow)?;
+                Ok(())
+            };
+            match initialization {
+                AllocationBitmapInitialization::Initialized
+                    if self.tracks_read_observations()
+                        && self.device.exact_reads_are_passthrough() =>
+                {
+                    descriptor.inspect_bitmap(
                         &mut self.device,
-                        &self.superblock,
+                        superblock,
                         AllocationBitmapKind::Block,
-                    )?
+                        pack,
+                    )?;
+                }
+                AllocationBitmapInitialization::Initialized => {
+                    let bitmap = descriptor.read_bitmap(
+                        &mut self.device,
+                        superblock,
+                        AllocationBitmapKind::Block,
+                    )?;
+                    pack(&bitmap)?;
                 }
                 AllocationBitmapInitialization::Uninitialized => {
                     if layouts.is_none() {
                         layouts = Some(super::block_group::read_group_metadata_layouts(
                             &mut self.device,
-                            &self.superblock,
+                            superblock,
                         )?);
                     }
-                    super::block_group::materialize_uninitialized_block_bitmap(
-                        &self.superblock,
+                    let bitmap = super::block_group::materialize_uninitialized_block_bitmap(
+                        superblock,
                         group,
                         layouts.as_deref().ok_or(Error::InvalidSuperblock)?,
-                    )?
-                }
-            };
-            if needs_clear {
-                // Only whole, byte-aligned reads have advanced the cursor before this point.
-                clear_cluster_bitmap_suffix(output, cursor)?;
-                needs_clear = false;
-            }
-            let first = self.superblock.cluster_bit_in_group(address, group)?;
-            let available = self
-                .superblock
-                .clusters_in_group(group)?
-                .checked_sub(first)
-                .ok_or(Error::InvalidClusterGeometry)?;
-            let take = u64::from(available).min(
-                count
-                    .as_u64()
-                    .checked_sub(cursor)
-                    .ok_or(Error::ArithmeticOverflow)?,
-            );
-            if take == 0 {
-                return Err(Error::InvalidClusterGeometry);
-            }
-            for bit in 0..take {
-                let source = first
-                    .checked_add(u32::try_from(bit).map_err(|_| Error::ArithmeticOverflow)?)
-                    .ok_or(Error::ArithmeticOverflow)?;
-                if cluster_bitmap_bit_state(&bitmap, ClusterBitmapPosition::new(group, source))?
-                    == BitmapBitState::Used
-                {
-                    let target = cursor.checked_add(bit).ok_or(Error::ArithmeticOverflow)?;
-                    let index =
-                        usize::try_from(target / 8).map_err(|_| Error::ArithmeticOverflow)?;
-                    let value = output.get_mut(index).ok_or(Error::DeviceRange)?;
-                    *value |= 1_u8
-                        .checked_shl(
-                            u32::try_from(target % 8).map_err(|_| Error::ArithmeticOverflow)?,
-                        )
-                        .ok_or(Error::ArithmeticOverflow)?;
+                    )?;
+                    pack(&bitmap)?;
                 }
             }
-            cursor = cursor.checked_add(take).ok_or(Error::ArithmeticOverflow)?;
         }
         if needs_clear {
             // Every covered byte came from a whole-group read. Clear only excess capacity.
@@ -1654,9 +1664,12 @@ impl EpochReadView<'_, '_> {
             BlockGroupDescriptor::read_from(&mut self.device, &self.superblock, position.group())?;
         let state = match descriptor.inode_bitmap_initialization() {
             AllocationBitmapInitialization::Initialized if self.tracks_read_observations() => {
-                descriptor.inspect_inode_bitmap(&mut self.device, &self.superblock, |bytes| {
-                    inode_bitmap_bit_state(bytes, position)
-                })?
+                descriptor.inspect_bitmap(
+                    &mut self.device,
+                    &self.superblock,
+                    AllocationBitmapKind::Inode,
+                    |bytes| inode_bitmap_bit_state(bytes, position),
+                )?
             }
             AllocationBitmapInitialization::Initialized => {
                 let bytes = descriptor.read_bitmap(
@@ -1910,6 +1923,28 @@ mod tests {
         Ok((image, DeviceLength::from_bytes(length), epoch))
     }
 
+    /// Uses the actual observing read view, with a disabled cache for the exact-width fixture.
+    /// # Errors
+    /// Propagates read admission and bitmap resolution failures.
+    fn read_observing_cluster_bitmap(
+        transcript: &mut StorageTranscript,
+        epoch: &CommittedEpoch,
+        coordinator: &MutationCoordinatorState,
+        observed: &mut ReadObservations,
+        start: ClusterAddress,
+        output: &mut [u8],
+    ) -> Result<crate::ClusterCount> {
+        let mut cache = crate::MetadataCache::default();
+        let context = coordinator.read_context(cache.access(epoch))?;
+        let device = OperationDevice::with_overlay(
+            transcript,
+            epoch,
+            Some(context.cache.into_block_access()),
+        );
+        EpochReadView::observing(device, epoch, context.versions, observed)
+            .read_cluster_bitmap(start, output)
+    }
+
     /// Drives a bitmap observation through exact fixture reads with fresh dirty scratch each pass.
     /// # Errors
     /// Returns fixture range, I/O, or observation failures.
@@ -1925,13 +1960,21 @@ mod tests {
         epoch: &CommittedEpoch,
         start: ClusterAddress,
         output: &mut [u8],
+        blocks: &[(u64, bool)],
     ) -> Result<crate::ClusterCount> {
-        // The descriptors share block 2. Both initialized bitmaps are in the first flex group.
-        for block in [2_u64, 66, 67] {
+        let coordinator = MutationCoordinatorState::new(None, epoch);
+        let mut observed = ReadObservations::new();
+        for &(block, corrupt) in blocks {
             output.fill(0xa5);
             assert_eq!(
-                EpochReadView::committed(OperationDevice::new(transcript), epoch)
-                    .read_cluster_bitmap(start, output),
+                read_observing_cluster_bitmap(
+                    transcript,
+                    epoch,
+                    &coordinator,
+                    &mut observed,
+                    start,
+                    output,
+                ),
                 Err(Error::OperationSuspended)
             );
             let mut request = transcript.take_pending_request()?;
@@ -1949,15 +1992,28 @@ mod tests {
                 .seek(SeekFrom::Start(offset.get()))
                 .and_then(|_| image.read_exact(buffer))
                 .map_err(|_| Error::DeviceIo)?;
+            if corrupt {
+                // Damage a bit outside the partial output window.
+                *buffer.last_mut().ok_or(Error::DeviceRange)? ^= 0x80;
+            }
             transcript.complete(StorageCompletion::success(
                 CompletedStorageTransfer::from_request(request),
                 1024,
             ))?;
         }
         output.fill(0xa5);
-        EpochReadView::committed(OperationDevice::new(transcript), epoch)
-            .read_cluster_bitmap(start, output)
+        read_observing_cluster_bitmap(
+            transcript,
+            epoch,
+            &coordinator,
+            &mut observed,
+            start,
+            output,
+        )
     }
+
+    // The descriptors share block 2. Both initialized bitmaps are in the first flex group.
+    const CLUSTER_BITMAP_FIXTURE_BLOCKS: &[(u64, bool)] = &[(2, false), (66, false), (67, false)];
 
     /// Checks a short final group, clipping to a small output and packing across a group boundary.
     /// # Errors
@@ -1979,6 +2035,7 @@ mod tests {
             &epoch,
             ClusterAddress::new(0),
             &mut output,
+            CLUSTER_BITMAP_FIXTURE_BLOCKS,
         )?;
         let mut expected = memory::repeated_vec(0, 2048)?;
         image
@@ -1991,13 +2048,28 @@ mod tests {
         *tail &= 0x7f;
         assert_eq!(count.as_u64(), 16383);
         assert_eq!(output, expected);
-        let mut view = EpochReadView::committed(OperationDevice::new(&mut transcript), &epoch);
+        let coordinator = MutationCoordinatorState::new(None, &epoch);
+        let mut observed = ReadObservations::new();
         let mut short = [0xa5; 19];
-        let count = view.read_cluster_bitmap(ClusterAddress::new(0), &mut short)?;
+        let count = read_observing_cluster_bitmap(
+            &mut transcript,
+            &epoch,
+            &coordinator,
+            &mut observed,
+            ClusterAddress::new(0),
+            &mut short,
+        )?;
         assert_eq!(count.as_u64(), 152);
         assert_eq!(Some(short.as_slice()), expected.get(..19));
         let mut boundary = [0xa5; 1];
-        view.read_cluster_bitmap(ClusterAddress::new(8191), &mut boundary)?;
+        read_observing_cluster_bitmap(
+            &mut transcript,
+            &epoch,
+            &coordinator,
+            &mut observed,
+            ClusterAddress::new(8191),
+            &mut boundary,
+        )?;
         let left = expected.get(1023).ok_or(Error::DeviceRange)?;
         let right = expected.get(1024).ok_or(Error::DeviceRange)?;
         assert_eq!(boundary, [(left >> 7) | (right << 1)]);
@@ -2034,6 +2106,7 @@ mod tests {
                 &epoch,
                 ClusterAddress::new(start),
                 &mut output,
+                CLUSTER_BITMAP_FIXTURE_BLOCKS,
             )?;
             assert_eq!(start.checked_add(count.as_u64()), Some(16384));
             let offset = usize::try_from(start / 8).map_err(|_| Error::ArithmeticOverflow)?;
@@ -2045,6 +2118,35 @@ mod tests {
             assert!(!extra.is_empty());
             assert!(extra.iter().all(|byte| *byte == 0));
         }
+        Ok(())
+    }
+
+    /// Rejects a failed bitmap CRC before the partial pack can clear or expose output.
+    /// # Errors
+    /// Propagates fixture loading failures.
+    /// # Panics
+    /// Fails if reading the mismatched retained bitmap touches output or accepts its CRC.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "the harness checks authentication precedes all partial bitmap publication"
+    )]
+    fn cluster_bitmap_crc_failure_does_not_touch_partial_output() -> Result<()> {
+        let (mut image, length, epoch) = two_group_image(false)?;
+        let mut transcript = StorageTranscript::new(StorageTarget::Filesystem, length);
+        let mut output = [0xa5; 3];
+        assert_eq!(
+            replay_cluster_bitmap(
+                &mut image,
+                &mut transcript,
+                &epoch,
+                ClusterAddress::new(7),
+                &mut output,
+                &[(2, false), (66, true)],
+            ),
+            Err(Error::ChecksumMismatch)
+        );
+        assert_eq!(output, [0xa5; 3]);
         Ok(())
     }
 
