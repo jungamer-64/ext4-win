@@ -463,8 +463,14 @@ fn query_ea(
     ) {
         (stored, required)
     } else {
-        let mut output = DriverVec::try_repeated_copy(0_u8, required)?;
-        let written = pack_full_ea_entries(output_entries, output.as_mut_slice())?;
+        let (output, written) = pack_query_ea_page(
+            &xattrs,
+            cursor,
+            request.entry_emission,
+            output_entries,
+            entries.len(),
+            required,
+        )?;
         packed = output;
         (packed.as_slice(), written)
     };
@@ -489,6 +495,71 @@ fn query_ea(
         Ok::<_, DriverError>(())
     })?;
     Ok(completion)
+}
+
+/// Stages a selected EA page in private storage after canonical enumeration validation.
+/// # Errors
+/// Propagates allocation and EA encoding failures.
+fn pack_query_ea_page(
+    xattrs: &ext4_core::XattrSet,
+    cursor: Option<EaCursor>,
+    emission: EaEntryEmission,
+    output_entries: &[WindowsEaRecord],
+    entry_count: usize,
+    required: usize,
+) -> DriverResult<(DriverVec<u8>, usize)> {
+    if let Some((prefix, final_record)) = first_partial_ea_bytes(
+        xattrs,
+        cursor,
+        emission,
+        output_entries,
+        entry_count,
+        required,
+    ) {
+        let mut output = DriverVec::try_copied_from_slice(prefix)?;
+        LittleEndianOutput::new(output.as_mut_slice()).write_u32(final_record, 0)?;
+        return Ok((output, required));
+    }
+    let mut output = DriverVec::try_repeated_copy(0_u8, required)?;
+    let written = pack_full_ea_entries(output_entries, output.as_mut_slice())?;
+    Ok((output, written))
+}
+
+/// Selects the exact prefix of a multiple-entry enumeration starting at zero. The
+/// `stored_eas` validation already proved the canonical bytes of every record and pad.
+/// The output's final record keeps its raw length and needs only a zero successor.
+fn first_partial_ea_bytes<'stored>(
+    xattrs: &'stored ext4_core::XattrSet,
+    cursor: Option<EaCursor>,
+    emission: EaEntryEmission,
+    entries: &[WindowsEaRecord],
+    entry_count: usize,
+    required: usize,
+) -> Option<(&'stored [u8], WireOffset)> {
+    if cursor?.next_entry() != 0
+        || emission != EaEntryEmission::Multiple
+        || entries.len() >= entry_count
+    {
+        return None;
+    }
+    let raw = full_ea_record_stride(entries.last()?, true).ok()?;
+    let final_start = required.checked_sub(raw)?;
+    if !final_start.is_multiple_of(EA_RECORD_ALIGNMENT) {
+        return None;
+    }
+    let stride = align_to_four(raw).ok()?;
+    let successor = final_start.checked_add(stride)?;
+    let stored = xattrs
+        .get_by_components(XattrNamespace::User, EA_XATTR_NAME)?
+        .bytes();
+    stored.get(successor..successor.checked_add(FILE_FULL_EA_NAME_OFFSET)?)?;
+    let prefix = stored.get(..required)?;
+    let final_record = wire_offset(final_start);
+    let relative = LittleEndianInput::new(prefix).read_u32(final_record).ok()?;
+    if usize::try_from(relative).ok()? != stride {
+        return None;
+    }
+    Some((prefix, final_record))
 }
 
 /// Borrows a complete enumerated suffix of the image validated by `stored_eas`. Every next
@@ -1638,6 +1709,164 @@ mod tests {
 )]
 mod contracts {
     use super::*;
+
+    #[test]
+    fn ea_query_pages_stage_exact_prefixes_without_native_transforms() {
+        use EaEntryEmission::{Multiple, Single};
+
+        let result = (|| -> DriverResult<()> {
+            let fixture =
+                |name: &[u8], required: bool, value: &[u8]| -> DriverResult<WindowsEaRecord> {
+                    WindowsEaName::validate(name)?;
+                    assert!(name.iter().all(u8::is_ascii_uppercase));
+                    Ok(WindowsEaRecord {
+                        required,
+                        name: WindowsEaName {
+                            bytes: DriverVec::try_copied_from_slice(name)?,
+                        },
+                        value: WindowsEaValue::new(value)?,
+                    })
+                };
+            let records = [
+                fixture(b"A", true, &[0, 0x81])?,
+                fixture(b"B", false, b"one")?,
+                fixture(b"C", true, b"four")?,
+                fixture(b"D", false, b"fives")?,
+                fixture(b"E", true, b"z")?,
+            ];
+            let mut xattrs = ext4_core::XattrSet::empty();
+            let stored = encode_owned_ea_bytes(&records)?;
+            assert!(canonical_ea_bytes_match(&records, &stored)?);
+            xattrs.insert(ea_storage_name()?, XattrValue::from_owned(stored)?)?;
+            let persisted = xattrs
+                .get_by_components(XattrNamespace::User, EA_XATTR_NAME)
+                .ok_or(DriverError::InternalInvariantViolation)?
+                .bytes();
+            let WindowsEaSelection::Enumerate { cursor, origin } = requested_eas(
+                &PreparedEaSelection::Enumerate,
+                EaCursorPosition::Restart,
+                EaCursor::at(4),
+                Multiple,
+            )?
+            else {
+                return Err(DriverError::InternalInvariantViolation);
+            };
+            assert_eq!(cursor, EaCursor::START);
+            assert_eq!(origin, EaEnumerationOrigin::Restart);
+            assert_eq!(
+                validate_enumeration_start(records.len(), cursor, origin)?,
+                0
+            );
+            assert_eq!(fitting_full_ea_prefix(&records, 11)?, 0);
+
+            // The terminal records lose 0, 3, 2 and 1 padding bytes, respectively.
+            for (previous, (length, final_offset)) in [(12, 0), (25, 12), (42, 28), (59, 44)]
+                .into_iter()
+                .enumerate()
+            {
+                let emitted = fitting_full_ea_prefix(&records, length)?;
+                assert_eq!(emitted, previous + 1);
+                assert_eq!(fitting_full_ea_prefix(&records, length - 1)?, previous);
+                let entries = records
+                    .get(..emitted)
+                    .ok_or(DriverError::InternalInvariantViolation)?;
+                let (prefix, final_record) = first_partial_ea_bytes(
+                    &xattrs,
+                    Some(cursor),
+                    Multiple,
+                    entries,
+                    records.len(),
+                    length,
+                )
+                .ok_or(DriverError::InternalInvariantViolation)?;
+                assert!(core::ptr::eq(
+                    prefix,
+                    persisted
+                        .get(..length)
+                        .ok_or(DriverError::InternalInvariantViolation)?
+                ));
+                assert_eq!(final_record, wire_offset(final_offset));
+                let (output, written) = pack_query_ea_page(
+                    &xattrs,
+                    Some(cursor),
+                    Multiple,
+                    entries,
+                    records.len(),
+                    length,
+                )?;
+                assert_eq!(written, length);
+                assert_eq!(output.as_slice(), encode_eas(entries)?.as_slice());
+                assert_eq!(
+                    LittleEndianInput::new(output.as_slice()).read_u32(wire_offset(final_offset)),
+                    Ok(0)
+                );
+                assert_eq!(cursor.advanced(emitted)?, EaCursor::at(emitted));
+            }
+
+            for (cursor, emission, selected, capacity, borrowed_offset) in [
+                (Some(EaCursor::START), Single, 0..1, 12, None),
+                (Some(EaCursor::at(1)), Multiple, 1..2, 13, None),
+                (None, Multiple, 1..3, 30, None),
+                (Some(EaCursor::START), Multiple, 0..5, 71, Some(0)),
+                (Some(EaCursor::at(3)), Multiple, 3..5, 27, Some(44)),
+            ] {
+                let expected_next = cursor.map(|_| selected.end);
+                let entries = records
+                    .get(selected)
+                    .ok_or(DriverError::InternalInvariantViolation)?;
+                let required = packed_full_ea_length(entries)?;
+                assert_eq!(required, capacity);
+                assert!(
+                    first_partial_ea_bytes(
+                        &xattrs,
+                        cursor,
+                        emission,
+                        entries,
+                        records.len(),
+                        required,
+                    )
+                    .is_none()
+                );
+                let borrowed = full_enumeration_bytes(
+                    &xattrs,
+                    cursor,
+                    emission,
+                    entries.len(),
+                    records.len(),
+                    required,
+                );
+                let packed;
+                let (actual, written) = if let Some(offset) = borrowed_offset {
+                    let actual = borrowed.ok_or(DriverError::InternalInvariantViolation)?;
+                    let source = persisted
+                        .get(offset..)
+                        .ok_or(DriverError::InternalInvariantViolation)?;
+                    assert_eq!(actual.as_ptr(), source.as_ptr());
+                    (actual, actual.len())
+                } else {
+                    assert!(borrowed.is_none());
+                    let (output, written) = pack_query_ea_page(
+                        &xattrs,
+                        cursor,
+                        emission,
+                        entries,
+                        records.len(),
+                        required,
+                    )?;
+                    packed = output;
+                    (packed.as_slice(), written)
+                };
+                assert_eq!(written, required);
+                assert_eq!(actual, encode_eas(entries)?.as_slice());
+                let next = cursor
+                    .map(|cursor| cursor.advanced(entries.len()))
+                    .transpose()?;
+                assert_eq!(next.map(EaCursor::next_entry), expected_next);
+            }
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
 
     #[test]
     fn named_query_keeps_order_and_short_prefixes_across_growth_boundaries() {
