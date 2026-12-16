@@ -660,6 +660,32 @@ impl<'transcript> OperationDevice<'transcript> {
         Ok(bytes)
     }
 
+    /// Inspects one complete retained filesystem block without copying or consuming it.
+    /// Returns false without I/O when the target is not the filesystem or a cache or overlay is
+    /// attached. The inspection must finish before the consumer can retire the decoded stage.
+    /// # Errors
+    /// Returns block range, lower allocation or suspension, and inspection failures.
+    pub(crate) fn inspect_bare_mount_block(
+        &mut self,
+        block_size: BlockSize,
+        block: BlockAddress,
+        inspect: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<bool> {
+        if self.transcript.target != StorageTarget::Filesystem
+            || self.overlay.is_some()
+            || self.cache.is_some()
+        {
+            return Ok(false);
+        }
+        let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+        let read = self
+            .transcript
+            .read_exact_bytes(block_size.offset_of(block)?, width, None)?
+            .ok_or(Error::DeviceIo)?;
+        inspect(&read.bytes)?;
+        Ok(true)
+    }
+
     /// Copies an exact unstamped read, without consulting or registering a metadata cache entry.
     /// Only a passthrough overlay permits deferring the private copy until completion.
     /// # Errors

@@ -13,8 +13,8 @@ use crate::volume::orphan::ValidatedOrphanInventory;
 pub(in crate::volume) struct AllocationIndexBuild {
     /// Descriptor, bitmap, and inode ownership are transferred between these phases.
     phase: IndexPhase,
-    /// Plain mount windows may own the read after their semantic progress is private here.
-    take_table_window: bool,
+    /// Only a plain mount may take inode-table windows or inspect bare xattr completions directly.
+    plain_mount: bool,
     /// Physical ranges gathered once; sorting and conflict checking precede publication.
     ranges: Vec<AllocationRange>,
     /// One fact for each allocated, non-orphan value inode.
@@ -63,7 +63,7 @@ enum IndexPhase {
         inventory: AllocationInventory,
         /// First external xattr whose header has not been authenticated.
         next: usize,
-        /// One exact block, allocated only when the first external xattr is visited.
+        /// One exact block for the copying path, allocated only when needed.
         bytes: Vec<u8>,
     },
     /// The validated index has been consumed; this builder cannot be resumed.
@@ -340,17 +340,18 @@ impl AllocationIndexBuild {
                 descriptors: Vec::new(),
                 layouts: Vec::new(),
             },
-            take_table_window: false,
+            plain_mount: false,
             ranges: Vec::new(),
             attributes: Vec::new(),
             attribute_references: Vec::new(),
         }
     }
 
-    /// Allows a plain mount with unchanged media and no orphan replay to own its table reads.
+    /// Allows a plain mount with unchanged media and no orphan replay to avoid copying eligible
+    /// inode-table and external xattr reads.
     pub(in crate::volume) fn new_for_plain_mount() -> Self {
         Self {
-            take_table_window: true,
+            plain_mount: true,
             ..Self::new()
         }
     }
@@ -532,7 +533,7 @@ impl AllocationIndexBuild {
                                 snapshot,
                                 position,
                                 table,
-                                self.take_table_window,
+                                self.plain_mount,
                             )?;
                             *scan = begin_inode_scan(
                                 raw,
@@ -564,33 +565,43 @@ impl AllocationIndexBuild {
                 bytes,
             } => {
                 if let Some(xattr) = inventory.xattrs.get(*next) {
-                    if bytes.is_empty() {
-                        *bytes = memory::repeated_vec(
-                            0_u8,
-                            usize::try_from(superblock.block_size().bytes())
-                                .map_err(|_| Error::ArithmeticOverflow)?,
-                        )?;
-                    }
-                    reader.read_metadata_exact_at(
-                        superblock.block_size().offset_of(xattr.block)?,
-                        bytes,
-                    )?;
-                    xattr_storage::validate_external_xattr_ownership(
-                        bytes,
-                        xattr.block,
-                        superblock,
-                        xattr.owners,
-                    )?;
-                    if superblock.attribute_value_storage() == AttributeValueStorage::Inodes {
-                        for reference in xattr_storage::parse_external_xattr_block(
-                            bytes,
+                    let mut inspect = |image: &[u8]| -> Result<()> {
+                        xattr_storage::validate_external_xattr_ownership(
+                            image,
                             xattr.block,
                             superblock,
-                        )?
-                        .attribute_references()
-                        {
-                            self.attribute_references.try_push(reference)?;
+                            xattr.owners,
+                        )?;
+                        if superblock.attribute_value_storage() == AttributeValueStorage::Inodes {
+                            for reference in xattr_storage::parse_external_xattr_block(
+                                image,
+                                xattr.block,
+                                superblock,
+                            )?
+                            .attribute_references()
+                            {
+                                self.attribute_references.try_push(reference)?;
+                            }
                         }
+                        Ok(())
+                    };
+                    let block_size = superblock.block_size();
+                    if !self.plain_mount
+                        || !reader.inspect_bare_mount_block(
+                            block_size,
+                            xattr.block,
+                            &mut inspect,
+                        )?
+                    {
+                        if bytes.is_empty() {
+                            *bytes = memory::repeated_vec(
+                                0_u8,
+                                usize::try_from(block_size.bytes())
+                                    .map_err(|_| Error::ArithmeticOverflow)?,
+                            )?;
+                        }
+                        reader.read_metadata_exact_at(block_size.offset_of(xattr.block)?, bytes)?;
+                        inspect(bytes)?;
                     }
                     *next = next.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
                 } else {
@@ -2300,6 +2311,19 @@ mod tests {
 
     #[test]
     fn index_build_reuses_external_xattr_bytes_across_suspended_reads() -> Result<()> {
+        external_xattr_reads_suspend_in_order(false)
+    }
+
+    #[test]
+    fn plain_mount_borrows_external_xattrs_without_consuming_the_transcript() -> Result<()> {
+        external_xattr_reads_suspend_in_order(true)
+    }
+
+    /// Drives two external xattr blocks through exact lower completions, checking the retained
+    /// image and ownership before and after each suspension.
+    /// # Errors
+    /// Returns fixture construction, I/O or census validation failures.
+    fn external_xattr_reads_suspend_in_order(plain_mount: bool) -> Result<()> {
         let (superblock, mut allocation) = allocation_fixture(0, 4096, 128)?;
         let mut transcript = StorageTranscript::new(
             StorageTarget::Filesystem,
@@ -2315,14 +2339,18 @@ mod tests {
             )?)?;
         }
         let inventory = finish_ranges(ranges, &superblock, &mut allocation)?;
-        let mut build = AllocationIndexBuild::new();
+        let mut build = if plain_mount {
+            AllocationIndexBuild::new_for_plain_mount()
+        } else {
+            AllocationIndexBuild::new()
+        };
         build.phase = IndexPhase::Xattrs {
             inventory,
             next: 0,
             bytes: Vec::new(),
         };
         let mut scratch = None;
-        for (position, (block, owners)) in [(50, 1), (51, 2)].into_iter().enumerate() {
+        for (position, (block, owners)) in [(50_u64, 1), (51, 2)].into_iter().enumerate() {
             assert!(matches!(
                 build.advance(&mut transcript, &superblock, &orphans),
                 Err(Error::OperationSuspended)
@@ -2331,18 +2359,38 @@ mod tests {
                 return Err(Error::DeviceIo);
             };
             assert_eq!(*next, position);
-            assert_eq!(bytes.len(), 1024);
-            if let Some(first) = scratch {
-                assert_eq!(bytes.as_ptr(), first);
-                assert_eq!(xattr_storage::external_xattr_refcount(bytes)?, 1);
+            if plain_mount {
+                assert_eq!(bytes.capacity(), 0);
+                if position == 1 {
+                    // The first decoded image still occupies the retained transcript slot.
+                    let mut retained = [0; 1024];
+                    assert_eq!(
+                        transcript.read_exact_at(
+                            ByteOffset::new(50 * 1024),
+                            &mut retained,
+                            None
+                        )?,
+                        None
+                    );
+                    assert_eq!(xattr_storage::external_xattr_refcount(&retained)?, 1);
+                }
+            } else {
+                assert_eq!(bytes.len(), 1024);
+                if let Some(first) = scratch {
+                    assert_eq!(bytes.as_ptr(), first);
+                    assert_eq!(xattr_storage::external_xattr_refcount(bytes)?, 1);
+                }
+                scratch = Some(bytes.as_ptr());
             }
-            scratch = Some(bytes.as_ptr());
 
             let mut request = transcript.take_pending_request()?;
             let StorageRequest::Read { offset, buffer, .. } = &mut request else {
                 return Err(Error::DeviceIo);
             };
-            assert_eq!(offset.get(), block * 1024);
+            assert_eq!(
+                offset.get(),
+                block.checked_mul(1024).ok_or(Error::ArithmeticOverflow)?
+            );
             assert_eq!(buffer.len(), 1024);
             for (offset, value) in [(0, 0xea02_0000), (4, owners), (8, 1)] {
                 put_le_u32(buffer, disk_offset(offset), value)?;
