@@ -63,7 +63,7 @@ pub(crate) enum AllocationStart {
 pub(crate) enum PreparedDirectoryPattern {
     /// No nonempty filename filter was supplied.
     Unspecified,
-    /// Requestor-owned UTF-16 filename filter copied into nonpaged driver memory.
+    /// Supplied filename filter; empty units select all entries and still count as supplied.
     Name(DriverVec<u16>),
 }
 
@@ -1846,6 +1846,9 @@ fn decode_directory_pattern(bytes: &[u8]) -> Result<PreparedDirectoryPattern, Ir
     if !remainder.is_empty() {
         return Err(IrpCompletion::from_error(DriverError::InvalidParameter));
     }
+    if matches!(pairs, [[b'*', 0]] | [[b'*', 0], [b'.', 0], [b'*', 0]]) {
+        return Ok(PreparedDirectoryPattern::Name(DriverVec::new()));
+    }
     let mut units = DriverVec::try_with_capacity(pairs.len()).map_err(IrpCompletion::from_error)?;
     for pair in pairs {
         let unit = u16::from_le_bytes(*pair);
@@ -3236,6 +3239,120 @@ mod tests {
         if let Err(completion) = pattern {
             assert_eq!(completion.status(), wdk_sys::STATUS_INVALID_PARAMETER);
         }
+    }
+
+    #[test]
+    fn captured_match_all_normalizes_only_the_exact_complete_spellings() -> Result<(), IrpCompletion>
+    {
+        use crate::kernel::name_expression::NameCase;
+        use crate::kernel::status::DriverError;
+        use crate::state::DirectoryPattern;
+
+        for bytes in [b"*\0".as_slice(), b"*\0.\0*\0"] {
+            assert!(matches!(
+                decode_directory_pattern(bytes)?,
+                PreparedDirectoryPattern::Name(units) if units.is_empty()
+            ));
+        }
+        let ordinary: [(&[u8], &[u16], bool); 6] = [
+            (b"*\x01", &[0x012A], true),
+            (b"\0*", &[0x2A00], true),
+            (b"*\0.\0*\0x\0", &[0x2A, 0x2E, 0x2A, 0x78], true),
+            (
+                &[0x3D, 0xD8, 0, 0xDE, b'*', 0],
+                &[0xD83D, 0xDE00, 0x2A],
+                true,
+            ),
+            (b"*\0\0\0", &[0x2A, 0], false),
+            (&[0, 0xD8, b'*', 0], &[0xD800, 0x2A], false),
+        ];
+        for (bytes, expected_units, valid) in ordinary {
+            let filter = decode_directory_pattern(bytes)?;
+            assert!(matches!(
+                &filter, PreparedDirectoryPattern::Name(units) if units.as_slice() == expected_units
+            ));
+            let prepared = DirectoryPattern::from_prepared(&filter, NameCase::Exact);
+            if valid {
+                assert!(matches!(prepared, Ok(DirectoryPattern::Expression(_))));
+            } else {
+                assert_eq!(
+                    prepared,
+                    Err(DriverError::Core(ext4_core::Error::InvalidName))
+                );
+            }
+        }
+        assert!(matches!(
+            decode_directory_pattern(b"*\0.\0*"),
+            Err(completion) if completion.status() == wdk_sys::STATUS_INVALID_PARAMETER
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn captured_supplied_match_all_differs_from_an_omitted_restart_filter() {
+        use crate::irp::DirectoryCursorPosition::{Current, Independent, Restart};
+        use crate::kernel::name_expression::NameCase;
+        use crate::kernel::status::{DriverError, DriverResult};
+        use crate::state::{
+            DirectoryPattern, DirectoryScanKind, DirectoryScanPlan, DirectorySearch,
+        };
+        use ext4_core::DirectoryScanCursor;
+        use ext4_shared::Shared;
+
+        let result = (|| -> DriverResult<()> {
+            let decode = |bytes| {
+                decode_directory_pattern(bytes).map_err(|_| DriverError::InternalInvariantViolation)
+            };
+            let supplied = |pattern: &PreparedDirectoryPattern| {
+                matches!(pattern, PreparedDirectoryPattern::Name(_))
+            };
+            let previous = DirectoryPattern::from_prepared(&decode(b"a\0")?, NameCase::Exact)?;
+            let search = DirectorySearch::new();
+            let mut cursor = DirectoryScanCursor::start();
+            cursor.seek_ordinal(17);
+            search.finish(
+                DirectoryScanKind::Initial,
+                Shared::try_new(previous)?,
+                cursor,
+                || Ok(()),
+            )?;
+            let omitted = PreparedDirectoryPattern::Unspecified;
+            assert!(!supplied(&omitted));
+            assert_eq!(
+                DirectoryPattern::from_prepared(&omitted, NameCase::Exact)?,
+                DirectoryPattern::All
+            );
+            assert!(matches!(
+                search.plan(Restart, supplied(&omitted))?,
+                DirectoryScanPlan::Reuse { pattern, cursor }
+                    if cursor == DirectoryScanCursor::start()
+                        && matches!(pattern.get(), DirectoryPattern::Expression(_))
+            ));
+            for bytes in [b"*\0".as_slice(), b"*\0.\0*\0"] {
+                let filter = decode(bytes)?;
+                assert!(supplied(&filter));
+                for matching in [NameCase::Exact, NameCase::Insensitive] {
+                    assert_eq!(
+                        DirectoryPattern::from_prepared(&filter, matching)?,
+                        DirectoryPattern::All
+                    );
+                }
+                assert!(matches!(
+                    search.plan(Restart, supplied(&filter))?,
+                    DirectoryScanPlan::Select(DirectoryScanKind::Established)
+                ));
+                assert!(matches!(
+                    search.plan(Current, supplied(&filter))?,
+                    DirectoryScanPlan::Reuse { cursor: saved, .. } if saved == cursor
+                ));
+                assert!(matches!(
+                    search.plan(Independent, supplied(&filter))?,
+                    DirectoryScanPlan::Select(DirectoryScanKind::Independent)
+                ));
+            }
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
     }
 
     #[test]
