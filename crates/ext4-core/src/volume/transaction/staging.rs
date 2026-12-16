@@ -15,7 +15,7 @@ use crate::memory::FallibleVec;
 use crate::protection::fscrypt::FscryptKeySet;
 #[cfg(test)]
 use crate::volume::view::EpochReadView;
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 
 use super::*;
 /// One checked file-block update before it reaches an owned stage.
@@ -171,6 +171,25 @@ impl MetadataMutation<'_, '_> {
             &mut bytes,
         )?;
         Ok(bytes)
+    }
+
+    /// Inspects a full block of a committed inode for a later prefix copy.
+    /// An unstamped passthrough read can borrow the retained bytes. Prior file writes and
+    /// effective committed overlays still require their usual owned reads.
+    /// # Errors
+    /// Propagates full-block range, lower read and suspension errors. A lower request or an
+    /// owned fallback can fail to allocate, and an overlay may reject the read.
+    pub(super) fn inspect_committed_file_block(
+        &mut self,
+        physical: BlockAddress,
+    ) -> Result<Cow<'_, [u8]>> {
+        if !self.file_writes.is_empty() {
+            return self.file_block_bytes(physical).map(Cow::Owned);
+        }
+        let (offset, _, width) = self.file_block_span(physical)?;
+        self.volume
+            .device
+            .read_exact_for_inspection(width, || Ok(offset))
     }
 
     /// Reads a complete transaction-visible block into an existing exact-width buffer.
@@ -617,6 +636,97 @@ mod tests {
             read(&mut transcript, None, false)?.as_slice(),
             &[0x42; 1024]
         );
+        assert!(matches!(
+            transcript.take_pending_request(),
+            Err(Error::DeviceIo)
+        ));
+        Ok(())
+    }
+
+    /// # Errors
+    /// Returns fixture parsing, storage suspension or completion, or overlay failures.
+    /// # Panics
+    /// Fails if the inspected prefix no longer comes from the exact whole-block read.
+    #[test]
+    fn committed_file_block_inspection_preserves_prefix_and_overlay_order() -> Result<()> {
+        use crate::disk_format::journal::{JournalBlock, JournalOverlay};
+        use crate::volume::trim::AllocationExclusions;
+
+        let disk = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tools/xtask/fixtures/journal/external-4k-v3-64.filesystem.img"
+        ));
+        let superblock =
+            Superblock::parse_read_only(disk.get(1024..2048).ok_or(Error::DeviceRange)?)?;
+        let block_size = superblock.block_size();
+        assert_eq!(block_size.bytes(), 4096);
+        let physical = BlockAddress::new(1);
+        let offset = block_size.offset_of(physical)?;
+        let keys = FscryptKeySet::empty();
+        let inspect = |transcript: &mut StorageTranscript,
+                       overlay: Option<&JournalOverlay<'_>>,
+                       write| {
+            let device = match overlay {
+                Some(overlay) => OperationDevice::with_overlay(transcript, overlay, None),
+                None => OperationDevice::new(transcript),
+            };
+            let volume = EpochReadView::recovery(device, superblock, &keys, None);
+            let mut mutation = MetadataMutation::begin(
+                volume,
+                AllocationExclusionSource::Discard(AllocationExclusions::unreserved()),
+            );
+            if let Some(byte) = write {
+                mutation.stage_borrowed_file_write(
+                    FileDataPersistence::Ordered,
+                    offset,
+                    &[byte],
+                )?;
+            }
+            let whole = mutation.inspect_committed_file_block(physical)?;
+            assert_eq!(whole.len(), 4096);
+            let lower_address = matches!(&whole, Cow::Borrowed(_)).then_some(whole.as_ptr().addr());
+            let mut prefix = [0];
+            memory::copy_exact(&mut prefix, whole.get(..1).ok_or(Error::DeviceRange)?)?;
+            Ok((lower_address, prefix))
+        };
+
+        let mut transcript =
+            StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(16_384));
+        assert_eq!(
+            inspect(&mut transcript, None, None),
+            Err(Error::OperationSuspended)
+        );
+        let mut request = transcript.take_pending_request()?;
+        assert_eq!(
+            (request.target(), request.offset(), request.byte_count()),
+            (StorageTarget::Filesystem, Some(offset), 4096,)
+        );
+        let StorageRequest::Read { buffer, .. } = &mut request else {
+            return Err(Error::DeviceIo);
+        };
+        let lower = buffer.as_ptr().addr();
+        buffer.fill(0x29);
+        transcript.complete(StorageCompletion::success(
+            CompletedStorageTransfer::from_request(request),
+            4096,
+        ))?;
+
+        let images = [JournalBlock::new(
+            physical,
+            memory::repeated_vec(0x51_u8, 4096)?,
+        )];
+        let overlay = JournalOverlay::new(block_size, &images);
+        assert_eq!(inspect(&mut transcript, None, None)?, (Some(lower), [0x29]));
+        assert_eq!(
+            inspect(&mut transcript, Some(&overlay), None)?,
+            (None, [0x51])
+        );
+        assert_eq!(inspect(&mut transcript, None, Some(0x63))?, (None, [0x63]));
+        assert_eq!(
+            inspect(&mut transcript, Some(&overlay), Some(0x62))?,
+            (None, [0x62])
+        );
+        assert_eq!(inspect(&mut transcript, None, None)?, (Some(lower), [0x29]));
         assert!(matches!(
             transcript.take_pending_request(),
             Err(Error::DeviceIo)

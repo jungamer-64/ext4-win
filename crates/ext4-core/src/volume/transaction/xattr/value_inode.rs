@@ -1,5 +1,7 @@
 //! Allocation, validation and reference release of out-of-line value inodes.
 
+use alloc::borrow::Cow;
+
 use super::*;
 
 impl MetadataMutation<'_, '_> {
@@ -204,7 +206,11 @@ impl MetadataMutation<'_, '_> {
                         bytes.get_mut(start..end).ok_or(Error::DeviceRange)?,
                     )?
                 {
-                    let payload = self.file_block_bytes(block)?;
+                    let payload = if staged {
+                        Cow::Owned(self.file_block_bytes(block)?)
+                    } else {
+                        self.inspect_committed_file_block(block)?
+                    };
                     let count = end.checked_sub(start).ok_or(Error::ArithmeticOverflow)?;
                     memory::copy_exact(
                         bytes.get_mut(start..end).ok_or(Error::DeviceRange)?,
