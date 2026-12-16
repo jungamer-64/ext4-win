@@ -1141,3 +1141,93 @@ fn read_only_recovery_failure_and_cancellation_preserve_effects() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn legacy_orphan_recovery_accounts_for_external_block_and_value_inode() -> Result<()> {
+    let mut fixture = fixture_with_incompatible_features(0x400)?;
+    let file = fixture.b;
+    let node = NodeId::File(file);
+    let width = u64::from(fixture.epoch.geometry().block_size().bytes());
+    let local = XattrName::new(XattrNamespace::User, &[b'l'; 64])?;
+    let indirect = XattrName::new(XattrNamespace::User, &[b'r'; 64])?;
+    let local_value = [0x42; 1200];
+    let indirect_value = [0x71; 4097];
+    let released = 3;
+    fixture.mutate(|pass| {
+        let target = pass.file(file)?;
+        pass.reserve_file_allocation(
+            target,
+            FileAllocationSize::from_bytes((1 + released) * width),
+        )?;
+        let target = pass.node(node)?;
+        pass.set_xattr(target, local.clone(), XattrValue::new(&local_value)?)?;
+        pass.set_xattr(target, indirect.clone(), XattrValue::new(&indirect_value)?)
+    })?;
+
+    // These ordinary long names need a separate block. It holds both the
+    // first value's bytes and the second value's private inode reference.
+    let pointer = fixture_inode_offset(&fixture.disk, node)?
+        .checked_add(104)
+        .ok_or(Error::ArithmeticOverflow)?;
+    let block = fixture_u32(&fixture.disk.filesystem, pointer)?;
+    assert_ne!(block, 0);
+    let offset = u64::from(block)
+        .checked_mul(width)
+        .ok_or(Error::ArithmeticOverflow)?;
+    let start = usize::try_from(offset).map_err(|_| Error::ArithmeticOverflow)?;
+    let external = fixture
+        .disk
+        .filesystem
+        .get(start..)
+        .ok_or(Error::DeviceRange)?;
+    assert_eq!(fixture_u32(external, 0)?, 0xea02_0000);
+    assert_eq!(fixture_u32(external, 36)?, 0);
+    let value_inode = fixture_u32(external, 116)?;
+    assert_ne!(value_inode, 0);
+
+    let free = fixture.epoch.geometry().free_cluster_count().as_u64();
+    let before = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(before.allocation_size().bytes(), 7 * width);
+    track_legacy_chain_head(&mut fixture.disk, node)?;
+    let mut saw_external = false;
+    let mut wrote = false;
+    fixture
+        .disk
+        .mount_observing(MountAccess::ReadWrite, |_, boundary, _| {
+            match boundary {
+                MountBoundary::Lower(StorageRequest::Read {
+                    target: StorageTarget::Filesystem,
+                    offset: lower,
+                    buffer,
+                }) if lower.get() == offset && !wrote => {
+                    assert_eq!(u64::try_from(buffer.len()).ok(), Some(width));
+                    saw_external = true;
+                }
+                MountBoundary::Lower(StorageRequest::Write { .. }) => wrote = true,
+                _ => {}
+            }
+            Ok(())
+        })?;
+    assert!(saw_external);
+    fixture.remount()?;
+    let after = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(after.size(), before.size());
+    assert_eq!(after.allocation_size().bytes(), 4 * width);
+    assert_eq!(
+        fixture.epoch.geometry().free_cluster_count().as_u64(),
+        free + released
+    );
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, 1256)?, 0);
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, pointer)?, block);
+    let mut payload = [0];
+    fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut payload))?;
+    assert_eq!(payload, [b'b']);
+    for (name, expected) in [
+        (&local, local_value.as_slice()),
+        (&indirect, indirect_value.as_slice()),
+    ] {
+        let actual = fixture.read(|pass| pass.read_xattr(node, name))?;
+        assert_eq!(actual.as_ref().map(XattrValue::bytes), Some(expected));
+    }
+    Ok(())
+}

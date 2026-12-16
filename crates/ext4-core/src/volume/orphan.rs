@@ -451,14 +451,12 @@ impl InodeAllocation {
             if references > reference_budget {
                 return Err(Error::InvalidOrphanTracking);
             }
-            let mut bytes = memory::repeated_vec(
-                0,
-                usize::try_from(superblock.block_size().bytes())
-                    .map_err(|_| Error::ArithmeticOverflow)?,
-            )?;
-            volume
+            let block_size = superblock.block_size();
+            let width =
+                usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+            let bytes = volume
                 .device
-                .read_exact_at(superblock.block_size().offset_of(block)?, &mut bytes)?;
+                .read_exact_for_inspection(width, || block_size.offset_of(block))?;
             let xattrs = xattr_storage::parse_external_xattr_block(&bytes, block, &superblock)?;
             if quotas {
                 inode_charge = inode_charge
@@ -476,6 +474,8 @@ impl InodeAllocation {
                     .checked_add(xattrs.attribute_value_allocation(superblock)?.bytes())
                     .ok_or(Error::ArithmeticOverflow)?,
             );
+            drop(xattrs);
+            drop(bytes);
             allocation.add(superblock, block)?;
         }
         if allocation.size(superblock)? != data.allocation_size() {
