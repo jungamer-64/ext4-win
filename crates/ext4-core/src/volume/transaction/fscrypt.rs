@@ -40,17 +40,6 @@ impl MetadataMutation<'_, '_> {
         name: &'name Ext4Name,
         crypto: &mut dyn CryptographicOperation,
     ) -> Result<PreparedDirectoryLookup<'name>> {
-        let names = self.volume.superblock.name_semantics(parent)?;
-        if !parent.protection().is_encrypted() || matches!(name.bytes(), b"." | b"..") {
-            return Ok(PreparedDirectoryLookup::Plain(name));
-        }
-        match self.fscrypt_key_for_inode(parent) {
-            Ok(key) => PreparedDirectoryLookup::encrypted(name, names, key, crypto),
-            Err(Error::MissingEncryptionKey) => Ok(PreparedDirectoryLookup::NoKey(
-                FscryptNoKeyName::from_display(name.bytes())?.ok_or(Error::MissingEncryptionKey)?,
-            )),
-            Err(error) => Err(error),
-        }
     }
 
     /// Encodes a complete record while the plaintext and its directory key are both available.
