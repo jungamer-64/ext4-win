@@ -1,6 +1,5 @@
 //! Bounded directory walks with owned continuation across lower-I/O completions.
 
-use crate::disk::storage::OperationDevice;
 #[cfg(test)]
 use crate::disk_format::dir::DirectoryChecksum;
 #[cfg(test)]
@@ -28,14 +27,13 @@ use crate::volume::directory::{
     DirectoryCursorName, DirectoryScanCursor, DirectoryScanPosition, ScannedDirectoryEntry,
 };
 use crate::volume::node::{DirectoryEntry, DirectoryNode, DirectoryNodeId, NodeId};
-use crate::volume::session::{MountIdentity, MountedProfile, ReadObservations, ResourceVersion};
+use crate::volume::session::{MountedProfile, ResourceVersion};
 use crate::volume::view::EpochReadView;
 use alloc::vec::Vec;
 
 use super::htree::{HtreePath, HtreeReadRewind};
 use super::read::raw_directory_name_is_visible;
 
-use crate::disk::storage::{StorageTarget, StorageTranscript};
 use crate::disk_format::dir::DirectoryRecord;
 
 /// Maximum retained candidates in a cross-leaf hash collision run.
@@ -662,7 +660,7 @@ impl HashWalk {
                     candidates.try_push(candidate)?;
                 }
             }
-            memory::heap_sort_by(&mut candidates, |left, right| right.cmp(left))?;
+            crate::order::heap_sort_by(&mut candidates, |left, right| right.cmp(left))?;
             self.leaf = Some(candidates);
             return Ok(WalkStep::Progress);
         }
@@ -836,7 +834,9 @@ pub enum DirectoryReadTransition {
 /// used for a newly admitted walk. Unrelated publications preserve decoded progress.
 #[derive(Debug)]
 pub struct DirectoryReadOperation {
+    /// Retained raw reads and version dependencies.
     read: super::EpochReadOperation,
+    /// Decoded progress independent of raw metadata freshness.
     reader: DirectoryReader,
 }
 
@@ -854,13 +854,7 @@ impl DirectoryReadOperation {
         profile: &MountedProfile,
         node: NodeId,
     ) -> Result<super::EpochReadOperation> {
-        if profile.mount != self.mount {
-            return Err(Error::ReadConflict);
-        }
-        Ok(super::EpochReadOperation::entry(
-            profile,
-            self.observed.entry(self.reader.directory, node)?,
-        ))
+        self.read.project(profile, self.reader.directory, node)
     }
     /// Creates a read at a caller's committed cursor.
     #[must_use]
@@ -870,11 +864,8 @@ impl DirectoryReadOperation {
         cursor: DirectoryScanCursor,
     ) -> Self {
         Self {
-            mount: profile.mount,
-            observed: ReadObservations::new(),
-            metadata_stamp: None,
+            read: super::EpochReadOperation::new(profile),
             reader: DirectoryReader::new(directory, cursor),
-            storage: StorageTranscript::new(StorageTarget::Filesystem, profile.filesystem_length()),
         }
     }
 
@@ -882,51 +873,25 @@ impl DirectoryReadOperation {
     #[must_use]
     pub fn advance(
         mut self,
-        event: super::OperationEvent,
+        event: super::StorageEvent,
         context: super::CommittedReadContext<'_>,
         crypto: &mut dyn CryptographicOperation,
     ) -> DirectoryReadTransition {
-        let mut cache = context.cache;
-        let epoch = cache.epoch();
-        if self.mount != epoch.mount {
-            return DirectoryReadTransition::Complete(Err(Error::ReadConflict));
-        }
-        if matches!(event, super::OperationEvent::Admitted) {
-            self.observed.retain_directory(self.reader.directory);
-        }
-        match event {
-            super::OperationEvent::Admitted => {}
-            super::OperationEvent::StorageCompleted(completion) => {
-                if let Err(error) = self.storage.complete(completion) {
-                    return DirectoryReadTransition::Complete(Err(error));
-                }
-            }
-            super::OperationEvent::CancelRequested => {
-                return DirectoryReadTransition::Complete(Err(Error::OperationCancelled));
-            }
-            _ => return DirectoryReadTransition::Complete(Err(Error::DeviceIo)),
-        }
-        if !context.versions.revalidate_read(&self.observed) {
-            return DirectoryReadTransition::Complete(Err(Error::ReadConflict));
-        }
-        if self.metadata_stamp != Some(cache.stamp()) {
-            self.storage.refresh_metadata(cache.stamp());
-            self.metadata_stamp = Some(cache.stamp());
+        let mut context = context;
+        if let Err(error) = self
+            .read
+            .resume(event, &context, Some(self.reader.directory))
+        {
+            return DirectoryReadTransition::Complete(Err(error));
         }
         loop {
             let step = {
-                let device = OperationDevice::with_overlay(
-                    &mut self.storage,
-                    epoch,
-                    Some(cache.reborrow().into_block_access()),
-                );
-                let mut view =
-                    EpochReadView::observing(device, epoch, context.versions, &mut self.observed);
+                let mut view = self.read.view(&mut context);
                 self.reader.step(&mut view, crypto)
             };
             match step {
                 Err(Error::OperationSuspended) => {
-                    return match self.storage.take_pending_request() {
+                    return match self.read.filesystem.take_pending_request() {
                         Ok(request) => DirectoryReadTransition::SubmitLower {
                             request,
                             suspended: self,
@@ -939,12 +904,20 @@ impl DirectoryReadOperation {
                     return DirectoryReadTransition::Complete(Ok(self.reader.cursor));
                 }
                 Ok(ReaderStep::Progress) => {
-                    if let Err(error) = self.storage.retire_decoded_stage(RECENT_DIRECTORY_READS) {
+                    if let Err(error) = self
+                        .read
+                        .filesystem
+                        .retire_decoded_stage(RECENT_DIRECTORY_READS)
+                    {
                         return DirectoryReadTransition::Complete(Err(error));
                     }
                 }
                 Ok(ReaderStep::Entry(entry)) => {
-                    if let Err(error) = self.storage.retire_decoded_stage(RECENT_DIRECTORY_READS) {
+                    if let Err(error) = self
+                        .read
+                        .filesystem
+                        .retire_decoded_stage(RECENT_DIRECTORY_READS)
+                    {
                         return DirectoryReadTransition::Complete(Err(error));
                     }
                     return DirectoryReadTransition::Entry {
@@ -1139,7 +1112,7 @@ mod tests {
                         candidates.try_push(candidate)?;
                     }
                 }
-                memory::heap_sort_by(&mut candidates, |left, right| right.cmp(left))?;
+                crate::order::heap_sort_by(&mut candidates, |left, right| right.cmp(left))?;
                 walk.leaf = Some(candidates);
             }
             if let WalkStep::Entry(raw, _) = walk.consume_leaf()? {

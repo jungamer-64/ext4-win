@@ -68,18 +68,8 @@ impl MediaVerificationOperation {
 
     /// Advances an owned physical observation; malformed media is distinct from a different identity.
     #[must_use]
-    pub fn advance(
-        mut self: Box<Self>,
-        event: super::OperationEvent,
-    ) -> MediaVerificationTransition {
-        let accepted = match event {
-            super::OperationEvent::Admitted => Ok(()),
-            super::OperationEvent::StorageCompleted(completion) => {
-                self.physical.complete(completion)
-            }
-            super::OperationEvent::CancelRequested => Err(Error::OperationCancelled),
-            _ => Err(Error::DeviceIo),
-        };
+    pub fn advance(mut self: Box<Self>, event: super::StorageEvent) -> MediaVerificationTransition {
+        let accepted = event.accept(&mut self.physical);
         if let Err(error) = accepted {
             return MediaVerificationTransition::Complete(Err(error));
         }
@@ -174,7 +164,7 @@ mod tests {
             let MediaVerificationTransition::SubmitLower {
                 mut request,
                 suspended,
-            } = probe.advance(super::super::OperationEvent::Admitted)
+            } = probe.advance(super::super::StorageEvent::Admitted)
             else {
                 return Err(Error::DeviceIo);
             };
@@ -193,7 +183,7 @@ mod tests {
             let completion =
                 StorageCompletion::success(CompletedStorageTransfer::from_request(request), 1024);
             assert!(
-                matches!(suspended.advance(super::super::OperationEvent::StorageCompleted(completion)), MediaVerificationTransition::Complete(Ok(actual)) if actual == outcome)
+                matches!(suspended.advance(super::super::StorageEvent::StorageCompleted(completion)), MediaVerificationTransition::Complete(Ok(actual)) if actual == outcome)
             );
         }
         let probe = memory::try_box(MediaVerificationOperation::new(
@@ -202,7 +192,7 @@ mod tests {
             DeviceLength::from_bytes(4_194_304),
         ))?;
         let MediaVerificationTransition::SubmitLower { request, suspended } =
-            probe.advance(super::super::OperationEvent::Admitted)
+            probe.advance(super::super::StorageEvent::Admitted)
         else {
             return Err(Error::DeviceIo);
         };
@@ -211,7 +201,7 @@ mod tests {
             Error::DeviceIo,
         );
         assert!(matches!(
-            suspended.advance(super::super::OperationEvent::StorageCompleted(completion)),
+            suspended.advance(super::super::StorageEvent::StorageCompleted(completion)),
             MediaVerificationTransition::Complete(Err(Error::DeviceIo))
         ));
         Ok(())

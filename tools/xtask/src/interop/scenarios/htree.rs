@@ -1,6 +1,7 @@
 //! Indexed directory interoperability, durability cuts and enumeration workloads.
 
 use super::*;
+use ext4_core::CommittedReadPass;
 
 #[cfg(test)]
 mod tests;

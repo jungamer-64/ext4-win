@@ -306,7 +306,7 @@ fn dirty_primary_label_resolves_without_a_second_lower_read() -> Result<()> {
     let effects = fixture.disk.storage_effects;
     let next = fixture.coordinator.admit_mutation()?;
     let mut ready =
-        MutationResolveOperation::new(&fixture.profile).accept(OperationEvent::Admitted)?;
+        MutationResolveOperation::new(&fixture.profile).accept(StorageEvent::Admitted)?;
     let mut cache = MetadataCache::default();
     let mut crypto = PlainCrypto;
     let result = {

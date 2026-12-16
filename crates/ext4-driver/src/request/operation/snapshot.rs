@@ -68,13 +68,13 @@ impl MountedVolumeOperation for SnapshotWait {
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
         match event {
-            CompletionEvent::Core(OperationEvent::CancelRequested) => {
+            CompletionEvent::Dispatch(DispatchEvent::CancelRequested) => {
                 OperationTransition::Complete(
                     self.owned
                         .prepare_result(Err(Error::OperationCancelled.into())),
                 )
             }
-            CompletionEvent::Core(OperationEvent::Admitted) => {
+            CompletionEvent::Dispatch(DispatchEvent::Admitted) => {
                 if access.storage_access().snapshot_phase() == SnapshotPhase::Open {
                     OperationTransition::ReadmitCaptured { owned: self.owned }
                 } else {
@@ -239,7 +239,7 @@ impl MountedVolumeOperation for SnapshotOperation {
     ) -> OperationTransition {
         let state = core::mem::replace(&mut self.state, SnapshotState::Terminal);
         match (state, event) {
-            (SnapshotState::Ready(owned), CompletionEvent::Core(OperationEvent::Admitted)) => {
+            (SnapshotState::Ready(owned), CompletionEvent::Dispatch(DispatchEvent::Admitted)) => {
                 let mut lease = match access.storage_access().begin_snapshot() {
                     Ok(lease) => lease,
                     Err(error) => {
@@ -262,7 +262,7 @@ impl MountedVolumeOperation for SnapshotOperation {
             }
             (
                 SnapshotState::Ready(owned),
-                CompletionEvent::Core(OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             ) => OperationTransition::Complete(
                 owned.prepare_result(Err(Error::OperationCancelled.into())),
             ),
@@ -345,7 +345,7 @@ impl MountedVolumeOperation for SnapshotOperation {
                     lease,
                     work: SnapshotPhaseWork::Media(expected),
                 },
-                CompletionEvent::Core(OperationEvent::StorageCompleted(completion)),
+                CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(completion)),
             ) => match expected.complete(completion) {
                 Ok(()) => self.lower(owned, lease),
                 Err(error) => Self::finish(owned, lease, Err(error.into())),
@@ -360,7 +360,7 @@ impl MountedVolumeOperation for SnapshotOperation {
             ) => Self::finish(owned, lease, Ok(IrpCompletion::native_status(status))),
             (
                 SnapshotState::Active { owned, lease, .. },
-                CompletionEvent::Core(OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             ) => Self::finish(owned, lease, Err(Error::OperationCancelled.into())),
             (SnapshotState::Active { owned, lease, .. }, CompletionEvent::VolumeFailed(error)) => {
                 Self::finish(owned, lease, Err(error))

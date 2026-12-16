@@ -171,7 +171,7 @@ impl MountedVolumeOperation for QueryRemoveOperation {
     ) -> OperationTransition {
         let state = core::mem::replace(&mut self.state, QueryState::Terminal);
         match (state, event) {
-            (QueryState::Ready(owned), CompletionEvent::Core(OperationEvent::Admitted)) => {
+            (QueryState::Ready(owned), CompletionEvent::Dispatch(DispatchEvent::Admitted)) => {
                 match access.prepare_query_removal() {
                     Ok(preparation) => self.wait(owned, preparation, QueryBarrier::BeforeCache),
                     Err(error) => OperationTransition::Complete(owned.prepare_result(Err(error))),
@@ -234,7 +234,7 @@ impl MountedVolumeOperation for QueryRemoveOperation {
                     target,
                     expected,
                 },
-                CompletionEvent::Core(OperationEvent::StorageCompleted(completion)),
+                CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(completion)),
             ) => {
                 if let Err(error) = expected.complete(completion) {
                     return OperationTransition::Complete(
@@ -256,7 +256,7 @@ impl MountedVolumeOperation for QueryRemoveOperation {
                 | QueryState::Waiting { owned, .. }
                 | QueryState::Draining { owned, .. }
                 | QueryState::Flushing { owned, .. },
-                CompletionEvent::Core(OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             ) => OperationTransition::Complete(
                 owned.prepare_result(Err(DriverError::from(Error::OperationCancelled))),
             ),

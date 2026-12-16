@@ -6,6 +6,7 @@ use super::journal_fixtures::{
     parse_journal_fixture_manifest,
 };
 use super::*;
+use ext4_core::CommittedReadPass;
 use ext4_core::{
     DeviceWriteAccess, Ext4Gid, Ext4ProjectId, Ext4Uid, MountAccess, QuotaSubject, ReadOnlyRecovery,
 };
@@ -243,7 +244,7 @@ fn core_observation(
         return Err(io::Error::other("RO epoch admitted media mutation").into());
     }
     let mut operation = ext4_core::EpochReadOperation::new(&profile);
-    let mut event = ext4_core::OperationEvent::Admitted;
+    let mut event = ext4_core::StorageEvent::Admitted;
     let payload = loop {
         let mut crypto = UnkeyedCryptographicOperation;
         match operation.run(
@@ -278,7 +279,7 @@ fn core_observation(
             },
         ) {
             ext4_core::ReadTransition::SubmitLower { request, suspended } => {
-                event = ext4_core::OperationEvent::StorageCompleted(complete_file_request(
+                event = ext4_core::StorageEvent::StorageCompleted(complete_file_request(
                     &mut storage,
                     request,
                 )?);

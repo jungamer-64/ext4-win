@@ -538,7 +538,7 @@ impl CompletionReactor {
             self.set_ready_operation_event(
                 index,
                 scheduled.into_operation(),
-                CompletionEvent::Core(OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             );
             return;
         }
@@ -595,7 +595,7 @@ impl CompletionReactor {
                     self.set_ready_operation_event(
                         index,
                         operation,
-                        CompletionEvent::Core(OperationEvent::Admitted),
+                        CompletionEvent::Dispatch(DispatchEvent::Admitted),
                     );
                     continue;
                 }
@@ -603,7 +603,7 @@ impl CompletionReactor {
                     self.set_ready_operation_event(
                         index,
                         operation,
-                        CompletionEvent::Core(OperationEvent::TimerElapsed),
+                        CompletionEvent::Dispatch(DispatchEvent::TimerElapsed),
                     );
                     continue;
                 }
@@ -631,7 +631,7 @@ impl CompletionReactor {
                 self.set_ready_operation_event(
                     index,
                     scheduled.into_operation(),
-                    CompletionEvent::Core(OperationEvent::CancelRequested),
+                    CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
                 );
                 continue;
             }

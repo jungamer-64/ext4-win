@@ -500,7 +500,7 @@ impl CompletionReactor {
             self.set_ready_operation_event(
                 index,
                 scheduled.into_operation(),
-                CompletionEvent::Core(OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             );
             return;
         }
@@ -573,9 +573,9 @@ impl CompletionReactor {
         self.set_ready_operation_event(
             index,
             suspended,
-            CompletionEvent::Core(OperationEvent::StorageCompleted(
-                failed_unsubmitted_request(request, error),
-            )),
+            CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(failed_unsubmitted_request(
+                request, error,
+            ))),
         );
     }
 
@@ -590,7 +590,7 @@ impl CompletionReactor {
         self.set_ready_operation_event(
             index,
             suspended,
-            CompletionEvent::Core(OperationEvent::DeviceLengthCompleted(Err(
+            CompletionEvent::Dispatch(DispatchEvent::DeviceLengthCompleted(Err(
                 driver_error_to_core(error),
             ))),
         );
@@ -614,7 +614,7 @@ impl CompletionReactor {
                 .set_ready_operation_event(
                     index,
                     suspended,
-                    CompletionEvent::Core(OperationEvent::DeviceWriteAccessCompleted(
+                    CompletionEvent::Dispatch(DispatchEvent::DeviceWriteAccessCompleted(
                         result.map_err(driver_error_to_core),
                     )),
                 ),
@@ -622,7 +622,7 @@ impl CompletionReactor {
                 Ok(length) => self.set_ready_operation_event(
                     index,
                     suspended,
-                    CompletionEvent::Core(OperationEvent::DeviceLengthCompleted(Ok(length))),
+                    CompletionEvent::Dispatch(DispatchEvent::DeviceLengthCompleted(Ok(length))),
                 ),
                 Err(error) => self.set_ready_length_failure(index, suspended, error),
             },
@@ -730,7 +730,7 @@ impl CompletionReactor {
                     self.set_ready_operation_event(
                         index,
                         scheduled.into_operation(),
-                        CompletionEvent::Core(OperationEvent::StorageCompleted(completion)),
+                        CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(completion)),
                     );
                 }
                 Ok(StorageCommandStep::Failed(failed)) => {
@@ -762,7 +762,7 @@ impl CompletionReactor {
                             self.set_ready_operation_event(
                                 index,
                                 suspended,
-                                CompletionEvent::Core(OperationEvent::StorageCompleted(
+                                CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(
                                     failed_unsubmitted_request(request, domain_error),
                                 )),
                             );

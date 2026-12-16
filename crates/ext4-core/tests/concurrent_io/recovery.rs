@@ -1032,11 +1032,11 @@ fn read_only_recovery_failure_and_cancellation_preserve_effects() -> Result<()> 
         );
         let mut probe = Box::try_new(MountProbeOperation::new(length))
             .map_err(|_| Error::OutOfMemory)?
-            .advance(OperationEvent::Admitted);
+            .advance(StorageEvent::Admitted);
         let prepared = loop {
             probe = match probe {
                 MountProbeTransition::SubmitLower { request, suspended } => {
-                    suspended.advance(OperationEvent::StorageCompleted(disk.complete(request)?))
+                    suspended.advance(StorageEvent::StorageCompleted(disk.complete(request)?))
                 }
                 MountProbeTransition::Complete(result) => break result?,
             };
@@ -1052,7 +1052,7 @@ fn read_only_recovery_failure_and_cancellation_preserve_effects() -> Result<()> 
             now,
         )?)
         .map_err(|_| Error::OutOfMemory)?
-        .advance(OperationEvent::Admitted, now);
+        .advance(MountEvent::Admitted, now);
         let mut interruptions = 0;
         loop {
             step = match step {
@@ -1067,7 +1067,7 @@ fn read_only_recovery_failure_and_cancellation_preserve_effects() -> Result<()> 
                         // The read was never submitted; all preceding effects were acknowledged.
                         drop(request);
                         interruptions += 1;
-                        step = suspended.advance(OperationEvent::CancelRequested, now);
+                        step = suspended.advance(MountEvent::CancelRequested, now);
                         continue;
                     }
                     if !read
@@ -1078,7 +1078,7 @@ fn read_only_recovery_failure_and_cancellation_preserve_effects() -> Result<()> 
                         // replaced by cancellation. The mount cannot infer the completed effect.
                         drop(disk.complete(request)?);
                         interruptions += 1;
-                        step = suspended.advance(OperationEvent::CancelRequested, now);
+                        step = suspended.advance(MountEvent::CancelRequested, now);
                         continue;
                     }
                     let completion = if read || media == MountMediaOutcome::RecoveryIncomplete {
@@ -1090,7 +1090,7 @@ fn read_only_recovery_failure_and_cancellation_preserve_effects() -> Result<()> 
                             Error::DeviceIo,
                         )
                     };
-                    suspended.advance(OperationEvent::StorageCompleted(completion), now)
+                    suspended.advance(MountEvent::StorageCompleted(completion), now)
                 }
                 MountTransition::DiscoverExternalJournal {
                     requirement,
@@ -1104,14 +1104,14 @@ fn read_only_recovery_failure_and_cancellation_preserve_effects() -> Result<()> 
                         length,
                     ))
                     .map_err(|_| Error::OutOfMemory)?
-                    .advance(OperationEvent::Admitted);
+                    .advance(StorageEvent::Admitted);
                     let token = loop {
                         probe = match probe {
                             ext4_core::ExternalJournalProbeTransition::SubmitLower {
                                 request,
                                 suspended,
                             } => suspended
-                                .advance(OperationEvent::StorageCompleted(disk.complete(request)?)),
+                                .advance(StorageEvent::StorageCompleted(disk.complete(request)?)),
                             ext4_core::ExternalJournalProbeTransition::Complete(result) => {
                                 match result? {
                                     ext4_core::ExternalJournalProbeOutcome::Match(token) => {

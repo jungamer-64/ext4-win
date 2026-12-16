@@ -33,7 +33,7 @@ impl MountedVolumeOperation for ControlOperation {
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
         match (*self, event) {
-            (Self::Ready(mut owned), CompletionEvent::Core(OperationEvent::Admitted)) => {
+            (Self::Ready(mut owned), CompletionEvent::Dispatch(DispatchEvent::Admitted)) => {
                 let work =
                     match crate::request::volume_info::prepare_control(owned.request(), access) {
                         Ok(work) => work,
@@ -55,7 +55,7 @@ impl MountedVolumeOperation for ControlOperation {
             ),
             (
                 Self::Ready(owned) | Self::Saving(owned),
-                CompletionEvent::Core(OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             ) => OperationTransition::Complete(
                 owned.prepare_result(Err(Error::OperationCancelled.into())),
             ),

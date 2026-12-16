@@ -381,7 +381,7 @@ impl ReadRequestOperation {
             owned,
             read: EpochReadOperation::new(access.mounted_profile()),
         };
-        CompletionEvent::Core(OperationEvent::Admitted)
+        CompletionEvent::Dispatch(DispatchEvent::Admitted)
     }
 }
 
@@ -415,8 +415,8 @@ impl MountedVolumeOperation for ReadRequestOperation {
             let state = core::mem::replace(&mut self.state, ReadOperationState::Terminal);
             let (mut owned, read, core_event, cache_prepared) = match (state, event) {
                 (ReadOperationState::CheckingOplock { owned, read, check }, event) => {
-                    return match event.into_core() {
-                        OperationEvent::Admitted => {
+                    return match event.into_dispatch() {
+                        DispatchEvent::Admitted => {
                             self.state = ReadOperationState::OplockDelegated { read };
                             OperationTransition::CheckOplock {
                                 check,
@@ -424,39 +424,39 @@ impl MountedVolumeOperation for ReadRequestOperation {
                                 suspended: self,
                             }
                         }
-                        OperationEvent::CancelRequested => {
+                        DispatchEvent::CancelRequested => {
                             Self::complete(owned, Err(DriverError::from(Error::OperationCancelled)))
                         }
-                        OperationEvent::TimerElapsed
-                        | OperationEvent::StorageCompleted(_)
-                        | OperationEvent::DeviceWriteAccessCompleted(_)
-                        | OperationEvent::DeviceLengthCompleted(_)
-                        | OperationEvent::IntentGranted(_)
-                        | OperationEvent::CommitGranted(_)
-                        | OperationEvent::VisibilityGranted(_)
-                        | OperationEvent::CheckpointGranted(_) => {
+                        DispatchEvent::TimerElapsed
+                        | DispatchEvent::StorageCompleted(_)
+                        | DispatchEvent::DeviceWriteAccessCompleted(_)
+                        | DispatchEvent::DeviceLengthCompleted(_)
+                        | DispatchEvent::IntentGranted(_)
+                        | DispatchEvent::CommitGranted(_)
+                        | DispatchEvent::VisibilityGranted(_)
+                        | DispatchEvent::CheckpointGranted(_) => {
                             Self::complete(owned, Err(DriverError::InternalInvariantViolation))
                         }
                     };
                 }
-                (ReadOperationState::OplockReady { owned, read, status }, event) => match event.into_core() {
-                        OperationEvent::Admitted if status >= STATUS_SUCCESS => {
-                            (owned, read, OperationEvent::Admitted, false)
+                (ReadOperationState::OplockReady { owned, read, status }, event) => match event.into_dispatch() {
+                        DispatchEvent::Admitted if status >= STATUS_SUCCESS => {
+                            (owned, read, DispatchEvent::Admitted, false)
                         }
-                        OperationEvent::Admitted => {
+                        DispatchEvent::Admitted => {
                             return Self::complete(owned, Err(DriverError::OplockFailure(status)));
                         }
-                        OperationEvent::CancelRequested => {
+                        DispatchEvent::CancelRequested => {
                             return Self::complete(owned, Err(Error::OperationCancelled.into()));
                         }
-                        OperationEvent::TimerElapsed
-                        | OperationEvent::StorageCompleted(_)
-                        | OperationEvent::DeviceWriteAccessCompleted(_)
-                        | OperationEvent::DeviceLengthCompleted(_)
-                        | OperationEvent::IntentGranted(_)
-                        | OperationEvent::CommitGranted(_)
-                        | OperationEvent::VisibilityGranted(_)
-                        | OperationEvent::CheckpointGranted(_) => {
+                        DispatchEvent::TimerElapsed
+                        | DispatchEvent::StorageCompleted(_)
+                        | DispatchEvent::DeviceWriteAccessCompleted(_)
+                        | DispatchEvent::DeviceLengthCompleted(_)
+                        | DispatchEvent::IntentGranted(_)
+                        | DispatchEvent::CommitGranted(_)
+                        | DispatchEvent::VisibilityGranted(_)
+                        | DispatchEvent::CheckpointGranted(_) => {
                             return Self::complete(owned, Err(DriverError::InternalInvariantViolation));
                         }
                 },
@@ -486,7 +486,7 @@ impl MountedVolumeOperation for ReadRequestOperation {
                     ReadOperationState::FlushingRanges { owned, read },
                     CompletionEvent::PassiveCompleted(PassiveWorkCompletion::Flush(result)),
                 ) => match result {
-                    Ok(()) => (owned, read, OperationEvent::Admitted, true),
+                    Ok(()) => (owned, read, DispatchEvent::Admitted, true),
                     Err(DriverError::PlanRevalidationRequired) => {
                         event = self.restart_current_read(owned, access);
                         continue;
@@ -497,7 +497,7 @@ impl MountedVolumeOperation for ReadRequestOperation {
                     }
                 },
                 (ReadOperationState::Running { owned, read }, event) => {
-                    (owned, read, event.into_core(), false)
+                    (owned, read, event.into_dispatch(), false)
                 }
                 _ => {
                     crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
@@ -505,7 +505,7 @@ impl MountedVolumeOperation for ReadRequestOperation {
                 }
             };
             if !cache_prepared
-                && matches!(core_event, OperationEvent::Admitted)
+                && matches!(core_event, DispatchEvent::Admitted)
                 && matches!(owned.actor_request(), crate::irp::ActorRequest::Captured(
                     crate::irp::PreparedRequest::AllocationQuery {
                         start: crate::irp::AllocationStart::Ranges { start, end }, ..
@@ -533,7 +533,7 @@ impl MountedVolumeOperation for ReadRequestOperation {
                 };
             }
             if !cache_prepared
-                && matches!(core_event, OperationEvent::Admitted)
+                && matches!(core_event, DispatchEvent::Admitted)
                 && matches!(self.request, PreparedReadRequest::Data(_))
             {
                 let PreparedReadRequest::Data(authority) = &self.request else {
@@ -582,7 +582,7 @@ impl MountedVolumeOperation for ReadRequestOperation {
             let allocation_scratch = &mut self.allocation_scratch;
             let transition = access.with_metadata_cache(|cache, access| {
                 read.run(
-                    core_event,
+                    core_event.into_storage(),
                     match access.committed_read(cache) {
                         Ok(context) => context,
                         Err(error) => return ReadTransition::Complete(Ok(Err(error))),

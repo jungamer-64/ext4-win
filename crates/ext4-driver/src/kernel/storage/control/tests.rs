@@ -102,11 +102,11 @@ fn admitted_request() -> DriverResult<(TrimRequest, PendingTrim, MutationCoordin
     );
     let mut probe = Box::try_new(ext4_core::MountProbeOperation::new(length))
         .map_err(|_| DriverError::InsufficientResources)?
-        .advance(ext4_core::OperationEvent::Admitted);
+        .advance(ext4_core::StorageEvent::Admitted);
     let prepared = loop {
         probe = match probe {
             ext4_core::MountProbeTransition::SubmitLower { request, suspended } => suspended
-                .advance(ext4_core::OperationEvent::StorageCompleted(transfer(
+                .advance(ext4_core::StorageEvent::StorageCompleted(transfer(
                     request,
                     &mut filesystem,
                     &mut journal,
@@ -123,13 +123,13 @@ fn admitted_request() -> DriverResult<(TrimRequest, PendingTrim, MutationCoordin
         now,
     )?)
     .map_err(|_| DriverError::InsufficientResources)?
-    .advance(ext4_core::OperationEvent::Admitted, now);
+    .advance(ext4_core::MountEvent::Admitted, now);
     let mounted = loop {
         step = match step {
             ext4_core::MountTransition::SubmitLower { request, suspended }
             | ext4_core::MountTransition::SubmitOwnership { request, suspended } => suspended
                 .advance(
-                    ext4_core::OperationEvent::StorageCompleted(transfer(
+                    ext4_core::MountEvent::StorageCompleted(transfer(
                         request,
                         &mut filesystem,
                         &mut journal,
@@ -148,13 +148,13 @@ fn admitted_request() -> DriverResult<(TrimRequest, PendingTrim, MutationCoordin
                     length,
                 ))
                 .map_err(|_| DriverError::InsufficientResources)?
-                .advance(ext4_core::OperationEvent::Admitted);
+                .advance(ext4_core::StorageEvent::Admitted);
                 let validated = loop {
                     probe = match probe {
                         ext4_core::ExternalJournalProbeTransition::SubmitLower {
                             request,
                             suspended,
-                        } => suspended.advance(ext4_core::OperationEvent::StorageCompleted(
+                        } => suspended.advance(ext4_core::StorageEvent::StorageCompleted(
                             transfer(request, &mut filesystem, &mut journal)?,
                         )),
                         ext4_core::ExternalJournalProbeTransition::Complete(result) => {
@@ -188,11 +188,11 @@ fn admitted_request() -> DriverResult<(TrimRequest, PendingTrim, MutationCoordin
         ext4_core::TrimCursor::start(),
         ext4_core::TrimAlignment::new(512)?,
     );
-    let mut event = ext4_core::OperationEvent::Admitted;
+    let mut event = ext4_core::StorageEvent::Admitted;
     let selection = loop {
         match operation.advance(event, coordinator.read_context(cache.access(&epoch))?) {
             ext4_core::TrimScanTransition::SubmitLower { request, suspended } => {
-                event = ext4_core::OperationEvent::StorageCompleted(transfer(
+                event = ext4_core::StorageEvent::StorageCompleted(transfer(
                     request,
                     &mut filesystem,
                     &mut journal,

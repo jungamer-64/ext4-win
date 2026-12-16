@@ -198,11 +198,11 @@ impl MountedVolumeOperation for RawVolumeOperation {
         event: CompletionEvent,
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
-        let event = event.into_core();
+        let event = event.into_dispatch();
         let state = core::mem::replace(&mut self.state, RawVolumeOperationState::Terminal);
         match state {
             RawVolumeOperationState::Ready(mut owned) => match event {
-                OperationEvent::Admitted => {
+                DispatchEvent::Admitted => {
                     let prepared = match crate::request::file_info::prepare_raw_volume_transfer(
                         owned.request(),
                         self.kind,
@@ -224,17 +224,17 @@ impl MountedVolumeOperation for RawVolumeOperation {
                         self.submit_prepared(owned)
                     }
                 }
-                OperationEvent::CancelRequested => {
+                DispatchEvent::CancelRequested => {
                     self.complete(owned, Err(DriverError::from(Error::OperationCancelled)))
                 }
-                OperationEvent::TimerElapsed
-                | OperationEvent::StorageCompleted(_)
-                | OperationEvent::DeviceWriteAccessCompleted(_)
-                | OperationEvent::DeviceLengthCompleted(_)
-                | OperationEvent::IntentGranted(_)
-                | OperationEvent::CommitGranted(_)
-                | OperationEvent::VisibilityGranted(_)
-                | OperationEvent::CheckpointGranted(_) => {
+                DispatchEvent::TimerElapsed
+                | DispatchEvent::StorageCompleted(_)
+                | DispatchEvent::DeviceWriteAccessCompleted(_)
+                | DispatchEvent::DeviceLengthCompleted(_)
+                | DispatchEvent::IntentGranted(_)
+                | DispatchEvent::CommitGranted(_)
+                | DispatchEvent::VisibilityGranted(_)
+                | DispatchEvent::CheckpointGranted(_) => {
                     self.complete(owned, Err(DriverError::InternalInvariantViolation))
                 }
             },
@@ -245,10 +245,10 @@ impl MountedVolumeOperation for RawVolumeOperation {
                 expected,
                 write_through,
             } => {
-                if matches!(event, OperationEvent::CancelRequested) {
+                if matches!(event, DispatchEvent::CancelRequested) {
                     return self.complete(owned, Err(DriverError::from(Error::OperationCancelled)));
                 }
-                let OperationEvent::StorageCompleted(completion) = event else {
+                let DispatchEvent::StorageCompleted(completion) = event else {
                     return self.complete(owned, Err(DriverError::InternalInvariantViolation));
                 };
                 let transfer = match expected.complete_transfer(completion) {
@@ -313,7 +313,7 @@ impl MountedVolumeOperation for RawVolumeOperation {
                 completed,
                 expected,
             } => {
-                let OperationEvent::StorageCompleted(completion) = event else {
+                let DispatchEvent::StorageCompleted(completion) = event else {
                     target.mark_write_uncertain(completed);
                     self.trace.record_status(
                         OperationalPath::RawFlush,

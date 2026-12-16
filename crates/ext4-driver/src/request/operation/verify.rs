@@ -83,7 +83,7 @@ impl MountedVolumeOperation for VerifyOperation {
             crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                 .bugcheck();
         };
-        match probe.advance(event.into_core()) {
+        match probe.advance(event.into_dispatch().into_storage()) {
             MediaVerificationTransition::SubmitLower { request, suspended } => {
                 self.state = VerifyState::Reading {
                     owned,
@@ -197,7 +197,7 @@ impl MountedVolumeOperation for VerifyAdmissionOperation {
         ) {
             (
                 VerifyAdmissionState::Ready { owned, query },
-                CompletionEvent::Core(OperationEvent::Admitted),
+                CompletionEvent::Dispatch(DispatchEvent::Admitted),
             ) => {
                 self.state = VerifyAdmissionState::Waiting(owned);
                 OperationTransition::VerifyMedia {
@@ -207,7 +207,7 @@ impl MountedVolumeOperation for VerifyAdmissionOperation {
             }
             (
                 VerifyAdmissionState::Ready { owned, .. } | VerifyAdmissionState::Waiting(owned),
-                CompletionEvent::Core(OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             ) => OperationTransition::Complete(
                 owned.prepare_result(Err(DriverError::from(Error::OperationCancelled))),
             ),

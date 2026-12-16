@@ -5,7 +5,7 @@
 use ext4_core::{
     CompletedStorageTransfer, DeviceLength, Error, ExternalJournalProbeOperation,
     ExternalJournalProbeOutcome, ExternalJournalProbeTransition, FscryptKeySet, MountAccess,
-    MountTransition, OperationEvent, ReadOnlyRecovery, StorageCompletion, StorageRequest,
+    MountEvent, MountTransition, ReadOnlyRecovery, StorageCompletion, StorageEvent, StorageRequest,
     StorageTarget,
 };
 use std::boxed::Box;
@@ -209,13 +209,13 @@ fn run_mount(
     )) else {
         return MountOutcome::Rejected;
     };
-    let mut probe = probe.advance(OperationEvent::Admitted);
+    let mut probe = probe.advance(StorageEvent::Admitted);
     let mut prepared = None;
     for _ in 0..MAX_STEPS {
         probe = match probe {
             ext4_core::MountProbeTransition::SubmitLower { request, suspended } => {
                 let completion = devices.complete(request);
-                suspended.advance(OperationEvent::StorageCompleted(completion))
+                suspended.advance(StorageEvent::StorageCompleted(completion))
             }
             ext4_core::MountProbeTransition::Complete(result) => {
                 match result {
@@ -246,7 +246,7 @@ fn run_mount(
     let Ok(operation) = Box::try_new(operation) else {
         return MountOutcome::Rejected;
     };
-    let mut transition = operation.advance(OperationEvent::Admitted, now);
+    let mut transition = operation.advance(MountEvent::Admitted, now);
     for _step in 0..MAX_STEPS {
         match transition {
             MountTransition::SubmitLower { request, suspended }
@@ -258,7 +258,7 @@ fn run_mount(
                     );
                 }
                 transition = suspended.advance(
-                    OperationEvent::StorageCompleted(devices.complete(request)),
+                    MountEvent::StorageCompleted(devices.complete(request)),
                     ext4_core::MmpTime::new(millis, 0),
                 );
             }
@@ -287,10 +287,8 @@ fn run_mount(
             }
             MountTransition::WaitForTimer { seconds, suspended } => {
                 millis = millis.saturating_add(u64::from(seconds).saturating_mul(1000));
-                transition = suspended.advance(
-                    OperationEvent::TimerElapsed,
-                    ext4_core::MmpTime::new(millis, 0),
-                );
+                transition =
+                    suspended.advance(MountEvent::TimerElapsed, ext4_core::MmpTime::new(millis, 0));
             }
             MountTransition::Complete(result) => {
                 return if result.is_ok() {
@@ -314,12 +312,12 @@ fn validate_external_journal(
     else {
         return ExternalValidation::Rejected;
     };
-    let mut transition = operation.advance(OperationEvent::Admitted);
+    let mut transition = operation.advance(StorageEvent::Admitted);
     for _step in 0..MAX_STEPS {
         match transition {
             ExternalJournalProbeTransition::SubmitLower { request, suspended } => {
                 transition =
-                    suspended.advance(OperationEvent::StorageCompleted(devices.complete(request)));
+                    suspended.advance(StorageEvent::StorageCompleted(devices.complete(request)));
             }
             ExternalJournalProbeTransition::Complete(Ok(ExternalJournalProbeOutcome::Match(
                 validated,

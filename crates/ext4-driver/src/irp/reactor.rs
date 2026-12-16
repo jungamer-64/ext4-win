@@ -44,7 +44,7 @@ use core::fmt;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
-use ext4_core::{OperationEvent, StorageRequest};
+use ext4_core::StorageRequest;
 use wdk_sys::{LIST_ENTRY, NTSTATUS, PIRP, PLIST_ENTRY, PVOID};
 #[cfg(not(test))]
 use wdk_sys::{PIO_CSQ, STATUS_SUCCESS};
@@ -202,14 +202,72 @@ impl BarrierPermit {
     }
 }
 
+/// The reactor delivers scheduler grants and device query results only to
+/// Windows operations. A storage continuation cannot consume either kind.
+#[derive(Debug)]
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "the host harness omits the kernel timer, device-query callbacks and live scheduler grant producers"
+    )
+)]
+pub(crate) enum DispatchEvent {
+    /// A complete operation-owned monotonic delay elapsed.
+    TimerElapsed,
+    /// First admission into a scheduler lane.
+    Admitted,
+    /// One lower-storage transfer whose IRP and buffer are no longer used by the lower stack.
+    StorageCompleted(ext4_core::StorageCompletion),
+    /// Mount-time lower device-length query completed through its private IRP envelope.
+    DeviceLengthCompleted(ext4_core::Result<ext4_core::DeviceLength>),
+    /// Physical write availability queried independently of filesystem mount policy.
+    DeviceWriteAccessCompleted(ext4_core::Result<ext4_core::DeviceWriteAccess>),
+    /// Top-level cancellation observed by the active-operation lane.
+    CancelRequested,
+    /// The complete mutation resource set was acquired atomically.
+    IntentGranted(ext4_core::MutationLease),
+    /// The journal commit slot was granted.
+    CommitGranted(ext4_core::CommitLease),
+    /// The short durable-epoch visibility gate was granted.
+    VisibilityGranted(ext4_core::VisibilityLease),
+    /// The checkpoint slot was granted independently of visibility.
+    CheckpointGranted(ext4_core::CheckpointLease),
+}
+
+impl DispatchEvent {
+    /// Only an armed delay or a device operation can resume the mount state machine.
+    pub(crate) fn into_mount(self) -> ext4_core::MountEvent {
+        use ext4_core::MountEvent;
+        match self {
+            Self::TimerElapsed => MountEvent::TimerElapsed,
+            Self::Admitted => MountEvent::Admitted,
+            Self::StorageCompleted(completion) => MountEvent::StorageCompleted(completion),
+            Self::CancelRequested => MountEvent::CancelRequested,
+            _ => KernelWideInconsistency::completion_reactor_state_corruption().bugcheck(),
+        }
+    }
+
+    /// Storage-only phases own no grant wait or device-control continuation.
+    pub(crate) fn into_storage(self) -> ext4_core::StorageEvent {
+        use ext4_core::StorageEvent;
+        match self {
+            Self::Admitted => StorageEvent::Admitted,
+            Self::StorageCompleted(completion) => StorageEvent::StorageCompleted(completion),
+            Self::CancelRequested => StorageEvent::CancelRequested,
+            _ => KernelWideInconsistency::completion_reactor_state_corruption().bugcheck(),
+        }
+    }
+}
+
 /// Events owned by the Windows executor, including failures with native status semantics.
 ///
 /// `VolumeFailed` reports a rejected grant or wait, including visibility and checkpoint
 /// requests after commit. It does not stand in for the return of a submitted lower request.
 #[derive(Debug)]
 pub(crate) enum CompletionEvent {
-    /// A filesystem event with its original consuming grant or lower completion.
-    Core(OperationEvent),
+    /// A reactor stimulus carrying its original consuming grant or lower completion.
+    Dispatch(DispatchEvent),
     /// A handle or durability barrier has released this operation.
     BarrierReleased(BarrierPermit),
     /// One PASSIVE_LEVEL native work item returned to the unique reactor owner.
@@ -234,16 +292,16 @@ impl CompletionEvent {
             Self::PassiveCompleted(_) | Self::TrimCompleted { .. } | Self::SnapshotCompleted(_) => {
                 self
             }
-            _ if cancelled => Self::Core(OperationEvent::CancelRequested),
+            _ if cancelled => Self::Dispatch(DispatchEvent::CancelRequested),
             _ => self,
         }
     }
 
     /// Extracts an event for an operation that never waits on native work or scheduler barriers.
     /// A native wait failure routed to such an operation is reactor state corruption.
-    pub(crate) fn into_core(self) -> OperationEvent {
+    pub(crate) fn into_dispatch(self) -> DispatchEvent {
         match self {
-            Self::Core(event) => event,
+            Self::Dispatch(event) => event,
             Self::BarrierReleased(_)
             | Self::PassiveCompleted(_)
             | Self::VolumeFailed(_)
@@ -279,7 +337,7 @@ pub(crate) trait ControlDeviceOperation: fmt::Debug + Send + 'static {
     /// Consumes one control-device event without any mounted-volume authority.
     fn advance_control(
         self: Box<Self>,
-        event: OperationEvent,
+        event: DispatchEvent,
         catalog: &mut crate::administration::MountDirectory<'_>,
     ) -> OperationTransition;
 
@@ -1217,10 +1275,10 @@ impl CompletionReactor {
                     scheduler.install(identity, admission.scheduler_admission(), cancelled)?;
                 Some(SlotPayload::Ready {
                     operation,
-                    event: CompletionEvent::Core(if start == AdmissionStart::Cancelled {
-                        OperationEvent::CancelRequested
+                    event: CompletionEvent::Dispatch(if start == AdmissionStart::Cancelled {
+                        DispatchEvent::CancelRequested
                     } else {
-                        OperationEvent::Admitted
+                        DispatchEvent::Admitted
                     }),
                 })
             });
@@ -1474,7 +1532,7 @@ impl CompletionReactor {
                         match admission {
                             Ok(operation) => self.with_target(|target| {
                                 operation.advance(
-                                    CompletionEvent::Core(OperationEvent::Admitted),
+                                    CompletionEvent::Dispatch(DispatchEvent::Admitted),
                                     target,
                                 )
                             }),
@@ -1694,7 +1752,7 @@ impl CompletionReactor {
                             Some(match disposition {
                                 IntentDisposition::Retained => SlotPayload::Ready {
                                     operation: suspended,
-                                    event: CompletionEvent::Core(OperationEvent::IntentGranted(
+                                    event: CompletionEvent::Dispatch(DispatchEvent::IntentGranted(
                                         self.with_mounted_access(|access| {
                                             access.grant_intent(ticket)
                                         }),
@@ -1804,7 +1862,7 @@ impl CompletionReactor {
                         self.set_ready_operation_event(
                             index,
                             publication,
-                            CompletionEvent::Core(OperationEvent::CancelRequested),
+                            CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
                         );
                         return;
                     }
@@ -1827,7 +1885,7 @@ impl CompletionReactor {
                     self.set_ready_operation_event(
                         index,
                         operation,
-                        CompletionEvent::Core(OperationEvent::Admitted),
+                        CompletionEvent::Dispatch(DispatchEvent::Admitted),
                     );
                     self.grant_available_intents();
                     self.grant_available_commit();
@@ -1850,7 +1908,7 @@ impl CompletionReactor {
                     self.set_ready_operation_event(
                         index,
                         next,
-                        CompletionEvent::Core(OperationEvent::Admitted),
+                        CompletionEvent::Dispatch(DispatchEvent::Admitted),
                     );
                     // Cleanup released its handle before handing off its namespace mutation.
                     self.grant_all_available_waits();
@@ -1946,7 +2004,7 @@ impl CompletionReactor {
                 match &mut slots.slot_mut(identity).payload {
                     SlotPayload::Ready { event, .. } => {
                         if cancelled {
-                            *event = CompletionEvent::Core(OperationEvent::CancelRequested);
+                            *event = CompletionEvent::Dispatch(DispatchEvent::CancelRequested);
                         }
                     }
                     SlotPayload::OrderedMutation(_) => {}
@@ -2052,7 +2110,7 @@ impl CompletionReactor {
             self.set_ready_operation_event(
                 identity.index(),
                 operation,
-                CompletionEvent::Core(OperationEvent::IntentGranted(
+                CompletionEvent::Dispatch(DispatchEvent::IntentGranted(
                     self.with_mounted_access(|access| access.grant_intent(ticket)),
                 )),
             );
@@ -2082,7 +2140,7 @@ impl CompletionReactor {
                     }
                     (
                         slots.take_waiting(identity),
-                        CompletionEvent::Core(OperationEvent::CommitGranted(grant)),
+                        CompletionEvent::Dispatch(DispatchEvent::CommitGranted(grant)),
                     )
                 }),
                 Ok(None) => continue,
@@ -2110,12 +2168,12 @@ impl CompletionReactor {
         let event = match condition {
             WaitCondition::Visibility { ticket } => self.with_mounted_access(|access| {
                 CompletionEvent::grant_wait(access.try_grant_visibility(ticket), |grant| {
-                    CompletionEvent::Core(OperationEvent::VisibilityGranted(grant))
+                    CompletionEvent::Dispatch(DispatchEvent::VisibilityGranted(grant))
                 })
             }),
             WaitCondition::Checkpoint { epoch } => self.with_mounted_access(|access| {
                 CompletionEvent::grant_wait(access.try_grant_checkpoint(epoch), |grant| {
-                    CompletionEvent::Core(OperationEvent::CheckpointGranted(grant))
+                    CompletionEvent::Dispatch(DispatchEvent::CheckpointGranted(grant))
                 })
             }),
             WaitCondition::VolumeDurability => {

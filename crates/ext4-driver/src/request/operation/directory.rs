@@ -142,8 +142,8 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
         event: CompletionEvent,
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
-        let mut event = event.into_core();
-        if matches!(event, OperationEvent::CancelRequested) {
+        let mut event = event.into_dispatch();
+        if matches!(event, DispatchEvent::CancelRequested) {
             return self.fail(DriverError::from(Error::OperationCancelled));
         }
         loop {
@@ -155,9 +155,14 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                 } => {
                     let transition = access.with_metadata_cache(|cache, access| {
                         let context = access.committed_read(cache)?;
-                        Ok::<_, DriverError>(read.run(event, context, &mut self.crypto, |pass| {
-                            crate::metadata::DirectoryNameComparison::observe(pass, directory)
-                        }))
+                        Ok::<_, DriverError>(read.run(
+                            event.into_storage(),
+                            context,
+                            &mut self.crypto,
+                            |pass| {
+                                crate::metadata::DirectoryNameComparison::observe(pass, directory)
+                            },
+                        ))
                     });
                     let transition = match transition {
                         Ok(transition) => transition,
@@ -205,7 +210,11 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                 DirectoryPhase::Walking { mut query, walk } => {
                     let transition = access.with_metadata_cache(|cache, access| {
                         let context = access.committed_read(cache)?;
-                        Ok::<_, DriverError>(walk.advance(event, context, &mut self.crypto))
+                        Ok::<_, DriverError>(walk.advance(
+                            event.into_storage(),
+                            context,
+                            &mut self.crypto,
+                        ))
                     });
                     let transition = match transition {
                         Ok(transition) => transition,
@@ -312,19 +321,25 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                     let directory = query.directory();
                     let transition = access.with_metadata_cache(|cache, access| {
                         let context = access.committed_read(cache)?;
-                        Ok::<_, DriverError>(read.run(event, context, &mut self.crypto, |pass| {
-                            let (metadata, xattrs) = pass.load_node_metadata_and_xattrs(node)?;
-                            let alias = crate::short_name::visible_alias_from_xattrs(
-                                pass,
-                                directory,
-                                record.entry().name(),
-                                &xattrs,
-                            );
-                            if let Err(DriverError::Core(error)) = alias {
-                                return Err(error);
-                            }
-                            Ok((metadata, xattrs, alias))
-                        }))
+                        Ok::<_, DriverError>(read.run(
+                            event.into_storage(),
+                            context,
+                            &mut self.crypto,
+                            |pass| {
+                                let (metadata, xattrs) =
+                                    pass.load_node_metadata_and_xattrs(node)?;
+                                let alias = crate::short_name::visible_alias_from_xattrs(
+                                    pass,
+                                    directory,
+                                    record.entry().name(),
+                                    &xattrs,
+                                );
+                                if let Err(DriverError::Core(error)) = alias {
+                                    return Err(error);
+                                }
+                                Ok((metadata, xattrs, alias))
+                            },
+                        ))
                     });
                     let transition = match transition {
                         Ok(transition) => transition,
@@ -352,7 +367,7 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                             let record = match query.select(record, alias) {
                                 Ok(DirectorySelection::Skip) => {
                                     self.phase = DirectoryPhase::Walking { query, walk };
-                                    event = OperationEvent::Admitted;
+                                    event = DispatchEvent::Admitted;
                                     continue;
                                 }
                                 Ok(DirectorySelection::Full) => {
@@ -397,7 +412,7 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                     return self.fail(DriverError::InternalInvariantViolation);
                 }
             }
-            event = OperationEvent::Admitted;
+            event = DispatchEvent::Admitted;
         }
     }
     fn record_mounted_storage_failure(

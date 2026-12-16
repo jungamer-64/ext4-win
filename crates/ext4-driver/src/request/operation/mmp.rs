@@ -8,12 +8,14 @@ impl MountedVolumeOperation for ext4_core::MmpOperation {
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
         let event = match event {
-            CompletionEvent::Core(OperationEvent::Admitted) => ext4_core::MmpEvent::Start,
-            CompletionEvent::Core(OperationEvent::StorageCompleted(completion)) => {
+            CompletionEvent::Dispatch(DispatchEvent::Admitted) => ext4_core::MmpEvent::Start,
+            CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(completion)) => {
                 ext4_core::MmpEvent::StorageCompleted(completion)
             }
-            CompletionEvent::Core(OperationEvent::TimerElapsed) => ext4_core::MmpEvent::Elapsed,
-            CompletionEvent::Core(OperationEvent::CancelRequested) => ext4_core::MmpEvent::Cancel,
+            CompletionEvent::Dispatch(DispatchEvent::TimerElapsed) => ext4_core::MmpEvent::Elapsed,
+            CompletionEvent::Dispatch(DispatchEvent::CancelRequested) => {
+                ext4_core::MmpEvent::Cancel
+            }
             _ => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                     .bugcheck()

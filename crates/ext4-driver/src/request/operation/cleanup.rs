@@ -237,9 +237,9 @@ impl MountedVolumeOperation for CleanupOperation {
         match (state, event) {
             (
                 CleanupState::Releasing(owned),
-                CompletionEvent::Core(OperationEvent::Admitted | OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(DispatchEvent::Admitted | DispatchEvent::CancelRequested),
             ) => self.release(owned, access),
-            (CleanupState::Ready(owned), CompletionEvent::Core(OperationEvent::Admitted)) => {
+            (CleanupState::Ready(owned), CompletionEvent::Dispatch(DispatchEvent::Admitted)) => {
                 self.state = CleanupState::Waiting(owned);
                 OperationTransition::Wait {
                     condition: WaitCondition::Barrier {

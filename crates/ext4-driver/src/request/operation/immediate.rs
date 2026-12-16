@@ -72,14 +72,14 @@ impl MountedVolumeOperation for ImmediateRequestOperation {
         event: CompletionEvent,
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
-        let event = event.into_core();
+        let event = event.into_dispatch();
         let state = core::mem::replace(&mut self.state, ImmediateOperationState::Terminal);
         let ImmediateOperationState::Ready(mut owned) = state else {
             crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                 .bugcheck();
         };
         let result = match event {
-            OperationEvent::Admitted => match self.kind {
+            DispatchEvent::Admitted => match self.kind {
                 ImmediateRequestKind::MarkHandle => {
                     crate::request::cluster_control::mark_handle(owned.request(), access)
                 }
@@ -187,15 +187,15 @@ impl MountedVolumeOperation for ImmediateRequestOperation {
                     crate::request::fsctl::get_encryption_key_status(&mut request, stack, access)
                 })(),
             },
-            OperationEvent::CancelRequested => Err(DriverError::from(Error::OperationCancelled)),
-            OperationEvent::TimerElapsed
-            | OperationEvent::StorageCompleted(_)
-            | OperationEvent::DeviceWriteAccessCompleted(_)
-            | OperationEvent::DeviceLengthCompleted(_)
-            | OperationEvent::IntentGranted(_)
-            | OperationEvent::CommitGranted(_)
-            | OperationEvent::VisibilityGranted(_)
-            | OperationEvent::CheckpointGranted(_) => Err(DriverError::InternalInvariantViolation),
+            DispatchEvent::CancelRequested => Err(DriverError::from(Error::OperationCancelled)),
+            DispatchEvent::TimerElapsed
+            | DispatchEvent::StorageCompleted(_)
+            | DispatchEvent::DeviceWriteAccessCompleted(_)
+            | DispatchEvent::DeviceLengthCompleted(_)
+            | DispatchEvent::IntentGranted(_)
+            | DispatchEvent::CommitGranted(_)
+            | DispatchEvent::VisibilityGranted(_)
+            | DispatchEvent::CheckpointGranted(_) => Err(DriverError::InternalInvariantViolation),
         };
         OperationTransition::Complete(owned.prepare_result(result))
     }

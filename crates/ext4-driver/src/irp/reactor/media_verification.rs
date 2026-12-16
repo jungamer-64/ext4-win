@@ -47,7 +47,7 @@ pub(super) fn verification_completion_result(event: CompletionEvent) -> DriverRe
         CompletionEvent::PassiveCompleted(crate::irp::PassiveWorkCompletion::VerifyVolume(
             result,
         )) => result,
-        CompletionEvent::Core(OperationEvent::CancelRequested) => {
+        CompletionEvent::Dispatch(DispatchEvent::CancelRequested) => {
             Err(DriverError::from(ext4_core::Error::OperationCancelled))
         }
         _ => KernelWideInconsistency::completion_reactor_state_corruption().bugcheck(),
@@ -113,7 +113,7 @@ impl MediaVerification {
                 };
                 OperationTransition::DeliverEvent {
                     operation: scheduled.into_operation(),
-                    event: CompletionEvent::Core(OperationEvent::StorageCompleted(
+                    event: CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(
                         failed_unsubmitted_request(request, driver_error_to_core(error)),
                     )),
                 }

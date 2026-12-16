@@ -43,27 +43,27 @@ impl MountedVolumeOperation for NotificationOperation {
         event: CompletionEvent,
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
-        let event = event.into_core();
+        let event = event.into_dispatch();
         let state = core::mem::replace(&mut self.state, NotificationOperationState::Terminal);
         let NotificationOperationState::Ready(owned) = state else {
             crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                 .bugcheck();
         };
         match event {
-            OperationEvent::Admitted => {
+            DispatchEvent::Admitted => {
                 crate::request::file_info::notify_change_directory(owned, access)
             }
-            OperationEvent::CancelRequested => OperationTransition::Complete(
+            DispatchEvent::CancelRequested => OperationTransition::Complete(
                 owned.prepare_result(Err(DriverError::from(Error::OperationCancelled))),
             ),
-            OperationEvent::TimerElapsed
-            | OperationEvent::StorageCompleted(_)
-            | OperationEvent::DeviceWriteAccessCompleted(_)
-            | OperationEvent::DeviceLengthCompleted(_)
-            | OperationEvent::IntentGranted(_)
-            | OperationEvent::CommitGranted(_)
-            | OperationEvent::VisibilityGranted(_)
-            | OperationEvent::CheckpointGranted(_) => OperationTransition::Complete(
+            DispatchEvent::TimerElapsed
+            | DispatchEvent::StorageCompleted(_)
+            | DispatchEvent::DeviceWriteAccessCompleted(_)
+            | DispatchEvent::DeviceLengthCompleted(_)
+            | DispatchEvent::IntentGranted(_)
+            | DispatchEvent::CommitGranted(_)
+            | DispatchEvent::VisibilityGranted(_)
+            | DispatchEvent::CheckpointGranted(_) => OperationTransition::Complete(
                 owned.prepare_result(Err(DriverError::InternalInvariantViolation)),
             ),
         }

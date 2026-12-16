@@ -18,8 +18,8 @@ use ext4_core::{
     CleanCloseOperation, CleanCloseTransition, CompletedMount, CompletedStorageTransfer,
     DeviceLength, ExternalJournalProbeOperation, ExternalJournalProbeOutcome,
     ExternalJournalProbeTransition, FscryptKeySet, MmpEvent, MmpOwner, MmpTransition, MountAccess,
-    MountProbeOperation, MountProbeTransition, MountTransition, MountedProfile, OperationEvent,
-    StorageCompletion, StorageRequest, StorageTarget,
+    MountEvent, MountProbeOperation, MountProbeTransition, MountTransition, MountedProfile,
+    StorageCompletion, StorageEvent, StorageRequest, StorageTarget,
 };
 
 /// Simulated devices retain effects across core mount and actor ownership continuations.
@@ -95,11 +95,11 @@ impl Device {
         );
         let mut probe = Box::try_new(MountProbeOperation::new(length))
             .map_err(|_| Error::OutOfMemory)?
-            .advance(OperationEvent::Admitted);
+            .advance(StorageEvent::Admitted);
         let prepared = loop {
             probe = match probe {
                 MountProbeTransition::SubmitLower { request, suspended } => {
-                    suspended.advance(OperationEvent::StorageCompleted(self.complete(request)?))
+                    suspended.advance(StorageEvent::StorageCompleted(self.complete(request)?))
                 }
                 MountProbeTransition::Complete(result) => break result?,
             };
@@ -112,19 +112,19 @@ impl Device {
             self.now(),
         )?)
         .map_err(|_| Error::OutOfMemory)?
-        .advance(OperationEvent::Admitted, self.now());
+        .advance(MountEvent::Admitted, self.now());
         loop {
             step = match step {
                 MountTransition::SubmitLower { request, suspended }
                 | MountTransition::SubmitOwnership { request, suspended } => suspended.advance(
-                    OperationEvent::StorageCompleted(self.complete(request)?),
+                    MountEvent::StorageCompleted(self.complete(request)?),
                     self.now(),
                 ),
                 MountTransition::WaitForTimer { seconds, suspended } => {
                     self.millis = self
                         .millis
                         .saturating_add(u64::from(seconds).saturating_mul(1000));
-                    suspended.advance(OperationEvent::TimerElapsed, self.now())
+                    suspended.advance(MountEvent::TimerElapsed, self.now())
                 }
                 MountTransition::DiscoverExternalJournal {
                     requirement,
@@ -136,11 +136,11 @@ impl Device {
                     let mut probe =
                         Box::try_new(ExternalJournalProbeOperation::new(requirement, length))
                             .map_err(|_| Error::OutOfMemory)?
-                            .advance(OperationEvent::Admitted);
+                            .advance(StorageEvent::Admitted);
                     let validated = loop {
                         probe = match probe {
                             ExternalJournalProbeTransition::SubmitLower { request, suspended } => {
-                                suspended.advance(OperationEvent::StorageCompleted(
+                                suspended.advance(StorageEvent::StorageCompleted(
                                     self.complete(request)?,
                                 ))
                             }
@@ -180,7 +180,7 @@ impl Device {
         loop {
             step = match step {
                 CleanCloseTransition::SubmitLower { request, suspended } => {
-                    suspended.advance(OperationEvent::StorageCompleted(self.complete(request)?))
+                    suspended.advance(StorageEvent::StorageCompleted(self.complete(request)?))
                 }
                 CleanCloseTransition::Complete(result) => return result,
             };
@@ -588,7 +588,7 @@ fn dismount_retains_raw_submissions_without_restoring_filesystem_ownership()
                     drop(binding.with_access(|access| {
                         access.authorize_storage_submission(StorageSubmissionSource::Filesystem)
                     })?);
-                    suspended.advance(OperationEvent::StorageCompleted(disk.complete(request)?))
+                    suspended.advance(StorageEvent::StorageCompleted(disk.complete(request)?))
                 }
                 CleanCloseTransition::Complete(result) => break result?,
             };

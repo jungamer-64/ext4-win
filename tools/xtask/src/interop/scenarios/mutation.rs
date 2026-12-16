@@ -1,6 +1,7 @@
 //! Internal-journal mutation and allocation scenarios checked with Linux oracles.
 
 use super::*;
+use ext4_core::CommittedReadPass;
 
 use super::debugfs::{
     debugfs_block_sequence, debugfs_free_space, debugfs_request_output, debugfs_require_absent,

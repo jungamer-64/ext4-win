@@ -450,11 +450,11 @@ impl Disk {
             DeviceLength::from_bytes(length),
         ))
         .map_err(|_| Error::OutOfMemory)?
-        .advance(OperationEvent::Admitted);
+        .advance(StorageEvent::Admitted);
         let prepared = loop {
             probe = match probe {
                 ext4_core::MountProbeTransition::SubmitLower { request, suspended } => {
-                    suspended.advance(OperationEvent::StorageCompleted(self.complete(request)?))
+                    suspended.advance(StorageEvent::StorageCompleted(self.complete(request)?))
                 }
                 ext4_core::MountProbeTransition::Complete(result) => break result?,
             };
@@ -469,21 +469,21 @@ impl Disk {
             now,
         )?)
         .map_err(|_| Error::OutOfMemory)?
-        .advance(OperationEvent::Admitted, now);
+        .advance(MountEvent::Admitted, now);
         loop {
             step = match step {
                 MountTransition::SubmitLower { request, suspended }
                 | MountTransition::SubmitOwnership { request, suspended } => {
                     observe(self, MountBoundary::Lower(&request), &mut millis)?;
                     suspended.advance(
-                        OperationEvent::StorageCompleted(self.complete(request)?),
+                        MountEvent::StorageCompleted(self.complete(request)?),
                         ext4_core::MmpTime::new(millis, unix_seconds),
                     )
                 }
                 MountTransition::WaitForTimer { seconds, suspended } => {
                     millis = millis.saturating_add(u64::from(seconds).saturating_mul(1000));
                     suspended.advance(
-                        OperationEvent::TimerElapsed,
+                        MountEvent::TimerElapsed,
                         ext4_core::MmpTime::new(millis, unix_seconds),
                     )
                 }
@@ -503,11 +503,11 @@ impl Disk {
                         DeviceLength::from_bytes(length),
                     ))
                     .map_err(|_| Error::OutOfMemory)?
-                    .advance(OperationEvent::Admitted);
+                    .advance(StorageEvent::Admitted);
                     let journal = loop {
                         probe = match probe {
                             ExternalJournalProbeTransition::SubmitLower { request, suspended } => {
-                                suspended.advance(OperationEvent::StorageCompleted(
+                                suspended.advance(StorageEvent::StorageCompleted(
                                     self.complete(request)?,
                                 ))
                             }
@@ -654,7 +654,7 @@ impl Disk {
         ) -> Result<R>,
     {
         let mut operation = MutationResolveOperation::new(profile);
-        let mut event = OperationEvent::Admitted;
+        let mut event = StorageEvent::Admitted;
         let mut cache = MetadataCache::default();
         loop {
             let mut ready = operation.accept(event)?;
@@ -672,7 +672,7 @@ impl Disk {
             };
             match ready.finish(result) {
                 MutationResolveTransition::SubmitLower { request, suspended } => {
-                    event = OperationEvent::StorageCompleted(self.complete(request)?);
+                    event = StorageEvent::StorageCompleted(self.complete(request)?);
                     operation = suspended;
                 }
                 MutationResolveTransition::Complete(result) => {
@@ -745,7 +745,7 @@ impl Fixture {
         ) -> Result<R>,
     {
         let mut operation = EpochReadOperation::new(&self.profile);
-        let mut event = OperationEvent::Admitted;
+        let mut event = StorageEvent::Admitted;
         loop {
             match operation.run(
                 event,
@@ -755,7 +755,7 @@ impl Fixture {
                 |pass| read(pass),
             ) {
                 ReadTransition::SubmitLower { request, suspended } => {
-                    event = OperationEvent::StorageCompleted(self.disk.complete(request)?);
+                    event = StorageEvent::StorageCompleted(self.disk.complete(request)?);
                     operation = suspended;
                 }
                 ReadTransition::Complete(result) => return result,
@@ -870,7 +870,7 @@ impl Fixture {
         output: &mut [u8; 1],
     ) -> Result<(EpochReadOperation, StorageRequest)> {
         let mut read = EpochReadOperation::new(&self.profile);
-        let mut event = OperationEvent::Admitted;
+        let mut event = StorageEvent::Admitted;
         loop {
             match read.run(
                 event,
@@ -883,7 +883,7 @@ impl Fixture {
                     return Ok((suspended, request));
                 }
                 ReadTransition::SubmitLower { request, suspended } => {
-                    event = OperationEvent::StorageCompleted(self.disk.complete(request)?);
+                    event = StorageEvent::StorageCompleted(self.disk.complete(request)?);
                     read = suspended;
                 }
                 ReadTransition::Complete(result) => {

@@ -641,7 +641,7 @@ fn encrypted_write_reads(
     let mut counts = vec![0_u32; homes.len()];
     let ticket = fixture.coordinator.admit_mutation()?;
     let mut operation = MutationResolveOperation::new(&fixture.profile);
-    let mut event = OperationEvent::Admitted;
+    let mut event = StorageEvent::Admitted;
     let mut cache = MetadataCache::default();
     let resolved = loop {
         let mut ready = operation.accept(event)?;
@@ -671,7 +671,7 @@ fn encrypted_write_reads(
                     }
                 }
                 operation = suspended;
-                event = OperationEvent::StorageCompleted(fixture.disk.complete(request)?);
+                event = StorageEvent::StorageCompleted(fixture.disk.complete(request)?);
             }
             MutationResolveTransition::Complete(result) => {
                 let MutationResolution::Changed(change) = result? else {
@@ -1247,7 +1247,7 @@ fn key_publication_revalidates_keys_and_retains_independent_file_commits() -> Re
     fixture.publish_keys(pending)?;
     let completion = fixture.disk.complete(request)?;
     match pending_read.run(
-        OperationEvent::StorageCompleted(completion),
+        StorageEvent::StorageCompleted(completion),
         fixture
             .coordinator
             .read_context(fixture.cache.access(&fixture.epoch))?,
@@ -1321,7 +1321,7 @@ fn key_removal_revokes_encrypted_reads_and_resolved_mutations() -> Result<()> {
         .ok_or(Error::InvalidExtentTree)?;
     let mut output = [0; 1];
     let mut read = EpochReadOperation::new(&fixture.profile);
-    let mut event = OperationEvent::Admitted;
+    let mut event = StorageEvent::Admitted;
     let (read, request) = loop {
         match read.run(
             event,
@@ -1336,7 +1336,7 @@ fn key_removal_revokes_encrypted_reads_and_resolved_mutations() -> Result<()> {
                 break (suspended, request);
             }
             ReadTransition::SubmitLower { request, suspended } => {
-                event = OperationEvent::StorageCompleted(fixture.disk.complete(request)?);
+                event = StorageEvent::StorageCompleted(fixture.disk.complete(request)?);
                 read = suspended;
             }
             ReadTransition::Complete(result) => {
@@ -1398,7 +1398,7 @@ fn key_removal_revokes_encrypted_reads_and_resolved_mutations() -> Result<()> {
     ));
     let completion = fixture.disk.complete(request)?;
     match read.run(
-        OperationEvent::StorageCompleted(completion),
+        StorageEvent::StorageCompleted(completion),
         fixture
             .coordinator
             .read_context(fixture.cache.access(&fixture.epoch))?,

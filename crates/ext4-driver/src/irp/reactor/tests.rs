@@ -9,7 +9,7 @@ use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 
-use ext4_core::OperationEvent;
+use crate::irp::reactor::DispatchEvent;
 
 use crate::kernel::operational_trace::OperationalTrace;
 use crate::kernel::status::DriverError;
@@ -41,7 +41,7 @@ fn verification_worker_completion_preserves_cancellation_and_media_failure() {
             )),
         ),
         (
-            CompletionEvent::Core(OperationEvent::CancelRequested),
+            CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             Err(DriverError::from(ext4_core::Error::OperationCancelled)),
         ),
         (
@@ -65,8 +65,8 @@ fn cancellation_preserves_native_completion() {
         )))
     ));
     assert!(matches!(
-        CompletionEvent::Core(OperationEvent::Admitted).prefer_cancellation(true),
-        CompletionEvent::Core(OperationEvent::CancelRequested)
+        CompletionEvent::Dispatch(DispatchEvent::Admitted).prefer_cancellation(true),
+        CompletionEvent::Dispatch(DispatchEvent::CancelRequested)
     ));
 }
 
@@ -810,7 +810,10 @@ fn handle_admission_and_terminal_barriers_are_typed() {
     let mut target =
         super::ReactorTarget::ControlDevice(crate::administration::ControlCatalog::empty());
     assert!(matches!(
-        operation.advance(CompletionEvent::Core(OperationEvent::Admitted), &mut target),
+        operation.advance(
+            CompletionEvent::Dispatch(DispatchEvent::Admitted),
+            &mut target
+        ),
         OperationTransition::Retired
     ));
 }
@@ -866,7 +869,7 @@ fn active_cancel_is_consumed_by_one_exact_slot() {
     };
     assert!(matches!(
         event,
-        CompletionEvent::Core(OperationEvent::CancelRequested)
+        CompletionEvent::Dispatch(DispatchEvent::CancelRequested)
     ));
     drop(operation);
     reactor.retire_cancel_slot(index);

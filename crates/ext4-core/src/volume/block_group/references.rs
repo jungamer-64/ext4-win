@@ -171,7 +171,9 @@ impl ClusterReferenceIndex {
             deltas
         } else {
             scratch = memory::copied_slice(deltas)?;
-            memory::heap_sort_by(&mut scratch, |left, right| left.cluster.cmp(&right.cluster))?;
+            crate::order::heap_sort_by(&mut scratch, |left, right| {
+                left.cluster.cmp(&right.cluster)
+            })?;
             scratch.as_slice()
         };
         let mut remaining = self.runs.iter().copied();

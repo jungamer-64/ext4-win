@@ -18,6 +18,7 @@ mod disk;
 mod disk_format;
 mod error;
 mod memory;
+mod order;
 mod protection;
 mod volume;
 
@@ -66,20 +67,20 @@ pub use volume::{
     JournalPayloadDurability, MediaAccess, MediaVerificationOperation, MediaVerificationOutcome,
     MediaVerificationTransition, MetadataCache, MetadataCacheAccess, MmpChange, MmpCompletion,
     MmpDeadline, MmpEffect, MmpEvent, MmpFailure, MmpLease, MmpOperation, MmpOwner, MmpRenewal,
-    MmpRenewingLease, MmpTime, MmpTransition, MountAccess, MountFailure, MountMediaOutcome,
-    MountOperation, MountProbeOperation, MountProbeTransition, MountTransition, MountedProfile,
-    MutationCompletionDurability, MutationCoordinatorState, MutationLease, MutationResolveContext,
-    MutationResolveOperation, MutationResolvePass, MutationResolveReady, MutationResolveTransition,
-    MutationResource, NamespaceDestination, NodeDataPolicy, NodeId, NodeMetadataSnapshot,
-    NodeMetadataUpdate, ObservedResourceVersionSet, OperationEvent, OrderedDataDurability,
-    PendingCleanJournalDurability, PendingCommitDurability, PendingTrim, PreparedKeyChange,
-    PreparedTrim, ProbedMount, PublishedMutation, ReadOnlyRecovery, ReadTransition,
-    RecoveryMemoryLimit, ReservedKeyChange, MutationResolution, ReservedMutation, ResolvedKeyChange, ResolvedMutation,
-    ResourceVersion, ScannedDirectoryEntry, StorageRequestSequence, StorageRequestSequenceStep,
-    SymlinkNode, SymlinkNodeId, TRIM_BATCH_BYTES, TRIM_BATCH_RANGES, TransactionDirectory,
-    TransactionFile, TransactionHardLinkSource, TransactionNode, TransactionSymlink, TrimAdmission,
-    TrimAlignment, TrimBatchResult, TrimCompletion, TrimCompletionMismatch, TrimCursor,
-    TrimFailure, TrimIoOutcome, TrimRange, TrimRequest, TrimScanOperation, TrimScanTransition,
-    TrimSelection, ValidatedExternalJournal, VisibilityLease, VolumeGeometry, VolumeIdentity,
-    ZeroRangeAllocation,
+    MmpRenewingLease, MmpTime, MmpTransition, MountAccess, MountEvent, MountFailure,
+    MountMediaOutcome, MountOperation, MountProbeOperation, MountProbeTransition, MountTransition,
+    MountedProfile, MutationCompletionDurability, MutationCoordinatorState, MutationLease,
+    MutationResolution, MutationResolveContext, MutationResolveOperation, MutationResolvePass,
+    MutationResolveReady, MutationResolveTransition, MutationResource, NamespaceDestination,
+    NodeDataPolicy, NodeId, NodeMetadataSnapshot, NodeMetadataUpdate, ObservedResourceVersionSet,
+    OrderedDataDurability, PendingCleanJournalDurability, PendingCommitDurability, PendingTrim,
+    PreparedKeyChange, PreparedTrim, ProbedMount, PublishedMutation, ReadOnlyRecovery,
+    ReadTransition, RecoveryMemoryLimit, ReservedKeyChange, ReservedMutation, ResolvedKeyChange,
+    ResolvedMutation, ResourceVersion, ScannedDirectoryEntry, StorageEvent, StorageRequestSequence,
+    StorageRequestSequenceStep, SymlinkNode, SymlinkNodeId, TRIM_BATCH_BYTES, TRIM_BATCH_RANGES,
+    TransactionDirectory, TransactionFile, TransactionHardLinkSource, TransactionNode,
+    TransactionSymlink, TrimAdmission, TrimAlignment, TrimBatchResult, TrimCompletion,
+    TrimCompletionMismatch, TrimCursor, TrimFailure, TrimIoOutcome, TrimRange, TrimRequest,
+    TrimScanOperation, TrimScanTransition, TrimSelection, ValidatedExternalJournal,
+    VisibilityLease, VolumeGeometry, VolumeIdentity, ZeroRangeAllocation,
 };

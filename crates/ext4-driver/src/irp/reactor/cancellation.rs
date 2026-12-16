@@ -68,7 +68,7 @@ impl CompletionReactor {
             Phase::Ready,
             SlotPayload::Ready {
                 operation: suspended,
-                event: CompletionEvent::Core(OperationEvent::CancelRequested),
+                event: CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             },
         );
         None
@@ -147,7 +147,7 @@ impl CompletionReactor {
                     KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
                 });
                 let slot = slots.slot_mut(identity);
-                let cancelled = CompletionEvent::Core(OperationEvent::CancelRequested);
+                let cancelled = CompletionEvent::Dispatch(DispatchEvent::CancelRequested);
                 match &mut slot.payload {
                     SlotPayload::Ready { event, .. } | SlotPayload::Verification { event, .. } => {
                         let previous = core::mem::replace(event, cancelled);
@@ -201,7 +201,7 @@ impl CompletionReactor {
                     self.set_ready_operation_event(
                         index,
                         operation,
-                        CompletionEvent::Core(OperationEvent::CancelRequested),
+                        CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
                     );
                 }
             }

@@ -12,6 +12,7 @@ use super::htree::format_htree_image;
 use super::image::read_image_block;
 use super::mutation::{mutation_file_metadata, mutation_root_file, mutation_xattr_name};
 use super::*;
+use ext4_core::CommittedReadPass;
 
 /// Verifies accepted inode layouts, directory reference state and journaled data crash endpoints.
 /// # Errors

@@ -1344,7 +1344,7 @@ pub(crate) fn map_extents(extents: &[Extent], logical_block: LogicalBlock) -> Bl
 /// the replacement list can fail. A combined length above the format limit leaves two
 /// valid runs separate.
 fn normalize_extents(extents: &mut Vec<Extent>) -> Result<()> {
-    memory::heap_sort_by(extents, |left, right| {
+    crate::order::heap_sort_by(extents, |left, right| {
         left.logical_start().cmp(&right.logical_start())
     })?;
     // Keep a reasonably sized allocation only when no entries need merging. Otherwise the

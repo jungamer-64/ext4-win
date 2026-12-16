@@ -247,7 +247,7 @@ impl InodeAllocationClusterRange {
     /// # Errors
     /// Returns an invalid cluster charge or an arithmetic overflow while sorting or summing.
     fn charged_union_blocks(ranges: &mut [Self], superblock: Superblock) -> Result<u64> {
-        memory::heap_sort_by(ranges, |left, right| left.start.cmp(&right.start))?;
+        crate::order::heap_sort_by(ranges, |left, right| left.start.cmp(&right.start))?;
         let Some((&first, remaining)) = ranges.split_first() else {
             return Ok(0);
         };

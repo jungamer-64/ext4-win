@@ -265,39 +265,6 @@ impl EpochReadPass<'_, '_, '_> {
         self.view.node_data_allocation(node, offset)
     }
 
-    /// Loads a regular file by validated identity.
-    /// # Errors
-    ///
-    /// Returns an error when storage is incomplete or the inode is not a regular file.
-    pub fn load_file(&mut self, id: FileNodeId) -> Result<FileNode> {
-        self.view.load_file(id)
-    }
-
-    /// Loads a directory by validated identity.
-    /// # Errors
-    ///
-    /// Returns an error when storage is incomplete or the inode is not a directory.
-    pub fn load_directory(&mut self, id: DirectoryNodeId) -> Result<DirectoryNode> {
-        self.view.load_directory(id)
-    }
-
-    /// Loads a symbolic link by validated identity.
-    /// # Errors
-    ///
-    /// Returns an error when storage is incomplete or the inode is not a symbolic link.
-    pub fn load_symlink(&mut self, id: SymlinkNodeId) -> Result<SymlinkNode> {
-        self.view.load_symlink(id)
-    }
-
-    /// Reads complete metadata of one namespace inode whose node kind is not yet known.
-    /// # Errors
-    ///
-    /// Rejects metadata-owned and invalid identities. Propagates inode reads, authentication
-    /// and parsing failures.
-    pub fn load_inode_metadata(&mut self, inode: InodeId) -> Result<super::NodeMetadataSnapshot> {
-        self.view.load_inode_metadata(inode)
-    }
-
     /// Reads metadata and public extended attributes from one admitted inode image.
     /// # Errors
     /// Returns a namespace, inode-kind, storage, or attribute validation failure.
@@ -329,13 +296,59 @@ impl EpochReadPass<'_, '_, '_> {
             .into_public();
         Ok((metadata, xattrs))
     }
+}
+
+impl CommittedReadPass for EpochReadPass<'_, '_, '_> {
+    fn load_access(&mut self, node: NodeId) -> Result<Ext4Access> {
+        self.view.load_access(node)
+    }
+    fn child_access(
+        &mut self,
+        parent: DirectoryNodeId,
+        security: Ext4Security,
+    ) -> Result<Ext4Access> {
+        self.view.child_access(parent, security)
+    }
+
+    /// Loads a regular file by validated identity.
+    /// # Errors
+    ///
+    /// Returns an error when storage is incomplete or the inode is not a regular file.
+    fn load_file(&mut self, id: FileNodeId) -> Result<FileNode> {
+        self.view.load_file(id)
+    }
+
+    /// Loads a directory by validated identity.
+    /// # Errors
+    ///
+    /// Returns an error when storage is incomplete or the inode is not a directory.
+    fn load_directory(&mut self, id: DirectoryNodeId) -> Result<DirectoryNode> {
+        self.view.load_directory(id)
+    }
+
+    /// Loads a symbolic link by validated identity.
+    /// # Errors
+    ///
+    /// Returns an error when storage is incomplete or the inode is not a symbolic link.
+    fn load_symlink(&mut self, id: SymlinkNodeId) -> Result<SymlinkNode> {
+        self.view.load_symlink(id)
+    }
+
+    /// Reads complete metadata of one namespace inode whose node kind is not yet known.
+    /// # Errors
+    ///
+    /// Rejects metadata-owned and invalid identities. Propagates inode reads, authentication
+    /// and parsing failures.
+    fn load_inode_metadata(&mut self, inode: InodeId) -> Result<super::NodeMetadataSnapshot> {
+        self.view.load_inode_metadata(inode)
+    }
 
     /// Reads the public xattrs for the inode identified by `node`.
     /// # Errors
     ///
     /// Propagates failures reading the inode or xattr storage, validating separately stored
     /// values or allocating the public set.
-    pub fn read_xattrs(&mut self, node: NodeId) -> Result<XattrSet> {
+    fn read_xattrs(&mut self, node: NodeId) -> Result<XattrSet> {
         self.view.read_inode_xattrs(node.inode())
     }
 
@@ -344,7 +357,7 @@ impl EpochReadPass<'_, '_, '_> {
     ///
     /// Propagates errors loading or validating any entry in the set, allocating the snapshot
     /// or extracting a match from its checked position.
-    pub fn read_xattr(&mut self, node: NodeId, name: &XattrName) -> Result<Option<XattrValue>> {
+    fn read_xattr(&mut self, node: NodeId, name: &XattrName) -> Result<Option<XattrValue>> {
         self.view.read_inode_xattr(node.inode(), name)
     }
 
@@ -353,7 +366,7 @@ impl EpochReadPass<'_, '_, '_> {
     ///
     /// Propagates stale file identity, mapping and storage failures. Protected files can also
     /// fail key lookup, decryption or verification of the requested blocks.
-    pub fn read_file(
+    fn read_file(
         &mut self,
         file: FileNodeId,
         offset: FileOffset,
@@ -368,7 +381,7 @@ impl EpochReadPass<'_, '_, '_> {
     ///
     /// Rejects a stale symlink or unsupported payload protection. Reading inline or mapped
     /// bytes and allocating the target can fail.
-    pub fn read_symlink(&mut self, symlink: SymlinkNodeId) -> Result<Vec<u8>> {
+    fn read_symlink(&mut self, symlink: SymlinkNodeId) -> Result<Vec<u8>> {
         let symlink = self.view.load_symlink(symlink)?;
         self.view.read_symlink(&symlink)
     }
@@ -378,7 +391,7 @@ impl EpochReadPass<'_, '_, '_> {
     ///
     /// Propagates directory traversal, entry validation, name projection, storage and
     /// allocation failures.
-    pub fn next_directory_entry(
+    fn next_directory_entry(
         &mut self,
         reader: &mut DirectoryReader,
     ) -> Result<Option<ScannedDirectoryEntry>> {
@@ -390,7 +403,7 @@ impl EpochReadPass<'_, '_, '_> {
     ///
     /// Rejects a stale target, a directory visited twice, no matching entries or a link count
     /// that disagrees with the scan. Directory reads, name projection and allocation can fail.
-    pub fn read_hard_links(&mut self, target: HardLinkNodeId) -> Result<HardLinks> {
+    fn read_hard_links(&mut self, target: HardLinkNodeId) -> Result<HardLinks> {
         self.view.read_hard_links(target, self.crypto)
     }
 
@@ -399,11 +412,7 @@ impl EpochReadPass<'_, '_, '_> {
     ///
     /// Propagates parent and entry reads, name preparation or projection, and child validation
     /// failures. A valid search with no match returns `ChildLookup::NotFound`.
-    pub fn lookup_child(
-        &mut self,
-        parent: DirectoryNodeId,
-        name: &Ext4Name,
-    ) -> Result<ChildLookup> {
+    fn lookup_child(&mut self, parent: DirectoryNodeId, name: &Ext4Name) -> Result<ChildLookup> {
         let parent = self.view.load_directory(parent)?;
         self.view.lookup_child(&parent, name, self.crypto)
     }
@@ -419,7 +428,7 @@ pub struct EpochReadOperation {
     /// Mount session that owns every retained read buffer.
     mount: MountIdentity,
     /// Completed and in-flight reads for the filesystem device.
-    filesystem: StorageTranscript,
+    pub(super) filesystem: StorageTranscript,
     /// Inode and key versions establishing the interpretation of retained storage bytes.
     observed: ReadObservations,
     /// Provenance against which this reader last retired raw whole-block metadata.
@@ -428,7 +437,7 @@ pub struct EpochReadOperation {
 
 impl EpochReadOperation {
     /// Opens an entry projection with the dependencies of the traversal that identified it.
-    pub(super) fn entry(profile: &MountedProfile, observed: ReadObservations) -> Self {
+    fn entry(profile: &MountedProfile, observed: ReadObservations) -> Self {
         Self {
             mount: profile.mount,
             filesystem: StorageTranscript::new(
@@ -442,15 +451,60 @@ impl EpochReadOperation {
     /// Creates an empty read transcript for one mounted filesystem device.
     #[must_use]
     pub fn new(profile: &MountedProfile) -> Self {
-        Self {
-            mount: profile.mount,
-            observed: ReadObservations::new(),
-            metadata_stamp: None,
-            filesystem: StorageTranscript::new(
-                StorageTarget::Filesystem,
-                profile.filesystem_length(),
-            ),
+        Self::entry(profile, ReadObservations::new())
+    }
+
+    /// A projection inherits only the observations needed to interpret this entry.
+    pub(super) fn project(
+        &self,
+        profile: &MountedProfile,
+        directory: DirectoryNodeId,
+        node: NodeId,
+    ) -> Result<Self> {
+        if profile.mount != self.mount {
+            return Err(Error::ReadConflict);
         }
+        Ok(Self::entry(profile, self.observed.entry(directory, node)?))
+    }
+
+    /// A new page drops observations of consumed entries before revalidation. A
+    /// resumed lower read still depends on every unfinished projection.
+    pub(super) fn resume(
+        &mut self,
+        event: super::StorageEvent,
+        context: &super::CommittedReadContext<'_>,
+        page: Option<DirectoryNodeId>,
+    ) -> Result<()> {
+        if self.mount != context.cache.epoch().mount {
+            return Err(Error::ReadConflict);
+        }
+        if let (super::StorageEvent::Admitted, Some(directory)) = (&event, page) {
+            self.observed.retain_directory(directory);
+        }
+        event.accept(&mut self.filesystem)?;
+        if !context.versions.revalidate_read(&self.observed) {
+            return Err(Error::ReadConflict);
+        }
+        let stamp = context.cache.stamp();
+        if self.metadata_stamp != Some(stamp) {
+            self.filesystem.refresh_metadata(stamp);
+            self.metadata_stamp = Some(stamp);
+        }
+        Ok(())
+    }
+
+    /// Lend the current overlay and record all dependencies of this step.
+    pub(super) fn view<'step>(
+        &'step mut self,
+        context: &'step mut super::CommittedReadContext<'_>,
+    ) -> EpochReadView<'step, 'step> {
+        let epoch = context.cache.epoch();
+        let device = OperationDevice::with_overlay(
+            &mut self.filesystem,
+            epoch,
+            Some(context.cache.reborrow().into_block_access()),
+        );
+        EpochReadView::observing(device, epoch, context.versions, &mut self.observed)
     }
 
     /// Runs one arbitrary restartable read pass after consuming the supplied concrete event.
@@ -461,53 +515,20 @@ impl EpochReadOperation {
     #[must_use]
     pub fn run<T>(
         mut self,
-        event: super::OperationEvent,
+        event: super::StorageEvent,
         context: super::CommittedReadContext<'_>,
         crypto: &mut dyn CryptographicOperation,
         resolve: impl FnOnce(&mut EpochReadPass<'_, '_, '_>) -> Result<T>,
     ) -> ReadTransition<T> {
-        let cache = context.cache;
-        let epoch = cache.epoch();
-        if self.mount != epoch.mount {
-            return ReadTransition::Complete(Err(Error::ReadConflict));
-        }
-        match event {
-            super::OperationEvent::Admitted => {}
-            super::OperationEvent::StorageCompleted(completion) => {
-                if let Err(error) = self.filesystem.complete(completion) {
-                    return ReadTransition::Complete(Err(error));
-                }
-            }
-            super::OperationEvent::CancelRequested => {
-                return ReadTransition::Complete(Err(Error::OperationCancelled));
-            }
-            super::OperationEvent::TimerElapsed
-            | super::OperationEvent::DeviceLengthCompleted(_)
-            | super::OperationEvent::DeviceWriteAccessCompleted(_)
-            | super::OperationEvent::IntentGranted(_)
-            | super::OperationEvent::CommitGranted(_)
-            | super::OperationEvent::VisibilityGranted(_)
-            | super::OperationEvent::CheckpointGranted(_) => {
-                return ReadTransition::Complete(Err(Error::DeviceIo));
-            }
-        }
-        if !context.versions.revalidate_read(&self.observed) {
-            return ReadTransition::Complete(Err(Error::ReadConflict));
-        }
-        if self.metadata_stamp != Some(cache.stamp()) {
-            self.filesystem.refresh_metadata(cache.stamp());
-            self.metadata_stamp = Some(cache.stamp());
+        let mut context = context;
+        if let Err(error) = self.resume(event, &context, None) {
+            return ReadTransition::Complete(Err(error));
         }
         let result = {
-            let device = OperationDevice::with_overlay(
-                &mut self.filesystem,
-                epoch,
-                Some(cache.into_block_access()),
-            );
-            let mut view =
-                EpochReadView::observing(device, epoch, context.versions, &mut self.observed);
+            let quota_visibility = context.cache.epoch().quota_visibility;
+            let mut view = self.view(&mut context);
             let mut pass = EpochReadPass {
-                quota_visibility: epoch.quota_visibility,
+                quota_visibility,
                 view: &mut view,
                 crypto,
             };
@@ -573,30 +594,36 @@ impl MutationResolveOperation {
     /// # Errors
     ///
     /// Returns an error for a failed, short, duplicate, or mismatched completion.
-    pub fn accept(mut self, event: super::OperationEvent) -> Result<MutationResolveReady> {
-        match event {
-            super::OperationEvent::Admitted => {}
-            super::OperationEvent::StorageCompleted(completion) => {
-                self.filesystem.complete(completion)?;
-            }
-            super::OperationEvent::CancelRequested => return Err(Error::OperationCancelled),
-            super::OperationEvent::TimerElapsed
-            | super::OperationEvent::DeviceLengthCompleted(_)
-            | super::OperationEvent::DeviceWriteAccessCompleted(_)
-            | super::OperationEvent::IntentGranted(_)
-            | super::OperationEvent::CommitGranted(_)
-            | super::OperationEvent::VisibilityGranted(_)
-            | super::OperationEvent::CheckpointGranted(_) => return Err(Error::DeviceIo),
-        }
-        Ok(MutationResolveReady {
-            mount: self.mount,
-            epoch: self.epoch,
-            filesystem: self.filesystem,
-        })
+    pub fn accept(mut self, event: super::StorageEvent) -> Result<MutationResolveReady> {
+        event.accept(&mut self.filesystem)?;
+        Ok(MutationResolveReady(self))
     }
 }
 
 impl MutationResolveReady {
+    /// All attempts, including native preflight, interpret bytes against one publication.
+    fn bind<'pass>(
+        &'pass mut self,
+        cache: crate::MetadataCacheAccess<'pass>,
+    ) -> Result<OperationDevice<'pass>> {
+        let epoch = cache.epoch();
+        if self.0.mount != epoch.mount
+            || self
+                .0
+                .epoch
+                .is_some_and(|sequence| sequence != epoch.sequence())
+        {
+            return Err(Error::StaleReadContext);
+        }
+        self.0.epoch = Some(epoch.sequence());
+        let device = OperationDevice::with_overlay(
+            &mut self.0.filesystem,
+            epoch,
+            Some(cache.into_block_access()),
+        );
+        Ok(device)
+    }
+
     /// Lends only a committed read pass for a native open on read-only media.
     /// This shares lower-read suspension with the resolver, never its staging surface.
     /// # Errors
@@ -609,19 +636,7 @@ impl MutationResolveReady {
     ) -> Result<T> {
         let cache = context.cache;
         let epoch = cache.epoch();
-        if self.mount != epoch.mount
-            || self
-                .epoch
-                .is_some_and(|sequence| sequence != epoch.sequence())
-        {
-            return Err(Error::StaleReadContext);
-        }
-        self.epoch = Some(epoch.sequence());
-        let device = OperationDevice::with_overlay(
-            &mut self.filesystem,
-            epoch,
-            Some(cache.into_block_access()),
-        );
+        let device = self.bind(cache)?;
         let mut view = EpochReadView::committed(device, epoch);
         Ok(open(&mut EpochReadPass {
             quota_visibility: epoch.quota_visibility,
@@ -646,19 +661,7 @@ impl MutationResolveReady {
         let cache = context.cache;
         let epoch = cache.epoch();
         epoch.require_writable()?;
-        if self.mount != epoch.mount
-            || self
-                .epoch
-                .is_some_and(|sequence| sequence != epoch.sequence())
-        {
-            return Err(Error::StaleReadContext);
-        }
-        self.epoch = Some(epoch.sequence());
-        let device = OperationDevice::with_overlay(
-            &mut self.filesystem,
-            epoch,
-            Some(cache.into_block_access()),
-        );
+        let device = self.bind(cache)?;
         Ok(MutationResolvePass::begin(
             EpochReadView::committed(device, epoch),
             now,
@@ -671,14 +674,10 @@ impl MutationResolveReady {
     #[must_use]
     pub fn finish(mut self, result: Result<MutationResolution>) -> MutationResolveTransition {
         if matches!(result, Err(Error::OperationSuspended)) {
-            return match self.filesystem.take_pending_request() {
+            return match self.0.filesystem.take_pending_request() {
                 Ok(request) => MutationResolveTransition::SubmitLower {
                     request,
-                    suspended: MutationResolveOperation {
-                        mount: self.mount,
-                        epoch: self.epoch,
-                        filesystem: self.filesystem,
-                    },
+                    suspended: self.0,
                 },
                 Err(error) => MutationResolveTransition::Complete(Err(error)),
             };

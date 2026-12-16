@@ -244,7 +244,7 @@ impl MountRequestOperation {
                 }
                 self.trace
                     .record_status(OperationalPath::MountProbe, STATUS_SUCCESS);
-                let transition = mount.advance(OperationEvent::Admitted, now);
+                let transition = mount.advance(ext4_core::MountEvent::Admitted, now);
                 self.drive_mount(owned, admission, devices, transition, catalog)
             }
         }
@@ -547,13 +547,13 @@ impl MountRequestOperation {
 impl ControlDeviceOperation for MountRequestOperation {
     fn advance_control(
         mut self: Box<Self>,
-        event: OperationEvent,
+        event: DispatchEvent,
         catalog: &mut crate::administration::MountDirectory<'_>,
     ) -> OperationTransition {
         let state = core::mem::replace(&mut self.state, MountRequestState::Terminal);
         match state {
             MountRequestState::QueryLength { owned, admission } => match event {
-                OperationEvent::Admitted => {
+                DispatchEvent::Admitted => {
                     self.trace.record(
                         OperationalPath::MountRequest,
                         STATUS_SUCCESS,
@@ -567,7 +567,7 @@ impl ControlDeviceOperation for MountRequestOperation {
                         suspended: self,
                     }
                 }
-                OperationEvent::DeviceLengthCompleted(Ok(length)) => {
+                DispatchEvent::DeviceLengthCompleted(Ok(length)) => {
                     let filesystem =
                         match LowerStorageDevice::from_device(admission.target_device(), length) {
                             Ok(filesystem) => filesystem,
@@ -587,21 +587,21 @@ impl ControlDeviceOperation for MountRequestOperation {
                         suspended: self,
                     }
                 }
-                OperationEvent::DeviceLengthCompleted(Err(error)) => {
+                DispatchEvent::DeviceLengthCompleted(Err(error)) => {
                     Self::fail(self.trace, owned, DriverError::from(error))
                 }
-                OperationEvent::CancelRequested => Self::fail(
+                DispatchEvent::CancelRequested => Self::fail(
                     self.trace,
                     owned,
                     DriverError::from(Error::OperationCancelled),
                 ),
-                OperationEvent::DeviceWriteAccessCompleted(_)
-                | OperationEvent::TimerElapsed
-                | OperationEvent::StorageCompleted(_)
-                | OperationEvent::IntentGranted(_)
-                | OperationEvent::CommitGranted(_)
-                | OperationEvent::VisibilityGranted(_)
-                | OperationEvent::CheckpointGranted(_) => {
+                DispatchEvent::DeviceWriteAccessCompleted(_)
+                | DispatchEvent::TimerElapsed
+                | DispatchEvent::StorageCompleted(_)
+                | DispatchEvent::IntentGranted(_)
+                | DispatchEvent::CommitGranted(_)
+                | DispatchEvent::VisibilityGranted(_)
+                | DispatchEvent::CheckpointGranted(_) => {
                     Self::fail(self.trace, owned, DriverError::InternalInvariantViolation)
                 }
             },
@@ -610,14 +610,14 @@ impl ControlDeviceOperation for MountRequestOperation {
                 admission,
                 devices,
             } => match event {
-                OperationEvent::DeviceWriteAccessCompleted(Ok(device_access)) => {
+                DispatchEvent::DeviceWriteAccessCompleted(Ok(device_access)) => {
                     let length = devices.route().filesystem_device_length();
                     let probe =
                         match memory::boxed_try_with(|| Ok(MountProbeOperation::new(length))) {
                             Ok(probe) => probe,
                             Err(error) => return Self::fail(self.trace, owned, error),
                         };
-                    let transition = probe.advance(OperationEvent::Admitted);
+                    let transition = probe.advance(ext4_core::StorageEvent::Admitted);
                     self.drive_probe(
                         owned,
                         admission,
@@ -627,10 +627,10 @@ impl ControlDeviceOperation for MountRequestOperation {
                         catalog,
                     )
                 }
-                OperationEvent::DeviceWriteAccessCompleted(Err(error)) => {
+                DispatchEvent::DeviceWriteAccessCompleted(Err(error)) => {
                     Self::fail(self.trace, owned, error.into())
                 }
-                OperationEvent::CancelRequested => {
+                DispatchEvent::CancelRequested => {
                     Self::fail(self.trace, owned, Error::OperationCancelled.into())
                 }
                 _ => Self::fail(self.trace, owned, DriverError::InternalInvariantViolation),
@@ -640,7 +640,7 @@ impl ControlDeviceOperation for MountRequestOperation {
                 requirement,
                 length,
             } => match event {
-                OperationEvent::DeviceWriteAccessCompleted(Ok(device_access)) => {
+                DispatchEvent::DeviceWriteAccessCompleted(Ok(device_access)) => {
                     context.device_access = device_access;
                     let probe = match memory::boxed_try_with(|| {
                         Ok(ExternalJournalProbeOperation::new(requirement, length))
@@ -648,13 +648,13 @@ impl ControlDeviceOperation for MountRequestOperation {
                         Ok(probe) => probe,
                         Err(error) => return Self::fail(self.trace, context.owned, error),
                     };
-                    let transition = probe.advance(OperationEvent::Admitted);
+                    let transition = probe.advance(ext4_core::StorageEvent::Admitted);
                     self.drive_exclusive_external_probe(context, transition, catalog)
                 }
-                OperationEvent::DeviceWriteAccessCompleted(Err(error)) => {
+                DispatchEvent::DeviceWriteAccessCompleted(Err(error)) => {
                     Self::fail(self.trace, context.owned, error.into())
                 }
-                OperationEvent::CancelRequested => {
+                DispatchEvent::CancelRequested => {
                     Self::fail(self.trace, context.owned, Error::OperationCancelled.into())
                 }
                 _ => Self::fail(
@@ -670,7 +670,7 @@ impl ControlDeviceOperation for MountRequestOperation {
                 device_access,
                 probe,
             } => {
-                let transition = probe.advance(event);
+                let transition = probe.advance(event.into_storage());
                 self.drive_probe(
                     owned,
                     admission,
@@ -690,11 +690,11 @@ impl ControlDeviceOperation for MountRequestOperation {
                     Ok(now) => now,
                     Err(error) => return Self::fail(self.trace, owned, error),
                 };
-                let transition = mount.advance(event, now);
+                let transition = mount.advance(event.into_mount(), now);
                 self.drive_mount(owned, admission, devices, transition, catalog)
             }
             MountRequestState::DiscoveringCandidateLength { context } => match event {
-                OperationEvent::DeviceLengthCompleted(Ok(length)) => {
+                DispatchEvent::DeviceLengthCompleted(Ok(length)) => {
                     let Some(device) = context.candidates.device(context.candidate_index) else {
                         return Self::fail(
                             self.trace,
@@ -715,13 +715,13 @@ impl ControlDeviceOperation for MountRequestOperation {
                         Ok(probe) => probe,
                         Err(error) => return Self::fail(self.trace, context.owned, error),
                     };
-                    let transition = probe.advance(OperationEvent::Admitted);
+                    let transition = probe.advance(ext4_core::StorageEvent::Admitted);
                     self.drive_shared_external_probe(context, candidate, transition)
                 }
-                OperationEvent::DeviceLengthCompleted(Err(error)) => {
+                DispatchEvent::DeviceLengthCompleted(Err(error)) => {
                     Self::fail(self.trace, context.owned, DriverError::from(error))
                 }
-                OperationEvent::CancelRequested => Self::fail(
+                DispatchEvent::CancelRequested => Self::fail(
                     self.trace,
                     context.owned,
                     DriverError::from(Error::OperationCancelled),
@@ -737,11 +737,11 @@ impl ControlDeviceOperation for MountRequestOperation {
                 candidate,
                 probe,
             } => {
-                let transition = probe.advance(event);
+                let transition = probe.advance(event.into_storage());
                 self.drive_shared_external_probe(context, candidate, transition)
             }
             MountRequestState::OpeningExternalJournal { owned, .. } => {
-                let error = if matches!(event, OperationEvent::CancelRequested) {
+                let error = if matches!(event, DispatchEvent::CancelRequested) {
                     DriverError::from(Error::OperationCancelled)
                 } else {
                     DriverError::InternalInvariantViolation
@@ -756,7 +756,7 @@ impl ControlDeviceOperation for MountRequestOperation {
                 requirement,
                 external,
             } => match event {
-                OperationEvent::DeviceLengthCompleted(Ok(length)) => {
+                DispatchEvent::DeviceLengthCompleted(Ok(length)) => {
                     let (external_device, lease) = external.into_parts();
                     let external = match LowerStorageDevice::from_device(external_device, length) {
                         Ok(external) => external,
@@ -783,10 +783,10 @@ impl ControlDeviceOperation for MountRequestOperation {
                         suspended: self,
                     }
                 }
-                OperationEvent::DeviceLengthCompleted(Err(error)) => {
+                DispatchEvent::DeviceLengthCompleted(Err(error)) => {
                     Self::fail(self.trace, owned, DriverError::from(error))
                 }
-                OperationEvent::CancelRequested => Self::fail(
+                DispatchEvent::CancelRequested => Self::fail(
                     self.trace,
                     owned,
                     DriverError::from(Error::OperationCancelled),
@@ -794,7 +794,7 @@ impl ControlDeviceOperation for MountRequestOperation {
                 _ => Self::fail(self.trace, owned, DriverError::InternalInvariantViolation),
             },
             MountRequestState::ProbingExclusiveJournal { context, probe } => {
-                let transition = probe.advance(event);
+                let transition = probe.advance(event.into_storage());
                 self.drive_exclusive_external_probe(context, transition, catalog)
             }
             MountRequestState::Terminal => OperationTransition::Retired,
@@ -850,7 +850,7 @@ impl CompletionOperation for MountRequestOperation {
             }
         } else {
             self.advance_control(
-                event.into_core(),
+                event.into_dispatch(),
                 &mut target.control_catalog().mount_directory(),
             )
         }

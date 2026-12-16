@@ -160,7 +160,7 @@ mod tests {
                 .ok_or(crate::kernel::status::DriverError::InvalidParameter)?;
                 let operation = pool.activate(kind, owned);
                 let result = operation.advance(
-                    CompletionEvent::Core(ext4_core::OperationEvent::Admitted),
+                    CompletionEvent::Dispatch(crate::irp::reactor::DispatchEvent::Admitted),
                     &mut ReactorTarget::ControlDevice(
                         crate::administration::ControlCatalog::empty(),
                     ),

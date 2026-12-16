@@ -19,7 +19,7 @@ fn committed_open_uses_only_reads_on_the_exact_read_only_mount() -> Result<()> {
         .into_parts();
     let mut cache = MetadataCache::default();
     let mut foreign =
-        MutationResolveOperation::new(&fixture.profile).accept(OperationEvent::Admitted)?;
+        MutationResolveOperation::new(&fixture.profile).accept(StorageEvent::Admitted)?;
     assert!(matches!(
         foreign.with_committed_open(
             coordinator.committed_open_context(cache.access(&epoch))?,
@@ -29,7 +29,7 @@ fn committed_open_uses_only_reads_on_the_exact_read_only_mount() -> Result<()> {
         Err(Error::StaleReadContext)
     ));
     let mut operation = MutationResolveOperation::new(&profile);
-    let mut event = OperationEvent::Admitted;
+    let mut event = StorageEvent::Admitted;
     fixture.disk.storage_effects = 0;
     loop {
         let mut ready = operation.accept(event)?;
@@ -51,7 +51,7 @@ fn committed_open_uses_only_reads_on_the_exact_read_only_mount() -> Result<()> {
                 };
                 assert!(matches!(request, StorageRequest::Read { .. }));
                 operation = suspended;
-                event = OperationEvent::StorageCompleted(fixture.disk.complete(request)?);
+                event = StorageEvent::StorageCompleted(fixture.disk.complete(request)?);
             }
             Err(error) => return Err(error),
         }
@@ -94,7 +94,7 @@ fn mutation_staging_requires_current_writable_session_admission() -> Result<()> 
     ));
     let ticket = fixture.coordinator.admit_mutation()?;
     let mut ready =
-        MutationResolveOperation::new(&fixture.profile).accept(OperationEvent::Admitted)?;
+        MutationResolveOperation::new(&fixture.profile).accept(StorageEvent::Admitted)?;
     let context = fixture
         .coordinator
         .mutation_context(fixture.cache.access(&fixture.epoch))?;
@@ -182,7 +182,7 @@ fn mount_sessions_isolate_plans_grants_and_read_provenance() -> Result<()> {
     ));
     assert!(matches!(
         old_read.run(
-            OperationEvent::Admitted,
+            StorageEvent::Admitted,
             origin
                 .coordinator
                 .read_context(origin.cache.access(&origin.epoch))?,
@@ -193,7 +193,7 @@ fn mount_sessions_isolate_plans_grants_and_read_provenance() -> Result<()> {
     ));
     assert!(matches!(
         old_directory.advance(
-            OperationEvent::Admitted,
+            StorageEvent::Admitted,
             origin
                 .coordinator
                 .read_context(origin.cache.access(&origin.epoch))?,
@@ -201,7 +201,7 @@ fn mount_sessions_isolate_plans_grants_and_read_provenance() -> Result<()> {
         ),
         DirectoryReadTransition::Complete(Err(Error::ReadConflict))
     ));
-    let mut ready = old_resolver.accept(OperationEvent::Admitted)?;
+    let mut ready = old_resolver.accept(StorageEvent::Admitted)?;
     assert!(matches!(
         ready.begin_pass(
             origin
@@ -329,7 +329,7 @@ fn shared_metadata_images_revalidate_before_overwriting_neighbors() -> Result<()
         pass.write_file_range(file, FileOffset::from_bytes(1), b"BBB")
     })?;
     let mut operation = EpochReadOperation::new(&fixture.profile);
-    let mut event = OperationEvent::Admitted;
+    let mut event = StorageEvent::Admitted;
     let mut a_bytes = [0_u8; 4];
     let mut b_bytes = [0_u8; 4];
     loop {
@@ -346,7 +346,7 @@ fn shared_metadata_images_revalidate_before_overwriting_neighbors() -> Result<()
             },
         ) {
             ReadTransition::SubmitLower { request, suspended } => {
-                event = OperationEvent::StorageCompleted(fixture.disk.complete(request)?);
+                event = StorageEvent::StorageCompleted(fixture.disk.complete(request)?);
                 operation = suspended;
             }
             ReadTransition::Complete(result) => {
@@ -380,7 +380,7 @@ fn block_reuse_revokes_the_suspended_read_before_copying_data() -> Result<()> {
     })?;
     let completion = fixture.disk.complete(request)?;
     match read.run(
-        OperationEvent::StorageCompleted(completion),
+        StorageEvent::StorageCompleted(completion),
         fixture
             .coordinator
             .read_context(fixture.cache.access(&fixture.epoch))?,
@@ -407,7 +407,7 @@ fn unrelated_inode_publication_preserves_the_pending_payload_read() -> Result<()
     })?;
     let completion = fixture.disk.complete(request)?;
     match read.run(
-        OperationEvent::StorageCompleted(completion),
+        StorageEvent::StorageCompleted(completion),
         fixture
             .coordinator
             .read_context(fixture.cache.access(&fixture.epoch))?,
@@ -434,7 +434,7 @@ fn cache_replacement_keeps_new_inode_observations_current() -> Result<()> {
         pass.write_file_range(file, FileOffset::from_bytes(1), b"BBB")
     })?;
     fixture.cache = MetadataCache::try_new(&fixture.epoch)?;
-    let mut event = OperationEvent::StorageCompleted(fixture.disk.complete(request)?);
+    let mut event = StorageEvent::StorageCompleted(fixture.disk.complete(request)?);
     loop {
         match read.run(
             event,
@@ -448,7 +448,7 @@ fn cache_replacement_keeps_new_inode_observations_current() -> Result<()> {
             },
         ) {
             ReadTransition::SubmitLower { request, suspended } => {
-                event = OperationEvent::StorageCompleted(fixture.disk.complete(request)?);
+                event = StorageEvent::StorageCompleted(fixture.disk.complete(request)?);
                 read = suspended;
             }
             ReadTransition::Complete(result) => {
@@ -468,7 +468,7 @@ fn directory_entry_projection_retains_its_inode_dependency() -> Result<()> {
         DirectoryNodeId::ROOT,
         DirectoryScanCursor::start(),
     );
-    let mut event = OperationEvent::Admitted;
+    let mut event = StorageEvent::Admitted;
     let node = NodeId::File(fixture.a);
     let read = loop {
         match walk.advance(
@@ -479,7 +479,7 @@ fn directory_entry_projection_retains_its_inode_dependency() -> Result<()> {
             &mut PlainCrypto,
         ) {
             DirectoryReadTransition::SubmitLower { request, suspended } => {
-                event = OperationEvent::StorageCompleted(fixture.disk.complete(request)?);
+                event = StorageEvent::StorageCompleted(fixture.disk.complete(request)?);
                 walk = suspended;
             }
             DirectoryReadTransition::Entry {
@@ -489,7 +489,7 @@ fn directory_entry_projection_retains_its_inode_dependency() -> Result<()> {
                 if entry.entry().target() == DirectoryEntryTarget::Node(node) {
                     break continuation.entry_read(&fixture.profile, node)?;
                 }
-                event = OperationEvent::Admitted;
+                event = StorageEvent::Admitted;
                 walk = continuation;
             }
             DirectoryReadTransition::Complete(result) => {
@@ -504,7 +504,7 @@ fn directory_entry_projection_retains_its_inode_dependency() -> Result<()> {
         pass.truncate_file(file, FileSize::from_bytes(0))
     })?;
     match read.run(
-        OperationEvent::Admitted,
+        StorageEvent::Admitted,
         fixture
             .coordinator
             .read_context(fixture.cache.access(&fixture.epoch))?,

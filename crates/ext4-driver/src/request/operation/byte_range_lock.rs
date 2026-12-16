@@ -129,12 +129,12 @@ impl MountedVolumeOperation for ByteRangeLockOperation {
         event: CompletionEvent,
         _access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
-        let event = event.into_core();
+        let event = event.into_dispatch();
         let state = core::mem::replace(&mut self.state, ByteRangeLockOperationState::Terminal);
         match (state, event) {
             (
                 ByteRangeLockOperationState::CheckingOplock { owned, check },
-                OperationEvent::Admitted,
+                DispatchEvent::Admitted,
             ) => {
                 self.state = ByteRangeLockOperationState::OplockDelegated;
                 OperationTransition::CheckOplock {
@@ -145,28 +145,28 @@ impl MountedVolumeOperation for ByteRangeLockOperation {
             }
             (
                 ByteRangeLockOperationState::OplockReady { owned, status },
-                OperationEvent::Admitted,
+                DispatchEvent::Admitted,
             ) if status >= STATUS_SUCCESS => self.delegate(owned),
             (
                 ByteRangeLockOperationState::OplockReady { owned, status },
-                OperationEvent::Admitted,
+                DispatchEvent::Admitted,
             ) => Self::complete(owned, Err(DriverError::OplockFailure(status))),
             (
                 ByteRangeLockOperationState::CheckingOplock { owned, .. }
                 | ByteRangeLockOperationState::OplockReady { owned, .. },
-                OperationEvent::CancelRequested,
+                DispatchEvent::CancelRequested,
             ) => Self::complete(owned, Err(DriverError::from(Error::OperationCancelled))),
             (
                 ByteRangeLockOperationState::CheckingOplock { owned, .. }
                 | ByteRangeLockOperationState::OplockReady { owned, .. },
-                OperationEvent::TimerElapsed
-                | OperationEvent::StorageCompleted(_)
-                | OperationEvent::DeviceWriteAccessCompleted(_)
-                | OperationEvent::DeviceLengthCompleted(_)
-                | OperationEvent::IntentGranted(_)
-                | OperationEvent::CommitGranted(_)
-                | OperationEvent::VisibilityGranted(_)
-                | OperationEvent::CheckpointGranted(_),
+                DispatchEvent::TimerElapsed
+                | DispatchEvent::StorageCompleted(_)
+                | DispatchEvent::DeviceWriteAccessCompleted(_)
+                | DispatchEvent::DeviceLengthCompleted(_)
+                | DispatchEvent::IntentGranted(_)
+                | DispatchEvent::CommitGranted(_)
+                | DispatchEvent::VisibilityGranted(_)
+                | DispatchEvent::CheckpointGranted(_),
             ) => Self::complete(owned, Err(DriverError::InternalInvariantViolation)),
             (ByteRangeLockOperationState::OplockDelegated, _)
             | (ByteRangeLockOperationState::Terminal, _) => {

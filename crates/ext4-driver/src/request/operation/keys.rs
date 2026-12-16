@@ -199,11 +199,11 @@ impl MountedVolumeOperation for KeyRequestOperation {
         match (state, event) {
             (
                 KeyState::Ready { owned, request },
-                CompletionEvent::Core(OperationEvent::Admitted),
+                CompletionEvent::Dispatch(DispatchEvent::Admitted),
             ) => self.resolve(owned, request, access),
             (
                 KeyState::Intent { context, resolved },
-                CompletionEvent::Core(OperationEvent::IntentGranted(intent)),
+                CompletionEvent::Dispatch(DispatchEvent::IntentGranted(intent)),
             ) => match access.reserve_key_change(resolved, intent) {
                 Ok(reserved) => {
                     self.state = KeyState::Commit { context, reserved };
@@ -219,7 +219,7 @@ impl MountedVolumeOperation for KeyRequestOperation {
             },
             (
                 KeyState::Commit { context, reserved },
-                CompletionEvent::Core(OperationEvent::CommitGranted(commit)),
+                CompletionEvent::Dispatch(DispatchEvent::CommitGranted(commit)),
             ) => {
                 let slot = match access.reserve_key_publication() {
                     Ok(slot) => slot,
@@ -247,7 +247,7 @@ impl MountedVolumeOperation for KeyRequestOperation {
                     prepared,
                     slot,
                 },
-                CompletionEvent::Core(OperationEvent::VisibilityGranted(visibility)),
+                CompletionEvent::Dispatch(DispatchEvent::VisibilityGranted(visibility)),
             ) => {
                 self.state = KeyState::Publishing {
                     context,
@@ -285,13 +285,13 @@ impl MountedVolumeOperation for KeyRequestOperation {
                     owned,
                     request: _request,
                 },
-                CompletionEvent::Core(OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             ) => OperationTransition::Complete(
                 owned.prepare_result(Err(DriverError::from(Error::OperationCancelled))),
             ),
             (
                 KeyState::Intent { context, .. } | KeyState::Commit { context, .. },
-                CompletionEvent::Core(OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             ) => Self::fail(context, DriverError::from(Error::OperationCancelled)),
             (
                 KeyState::Visibility {
@@ -300,12 +300,12 @@ impl MountedVolumeOperation for KeyRequestOperation {
                 | KeyState::Publishing {
                     context, prepared, ..
                 },
-                CompletionEvent::Core(OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             ) => {
                 access.abort_key_change(prepared);
                 Self::fail(context, DriverError::from(Error::OperationCancelled))
             }
-            (KeyState::Terminal, CompletionEvent::Core(OperationEvent::Admitted)) => {
+            (KeyState::Terminal, CompletionEvent::Dispatch(DispatchEvent::Admitted)) => {
                 OperationTransition::Retired
             }
             _ => {

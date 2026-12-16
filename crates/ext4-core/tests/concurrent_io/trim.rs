@@ -13,7 +13,7 @@ fn select(fixture: &mut Fixture) -> Result<TrimSelection> {
 /// Propagates current-epoch admission, storage or allocation metadata failure.
 fn select_at(fixture: &mut Fixture, cursor: TrimCursor) -> Result<TrimSelection> {
     let mut operation = TrimScanOperation::new(&fixture.profile, cursor, TrimAlignment::new(4096)?);
-    let mut event = OperationEvent::Admitted;
+    let mut event = StorageEvent::Admitted;
     loop {
         match operation.advance(
             event,
@@ -25,7 +25,7 @@ fn select_at(fixture: &mut Fixture, cursor: TrimCursor) -> Result<TrimSelection>
                 if !matches!(request, StorageRequest::Read { .. }) {
                     return Err(Error::DeviceIo);
                 }
-                event = OperationEvent::StorageCompleted(fixture.disk.complete(request)?);
+                event = StorageEvent::StorageCompleted(fixture.disk.complete(request)?);
                 operation = suspended;
             }
             TrimScanTransition::Complete(result) => return result,

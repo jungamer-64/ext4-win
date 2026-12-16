@@ -260,7 +260,7 @@ impl MountedVolumeOperation for FlushRequestOperation {
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
         let event = match event {
-            CompletionEvent::Core(event) => event,
+            CompletionEvent::Dispatch(event) => event,
             CompletionEvent::BarrierReleased(permit) => {
                 let state = core::mem::replace(&mut self.state, FlushOperationState::Terminal);
                 let FlushOperationState::Waiting { owned } = state else {
@@ -319,7 +319,7 @@ impl MountedVolumeOperation for FlushRequestOperation {
         let state = core::mem::replace(&mut self.state, FlushOperationState::Terminal);
         match state {
             FlushOperationState::Ready(mut owned) => match event {
-                OperationEvent::Admitted => {
+                DispatchEvent::Admitted => {
                     let target = match self.prepare_target(&mut owned, access) {
                         Ok(target) => target,
                         Err(error) => return Self::complete(owned, Err(error)),
@@ -337,17 +337,17 @@ impl MountedVolumeOperation for FlushRequestOperation {
                         self.begin_cache_flush(owned, target.scope, access)
                     }
                 }
-                OperationEvent::CancelRequested => {
+                DispatchEvent::CancelRequested => {
                     Self::complete(owned, Err(DriverError::from(Error::OperationCancelled)))
                 }
-                OperationEvent::TimerElapsed
-                | OperationEvent::StorageCompleted(_)
-                | OperationEvent::DeviceWriteAccessCompleted(_)
-                | OperationEvent::DeviceLengthCompleted(_)
-                | OperationEvent::IntentGranted(_)
-                | OperationEvent::CommitGranted(_)
-                | OperationEvent::VisibilityGranted(_)
-                | OperationEvent::CheckpointGranted(_) => {
+                DispatchEvent::TimerElapsed
+                | DispatchEvent::StorageCompleted(_)
+                | DispatchEvent::DeviceWriteAccessCompleted(_)
+                | DispatchEvent::DeviceLengthCompleted(_)
+                | DispatchEvent::IntentGranted(_)
+                | DispatchEvent::CommitGranted(_)
+                | DispatchEvent::VisibilityGranted(_)
+                | DispatchEvent::CheckpointGranted(_) => {
                     Self::complete(owned, Err(DriverError::InternalInvariantViolation))
                 }
             },
@@ -356,23 +356,23 @@ impl MountedVolumeOperation for FlushRequestOperation {
                 status,
                 scope,
             } => match event {
-                OperationEvent::Admitted if status >= STATUS_SUCCESS => {
+                DispatchEvent::Admitted if status >= STATUS_SUCCESS => {
                     self.begin_cache_flush(owned, scope, access)
                 }
-                OperationEvent::Admitted => {
+                DispatchEvent::Admitted => {
                     Self::complete(owned, Err(DriverError::OplockFailure(status)))
                 }
-                OperationEvent::CancelRequested => {
+                DispatchEvent::CancelRequested => {
                     Self::complete(owned, Err(DriverError::from(Error::OperationCancelled)))
                 }
-                OperationEvent::TimerElapsed
-                | OperationEvent::StorageCompleted(_)
-                | OperationEvent::DeviceWriteAccessCompleted(_)
-                | OperationEvent::DeviceLengthCompleted(_)
-                | OperationEvent::IntentGranted(_)
-                | OperationEvent::CommitGranted(_)
-                | OperationEvent::VisibilityGranted(_)
-                | OperationEvent::CheckpointGranted(_) => {
+                DispatchEvent::TimerElapsed
+                | DispatchEvent::StorageCompleted(_)
+                | DispatchEvent::DeviceWriteAccessCompleted(_)
+                | DispatchEvent::DeviceLengthCompleted(_)
+                | DispatchEvent::IntentGranted(_)
+                | DispatchEvent::CommitGranted(_)
+                | DispatchEvent::VisibilityGranted(_)
+                | DispatchEvent::CheckpointGranted(_) => {
                     Self::complete(owned, Err(DriverError::InternalInvariantViolation))
                 }
             },
@@ -385,18 +385,18 @@ impl MountedVolumeOperation for FlushRequestOperation {
                     .bugcheck()
             }
             FlushOperationState::Waiting { owned } => match event {
-                OperationEvent::CancelRequested => {
+                DispatchEvent::CancelRequested => {
                     Self::complete(owned, Err(DriverError::from(Error::OperationCancelled)))
                 }
-                OperationEvent::Admitted
-                | OperationEvent::TimerElapsed
-                | OperationEvent::StorageCompleted(_)
-                | OperationEvent::DeviceWriteAccessCompleted(_)
-                | OperationEvent::DeviceLengthCompleted(_)
-                | OperationEvent::IntentGranted(_)
-                | OperationEvent::CommitGranted(_)
-                | OperationEvent::VisibilityGranted(_)
-                | OperationEvent::CheckpointGranted(_) => {
+                DispatchEvent::Admitted
+                | DispatchEvent::TimerElapsed
+                | DispatchEvent::StorageCompleted(_)
+                | DispatchEvent::DeviceWriteAccessCompleted(_)
+                | DispatchEvent::DeviceLengthCompleted(_)
+                | DispatchEvent::IntentGranted(_)
+                | DispatchEvent::CommitGranted(_)
+                | DispatchEvent::VisibilityGranted(_)
+                | DispatchEvent::CheckpointGranted(_) => {
                     Self::complete(owned, Err(DriverError::InternalInvariantViolation))
                 }
             },
@@ -405,13 +405,13 @@ impl MountedVolumeOperation for FlushRequestOperation {
                 expected,
                 scope,
             } => {
-                if matches!(event, OperationEvent::CancelRequested) {
+                if matches!(event, DispatchEvent::CancelRequested) {
                     return Self::complete(
                         owned,
                         Err(DriverError::from(Error::OperationCancelled)),
                     );
                 }
-                let OperationEvent::StorageCompleted(completion) = event else {
+                let DispatchEvent::StorageCompleted(completion) = event else {
                     return Self::complete(owned, Err(DriverError::InternalInvariantViolation));
                 };
                 match expected.complete(completion) {

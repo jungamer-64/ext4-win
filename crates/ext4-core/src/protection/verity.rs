@@ -1061,7 +1061,7 @@ impl FsverityMerkleTree {
         }
         drop(hasher);
         let root_digest = hashes.pop().ok_or(Error::InvalidVerityMetadata)?;
-        memory::reverse_checked(&mut levels)?;
+        crate::order::reverse_checked(&mut levels)?;
         let blocks = flatten_merkle_levels(levels)?;
         Ok(Self {
             algorithm,

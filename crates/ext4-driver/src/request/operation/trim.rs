@@ -199,7 +199,7 @@ impl TrimOperation {
             Ok(true) => {}
         }
         let scan = TrimScanOperation::new(access.mounted_profile(), self.cursor, self.alignment);
-        self.scan(owned, scan, OperationEvent::Admitted, access)
+        self.scan(owned, scan, DispatchEvent::Admitted, access)
     }
 
     /// No bitmap can be carried into a different epoch; restart occurs before any physical effect.
@@ -207,7 +207,7 @@ impl TrimOperation {
         mut self: Box<Self>,
         mut owned: OwnedIrp,
         scan: TrimScanOperation,
-        event: OperationEvent,
+        event: DispatchEvent,
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
         if let Err(error) = Self::authorize(&mut owned, access) {
@@ -216,7 +216,7 @@ impl TrimOperation {
         let step = access.with_metadata_cache(|cache, access| {
             access
                 .committed_read(cache)
-                .map(|context| scan.advance(event, context))
+                .map(|context| scan.advance(event.into_storage(), context))
         });
         match step {
             Err(error) => self.fail(owned, error),
@@ -280,10 +280,10 @@ impl MountedVolumeOperation for TrimOperation {
     ) -> OperationTransition {
         let state = core::mem::replace(&mut self.state, TrimState::Terminal);
         match (state, event) {
-            (TrimState::Ready(owned), CompletionEvent::Core(OperationEvent::Admitted)) => {
+            (TrimState::Ready(owned), CompletionEvent::Dispatch(DispatchEvent::Admitted)) => {
                 self.ready(owned, access)
             }
-            (TrimState::Scanning { owned, scan }, CompletionEvent::Core(event)) => {
+            (TrimState::Scanning { owned, scan }, CompletionEvent::Dispatch(event)) => {
                 self.scan(owned, scan, event, access)
             }
             (TrimState::Waiting { owned, selection }, CompletionEvent::BarrierReleased(permit)) => {
@@ -297,7 +297,7 @@ impl MountedVolumeOperation for TrimOperation {
             }
             (
                 TrimState::Ready(owned) | TrimState::Waiting { owned, .. },
-                CompletionEvent::Core(OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             ) => self.fail(owned, Error::OperationCancelled.into()),
             (TrimState::Waiting { owned, .. }, CompletionEvent::VolumeFailed(error)) => {
                 self.fail(owned, error)

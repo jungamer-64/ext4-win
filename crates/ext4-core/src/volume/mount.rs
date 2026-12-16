@@ -153,10 +153,7 @@ impl ExternalJournalProbeOperation {
 
     /// Consumes one candidate event; only identity/geometry evidence survives discovery.
     #[must_use]
-    pub fn advance(
-        self: Box<Self>,
-        event: super::OperationEvent,
-    ) -> ExternalJournalProbeTransition {
+    pub fn advance(self: Box<Self>, event: super::StorageEvent) -> ExternalJournalProbeTransition {
         let requirement = self.requirement;
         let device_length = self.candidate.len();
         match self.advance_loaded(event) {
@@ -183,16 +180,9 @@ impl ExternalJournalProbeOperation {
     /// The mount reloads the cursor under its current ownership before replay admission.
     fn advance_loaded(
         mut self: Box<Self>,
-        event: super::OperationEvent,
+        event: super::StorageEvent,
     ) -> ExternalJournalLoadTransition {
-        let accepted = match event {
-            super::OperationEvent::Admitted => Ok(()),
-            super::OperationEvent::StorageCompleted(completion) => {
-                self.candidate.complete(completion)
-            }
-            super::OperationEvent::CancelRequested => Err(Error::OperationCancelled),
-            _ => Err(Error::DeviceIo),
-        };
+        let accepted = event.accept(&mut self.candidate);
         if let Err(error) = accepted {
             return ExternalJournalLoadTransition::Complete(Err(error));
         }
@@ -271,15 +261,8 @@ impl MountProbeOperation {
     }
     /// Consumes a probe event until another read or the policy-selection boundary.
     #[must_use]
-    pub fn advance(mut self: Box<Self>, event: super::OperationEvent) -> MountProbeTransition {
-        let accepted = match event {
-            super::OperationEvent::Admitted => Ok(()),
-            super::OperationEvent::StorageCompleted(completion) => {
-                self.filesystem.complete(completion)
-            }
-            super::OperationEvent::CancelRequested => Err(Error::OperationCancelled),
-            _ => Err(Error::DeviceIo),
-        };
+    pub fn advance(mut self: Box<Self>, event: super::StorageEvent) -> MountProbeTransition {
+        let accepted = event.accept(&mut self.filesystem);
         if let Err(error) = accepted {
             return MountProbeTransition::Complete(Err(error));
         }
@@ -824,7 +807,7 @@ impl MountOperation {
     #[must_use]
     pub fn advance(
         mut self: Box<Self>,
-        event: super::OperationEvent,
+        event: super::MountEvent,
         now: super::MmpTime,
     ) -> MountTransition {
         self.now = now;
@@ -832,8 +815,8 @@ impl MountOperation {
         match ownership {
             MountOwnership::Observing(operation) => {
                 let event = match event {
-                    super::OperationEvent::Admitted => super::MmpEvent::Start,
-                    super::OperationEvent::CancelRequested => super::MmpEvent::Cancel,
+                    super::MountEvent::Admitted => super::MmpEvent::Start,
+                    super::MountEvent::CancelRequested => super::MmpEvent::Cancel,
                     _ => return self.fail(Error::DeviceIo),
                 };
                 return Self::drive(self.accept_ownership(
@@ -846,11 +829,11 @@ impl MountOperation {
                 authority,
             } => {
                 let event = match event {
-                    super::OperationEvent::StorageCompleted(completion) => {
+                    super::MountEvent::StorageCompleted(completion) => {
                         super::MmpEvent::StorageCompleted(completion)
                     }
-                    super::OperationEvent::TimerElapsed => super::MmpEvent::Elapsed,
-                    super::OperationEvent::CancelRequested => super::MmpEvent::Cancel,
+                    super::MountEvent::TimerElapsed => super::MmpEvent::Elapsed,
+                    super::MountEvent::CancelRequested => super::MmpEvent::Cancel,
                     _ => return self.fail(Error::DeviceIo),
                 };
                 return Self::drive(
@@ -860,14 +843,12 @@ impl MountOperation {
             ownership => self.ownership = ownership,
         }
         let accepted = match event {
-            super::OperationEvent::Admitted => match &self.state {
+            super::MountEvent::Admitted => match &self.state {
                 MountState::Resolving => Ok(()),
                 _ => Err(Error::DeviceIo),
             },
-            super::OperationEvent::StorageCompleted(completion) => {
-                self.accept_completion(completion)
-            }
-            super::OperationEvent::CancelRequested => Err(Error::OperationCancelled),
+            super::MountEvent::StorageCompleted(completion) => self.accept_completion(completion),
+            super::MountEvent::CancelRequested => Err(Error::OperationCancelled),
             _ => Err(Error::DeviceIo),
         };
         if let Err(error) = accepted {
@@ -1187,7 +1168,7 @@ impl MountOperation {
                     });
                 }
                 MountState::LoadingExternal { primary, operation } => {
-                    match operation.advance_loaded(super::OperationEvent::Admitted) {
+                    match operation.advance_loaded(super::StorageEvent::Admitted) {
                         ExternalJournalLoadTransition::SubmitLower { request, suspended } => {
                             self.state = MountState::LoadingExternal {
                                 primary,

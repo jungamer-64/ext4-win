@@ -545,7 +545,7 @@ impl MutationRequestOperation {
                 size_changes,
                 deletion,
             },
-            event: OperationEvent::Admitted,
+            event: DispatchEvent::Admitted,
         }
     }
 
@@ -666,7 +666,7 @@ impl MutationRequestOperation {
         self: Box<Self>,
         owned: OwnedIrp,
         attempt: ResolutionAttempt,
-        event: OperationEvent,
+        event: DispatchEvent,
         operations: &mut MountedVolumeAccess<'_>,
     ) -> MutationStep {
         operations.with_metadata_cache(|cache, operations| {
@@ -699,7 +699,7 @@ impl MutationRequestOperation {
         mut self: Box<Self>,
         mut owned: OwnedIrp,
         attempt: ResolutionAttempt,
-        event: OperationEvent,
+        event: DispatchEvent,
         operations: &mut MountedVolumeAccess<'_>,
         cache: &mut ext4_core::MetadataCache,
     ) -> MutationStep {
@@ -709,7 +709,7 @@ impl MutationRequestOperation {
             size_changes,
             deletion,
         } = attempt;
-        let mut ready = match resolve.accept(event) {
+        let mut ready = match resolve.accept(event.into_storage()) {
             Ok(ready) => ready,
             Err(error) => {
                 return MutationStep::Transition(

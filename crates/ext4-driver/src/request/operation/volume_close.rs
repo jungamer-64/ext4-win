@@ -210,7 +210,7 @@ pub(super) fn before_raw_write(
     };
     match prepare_close(owned, CloseRequester::RawWrite(resume), device, access) {
         Ok(operation) => {
-            operation.advance_mounted(CompletionEvent::Core(OperationEvent::Admitted), access)
+            operation.advance_mounted(CompletionEvent::Dispatch(DispatchEvent::Admitted), access)
         }
         Err(error) => {
             let (error, owned) = error.into_parts();
@@ -447,7 +447,7 @@ impl MountedVolumeOperation for VolumeCloseOperation {
             (&self.state, &event),
             (
                 CloseState::Ready { .. },
-                CompletionEvent::Core(OperationEvent::Admitted)
+                CompletionEvent::Dispatch(DispatchEvent::Admitted)
             )
         ) && access.storage_access().snapshot_phase()
             != crate::kernel::stream::storage::SnapshotPhase::Open
@@ -458,7 +458,7 @@ impl MountedVolumeOperation for VolumeCloseOperation {
         match (state, event) {
             (
                 CloseState::Ready { owned, close },
-                CompletionEvent::Core(OperationEvent::Admitted),
+                CompletionEvent::Dispatch(DispatchEvent::Admitted),
             ) => {
                 let trace = access.operational_trace();
                 trace.record(
@@ -544,7 +544,7 @@ impl MountedVolumeOperation for VolumeCloseOperation {
             },
             (
                 CloseState::Ready { owned, .. },
-                CompletionEvent::Core(OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             ) => self.complete(owned, Err(DriverError::from(Error::OperationCancelled))),
             (
                 CloseState::Draining {
@@ -628,8 +628,13 @@ impl MountedVolumeOperation for VolumeCloseOperation {
                     transition,
                     close,
                 },
-                CompletionEvent::Core(event),
-            ) => self.drive(owned, transition, close.advance(event), access),
+                CompletionEvent::Dispatch(event),
+            ) => self.drive(
+                owned,
+                transition,
+                close.advance(event.into_storage()),
+                access,
+            ),
             (
                 CloseState::ReleasingOwnership { owned, transition },
                 CompletionEvent::BarrierReleased(permit),
@@ -677,7 +682,7 @@ impl MountedVolumeOperation for VolumeCloseOperation {
                 | CloseState::Writeback {
                     owned, preparation, ..
                 },
-                CompletionEvent::Core(OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             ) => {
                 self.fail_preparation(owned, preparation, Error::OperationCancelled.into(), access)
             }

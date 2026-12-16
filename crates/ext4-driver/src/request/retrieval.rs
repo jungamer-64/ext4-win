@@ -1,6 +1,6 @@
 //! Committed payload allocation projected into Windows VCN/LCN continuation records.
 
-use ext4_core::{ByteOffset, EpochReadPass, FileOffset, NodeId, VolumeGeometry};
+use ext4_core::{ByteOffset, CommittedReadPass, EpochReadPass, FileOffset, NodeId, VolumeGeometry};
 
 use crate::{
     irp::{IrpCompletion, PendingIrpLease},

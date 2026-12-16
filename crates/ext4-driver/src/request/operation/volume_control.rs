@@ -221,7 +221,7 @@ impl MountedVolumeOperation for VolumeControlOperation {
                 .continue_lock_cache_drain(owned, target, transition, devices, drain, access);
         }
         let event = match event {
-            CompletionEvent::Core(event) => event,
+            CompletionEvent::Dispatch(event) => event,
             CompletionEvent::BarrierReleased(permit) => {
                 let state =
                     core::mem::replace(&mut self.state, VolumeControlOperationState::Terminal);
@@ -312,7 +312,7 @@ impl MountedVolumeOperation for VolumeControlOperation {
         let state = core::mem::replace(&mut self.state, VolumeControlOperationState::Terminal);
         match state {
             VolumeControlOperationState::Ready(mut owned) => match event {
-                OperationEvent::Admitted => {
+                DispatchEvent::Admitted => {
                     let target = match crate::request::file_system_control::direct_volume_target(
                         &mut owned.request(),
                     ) {
@@ -366,38 +366,38 @@ impl MountedVolumeOperation for VolumeControlOperation {
                         }
                     }
                 }
-                OperationEvent::CancelRequested => {
+                DispatchEvent::CancelRequested => {
                     Self::complete(owned, Err(DriverError::from(Error::OperationCancelled)))
                 }
-                OperationEvent::TimerElapsed
-                | OperationEvent::StorageCompleted(_)
-                | OperationEvent::DeviceWriteAccessCompleted(_)
-                | OperationEvent::DeviceLengthCompleted(_)
-                | OperationEvent::IntentGranted(_)
-                | OperationEvent::CommitGranted(_)
-                | OperationEvent::VisibilityGranted(_)
-                | OperationEvent::CheckpointGranted(_) => {
+                DispatchEvent::TimerElapsed
+                | DispatchEvent::StorageCompleted(_)
+                | DispatchEvent::DeviceWriteAccessCompleted(_)
+                | DispatchEvent::DeviceLengthCompleted(_)
+                | DispatchEvent::IntentGranted(_)
+                | DispatchEvent::CommitGranted(_)
+                | DispatchEvent::VisibilityGranted(_)
+                | DispatchEvent::CheckpointGranted(_) => {
                     Self::complete(owned, Err(DriverError::InternalInvariantViolation))
                 }
             },
             VolumeControlOperationState::Waiting {
                 owned, transition, ..
             } => match event {
-                OperationEvent::CancelRequested => Self::fail_transition(
+                DispatchEvent::CancelRequested => Self::fail_transition(
                     owned,
                     transition,
                     DriverError::from(Error::OperationCancelled),
                     access,
                 ),
-                OperationEvent::Admitted
-                | OperationEvent::TimerElapsed
-                | OperationEvent::StorageCompleted(_)
-                | OperationEvent::DeviceWriteAccessCompleted(_)
-                | OperationEvent::DeviceLengthCompleted(_)
-                | OperationEvent::IntentGranted(_)
-                | OperationEvent::CommitGranted(_)
-                | OperationEvent::VisibilityGranted(_)
-                | OperationEvent::CheckpointGranted(_) => Self::fail_transition(
+                DispatchEvent::Admitted
+                | DispatchEvent::TimerElapsed
+                | DispatchEvent::StorageCompleted(_)
+                | DispatchEvent::DeviceWriteAccessCompleted(_)
+                | DispatchEvent::DeviceLengthCompleted(_)
+                | DispatchEvent::IntentGranted(_)
+                | DispatchEvent::CommitGranted(_)
+                | DispatchEvent::VisibilityGranted(_)
+                | DispatchEvent::CheckpointGranted(_) => Self::fail_transition(
                     owned,
                     transition,
                     DriverError::InternalInvariantViolation,
@@ -410,7 +410,7 @@ impl MountedVolumeOperation for VolumeControlOperation {
                 transition,
                 expected,
             } => {
-                if matches!(event, OperationEvent::CancelRequested) {
+                if matches!(event, DispatchEvent::CancelRequested) {
                     return Self::fail_transition(
                         owned,
                         transition,
@@ -418,7 +418,7 @@ impl MountedVolumeOperation for VolumeControlOperation {
                         access,
                     );
                 }
-                let OperationEvent::StorageCompleted(completion) = event else {
+                let DispatchEvent::StorageCompleted(completion) = event else {
                     return Self::fail_transition(
                         owned,
                         transition,
@@ -436,21 +436,21 @@ impl MountedVolumeOperation for VolumeControlOperation {
             VolumeControlOperationState::CacheDraining {
                 owned, transition, ..
             } => match event {
-                OperationEvent::CancelRequested => Self::fail_transition(
+                DispatchEvent::CancelRequested => Self::fail_transition(
                     owned,
                     transition,
                     DriverError::from(Error::OperationCancelled),
                     access,
                 ),
-                OperationEvent::Admitted
-                | OperationEvent::TimerElapsed
-                | OperationEvent::StorageCompleted(_)
-                | OperationEvent::DeviceWriteAccessCompleted(_)
-                | OperationEvent::DeviceLengthCompleted(_)
-                | OperationEvent::IntentGranted(_)
-                | OperationEvent::CommitGranted(_)
-                | OperationEvent::VisibilityGranted(_)
-                | OperationEvent::CheckpointGranted(_) => Self::fail_transition(
+                DispatchEvent::Admitted
+                | DispatchEvent::TimerElapsed
+                | DispatchEvent::StorageCompleted(_)
+                | DispatchEvent::DeviceWriteAccessCompleted(_)
+                | DispatchEvent::DeviceLengthCompleted(_)
+                | DispatchEvent::IntentGranted(_)
+                | DispatchEvent::CommitGranted(_)
+                | DispatchEvent::VisibilityGranted(_)
+                | DispatchEvent::CheckpointGranted(_) => Self::fail_transition(
                     owned,
                     transition,
                     DriverError::InternalInvariantViolation,

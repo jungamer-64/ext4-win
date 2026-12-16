@@ -251,7 +251,7 @@ impl XattrSet {
     /// # Errors
     /// Returns an error for duplicate names or checked sort arithmetic failure.
     fn from_owned_entries(mut entries: Vec<XattrEntry>) -> Result<Self> {
-        memory::heap_sort_by(&mut entries, |left, right| left.name.cmp(&right.name))?;
+        crate::order::heap_sort_by(&mut entries, |left, right| left.name.cmp(&right.name))?;
         if entries
             .iter()
             .zip(entries.iter().skip(1))
@@ -1102,7 +1102,7 @@ fn planned_disk_entries(
             value,
         ))?;
     }
-    memory::heap_sort_by(&mut entries, |left, right| left.key.cmp_disk(&right.key))?;
+    crate::order::heap_sort_by(&mut entries, |left, right| left.key.cmp_disk(&right.key))?;
     Ok(entries)
 }
 
@@ -2125,12 +2125,10 @@ mod tests {
 
     #[test]
     fn xattr_layout_tries_both_local_regions_before_value_inodes() -> crate::Result<()> {
-        use super::{
-            AttributeValueStorage::{Inodes, LocalOnly},
-            PlannedValueStorage::{Inode, Local},
-            XattrStoragePlan,
-            XattrValuePlacement::{ExternalBlock, InInode},
-        };
+        use super::AttributeValueStorage::{Inodes, LocalOnly};
+        use super::PlannedValueStorage::{Inode, Local};
+        use super::XattrStoragePlan;
+        use super::XattrValuePlacement::{ExternalBlock, InInode};
         use crate::Error;
 
         let mut set = InodeXattrSet::empty();
@@ -2171,12 +2169,9 @@ mod tests {
 
     #[test]
     fn xattr_layout_binds_equal_sized_values_in_disk_order() -> crate::Result<()> {
-        use super::{
-            AttributeValueLocation,
-            AttributeValueStorage::{Inodes, LocalOnly},
-            POSIX_ACL_ACCESS_NAME, XattrStoragePlan,
-            XattrValuePlacement::{ExternalBlock, InInode},
-        };
+        use super::AttributeValueStorage::{Inodes, LocalOnly};
+        use super::XattrValuePlacement::{ExternalBlock, InInode};
+        use super::{AttributeValueLocation, POSIX_ACL_ACCESS_NAME, XattrStoragePlan};
         use crate::Error;
         use crate::disk::checksum::ext4_crc32c;
         use crate::disk_format::inode::InodeId;

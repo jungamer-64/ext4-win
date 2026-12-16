@@ -7,11 +7,11 @@ impl MutationRequestOperation {
     pub(super) fn await_checkpoint(
         mut self: Box<Self>,
         pending: PendingCheckpoint,
-        event: OperationEvent,
+        event: DispatchEvent,
         access: &mut MountedVolumeAccess<'_>,
     ) -> MutationStep {
         match event {
-            OperationEvent::Admitted => MutationStep::Transition(OperationTransition::Wait {
+            DispatchEvent::Admitted => MutationStep::Transition(OperationTransition::Wait {
                 condition: WaitCondition::Checkpoint {
                     epoch: pending.epoch(),
                 },
@@ -20,7 +20,7 @@ impl MutationRequestOperation {
                     self
                 },
             }),
-            OperationEvent::CheckpointGranted(checkpoint) => {
+            DispatchEvent::CheckpointGranted(checkpoint) => {
                 let (operation, publication, epoch) = pending.into_parts();
                 let sequence = match access.start_checkpoint(operation, checkpoint) {
                     Ok(sequence) => sequence,
@@ -32,14 +32,14 @@ impl MutationRequestOperation {
                 };
                 MutationStep::Transition(self.drive_checkpoint_home(sequence, publication, epoch))
             }
-            OperationEvent::TimerElapsed
-            | OperationEvent::StorageCompleted(_)
-            | OperationEvent::DeviceWriteAccessCompleted(_)
-            | OperationEvent::DeviceLengthCompleted(_)
-            | OperationEvent::CancelRequested
-            | OperationEvent::IntentGranted(_)
-            | OperationEvent::CommitGranted(_)
-            | OperationEvent::VisibilityGranted(_) => {
+            DispatchEvent::TimerElapsed
+            | DispatchEvent::StorageCompleted(_)
+            | DispatchEvent::DeviceWriteAccessCompleted(_)
+            | DispatchEvent::DeviceLengthCompleted(_)
+            | DispatchEvent::CancelRequested
+            | DispatchEvent::IntentGranted(_)
+            | DispatchEvent::CommitGranted(_)
+            | DispatchEvent::VisibilityGranted(_) => {
                 let (_, publication, _) = pending.into_parts();
                 MutationStep::Transition(self.fail_checkpoint(
                     publication,
@@ -171,10 +171,10 @@ impl MutationRequestOperation {
         self: Box<Self>,
         context: CommitContext,
         phase: CommitIoPhase,
-        event: OperationEvent,
+        event: DispatchEvent,
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
-        let OperationEvent::StorageCompleted(completion) = event else {
+        let DispatchEvent::StorageCompleted(completion) = event else {
             return self.fail_commit_path(context, Error::DeviceIo.into(), access);
         };
         match phase {
@@ -422,10 +422,10 @@ impl MutationRequestOperation {
         phase: CheckpointIoPhase,
         publication: EpochPublicationSlot,
         epoch: ext4_core::EpochSequence,
-        event: OperationEvent,
+        event: DispatchEvent,
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
-        let OperationEvent::StorageCompleted(completion) = event else {
+        let DispatchEvent::StorageCompleted(completion) = event else {
             return self.fail_checkpoint(
                 publication,
                 StorageFailureClass::DurabilityUnknown { completed: 0 },
@@ -473,7 +473,7 @@ impl MutationRequestOperation {
     #[inline(never)]
     pub(super) fn reserve_mutation(
         mut self: Box<Self>,
-        event: OperationEvent,
+        event: DispatchEvent,
         access: &mut MountedVolumeAccess<'_>,
     ) -> MutationStep {
         let MutationOperationState::AwaitingIntent {
@@ -488,8 +488,8 @@ impl MutationRequestOperation {
                 .bugcheck();
         };
         let intent = match event {
-            OperationEvent::IntentGranted(intent) => intent,
-            OperationEvent::CancelRequested => {
+            DispatchEvent::IntentGranted(intent) => intent,
+            DispatchEvent::CancelRequested => {
                 return MutationStep::Transition(
                     self.complete_error(owned, DriverError::from(Error::OperationCancelled)),
                 );
@@ -623,7 +623,7 @@ impl MutationRequestOperation {
     #[inline(never)]
     pub(super) fn prepare_commit(
         mut self: Box<Self>,
-        event: OperationEvent,
+        event: DispatchEvent,
         access: &mut MountedVolumeAccess<'_>,
     ) -> MutationStep {
         let MutationOperationState::AwaitingCommit {
@@ -638,8 +638,8 @@ impl MutationRequestOperation {
                 .bugcheck();
         };
         let commit = match event {
-            OperationEvent::CommitGranted(commit) => commit,
-            OperationEvent::CancelRequested => {
+            DispatchEvent::CommitGranted(commit) => commit,
+            DispatchEvent::CancelRequested => {
                 return MutationStep::Transition(
                     self.complete_error(owned, DriverError::from(Error::OperationCancelled)),
                 );

@@ -55,7 +55,7 @@ impl MountedVolumeOperation for CloseOperation {
     ) -> OperationTransition {
         let state = core::mem::replace(&mut self.state, CloseState::Dormant);
         match (state, event) {
-            (CloseState::Ready(owned), CompletionEvent::Core(OperationEvent::Admitted)) => {
+            (CloseState::Ready(owned), CompletionEvent::Dispatch(DispatchEvent::Admitted)) => {
                 self.state = CloseState::Waiting(owned);
                 OperationTransition::Wait {
                     condition: WaitCondition::Barrier {

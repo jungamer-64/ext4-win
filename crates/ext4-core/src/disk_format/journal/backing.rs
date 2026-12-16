@@ -481,7 +481,7 @@ impl InternalJournalLayout {
             }
             mapped.try_push(mapped_extent)?;
         }
-        memory::heap_sort_by(&mut mapped, |left, right| {
+        crate::order::heap_sort_by(&mut mapped, |left, right| {
             left.logical_start.cmp(&right.logical_start)
         })?;
         let mut logical_cursor = 0_u32;

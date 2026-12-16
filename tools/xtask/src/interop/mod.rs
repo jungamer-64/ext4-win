@@ -873,11 +873,11 @@ fn probe_core_mount<S: HostStorage>(
     length: ext4_core::DeviceLength,
 ) -> TaskResult<ext4_core::ProbedMount> {
     let mut probe = Box::try_new(ext4_core::MountProbeOperation::new(length))?
-        .advance(ext4_core::OperationEvent::Admitted);
+        .advance(ext4_core::StorageEvent::Admitted);
     loop {
         probe = match probe {
             ext4_core::MountProbeTransition::SubmitLower { request, suspended } => suspended
-                .advance(ext4_core::OperationEvent::StorageCompleted(
+                .advance(ext4_core::StorageEvent::StorageCompleted(
                     complete_file_request(storage, request)?,
                 )),
             ext4_core::MountProbeTransition::Complete(result) => {
@@ -939,14 +939,14 @@ fn mount_internal_core<S: HostStorage>(
                 media: ext4_core::MountMediaOutcome::Unchanged,
             })?,
     )?
-    .advance(ext4_core::OperationEvent::Admitted, mmp_time()?);
+    .advance(ext4_core::MountEvent::Admitted, mmp_time()?);
     loop {
         match transition {
             ext4_core::MountTransition::SubmitLower { request, suspended }
             | ext4_core::MountTransition::SubmitOwnership { request, suspended } => {
                 let completion = complete_file_request(storage, request)?;
                 transition = suspended.advance(
-                    ext4_core::OperationEvent::StorageCompleted(completion),
+                    ext4_core::MountEvent::StorageCompleted(completion),
                     mmp_time()?,
                 );
             }
@@ -958,8 +958,7 @@ fn mount_internal_core<S: HostStorage>(
             }
             ext4_core::MountTransition::WaitForTimer { seconds, suspended } => {
                 std::thread::sleep(core::time::Duration::from_secs(u64::from(seconds)));
-                transition =
-                    suspended.advance(ext4_core::OperationEvent::TimerElapsed, mmp_time()?);
+                transition = suspended.advance(ext4_core::MountEvent::TimerElapsed, mmp_time()?);
             }
             ext4_core::MountTransition::Complete(result) => {
                 return result.map_err(Into::into);
@@ -992,14 +991,14 @@ fn mount_external_core<S: HostStorage>(
             )
             .map_err(core_task_error)?,
     )?
-    .advance(ext4_core::OperationEvent::Admitted, mmp_time()?);
+    .advance(ext4_core::MountEvent::Admitted, mmp_time()?);
     loop {
         match transition {
             ext4_core::MountTransition::SubmitLower { request, suspended }
             | ext4_core::MountTransition::SubmitOwnership { request, suspended } => {
                 let completion = complete_file_request(storage, request)?;
                 transition = suspended.advance(
-                    ext4_core::OperationEvent::StorageCompleted(completion),
+                    ext4_core::MountEvent::StorageCompleted(completion),
                     mmp_time()?,
                 );
             }
@@ -1016,8 +1015,7 @@ fn mount_external_core<S: HostStorage>(
             }
             ext4_core::MountTransition::WaitForTimer { seconds, suspended } => {
                 std::thread::sleep(core::time::Duration::from_secs(u64::from(seconds)));
-                transition =
-                    suspended.advance(ext4_core::OperationEvent::TimerElapsed, mmp_time()?);
+                transition = suspended.advance(ext4_core::MountEvent::TimerElapsed, mmp_time()?);
             }
             ext4_core::MountTransition::Complete(result) => {
                 return result.map_err(|error| core_task_error(error).into());
@@ -1049,7 +1047,7 @@ fn run_internal_mount_until_boundary(
             )
             .map_err(core_task_error)?,
     )?
-    .advance(ext4_core::OperationEvent::Admitted, mmp_time()?);
+    .advance(ext4_core::MountEvent::Admitted, mmp_time()?);
     loop {
         match transition {
             ext4_core::MountTransition::SubmitLower { request, suspended }
@@ -1058,7 +1056,7 @@ fn run_internal_mount_until_boundary(
                     return Ok(controller.stopped());
                 };
                 transition = suspended.advance(
-                    ext4_core::OperationEvent::StorageCompleted(completion),
+                    ext4_core::MountEvent::StorageCompleted(completion),
                     mmp_time()?,
                 );
             }
@@ -1070,8 +1068,7 @@ fn run_internal_mount_until_boundary(
             }
             ext4_core::MountTransition::WaitForTimer { seconds, suspended } => {
                 std::thread::sleep(core::time::Duration::from_secs(u64::from(seconds)));
-                transition =
-                    suspended.advance(ext4_core::OperationEvent::TimerElapsed, mmp_time()?);
+                transition = suspended.advance(ext4_core::MountEvent::TimerElapsed, mmp_time()?);
             }
             ext4_core::MountTransition::Complete(result) => {
                 result.map_err(core_task_error)?;
@@ -1110,7 +1107,7 @@ fn complete_core_clean_close<S: HostStorage>(
         match close {
             ext4_core::CleanCloseTransition::SubmitLower { request, suspended } => {
                 let completion = complete_file_request(storage, request)?;
-                close = suspended.advance(ext4_core::OperationEvent::StorageCompleted(completion));
+                close = suspended.advance(ext4_core::StorageEvent::StorageCompleted(completion));
             }
             ext4_core::CleanCloseTransition::Complete(result) => {
                 result.map_err(core_task_error)?;
@@ -1148,7 +1145,7 @@ fn run_external_mount_until_boundary(
             )
             .map_err(core_task_error)?,
     )?
-    .advance(ext4_core::OperationEvent::Admitted, mmp_time()?);
+    .advance(ext4_core::MountEvent::Admitted, mmp_time()?);
     loop {
         match transition {
             ext4_core::MountTransition::SubmitLower { request, suspended }
@@ -1157,7 +1154,7 @@ fn run_external_mount_until_boundary(
                     return Ok(controller.stopped());
                 };
                 transition = suspended.advance(
-                    ext4_core::OperationEvent::StorageCompleted(completion),
+                    ext4_core::MountEvent::StorageCompleted(completion),
                     mmp_time()?,
                 );
             }
@@ -1174,8 +1171,7 @@ fn run_external_mount_until_boundary(
             }
             ext4_core::MountTransition::WaitForTimer { seconds, suspended } => {
                 std::thread::sleep(core::time::Duration::from_secs(u64::from(seconds)));
-                transition =
-                    suspended.advance(ext4_core::OperationEvent::TimerElapsed, mmp_time()?);
+                transition = suspended.advance(ext4_core::MountEvent::TimerElapsed, mmp_time()?);
             }
             ext4_core::MountTransition::Complete(result) => {
                 result.map_err(core_task_error)?;
@@ -1208,7 +1204,7 @@ fn run_external_clean_close_until_boundary(
                 let Some(completion) = controller.complete(&mut storage, request)? else {
                     return Ok(controller.stopped());
                 };
-                close = suspended.advance(ext4_core::OperationEvent::StorageCompleted(completion));
+                close = suspended.advance(ext4_core::StorageEvent::StorageCompleted(completion));
             }
             ext4_core::CleanCloseTransition::Complete(result) => {
                 result.map_err(core_task_error)?;
@@ -1403,13 +1399,13 @@ fn drive_external_probe<S: HostStorage>(
         requirement,
         external_length,
     ))?
-    .advance(ext4_core::OperationEvent::Admitted);
+    .advance(ext4_core::StorageEvent::Admitted);
     loop {
         match transition {
             ext4_core::ExternalJournalProbeTransition::SubmitLower { request, suspended } => {
                 let completion = complete_file_request(storage, request)?;
                 transition =
-                    suspended.advance(ext4_core::OperationEvent::StorageCompleted(completion));
+                    suspended.advance(ext4_core::StorageEvent::StorageCompleted(completion));
             }
             ext4_core::ExternalJournalProbeTransition::Complete(Ok(
                 ext4_core::ExternalJournalProbeOutcome::Match(validated),
@@ -1462,7 +1458,7 @@ where
     );
     let mut cache = ext4_core::MetadataCache::try_new(epoch).unwrap_or_default();
     let mut operation = ext4_core::MutationResolveOperation::new(profile);
-    let mut event = ext4_core::OperationEvent::Admitted;
+    let mut event = ext4_core::StorageEvent::Admitted;
     let (resolved, output) = loop {
         let mut ready = operation.accept(event).map_err(core_task_error)?;
         let mut pass_output = None;
@@ -1487,7 +1483,7 @@ where
         };
         match ready.finish(result) {
             ext4_core::MutationResolveTransition::SubmitLower { request, suspended } => {
-                event = ext4_core::OperationEvent::StorageCompleted(complete_file_request(
+                event = ext4_core::StorageEvent::StorageCompleted(complete_file_request(
                     storage, request,
                 )?);
                 operation = suspended;
@@ -1713,7 +1709,7 @@ where
     let (profile, epoch, coordinator, _mmp) = completed.into_parts();
     let mut cache = ext4_core::MetadataCache::try_new(&epoch).unwrap_or_default();
     let mut operation = ext4_core::EpochReadOperation::new(&profile);
-    let mut event = ext4_core::OperationEvent::Admitted;
+    let mut event = ext4_core::StorageEvent::Admitted;
     let mut lower_reads = 0_usize;
     let output = loop {
         let mut crypto = UnkeyedCryptographicOperation;
@@ -1735,7 +1731,7 @@ where
                 lower_reads = lower_reads
                     .checked_add(1)
                     .ok_or_else(|| io::Error::other("lower read count overflow"))?;
-                event = ext4_core::OperationEvent::StorageCompleted(complete_file_request(
+                event = ext4_core::StorageEvent::StorageCompleted(complete_file_request(
                     storage, request,
                 )?);
                 operation = suspended;
@@ -2014,7 +2010,7 @@ fn drive_directory_enumeration(
         directory,
         ext4_core::DirectoryScanCursor::start(),
     );
-    let mut event = ext4_core::OperationEvent::Admitted;
+    let mut event = ext4_core::StorageEvent::Admitted;
     let mut reads = 0_usize;
     let mut count = 0_usize;
     let started = std::time::Instant::now();
@@ -2031,7 +2027,7 @@ fn drive_directory_enumeration(
                 reads = reads
                     .checked_add(1)
                     .ok_or_else(|| io::Error::other("enumeration count overflow"))?;
-                event = ext4_core::OperationEvent::StorageCompleted(complete_file_request(
+                event = ext4_core::StorageEvent::StorageCompleted(complete_file_request(
                     &mut storage,
                     request,
                 )?);
@@ -2058,7 +2054,7 @@ fn drive_directory_enumeration(
                     return Err(io::Error::other("directory ordinal discontinuity").into());
                 }
                 operation = continuation;
-                event = ext4_core::OperationEvent::Admitted;
+                event = ext4_core::StorageEvent::Admitted;
             }
             ext4_core::DirectoryReadTransition::Complete(result) => {
                 break result.map_err(core_task_error)?;
@@ -2069,7 +2065,7 @@ fn drive_directory_enumeration(
         return Err(io::Error::other(format!("{} directory names missing", expected.len())).into());
     }
     match ext4_core::DirectoryReadOperation::new(&profile, directory, cursor).advance(
-        ext4_core::OperationEvent::Admitted,
+        ext4_core::StorageEvent::Admitted,
         coordinator
             .read_context(ext4_core::MetadataCache::default().access(&epoch))
             .map_err(core_task_error)?,
@@ -2108,7 +2104,7 @@ fn verify_directory_read_faults(
         directory,
         ext4_core::DirectoryScanCursor::start(),
     );
-    let mut event = ext4_core::OperationEvent::Admitted;
+    let mut event = ext4_core::StorageEvent::Admitted;
     loop {
         match operation.advance(
             event,
@@ -2122,7 +2118,7 @@ fn verify_directory_read_faults(
                     .checked_add(1)
                     .ok_or_else(|| io::Error::other("enumeration count overflow"))?;
                 operation = suspended;
-                event = ext4_core::OperationEvent::StorageCompleted(complete_file_request(
+                event = ext4_core::StorageEvent::StorageCompleted(complete_file_request(
                     &mut storage,
                     request,
                 )?);
@@ -2133,7 +2129,7 @@ fn verify_directory_read_faults(
             } => {
                 baseline.push(entry.entry().name().bytes().to_vec());
                 operation = continuation;
-                event = ext4_core::OperationEvent::Admitted;
+                event = ext4_core::StorageEvent::Admitted;
             }
             ext4_core::DirectoryReadTransition::Complete(result) => {
                 result.map_err(core_task_error)?;
@@ -2149,7 +2145,7 @@ fn verify_directory_read_faults(
             let mut published = ext4_core::DirectoryScanCursor::start();
             let mut operation =
                 ext4_core::DirectoryReadOperation::new(&profile, directory, published);
-            let mut event = ext4_core::OperationEvent::Admitted;
+            let mut event = ext4_core::StorageEvent::Admitted;
             let mut reads = 0_usize;
             let mut emitted = 0_usize;
             let mut injected = false;
@@ -2165,9 +2161,9 @@ fn verify_directory_read_faults(
                         if !injected && reads == fault {
                             event = if failure == ext4_core::Error::OperationCancelled {
                                 drop(request);
-                                ext4_core::OperationEvent::CancelRequested
+                                ext4_core::StorageEvent::CancelRequested
                             } else {
-                                ext4_core::OperationEvent::StorageCompleted(
+                                ext4_core::StorageEvent::StorageCompleted(
                                     ext4_core::StorageCompletion::failure(
                                         ext4_core::CompletedStorageTransfer::from_request(request),
                                         failure,
@@ -2196,9 +2192,9 @@ fn verify_directory_read_faults(
                             operation = ext4_core::DirectoryReadOperation::new(
                                 &profile, directory, published,
                             );
-                            event = ext4_core::OperationEvent::Admitted;
+                            event = ext4_core::StorageEvent::Admitted;
                         } else {
-                            event = ext4_core::OperationEvent::StorageCompleted(
+                            event = ext4_core::StorageEvent::StorageCompleted(
                                 complete_file_request(&mut storage, request)?,
                             );
                             operation = suspended;
@@ -2224,7 +2220,7 @@ fn verify_directory_read_faults(
                             .ok_or_else(|| io::Error::other("enumeration count overflow"))?;
                         published = *entry.next_cursor();
                         operation = continuation;
-                        event = ext4_core::OperationEvent::Admitted;
+                        event = ext4_core::StorageEvent::Admitted;
                     }
                     ext4_core::DirectoryReadTransition::Complete(result) => {
                         result.map_err(core_task_error)?;
@@ -2263,7 +2259,7 @@ fn read_directory_request(
     )?)
     .into_parts();
     let mut operation = ext4_core::DirectoryReadOperation::new(&profile, directory, cursor);
-    let mut event = ext4_core::OperationEvent::Admitted;
+    let mut event = ext4_core::StorageEvent::Admitted;
     let mut names = Vec::new();
     let cursor = loop {
         match operation.advance(
@@ -2274,7 +2270,7 @@ fn read_directory_request(
             &mut UnkeyedCryptographicOperation,
         ) {
             ext4_core::DirectoryReadTransition::SubmitLower { request, suspended } => {
-                event = ext4_core::OperationEvent::StorageCompleted(complete_file_request(
+                event = ext4_core::StorageEvent::StorageCompleted(complete_file_request(
                     &mut storage,
                     request,
                 )?);
@@ -2289,7 +2285,7 @@ fn read_directory_request(
                     break *entry.next_cursor();
                 }
                 operation = continuation;
-                event = ext4_core::OperationEvent::Admitted;
+                event = ext4_core::StorageEvent::Admitted;
             }
             ext4_core::DirectoryReadTransition::Complete(result) => {
                 break result.map_err(core_task_error)?;

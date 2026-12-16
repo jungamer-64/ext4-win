@@ -1,8 +1,8 @@
 //! Fallible allocation helpers for the ext4 domain.
 
+use crate::order::reverse_checked;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 
 use crate::{Error, Result};
 
@@ -174,7 +174,8 @@ impl<T> FallibleVec<T> for Vec<T> {
 mod tests {
     use alloc::vec;
 
-    use super::{FallibleVec, heap_sort_by, reverse_checked};
+    use super::FallibleVec;
+    use crate::order::{heap_sort_by, reverse_checked};
 
     #[test]
     fn checked_insert_preserves_order_at_every_boundary() {

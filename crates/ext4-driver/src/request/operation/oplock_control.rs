@@ -111,7 +111,7 @@ impl MountedVolumeOperation for OplockControlOperation {
         event: CompletionEvent,
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition {
-        let event = event.into_core();
+        let event = event.into_dispatch();
         let state = core::mem::replace(&mut self.state, OplockControlOperationState::Terminal);
         match (state, event) {
             (
@@ -120,21 +120,21 @@ impl MountedVolumeOperation for OplockControlOperation {
                     file_control_block,
                     action,
                 },
-                OperationEvent::Admitted,
+                DispatchEvent::Admitted,
             ) => self.delegate(owned, file_control_block, action, access),
-            (OplockControlOperationState::Ready { owned, .. }, OperationEvent::CancelRequested) => {
+            (OplockControlOperationState::Ready { owned, .. }, DispatchEvent::CancelRequested) => {
                 Self::complete(owned, DriverError::from(Error::OperationCancelled))
             }
             (
                 OplockControlOperationState::Ready { owned, .. },
-                OperationEvent::TimerElapsed
-                | OperationEvent::StorageCompleted(_)
-                | OperationEvent::DeviceWriteAccessCompleted(_)
-                | OperationEvent::DeviceLengthCompleted(_)
-                | OperationEvent::IntentGranted(_)
-                | OperationEvent::CommitGranted(_)
-                | OperationEvent::VisibilityGranted(_)
-                | OperationEvent::CheckpointGranted(_),
+                DispatchEvent::TimerElapsed
+                | DispatchEvent::StorageCompleted(_)
+                | DispatchEvent::DeviceWriteAccessCompleted(_)
+                | DispatchEvent::DeviceLengthCompleted(_)
+                | DispatchEvent::IntentGranted(_)
+                | DispatchEvent::CommitGranted(_)
+                | DispatchEvent::VisibilityGranted(_)
+                | DispatchEvent::CheckpointGranted(_),
             ) => Self::complete(owned, DriverError::InternalInvariantViolation),
             (OplockControlOperationState::Terminal, _) => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()

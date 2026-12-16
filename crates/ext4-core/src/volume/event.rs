@@ -16,8 +16,26 @@ pub enum StorageEvent {
 /// Mount also waits for the monotonic delay in the MMP ownership protocol.
 #[derive(Debug)]
 pub enum MountEvent {
-    /// Resume the device protocol.
-    Storage(StorageEvent),
+    /// Begin mounting a selected device.
+    Admitted,
+    /// Resume the active mount phase with its lower completion.
+    StorageCompleted(StorageCompletion),
+    /// Stop after draining lower ownership.
+    CancelRequested,
     /// The entire requested delay has elapsed.
     TimerElapsed,
+}
+
+impl StorageEvent {
+    /// Integrate the returned buffer before lending any transcript bytes to a pass.
+    pub(super) fn accept(
+        self,
+        storage: &mut crate::disk::storage::StorageTranscript,
+    ) -> crate::Result<()> {
+        match self {
+            Self::Admitted => Ok(()),
+            Self::StorageCompleted(completion) => storage.complete(completion),
+            Self::CancelRequested => Err(crate::Error::OperationCancelled),
+        }
+    }
 }

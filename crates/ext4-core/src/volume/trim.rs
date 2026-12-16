@@ -19,7 +19,7 @@ use super::session::{
 };
 use crate::disk::storage::{OperationDevice, StorageTranscript};
 use crate::memory::FallibleVec;
-use crate::{ByteOffset, Error, OperationEvent, Result, StorageRequest, StorageTarget};
+use crate::{ByteOffset, Error, Result, StorageEvent, StorageRequest, StorageTarget};
 
 /// Maximum physical bytes accepted by one independently completed discard request.
 pub const TRIM_BATCH_BYTES: u64 = 64 * 1024 * 1024;
@@ -540,7 +540,7 @@ impl TrimScanOperation {
     /// Consumes one read event against the coordinator's current committed snapshot.
     pub fn advance(
         mut self,
-        event: OperationEvent,
+        event: StorageEvent,
         context: CommittedReadContext<'_>,
     ) -> TrimScanTransition {
         let cache = context.cache;
@@ -553,12 +553,7 @@ impl TrimScanOperation {
             return TrimScanTransition::Complete(Err(Error::StaleReadContext));
         }
         self.epoch = Some(epoch.sequence());
-        let accepted = match event {
-            OperationEvent::Admitted => Ok(()),
-            OperationEvent::StorageCompleted(completion) => self.filesystem.complete(completion),
-            OperationEvent::CancelRequested => Err(Error::OperationCancelled),
-            _ => Err(Error::DeviceIo),
-        };
+        let accepted = event.accept(&mut self.filesystem);
         if let Err(error) = accepted {
             return TrimScanTransition::Complete(Err(error));
         }

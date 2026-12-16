@@ -8,7 +8,7 @@ use ext4_core::{
     ExternalJournalProbeOperation, ExternalJournalProbeOutcome, ExternalJournalProbeTransition,
     ExternalJournalRequirement, FscryptKeySet, HomeBlockDurability, JournalPayloadDurability,
     MountOperation, MountProbeOperation, MountProbeTransition, MountTransition,
-    MutationResolveOperation, MutationResolveTransition, OperationEvent, OrderedDataDurability,
+    MutationResolveOperation, MutationResolveTransition, OrderedDataDurability,
     PendingStorageTransfer, ReadTransition, ReservedMutation, ResolvedMutation, StorageRequest,
     StorageRequestIdentity, StorageRequestSequence, StorageRequestSequenceStep,
 };
@@ -16,7 +16,7 @@ use wdk_sys::STATUS_SUCCESS;
 
 use crate::irp::reactor::{
     CLOSE_HANDLE_BARRIER, CompletionEvent, CompletionOperation, ControlDeviceOperation,
-    IntentRequest, MMP_RELEASE_BARRIER, MountedVolumeOperation, OperationTransition,
+    DispatchEvent, IntentRequest, MMP_RELEASE_BARRIER, MountedVolumeOperation, OperationTransition,
     PreparedPublication, PublicationAuthority, PublicationOutcome, ReactorTarget, WaitCondition,
 };
 use crate::irp::{

@@ -1,7 +1,7 @@
 //! Volume information query and mutation boundary.
 
 use alloc::boxed::Box;
-use ext4_core::{Ext4VolumeLabel, OperationEvent, VolumeGeometry};
+use ext4_core::{Ext4VolumeLabel, VolumeGeometry};
 use wdk_sys::{
     FILE_CASE_PRESERVED_NAMES, FILE_CASE_SENSITIVE_SEARCH, FILE_FS_ATTRIBUTE_INFORMATION,
     FILE_FS_DEVICE_INFORMATION, FILE_FS_FULL_SIZE_INFORMATION, FILE_FS_LABEL_INFORMATION,
@@ -97,7 +97,7 @@ impl MountedVolumeOperation for VolumeQueryOperation {
         let (owned, result) = match (state, event) {
             (
                 VolumeQueryState::Ready(mut owned),
-                CompletionEvent::Core(OperationEvent::Admitted),
+                CompletionEvent::Dispatch(crate::irp::reactor::DispatchEvent::Admitted),
             ) => {
                 access.operational_trace().record(
                     OperationalPath::VolumeQuery,
@@ -123,7 +123,7 @@ impl MountedVolumeOperation for VolumeQueryOperation {
             }
             (
                 VolumeQueryState::Ready(owned) | VolumeQueryState::SectorSize { owned, .. },
-                CompletionEvent::Core(OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(crate::irp::reactor::DispatchEvent::CancelRequested),
             ) => (
                 owned,
                 Err(DriverError::from(ext4_core::Error::OperationCancelled)),
@@ -1132,11 +1132,11 @@ mod tests {
         );
         let mut probe = Box::try_new(MountProbeOperation::new(length))
             .map_err(|_| DriverError::InsufficientResources)?
-            .advance(OperationEvent::Admitted);
+            .advance(StorageEvent::Admitted);
         let prepared = loop {
             probe = match probe {
                 MountProbeTransition::SubmitLower { request, suspended } => suspended.advance(
-                    OperationEvent::StorageCompleted(complete_geometry_read(request, filesystem)?),
+                    StorageEvent::StorageCompleted(complete_geometry_read(request, filesystem)?),
                 ),
                 MountProbeTransition::Complete(result) => break result?,
             };
@@ -1152,11 +1152,13 @@ mod tests {
             now,
         )?)
         .map_err(|_| DriverError::InsufficientResources)?
-        .advance(OperationEvent::Admitted, now);
+        .advance(ext4_core::MountEvent::Admitted, now);
         loop {
             step = match step {
                 MountTransition::SubmitLower { request, suspended } => suspended.advance(
-                    OperationEvent::StorageCompleted(complete_geometry_read(request, filesystem)?),
+                    ext4_core::MountEvent::StorageCompleted(complete_geometry_read(
+                        request, filesystem,
+                    )?),
                     now,
                 ),
                 MountTransition::Complete(result) => return result.map_err(DriverError::from),
@@ -1211,7 +1213,8 @@ mod tests {
     fn read_only_open_retains_drain_ownership_across_committed_metadata_reads()
     -> Result<(), DriverError> {
         use ext4_core::{
-            DirectoryNodeId, MutationResolveOperation, MutationResolveTransition, OperationEvent,
+            CommittedReadPass, DirectoryNodeId, MutationResolveOperation,
+            MutationResolveTransition, StorageEvent,
         };
         with_read_only_mount(|access, _target, filesystem| {
             let denied = DriverError::from(ext4_core::Error::ReadOnlyFilesystem);
@@ -1221,7 +1224,7 @@ mod tests {
             let epoch = access.acquire_epoch()?;
             let mut crypto = access.new_crypto_operation()?;
             let mut operation = MutationResolveOperation::new(access.mounted_profile());
-            let mut event = OperationEvent::Admitted;
+            let mut event = StorageEvent::Admitted;
             loop {
                 assert!(!access.publication_is_idle());
                 assert!(access.is_current_epoch(&epoch));
@@ -1246,7 +1249,7 @@ mod tests {
                         else {
                             return Err(DriverError::InternalInvariantViolation);
                         };
-                        event = OperationEvent::StorageCompleted(complete_geometry_read(
+                        event = StorageEvent::StorageCompleted(complete_geometry_read(
                             request, filesystem,
                         )?);
                         operation = suspended;

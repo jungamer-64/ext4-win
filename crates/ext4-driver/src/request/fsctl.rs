@@ -21,7 +21,7 @@ use crate::memory::{DriverVec, SensitiveBytes};
 use crate::state::{MountedVolumeAccess, OpenedObject, OpenedRegularFile, VolumeControlBlock};
 use crate::wire::{LittleEndianInput, LittleEndianOutput, WireByteLen, WireOffset, WireRange};
 use ext4_core::{
-    FscryptKeyIdentifier, FscryptKeyPresence, FsverityBlockSize, FsverityEnable,
+    CommittedReadPass, FscryptKeyIdentifier, FscryptKeyPresence, FsverityBlockSize, FsverityEnable,
     FsverityHashAlgorithm, FsveritySalt, FsveritySignature,
 };
 

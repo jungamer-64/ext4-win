@@ -623,7 +623,9 @@ impl PassiveWork {
             | Self::Uninitialize { .. }) => super::reactor::CompletionEvent::PassiveCompleted(
                 work.failed(DriverError::from(ext4_core::Error::OperationCancelled)),
             ),
-            _ => super::reactor::CompletionEvent::Core(ext4_core::OperationEvent::CancelRequested),
+            _ => super::reactor::CompletionEvent::Dispatch(
+                crate::irp::reactor::DispatchEvent::CancelRequested,
+            ),
         }
     }
 }

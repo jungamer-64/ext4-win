@@ -2543,7 +2543,7 @@ fn ordered_directory_entries(
     if let DirectoryIndexHash::Computed(scheme) = hash
         && names == crate::disk_format::name::NameSemantics::Bytewise
     {
-        memory::heap_sort_by(&mut entries, |left, right| {
+        crate::order::heap_sort_by(&mut entries, |left, right| {
             scheme
                 .hash(left.name().bytes())
                 .cmp(&scheme.hash(right.name().bytes()))
@@ -2562,7 +2562,7 @@ fn ordered_directory_entries(
     for entry in entries.drain(..) {
         keyed.try_push((hash.entry_hash(&entry, names)?, entry))?;
     }
-    memory::heap_sort_by(&mut keyed, |left, right| {
+    crate::order::heap_sort_by(&mut keyed, |left, right| {
         left.0
             .cmp(&right.0)
             .then(left.1.name().bytes().cmp(right.1.name().bytes()))

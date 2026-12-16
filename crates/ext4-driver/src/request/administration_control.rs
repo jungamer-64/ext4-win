@@ -97,14 +97,14 @@ impl CompletionOperation for AdministrationControlOperation {
                     owned,
                     action: PreparedAdministration::Identity(PreparedIdentityAction::Reply(bytes)),
                 },
-                CompletionEvent::Core(ext4_core::OperationEvent::Admitted),
+                CompletionEvent::Dispatch(crate::irp::reactor::DispatchEvent::Admitted),
             ) => reply(owned, &bytes),
             (
                 ControlState::Ready {
                     owned,
                     action: PreparedAdministration::Identity(PreparedIdentityAction::Work(work)),
                 },
-                CompletionEvent::Core(ext4_core::OperationEvent::Admitted),
+                CompletionEvent::Dispatch(crate::irp::reactor::DispatchEvent::Admitted),
             ) => {
                 self.state = ControlState::Waiting(owned);
                 OperationTransition::SubmitPassiveWork {
@@ -117,14 +117,14 @@ impl CompletionOperation for AdministrationControlOperation {
                     owned,
                     action: PreparedAdministration::Policy(PreparedPolicyAction::Reply(bytes)),
                 },
-                CompletionEvent::Core(ext4_core::OperationEvent::Admitted),
+                CompletionEvent::Dispatch(crate::irp::reactor::DispatchEvent::Admitted),
             ) => reply(owned, &bytes),
             (
                 ControlState::Ready {
                     owned,
                     action: PreparedAdministration::Policy(PreparedPolicyAction::Work(work)),
                 },
-                CompletionEvent::Core(ext4_core::OperationEvent::Admitted),
+                CompletionEvent::Dispatch(crate::irp::reactor::DispatchEvent::Admitted),
             ) => {
                 self.state = ControlState::Waiting(owned);
                 OperationTransition::SubmitPassiveWork {
@@ -138,7 +138,7 @@ impl CompletionOperation for AdministrationControlOperation {
             ) => reply(owned, &bytes),
             (
                 ControlState::Ready { owned, .. } | ControlState::Waiting(owned),
-                CompletionEvent::Core(ext4_core::OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(crate::irp::reactor::DispatchEvent::CancelRequested),
             ) => OperationTransition::Complete(
                 owned.prepare_result(Err(DriverError::from(ext4_core::Error::OperationCancelled))),
             ),

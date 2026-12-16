@@ -1,0 +1,325 @@
+//! Linear ownership of submitted buffers and exact completion matching.
+
+use super::StorageReadOverlay;
+use crate::{ByteOffset, Error, Result};
+use alloc::vec::Vec;
+
+/// Physical device selected by one storage transfer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageTarget {
+    /// The ext4 filesystem device.
+    Filesystem,
+    /// A separately supplied JBD2 journal device.
+    ExternalJournal,
+}
+
+/// One owned lower-storage request.
+///
+/// The transfer buffer is never borrowed from an operation. The request moves into the lower-I/O
+/// envelope and returns inside [`StorageCompletion`].
+#[derive(Debug)]
+pub enum StorageRequest {
+    /// Read exactly the owned buffer length from one device offset.
+    Read {
+        /// Device selected for the transfer.
+        target: StorageTarget,
+        /// Starting byte offset.
+        offset: ByteOffset,
+        /// Owned destination buffer, zero-filled before submission.
+        buffer: Vec<u8>,
+    },
+    /// Write the complete owned byte image at one device offset.
+    Write {
+        /// Device selected for the transfer.
+        target: StorageTarget,
+        /// Starting byte offset.
+        offset: ByteOffset,
+        /// Owned source buffer.
+        buffer: Vec<u8>,
+    },
+    /// Persist all preceding writes issued to the selected device.
+    Flush {
+        /// Device selected for the flush.
+        target: StorageTarget,
+    },
+}
+
+impl StorageRequest {
+    /// Device selected for this transfer.
+    #[must_use]
+    pub const fn target(&self) -> StorageTarget {
+        match self {
+            Self::Read { target, .. } | Self::Write { target, .. } | Self::Flush { target } => {
+                *target
+            }
+        }
+    }
+
+    /// Starting byte offset for a data transfer.
+    #[must_use]
+    pub const fn offset(&self) -> Option<ByteOffset> {
+        match self {
+            Self::Read { offset, .. } | Self::Write { offset, .. } => Some(*offset),
+            Self::Flush { .. } => None,
+        }
+    }
+
+    /// Requested byte count, or zero for a flush.
+    #[must_use]
+    pub fn byte_count(&self) -> usize {
+        match self {
+            Self::Read { buffer, .. } | Self::Write { buffer, .. } => buffer.len(),
+            Self::Flush { .. } => 0,
+        }
+    }
+}
+
+/// Transfer returned after the lower stack has stopped using its IRP and buffer.
+#[derive(Debug)]
+pub enum CompletedStorageTransfer {
+    /// A read buffer filled by the lower device.
+    Read {
+        /// Device selected for the transfer.
+        target: StorageTarget,
+        /// Starting byte offset.
+        offset: ByteOffset,
+        /// Owned completed buffer.
+        buffer: Vec<u8>,
+    },
+    /// A write whose source buffer has been released by the lower device.
+    Write {
+        /// Device selected for the transfer.
+        target: StorageTarget,
+        /// Starting byte offset.
+        offset: ByteOffset,
+        /// Owned completed buffer.
+        buffer: Vec<u8>,
+    },
+    /// A completed device flush.
+    Flush {
+        /// Device selected for the flush.
+        target: StorageTarget,
+    },
+}
+
+impl CompletedStorageTransfer {
+    /// Reclaims one submitted request after the lower stack has finished with its resources.
+    #[must_use]
+    pub fn from_request(request: StorageRequest) -> Self {
+        match request {
+            StorageRequest::Read {
+                target,
+                offset,
+                buffer,
+            } => Self::Read {
+                target,
+                offset,
+                buffer,
+            },
+            StorageRequest::Write {
+                target,
+                offset,
+                buffer,
+            } => Self::Write {
+                target,
+                offset,
+                buffer,
+            },
+            StorageRequest::Flush { target } => Self::Flush { target },
+        }
+    }
+
+    /// Device selected for this completed transfer.
+    #[must_use]
+    pub const fn target(&self) -> StorageTarget {
+        match self {
+            Self::Read { target, .. } | Self::Write { target, .. } | Self::Flush { target } => {
+                *target
+            }
+        }
+    }
+
+    /// Number of data bytes owned by this transfer.
+    #[must_use]
+    pub fn byte_count(&self) -> usize {
+        match self {
+            Self::Read { buffer, .. } | Self::Write { buffer, .. } => buffer.len(),
+            Self::Flush { .. } => 0,
+        }
+    }
+}
+
+/// One concrete lower-storage completion delivered to the suspended operation.
+#[derive(Debug)]
+pub struct StorageCompletion {
+    /// Completed transfer and its returned owned buffer.
+    transfer: CompletedStorageTransfer,
+    /// Exact information byte count reported by the lower stack.
+    information: usize,
+    /// Terminal domain result after the driver has applied retry policy.
+    result: Result<()>,
+}
+
+impl StorageCompletion {
+    /// Builds a successful lower-storage completion.
+    #[must_use]
+    pub const fn success(transfer: CompletedStorageTransfer, information: usize) -> Self {
+        Self {
+            transfer,
+            information,
+            result: Ok(()),
+        }
+    }
+
+    /// Builds a failed lower-storage completion after retry policy has terminated.
+    #[must_use]
+    pub const fn failure(transfer: CompletedStorageTransfer, error: Error) -> Self {
+        Self {
+            transfer,
+            information: 0,
+            result: Err(error),
+        }
+    }
+
+    /// Returns the completed transfer's device target.
+    #[must_use]
+    pub const fn target(&self) -> StorageTarget {
+        self.transfer.target()
+    }
+
+    /// Applies immutable prospective bytes only to an exact successful read completion.
+    /// # Errors
+    /// Returns overlay coordinate or copy failure; writes, flushes and failed reads retain their outcome.
+    pub(crate) fn apply_overlay(mut self, overlay: &dyn StorageReadOverlay) -> Result<Self> {
+        if self.result.is_ok()
+            && let CompletedStorageTransfer::Read {
+                target,
+                offset,
+                buffer,
+            } = &mut self.transfer
+            && self.information == buffer.len()
+        {
+            overlay.apply(*target, *offset, buffer)?;
+        }
+        Ok(self)
+    }
+
+    /// Consumes the completion into its owned parts.
+    pub fn into_parts(self) -> (CompletedStorageTransfer, usize, Result<()>) {
+        (self.transfer, self.information, self.result)
+    }
+}
+
+/// Allocation-free identity retained while one owned request is in the lower stack.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StorageRequestIdentity {
+    /// Operation whose completion may advance this request.
+    kind: TransferKind,
+    /// Device selected for the request.
+    target: StorageTarget,
+    /// Data-transfer offset, absent for flushes.
+    offset: Option<ByteOffset>,
+    /// Exact transfer byte count.
+    byte_count: usize,
+}
+
+/// Storage operations with distinct completion semantics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TransferKind {
+    /// Bytes read from storage.
+    Read,
+    /// Bytes accepted for writing.
+    Write,
+    /// Device durability barrier.
+    Flush,
+}
+
+impl StorageRequestIdentity {
+    /// Captures the fields required to validate the matching completion.
+    pub fn from_request(request: &StorageRequest) -> Self {
+        Self {
+            kind: match request {
+                StorageRequest::Read { .. } => TransferKind::Read,
+                StorageRequest::Write { .. } => TransferKind::Write,
+                StorageRequest::Flush { .. } => TransferKind::Flush,
+            },
+            target: request.target(),
+            offset: request.offset(),
+            byte_count: request.byte_count(),
+        }
+    }
+
+    /// Validates and consumes the matching completion after lower-buffer use has ended.
+    /// # Errors
+    ///
+    /// Propagates lower failure or rejects an identity or size mismatch using the same
+    /// checks as `complete_transfer`. No completed buffer is returned to the caller.
+    pub fn complete(self, completion: StorageCompletion) -> Result<()> {
+        self.complete_transfer(completion).map(|_transfer| ())
+    }
+
+    /// Validates a matching completion and returns ownership of its completed transfer.
+    /// # Errors
+    ///
+    /// Propagates lower failure first. Otherwise the transfer kind, target and offset must
+    /// match, and both the buffer size and reported count must equal the expected length.
+    /// A flush has no offset and expects zero bytes.
+    pub fn complete_transfer(
+        self,
+        completion: StorageCompletion,
+    ) -> Result<CompletedStorageTransfer> {
+        let (transfer, information, result) = completion.into_parts();
+        result?;
+        let (kind, target, offset, byte_count) = match &transfer {
+            CompletedStorageTransfer::Read {
+                target,
+                offset,
+                buffer,
+            } => (TransferKind::Read, *target, Some(*offset), buffer.len()),
+            CompletedStorageTransfer::Write {
+                target,
+                offset,
+                buffer,
+            } => (TransferKind::Write, *target, Some(*offset), buffer.len()),
+            CompletedStorageTransfer::Flush { target } => (TransferKind::Flush, *target, None, 0),
+        };
+        if kind == self.kind
+            && target == self.target
+            && offset == self.offset
+            && byte_count == self.byte_count
+            && information == self.byte_count
+        {
+            Ok(transfer)
+        } else {
+            Err(Error::DeviceIo)
+        }
+    }
+}
+
+/// Successor owned by exactly one outstanding storage transfer.
+///
+/// A failed completion consumes this continuation. A write or flush may already have affected
+/// storage; the owner must reconcile its journal/device before acquiring another mutation.
+#[derive(Debug)]
+pub struct PendingStorageTransfer<Next> {
+    /// Exact operation and range whose successful completion reveals the successor.
+    expected: StorageRequestIdentity,
+    /// Inaccessible until the matching storage transfer completes successfully.
+    next: Next,
+}
+
+impl<Next> PendingStorageTransfer<Next> {
+    /// Transfers the request while retaining its only success continuation.
+    pub(crate) fn submit(request: StorageRequest, next: Next) -> (StorageRequest, Self) {
+        let expected = StorageRequestIdentity::from_request(&request);
+        (request, Self { expected, next })
+    }
+
+    /// Consumes one exact successful completion before exposing the successor.
+    /// # Errors
+    /// Consumes the successor on lower failure or a transfer identity or length mismatch.
+    pub fn complete(self, completion: StorageCompletion) -> Result<Next> {
+        self.expected.complete(completion)?;
+        Ok(self.next)
+    }
+}

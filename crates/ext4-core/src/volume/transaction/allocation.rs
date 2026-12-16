@@ -125,7 +125,7 @@ impl AllocationExclusionSource {
     /// # Errors
     /// Returns a checked sort or merge allocation failure.
     fn coalesce_recovery_ranges(mut ranges: Vec<ProtectedClusters>) -> Result<Self> {
-        memory::heap_sort_by(&mut ranges, |a, b| a.first.cmp(&b.first))?;
+        crate::order::heap_sort_by(&mut ranges, |a, b| a.first.cmp(&b.first))?;
         // Without a merge the output would grow by the same pushes as the input.
         if ranges
             .array_windows::<2>()

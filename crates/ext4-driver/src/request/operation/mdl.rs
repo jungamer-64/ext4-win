@@ -180,7 +180,7 @@ impl MountedVolumeOperation for MdlOperation {
         ) {
             (
                 MdlState::Checking { owned, check },
-                CompletionEvent::Core(OperationEvent::Admitted),
+                CompletionEvent::Dispatch(DispatchEvent::Admitted),
             ) => {
                 self.state = MdlState::Delegated;
                 OperationTransition::CheckOplock {
@@ -191,13 +191,13 @@ impl MountedVolumeOperation for MdlOperation {
             }
             (
                 MdlState::Returned { owned, status },
-                CompletionEvent::Core(OperationEvent::Admitted),
+                CompletionEvent::Dispatch(DispatchEvent::Admitted),
             ) if status < STATUS_SUCCESS => OperationTransition::Complete(
                 owned.prepare_result(Err(DriverError::OplockFailure(status))),
             ),
             (
                 MdlState::Returned { mut owned, .. },
-                CompletionEvent::Core(OperationEvent::Admitted),
+                CompletionEvent::Dispatch(DispatchEvent::Admitted),
             ) => {
                 let (file_object, transfer, cursor) = match self.prepare(&mut owned, access) {
                     Ok(work) => work,
@@ -214,7 +214,7 @@ impl MountedVolumeOperation for MdlOperation {
             }
             (
                 MdlState::Checking { owned, .. } | MdlState::Returned { owned, .. },
-                CompletionEvent::Core(OperationEvent::CancelRequested),
+                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
             ) => OperationTransition::Complete(
                 owned.prepare_result(Err(DriverError::from(Error::OperationCancelled))),
             ),

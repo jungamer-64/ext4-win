@@ -183,7 +183,7 @@ fn close(
                         disk.complete(request)?
                     }
                 };
-                suspended.advance(OperationEvent::StorageCompleted(completion))
+                suspended.advance(StorageEvent::StorageCompleted(completion))
             }
             CleanCloseTransition::Complete(result) => {
                 let _durability = result?;
@@ -467,7 +467,7 @@ fn journal_recovers_close_clock_without_superblock_checksums() -> Result<()> {
                     {
                         *byte = *source;
                     }
-                    let result = suspended.advance(OperationEvent::StorageCompleted(
+                    let result = suspended.advance(StorageEvent::StorageCompleted(
                         StorageCompletion::failure(
                             CompletedStorageTransfer::from_request(request),
                             Error::DeviceIo,
@@ -479,7 +479,7 @@ fn journal_recovers_close_clock_without_superblock_checksums() -> Result<()> {
                     ));
                     break;
                 }
-                suspended.advance(OperationEvent::StorageCompleted(
+                suspended.advance(StorageEvent::StorageCompleted(
                     fixture.disk.complete(request)?,
                 ))
             }

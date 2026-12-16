@@ -853,14 +853,14 @@ enum MutationStep {
         /// Request retaining its resolved mutation and native gates.
         operation: Box<MutationRequestOperation>,
         /// Concrete event selecting the intent grant or rejection.
-        event: OperationEvent,
+        event: DispatchEvent,
     },
     /// Commit serialization after intent-admission and event-dispatch scratch has been released.
     PrepareCommit {
         /// Request retaining the reserved mutation and publication slots.
         operation: Box<MutationRequestOperation>,
         /// Concrete event selecting the commit grant or rejection.
-        event: OperationEvent,
+        event: DispatchEvent,
     },
     /// One read-only attempt against an exact retained epoch.
     Resolve {
@@ -870,7 +870,7 @@ enum MutationStep {
         /// Epoch and native coherency gates for this attempt.
         attempt: ResolutionAttempt,
         /// Concrete event consumed by the core resolver.
-        event: OperationEvent,
+        event: DispatchEvent,
     },
 }
 
@@ -1351,7 +1351,7 @@ impl MutationRequestOperation {
                         size_changes: None,
                         deletion: None,
                     },
-                    event: OperationEvent::Admitted,
+                    event: DispatchEvent::Admitted,
                 },
                 Err(DriverError::PlanRevalidationRequired) => {
                     self.restart_resolution(owned, None, None, access)
@@ -1545,7 +1545,7 @@ impl MutationRequestOperation {
             CompletionEvent::BarrierReleased(permit) => {
                 return self.advance_handle_release(permit, access);
             }
-            CompletionEvent::Core(event) => event,
+            CompletionEvent::Dispatch(event) => event,
             CompletionEvent::PassiveCompleted(completion) => {
                 return self.advance_passive_completion(completion, access);
             }
@@ -1566,7 +1566,7 @@ impl MutationRequestOperation {
                 continuation,
             } => MutationStep::Transition(self.abort_create(owned, publication, continuation)),
             MutationOperationState::RestartingAfterAbort { owned } => {
-                if matches!(event, OperationEvent::CancelRequested) {
+                if matches!(event, DispatchEvent::CancelRequested) {
                     MutationStep::Transition(
                         self.complete_error(owned, DriverError::from(Error::OperationCancelled)),
                     )
@@ -1580,7 +1580,7 @@ impl MutationRequestOperation {
                 check,
                 resume,
             } => match event {
-                OperationEvent::Admitted => {
+                DispatchEvent::Admitted => {
                     self.state = MutationOperationState::OplockDelegated { resume };
                     MutationStep::Transition(OperationTransition::CheckOplock {
                         check,
@@ -1588,7 +1588,7 @@ impl MutationRequestOperation {
                         suspended: self,
                     })
                 }
-                OperationEvent::CancelRequested => MutationStep::Transition(
+                DispatchEvent::CancelRequested => MutationStep::Transition(
                     self.complete_error(owned, DriverError::from(Error::OperationCancelled)),
                 ),
                 _ => MutationStep::Transition(
@@ -1611,7 +1611,7 @@ impl MutationRequestOperation {
                 size_changes,
                 deletion,
             } => {
-                if matches!(event, OperationEvent::Admitted) {
+                if matches!(event, DispatchEvent::Admitted) {
                     return self.prepare_resolution(
                         owned,
                         ResolutionAttempt {
@@ -1648,7 +1648,7 @@ impl MutationRequestOperation {
             | MutationOperationState::PreparingWriteOpen { owned }
             | MutationOperationState::PreparingRelocation { owned }
             | MutationOperationState::FreezingStream { owned } => match event {
-                OperationEvent::CancelRequested => MutationStep::Transition(
+                DispatchEvent::CancelRequested => MutationStep::Transition(
                     self.complete_error(owned, DriverError::from(Error::OperationCancelled)),
                 ),
                 _ => MutationStep::Transition(
@@ -1673,7 +1673,7 @@ impl MutationRequestOperation {
                 MutationStep::Transition(self.advance_commit_io(context, phase, event, access))
             }
             MutationOperationState::AwaitingVisibility { context, durable } => {
-                let OperationEvent::VisibilityGranted(visibility) = event else {
+                let DispatchEvent::VisibilityGranted(visibility) = event else {
                     return MutationStep::Transition(self.fail_commit_path(
                         context,
                         Error::DeviceIo.into(),
@@ -1723,13 +1723,13 @@ impl MutationRequestOperation {
         owned: OwnedIrp,
         status: wdk_sys::NTSTATUS,
         resume: OplockResume,
-        event: OperationEvent,
+        event: DispatchEvent,
         access: &mut MountedVolumeAccess<'_>,
     ) -> MutationStep {
         let oplock_error = match event {
-            OperationEvent::CancelRequested => Some(DriverError::from(Error::OperationCancelled)),
-            OperationEvent::Admitted if status >= STATUS_SUCCESS => None,
-            OperationEvent::Admitted => Some(DriverError::OplockFailure(status)),
+            DispatchEvent::CancelRequested => Some(DriverError::from(Error::OperationCancelled)),
+            DispatchEvent::Admitted if status >= STATUS_SUCCESS => None,
+            DispatchEvent::Admitted => Some(DriverError::OplockFailure(status)),
             _ => {
                 return MutationStep::Transition(
                     self.complete_error(owned, DriverError::InvalidDeviceRequest),

@@ -83,7 +83,7 @@ fn ordinary_first_block_reads_preserve_clipping_and_pending_output() -> Result<(
     assert_eq!(byte, [0xa5]);
     let completion = fixture.disk.complete(request)?;
     match pending.run(
-        OperationEvent::StorageCompleted(completion),
+        StorageEvent::StorageCompleted(completion),
         fixture
             .coordinator
             .read_context(fixture.cache.access(&fixture.epoch))?,

@@ -855,7 +855,7 @@ fn finish_ranges(
     superblock: &Superblock,
     allocation: &mut MountedAllocationSnapshot,
 ) -> Result<AllocationInventory> {
-    memory::heap_sort_by(&mut ranges, |left, right| left.start.cmp(&right.start))?;
+    crate::order::heap_sort_by(&mut ranges, |left, right| left.start.cmp(&right.start))?;
     let mut bitmaps = AllocationBitmapScan {
         groups: &mut allocation.groups,
         first_live: 0,
@@ -2194,7 +2194,7 @@ mod tests {
                 )?)?;
                 ranges.try_push(AllocationRange::new(BlockAddress::new(51), 1, ownership)?)?;
                 if reverse {
-                    memory::reverse_checked(&mut ranges)?;
+                    crate::order::reverse_checked(&mut ranges)?;
                 }
                 assert!(matches!(
                     finish_ranges(ranges, &superblock, &mut allocation),
