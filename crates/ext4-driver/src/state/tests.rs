@@ -1399,25 +1399,32 @@ fn reparse_point_directory_handle_rejects_directory_operations() {
     );
 }
 
-#[test]
-fn finalization_uses_the_active_file_context_and_preserves_cleanup_ownership()
--> Result<(), DriverError> {
-    use crate::irp::FinalizationRequest;
+/// Retains the stream header and stack-owned CCB for a synchronous handle lifecycle test.
+/// The fixture has no native share claim or mounted ledger. Only the handle gate may be used.
+/// # Errors
+/// Propagates directory setup and scenario failures.
+pub(crate) fn with_test_directory(
+    run: impl FnOnce(&mut wdk_sys::FILE_OBJECT) -> Result<(), DriverError>,
+) -> Result<(), DriverError> {
     let fixture = test_file_control_block(
         NonNull::dangling(),
         NodeId::Directory(DirectoryNodeId::ROOT),
     );
+    let mut handle = directory_handle(OpenedNodeMode::Direct, DataTransferMode::Cached)
+        .ok_or(DriverError::InvalidParameter)?;
+    let mut file = file_object_with_contexts(
+        fixture.0.stream_header().as_ptr(),
+        core::ptr::addr_of_mut!(handle).cast(),
+    );
+    run(&mut file)
+}
+
+#[test]
+fn finalization_uses_the_active_file_context_and_preserves_cleanup_ownership()
+-> Result<(), DriverError> {
+    use crate::irp::FinalizationRequest;
     for cancelled in [false, true] {
-        let mut handle = directory_handle(OpenedNodeMode::Direct, DataTransferMode::Cached)
-            .ok_or(DriverError::InvalidParameter)?;
-        let mut file = file_object_with_contexts(
-            fixture.0.stream_header().as_ptr(),
-            core::ptr::addr_of_mut!(handle).cast(),
-        );
-        if cancelled {
-            file.Flags |= wdk_sys::FO_FILE_OPEN_CANCELLED;
-        }
-        with_active_file_object(&mut file, |active| {
+        let verify = |active: ActiveFileObject<'_>| {
             let opened = OpenedFileObject::decode(active)?;
             assert_eq!(opened.admission_state(), HandleLifecycleState::OpenHandle);
             let OpenedFileObject::Node(node) = &opened else {
@@ -1456,6 +1463,12 @@ fn finalization_uses_the_active_file_context_and_preserves_cleanup_ownership()
             );
             assert_eq!(opened.admission_state(), HandleLifecycleState::ClosedHandle);
             Ok(())
+        };
+        with_test_directory(|file| {
+            if cancelled {
+                file.Flags |= wdk_sys::FO_FILE_OPEN_CANCELLED;
+            }
+            with_active_file_object(file, verify)
         })?;
     }
     Ok(())

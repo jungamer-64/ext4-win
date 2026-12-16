@@ -111,3 +111,5 @@ pub(crate) use volume_runtime::{
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::with_test_directory;

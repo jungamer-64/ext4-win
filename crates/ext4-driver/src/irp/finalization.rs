@@ -90,9 +90,11 @@ mod tests {
     struct ReleasedHandle {
         kind: FinalizationRequest,
         request: Option<OwnedIrp>,
+        release: fn(&mut OwnedIrp, FinalizationRequest) -> DriverResult<()>,
     }
     impl FinalizationOperation for ReleasedHandle {
         fn activate(mut self: Box<Self>, owned: OwnedIrp) -> Box<dyn CompletionOperation> {
+            assert!(self.request.is_none());
             self.request = Some(owned);
             self
         }
@@ -103,12 +105,17 @@ mod tests {
     impl CompletionOperation for ReleasedHandle {
         fn advance(
             mut self: Box<Self>,
-            _event: CompletionEvent,
+            event: CompletionEvent,
             _target: &mut ReactorTarget,
         ) -> OperationTransition {
-            let owned = self.request.take().unwrap_or_else(|| crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck());
+            assert!(matches!(event, CompletionEvent::HandleDrained(kind) if kind == self.kind));
+            let mut owned = self.request.take().unwrap_or_else(|| {
+                crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
+                    .bugcheck()
+            });
+            let result = (self.release)(&mut owned, self.kind);
             OperationTransition::CompleteFinalization {
-                completion: owned.prepare_result(Ok(crate::irp::IrpCompletion::EMPTY)),
+                completion: owned.prepare_result(result.map(|()| crate::irp::IrpCompletion::EMPTY)),
                 reusable: self,
             }
         }
@@ -120,25 +127,36 @@ mod tests {
         }
     }
 
+    impl FinalizationPool {
+        /// Substitutes only the handle release that would require native share and cache state.
+        /// # Errors
+        /// Propagates failure to prepare either continuation.
+        pub(in crate::irp) fn for_test(
+            release: fn(&mut OwnedIrp, FinalizationRequest) -> DriverResult<()>,
+        ) -> DriverResult<Self> {
+            let prepare = |kind| {
+                crate::memory::boxed_try_with(|| {
+                    Ok(ReleasedHandle {
+                        kind,
+                        request: None,
+                        release,
+                    })
+                })
+            };
+            Ok(Self::new(
+                prepare(FinalizationRequest::Cleanup)?,
+                prepare(FinalizationRequest::Close)?,
+            ))
+        }
+    }
+
     #[test]
     #[expect(
         unsafe_code,
         reason = "owned completion fixtures retain their device and IRP until explicit notification"
     )]
     fn completed_release_returns_capacity_for_subsequent_handles() -> DriverResult<()> {
-        let cleanup = crate::memory::boxed_try_with(|| {
-            Ok(ReleasedHandle {
-                kind: FinalizationRequest::Cleanup,
-                request: None,
-            })
-        })?;
-        let close = crate::memory::boxed_try_with(|| {
-            Ok(ReleasedHandle {
-                kind: FinalizationRequest::Close,
-                request: None,
-            })
-        })?;
-        let mut pool = FinalizationPool::new(cleanup, close);
+        let mut pool = FinalizationPool::for_test(|_, _| Ok(()))?;
         let mut raw_device = wdk_sys::DEVICE_OBJECT::default();
         let device = unsafe {
             // SAFETY: The fixture retains its device until every completion owner has returned.
@@ -155,7 +173,7 @@ mod tests {
                 .ok_or(crate::kernel::status::DriverError::InvalidParameter)?;
                 let operation = pool.take(kind).activate(owned);
                 let result = operation.advance(
-                    CompletionEvent::Dispatch(crate::irp::reactor::DispatchEvent::Admitted),
+                    CompletionEvent::HandleDrained(kind),
                     &mut ReactorTarget::ControlDevice(
                         crate::administration::ControlCatalog::empty(),
                     ),

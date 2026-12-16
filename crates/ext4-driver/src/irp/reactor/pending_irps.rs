@@ -747,8 +747,35 @@ impl CompletionReactor {
         }
     }
 
-    /// Reserves a worker notification before taking a terminal or CSQ request into an active slot.
+    /// Associates native accounting and cancellation with the exact reserved execution slot.
     #[cfg(not(test))]
+    fn bind_active_irp(
+        &self,
+        index: usize,
+        class: ExecutionClass,
+        mut owned: OwnedIrp,
+    ) -> OwnedIrp {
+        let accounting = owned.take_disk_accounting();
+        self.with_slots(|slots| {
+            let slot = slots.payloads.get_mut(index).unwrap_or_else(|| {
+                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
+            });
+            if slot.disk_accounting.is_some() {
+                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+            }
+            slot.disk_accounting = Some(accounting);
+        });
+        if class != ExecutionClass::Finalization {
+            let envelope = self.cancel_envelopes.get(index).unwrap_or_else(|| {
+                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
+            });
+            owned.install_active_cancellation(NonNull::from(envelope));
+        }
+        owned
+    }
+
+    /// Admits queued IRPs while their class has capacity. Native workers reserve notification
+    /// before removal. The synchronous host actor delivers completions inline.
     #[expect(
         unsafe_code,
         reason = "removal from either queue gives the actor one live IRP to pair with its pre-reserved worker notification"
@@ -772,6 +799,7 @@ impl CompletionReactor {
                 continue;
             }
             while self.with_scheduler(|scheduler| scheduler.available(class)) {
+                #[cfg(not(test))]
                 let notification = match self.notifications.reserve(&self.completion_rundown, class)
                 {
                     Ok(permit) => permit,
@@ -782,11 +810,12 @@ impl CompletionReactor {
                     break;
                 }
                 admitted_any = true;
-                let mut owned = unsafe {
-                    // SAFETY: Removal owns the live IRP and actor admission supplies its worker permit.
+                let owned = unsafe {
+                    // SAFETY: Removal transfers exclusive ownership of this live IRP and its capture.
                     OwnedIrp::from_queued_raw(
                         self.device,
                         irp,
+                        #[cfg(not(test))]
                         crate::irp::notification::IrpNotification::Worker(notification),
                     )
                 };
@@ -796,27 +825,13 @@ impl CompletionReactor {
                 let index = self.reserve_active_slot(class).unwrap_or_else(|_| {
                     KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
                 });
-                let accounting = owned.take_disk_accounting();
-                self.with_slots(|slots| {
-                    let payloads = &mut slots.payloads;
-                    let slot = payloads.get_mut(index).unwrap_or_else(|| {
-                        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-                    });
-                    if slot.disk_accounting.is_some() {
-                        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-                    }
-                    slot.disk_accounting = Some(accounting);
-                });
-                if class != ExecutionClass::Finalization {
-                    let envelope = self.cancel_envelopes.get(index).unwrap_or_else(|| {
-                        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-                    });
-                    owned.install_active_cancellation(NonNull::from(envelope));
-                }
+                #[cfg(not(test))]
+                let owned = self.bind_active_irp(index, class, owned);
                 let Some(completion) = self.admit_at(index, owned) else {
                     continue;
                 };
                 self.retire_cancel_slot(index);
+                #[cfg(not(test))]
                 self.release_disk_accounting(index);
                 let identity = self
                     .with_scheduler(|scheduler| scheduler.identity(index))

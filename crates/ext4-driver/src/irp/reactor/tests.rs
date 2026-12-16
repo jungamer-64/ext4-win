@@ -12,6 +12,7 @@ use std::sync::mpsc::{self, Sender};
 
 use crate::irp::FinalizationRequest;
 use crate::irp::reactor::{Barrier, BarrierPermit, DispatchEvent};
+use crate::irp::tests::irp_status;
 
 use crate::kernel::operational_trace::OperationalTrace;
 use crate::kernel::status::DriverError;
@@ -71,111 +72,145 @@ fn cancellation_preserves_native_completion() {
     ));
 }
 
+/// Queues a request with a sentinel status so an untouched IRP cannot look successful.
+/// # Safety
+/// The caller must keep the file, IRP and stack at their current addresses until completion
+/// and give the actor exclusive access to the queued IRP.
+/// # Errors
+/// Propagates a malformed dispatch pair or an unrepresentable major code.
+#[expect(
+    unsafe_code,
+    reason = "the test lends stable native request storage to the synchronous actor"
+)]
+unsafe fn queue_request(
+    reactor: &CompletionReactor,
+    irp: &mut wdk_sys::IRP,
+    stack: &mut wdk_sys::IO_STACK_LOCATION,
+    file: wdk_sys::PFILE_OBJECT,
+    major: super::DispatchMajor,
+) -> Result<wdk_sys::NTSTATUS, DriverError> {
+    stack.FileObject = file;
+    stack.MajorFunction =
+        u8::try_from(major.table_index()).map_err(|_| DriverError::InvalidParameter)?;
+    irp.IoStatus.__bindgen_anon_1.Status = wdk_sys::STATUS_PENDING;
+    irp.Tail
+        .Overlay
+        .__bindgen_anon_2
+        .__bindgen_anon_1
+        .CurrentStackLocation = core::ptr::from_mut(stack);
+    let received = unsafe {
+        // SAFETY: The caller retains the unique IRP, its stack and file through actor completion.
+        super::ReceivedIrp::decode(reactor.device.as_ptr(), core::ptr::from_mut(irp))
+    }?;
+    Ok(reactor.receive(received, major))
+}
+
+/// # Errors
+/// Propagates actor initialization and dispatch fixture failures.
 #[test]
 #[expect(
     unsafe_code,
-    reason = "the fixture owns final-address reactor, FILE_OBJECT and IRP storage through queue release"
+    reason = "all queued requests and their file objects outlive actor teardown"
 )]
 #[expect(
-    clippy::expect_used,
-    reason = "the saturation test needs live objects and decoded create, cleanup and close requests before queue admission"
+    clippy::panic_in_result_fn,
+    reason = "ordinary saturation and the status of every terminal IRP are test assertions"
 )]
-fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation() {
-    let mut raw_device = wdk_sys::DEVICE_OBJECT::default();
-    let mut raw_file = wdk_sys::FILE_OBJECT::default();
-    let device = unsafe {
-        // SAFETY: This fixture retains its live device through reactor destruction.
-        KernelDevice::from_raw(core::ptr::from_mut(&mut raw_device))
-    }
-    .expect("the queue fixture owns a non-null device");
-    let file = unsafe {
-        // SAFETY: All queued IRPs refer to this fixture until their completion owners release.
-        KernelFileObject::from_raw(core::ptr::from_mut(&mut raw_file))
-    }
-    .expect("the queued IRPs share a live file object");
-    let storage = UnsafeCell::new(MaybeUninit::<CompletionReactor>::uninit());
-    let result = unsafe {
-        // SAFETY: The fixture holds reactor storage at this address until final release.
-        CompletionReactor::initialize_at(
-            storage.get().cast(),
-            device,
-            super::ReactorTarget::ControlDevice(crate::administration::ControlCatalog::empty()),
-            OperationalTrace::host_test(),
-        )
-    };
-    assert!(result.is_ok());
-    if result.is_err() {
-        return;
-    }
-    let reactor = unsafe {
-        // SAFETY: Successful initialization wrote every field in final-address storage.
-        &*storage.get().cast::<CompletionReactor>()
-    };
-    let mut irps = [wdk_sys::IRP::default(); MAX_OPERATIONS + 3];
-    let mut stacks = [wdk_sys::IO_STACK_LOCATION::default(); MAX_OPERATIONS + 3];
-    for (index, (irp, stack)) in irps.iter_mut().zip(stacks.iter_mut()).enumerate() {
-        stack.FileObject = file.as_ptr();
-        let major = if index < MAX_OPERATIONS + 1 {
-            super::DispatchMajor::Create
-        } else if index == MAX_OPERATIONS + 1 {
-            super::DispatchMajor::Cleanup
-        } else {
-            super::DispatchMajor::Close
-        };
-        stack.MajorFunction = u8::try_from(major.table_index())
-            .expect("create, cleanup and close codes fit the major byte");
-        irp.Tail
-            .Overlay
-            .__bindgen_anon_2
-            .__bindgen_anon_1
-            .CurrentStackLocation = core::ptr::from_mut(stack);
-        let received = unsafe {
-            // SAFETY: Reactor dispatch receives unique IRP ownership; fixture storage remains live.
-            super::ReceivedIrp::decode(device.as_ptr(), core::ptr::from_mut(irp))
+fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation()
+-> Result<(), DriverError> {
+    use super::DispatchMajor;
+
+    // Creates carry a FILE_OBJECT cancellation key. Use unrelated files so cleanup
+    // cannot accidentally free ordinary capacity before we exercise the terminal queue.
+    let mut opening = [wdk_sys::FILE_OBJECT::default(); MAX_OPERATIONS + 1];
+    let mut creates = [wdk_sys::IRP::default(); MAX_OPERATIONS + 1];
+    let mut create_stacks = [wdk_sys::IO_STACK_LOCATION::default(); MAX_OPERATIONS + 1];
+    let mut first = wdk_sys::FILE_OBJECT::default();
+    let mut second = wdk_sys::FILE_OBJECT::default();
+    let mut terminal = [wdk_sys::IRP::default(); 4];
+    let mut stacks = [wdk_sys::IO_STACK_LOCATION::default(); 4];
+    with_actor(|reactor| {
+        for (index, ((irp, stack), file)) in creates
+            .iter_mut()
+            .zip(&mut create_stacks)
+            .zip(&mut opening)
+            .enumerate()
+        {
+            let status = unsafe {
+                // SAFETY: Teardown drains the pending creates before any array leaves scope.
+                queue_request(
+                    reactor,
+                    irp,
+                    stack,
+                    core::ptr::from_mut(file),
+                    DispatchMajor::Create,
+                )
+            }?;
+            if index == MAX_OPERATIONS {
+                assert_eq!(status, DriverError::DeviceBusy.ntstatus());
+            } else {
+                assert_eq!(status, wdk_sys::STATUS_PENDING);
+            }
         }
-        .expect("the queue fixture supplies a live device and IRP");
-        let status = reactor.receive(received, major);
-        if index == MAX_OPERATIONS {
-            assert_eq!(status, DriverError::DeviceBusy.ntstatus());
-        } else {
+        let file = unsafe {
+            // SAFETY: The first file is retained through both queue selection and teardown.
+            KernelFileObject::from_raw(&raw mut first)
+        }
+        .ok_or(DriverError::InvalidParameter)?;
+        let requests = [file.as_ptr(), &raw mut second]
+            .into_iter()
+            .flat_map(|object| {
+                [
+                    (object, DispatchMajor::Cleanup),
+                    (object, DispatchMajor::Close),
+                ]
+            });
+        for ((irp, stack), (object, major)) in terminal.iter_mut().zip(&mut stacks).zip(requests) {
+            let status = unsafe {
+                // SAFETY: Each request has distinct storage retained through the terminal pass.
+                queue_request(reactor, irp, stack, object, major)
+            }?;
             assert_eq!(status, wdk_sys::STATUS_PENDING);
         }
-    }
-    assert_eq!(
-        reactor.ordinary_pending.load(Ordering::Acquire),
-        MAX_OPERATIONS
+        assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 4);
+        reactor.cancel_pending_ordinary(file);
+        assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 4);
+        assert_eq!(
+            reactor.ordinary_pending.load(Ordering::Acquire),
+            MAX_OPERATIONS
+        );
+
+        // During drain only the terminal lane can run. Neither file has contexts. Both
+        // immediate outcomes must free the reserve and slot for the next pair in this pass.
+        reactor.with_scheduler(super::Scheduler::begin_drain);
+        assert!(reactor.admit_pending_requests());
+        assert!(!reactor.admit_pending_requests());
+        assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 0);
+        assert_eq!(
+            reactor.ordinary_pending.load(Ordering::Acquire),
+            MAX_OPERATIONS
+        );
+        assert_eq!(
+            terminal.each_ref().map(irp_status),
+            [
+                wdk_sys::STATUS_INVALID_PARAMETER,
+                wdk_sys::STATUS_SUCCESS,
+                wdk_sys::STATUS_INVALID_PARAMETER,
+                wdk_sys::STATUS_SUCCESS,
+            ]
+        );
+        assert!(reactor.remove_terminal_irp().is_null());
+        let selection = PendingIrpSelection::Execution(ExecutionClass::Paging);
+        assert!(reactor.remove_next_irp(Some(&selection)).is_null());
+        Ok(())
+    })?;
+    assert!(
+        creates
+            .iter()
+            .take(MAX_OPERATIONS)
+            .all(|irp| irp_status(irp) == wdk_sys::STATUS_CANCELLED)
     );
-    assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 2);
-    reactor.cancel_pending_ordinary(file);
-    assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 2);
-    // Create is device-scoped and remains queued; teardown owns cancellation of that queue.
-    for kind in [
-        crate::irp::FinalizationRequest::Cleanup,
-        crate::irp::FinalizationRequest::Close,
-    ] {
-        let raw = reactor.remove_terminal_irp();
-        assert!(!raw.is_null());
-        let owned = unsafe {
-            // SAFETY: FIFO removal transfers the unique terminal completion owner.
-            super::OwnedIrp::from_queued_raw(device, raw)
-        };
-        assert!(matches!(
-            owned.actor_request(),
-            crate::irp::ActorRequest::Finalize(captured) if captured == kind
-        ));
-        super::release_operation_reservation(&reactor.terminal_pending);
-        let _status = owned
-            .prepare_result(Ok(crate::irp::IrpCompletion::EMPTY))
-            .notify();
-    }
-    assert!(reactor.remove_terminal_irp().is_null());
-    // Exercise execution selection under the same production queue traversal.
-    let selection = PendingIrpSelection::Execution(ExecutionClass::Paging);
-    assert!(reactor.remove_next_irp(Some(&selection)).is_null());
-    unsafe {
-        // SAFETY: Terminal FIFO is empty; teardown cancels the remaining normal queue and joins owners.
-        CompletionReactor::release_at(storage.get().cast());
-    }
+    Ok(())
 }
 
 #[test]
@@ -657,6 +692,136 @@ fn cleanup_cancels_observation_before_terminal_barriers_release() -> Result<(), 
             assert!(!reactor.has_active());
         }
         assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Empty));
+        Ok(())
+    })
+}
+
+/// The host owns the directory's contexts. Exercise their actual lifecycle without calling
+/// FsRtl, removing native share claims or freeing the fixture's stack-owned CCB.
+/// # Errors
+/// Propagates stack and handle decoding failures.
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "the captured request, scheduler turn and CCB transition must agree"
+)]
+fn release_directory(
+    owned: &mut super::OwnedIrp,
+    kind: FinalizationRequest,
+) -> Result<(), DriverError> {
+    use crate::state::{CleanupStart, CloseReleasePlan, OpenedObject};
+
+    assert!(matches!(
+        owned.actor_request(),
+        crate::irp::ActorRequest::Finalize(captured) if captured == kind
+    ));
+    owned.request().with_active(|active| {
+        let file = active.current_stack()?.file_object()?;
+        let opened = OpenedObject::decode(file)?;
+        match kind {
+            FinalizationRequest::Cleanup => {
+                assert_eq!(opened.begin_cleanup(), CleanupStart::First);
+                opened.finish_cleanup();
+                file.mark_cleanup_complete();
+            }
+            FinalizationRequest::Close => {
+                assert_eq!(
+                    opened.close_release_plan(file.close_kind_or_bugcheck()),
+                    CloseReleasePlan::CleanedHandle
+                );
+                let _contexts = opened.take_node_contexts();
+            }
+        }
+        Ok(())
+    })
+}
+
+/// # Errors
+/// Propagates reactor, directory, IRP and preceding flush setup failures.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "each handle must receive exactly one cleanup and close turn in FIFO order"
+)]
+#[expect(
+    unsafe_code,
+    reason = "the synchronous actor returns every fixture IRP before its file and stack are released"
+)]
+fn queued_finalization_waits_for_flush_and_reuses_both_reserves() -> Result<(), DriverError> {
+    use super::DispatchMajor;
+    with_actor(|reactor| {
+        let pool = crate::irp::FinalizationPool::for_test(release_directory)?;
+        reactor.with_finalization(|current| *current = pool);
+        for _ in 0..2 {
+            crate::state::with_test_directory(|file| {
+                let file_object = unsafe {
+                    // SAFETY: The directory fixture retains both contexts through Close.
+                    KernelFileObject::from_raw(core::ptr::from_mut(file))
+                }
+                .ok_or(DriverError::InvalidParameter)?;
+                let (events, observed) = mpsc::channel();
+                let flush = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
+                reactor.install_admitted_at(
+                    flush,
+                    AdmittedOperation::new(
+                        ObservingOperation::boxed(&events)?,
+                        OperationAdmission::Handle {
+                            file_object,
+                            lane: HandleOperationLane::Flush,
+                        },
+                    ),
+                );
+                assert!(reactor.drive_ready_operations());
+                assert_eq!(observed.try_recv(), Ok(Observed::Admitted));
+
+                let mut irps = [wdk_sys::IRP::default(); 4];
+                let mut stacks = [wdk_sys::IO_STACK_LOCATION::default(); 4];
+                for ((irp, stack), major) in irps.iter_mut().zip(&mut stacks).zip([
+                    DispatchMajor::SetEa,
+                    DispatchMajor::Cleanup,
+                    DispatchMajor::Cleanup,
+                    DispatchMajor::Close,
+                ]) {
+                    let status = unsafe {
+                        // SAFETY: Every request has distinct storage retained through Close.
+                        queue_request(reactor, irp, stack, file_object.as_ptr(), major)
+                    }?;
+                    assert_eq!(status, wdk_sys::STATUS_PENDING);
+                }
+                // Cleanup cancels queued ordinary work, but cannot preempt the preceding flush.
+                assert!(reactor.admit_pending_requests());
+                assert_eq!(reactor.ordinary_pending.load(Ordering::Acquire), 0);
+                assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 2);
+                assert!(!reactor.admit_pending_requests());
+                assert!(!reactor.drive_ready_operations());
+                assert_eq!(file.Flags & wdk_sys::FO_CLEANUP_COMPLETE, 0);
+
+                reactor.request_active_cancel(flush);
+                assert!(reactor.drive_ready_operations());
+                assert_eq!(observed.try_recv(), Ok(Observed::Cancelled));
+                assert_ne!(file.Flags & wdk_sys::FO_CLEANUP_COMPLETE, 0);
+                assert!(!file.FsContext2.is_null());
+                assert!(!reactor.has_active());
+
+                // The repeated Cleanup is rejected inline. Close takes the same slot immediately.
+                assert!(reactor.admit_pending_requests());
+                assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 0);
+                assert!(reactor.drive_ready_operations());
+                assert!(!reactor.has_active());
+                assert!(file.FsContext.is_null());
+                assert!(file.FsContext2.is_null());
+                assert!(file.SectionObjectPointer.is_null());
+                assert_eq!(
+                    irps.each_ref().map(irp_status),
+                    [
+                        wdk_sys::STATUS_CANCELLED,
+                        wdk_sys::STATUS_SUCCESS,
+                        DriverError::FileClosed.ntstatus(),
+                        wdk_sys::STATUS_SUCCESS,
+                    ]
+                );
+                Ok(())
+            })?;
+        }
         Ok(())
     })
 }

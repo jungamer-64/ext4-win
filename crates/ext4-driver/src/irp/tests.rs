@@ -116,7 +116,7 @@ use core::ptr::NonNull;
     unsafe_code,
     reason = "the IRP status is the Status arm of the IoStatus C union, which tests read after completion wrote it"
 )]
-fn irp_status(irp: &wdk_sys::IRP) -> wdk_sys::NTSTATUS {
+pub(super) fn irp_status(irp: &wdk_sys::IRP) -> wdk_sys::NTSTATUS {
     unsafe {
         // SAFETY: Tests read the status arm after initializing or writing
         // it through IRP completion helpers.
