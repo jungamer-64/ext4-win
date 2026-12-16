@@ -1469,7 +1469,7 @@ fn locked_long_names_support_lookup_and_unlink() -> Result<()> {
             NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
         )?;
         let mut files = Vec::new();
-        for length in [184, 192, 255] {
+        for length in [16, 176, 184, 192, 255] {
             let file = pass.create_file(
                 directory,
                 &Ext4Name::new(&vec![b'x'; length])?,
@@ -1493,12 +1493,31 @@ fn locked_long_names_support_lookup_and_unlink() -> Result<()> {
     }
     fixture.remount()?;
     let mut reader = DirectoryReader::new(directory, DirectoryScanCursor::start());
+    for dot in [b".".as_slice(), b".."] {
+        let entry = fixture
+            .read(|pass| pass.next_directory_entry(&mut reader))?
+            .ok_or(Error::DirectoryEntryNotFound)?;
+        assert_eq!(entry.entry().name().bytes(), dot);
+    }
+    fixture.cache = MetadataCache::try_new(&fixture.epoch)?;
     let mut names = Vec::new();
-    while let Some(scanned) = fixture.read(|pass| pass.next_directory_entry(&mut reader))? {
+    let mut suspended = false;
+    loop {
+        let before = *reader.cursor();
+        let next = fixture.read(|pass| {
+            let result = pass.next_directory_entry(&mut reader);
+            if matches!(result, Err(Error::OperationSuspended)) {
+                assert_eq!(reader.cursor(), &before);
+                suspended = true;
+            }
+            result
+        })?;
+        let Some(scanned) = next else {
+            break;
+        };
+        assert_eq!(scanned.ordinal(), before.ordinal());
+        assert_eq!(reader.cursor(), scanned.next_cursor());
         let entry = scanned.into_entry();
-        if matches!(entry.name().bytes(), b"." | b"..") {
-            continue;
-        }
         assert!(entry.name().bytes().len() <= 255);
         let visible = entry.name();
         let found = fixture.read(|pass| pass.lookup_child(directory, visible))?;
@@ -1507,7 +1526,21 @@ fn locked_long_names_support_lookup_and_unlink() -> Result<()> {
         );
         names.push(entry.name().try_to_owned_name()?);
     }
-    assert_eq!(names.len(), 3);
+    assert!(suspended);
+    assert_eq!(names.len(), 5);
+    assert!(
+        names
+            .iter()
+            .any(|name| name.bytes() == b"_fscrypt_AAAAAAAAAAB4eHh4eHh4eHh4eHh4eHh4")
+    );
+    assert!(names.iter().any(|name| name.bytes().len() == 255));
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| name.bytes().starts_with(b"_fscrypt_.") && name.bytes().len() == 64)
+            .count(),
+        3
+    );
     for name in names {
         fixture.mutate(|pass| {
             let directory = pass.directory(directory)?;

@@ -1251,8 +1251,8 @@ impl EpochReadView<'_, '_> {
         } else {
             DirectoryHash { major: 0, minor: 0 }
         };
-        Ext4Name::new(
-            &FscryptNoKeyName::from_ciphertext(name.bytes(), hash, crypto)?.display_bytes()?,
+        Ext4Name::from_owned(
+            FscryptNoKeyName::from_ciphertext(name.bytes(), hash, crypto)?.display_bytes()?,
         )
     }
 
