@@ -463,6 +463,16 @@ impl StorageTranscript {
         memory::copied_slice(&read.bytes)
     }
 
+    /// Copies a completed exact read without consuming its buffer or stamp.
+    /// # Errors
+    /// Returns range, suspension, or allocation failures from the exact read or its copy.
+    fn read_copied_window(&mut self, offset: ByteOffset, length: usize) -> Result<Vec<u8>> {
+        let Some(read) = self.read_exact_bytes(offset, length, None)? else {
+            return Ok(Vec::new());
+        };
+        memory::copied_slice(&read.bytes)
+    }
+
     /// Borrows a completed exact read with its original stamp, or prepares the lower transfer.
     /// # Errors
     /// Returns range, allocation, or suspension failures; an empty read needs no transfer.
@@ -558,7 +568,8 @@ pub(crate) struct OperationDevice<'transcript> {
 
 /// Immutable overlay capable of patching an exact backing-device read.
 pub(crate) trait StorageReadOverlay: core::fmt::Debug {
-    /// True only when no read is covered and applying the overlay is an infallible no-op.
+    /// True only when no read is covered and neither hook changes bytes or fails beyond
+    /// the checked range-end arithmetic of an exact lower read.
     fn is_passthrough(&self) -> bool {
         false
     }
@@ -637,13 +648,27 @@ impl<'transcript> OperationDevice<'transcript> {
         length: usize,
     ) -> Result<Vec<u8>> {
         if self.overlay.is_none() && self.cache.is_none() {
-            let Some(read) = self.transcript.read_exact_bytes(offset, length, None)? else {
-                return Ok(Vec::new());
-            };
-            return memory::copied_slice(&read.bytes);
+            return self.transcript.read_copied_window(offset, length);
         }
         let mut bytes = memory::repeated_vec(0_u8, length)?;
         self.read_exact_at(offset, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Copies an exact unstamped read, without consulting or registering a metadata cache entry.
+    /// Only a passthrough overlay permits deferring the private copy until completion.
+    /// # Errors
+    /// Returns offset, storage, suspension, overlay, or allocation failures.
+    pub(crate) fn read_copied_exact_unstamped(
+        &mut self,
+        length: usize,
+        offset: impl FnOnce() -> Result<ByteOffset>,
+    ) -> Result<Vec<u8>> {
+        if self.overlay.is_none_or(StorageReadOverlay::is_passthrough) {
+            return self.transcript.read_copied_window(offset()?, length);
+        }
+        let mut bytes = memory::repeated_vec(0_u8, length)?;
+        self.read_exact_at(offset()?, &mut bytes)?;
         Ok(bytes)
     }
 
@@ -948,6 +973,70 @@ mod tests {
         assert_eq!(replay.bytes.as_ptr(), lower);
         assert_eq!(replay.bytes.as_slice(), &[0x42; 1024]);
         assert_eq!(replay.stamp, None);
+        Ok(())
+    }
+
+    #[test]
+    fn copied_exact_unstamped_read_ignores_resident_cache_and_preserves_overlay_bytes() -> Result<()>
+    {
+        use crate::disk::block_cache::{CacheReuse, CacheStorage};
+
+        let block_size = BlockSize::from_superblock_log(0)?;
+        let block = BlockAddress::new(1);
+        let offset = block_size.offset_of(block)?;
+        let stamp = CacheReadStamp::new(1, 2, 3);
+        let mut storage = CacheStorage::try_new(block_size, 8192)?;
+        storage.insert(block, &[0x19; 1024]);
+        let mut transcript =
+            StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(4096));
+        let mut read = |transcript: &mut StorageTranscript, overlay: &dyn StorageReadOverlay| {
+            let cache =
+                BlockCacheAccess::new(CacheReuse::Register(&mut storage), stamp, block_size);
+            OperationDevice::with_overlay(transcript, overlay, Some(cache))
+                .read_copied_exact_unstamped(1024, || Ok(offset))
+        };
+        assert_eq!(
+            read(&mut transcript, &EmptyOverlay),
+            Err(Error::OperationSuspended)
+        );
+        let mut request = transcript.take_pending_request()?;
+        assert_eq!(request.target(), StorageTarget::Filesystem);
+        assert_eq!(request.offset(), Some(offset));
+        assert_eq!(request.byte_count(), 1024);
+        let StorageRequest::Read { buffer, .. } = &mut request else {
+            return Err(Error::DeviceIo);
+        };
+        let lower = buffer.as_ptr();
+        buffer.fill(0x42);
+        transcript.complete(StorageCompletion::success(
+            CompletedStorageTransfer::from_request(request),
+            1024,
+        ))?;
+
+        let mut image = read(&mut transcript, &EmptyOverlay)?;
+        assert_ne!(image.as_ptr(), lower);
+        assert_eq!(image.as_slice(), &[0x42; 1024]);
+        image.fill(0);
+        let mut expected = [0x42; 1024];
+        expected
+            .get_mut(32..64)
+            .ok_or(Error::DeviceRange)?
+            .fill(0x6b);
+        assert_eq!(
+            read(&mut transcript, &DescriptorOverlay)?.as_slice(),
+            expected
+        );
+
+        let retained = transcript
+            .read_exact_bytes(offset, 1024, None)?
+            .ok_or(Error::DeviceIo)?;
+        assert_eq!(retained.bytes.as_ptr(), lower);
+        assert_eq!(retained.bytes.as_slice(), &[0x42; 1024]);
+        assert_eq!(retained.stamp, None);
+        let cache = BlockCacheAccess::new(CacheReuse::Lookup(&mut storage), stamp, block_size);
+        let mut cached = [0; 1024];
+        assert!(cache.read(block, 0..cached.len(), &mut cached));
+        assert_eq!(cached, [0x19; 1024]);
         Ok(())
     }
 

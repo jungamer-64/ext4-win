@@ -138,6 +138,21 @@ impl BlockGroupDescriptor {
         })
     }
 
+    /// Reads a complete initialized bitmap for mutation resolution or its free-run scan.
+    /// The unstamped read leaves the transcript intact and still verifies the private bitmap.
+    /// # Errors
+    /// Returns bitmap admission, storage, suspension, allocation, or checksum failures.
+    pub(crate) fn read_mutation_bitmap(
+        &self,
+        reader: &mut OperationDevice<'_>,
+        superblock: &Superblock,
+        kind: AllocationBitmapKind,
+    ) -> Result<Vec<u8>> {
+        self.read_bitmap_with(superblock, kind, |block, length| {
+            reader.read_copied_exact_unstamped(length, || superblock.block_size().offset_of(block))
+        })
+    }
+
     /// Fills one full allocation bitmap in scratch usable only after successful verification.
     /// # Errors
     /// Returns size, bitmap admission, storage, suspension or checksum failures.
