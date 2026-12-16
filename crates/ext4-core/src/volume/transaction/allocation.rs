@@ -1,12 +1,15 @@
 //! Cluster, inode, bitmap, and block-group allocation transitions.
 
 use super::*;
+use crate::disk_format::journal::fast_commit::{DeltaProgram, ParsedDelta};
 
 /// An exclusion snapshot observes reserved space; it cannot create allocation ownership.
 #[derive(Debug)]
 pub(super) enum AllocationExclusionSource {
     /// A mounted discard retains its independently completed lower-device reservation.
     Discard(super::super::trim::AllocationExclusions),
+    /// A lone admitted physical ADD needs no heap-backed range table.
+    RecoverySingle(ProtectedClusters),
     /// Every recorded physical ADD remains protected before any recovery metadata allocation.
     Recovery(Vec<ProtectedClusters>),
 }
@@ -22,13 +25,17 @@ impl AllocationExclusionSource {
     /// All physical operands are admitted before selecting any new recovery metadata block.
     /// # Errors
     /// Rejects out-of-filesystem extents, coordinate overflow or pre-effect allocation failure.
-    pub(super) fn recovery(
-        superblock: Superblock,
-        program: &crate::disk_format::journal::fast_commit::DeltaProgram,
-    ) -> Result<Self> {
-        use crate::disk_format::journal::fast_commit::ParsedDelta;
+    pub(super) fn recovery(superblock: Superblock, program: &DeltaProgram) -> Result<Self> {
+        Self::recovery_records(superblock, program.records())
+    }
+
+    /// Scans the complete decoded recovery program, keeping the first range inline until a second.
+    /// # Errors
+    /// Returns range-admission, coordinate or range-table allocation failures.
+    fn recovery_records(superblock: Superblock, records: &[ParsedDelta]) -> Result<Self> {
+        let mut single = None;
         let mut ranges: Vec<ProtectedClusters> = Vec::new();
-        for record in program.records() {
+        for record in records {
             if let ParsedDelta::AddRange { extent, .. } = record {
                 let end = extent
                     .physical_start()
@@ -42,15 +49,25 @@ impl AllocationExclusionSource {
                 let last = superblock.cluster_of_block(BlockAddress::new(
                     end.checked_sub(1).ok_or(Error::InvalidExtentTree)?,
                 ))?;
-                ranges.try_push(ProtectedClusters {
+                let range = ProtectedClusters {
                     first,
                     end: ClusterAddress::new(
                         last.get().checked_add(1).ok_or(Error::ArithmeticOverflow)?,
                     ),
-                })?;
+                };
+                if let Some(first) = single.take() {
+                    ranges.try_push(first)?;
+                } else if ranges.is_empty() {
+                    single = Some(range);
+                    continue;
+                }
+                ranges.try_push(range)?;
             }
         }
-        Self::coalesce_recovery_ranges(ranges)
+        match single {
+            Some(range) => Ok(Self::RecoverySingle(range)),
+            None => Self::coalesce_recovery_ranges(ranges),
+        }
     }
 
     /// Canonicalizes the admitted, push-grown physical protections without changing membership.
@@ -81,6 +98,7 @@ impl AllocationExclusionSource {
     fn contains(&self, cluster: ClusterAddress) -> bool {
         match self {
             Self::Discard(snapshot) => snapshot.contains(cluster),
+            Self::RecoverySingle(range) => range.first <= cluster && cluster < range.end,
             Self::Recovery(ranges) => {
                 let index = ranges.partition_point(|range| range.end <= cluster);
                 ranges
@@ -970,6 +988,56 @@ mod tests {
                         .any(|&(first, end)| first <= cluster && cluster < end)
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Propagates fixture geometry and checked operand construction or admission failures.
+    /// # Panics
+    /// Fails if the lone physical operand loses its inline representation or exact cluster bounds.
+    #[test]
+    fn single_recovery_add_protects_only_the_intersecting_clusters() -> Result<()> {
+        use crate::disk_format::journal::fast_commit::LogicalRange;
+        let ordinary = two_group_epoch(0)?.superblock;
+        let bigalloc = super::super::allocation_range_tests::bigalloc_geometry()?;
+        let inode = InodeId::try_from(12)?;
+        for (superblock, physical, length, first, end) in [
+            (ordinary, 5, 3, 4, 7),
+            // The ADD ends at the filesystem boundary in a short final BIGALLOC cluster.
+            (bigalloc, 4090, 5, 1022, 1024),
+        ] {
+            let exclusion = AllocationExclusionSource::recovery_records(
+                superblock,
+                &[
+                    ParsedDelta::RemoveRange {
+                        inode,
+                        range: LogicalRange::new(120, 2)?,
+                    },
+                    ParsedDelta::AddRange {
+                        inode,
+                        extent: Extent::initialized(
+                            LogicalBlock::from_u32(0),
+                            ExtentLength::new(length)?,
+                            BlockAddress::new(physical),
+                        ),
+                    },
+                    ParsedDelta::RemoveRange {
+                        inode,
+                        range: LogicalRange::new(32, 1)?,
+                    },
+                ],
+            )?;
+            let AllocationExclusionSource::RecoverySingle(range) = &exclusion else {
+                return Err(Error::InvalidExtentTree);
+            };
+            assert_eq!(range.first, ClusterAddress::new(first));
+            assert_eq!(range.end, ClusterAddress::new(end));
+            assert!(!exclusion.contains(ClusterAddress::new(first - 1)));
+            for cluster in first..end {
+                assert!(exclusion.contains(ClusterAddress::new(cluster)));
+            }
+            assert!(!exclusion.contains(ClusterAddress::new(end)));
         }
         Ok(())
     }

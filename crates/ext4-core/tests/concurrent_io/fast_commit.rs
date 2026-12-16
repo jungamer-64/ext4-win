@@ -25,6 +25,13 @@ fn record(block: &mut [u8], at: &mut usize, tag: u16, value: &[u8]) -> Result<()
 /// # Errors
 /// Returns fixture geometry, checksum, TLV or data-range construction failure.
 pub(super) fn inject_range(fixture: &mut Fixture, physical: u32) -> Result<u32> {
+    inject_range_records(fixture, physical, false)
+}
+
+/// Optionally writes the same ADD twice in one authentic prefix, as a repeated assignment.
+/// # Errors
+/// Returns a fixture geometry, record encoding, or checksum construction failure.
+fn inject_range_records(fixture: &mut Fixture, physical: u32, repeat: bool) -> Result<u32> {
     let inode = NodeId::File(fixture.a).inode().as_u32();
     let offset = fixture_inode_offset(&fixture.disk, NodeId::File(fixture.a))?;
     let end = offset.checked_add(256).ok_or(Error::DeviceRange)?;
@@ -63,7 +70,11 @@ pub(super) fn inject_range(fixture: &mut Fixture, physical: u32) -> Result<u32> 
         .map_err(|_| Error::OutOfMemory)?;
     image.extend_from_slice(&inode.to_le_bytes());
     image.extend_from_slice(raw.get(..prefix).ok_or(Error::DeviceRange)?);
-    install_delta(fixture, &[(1, &add), (2, &del), (6, &image)])?;
+    if repeat {
+        install_delta(fixture, &[(1, &add), (1, &add), (2, &del), (6, &image)])?;
+    } else {
+        install_delta(fixture, &[(1, &add), (2, &del), (6, &image)])?;
+    }
     Ok(prior)
 }
 
@@ -185,6 +196,32 @@ fn repeated_gap_removal_preserves_sparse_neighbors_and_accounting() -> Result<()
                 .all(|byte| *byte == 0)
         );
         assert_eq!(bytes.last(), Some(&b'R'));
+    }
+    Ok(())
+}
+
+#[test]
+fn overlapping_add_records_keep_the_same_mapping_and_cluster_charge() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let replacement = 1000;
+    assert!(!allocated(&fixture.disk, replacement)?);
+    put(&mut fixture.disk.filesystem, 1000 * 4096, b"replayed")?;
+    let prior = inject_range_records(&mut fixture, replacement, true)?;
+    fixture.remount()?;
+    let free = fixture.epoch.geometry().free_cluster_count();
+    for _ in 0..2 {
+        assert!(allocated(&fixture.disk, replacement)?);
+        assert!(!allocated(&fixture.disk, prior)?);
+        assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+        let mut bytes = [0; 8];
+        let file = fixture.a;
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut bytes))?,
+            ReadBytes::from_usize(8),
+        );
+        assert_eq!(&bytes, b"replayed");
+        inject_range_records(&mut fixture, replacement, true)?;
+        fixture.remount()?;
     }
     Ok(())
 }
