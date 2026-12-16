@@ -843,6 +843,18 @@ mod tests {
                 b"_fscrypt_eFY0EgHvzaswMTIzNDU2Nzg5QUJDREVGIQ".as_slice(),
             ),
             (
+                [0xa5; 176].as_slice(),
+                b"_fscrypt_eFY0EgHvzaulpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWl\
+                  paWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlp\
+                  aWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpa\
+                  WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpQ"
+                    .as_slice(),
+            ),
+            (
+                [0xa5; 177].as_slice(),
+                b"_fscrypt_.eFY0EgHvzasohvoh8U-CnD9S1WANJ1a8ka51BLj_26sk6d7wVNGW9g".as_slice(),
+            ),
+            (
                 [0xa5; 192].as_slice(),
                 b"_fscrypt_.eFY0EgHvzavZnDNobxdhADSjOLedi1R3vOlJoowFzyQJ9BM4q5rIAg".as_slice(),
             ),
@@ -853,6 +865,14 @@ mod tests {
                 &mut TestCryptographicOperation,
             )?;
             assert_eq!(name.display_bytes()?, expected);
+            assert_eq!(
+                FscryptNoKeyName::ciphertext_display_bytes(
+                    ciphertext,
+                    hash,
+                    &mut TestCryptographicOperation,
+                )?,
+                expected
+            );
             let query = FscryptNoKeyName::from_display(expected)?.ok_or(Error::InvalidName)?;
             assert_eq!(query.hash(), hash);
             assert!(query.matches(ciphertext, &mut TestCryptographicOperation)?);
@@ -1129,17 +1149,26 @@ mod tests {
 
     #[test]
     fn keyless_names_cover_the_complete_ciphertext_length_domain() -> Result<()> {
+        let hash = crate::disk_format::directory_hash::DirectoryHash {
+            major: 0x1234,
+            minor: 0x5678,
+        };
         for length in 16..=255 {
             let ciphertext = memory::repeated_vec(0xa5, length)?;
             let name = FscryptNoKeyName::from_ciphertext(
                 &ciphertext,
-                crate::disk_format::directory_hash::DirectoryHash {
-                    major: 0x1234,
-                    minor: 0x5678,
-                },
+                hash,
                 &mut TestCryptographicOperation,
             )?;
             let display = name.display_bytes()?;
+            assert_eq!(
+                FscryptNoKeyName::ciphertext_display_bytes(
+                    &ciphertext,
+                    hash,
+                    &mut TestCryptographicOperation,
+                )?,
+                display
+            );
             assert!(display.len() <= 255);
             assert_eq!(FscryptNoKeyName::from_display(&display)?, Some(name));
             let Some(query) = FscryptNoKeyName::from_display(&display)? else {

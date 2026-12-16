@@ -80,40 +80,34 @@ impl FscryptNoKeyName {
         Ok(Some(Self { hash, identity }))
     }
 
+    /// Encodes reversible display directly from borrowed ciphertext, without owning its name.
+    /// Longer ciphertext keeps the existing digest path.
+    /// # Errors
+    /// Rejects an invalid ciphertext width or reserved route, or propagates encoding, allocation
+    /// or SHA-256 provider failures.
+    pub(crate) fn ciphertext_display_bytes(
+        ciphertext: &[u8],
+        hash: crate::disk_format::directory_hash::DirectoryHash,
+        crypto: &mut dyn CryptographicOperation,
+    ) -> Result<Vec<u8>> {
+        if ciphertext.len() > 176 {
+            return Self::from_ciphertext(ciphertext, hash, crypto)?.display_bytes();
+        }
+        validate_ciphertext_filename_len(ciphertext.len())?;
+        let hash =
+            crate::disk_format::directory_hash::DirectoryHash::from_stored(hash.major, hash.minor)?;
+        encode_display_bytes(hash, FSCRYPT_NOKEY_NAME_PREFIX, ciphertext)
+    }
+
     /// Encodes the full route and identity with a fixed upper bound of 255 visible bytes.
     /// # Errors
     /// Returns allocation, field encoding or base64 failure.
     pub(crate) fn display_bytes(&self) -> Result<Vec<u8>> {
-        let mut wire = [0; 184];
-        put_bytes(&mut wire, 0, &self.hash.major.to_le_bytes())?;
-        put_bytes(&mut wire, 4, &self.hash.minor.to_le_bytes())?;
-        let (prefix, length) = match &self.identity {
-            CiphertextIdentity::Complete(name) => {
-                put_bytes(&mut wire, 8, name.bytes())?;
-                (
-                    FSCRYPT_NOKEY_NAME_PREFIX,
-                    8_usize
-                        .checked_add(name.bytes().len())
-                        .ok_or(Error::ArithmeticOverflow)?,
-                )
-            }
-            CiphertextIdentity::Digest(digest) => {
-                put_bytes(&mut wire, 8, digest)?;
-                (b"_fscrypt_.".as_slice(), 40)
-            }
+        let (prefix, identity) = match &self.identity {
+            CiphertextIdentity::Complete(name) => (FSCRYPT_NOKEY_NAME_PREFIX, name.bytes()),
+            CiphertextIdentity::Digest(digest) => (b"_fscrypt_.".as_slice(), digest.as_slice()),
         };
-        let mut display = Vec::new();
-        display
-            .try_reserve_exact(
-                prefix
-                    .len()
-                    .checked_add(base64url_nopad_len(length)?)
-                    .ok_or(Error::ArithmeticOverflow)?,
-            )
-            .map_err(|_| Error::OutOfMemory)?;
-        display.try_extend_from_slice(prefix)?;
-        base64url_encode_nopad(wire.get(..length).ok_or(Error::InvalidName)?, &mut display)?;
-        Ok(display)
+        encode_display_bytes(self.hash, prefix, identity)
     }
 
     /// Complete routing hint, independent of whether the ciphertext identity is abbreviated.
@@ -145,6 +139,35 @@ impl FscryptNoKeyName {
             }
         }
     }
+}
+
+/// Formats a validated route and bounded identity for either public display form.
+/// # Errors
+/// Propagates checked field, output-length, allocation or base64 failures.
+fn encode_display_bytes(
+    hash: crate::disk_format::directory_hash::DirectoryHash,
+    prefix: &[u8],
+    identity: &[u8],
+) -> Result<Vec<u8>> {
+    let mut wire = [0; 184];
+    put_bytes(&mut wire, 0, &hash.major.to_le_bytes())?;
+    put_bytes(&mut wire, 4, &hash.minor.to_le_bytes())?;
+    put_bytes(&mut wire, 8, identity)?;
+    let length = 8_usize
+        .checked_add(identity.len())
+        .ok_or(Error::ArithmeticOverflow)?;
+    let mut display = Vec::new();
+    display
+        .try_reserve_exact(
+            prefix
+                .len()
+                .checked_add(base64url_nopad_len(length)?)
+                .ok_or(Error::ArithmeticOverflow)?,
+        )
+        .map_err(|_| Error::OutOfMemory)?;
+    display.try_extend_from_slice(prefix)?;
+    base64url_encode_nopad(wire.get(..length).ok_or(Error::InvalidName)?, &mut display)?;
+    Ok(display)
 }
 
 /// Returns the unpadded base64url length for `len` source bytes.

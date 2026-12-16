@@ -1329,9 +1329,11 @@ impl EpochReadView<'_, '_> {
         } else {
             DirectoryHash { major: 0, minor: 0 }
         };
-        Ext4Name::from_owned(
-            FscryptNoKeyName::from_ciphertext(name.bytes(), hash, crypto)?.display_bytes()?,
-        )
+        Ext4Name::from_owned(FscryptNoKeyName::ciphertext_display_bytes(
+            name.bytes(),
+            hash,
+            crypto,
+        )?)
     }
 
     /// Searches with the parent directory's ext4 comparison and encryption rules.
