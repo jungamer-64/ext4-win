@@ -1216,6 +1216,9 @@ mod tests {
     }
 
     /// Issue a real mount-scoped acquisition for the actor being scheduled.
+    /// # Errors
+    /// Propagates journal fixture I/O and mount failures. A missing grant on the
+    /// newly mounted, uncontended coordinator violates the scheduler fixture contract.
     fn acquire(
         ticket: u64,
     ) -> Result<ext4_core::CommitAcquisition, crate::kernel::status::DriverError> {
