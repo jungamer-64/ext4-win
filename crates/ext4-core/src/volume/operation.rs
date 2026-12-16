@@ -1,7 +1,7 @@
 //! Completion-driven reads with current metadata and revalidated inode dependencies.
 
 use super::scope::*;
-use super::transaction::{MutationResolvePass, ResolvedMutation};
+use super::transaction::{MutationResolvePass, MutationResolution};
 use crate::disk::storage::{StorageTarget, StorageTranscript};
 
 /// One consuming transition of a committed-epoch read operation.
@@ -608,7 +608,7 @@ pub enum MutationResolveTransition {
         suspended: MutationResolveOperation,
     },
     /// Resolution terminated before any lower write was issued.
-    Complete(Result<ResolvedMutation>),
+    Complete(Result<MutationResolution>),
 }
 
 impl MutationResolveOperation {
@@ -725,7 +725,7 @@ impl MutationResolveReady {
 
     /// Converts one consumed pass result into a lower submit or terminal resolved mutation.
     #[must_use]
-    pub fn finish(mut self, result: Result<ResolvedMutation>) -> MutationResolveTransition {
+    pub fn finish(mut self, result: Result<MutationResolution>) -> MutationResolveTransition {
         if matches!(result, Err(Error::OperationSuspended)) {
             return match self.filesystem.take_pending_request() {
                 Ok(request) => MutationResolveTransition::SubmitLower {

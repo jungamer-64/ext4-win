@@ -412,6 +412,15 @@ impl core::fmt::Debug for MutationResolvePass<'_, '_, '_> {
     }
 }
 
+/// Only a pass with persistent work may enter the intent queue.
+#[derive(Debug)]
+pub enum MutationResolution {
+    /// Validated successfully without a data or metadata change.
+    Unchanged,
+    /// Complete nonempty plan awaiting reservation.
+    Changed(ResolvedMutation),
+}
+
 /// Fully resolved mutation with resource versions and provisional allocation choices.
 #[derive(Debug)]
 pub struct ResolvedMutation {

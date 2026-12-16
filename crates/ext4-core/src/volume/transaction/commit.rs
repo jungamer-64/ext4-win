@@ -258,7 +258,7 @@ impl MetadataMutation<'_, '_> {
         ticket: u64,
         coordinator: &MutationCoordinatorState,
         now: Ext4Timestamp,
-    ) -> Result<ResolvedMutation> {
+    ) -> Result<MutationResolution> {
         coordinator.require_session_authority()?;
         if self.volume.published_epoch() != Some(coordinator.published_epoch()) {
             return Err(Error::ClusterReferenceConflict);
@@ -758,7 +758,7 @@ impl MutationResolvePass<'_, '_, '_> {
         self,
         ticket: u64,
         coordinator: &MutationCoordinatorState,
-    ) -> Result<ResolvedMutation> {
+    ) -> Result<MutationResolution> {
         match self.state {
             MutationState::Ready => self.mutation.resolve(ticket, coordinator, self.now),
             MutationState::Editing => Err(Error::OperationCancelled),

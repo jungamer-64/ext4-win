@@ -74,7 +74,7 @@ pub use volume::{
     NodeMetadataUpdate, ObservedResourceVersionSet, OperationEvent, OrderedDataDurability,
     PendingCleanJournalDurability, PendingCommitDurability, PendingTrim, PreparedKeyChange,
     PreparedTrim, ProbedMount, PublishedMutation, ReadOnlyRecovery, ReadTransition,
-    RecoveryMemoryLimit, ReservedKeyChange, ReservedMutation, ResolvedKeyChange, ResolvedMutation,
+    RecoveryMemoryLimit, ReservedKeyChange, MutationResolution, ReservedMutation, ResolvedKeyChange, ResolvedMutation,
     ResourceVersion, ScannedDirectoryEntry, StorageRequestSequence, StorageRequestSequenceStep,
     SymlinkNode, SymlinkNodeId, TRIM_BATCH_BYTES, TRIM_BATCH_RANGES, TransactionDirectory,
     TransactionFile, TransactionHardLinkSource, TransactionNode, TransactionSymlink, TrimAdmission,

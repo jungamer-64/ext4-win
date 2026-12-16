@@ -341,3 +341,73 @@ fn casefold_htree_routes_aliases_and_preserves_invalid_encoding_policy() -> Resu
     assert_eq!(strict.disk.storage_effects, effects);
     Ok(())
 }
+
+#[test]
+fn unchanged_rename_and_empty_write_leave_the_epoch_and_media_untouched() -> Result<()> {
+    for features in [0, 0x8000] {
+        let mut fixture = casefold_fixture(features, 1)?;
+        let stored = Ext4Name::new("Straße".as_bytes())?;
+        let alias = Ext4Name::new(b"strasse")?;
+        let (parent, file) = fixture.mutate(|pass| {
+            let root = pass.directory(DirectoryNodeId::ROOT)?;
+            let dir = pass.create_directory(
+                root,
+                &Ext4Name::new(b"folded")?,
+                NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+            )?;
+            pass.set_directory_casefold(dir, DirectoryCasefold::Enabled)?;
+            let child = pass.create_file(
+                dir,
+                &stored,
+                NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+            )?;
+            Ok((dir.id(), child.id()))
+        })?;
+        fixture.remount()?;
+        let before = fixture.epoch.sequence();
+        let effects = fixture.disk.storage_effects;
+        for source in [&stored, &alias] {
+            fixture.mutate(|pass| {
+                let dir = pass.directory(parent)?;
+                pass.rename_child(dir, source, dir, &stored, NamespaceDestination::Vacant)
+            })?;
+        }
+        fixture.mutate(|pass| {
+            let file = pass.file(file)?;
+            pass.write_file_range(file, FileOffset::from_bytes(2048), &[])
+        })?;
+        assert_eq!(fixture.epoch.sequence(), before);
+        assert_eq!(fixture.disk.storage_effects, effects);
+        let missing = Ext4Name::new(b"missing")?;
+        assert_eq!(
+            fixture.mutate(|pass| {
+                let dir = pass.directory(parent)?;
+                pass.rename_child(dir, &missing, dir, &missing, NamespaceDestination::Vacant)
+            }),
+            Err(Error::DirectoryEntryNotFound)
+        );
+        fixture.mutate(|pass| {
+            let file = pass.file(file)?;
+            pass.write_file_range(file, FileOffset::ZERO, b"abc")?;
+            let dir = pass.directory(parent)?;
+            pass.rename_child(
+                dir,
+                &alias,
+                dir,
+                &stored,
+                NamespaceDestination::Replace {
+                    existing_name: &stored,
+                },
+            )
+        })?;
+        fixture.remount()?;
+        let mut data = [0; 3];
+        fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut data))?;
+        assert_eq!(&data, b"abc");
+        assert!(
+            matches!(fixture.read(|pass|pass.lookup_child(parent,&alias))?,
+            ChildLookup::Found(child) if child.name() == &stored && *child.node() == NodeId::File(file))
+        );
+    }
+    Ok(())
+}
