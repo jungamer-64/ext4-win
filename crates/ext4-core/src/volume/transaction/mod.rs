@@ -1782,10 +1782,26 @@ impl MetadataMutation<'_, '_> {
         };
         if let (Some(tree), Ok(None)) = (tree, xattr_block)
             && tree.metadata_blocks().is_empty()
-            && let [extent] = tree.extents()
         {
-            let range = InodeAllocationClusterRange::from_extent(superblock, *extent)?;
-            return allocation_size_from_blocks(range.charged_blocks(superblock)?, attribute_bytes);
+            match tree.extents() {
+                [extent] => {
+                    let range = InodeAllocationClusterRange::from_extent(superblock, *extent)?;
+                    return allocation_size_from_blocks(
+                        range.charged_blocks(superblock)?,
+                        attribute_bytes,
+                    );
+                }
+                [first, second] => {
+                    let mut ranges = [
+                        InodeAllocationClusterRange::from_extent(superblock, *first)?,
+                        InodeAllocationClusterRange::from_extent(superblock, *second)?,
+                    ];
+                    let blocks =
+                        InodeAllocationClusterRange::charged_union_blocks(&mut ranges, superblock)?;
+                    return allocation_size_from_blocks(blocks, attribute_bytes);
+                }
+                _ => {}
+            }
         }
         let mut ranges = Vec::new();
         let mut push_range = |range| {
@@ -2029,6 +2045,39 @@ mod allocation_range_tests {
             )?,
             3
         );
+        Ok(())
+    }
+
+    /// Checks coverage for single-block extents sharing a cluster or in reverse physical order.
+    /// # Errors
+    /// Propagates fixture, extent length or allocation-charge errors.
+    /// # Panics
+    /// Fails if the same partial cluster is double-charged, its tail is rounded up,
+    /// or a gap between the ranges is charged.
+    #[test]
+    fn two_extent_allocation_charges_keep_partial_bigalloc_coverage() -> Result<()> {
+        let superblock = bigalloc_geometry()?;
+        let one = ExtentLength::new(1)?;
+        let range = |logical, physical| {
+            InodeAllocationClusterRange::from_extent(
+                superblock,
+                Extent::initialized(
+                    LogicalBlock::from_u32(logical),
+                    one,
+                    BlockAddress::new(physical),
+                ),
+            )
+        };
+        let tail = range(0, 4092)?;
+        // A second block in that cluster still costs three; a distinct earlier
+        // cluster costs another four, whether or not it adjoins the last one.
+        for (logical, physical, blocks) in [(2, 4094, 3), (4, 4088, 7), (4, 4084, 7)] {
+            let mut ranges = [tail, range(logical, physical)?];
+            assert_eq!(
+                InodeAllocationClusterRange::charged_union_blocks(&mut ranges, superblock)?,
+                blocks
+            );
+        }
         Ok(())
     }
 }
