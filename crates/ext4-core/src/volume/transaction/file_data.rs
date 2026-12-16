@@ -368,7 +368,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 let capacity = 60_usize
                     .checked_add(raw_inode.writable_inline_xattr_region()?.len())
                     .ok_or(Error::ArithmeticOverflow)?;
-                if total <= capacity {
+                let reparse = if total <= capacity {
                     let composed;
                     let payload = if offset == FileOffset::ZERO && bytes.len() == total {
                         // This write supplies the complete successor, including any extension.
@@ -410,8 +410,15 @@ impl MutationResolvePass<'_, '_, '_> {
                             .finish_edit(edit, raw_inode.into())?;
                         return Ok(());
                     }
+                    true
+                } else {
+                    pass.mutation
+                        .require_extent_storage_from_unchanged_parse(&mut raw_inode, inode)?;
+                    false
+                };
+                if reparse {
+                    pass.mutation.require_extent_storage(&mut raw_inode)?;
                 }
-                pass.mutation.require_extent_storage(&mut raw_inode)?;
                 inode = raw_inode.parse()?;
             }
             let plan = pass.prepare_file_write(&inode, offset, bytes.len())?;
@@ -1288,7 +1295,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 let capacity = 60_usize
                     .checked_add(raw_inode.writable_inline_xattr_region()?.len())
                     .ok_or(Error::ArithmeticOverflow)?;
-                if requested <= capacity {
+                let reparse = if requested <= capacity {
                     // The parsed payload owns the visible prefix. Conversion still reads the
                     // unchanged raw inode if the larger inline xattr layout does not fit.
                     let mut payload = inode.into_inline_file_bytes()?;
@@ -1306,8 +1313,15 @@ impl MutationResolvePass<'_, '_, '_> {
                             .finish_edit(edit, raw_inode.into())?;
                         return Ok(());
                     }
+                    true
+                } else {
+                    pass.mutation
+                        .require_extent_storage_from_unchanged_parse(&mut raw_inode, inode)?;
+                    false
+                };
+                if reparse {
+                    pass.mutation.require_extent_storage(&mut raw_inode)?;
                 }
-                pass.mutation.require_extent_storage(&mut raw_inode)?;
                 inode = raw_inode.parse()?;
             }
             if new_size > inode.size() {

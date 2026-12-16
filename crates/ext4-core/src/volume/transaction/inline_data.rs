@@ -339,6 +339,18 @@ impl MetadataMutation<'_, '_> {
     /// Propagates allocation, xattr and conversion failures.
     pub(super) fn require_extent_storage(&mut self, raw: &mut LiveInodeRecord) -> Result<()> {
         let inode = raw.parse()?;
+        self.require_extent_storage_from_unchanged_parse(raw, inode)
+    }
+
+    /// Converts using the caller's owned parse of this exact raw inode.
+    /// The raw inode must not have changed since that parse.
+    /// # Errors
+    /// Propagates xattr resolution, extent conversion and xattr storage failures.
+    pub(super) fn require_extent_storage_from_unchanged_parse(
+        &mut self,
+        raw: &mut LiveInodeRecord,
+        inode: Inode,
+    ) -> Result<()> {
         if !inode.flags().has_inline_data() {
             return Ok(());
         }

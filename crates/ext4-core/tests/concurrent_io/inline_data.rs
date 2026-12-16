@@ -408,6 +408,84 @@ fn inline_extension_touches_equal_eof_and_preserves_the_prefix_on_conversion() -
 }
 
 #[test]
+fn oversized_inline_growth_preserves_the_prefix_gap_and_public_attribute() -> Result<()> {
+    const WRITE_START: u64 = 2 * 4096 + 17;
+    const MARK: &[u8] = b"edge";
+    let start = usize::try_from(WRITE_START).map_err(|_| Error::ArithmeticOverflow)?;
+    let end = start
+        .checked_add(MARK.len())
+        .ok_or(Error::ArithmeticOverflow)?;
+    let size = FileSize::from_bytes(u64::try_from(end).map_err(|_| Error::ArithmeticOverflow)?);
+    let mut prefix = [b'p'; 61];
+    *prefix.last_mut().ok_or(Error::DeviceRange)? = b't';
+
+    for write in [false, true] {
+        let mut fixture = inline_fixture()?;
+        let file = fixture.a;
+        let node = NodeId::File(file);
+        let tag = XattrName::new(XattrNamespace::User, b"tag")?;
+        fixture.mutate(|pass| {
+            let target = pass.node(node)?;
+            pass.set_xattr(target, tag.clone(), XattrValue::new(b"kept")?)?;
+            let file = pass.file(file)?;
+            pass.write_file_range(file, FileOffset::ZERO, &prefix)
+        })?;
+        fixture.remount()?;
+        let original = fixture.read(|pass| pass.load_node_metadata(node))?;
+        assert_eq!(original.size(), FileSize::from_bytes(61));
+        assert_eq!(original.allocation_size().bytes(), 0);
+
+        let allocated = if write { 8192 } else { 4096 };
+        fixture.mutate(|pass| {
+            let file = pass.file(file)?;
+            if write {
+                pass.write_file_range(file, FileOffset::from_bytes(WRITE_START), MARK)?;
+            } else {
+                pass.extend_file(file, size)?;
+            }
+            let staged = pass.staged_node_metadata(node)?;
+            assert_eq!(staged.size(), size);
+            assert_eq!(staged.allocation_size().bytes(), allocated);
+            Ok(())
+        })?;
+        fixture.remount()?;
+        let mut actual = vec![0xa5; end + 5];
+        fixture.read(|pass| {
+            let metadata = pass.load_node_metadata(node)?;
+            assert_eq!(metadata.size(), size);
+            assert_eq!(metadata.allocation_size().bytes(), allocated);
+            assert_eq!(
+                pass.read_file(file, FileOffset::ZERO, &mut actual)?,
+                ReadBytes::from_usize(end)
+            );
+            assert_eq!(actual.get(..prefix.len()), Some(prefix.as_slice()));
+            assert!(
+                actual
+                    .get(prefix.len()..start)
+                    .ok_or(Error::DeviceRange)?
+                    .iter()
+                    .all(|byte| *byte == 0)
+            );
+            let last = actual.get(start..end).ok_or(Error::DeviceRange)?;
+            if write {
+                assert_eq!(last, MARK);
+            } else {
+                assert!(last.iter().all(|byte| *byte == 0));
+            }
+            assert_eq!(actual.get(end..), Some([0xa5; 5].as_slice()));
+            assert_eq!(
+                pass.read_xattr(node, &tag)?
+                    .ok_or(Error::InvalidXattr)?
+                    .bytes(),
+                b"kept"
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn full_inline_rewrites_keep_short_suffix_and_extent_fallback() -> Result<()> {
     let mut fixture = inline_fixture()?;
     let file = fixture.a;
