@@ -1652,12 +1652,20 @@ impl EpochReadView<'_, '_> {
         let position = InodeBitmapPosition::from_inode(&self.superblock, id)?;
         let descriptor =
             BlockGroupDescriptor::read_from(&mut self.device, &self.superblock, position.group())?;
-        let bytes = match descriptor.inode_bitmap_initialization() {
-            AllocationBitmapInitialization::Initialized => descriptor.read_bitmap(
-                &mut self.device,
-                &self.superblock,
-                AllocationBitmapKind::Inode,
-            )?,
+        let state = match descriptor.inode_bitmap_initialization() {
+            AllocationBitmapInitialization::Initialized if self.tracks_read_observations() => {
+                descriptor.inspect_inode_bitmap(&mut self.device, &self.superblock, |bytes| {
+                    inode_bitmap_bit_state(bytes, position)
+                })?
+            }
+            AllocationBitmapInitialization::Initialized => {
+                let bytes = descriptor.read_bitmap(
+                    &mut self.device,
+                    &self.superblock,
+                    AllocationBitmapKind::Inode,
+                )?;
+                inode_bitmap_bit_state(&bytes, position)?
+            }
             AllocationBitmapInitialization::Uninitialized if position.group().as_u32() != 0 => {
                 // Only padding is reserved outside group zero. The checked slot is
                 // within InodesPerGroup, which already fits one bitmap block.
@@ -1668,14 +1676,15 @@ impl EpochReadView<'_, '_> {
             AllocationBitmapInitialization::Uninitialized => {
                 // The first allocation can be staged while the committed group still
                 // has only its implicit bitmap, including any reserved inodes.
-                materialize_uninitialized_inode_bitmap(&self.superblock, position.group())?
+                let bytes =
+                    materialize_uninitialized_inode_bitmap(&self.superblock, position.group())?;
+                inode_bitmap_bit_state(&bytes, position)?
             }
         };
-        if inode_bitmap_bit_state(&bytes, position)? != BitmapBitState::Used {
+        if state != BitmapBitState::Used {
             return Ok(None);
         }
         let table = descriptor.inode_table();
-        drop(bytes);
         drop(descriptor);
         self.read_raw_inode_record_with_table(id, Some(table))
             .map(Some)
@@ -2039,61 +2048,109 @@ mod tests {
         Ok(())
     }
 
-    /// Compares the lower reads for unused, initialized and implicitly free inode slots.
+    /// Compares ordinary observing reads and non-observing predecessor lookups.
     ///
     /// # Errors
     /// Propagates fixture, inode lookup and replay failures, including a missing pending
     /// read or an unexpected transfer type.
     ///
     /// # Panics
-    /// Fails if the group size, requested offsets or presence of an inode record differ
-    /// from the fixture.
+    /// Fails if the request widths, order, bitmap checksum or record presence differ.
     #[test]
     #[expect(
         clippy::panic_in_result_fn,
         reason = "the harness checks allocation and lower reads while fixture failures propagate"
     )]
     fn committed_inode_lookup_uses_the_implicit_bitmap_before_first_allocation() -> Result<()> {
+        const BITMAP: u64 = 68 * 1024;
         let (mut image, length, epoch) = two_group_image(false)?;
         assert_eq!(epoch.superblock.inodes_per_group().as_u32(), 2048);
-        // Group 0 has a stored bitmap and its root is allocated. Group 1 has
-        // INODE_UNINIT: quota's committed predecessor lookup needs just the descriptor,
-        // including for the last inode in the group before bitmap padding.
-        for (id, allocated, offsets) in [
-            (12, false, [2048_u64, 68 * 1024].as_slice()),
-            (2, true, [2048, 68 * 1024, 70 * 1024 + 256].as_slice()),
-            (11, true, [2048, 68 * 1024, 70 * 1024 + 10 * 256].as_slice()),
-            (2049, false, [2048].as_slice()),
-            (4096, false, [2048].as_slice()),
-        ] {
-            let id = InodeId::try_from(id)?;
-            let mut transcript = StorageTranscript::new(StorageTarget::Filesystem, length);
-            for expected in offsets {
-                match EpochReadView::committed(OperationDevice::new(&mut transcript), &epoch)
-                    .read_allocated_inode_record(id)
-                {
-                    Err(Error::OperationSuspended) => {}
-                    Err(error) => return Err(error),
-                    Ok(_) => return Err(Error::DeviceIo),
-                }
-                let mut request = transcript.take_pending_request()?;
-                let StorageRequest::Read { offset, buffer, .. } = &mut request else {
-                    return Err(Error::DeviceIo);
+        let coordinator = MutationCoordinatorState::new(None, &epoch);
+        // Group 0 has allocated and free entries. Group 1 has INODE_UNINIT, so even its
+        // last in-range inode needs only the descriptor. A bad initialized bitmap must
+        // fail before reading any record, even when a different bit is damaged.
+        for observing in [false, true] {
+            for (id, outcome, offsets) in [
+                (12, Ok(false), [2048_u64, BITMAP].as_slice()),
+                (2, Ok(true), [2048, BITMAP, 70 * 1024 + 256].as_slice()),
+                (
+                    11,
+                    Ok(true),
+                    [2048, BITMAP, 70 * 1024 + 10 * 256].as_slice(),
+                ),
+                (2049, Ok(false), [2048].as_slice()),
+                (4096, Ok(false), [2048].as_slice()),
+                (2, Err(Error::ChecksumMismatch), [2048, BITMAP].as_slice()),
+            ] {
+                let id = InodeId::try_from(id)?;
+                let corrupt = outcome.is_err();
+                let mut cache = crate::MetadataCache::try_new(&epoch)?;
+                let mut observed = ReadObservations::new();
+                let mut transcript = StorageTranscript::new(StorageTarget::Filesystem, length);
+                let mut lookup = |transcript: &mut StorageTranscript| {
+                    if observing {
+                        let context = coordinator.read_context(cache.access(&epoch))?;
+                        let device = OperationDevice::with_overlay(
+                            transcript,
+                            &epoch,
+                            Some(context.cache.into_block_access()),
+                        );
+                        EpochReadView::observing(device, &epoch, context.versions, &mut observed)
+                            .read_allocated_inode_record(id)
+                    } else {
+                        EpochReadView::committed(OperationDevice::new(transcript), &epoch)
+                            .read_allocated_inode_record(id)
+                    }
                 };
-                assert_eq!(offset.get(), *expected);
-                image
-                    .seek(SeekFrom::Start(offset.get()))
-                    .and_then(|_| image.read_exact(buffer))
-                    .map_err(|_| Error::DeviceIo)?;
-                let count = request.byte_count();
-                transcript.complete(StorageCompletion::success(
-                    CompletedStorageTransfer::from_request(request),
-                    count,
-                ))?;
+                for &expected in offsets {
+                    match lookup(&mut transcript) {
+                        Err(Error::OperationSuspended) => {}
+                        Err(error) => return Err(error),
+                        Ok(_) => return Err(Error::DeviceIo),
+                    }
+                    let mut request = transcript.take_pending_request()?;
+                    let StorageRequest::Read {
+                        target: StorageTarget::Filesystem,
+                        offset,
+                        buffer,
+                    } = &mut request
+                    else {
+                        return Err(Error::DeviceIo);
+                    };
+                    let (start, width) = match (expected, observing) {
+                        (2048 | BITMAP, _) => (expected, 1024),
+                        (_, true) => (expected - expected % 1024, 1024),
+                        (_, false) => (expected, 256),
+                    };
+                    assert_eq!((offset.get(), buffer.len()), (start, width));
+                    image
+                        .seek(SeekFrom::Start(offset.get()))
+                        .and_then(|_| image.read_exact(buffer))
+                        .map_err(|_| Error::DeviceIo)?;
+                    if corrupt && expected == BITMAP {
+                        *buffer.get_mut(255).ok_or(Error::DeviceRange)? ^= 0x80;
+                    }
+                    transcript.complete(StorageCompletion::success(
+                        CompletedStorageTransfer::from_request(request),
+                        width,
+                    ))?;
+                }
+                assert_eq!(
+                    lookup(&mut transcript).map(|record| record.is_some()),
+                    outcome
+                );
+                if observing && id == DirectoryNodeId::ROOT.inode() {
+                    assert_eq!(
+                        observed
+                            .entry(
+                                DirectoryNodeId::ROOT,
+                                NodeId::Directory(DirectoryNodeId::ROOT)
+                            )
+                            .is_ok(),
+                        !corrupt,
+                    );
+                }
             }
-            let record = EpochReadView::committed(OperationDevice::new(&mut transcript), &epoch)
-                .read_allocated_inode_record(id)?;
-            assert_eq!(record.is_some(), allocated);
         }
         Ok(())
     }

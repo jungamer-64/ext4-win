@@ -138,6 +138,27 @@ impl BlockGroupDescriptor {
         })
     }
 
+    /// Verifies a complete initialized inode bitmap before a read-only inspection.
+    /// The inspector cannot retain a borrow of the completed bytes.
+    /// # Errors
+    /// Propagates bitmap admission, storage, checksum or inspection failures.
+    pub(crate) fn inspect_inode_bitmap<T>(
+        &self,
+        reader: &mut OperationDevice<'_>,
+        superblock: &Superblock,
+        inspect: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        let bytes = self.read_bitmap_with(
+            superblock,
+            AllocationBitmapKind::Inode,
+            move |block, length| {
+                reader
+                    .read_exact_for_inspection(length, || superblock.block_size().offset_of(block))
+            },
+        )?;
+        inspect(bytes.as_ref())
+    }
+
     /// Reads a complete initialized bitmap for mutation resolution or its free-run scan.
     /// The unstamped read leaves the transcript intact and still verifies the private bitmap.
     /// # Errors

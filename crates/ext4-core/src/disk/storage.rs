@@ -1,6 +1,6 @@
 //! Owned, completion-driven storage transfers used by filesystem operations.
 
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 
 use super::block::{BlockAddress, BlockSize, ByteOffset, DeviceLength};
 use super::block_cache::{BlockCacheAccess, CacheReadStamp};
@@ -703,6 +703,28 @@ impl<'transcript> OperationDevice<'transcript> {
         Ok(bytes)
     }
 
+    /// Borrows the exact bytes an unstamped read would use, preserving the transcript.
+    /// A non-passthrough overlay still needs the usual private copy and overlay processing.
+    /// This does not consult or populate the metadata cache.
+    /// # Errors
+    /// Returns offset, range, suspension, overlay or allocation failures.
+    pub(crate) fn read_exact_for_inspection(
+        &mut self,
+        length: usize,
+        offset: impl FnOnce() -> Result<ByteOffset>,
+    ) -> Result<Cow<'_, [u8]>> {
+        if self.exact_reads_are_passthrough() {
+            let bytes = self
+                .transcript
+                .read_exact_bytes(offset()?, length, None)?
+                .map_or(&[][..], |read| read.bytes.as_slice());
+            return Ok(Cow::Borrowed(bytes));
+        }
+        let mut bytes = memory::repeated_vec(0_u8, length)?;
+        self.read_exact_at(offset()?, &mut bytes)?;
+        Ok(Cow::Owned(bytes))
+    }
+
     /// Applies committed overlays while preserving metadata provenance independently of caching.
     /// # Errors
     /// Returns storage range, allocation, completion, or overlay failures.
@@ -1058,6 +1080,80 @@ mod tests {
             expected
         );
 
+        let retained = transcript
+            .read_exact_bytes(offset, 1024, None)?
+            .ok_or(Error::DeviceIo)?;
+        assert_eq!(retained.bytes.as_ptr(), lower);
+        assert_eq!(retained.bytes.as_slice(), &[0x42; 1024]);
+        assert_eq!(retained.stamp, None);
+        let cache = BlockCacheAccess::new(CacheReuse::Lookup(&mut storage), stamp, block_size);
+        let mut cached = [0; 1024];
+        assert!(cache.read(block, 0..cached.len(), &mut cached));
+        assert_eq!(cached, [0x19; 1024]);
+        Ok(())
+    }
+
+    #[test]
+    fn inspected_exact_read_borrows_only_the_passthrough_transcript() -> Result<()> {
+        use crate::disk::block_cache::{CacheReuse, CacheStorage};
+
+        let block_size = BlockSize::from_superblock_log(0)?;
+        let block = BlockAddress::new(1);
+        let offset = block_size.offset_of(block)?;
+        let stamp = CacheReadStamp::new(1, 2, 3);
+        let mut storage = CacheStorage::try_new(block_size, 8192)?;
+        storage.insert(block, &[0x19; 1024]);
+        let mut transcript =
+            StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(4096));
+        {
+            let cache =
+                BlockCacheAccess::new(CacheReuse::Register(&mut storage), stamp, block_size);
+            let mut device =
+                OperationDevice::with_overlay(&mut transcript, &EmptyOverlay, Some(cache));
+            assert_eq!(
+                device.read_exact_for_inspection(1024, || Ok(offset)),
+                Err(Error::OperationSuspended)
+            );
+        }
+        let mut request = transcript.take_pending_request()?;
+        assert_eq!(request.target(), StorageTarget::Filesystem);
+        assert_eq!(
+            (request.offset(), request.byte_count()),
+            (Some(offset), 1024)
+        );
+        let StorageRequest::Read { buffer, .. } = &mut request else {
+            return Err(Error::DeviceIo);
+        };
+        let lower = buffer.as_ptr();
+        buffer.fill(0x42);
+        transcript.complete(StorageCompletion::success(
+            CompletedStorageTransfer::from_request(request),
+            1024,
+        ))?;
+
+        let cases: [(&dyn StorageReadOverlay, bool); 2] =
+            [(&EmptyOverlay, true), (&DescriptorOverlay, false)];
+        for (overlay, borrows) in cases {
+            let cache =
+                BlockCacheAccess::new(CacheReuse::Register(&mut storage), stamp, block_size);
+            let mut device = OperationDevice::with_overlay(&mut transcript, overlay, Some(cache));
+            let bytes = device.read_exact_for_inspection(1024, || Ok(offset))?;
+            assert_eq!(matches!(bytes, Cow::Borrowed(_)), borrows);
+            assert_eq!(bytes.as_ptr() == lower, borrows);
+            let mut expected = [0x42; 1024];
+            if !borrows {
+                expected
+                    .get_mut(32..64)
+                    .ok_or(Error::DeviceRange)?
+                    .fill(0x6b);
+            }
+            assert_eq!(bytes.as_ref(), expected);
+        }
+        assert_eq!(
+            OperationDevice::new(&mut transcript)
+                .read_exact_for_inspection(1024, || Ok(ByteOffset::new(4095))),
+            Err(Error::DeviceRange)
+        );
         let retained = transcript
             .read_exact_bytes(offset, 1024, None)?
             .ok_or(Error::DeviceIo)?;

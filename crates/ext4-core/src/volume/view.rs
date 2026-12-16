@@ -103,6 +103,11 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
         view
     }
 
+    /// Distinguishes an observing read from the non-observing mount and mutation views.
+    pub(super) const fn tracks_read_observations(&self) -> bool {
+        self.observation.is_some()
+    }
+
     /// Records an inode dependency before mapping or reading its disk representation.
     /// # Errors
     /// Returns allocation failure before issuing an inode-dependent lower read.
