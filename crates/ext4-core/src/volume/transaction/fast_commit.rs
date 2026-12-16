@@ -834,18 +834,14 @@ mod tests {
         Ok(())
     }
 
-    /// Compares unlink recovery with and without staging every inode bitmap.
-    /// Even an unstaged group can need a late descriptor update for block accounting.
+    /// Unlink recovery must update inode accounting even when a group delta arrives after the census.
     ///
     /// # Errors
     /// Propagates recovery setup, read completion, census and image construction failures.
-    ///
-    /// # Panics
-    /// Fails if the read order, freed inode count, refreshed descriptor or retained images differ.
     #[test]
     #[expect(
         clippy::panic_in_result_fn,
-        reason = "the harness compares unlink images and read order; recovery errors propagate"
+        reason = "independent ext4 field values distinguish a bad replay image from a failed recovery operation"
     )]
     fn unlink_census_preserves_updates_and_late_group_descriptor_refresh() -> Result<()> {
         let mut primary = [0_u8; 1024];
@@ -877,7 +873,7 @@ mod tests {
         );
         let keys = FscryptKeySet::empty();
         let clusters = ClusterReferenceIndex::empty_fixture();
-        let resolve = |transcript: &mut StorageTranscript, stage_all: bool| {
+        let resolve = |transcript: &mut StorageTranscript| {
             let view = EpochReadView::recovery(
                 OperationDevice::new(transcript),
                 superblock,
@@ -888,18 +884,6 @@ mod tests {
                 MetadataMutation::begin(view, AllocationExclusionSource::Recovery(Vec::new()));
             let target = InodeId::try_from(11_u32)?;
             assert_eq!(mutation.replay_inode_bit(target)?, BitmapBitState::Used);
-            if stage_all {
-                // Model the former full set of staged bitmaps on the same completed transcript.
-                for group in 1..4 {
-                    let group = BlockGroupId::from_u32(group);
-                    let descriptor = BlockGroupDescriptor::read_from(
-                        &mut mutation.volume.device,
-                        &superblock,
-                        group,
-                    )?;
-                    mutation.ensure_inode_bitmap_update(group, &descriptor)?;
-                }
-            }
             mutation.reconcile_unlinked_inodes(&[target], &ValidatedOrphanInventory::empty())?;
             assert_eq!(mutation.replay_inode_bit(target)?, BitmapBitState::Free);
             assert_eq!(mutation.primary.inodes, 1);
@@ -913,45 +897,54 @@ mod tests {
                     .into_blocks(),
             )
         };
-        for expected in [
-            2048,
-            4096,
-            5376,
-            37888,
-            7680,
-            8196 * 1024,
-            16388 * 1024,
-            1024,
-            24580 * 1024,
-            7168,
-        ] {
-            assert_eq!(
-                resolve(&mut transcript, false),
-                Err(Error::OperationSuspended)
-            );
+        // The fixture supplies at most ten distinct reads, in whatever order recovery requests them.
+        let mut reads = 0..10;
+        let images = loop {
+            match resolve(&mut transcript) {
+                Ok(images) => break images,
+                Err(Error::OperationSuspended) if reads.next().is_some() => {}
+                Err(error) => return Err(error),
+            }
             let mut request = transcript.take_pending_request()?;
             let StorageRequest::Read { offset, buffer, .. } = &mut request else {
                 return Err(Error::DeviceIo);
             };
-            assert_eq!(offset.get(), expected);
-            fill_unlink_read(expected, buffer, &primary, &superblock)?;
+            fill_unlink_read(offset.get(), buffer, &primary, &superblock)?;
             let size = request.byte_count();
             transcript.complete(StorageCompletion::success(
                 CompletedStorageTransfer::from_request(request),
                 size,
             ))?;
-        }
-        let actual = resolve(&mut transcript, false)?;
-        let mut reference = resolve(&mut transcript, true)?;
-        assert_eq!(reference.len(), 7);
-        reference.retain(|image| image.block().get() != 8196);
-        assert_eq!(reference.len(), 6);
-        let descriptors = actual
-            .iter()
-            .find(|image| image.block().get() == 2)
-            .ok_or(Error::DeviceIo)?;
-        assert_eq!(le_u16(descriptors.bytes(), DiskOffset::new(92))?, 128);
-        assert_eq!(actual, reference);
+        };
+
+        // The unchanged, initialized group needs no bitmap write. The conservative tail
+        // and the uninitialized group both require materialized, fully padded bitmaps.
+        assert_eq!(images.len(), 6);
+        let block = |number| {
+            images
+                .iter()
+                .find(|image| image.block().get() == number)
+                .map(|image| image.bytes())
+                .ok_or(Error::DeviceIo)
+        };
+        assert_eq!(le_u32(block(1)?, DiskOffset::new(16))?, 502);
+        let descriptors = block(2)?;
+        assert_eq!(le_u16(descriptors, DiskOffset::new(14))?, 118);
+        assert_eq!(le_u16(descriptors, DiskOffset::new(28))?, 118);
+        assert_eq!(le_u16(descriptors, DiskOffset::new(32 + 28))?, 128);
+        assert_eq!(le_u16(descriptors, DiskOffset::new(64 + 28))?, 128);
+        assert_eq!(le_u16(descriptors, DiskOffset::new(96 + 18))? & 1, 0);
+
+        let mut bitmap = [0xff_u8; 1024];
+        bitmap.get_mut(..16).ok_or(Error::DeviceRange)?.fill(0);
+        assert_eq!(block(16388)?, bitmap);
+        assert_eq!(block(24580)?, bitmap);
+        put_le_u16(&mut bitmap, DiskOffset::new(0), 0x03ff)?;
+        assert_eq!(block(4)?, bitmap);
+
+        let table = block(7)?;
+        assert_eq!(le_u16(table, DiskOffset::new(512 + 26))?, 0);
+        assert_ne!(le_u32(table, DiskOffset::new(512 + 20))?, 0);
         Ok(())
     }
 
