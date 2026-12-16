@@ -161,7 +161,9 @@ pub(in crate::volume) fn prepare_orphan_batch(
         let (index, next_superblock) = mutation.committed_cluster_state()?;
         (OrphanClusterCompletion::Replace(index), next_superblock)
     };
-    let mut metadata = mutation.recovery_images()?.into_blocks();
+    let mut metadata = mutation
+        .metadata_images(crate::volume::transaction::images::ImagePurpose::Recovery)?
+        .into_blocks();
     if matches!(progress, OrphanProgress::Complete) {
         clear_orphan_tracking(
             &mut mutation.volume,
@@ -279,9 +281,7 @@ fn release_orphan_tail(
                 .set_extent_root_bytes(serialized.inode_root())?;
             for image in serialized.into_external_blocks() {
                 let (block, bytes) = image.into_parts();
-                mutation
-                    .extent_updates
-                    .try_push(BlockImage { block, bytes })?;
+                mutation.extent_updates.stage(block, bytes)?;
             }
         }
     }

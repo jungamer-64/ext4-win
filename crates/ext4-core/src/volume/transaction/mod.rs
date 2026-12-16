@@ -52,9 +52,9 @@ mod allocation;
 mod fast_commit;
 use allocation::AllocationExclusionSource;
 pub(super) use fast_commit::resolve_delta_postconditions;
-mod commit;
 mod contiguous;
 mod file_data;
+mod resolution;
 pub use file_data::ZeroRangeAllocation;
 mod fscrypt;
 mod inline_data;
@@ -71,10 +71,16 @@ mod xattr;
 pub(super) use orphan::{OrphanBatchCompletion, prepare_orphan_batch};
 
 mod durability;
+pub use durability::{
+    CheckpointOperation, CheckpointPublication, CleanJournalDurability, CleanJournalRecordPhase,
+    CommitDurability, CommitReadyMutation, CommitRecordPhase, DurableMutation, HomeBlockDurability,
+    JournalPayloadDurability, OrderedDataDurability, PendingCleanJournalDurability,
+    PendingCommitDurability, PublishedMutation, StorageRequestSequence, StorageRequestSequenceStep,
+};
 mod images;
 use staging::{
     BitmapInitializationTransition, BlockImage, EncryptedBlockBase, GroupDelta, RangeWrite,
-    StagedFileWrite,
+    StagedBlocks, StagedFileWrite,
 };
 
 /// Extent-tree reader that overlays this transaction's staged metadata blocks on the device.
@@ -82,7 +88,7 @@ struct TransactionExtentSource<'source, 'device> {
     /// Mounted storage containing committed extent metadata.
     device: &'source mut OperationDevice<'device>,
     /// Newer extent metadata images staged by this transaction.
-    staged: &'source [BlockImage],
+    staged: &'source StagedBlocks,
     /// Mounted filesystem block size used to locate staged images.
     block_size: BlockSize,
 }
@@ -94,7 +100,7 @@ impl crate::disk_format::extent::ExtentNodeReader for TransactionExtentSource<'_
         let request_end = request_start
             .checked_add(u64::try_from(out.len()).map_err(|_| Error::ArithmeticOverflow)?)
             .ok_or(Error::ArithmeticOverflow)?;
-        for image in self.staged {
+        for image in self.staged.images() {
             let image_start = self.block_size.offset_of(image.block)?.get();
             let image_end = image_start
                 .checked_add(
@@ -542,7 +548,6 @@ impl ReservedMutation {
         &self.resolved.node_metadata_updates
     }
 }
-
 
 impl MutationResolvePass<'_, '_, '_> {
     /// Sets one inode's project and, for directories, whether future children inherit it.
@@ -1072,9 +1077,9 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             block_bitmap_updates: Vec::new(),
             unchanged_block_bitmap_dependencies: Vec::new(),
             inode_bitmap_updates: Vec::new(),
-            directory_updates: Vec::new(),
-            extent_updates: Vec::new(),
-            xattr_updates: Vec::new(),
+            directory_updates: StagedBlocks::default(),
+            extent_updates: StagedBlocks::default(),
+            xattr_updates: StagedBlocks::default(),
             group_deltas: Vec::new(),
             file_writes: Vec::new(),
             cluster_deltas: Vec::new(),
@@ -1319,17 +1324,7 @@ impl MetadataMutation<'_, '_> {
         raw_inode.set_extent_root_bytes(serialized.inode_root())?;
         for image in serialized.into_external_blocks() {
             let (block, bytes) = image.into_parts();
-            // External serialization supplies the whole block. Replacing its first staged
-            // image keeps the block's order without retaining an obsolete postimage.
-            if let Some(staged) = self
-                .extent_updates
-                .iter_mut()
-                .find(|image| image.block == block)
-            {
-                staged.bytes = bytes;
-            } else {
-                self.extent_updates.try_push(BlockImage { block, bytes })?;
-            }
+            self.extent_updates.stage(block, bytes)?;
         }
         Ok(())
     }

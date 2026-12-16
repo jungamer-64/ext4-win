@@ -1,0 +1,145 @@
+//! Serialized construction of both successor epochs, version tables,
+//! storage requests and cache exclusions before the first write.
+
+use super::*;
+
+impl ReservedMutation {
+    /// Releases the preparation snapshots after the caller has made its own publication metadata.
+    ///
+    /// This does not publish the mutation or change its reservation. Subsequent calls to
+    /// [Self::node_metadata_updates] return an empty slice.
+    pub fn discard_node_metadata_updates(&mut self) {
+        self.resolved.node_metadata_updates = Vec::new();
+    }
+
+    /// Allocates the complete write plan, both epoch publications, and checkpoint before I/O.
+    ///
+    /// This must run only while the mutation's resource intents and global commit grant are held.
+    /// # Errors
+    ///
+    /// Rejects a revoked, foreign or mismatched commit grant. After acceptance, preparation
+    /// can fail on stale versions, journal state, accounting, allocation or cache fencing.
+    /// The cache fence is abandoned if preparation under the accepted claim fails.
+    pub fn prepare_commit(
+        self,
+        commit: crate::CommitLease,
+        coordinator: &mut MutationCoordinatorState,
+        current_epoch: &CommittedEpoch,
+        cache: &mut crate::MetadataCache,
+    ) -> Result<CommitReadyMutation> {
+        coordinator.prepare_publication(
+            commit,
+            self.resolved.observed.ticket(),
+            |coordinator, claim| {
+                let result = self.prepare_under_claim(coordinator, current_epoch, cache, claim);
+                if result.is_err() {
+                    cache.abandon_mutation();
+                }
+                result
+            },
+        )
+    }
+
+    /// Serializes and fences a mutation under its already consumed commit acquisition.
+    /// # Errors
+    /// Rejects changed dependencies, an unavailable journal or absent writable ownership.
+    /// Version and cluster updates, epoch construction, journal serialization, request
+    /// allocation and cache range fencing can each fail.
+    fn prepare_under_claim(
+        self,
+        coordinator: &mut MutationCoordinatorState,
+        current_epoch: &CommittedEpoch,
+        cache: &mut crate::MetadataCache,
+        claim: CommitAcquisition,
+    ) -> Result<CommitReadyMutation> {
+        if !self.resolved.is_current(coordinator) {
+            return Err(Error::ClusterReferenceConflict);
+        }
+        let version_publication =
+            coordinator.prepare_version_publication(&self.resolved.observed)?;
+        // Publication owns the slot increments; snapshot preparation no longer needs the inputs.
+        drop(self.resolved.observed);
+        let journal = coordinator.journal_for_commit(current_epoch)?;
+
+        let current_clusters = current_epoch
+            .clusters
+            .as_ref()
+            .ok_or(Error::ReadOnlyFilesystem)?;
+        let durable_clusters = ClusterReferenceIndex::successor_snapshot(
+            current_clusters,
+            &self.resolved.cluster_deltas,
+        )?;
+        // The successor owns or shares its runs independently of the resolved deltas.
+        drop(self.resolved.cluster_deltas);
+        let checkpoint_clusters = durable_clusters
+            .try_acquire()
+            .map_err(memory::shared_failure)?;
+        let durable_keys = current_epoch.fscrypt_keys.try_clone()?;
+        let checkpoint_keys = durable_keys.try_clone()?;
+        let superblock = self.resolved.primary.apply(current_epoch.superblock)?;
+
+        let mut ordered_data_writes = Vec::new();
+        ordered_data_writes
+            .try_reserve_exact(self.resolved.data_writes.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        for write in self.resolved.data_writes {
+            ordered_data_writes.try_push(crate::StorageRequest::Write {
+                target: crate::StorageTarget::Filesystem,
+                offset: write.offset,
+                buffer: write.bytes,
+            })?;
+        }
+
+        let prepared = journal.prepare_commit(
+            current_epoch.superblock.block_size(),
+            self.resolved.journal_blocks,
+        )?;
+        let (journal_writes, planned_commit_write, journal_target, overlay, checkpoint) =
+            prepared.into_parts();
+        let commit_write = planned_commit_write.into_request();
+        let (home_writes, planned_clean_write, clean_journal) = checkpoint.into_parts();
+        let durable_sequence = current_epoch.sequence().next()?;
+        let checkpoint_sequence = durable_sequence.next()?;
+        let durable_epoch = CommittedEpoch::prepared(
+            current_epoch,
+            durable_sequence,
+            superblock,
+            durable_keys,
+            Some(durable_clusters),
+            overlay,
+        )?;
+        let checkpointed_epoch = CommittedEpoch::prepared(
+            current_epoch,
+            checkpoint_sequence,
+            superblock,
+            checkpoint_keys,
+            Some(checkpoint_clusters),
+            Vec::new(),
+        )?;
+        let checkpoint = CheckpointOperation {
+            home_writes,
+            clean_write: planned_clean_write.into_request(),
+            clean_journal,
+            checkpointed_epoch,
+        };
+        cache.begin_mutation(
+            ordered_data_writes
+                .iter()
+                .chain(journal_writes.iter())
+                .chain(core::iter::once(&commit_write))
+                .chain(checkpoint.home_writes.iter())
+                .chain(core::iter::once(&checkpoint.clean_write)),
+        )?;
+        Ok(CommitReadyMutation {
+            claim,
+            ordered_data_writes,
+            journal_writes,
+            commit_write,
+            journal_target,
+
+            durable_epoch,
+            checkpoint,
+            version_publication,
+        })
+    }
+}

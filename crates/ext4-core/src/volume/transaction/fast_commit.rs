@@ -240,7 +240,8 @@ pub(in crate::volume) fn resolve_delta_postconditions(
         .committed_clusters()?
         .validate_deltas(&mutation.cluster_deltas)?;
     let superblock = mutation.committed_superblock()?;
-    let images = mutation.recovery_images()?;
+    let images =
+        mutation.metadata_images(crate::volume::transaction::images::ImagePurpose::Recovery)?;
     Ok(ResolvedDeltaImages { superblock, images })
 }
 
@@ -906,7 +907,11 @@ mod tests {
             for group in [1, 2] {
                 mutation.group_delta_mut(BlockGroupId::from_u32(group))?;
             }
-            Ok::<_, Error>(mutation.recovery_images()?.into_blocks())
+            Ok::<_, Error>(
+                mutation
+                    .metadata_images(crate::volume::transaction::images::ImagePurpose::Recovery)?
+                    .into_blocks(),
+            )
         };
         for expected in [
             2048,
