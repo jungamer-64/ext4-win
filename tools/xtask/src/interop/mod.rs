@@ -1107,7 +1107,7 @@ fn complete_core_clean_close<S: HostStorage>(
         match close {
             ext4_core::CleanCloseTransition::SubmitLower { request, suspended } => {
                 let completion = complete_file_request(storage, request)?;
-                close = suspended.advance(ext4_core::StorageEvent::StorageCompleted(completion));
+                close = suspended.advance(completion);
             }
             ext4_core::CleanCloseTransition::Complete(result) => {
                 result.map_err(core_task_error)?;
@@ -1204,7 +1204,7 @@ fn run_external_clean_close_until_boundary(
                 let Some(completion) = controller.complete(&mut storage, request)? else {
                     return Ok(controller.stopped());
                 };
-                close = suspended.advance(ext4_core::StorageEvent::StorageCompleted(completion));
+                close = suspended.advance(completion);
             }
             ext4_core::CleanCloseTransition::Complete(result) => {
                 result.map_err(core_task_error)?;

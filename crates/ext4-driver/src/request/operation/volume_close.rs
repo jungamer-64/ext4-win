@@ -628,13 +628,8 @@ impl MountedVolumeOperation for VolumeCloseOperation {
                     transition,
                     close,
                 },
-                CompletionEvent::Dispatch(event),
-            ) => self.drive(
-                owned,
-                transition,
-                close.advance(event.into_storage()),
-                access,
-            ),
+                CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(completion)),
+            ) => self.drive(owned, transition, close.advance(completion), access),
             (
                 CloseState::ReleasingOwnership { owned, transition },
                 CompletionEvent::BarrierReleased(permit),

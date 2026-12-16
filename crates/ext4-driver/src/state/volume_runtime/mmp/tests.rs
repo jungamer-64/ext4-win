@@ -180,7 +180,7 @@ impl Device {
         loop {
             step = match step {
                 CleanCloseTransition::SubmitLower { request, suspended } => {
-                    suspended.advance(StorageEvent::StorageCompleted(self.complete(request)?))
+                    suspended.advance(self.complete(request)?)
                 }
                 CleanCloseTransition::Complete(result) => return result,
             };
@@ -588,7 +588,7 @@ fn dismount_retains_raw_submissions_without_restoring_filesystem_ownership()
                     drop(binding.with_access(|access| {
                         access.authorize_storage_submission(StorageSubmissionSource::Filesystem)
                     })?);
-                    suspended.advance(StorageEvent::StorageCompleted(disk.complete(request)?))
+                    suspended.advance(disk.complete(request)?)
                 }
                 CleanCloseTransition::Complete(result) => break result?,
             };

@@ -264,7 +264,7 @@ fn delayed_external_discovery_precedes_claim_and_complete_close_releases_it() ->
     let durability = loop {
         close = match close {
             CleanCloseTransition::SubmitLower { request, suspended } => {
-                suspended.advance(StorageEvent::StorageCompleted(disk.complete(request)?))
+                suspended.advance(disk.complete(request)?)
             }
             CleanCloseTransition::Complete(result) => break result?,
         };

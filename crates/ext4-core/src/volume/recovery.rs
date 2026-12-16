@@ -31,6 +31,11 @@ pub(super) struct RecoveryOverlay {
 }
 
 impl RecoveryOverlay {
+    /// The published read-only session retains the budget admitted at mount.
+    pub(super) const fn limit(&self) -> RecoveryMemoryLimit {
+        self.limit
+    }
+
     /// Creates an empty, allocation-free recovery sink.
     pub(super) const fn new(limit: RecoveryMemoryLimit) -> Self {
         Self {

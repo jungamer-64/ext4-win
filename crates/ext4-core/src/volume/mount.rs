@@ -92,6 +92,8 @@ impl ExternalJournalRequirement {
     }
 }
 
+mod policy;
+use policy::MountPolicy;
 mod probe;
 use probe::ExternalJournalLoadTransition;
 pub use probe::{
@@ -117,11 +119,7 @@ impl ProbedMount {
         now: super::MmpTime,
     ) -> Result<MountOperation> {
         let mount = owner.mount();
-        if access == super::MountAccess::ReadWrite
-            && device_access == super::DeviceWriteAccess::ReadOnly
-        {
-            return Err(Error::ReadOnlyFilesystem);
-        }
+        let policy = MountPolicy::admit(access, device_access)?;
         let primary = {
             let mut device = OperationDevice::new(&mut self.filesystem);
             match Superblock::read_for_mount(&mut device, access)? {
@@ -148,22 +146,23 @@ impl ProbedMount {
             mmp_parameters: mmp,
             primary_uuid: self.uuid,
             now,
-            access,
-            device_access,
+            policy,
             media_outcome: MountMediaOutcome::Unchanged,
-            external_access: super::DeviceWriteAccess::ReadOnly,
-            recovery: match access {
-                super::MountAccess::ReadOnly {
-                    recovery: super::ReadOnlyRecovery::Memory { limit },
-                } => Some(super::recovery::RecoveryOverlay::new(limit)),
-                _ => None,
-            },
             filesystem: self.filesystem,
             external: None,
             fscrypt_keys,
             state: MountState::Resolving,
         })
     }
+}
+
+/// Device availability accompanies the exact journal admitted by discovery.
+#[derive(Debug)]
+struct AttachedJournal {
+    /// The cursor is reloaded under the current device ownership.
+    validated: Box<ValidatedExternalJournal>,
+    /// A read-only candidate cannot accept a recovery checkpoint.
+    access: super::DeviceWriteAccess,
 }
 
 /// Physical recovery outcome, independent of a mount failure reason.
@@ -558,16 +557,16 @@ impl MountOperation {
 
     /// Native external handle authority; virtual replay needs only read access.
     pub const fn external_write_access(&self) -> super::DeviceWriteAccess {
-        match self.access {
+        match self.policy.access() {
             super::MountAccess::ReadOnly {
                 recovery: super::ReadOnlyRecovery::Memory { .. } | super::ReadOnlyRecovery::NoLoad,
             } => super::DeviceWriteAccess::ReadOnly,
-            _ => self.device_access,
+            _ => self.policy.physical_writes(),
         }
     }
     /// Physical MMP write width, needed by the host only for writable sessions.
     pub const fn ownership_block_size(&self) -> Option<BlockSize> {
-        match (self.access, self.mmp_parameters) {
+        match (self.policy.access(), self.mmp_parameters) {
             (super::MountAccess::ReadWrite, Some(parameters)) => Some(parameters.bytes),
             _ => None,
         }
@@ -599,8 +598,10 @@ impl MountOperation {
         if requirement != validated.requirement {
             return self.fail(Error::UnsupportedJournal);
         }
-        self.external = Some(validated);
-        self.external_access = device_access;
+        self.external = Some(AttachedJournal {
+            validated,
+            access: device_access,
+        });
         self.filesystem = StorageTranscript::new(StorageTarget::Filesystem, self.filesystem.len());
         self.state = MountState::Resolving;
         Self::drive(MountStep::Continue(self))
@@ -701,7 +702,7 @@ impl MountOperation {
                         MountOwnership::Held(lease)
                     }
                     (PendingMountOwnership::Observation, super::MmpCompletion::Observed(owner)) => {
-                        if self.access.media_access() == super::MediaAccess::ReadWrite {
+                        if self.policy.access().media_access() == super::MediaAccess::ReadWrite {
                             MountOwnership::ReadyToClaim(owner)
                         } else {
                             MountOwnership::Unprotected
@@ -729,7 +730,7 @@ impl MountOperation {
     ///
     /// Returns an error for a failed, mismatched, short, or phase-inconsistent completion.
     fn accept_completion(&mut self, completion: crate::StorageCompletion) -> Result<()> {
-        let completion = if let Some(recovery) = &self.recovery {
+        let completion = if let Some(recovery) = self.policy.overlay() {
             completion.apply_overlay(recovery)?
         } else {
             completion
@@ -846,7 +847,7 @@ impl MountOperation {
             else {
                 return transition;
             };
-            let Some(recovery) = &mut suspended.recovery else {
+            let Some(recovery) = suspended.policy.overlay() else {
                 if !matches!(request, crate::StorageRequest::Read { .. }) {
                     suspended.media_outcome = MountMediaOutcome::OutcomeUnknown;
                 }
@@ -939,13 +940,13 @@ impl MountOperation {
                         requirement,
                     }) => {
                         if let Some(external) = &self.external {
-                            if external.requirement != requirement {
+                            if external.validated.requirement != requirement {
                                 return MountStep::Yield(self.fail(Error::UnsupportedJournal));
                             }
                             let operation =
                                 match memory::try_box(ExternalJournalProbeOperation::new(
                                     requirement,
-                                    external.device_length(),
+                                    external.validated.device_length(),
                                 )) {
                                     Ok(operation) => operation,
                                     Err(error) => return MountStep::Yield(self.fail(error)),
@@ -1085,7 +1086,7 @@ impl MountOperation {
                     }
                     StorageRequestSequenceStep::Finished(journal) => {
                         recovered.image.journal = Some(journal.into_clean());
-                        self.state = match self.access {
+                        self.state = match self.policy.access() {
                             super::MountAccess::ReadWrite => {
                                 MountState::RecoveringOrphans(recovered)
                             }
@@ -1146,15 +1147,9 @@ impl MountOperation {
             MountOwnership::Unprotected => None,
             _ => return self.fail(Error::DeviceIo),
         };
-        let recovery = match self
-            .recovery
-            .take()
-            .map(super::recovery::RecoveryOverlay::seal)
-            .transpose()
-        {
-            Ok(recovery) => recovery,
-            Err(error) => return self.fail(error),
-        };
+        let mount_access = self.policy.access();
+        let media = self.media_outcome;
+        let failed = |reason| MountTransition::Complete(Err(MountFailure { reason, media }));
         let IndexedMount {
             superblock,
             journal,
@@ -1162,16 +1157,24 @@ impl MountOperation {
             clusters,
             orphans: _,
         } = *recovered.image;
-        let publication = match self.access {
-            super::MountAccess::ReadOnly { .. } => MountPublication::ReadOnly {
+        let publication = match self.policy {
+            MountPolicy::Authenticating(_) => return failed(Error::DeviceIo),
+            MountPolicy::Memory(overlay) => MountPublication::ReadOnly {
                 journal_target: journal.as_ref().map(Journal::storage_target),
-                recovery,
+                recovery: match overlay.seal() {
+                    Ok(sealed) => Some(sealed),
+                    Err(reason) => return failed(reason),
+                },
             },
-            super::MountAccess::ReadWrite => {
+            MountPolicy::Replay(_) | MountPolicy::NoLoad(_) => MountPublication::ReadOnly {
+                journal_target: journal.as_ref().map(Journal::storage_target),
+                recovery: None,
+            },
+            MountPolicy::Writable => {
                 let (Some(journal), Some(clusters), Some(destination)) =
                     (journal, clusters, recovered.cluster_destination)
                 else {
-                    return self.fail(Error::JournalCorrupt);
+                    return failed(Error::JournalCorrupt);
                 };
                 MountPublication::ReadWrite {
                     journal,
@@ -1179,7 +1182,7 @@ impl MountOperation {
                 }
             }
         };
-        let access = self.access.media_access();
+        let access = mount_access.media_access();
         let (journal, journal_target, clusters, recovery) = match publication {
             MountPublication::ReadOnly {
                 journal_target,
@@ -1201,7 +1204,7 @@ impl MountOperation {
             superblock,
             self.fscrypt_keys,
             clusters,
-            self.access,
+            mount_access,
             self.mount,
             recovery,
         );
@@ -1288,7 +1291,7 @@ impl MountOperation {
     ) -> MountStep {
         let primary = {
             let mut filesystem = OperationDevice::new(&mut self.filesystem);
-            Superblock::read_for_mount(&mut filesystem, self.access)
+            Superblock::read_for_mount(&mut filesystem, self.policy.access())
         };
         match primary {
             Ok(PrimarySuperblockRead::Valid(superblock)) => {
@@ -1376,7 +1379,7 @@ impl MountOperation {
                 })
                 .and_then(|()| {
                     match super::quota::QuotaVisibility::for_mount(
-                        self.access,
+                        self.policy.access(),
                         publication.superblock,
                     ) {
                         super::quota::QuotaVisibility::Current => volume.validate_quota_roots(),
@@ -1405,19 +1408,19 @@ impl MountOperation {
             // A writable RO checkpoint still needs to know whether it would leave any
             // quota-bearing orphans behind, including the legacy chain.
             let quota_replay = publication.superblock.has_internal_quotas()
-                && self.device_access == super::DeviceWriteAccess::Writable
+                && self.policy.physical_writes() == super::DeviceWriteAccess::Writable
                 && publication.journal.is_some()
                 && matches!(
-                    self.access,
+                    self.policy.access(),
                     super::MountAccess::ReadOnly {
                         recovery: super::ReadOnlyRecovery::Replay
                     }
                 );
-            if self.access == super::MountAccess::ReadWrite
-                || self.recovery.is_some()
+            if self.policy.access() == super::MountAccess::ReadWrite
+                || matches!(self.policy, MountPolicy::Memory(_))
                 || quota_replay
                 || (!publication.superblock.has_internal_quotas()
-                    && self.device_access == super::DeviceWriteAccess::Writable
+                    && self.policy.physical_writes() == super::DeviceWriteAccess::Writable
                     && publication.superblock.permits_orphan_cleanup())
             {
                 ValidatedOrphanInventory::load(&mut volume)
@@ -1431,7 +1434,8 @@ impl MountOperation {
                 if !orphans.is_empty()
                     && publication.superblock.has_internal_quotas()
                     && (!publication.superblock.permits_orphan_cleanup()
-                        || (publication.journal.is_none() && self.recovery.is_none()))
+                        || (publication.journal.is_none()
+                            && !matches!(self.policy, MountPolicy::Memory(_))))
                 {
                     return MountStep::Yield(self.fail(Error::UnsupportedWriteFeature));
                 }
@@ -1444,7 +1448,8 @@ impl MountOperation {
                 {
                     return MountStep::Yield(self.fail(error));
                 }
-                if self.access.media_access() == super::MediaAccess::ReadOnly && orphans.is_empty()
+                if self.policy.access().media_access() == super::MediaAccess::ReadOnly
+                    && orphans.is_empty()
                 {
                     return self.begin_marker_preparation(publication, orphans, None);
                 }
@@ -1522,7 +1527,7 @@ impl MountOperation {
     fn prepare_marker(mut self: Box<Self>, mut indexed: Box<IndexedMount>) -> MountStep {
         let raw = {
             let mut filesystem = OperationDevice::new(&mut self.filesystem);
-            match self.access {
+            match self.policy.access() {
                 super::MountAccess::ReadWrite => Superblock::prepare_write_session(
                     &mut filesystem,
                     WriteSessionState::Active,
@@ -1541,7 +1546,7 @@ impl MountOperation {
         };
         match raw {
             Ok(raw) => {
-                let marked = match if self.access == super::MountAccess::ReadWrite {
+                let marked = match if self.policy.access() == super::MountAccess::ReadWrite {
                     Superblock::parse_read_write(&raw)
                 } else {
                     Superblock::parse_read_only(&raw)
@@ -1555,7 +1560,7 @@ impl MountOperation {
                     Ok(_) => return MountStep::Yield(self.fail(Error::MmpCorrupt)),
                     Err(error) => return MountStep::Yield(self.fail(error)),
                 };
-                let sequence = if matches!(self.access, super::MountAccess::ReadWrite) {
+                let sequence = if matches!(self.policy.access(), super::MountAccess::ReadWrite) {
                     let Some(journal) = &indexed.journal else {
                         return MountStep::Yield(self.fail(Error::JournalCorrupt));
                     };
@@ -1618,11 +1623,11 @@ impl MountOperation {
     fn recover_orphans(mut self: Box<Self>, mut mount: UnpublishedMount) -> MountStep {
         let Some(target) = mount.image.orphans.current() else {
             self.state = if matches!(
-                self.access,
+                self.policy.access(),
                 super::MountAccess::ReadOnly {
                     recovery: super::ReadOnlyRecovery::Replay
                 }
-            ) && self.device_access == super::DeviceWriteAccess::Writable
+            ) && self.policy.physical_writes() == super::DeviceWriteAccess::Writable
                 && mount.image.journal.is_some()
             {
                 MountState::FinishingReadOnly(mount)
@@ -1669,13 +1674,16 @@ impl MountOperation {
     ) -> MountStep {
         let journal_target = journal.storage_target();
         if matches!(
-            self.access,
+            self.policy.access(),
             super::MountAccess::ReadOnly {
                 recovery: super::ReadOnlyRecovery::Replay
             }
-        ) && (self.device_access == super::DeviceWriteAccess::ReadOnly
+        ) && (self.policy.physical_writes() == super::DeviceWriteAccess::ReadOnly
             || (journal_target == StorageTarget::ExternalJournal
-                && self.external_access == super::DeviceWriteAccess::ReadOnly))
+                && self
+                    .external
+                    .as_ref()
+                    .is_none_or(|attached| attached.access == super::DeviceWriteAccess::ReadOnly)))
         {
             if matches!(primary, ResolvedPrimary::JournalRepairRequired(_)) {
                 return MountStep::Yield(self.fail(Error::ChecksumMismatch));
@@ -1698,11 +1706,11 @@ impl MountOperation {
             }
             // A checksum-invalid primary supplies placement only. Authenticate its committed
             // journal replacement in private memory before it can authorize any MMP write.
-            self.recovery = Some(super::recovery::RecoveryOverlay::new(
-                super::RecoveryMemoryLimit::DEFAULT,
-            ));
+            if let Err(error) = self.policy.authenticate() {
+                return MountStep::Yield(self.fail(error));
+            }
         }
-        self.state = match primary.begin_recovery(journal, self.access) {
+        self.state = match primary.begin_recovery(journal, self.policy.access()) {
             Ok(operation) => MountState::Recovering { primary, operation },
             Err(error) => return MountStep::Yield(self.fail(error)),
         };
@@ -1712,7 +1720,9 @@ impl MountOperation {
     /// Acquires physical ownership only from a checksum-authenticated primary identity.
     /// Private replay observations are discarded; physical recovery is read afresh under the lease.
     fn claim_ownership(mut self: Box<Self>) -> MountStep {
-        self.recovery = None;
+        if let Err(error) = self.policy.begin_claim() {
+            return MountStep::Yield(self.fail(error));
+        }
         let MountOwnership::ReadyToClaim(owner) =
             core::mem::replace(&mut self.ownership, MountOwnership::Unprotected)
         else {
@@ -1745,7 +1755,7 @@ impl MountOperation {
     fn resolve_journal(&mut self) -> Result<JournalResolution> {
         let primary_read = {
             let mut filesystem = OperationDevice::new(&mut self.filesystem);
-            Superblock::read_for_mount(&mut filesystem, self.access)?
+            Superblock::read_for_mount(&mut filesystem, self.policy.access())?
         };
         let primary = match primary_read {
             PrimarySuperblockRead::Valid(superblock) => ResolvedPrimary::Valid(superblock),
@@ -1758,7 +1768,7 @@ impl MountOperation {
             return Err(Error::MmpCorrupt);
         }
         if matches!(
-            self.access,
+            self.policy.access(),
             super::MountAccess::ReadOnly {
                 recovery: super::ReadOnlyRecovery::NoLoad
             }
@@ -1794,7 +1804,9 @@ impl MountOperation {
             JournalMode::None if matches!(primary, ResolvedPrimary::JournalRepairRequired(_)) => {
                 Err(Error::ChecksumMismatch)
             }
-            JournalMode::None if self.access.media_access() == super::MediaAccess::ReadOnly => {
+            JournalMode::None
+                if self.policy.access().media_access() == super::MediaAccess::ReadOnly =>
+            {
                 Ok(JournalResolution::Unloaded(superblock))
             }
             JournalMode::None => Err(Error::UnsupportedJournal),
