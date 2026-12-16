@@ -1065,7 +1065,7 @@ fn allocation_preserves_committed_owners_until_the_retirement_commit() -> Result
         .encode_inode(NodeId::File(a), 0x0008_4000, None)?;
     fixture.remount()?;
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -1204,7 +1204,7 @@ fn final_unlink_publishes_retirement_before_inode_reuse() -> Result<()> {
         (b"concurrent-a".as_slice(), true),
     ] {
         let ticket = fixture.coordinator.admit_mutation()?;
-        let (resolved, ()) = fixture.disk.resolve(
+        let (resolved, ()) = fixture.disk.resolve_change(
             &fixture.profile,
             &fixture.epoch,
             &fixture.coordinator,

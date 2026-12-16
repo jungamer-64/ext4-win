@@ -1445,7 +1445,7 @@ fn prepare_core_mutation<S, F, R>(
     coordinator: &mut ext4_core::MutationCoordinatorState,
     ticket: u64,
     mut mutate: F,
-) -> TaskResult<(ext4_core::CommitReadyMutation, R)>
+) -> TaskResult<(Option<ext4_core::CommitReadyMutation>, R)>
 where
     S: HostStorage,
     F: for<'storage, 'epoch, 'crypto> FnMut(
@@ -1501,6 +1501,9 @@ where
             }
         }
     };
+    let ext4_core::MutationResolution::Changed(resolved) = resolved else {
+        return Ok((None, output));
+    };
     let reserved = resolved
         .reserve(coordinator.grant_intent(ticket), coordinator)
         .map_err(core_task_error)?;
@@ -1516,7 +1519,7 @@ where
             &mut cache,
         )
         .map_err(core_task_error)?;
-    Ok((prepared, output))
+    Ok((Some(prepared), output))
 }
 
 /// Resolves and fully preallocates one volume-label commit from an owned completed mount.
@@ -1550,6 +1553,7 @@ fn prepare_volume_label_commit<S: HostStorage>(
             Ok(())
         },
     )?;
+    let prepared = prepared.ok_or_else(|| io::Error::other("label scenario requires a commit"))?;
     Ok((prepared, coordinator, ticket))
 }
 
@@ -1624,8 +1628,10 @@ where
     let ticket = coordinator.admit_mutation().map_err(core_task_error)?;
     let (prepared, output) =
         prepare_core_mutation(storage, &profile, &epoch, &mut coordinator, ticket, mutate)?;
-    let _checkpointed_epoch =
-        complete_prepared_mutation(storage, &mut coordinator, ticket, prepared)?;
+    if let Some(prepared) = prepared {
+        let _checkpointed_epoch =
+            complete_prepared_mutation(storage, &mut coordinator, ticket, prepared)?;
+    }
     complete_core_clean_close(storage, &profile, &coordinator)?;
     Ok(output)
 }

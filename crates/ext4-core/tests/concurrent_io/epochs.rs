@@ -133,7 +133,7 @@ fn mount_sessions_isolate_plans_grants_and_read_provenance() -> Result<()> {
     let resolve = |fixture: &mut Fixture| {
         fixture
             .disk
-            .resolve(
+            .resolve_change(
                 &fixture.profile,
                 &fixture.epoch,
                 &fixture.coordinator,
@@ -265,7 +265,7 @@ fn shared_metadata_images_revalidate_before_overwriting_neighbors() -> Result<()
     let b = fixture.b;
     let ticket_a = fixture.coordinator.admit_mutation()?;
     let ticket_b = fixture.coordinator.admit_mutation()?;
-    let (a_update, ()) = fixture.disk.resolve(
+    let (a_update, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -276,7 +276,7 @@ fn shared_metadata_images_revalidate_before_overwriting_neighbors() -> Result<()
             pass.write_file_range(file, FileOffset::from_bytes(1), b"AAA")
         },
     )?;
-    let (b_update, ()) = fixture.disk.resolve(
+    let (b_update, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -522,7 +522,7 @@ fn current_versions_reject_an_earlier_epoch_at_admission() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -559,7 +559,7 @@ fn current_versions_reject_an_earlier_epoch_at_admission() -> Result<()> {
     ));
     let ticket = fixture.coordinator.admit_mutation()?;
     assert!(matches!(
-        fixture.disk.resolve(
+        fixture.disk.resolve_change(
             &fixture.profile,
             &fixture.epoch,
             &fixture.coordinator,
@@ -581,7 +581,7 @@ fn retained_directory_resolution_rejects_a_replacement_epoch() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let mut reader = DirectoryReader::new(DirectoryNodeId::ROOT, DirectoryScanCursor::start());
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (_resolved, _entry) = fixture.disk.resolve(
+    let (_resolved, _entry) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -600,7 +600,7 @@ fn retained_directory_resolution_rejects_a_replacement_epoch() -> Result<()> {
     })?;
     let ticket = fixture.coordinator.admit_mutation()?;
     assert!(matches!(
-        fixture.disk.resolve(
+        fixture.disk.resolve_change(
             &fixture.profile,
             &fixture.epoch,
             &fixture.coordinator,
@@ -619,7 +619,7 @@ fn committed_directory_reads_are_revalidated_before_publication() -> Result<()> 
         let mut fixture = Fixture::new()?;
         let child = Ext4Name::new(b"observed-child")?;
         let ticket = fixture.coordinator.admit_mutation()?;
-        let (resolved, ()) = fixture.disk.resolve(
+        let (resolved, ()) = fixture.disk.resolve_change(
             &fixture.profile,
             &fixture.epoch,
             &fixture.coordinator,

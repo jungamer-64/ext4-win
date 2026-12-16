@@ -361,7 +361,7 @@ fn fresh_contiguous_blocks_are_zeroed_in_order_before_the_flush() -> Result<()> 
             None
         };
         let ticket = fixture.coordinator.admit_mutation()?;
-        let (resolved, storage) = fixture.disk.resolve(
+        let (resolved, storage) = fixture.disk.resolve_change(
             &fixture.profile,
             &fixture.epoch,
             &fixture.coordinator,
@@ -445,7 +445,7 @@ fn contiguous_initialization_requires_home_checkpoint() -> Result<()> {
         pass.truncate_file(file, FileSize::from_bytes(0))
     })?;
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, prefix) = fixture.disk.resolve(
+    let (resolved, prefix) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,

@@ -1092,7 +1092,26 @@ impl MutationRequestOperation {
                     suspended: self,
                 })
             }
-            MutationResolveTransition::Complete(Ok(resolved)) => {
+            MutationResolveTransition::Complete(Ok(ext4_core::MutationResolution::Unchanged)) => {
+                // No prepared notification, quota crossing or pending namespace edit is published.
+                let completion = match publication.map(|pending| pending.effect) {
+                    Some(PendingDriverEffect::Normal(completion)) => completion,
+                    Some(PendingDriverEffect::SetFile(_) | PendingDriverEffect::VolumeLabel(_)) => {
+                        IrpCompletion::EMPTY
+                    }
+                    _ => {
+                        return MutationStep::Transition(
+                            self.complete_error(owned, DriverError::InternalInvariantViolation),
+                        );
+                    }
+                };
+                MutationStep::Transition(OperationTransition::Complete(
+                    self.prepare_success(owned, TopLevelCompletion::Normal(completion)),
+                ))
+            }
+            MutationResolveTransition::Complete(Ok(ext4_core::MutationResolution::Changed(
+                resolved,
+            ))) => {
                 self.quota_crossings = notifications.crossings;
                 self.completion_durability = resolved.completion_durability();
                 let Some(publication) = publication else {

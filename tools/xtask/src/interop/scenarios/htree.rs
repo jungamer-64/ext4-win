@@ -861,6 +861,7 @@ fn run_internal_htree_mutation_until_boundary(
             Ok(())
         },
     )?;
+    let prepared = prepared.ok_or_else(|| std::io::Error::other("crash cut requires a commit"))?;
     run_prepared_mutation_until_boundary(&mut storage, &mut coordinator, ticket, prepared, cut)
 }
 

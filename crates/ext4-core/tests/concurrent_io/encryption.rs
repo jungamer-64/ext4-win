@@ -673,7 +673,12 @@ fn encrypted_write_reads(
                 operation = suspended;
                 event = OperationEvent::StorageCompleted(fixture.disk.complete(request)?);
             }
-            MutationResolveTransition::Complete(result) => break result?,
+            MutationResolveTransition::Complete(result) => {
+                let MutationResolution::Changed(change) = result? else {
+                    return Err(Error::DeviceIo);
+                };
+                break change;
+            }
         }
     };
     let ready = resolved
@@ -907,7 +912,7 @@ fn encrypted_holes_publish_only_complete_ordered_ciphertext_for_fresh_claims() -
             fixture.cache = MetadataCache::try_new(&fixture.epoch)?;
         }
         let ticket = fixture.coordinator.admit_mutation()?;
-        let (resolved, ()) = fixture.disk.resolve(
+        let (resolved, ()) = fixture.disk.resolve_change(
             &fixture.profile,
             &fixture.epoch,
             &fixture.coordinator,
@@ -1341,7 +1346,7 @@ fn key_removal_revokes_encrypted_reads_and_resolved_mutations() -> Result<()> {
         }
     };
     let pending_ticket = fixture.coordinator.admit_mutation()?;
-    let (pending, ()) = fixture.disk.resolve(
+    let (pending, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -1353,7 +1358,7 @@ fn key_removal_revokes_encrypted_reads_and_resolved_mutations() -> Result<()> {
         },
     )?;
     let reserved_ticket = fixture.coordinator.admit_mutation()?;
-    let (reserved, ()) = fixture.disk.resolve(
+    let (reserved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,

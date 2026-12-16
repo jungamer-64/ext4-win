@@ -618,5 +618,6 @@ fn run_external_file_mutation_until_boundary(
             )
         },
     )?;
+    let prepared = prepared.ok_or_else(|| std::io::Error::other("crash cut requires a commit"))?;
     run_prepared_mutation_until_boundary(&mut storage, &mut coordinator, ticket, prepared, cut)
 }

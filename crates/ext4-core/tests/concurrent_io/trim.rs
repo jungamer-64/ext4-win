@@ -192,7 +192,7 @@ fn already_resolved_allocation_rechecks_the_current_discard_reservation() -> Res
     let mut fixture = Fixture::new()?;
     let ticket = fixture.coordinator.admit_mutation()?;
     let a = fixture.a;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,

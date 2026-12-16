@@ -1216,7 +1216,7 @@ fn long_symlink_orders_one_zero_terminated_block_before_publication() -> Result<
     let target = SymlinkTarget::new(&[b'x'; 4095])?;
     let name = Ext4Name::new(b"long-link")?;
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, link) = fixture.disk.resolve(
+    let (resolved, link) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -1362,7 +1362,7 @@ fn directory_moves_revalidate_destination_ancestry() -> Result<()> {
         ));
     }
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,

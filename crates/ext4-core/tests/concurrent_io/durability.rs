@@ -8,7 +8,7 @@ fn inline_growth_orders_one_padded_prefix_then_the_appended_bytes() -> Result<()
     let file = fixture.a;
     let appended = [b'z'; 200];
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -112,7 +112,7 @@ fn fresh_ordered_hole_emits_one_padded_block_before_journal_persistence() -> Res
             pass.extend_file(selected, FileSize::from_bytes(8192))
         })?;
         let ticket = fixture.coordinator.admit_mutation()?;
-        let (resolved, ()) = fixture.disk.resolve(
+        let (resolved, ()) = fixture.disk.resolve_change(
             &fixture.profile,
             &fixture.epoch,
             &fixture.coordinator,
@@ -240,7 +240,7 @@ fn fresh_ordered_hole_emits_one_padded_block_before_journal_persistence() -> Res
 /// Returns admission, label resolution, commit preparation or pre-barrier transfer failures.
 fn label_commit_barrier(fixture: &mut Fixture) -> Result<(u64, ext4_core::CommitDurability)> {
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -369,7 +369,7 @@ fn failed_or_foreign_commit_flush_cannot_publish() -> Result<()> {
 fn revoked_session_rejects_issued_commit_and_cached_reads() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -520,7 +520,7 @@ fn durable_publications_retain_state_after_mismatched_authority() -> Result<()> 
     let mut origin = Fixture::new()?;
     let mut other = Fixture::new()?;
     let ticket = origin.coordinator.admit_mutation()?;
-    let (resolved, ()) = origin.disk.resolve(
+    let (resolved, ()) = origin.disk.resolve_change(
         &origin.profile,
         &origin.epoch,
         &origin.coordinator,
@@ -547,7 +547,7 @@ fn durable_publications_retain_state_after_mismatched_authority() -> Result<()> 
     let (request, pending) = barrier.submit();
     let durable = pending.complete(origin.disk.complete(request)?)?;
     let other_ticket = other.coordinator.admit_mutation()?;
-    let (other_resolved, ()) = other.disk.resolve(
+    let (other_resolved, ()) = other.disk.resolve_change(
         &other.profile,
         &other.epoch,
         &other.coordinator,
@@ -647,7 +647,7 @@ fn sparse_extension_zeroes_initialized_storage_after_interrupted_write() -> Resu
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -760,7 +760,7 @@ fn check_journaled_overwrite_visibility(edit: JournaledEdit) -> Result<()> {
             .checked_add(before.len())
             .ok_or(Error::ArithmeticOverflow)?;
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -882,7 +882,7 @@ fn journal_acquisition_revocation_and_preparation_are_exclusive() -> Result<()> 
     let mut fixture = Fixture::new()?;
     let ticket = fixture.coordinator.admit_mutation()?;
     let resolve = |fixture: &mut Fixture| -> Result<ReservedMutation> {
-        let (resolved, ()) = fixture.disk.resolve(
+        let (resolved, ()) = fixture.disk.resolve_change(
             &fixture.profile,
             &fixture.epoch,
             &fixture.coordinator,

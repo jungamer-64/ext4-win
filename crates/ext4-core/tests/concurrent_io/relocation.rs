@@ -60,7 +60,7 @@ fn ordered_relocation_writes_one_full_destination_image_before_flush() -> Result
         )
         .ok_or(Error::ArithmeticOverflow)?;
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -163,7 +163,7 @@ fn relocation_requires_home_checkpoint_for_physical_destination_readers() -> Res
     fixture.remount()?;
     let target = destination(&mut fixture)?;
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -229,7 +229,7 @@ fn zero_retirement_does_not_modify_the_old_file_before_commit() -> Result<()> {
     let home = usize::try_from(request.offset().ok_or(Error::DeviceRange)?.get())
         .map_err(|_| Error::ArithmeticOverflow)?;
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -366,7 +366,7 @@ fn zero_policy_checkpoints_an_external_xattr_retired_in_the_same_pass() -> Resul
     );
 
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -497,7 +497,7 @@ fn zero_deallocation_unlinks_a_fragmented_file_and_checkpoints_its_leaf() -> Res
 
     homes.push(xattr_home);
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,

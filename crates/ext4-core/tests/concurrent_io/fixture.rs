@@ -612,7 +612,34 @@ impl Disk {
     ///
     /// # Errors
     /// Propagates pass setup, I/O or resolution failures and rejects a missing callback result.
-    pub(super) fn resolve<F, R>(
+    pub(super) fn resolve_change<F, R>(
+        &mut self,
+        profile: &MountedProfile,
+        epoch: &CommittedEpoch,
+        coordinator: &MutationCoordinatorState,
+        ticket: u64,
+        crypto: &mut dyn CryptographicOperation,
+        mutate: F,
+    ) -> Result<(ResolvedMutation, R)>
+    where
+        F: for<'storage, 'epoch, 'crypto> FnMut(
+            &mut MutationResolvePass<'storage, 'epoch, 'crypto>,
+        ) -> Result<R>,
+    {
+        let (resolution, output) =
+            self.resolve(profile, epoch, coordinator, ticket, crypto, mutate)?;
+        let MutationResolution::Changed(change) = resolution else {
+            return Err(Error::DeviceIo);
+        };
+        Ok((change, output))
+    }
+
+    /// Reruns the mutation callback after each suspended read against the supplied epoch.
+    /// Only the final pass contributes the result paired with the resolved mutation.
+    ///
+    /// # Errors
+    /// Propagates pass setup, I/O or resolution failures and rejects a missing callback result.
+    fn resolve<F, R>(
         &mut self,
         profile: &MountedProfile,
         epoch: &CommittedEpoch,
@@ -620,7 +647,7 @@ impl Disk {
         ticket: u64,
         crypto: &mut dyn CryptographicOperation,
         mut mutate: F,
-    ) -> Result<(ResolvedMutation, R)>
+    ) -> Result<(MutationResolution, R)>
     where
         F: for<'storage, 'epoch, 'crypto> FnMut(
             &mut MutationResolvePass<'storage, 'epoch, 'crypto>,
@@ -751,7 +778,7 @@ impl Fixture {
         let (profile, epoch, mut coordinator, _mmp) =
             disk.mount(MountAccess::ReadWrite)?.into_parts();
         let ticket = coordinator.admit_mutation()?;
-        let (resolved, (a, b)) = disk.resolve(
+        let (resolved, (a, b)) = disk.resolve_change(
             &profile,
             &epoch,
             &coordinator,
@@ -813,6 +840,9 @@ impl Fixture {
             self.crypto.as_mut(),
             mutate,
         )?;
+        let MutationResolution::Changed(resolved) = resolved else {
+            return Ok(output);
+        };
         let ready = resolved
             .reserve(self.coordinator.grant_intent(ticket), &self.coordinator)?
             .prepare_commit(

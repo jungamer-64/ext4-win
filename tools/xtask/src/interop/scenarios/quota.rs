@@ -137,6 +137,7 @@ fn quota_growth_until_boundary(
             pass.write_file_range(file, FileOffset::ZERO, b"quota-growth")
         },
     )?;
+    let prepared = prepared.ok_or_else(|| std::io::Error::other("crash cut requires a commit"))?;
     run_prepared_mutation_until_boundary(&mut storage, &mut coordinator, ticket, prepared, cut)
 }
 

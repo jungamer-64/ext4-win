@@ -871,6 +871,7 @@ fn overwrite_until_boundary(image: &Path, cut: Option<EffectCut>) -> TaskResult<
             pass.write_file_range(file, ext4_core::FileOffset::ZERO, &[0x22; 8192])
         },
     )?;
+    let prepared = prepared.ok_or_else(|| std::io::Error::other("crash cut requires a commit"))?;
     run_prepared_mutation_until_boundary(&mut storage, &mut coordinator, ticket, prepared, cut)
 }
 

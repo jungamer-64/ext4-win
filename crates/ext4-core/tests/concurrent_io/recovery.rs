@@ -6,7 +6,7 @@ use super::*;
 fn read_only_recovery_preserves_media_and_mount_local_keys() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -996,7 +996,7 @@ fn read_only_recovery_failure_and_cancellation_preserve_effects() -> Result<()> 
     ] {
         let mut fixture = Fixture::new()?;
         let ticket = fixture.coordinator.admit_mutation()?;
-        let (resolved, ()) = fixture.disk.resolve(
+        let (resolved, ()) = fixture.disk.resolve_change(
             &fixture.profile,
             &fixture.epoch,
             &fixture.coordinator,

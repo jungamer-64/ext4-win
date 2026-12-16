@@ -51,7 +51,7 @@ fn staged_external_attributes_publish_latest_local_and_value_inode_bytes() -> Re
         let replacement = [0x42; 1200];
         let other_value = vec![0x63; if value_inodes { 4097 } else { 1100 }];
         let ticket = fixture.coordinator.admit_mutation()?;
-        let (resolved, ()) = fixture.disk.resolve(
+        let (resolved, ()) = fixture.disk.resolve_change(
             &fixture.profile,
             &fixture.epoch,
             &fixture.coordinator,
@@ -296,7 +296,7 @@ fn attribute_value_initializers_write_each_block_once_and_zero_the_tail() -> Res
     value.push(0xa7);
 
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -416,7 +416,7 @@ fn absent_removal_keeps_the_large_value_inode_without_ordered_writes() -> Result
 
     let missing = XattrName::new(XattrNamespace::User, b"absent")?;
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, removed) = fixture.disk.resolve(
+    let (resolved, removed) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -486,7 +486,7 @@ fn discarding_large_xattr_snapshot_preserves_commit_and_readback() -> Result<()>
     let name = XattrName::new(XattrNamespace::User, b"large-snapshot")?;
     let value = alloc::vec![0x64; 16_385];
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,

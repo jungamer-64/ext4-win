@@ -40,7 +40,7 @@ fn persistent_dirty_marker_survives_clean_close_and_remount() -> Result<()> {
 fn uncommitted_dirty_marker_does_not_publish_health() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let ticket = fixture.coordinator.admit_mutation()?;
-    let (resolved, ()) = fixture.disk.resolve(
+    let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
         &fixture.coordinator,
@@ -88,7 +88,7 @@ fn read_only_session_cannot_record_a_dirty_marker() -> Result<()> {
         .into_parts();
     let ticket = coordinator.admit_mutation()?;
     let before = fixture.disk.storage_effects;
-    let result = fixture.disk.resolve(
+    let result = fixture.disk.resolve_change(
         &profile,
         &epoch,
         &coordinator,

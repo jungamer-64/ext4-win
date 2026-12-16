@@ -270,6 +270,14 @@ impl MetadataMutation<'_, '_> {
             current_clusters.validate_deltas(&self.cluster_deltas)?;
         }
         self.committed_superblock()?;
+        // The sealed postimages include accounting, retirement, and timestamp changes.
+        // Read observations alone do not justify reserving a commit or advancing an epoch.
+        if journal_blocks.is_empty() && self.file_writes.is_empty() {
+            if !self.cluster_deltas.is_empty() {
+                return Err(Error::ClusterReferenceConflict);
+            }
+            return Ok(MutationResolution::Unchanged);
+        }
         let mut observed = ObservedResourceVersionSet::new(ticket, &coordinator.mount());
         let key_version = self
             .volume
@@ -345,7 +353,7 @@ impl MetadataMutation<'_, '_> {
                 }
             }
         }
-        Ok(ResolvedMutation {
+        Ok(MutationResolution::Changed(ResolvedMutation {
             mark_filesystem_error: self.mark_filesystem_error,
             completion_durability: self.completion_durability,
             observed,
@@ -357,7 +365,7 @@ impl MetadataMutation<'_, '_> {
             free_clusters_delta: self.free_clusters_delta,
             free_inodes_delta: self.free_inodes_delta,
             volume_label_update: self.volume_label_update,
-        })
+        }))
     }
 }
 

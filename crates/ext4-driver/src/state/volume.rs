@@ -2041,7 +2041,7 @@ impl MountedVolumeAccess<'_> {
         &self,
         pass: MutationResolvePass<'_, '_, '_>,
         ticket: u64,
-    ) -> Result<ResolvedMutation, ext4_core::Error> {
+    ) -> Result<ext4_core::MutationResolution, ext4_core::Error> {
         pass.resolve(ticket, self.runtime.coordinator())
     }
 
