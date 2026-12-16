@@ -869,14 +869,22 @@ impl MutableExtentTree {
                 .ok_or(Error::ArithmeticOverflow)?;
             let bytes = serialize_external_extent_node(block_size, 0, chunk, context)?;
             external_blocks.try_push(SerializedExtentBlock { block, bytes })?;
-            nodes.try_push(SerializedNode {
+            let node = SerializedNode {
                 first_logical: chunk
                     .first()
                     .ok_or(Error::InvalidExtentTree)?
                     .logical_start(),
                 depth: 0,
                 block,
-            })?;
+            };
+            // With one external block, this leaf is the root's only child.
+            if required == 1 {
+                return Ok(SerializedExtentTree {
+                    inode_root: serialize_index_root(1, core::slice::from_ref(&node))?,
+                    external_blocks,
+                });
+            }
+            nodes.try_push(node)?;
             remaining_extents = remainder;
         }
 
@@ -2026,6 +2034,49 @@ mod tests {
             self.previous = Some((out.as_ptr().addr(), image.bytes()));
             crate::memory::copy_exact(out, image.bytes())
         }
+    }
+
+    /// A single checksummed external leaf retains the exact inode root and on-disk block.
+    #[test]
+    fn single_external_leaf_preserves_root_and_block_bytes() -> crate::Result<()> {
+        let entries = [(3, 2001), (7, 2111), (11, 2259), (15, 2395), (19, 2490)];
+        let mut extents = Vec::new();
+        for (logical, physical) in entries {
+            extents.try_push(Extent::initialized(
+                LogicalBlock::from_u32(logical),
+                ExtentLength::new(1)?,
+                BlockAddress::new(u64::from(physical)),
+            ))?;
+        }
+        let mut tree = MutableExtentTree::from_extents(extents)?;
+        tree.set_metadata_blocks(alloc::vec![BlockAddress::new(111)]);
+        let context = ExtentTreeContext::metadata_csum(0x37aa_851a, InodeId::try_from(12)?, 4);
+
+        let mut expected_root = [0; 60];
+        put_header(&mut expected_root, 1, 4, 1)?;
+        put_index(&mut expected_root, 0, 3, 111)?;
+        // Known CRC32C answers include inode 12, generation 4, and each block prefix.
+        for (log, size, capacity, tail, checksum) in [
+            (0, 1024, 84, 1020, 0xaabd_02eb),
+            (2, 4096, 340, 4092, 0x9e4a_db3a),
+        ] {
+            let block_size = BlockSize::from_superblock_log(log)?;
+            assert_eq!(tree.required_metadata_blocks(block_size)?, 1);
+            let serialized = tree.serialize(block_size, context)?;
+            assert_eq!(serialized.inode_root(), &expected_root);
+            let [image] = serialized.external_blocks() else {
+                return Err(Error::InvalidExtentTree);
+            };
+            let mut expected_leaf = alloc::vec![0; size];
+            put_header(&mut expected_leaf, 5, capacity, 0)?;
+            for (index, (logical, physical)) in entries.into_iter().enumerate() {
+                put_leaf(&mut expected_leaf, index, logical, 1, physical)?;
+            }
+            put_le_u32(&mut expected_leaf, super::disk_offset(tail), checksum)?;
+            assert_eq!(image.block(), BlockAddress::new(111));
+            assert_eq!(image.bytes(), expected_leaf);
+        }
+        Ok(())
     }
 
     #[test]
