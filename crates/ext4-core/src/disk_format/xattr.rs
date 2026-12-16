@@ -46,6 +46,8 @@ pub(crate) const POSIX_ACL_ACCESS_NAME: &[u8] = b"posix_acl_access";
 pub(crate) const POSIX_ACL_DEFAULT_NAME: &[u8] = b"posix_acl_default";
 /// On-disk local name for ext4's private fscrypt context xattr.
 const ENCRYPTION_CONTEXT_NAME: &[u8] = b"c";
+/// On-disk local name for the private inode-body payload tail.
+const INLINE_DATA_NAME: &[u8] = b"data";
 
 /// External ext4 xattr namespace selected by the name prefix.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -105,7 +107,7 @@ impl<'a> ValidatedXattrName<'a> {
         if local.is_empty()
             || local.contains(&0)
             || full_len > 255
-            || (namespace == XattrNamespace::System && local == b"data")
+            || (namespace == XattrNamespace::System && local == INLINE_DATA_NAME)
         {
             return Err(Error::InvalidXattr);
         }
@@ -1093,7 +1095,7 @@ fn disk_entries(
         entries.try_push(PreparedDiskXattr {
             key: DiskXattrKey {
                 index: EXT4_XATTR_INDEX_SYSTEM,
-                local: b"data",
+                local: INLINE_DATA_NAME,
             },
             value,
         })?;
@@ -1104,24 +1106,35 @@ fn disk_entries(
 
 /// Maximum inode-body payload tail while keeping every other attribute in the same body.
 /// # Errors
-/// Returns no-space when the entry table or other values already exhaust the body.
+/// Returns `NoSpace` when the entries and other values will not fit, or
+/// `ArithmeticOverflow` when checking their aligned sizes overflows.
 pub(crate) fn inline_data_capacity(
     set: &InodeXattrSet,
     capacity: usize,
     values: AttributeValueStorage,
 ) -> Result<usize> {
-    let entries = disk_entries(set, XattrValuePlacement::InInode)?;
-    let mut occupied = serialized_entries_end(
-        EXT4_XATTR_INODE_HEADER_BYTES,
-        entries.iter().map(|entry| &entry.key),
-    )?;
-    for entry in &entries {
-        if entry.key.index == EXT4_XATTR_INDEX_SYSTEM && entry.key.local == b"data" {
-            continue;
-        }
-        if values == AttributeValueStorage::LocalOnly {
+    // Each aligned entry contributes the same size regardless of disk order.
+    let name_lengths = set
+        .public
+        .entries()
+        .map(|(name, _)| disk_key(name).local.len())
+        .chain(
+            set.encryption_context
+                .is_some()
+                .then_some(ENCRYPTION_CONTEXT_NAME.len()),
+        )
+        .chain(set.inline_data.is_some().then_some(INLINE_DATA_NAME.len()));
+    let mut occupied = serialized_entries_end(EXT4_XATTR_INODE_HEADER_BYTES, name_lengths)?;
+    if values == AttributeValueStorage::LocalOnly {
+        // The private payload's header counts, but its old bytes will be replaced.
+        let other_values = set
+            .public
+            .entries()
+            .map(|(_, value)| value)
+            .chain(set.encryption_context.iter());
+        for value in other_values {
             occupied = occupied
-                .checked_add(align_up(entry.value.bytes().len())?)
+                .checked_add(align_up(value.bytes().len())?)
                 .ok_or(Error::ArithmeticOverflow)?;
         }
     }
@@ -1240,7 +1253,8 @@ impl<'value> XattrStoragePlan<'value> {
             XattrValuePlacement::InInode => EXT4_XATTR_INODE_HEADER_BYTES,
             XattrValuePlacement::ExternalBlock => EXT4_XATTR_BLOCK_HEADER_BYTES,
         };
-        let mut charge = serialized_entries_end(offset, prepared.iter().map(|entry| &entry.key))?;
+        let mut charge =
+            serialized_entries_end(offset, prepared.iter().map(|entry| entry.key.local.len()))?;
         let mut entries = Vec::new();
         entries
             .try_reserve_exact(prepared.len())
@@ -1264,7 +1278,7 @@ impl<'value> XattrStoragePlan<'value> {
                     entry.storage == PlannedValueStorage::Local
                         && !entry.prepared.value.bytes().is_empty()
                         && !(entry.prepared.key.index == EXT4_XATTR_INDEX_SYSTEM
-                            && entry.prepared.key.local == b"data")
+                            && entry.prepared.key.local == INLINE_DATA_NAME)
                 })
                 .max_by_key(|entry| entry.prepared.value.bytes().len())
                 .ok_or(Error::NoSpace)?;
@@ -1391,8 +1405,10 @@ impl BoundXattrs<'_> {
         }
         let entries = &self.entries;
         let placement = self.placement;
-        let entries_end =
-            serialized_entries_end(entry_offset, entries.iter().map(|entry| &entry.key))?;
+        let entries_end = serialized_entries_end(
+            entry_offset,
+            entries.iter().map(|entry| entry.key.local.len()),
+        )?;
         if entries_end > storage.len() {
             return Err(Error::NoSpace);
         }
@@ -1555,16 +1571,16 @@ fn value_fingerprint(named: u32, value: &[u8]) -> u32 {
 /// # Errors
 ///
 /// Returns an error when entry-header, name-length, terminator, or alignment arithmetic overflows.
-fn serialized_entries_end<'a, 'name: 'a>(
+fn serialized_entries_end(
     entry_offset: usize,
-    keys: impl Iterator<Item = &'a DiskXattrKey<'name>>,
+    name_lengths: impl Iterator<Item = usize>,
 ) -> Result<usize> {
     let mut cursor = entry_offset;
-    for key in keys {
+    for name_len in name_lengths {
         cursor = align_up(
             cursor
                 .checked_add(EXT4_XATTR_ENTRY_BYTES)
-                .and_then(|value| value.checked_add(key.local.len()))
+                .and_then(|value| value.checked_add(name_len))
                 .ok_or(Error::ArithmeticOverflow)?,
         )?;
     }
@@ -1599,7 +1615,9 @@ fn disk_key(name: &XattrName) -> DiskXattrKey<'_> {
 /// private xattr slots.
 fn logical_slot(index: u8, local: &[u8]) -> Result<ParsedDiskXattrSlot<'_>> {
     let (namespace, local) = match index {
-        EXT4_XATTR_INDEX_SYSTEM if local == b"data" => return Ok(ParsedDiskXattrSlot::InlineData),
+        EXT4_XATTR_INDEX_SYSTEM if local == INLINE_DATA_NAME => {
+            return Ok(ParsedDiskXattrSlot::InlineData);
+        }
         EXT4_XATTR_INDEX_USER => (XattrNamespace::User, local),
         EXT4_XATTR_INDEX_TRUSTED => (XattrNamespace::Trusted, local),
         EXT4_XATTR_INDEX_SECURITY => (XattrNamespace::Security, local),
@@ -1713,6 +1731,72 @@ mod tests {
     };
     use crate::disk::endian::{put_le_u16, put_le_u32};
     use crate::memory;
+
+    #[test]
+    fn inline_tail_capacity_uses_disk_keys_and_only_charges_local_values() -> crate::Result<()> {
+        use super::{
+            AttributeValueStorage, POSIX_ACL_ACCESS_NAME, POSIX_ACL_DEFAULT_NAME, XattrStoragePlan,
+            XattrValuePlacement, inline_data_capacity,
+        };
+
+        let acl = [1, 0, 0, 0, 1, 0, 7, 0, 4, 0, 5, 0, 32, 0, 5, 0];
+        let public = XattrSet::from_entries(vec![
+            (
+                XattrName::new(XattrNamespace::System, POSIX_ACL_DEFAULT_NAME)?,
+                XattrValue::new(&acl)?,
+            ),
+            (
+                XattrName::new(XattrNamespace::User, "監査".as_bytes())?,
+                XattrValue::new(b"tag")?,
+            ),
+            (
+                XattrName::new(XattrNamespace::System, POSIX_ACL_ACCESS_NAME)?,
+                XattrValue::new(&acl)?,
+            ),
+            (
+                XattrName::new(XattrNamespace::User, b"data")?,
+                XattrValue::new(b"public")?,
+            ),
+        ])?;
+        let mut set = InodeXattrSet::from_parts(public, None);
+
+        // Header and terminator: 8 bytes. The five entries take 16 + 24 + 16 + 20 + 20,
+        // including the empty ACL disk names and the private system.data key.
+        let placement = XattrValuePlacement::InInode;
+        for (storage, occupied) in [
+            (AttributeValueStorage::LocalOnly, 148),
+            (AttributeValueStorage::Inodes, 104),
+        ] {
+            set.set_inline_data(XattrValue::new(b"")?);
+            assert_eq!(inline_data_capacity(&set, occupied, storage)?, 0);
+            set.replace_inline_data_bytes(b"old tail")?;
+            assert_eq!(inline_data_capacity(&set, occupied + 7, storage)?, 4);
+            assert_eq!(
+                inline_data_capacity(&set, occupied - 1, storage),
+                Err(crate::Error::NoSpace),
+            );
+            // The real writer still charges the eight bytes of the replacement tail.
+            XattrStoragePlan::prepare(&set, occupied + 8, placement, storage)?;
+            assert!(matches!(
+                XattrStoragePlan::prepare(&set, occupied + 7, placement, storage),
+                Err(crate::Error::NoSpace),
+            ));
+        }
+
+        // At this layer the context value is opaque. Its private key takes the same
+        // padded space as system.data, but its value occupies space in LocalOnly.
+        set.remove_inline_data();
+        set.set_encryption_context(XattrValue::new(&[0xa5; 40])?);
+        assert_eq!(
+            inline_data_capacity(&set, 196, AttributeValueStorage::LocalOnly)?,
+            8,
+        );
+        assert_eq!(
+            inline_data_capacity(&set, 112, AttributeValueStorage::Inodes)?,
+            8,
+        );
+        Ok(())
+    }
 
     #[test]
     fn same_length_inline_tail_reuses_the_owned_value() -> crate::Result<()> {

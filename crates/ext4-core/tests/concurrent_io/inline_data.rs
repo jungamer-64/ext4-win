@@ -605,12 +605,19 @@ fn inline_partial_edits_preserve_both_regions_and_public_attributes() -> Result<
 fn inline_directories_enumerate_move_grow_and_delete() -> Result<()> {
     let mut fixture = inline_fixture()?;
     let owner = Ext4Owner::new(Ext4Uid::from_u32(1000), Ext4Gid::from_u32(1000));
+    let tag = XattrName::new(XattrNamespace::User, "状態".as_bytes())?;
     let (directory, other) = fixture.mutate(|pass| {
         let root = pass.directory(DirectoryNodeId::ROOT)?;
         let directory = pass.create_directory(
             root,
             &Ext4Name::new(b"inline-dir")?,
             NewDirectoryMetadata::new(owner, Ext4Permissions::new(0o755)?),
+        )?;
+        let node = pass.node(NodeId::Directory(directory.id()))?;
+        pass.set_xattr(
+            node,
+            XattrName::new(tag.namespace(), tag.local())?,
+            XattrValue::new(b"kept")?,
         )?;
         pass.create_file(
             directory,
@@ -678,6 +685,13 @@ fn inline_directories_enumerate_move_grow_and_delete() -> Result<()> {
             offset.checked_add(32).ok_or(Error::ArithmeticOverflow)?
         )? & 0x1008_0000,
         0x0008_0000
+    );
+    assert_eq!(
+        fixture
+            .read(|pass| pass.read_xattr(NodeId::Directory(directory), &tag))?
+            .as_ref()
+            .map(XattrValue::bytes),
+        Some(b"kept".as_slice()),
     );
     for index in 0..12 {
         let name = format!("entry-{index:02}-large-component");
