@@ -125,6 +125,26 @@ impl PendingDriverPublication {
         }
     }
 
+    /// Consumes speculative notification paths without granting publication.
+    /// Only the requesting IRP receives an acknowledgement.
+    /// # Errors
+    /// A create, transfer or retirement needs its corresponding committed
+    /// resource change. Acknowledging one here would strand its claim.
+    pub(super) fn finish_unchanged(self) -> DriverResult<IrpCompletion> {
+        match self.effect {
+            PendingDriverEffect::Normal(completion) => Ok(completion),
+            PendingDriverEffect::SetFile(_) | PendingDriverEffect::VolumeLabel(_) => {
+                Ok(IrpCompletion::EMPTY)
+            }
+            PendingDriverEffect::Create(_)
+            | PendingDriverEffect::ExistingCreate
+            | PendingDriverEffect::ReleaseAllocation
+            | PendingDriverEffect::PagingStep(_)
+            | PendingDriverEffect::Write(_)
+            | PendingDriverEffect::Cleanup(_) => Err(DriverError::InternalInvariantViolation),
+        }
+    }
+
     /// Completes every fallible driver-side acquisition before commit I/O can start.
     /// # Errors
     ///
@@ -467,5 +487,32 @@ impl PreparedPublication for MutationRequestOperation {
             operation: self,
             completion,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// # Panics
+    /// Fails if a no-op loses the native status or acknowledges an outstanding create claim.
+    #[test]
+    fn unchanged_acknowledgement_preserves_only_completed_request_effects() {
+        let completion = IrpCompletion::native_status(wdk_sys::STATUS_BUFFER_OVERFLOW);
+        let finish = |effect| PendingDriverPublication::new(effect).finish_unchanged();
+        assert_eq!(
+            finish(PendingDriverEffect::Normal(completion)),
+            Ok(completion)
+        );
+        assert_eq!(
+            finish(PendingDriverEffect::SetFile(
+                crate::request::file_info::SetFilePublication::None
+            )),
+            Ok(IrpCompletion::EMPTY)
+        );
+        assert_eq!(
+            finish(PendingDriverEffect::ExistingCreate),
+            Err(DriverError::InternalInvariantViolation)
+        );
     }
 }
