@@ -1,4 +1,12 @@
-//! fscrypt v2 policy, context, and mount-key domain.
+//! Mount key ownership, per-inode derivation and cryptographic operations.
+
+mod policy;
+#[cfg(test)]
+use policy::{
+    FSCRYPT_CONTEXT_V2_BYTES, FSCRYPT_POLICY_V2_BYTES, FscryptContentsMode, FscryptDataUnitSize,
+    FscryptFilenamesMode,
+};
+pub use policy::{FscryptContextV2, FscryptFilenamePadding, FscryptPolicyV2};
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -685,6 +693,19 @@ fn padded_filename_len(len: usize, padding: FscryptFilenamePadding) -> Result<us
     Ok(padded.min(255))
 }
 
+/// Requires an exact serialized structure length.
+/// # Errors
+///
+/// Returns an error when `bytes` is shorter or longer than the expected serialized fscrypt
+/// structure.
+fn require_exact_len(bytes: &[u8], expected: usize) -> Result<()> {
+    match bytes.len().cmp(&expected) {
+        core::cmp::Ordering::Less => Err(Error::TruncatedStructure),
+        core::cmp::Ordering::Equal => Ok(()),
+        core::cmp::Ordering::Greater => Err(Error::InvalidEncryptionContext),
+    }
+}
+
 /// Copies a fixed byte array from a checked offset.
 /// # Errors
 ///
@@ -845,15 +866,17 @@ mod tests {
 
         let parsed = FscryptPolicyV2::parse(&policy);
 
+        let parsed = must!(parsed);
+        assert_eq!(parsed.contents_mode(), FscryptContentsMode::Aes256Xts);
+        assert_eq!(parsed.filenames_mode(), FscryptFilenamesMode::Aes256CbcCts);
+        assert_eq!(parsed.filename_padding(), FscryptFilenamePadding::Pad32);
         assert_eq!(
-            parsed,
-            Ok(FscryptPolicyV2 {
-                contents_mode: FscryptContentsMode::Aes256Xts,
-                filenames_mode: FscryptFilenamesMode::Aes256CbcCts,
-                filename_padding: FscryptFilenamePadding::Pad32,
-                data_unit_size: FscryptDataUnitSize::FilesystemBlock,
-                master_key_identifier: FscryptKeyIdentifier::new([0x42; 16]),
-            })
+            parsed.data_unit_size(),
+            FscryptDataUnitSize::FilesystemBlock
+        );
+        assert_eq!(
+            parsed.master_key_identifier(),
+            FscryptKeyIdentifier::new([0x42; 16])
         );
     }
 
@@ -862,7 +885,7 @@ mod tests {
         let mut context = [0_u8; FSCRYPT_CONTEXT_V2_BYTES];
         let policy = some!(context.get_mut(..FSCRYPT_POLICY_V2_BYTES));
         must!(memory::copy_exact(policy, &valid_policy_bytes()));
-        let nonce = some!(context.get_mut(FSCRYPT_NONCE_OFFSET..FSCRYPT_CONTEXT_V2_BYTES));
+        let nonce = some!(context.get_mut(24..FSCRYPT_CONTEXT_V2_BYTES));
         must!(memory::copy_exact(nonce, &VECTOR_NONCE));
 
         let parsed = must!(FscryptContextV2::parse(&context));
@@ -889,28 +912,28 @@ mod tests {
     #[test]
     fn fscrypt_v2_context_rejects_unsupported_features() {
         let mut unsupported_contents = valid_context_bytes();
-        unsupported_contents[FSCRYPT_CONTENTS_MODE_OFFSET] = 9;
+        unsupported_contents[1] = 9;
         assert_eq!(
             FscryptContextV2::parse(&unsupported_contents),
             Err(Error::InvalidEncryptionContext)
         );
 
         let mut unsupported_names = valid_context_bytes();
-        unsupported_names[FSCRYPT_FILENAMES_MODE_OFFSET] = 10;
+        unsupported_names[2] = 10;
         assert_eq!(
             FscryptContextV2::parse(&unsupported_names),
             Err(Error::InvalidEncryptionContext)
         );
 
         let mut direct_key = valid_context_bytes();
-        direct_key[FSCRYPT_FLAGS_OFFSET] = 0x04;
+        direct_key[3] = 0x04;
         assert_eq!(
             FscryptContextV2::parse(&direct_key),
             Err(Error::InvalidEncryptionContext)
         );
 
         let mut custom_data_unit = valid_context_bytes();
-        custom_data_unit[FSCRYPT_LOG2_DATA_UNIT_SIZE_OFFSET] = 12;
+        custom_data_unit[4] = 12;
         assert_eq!(
             FscryptContextV2::parse(&custom_data_unit),
             Err(Error::InvalidEncryptionContext)
@@ -933,7 +956,7 @@ mod tests {
         );
 
         let mut reserved = valid_context_bytes();
-        reserved[FSCRYPT_RESERVED_OFFSET] = 1;
+        reserved[5] = 1;
         assert_eq!(
             FscryptContextV2::parse(&reserved),
             Err(Error::InvalidEncryptionContext)
@@ -1148,20 +1171,11 @@ mod tests {
 
     /// Builds a supported fscrypt v2 policy byte image.
     fn valid_policy_bytes() -> [u8; FSCRYPT_POLICY_V2_BYTES] {
-        let mut bytes = [0_u8; FSCRYPT_POLICY_V2_BYTES];
-        bytes[FSCRYPT_VERSION_OFFSET] = FSCRYPT_POLICY_V2;
-        bytes[FSCRYPT_CONTENTS_MODE_OFFSET] = FSCRYPT_MODE_AES_256_XTS;
-        bytes[FSCRYPT_FILENAMES_MODE_OFFSET] = FSCRYPT_MODE_AES_256_CTS;
-        bytes[FSCRYPT_FLAGS_OFFSET] = FscryptFilenamePadding::Pad32.flags();
-        for (destination, source) in bytes
-            .iter_mut()
-            .skip(FSCRYPT_MASTER_KEY_IDENTIFIER_OFFSET)
-            .take(FSCRYPT_KEY_IDENTIFIER_BYTES)
-            .zip([0x42; 16])
-        {
-            *destination = source;
-        }
-        bytes
+        // Independent policy image with a 16-byte master key identifier.
+        [
+            2, 1, 4, 3, 0, 0, 0, 0, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42,
+            0x42, 0x42, 0x42, 0x42, 0x42, 0x42,
+        ]
     }
 
     /// Builds a supported fscrypt v2 context byte image.
@@ -1176,7 +1190,7 @@ mod tests {
         }
         for (destination, source) in bytes
             .iter_mut()
-            .skip(FSCRYPT_NONCE_OFFSET)
+            .skip(24)
             .take(FSCRYPT_FILE_NONCE_BYTES)
             .zip(VECTOR_NONCE)
         {
