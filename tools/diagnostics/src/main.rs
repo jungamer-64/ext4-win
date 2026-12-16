@@ -446,10 +446,7 @@ fn service(name: &str) -> io::Result<Value> {
             return Err(invalid("expected a kernel or filesystem driver"));
         }
         let path = windows_host::driver_path(&configuration.image)?;
-        let bytes = fs::read(&path)?;
-        Ok(
-            json!({"success": true, "service": name, "configured_image": path, "sha256": artifact::digest(&bytes), "scope": "Configured service image on disk; loaded kernel image is unverified."}),
-        )
+        configured_image_report(name, path)
     }
     #[cfg(not(windows))]
     {
@@ -459,6 +456,17 @@ fn service(name: &str) -> io::Result<Value> {
             "service diagnostic requires Windows",
         ))
     }
+}
+
+/// Reports the digest of the resolved image on disk, not the identity of a loaded driver.
+/// # Errors
+/// Returns image open or read failures.
+#[cfg(any(windows, test))]
+fn configured_image_report(name: &str, path: PathBuf) -> io::Result<Value> {
+    let sha256 = artifact::digest_file(&path)?;
+    Ok(
+        json!({"success": true, "service": name, "configured_image": path, "sha256": sha256, "scope": "Configured service image on disk; loaded kernel image is unverified."}),
+    )
 }
 
 /// Reads volume information synchronously. A negative class status stays in the report
@@ -501,6 +509,51 @@ fn volume(path: &str) -> io::Result<Value> {
 )]
 mod tests {
     use super::*;
+
+    /// Compares the configured-image JSON to a full-byte digest without querying any service.
+    #[test]
+    fn configured_image_report_keeps_exact_digest_and_json() -> io::Result<()> {
+        let instant = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let root = env::temp_dir().join(format!("ext4win-digest-{}-{instant}", std::process::id()));
+        fs::create_dir(&root)?;
+        let path = root.join("fixture.sys");
+        let operation = (|| {
+            assert_eq!(
+                configured_image_report("fixture-driver", path.clone())
+                    .err()
+                    .map(|error| error.kind()),
+                Some(io::ErrorKind::NotFound)
+            );
+            let multi_chunk = (0_u8..=u8::MAX).cycle().take(24_583).collect::<Vec<_>>();
+            for data in [b"".as_slice(), b"\x00\xffabc\r\n", multi_chunk.as_slice()] {
+                fs::write(&path, data)?;
+                let expected = json!({
+                    "success": true,
+                    "service": "fixture-driver",
+                    "configured_image": path,
+                    "sha256": artifact::digest(data),
+                    "scope": "Configured service image on disk; loaded kernel image is unverified."
+                });
+                let report = configured_image_report("fixture-driver", path.clone())?;
+                assert_eq!(format!("{report:#}\n"), format!("{expected:#}\n"));
+            }
+            Ok(())
+        })();
+        let cleanup = match fs::remove_file(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+        .and_then(|()| fs::remove_dir(&root));
+        match (operation, cleanup) {
+            (Err(error), Err(cleanup)) => Err(invalid(format!("{error}; cleanup: {cleanup}"))),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+
     /// A bounded extraction reports omitted matches and keeps complete thread records.
     #[test]
     fn bounded_waits_and_inputs() -> io::Result<()> {

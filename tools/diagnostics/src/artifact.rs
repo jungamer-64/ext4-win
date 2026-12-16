@@ -121,6 +121,47 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
+/// Hashes one resolved image file without retaining its contents.
+/// # Errors
+/// Returns open or read errors, or the original byte-vector size limit error.
+#[cfg(any(windows, test))]
+pub(crate) fn digest_file(path: &Path) -> io::Result<String> {
+    let file = fs::File::open(path)?;
+    let max_length = isize::MAX.unsigned_abs();
+    // As with fs::read, metadata is optional. A known length too large for a Vec
+    // still fails before the first read.
+    if let Ok(metadata) = file.metadata()
+        && !usize::try_from(metadata.len()).is_ok_and(|length| length <= max_length)
+    {
+        return Err(io::ErrorKind::OutOfMemory.into());
+    }
+    digest_reader(file, max_length)
+}
+
+/// Hashes through EOF with a fixed scratch buffer. Interrupted reads are retried.
+/// # Errors
+/// Returns a read error or exhaustion of the original admissible byte count.
+#[cfg(any(windows, test))]
+fn digest_reader(mut reader: impl io::Read, mut remaining: usize) -> io::Result<String> {
+    let mut digest = Sha256::new();
+    let mut scratch = [0_u8; 8192];
+    loop {
+        let length = match reader.read(&mut scratch) {
+            Ok(0) => return Ok(hex(&digest.finalize())),
+            Ok(length) => length,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let chunk = scratch
+            .get(..length)
+            .ok_or_else(|| invalid("image read exceeded its buffer"))?;
+        remaining = remaining
+            .checked_sub(length)
+            .ok_or(io::ErrorKind::OutOfMemory)?;
+        digest.update(chunk);
+    }
+}
+
 /// Reads a fixed-size little-endian field from a checked byte boundary.
 /// # Errors
 /// Returns an error for overflowing offsets or truncated bytes.
@@ -150,6 +191,77 @@ pub(crate) fn field<const N: usize>(bytes: &[u8], offset: usize) -> io::Result<[
 )]
 mod tests {
     use super::*;
+
+    /// Simulates interrupted and partial reads without using a native diagnostic.
+    struct ShortReads<'a> {
+        /// Regular payload bytes, not including the delayed error if there is one.
+        bytes: &'a [u8],
+        /// Whether the synthetic initial interruption has already been returned.
+        interrupted: bool,
+        /// Whether reading beyond the supplied bytes should fail instead of signaling EOF.
+        fail_at_end: bool,
+    }
+
+    impl io::Read for ShortReads<'_> {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let max = output.len().min(3);
+            let output = output
+                .get_mut(..max)
+                .ok_or_else(|| invalid("invalid fixture output length"))?;
+            let count = io::Read::read(&mut self.bytes, output)?;
+            if count == 0 && self.fail_at_end {
+                return Err(io::Error::other("synthetic late read error"));
+            }
+            Ok(count)
+        }
+    }
+
+    /// A shortened read or an interrupt cannot change the digest, and late errors are not EOF.
+    #[test]
+    fn bounded_digest_keeps_read_errors_and_byte_limit() -> io::Result<()> {
+        let bytes = b"a\x00\xffb\x80\n";
+        assert_eq!(
+            digest_reader(
+                ShortReads {
+                    bytes,
+                    interrupted: false,
+                    fail_at_end: false,
+                },
+                bytes.len(),
+            )?,
+            digest(bytes)
+        );
+        assert_eq!(
+            digest_reader(
+                ShortReads {
+                    bytes,
+                    interrupted: false,
+                    fail_at_end: true,
+                },
+                bytes.len(),
+            )
+            .err()
+            .map(|error| error.to_string())
+            .as_deref(),
+            Some("synthetic late read error")
+        );
+
+        let too_large = Vec::<u8>::new()
+            .try_reserve_exact(usize::MAX)
+            .err()
+            .map(io::Error::from)
+            .ok_or_else(|| invalid("oversized vector unexpectedly fits"))?;
+        let error = digest_reader(io::Cursor::new(bytes), 4)
+            .err()
+            .ok_or_else(|| invalid("oversized stream unexpectedly fits"))?;
+        assert_eq!(error.kind(), too_large.kind());
+        assert_eq!(error.to_string(), too_large.to_string());
+        Ok(())
+    }
 
     /// Keeps the fixed width and exact digest spelling at the display boundary.
     #[test]
