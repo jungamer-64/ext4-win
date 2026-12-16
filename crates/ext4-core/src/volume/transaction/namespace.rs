@@ -27,6 +27,29 @@ use alloc::vec::Vec;
 use core::ops::ControlFlow;
 
 use super::*;
+mod replay;
+
+/// Converts an inode kind into the directory entry file-type byte domain.
+const fn directory_entry_kind(kind: InodeKind) -> DirectoryEntryKind {
+    match kind {
+        InodeKind::File => DirectoryEntryKind::File,
+        InodeKind::Directory => DirectoryEntryKind::Directory,
+        InodeKind::Symlink => DirectoryEntryKind::Symlink,
+    }
+}
+
+/// Rejects `.` and `..` as caller-supplied child names.
+/// # Errors
+///
+/// Returns an error when `name` is `.` or `..`.
+fn reject_reserved_directory_name(name: &Ext4Name) -> Result<()> {
+    if matches!(name.bytes(), b"." | b"..") {
+        Err(Error::InvalidName)
+    } else {
+        Ok(())
+    }
+}
+
 use crate::disk_format::inode::InodeInlineData;
 use crate::disk_format::name::NameSemantics;
 use crate::volume::htree::HtreePath;
@@ -149,7 +172,7 @@ impl MutationResolvePass<'_, '_, '_> {
                     root.index(),
                     checksum,
                 )?;
-                pass.mutation.stage_directory_block(physical, bytes)?;
+                pass.mutation.directory_updates.stage(physical, bytes)?;
             }
             raw.touch_metadata(pass.now)?;
             pass.mutation.inode_updates.finish_edit(edit, raw.into())
@@ -449,7 +472,8 @@ impl MutationResolvePass<'_, '_, '_> {
                 )?;
                 directory.initialize_dot_entries(inode_id, parent.inode())?;
                 pass.mutation
-                    .stage_directory_block(block, directory.into_bytes())?;
+                    .directory_updates
+                    .stage(block, directory.into_bytes())?;
 
                 raw_inode
             };
@@ -1100,7 +1124,8 @@ impl MutationResolvePass<'_, '_, '_> {
             .remove(location.entry.name())?
             .ok_or(Error::DirectoryEntryNotFound)?;
         self.mutation
-            .stage_directory_block(location.physical, location.block.into_bytes())?;
+            .directory_updates
+            .stage(location.physical, location.block.into_bytes())?;
         raw_parent.touch_contents(self.now)?;
         self.mutation
             .inode_updates
@@ -1187,7 +1212,8 @@ impl MutationResolvePass<'_, '_, '_> {
                 .remove(source.name())?
                 .ok_or(Error::DirectoryEntryNotFound)?;
             self.mutation
-                .stage_directory_block(location.physical, location.block.into_bytes())?;
+                .directory_updates
+                .stage(location.physical, location.block.into_bytes())?;
             self.mutation.insert_htree_directory_entry(
                 &mut raw_parent,
                 &parent_inode,
@@ -1202,7 +1228,8 @@ impl MutationResolvePass<'_, '_, '_> {
         match location.block.rename(source.name(), &replacement) {
             Ok(Some(removed)) => {
                 self.mutation
-                    .stage_directory_block(location.physical, location.block.into_bytes())?;
+                    .directory_updates
+                    .stage(location.physical, location.block.into_bytes())?;
                 raw_parent.touch_contents(self.now)?;
                 self.mutation
                     .inode_updates
@@ -1216,7 +1243,8 @@ impl MutationResolvePass<'_, '_, '_> {
                     .remove(source.name())?
                     .ok_or(Error::DirectoryEntryNotFound)?;
                 self.mutation
-                    .stage_directory_block(location.physical, location.block.into_bytes())?;
+                    .directory_updates
+                    .stage(location.physical, location.block.into_bytes())?;
                 self.mutation
                     .insert_encoded_directory_entry(&mut raw_parent, replacement)?;
                 raw_parent.touch_contents(self.now)?;
@@ -1277,7 +1305,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 (previous, bytes)
             }
         };
-        self.mutation.stage_directory_block(physical, bytes)?;
+        self.mutation.directory_updates.stage(physical, bytes)?;
         raw.touch_contents(self.now)?;
         self.mutation.inode_updates.finish_edit(edit, raw.into())?;
         Ok(previous)
@@ -1414,7 +1442,7 @@ impl MetadataMutation<'_, '_> {
                 LogicalBlock::try_from(logical)?,
             )?;
             if block.insert(&entry)? {
-                self.stage_directory_block(physical, block.into_bytes())?;
+                self.directory_updates.stage(physical, block.into_bytes())?;
                 return Ok(());
             }
             if block_count == 1
@@ -1449,7 +1477,8 @@ impl MetadataMutation<'_, '_> {
             Error::NoSpace => Error::InvalidDirectoryEntry,
             error => error,
         })?;
-        self.stage_directory_block(new_physical, block.into_bytes())?;
+        self.directory_updates
+            .stage(new_physical, block.into_bytes())?;
         let new_parent_size = FileSize::from_bytes(
             parent_inode
                 .size()
@@ -1509,7 +1538,8 @@ impl MetadataMutation<'_, '_> {
             drop(entries);
             // The owned root image and route tables are only needed to propagate a split.
             drop(context);
-            self.stage_directory_block(leaf_physical, leaf.into_bytes())?;
+            self.directory_updates
+                .stage(leaf_physical, leaf.into_bytes())?;
             return Ok(());
         }
         // A no-fit insert has not changed the image. Own the original rows only for a split.
@@ -1570,8 +1600,10 @@ impl MetadataMutation<'_, '_> {
         )?;
         let (right_logical, right_physical) =
             self.allocate_directory_block(&mut tree, &mut next_logical)?;
-        self.stage_directory_block(leaf_physical, left.into_bytes())?;
-        self.stage_directory_block(right_physical, right.into_bytes())?;
+        self.directory_updates
+            .stage(leaf_physical, left.into_bytes())?;
+        self.directory_updates
+            .stage(right_physical, right.into_bytes())?;
         self.propagate_htree_route(
             parent_inode,
             &mut tree,
@@ -1661,11 +1693,12 @@ impl MetadataMutation<'_, '_> {
                         level.index(),
                         checksum,
                     )?;
-                    self.stage_directory_block(level.location(), context.root_bytes)?;
+                    self.directory_updates
+                        .stage(level.location(), context.root_bytes)?;
                 } else {
                     let mut bytes = memory::repeated_vec(0_u8, block_bytes)?;
                     write_htree_node(&mut bytes, level.index(), checksum)?;
-                    self.stage_directory_block(level.location(), bytes)?;
+                    self.directory_updates.stage(level.location(), bytes)?;
                 }
                 return Ok(());
             };
@@ -1700,21 +1733,22 @@ impl MetadataMutation<'_, '_> {
                     &root_index,
                     checksum,
                 )?;
-                self.stage_directory_block(left_physical, left_bytes)?;
-                self.stage_directory_block(right_physical, right_bytes)?;
-                self.stage_directory_block(level.location(), context.root_bytes)?;
+                self.directory_updates.stage(left_physical, left_bytes)?;
+                self.directory_updates.stage(right_physical, right_bytes)?;
+                self.directory_updates
+                    .stage(level.location(), context.root_bytes)?;
                 return Ok(());
             }
             let boundary = split.boundary();
             let right = split.into_right();
             let mut left_bytes = memory::repeated_vec(0_u8, block_bytes)?;
             write_htree_node(&mut left_bytes, level.index(), checksum)?;
-            self.stage_directory_block(level.location(), left_bytes)?;
+            self.directory_updates.stage(level.location(), left_bytes)?;
             let (right_logical, right_physical) =
                 self.allocate_directory_block(tree, next_logical)?;
             let mut right_bytes = memory::repeated_vec(0_u8, block_bytes)?;
             write_htree_node(&mut right_bytes, &right, checksum)?;
-            self.stage_directory_block(right_physical, right_bytes)?;
+            self.directory_updates.stage(right_physical, right_bytes)?;
             route = DxEntry::new(boundary, right_logical)?;
         }
         Err(Error::InvalidDirectoryEntry)
@@ -1780,7 +1814,8 @@ impl MetadataMutation<'_, '_> {
                 let (leaf_logical, leaf_physical) =
                     self.allocate_directory_block(&mut tree, &mut next_logical)?;
                 routes.try_push(DxEntry::new(0, leaf_logical)?)?;
-                self.stage_directory_block(leaf_physical, leaf.into_bytes())?;
+                self.directory_updates
+                    .stage(leaf_physical, leaf.into_bytes())?;
             }
             Err(Error::NoSpace) => {
                 let split_at = self.directory_leaf_split(&children, checksum)?;
@@ -1819,8 +1854,10 @@ impl MetadataMutation<'_, '_> {
                     self.allocate_directory_block(&mut tree, &mut next_logical)?;
                 routes.try_push(DxEntry::new(0, left_logical)?)?;
                 routes.try_push(DxEntry::new(boundary, right_logical)?)?;
-                self.stage_directory_block(left_physical, left.into_bytes())?;
-                self.stage_directory_block(right_physical, right.into_bytes())?;
+                self.directory_updates
+                    .stage(left_physical, left.into_bytes())?;
+                self.directory_updates
+                    .stage(right_physical, right.into_bytes())?;
             }
             Err(error) => return Err(error),
         }
@@ -1833,7 +1870,7 @@ impl MetadataMutation<'_, '_> {
             &root_index,
             checksum,
         )?;
-        self.stage_directory_block(root_physical, root)?;
+        self.directory_updates.stage(root_physical, root)?;
         raw_parent.mark_indexed_directory()?;
         self.finish_directory_growth(raw_parent, tree, next_logical)
     }
@@ -2048,7 +2085,6 @@ impl MetadataMutation<'_, '_> {
         Ok(())
     }
 
-
     /// Reads one logical directory block, preferring this transaction's newest staged image.
     /// # Errors
     ///
@@ -2076,15 +2112,11 @@ impl MetadataMutation<'_, '_> {
         let block_size = self.volume.superblock.block_size();
         let block_bytes =
             usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
-        let bytes = if let Some(staged) = self
-            .directory_updates
-            .iter()
-            .find(|image| image.block == physical)
-        {
-            if staged.bytes.len() != block_bytes {
+        let bytes = if let Some(staged) = self.directory_updates.get(physical) {
+            if staged.len() != block_bytes {
                 return Err(Error::InvalidDirectoryEntry);
             }
-            memory::copied_slice(&staged.bytes)?
+            memory::copied_slice(staged)?
         } else {
             let mut bytes = memory::repeated_vec(0_u8, block_bytes)?;
             self.volume

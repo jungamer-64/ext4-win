@@ -52,6 +52,9 @@ use crate::volume::view::EpochReadView;
 use alloc::vec::Vec;
 
 use super::*;
+mod accounting;
+mod bitmap;
+mod ownership;
 use crate::disk_format::journal::fast_commit::{DeltaProgram, ParsedDelta};
 
 /// An exclusion snapshot observes reserved space; it cannot create allocation ownership.
@@ -614,6 +617,29 @@ impl MetadataMutation<'_, '_> {
         Ok(())
     }
 
+    /// Uses the same verified descriptor that selected the claimed inode bitmap.
+    /// # Errors
+    ///
+    /// Rejects mismatched slot or group coordinates, offset overflow and allocation failure.
+    pub(super) fn empty_allocated_inode_record(
+        &self,
+        inode_id: InodeId,
+        position: InodeBitmapPosition,
+        descriptor: &BlockGroupDescriptor,
+    ) -> Result<AllocatedInodeRecord> {
+        let superblock = &self.volume.superblock;
+        if InodeBitmapPosition::from_inode(superblock, inode_id)? != position {
+            return Err(Error::InvalidInode);
+        }
+        let table = descriptor.inode_table_for_group(superblock, position.group())?;
+        Ok(RawInodeRecord {
+            id: inode_id,
+            offset: position.offset_in_table(superblock, table)?,
+            bytes: memory::repeated_vec(0_u8, usize::from(superblock.inode_size().as_u16()))?,
+            encoding: superblock.inode_data_encoding(),
+        }
+        .into_allocated())
+    }
 }
 
 #[cfg(test)]

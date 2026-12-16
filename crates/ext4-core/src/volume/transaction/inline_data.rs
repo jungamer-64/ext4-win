@@ -13,7 +13,6 @@ use crate::disk_format::xattr as xattr_storage;
 use crate::disk_format::xattr::{InodeXattrSet, XattrValue};
 use crate::error::{Error, Result};
 use crate::memory;
-use crate::memory::FallibleVec;
 use crate::volume::inode_record::{InlinePayloadUpdate, LiveInodeRecord};
 use alloc::vec::Vec;
 
@@ -291,10 +290,7 @@ impl MetadataMutation<'_, '_> {
         let logical = LogicalBlock::try_from(index)?;
         let physical = self.allocate_extent_block(tree, logical)?;
         tree.insert_or_extend_initialized(logical, physical)?;
-        self.directory_updates.try_push(BlockImage {
-            block: physical,
-            bytes: block.into_bytes(),
-        })
+        self.directory_updates.stage(physical, block.into_bytes())
     }
     /// Attempts to retain complete file bytes in inode-body storage.
     /// Returns `false` without changing the raw inode if the payload exceeds the available

@@ -5,7 +5,7 @@ use crate::disk_format::inode::{Inode, InodeId};
 use crate::disk_format::name::Ext4Name;
 use crate::error::{Error, Result};
 use crate::protection::crypto::CryptographicOperation;
-use crate::protection::fscrypt::{FscryptContextV2, FscryptInodeKey, FscryptNoKeyName};
+use crate::protection::fscrypt::{FscryptContextV2, FscryptInodeKey};
 use crate::volume::directory::PreparedDirectoryLookup;
 
 use super::*;
@@ -40,6 +40,14 @@ impl MetadataMutation<'_, '_> {
         name: &'name Ext4Name,
         crypto: &mut dyn CryptographicOperation,
     ) -> Result<PreparedDirectoryLookup<'name>> {
+        let context = if parent.protection().is_encrypted() && !matches!(name.bytes(), b"." | b"..")
+        {
+            Some(self.fscrypt_context_for_inode(parent)?)
+        } else {
+            None
+        };
+        self.volume
+            .prepare_directory_lookup(parent, context, name, crypto)
     }
 
     /// Encodes a complete record while the plaintext and its directory key are both available.

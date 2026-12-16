@@ -512,10 +512,10 @@ impl EpochReadView<'_, '_> {
         FscryptContextV2::parse(value.bytes())
     }
 
-    /// Prepares a query from committed directory context and the observed key snapshot.
+    /// The caller selects committed or staged context. Both views use the same name semantics and key dependency.
     /// # Errors
     /// Returns context, encoding, allocation, crypto or missing-key display failure.
-    fn prepare_directory_lookup<'name>(
+    pub(super) fn prepare_directory_lookup<'name>(
         &mut self,
         parent: &Inode,
         context: Option<FscryptContextV2>,

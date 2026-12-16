@@ -471,9 +471,50 @@ impl MetadataMutation<'_, '_> {
     /// Revokes every staged representation whose owning physical block has been released.
     pub(super) fn release_block_images(&mut self, block: BlockAddress) {
         self.file_writes.retain(|write| write.block != block);
-        self.directory_updates.retain(|image| image.block != block);
-        self.extent_updates.retain(|image| image.block != block);
-        self.xattr_updates.retain(|image| image.block != block);
+        self.directory_updates.discard(block);
+        self.extent_updates.discard(block);
+        self.xattr_updates.discard(block);
+    }
+}
+
+/// Latest complete image per physical block, in first-touch order. A freed
+/// block loses its image before the allocator can reuse the address.
+#[derive(Default)]
+pub(super) struct StagedBlocks(Vec<BlockImage>);
+
+impl StagedBlocks {
+    /// Replace without changing commit order or retaining obsolete bytes.
+    /// # Errors
+    /// Only a first touch can require space in the postimage list.
+    pub(super) fn stage(&mut self, block: BlockAddress, bytes: Vec<u8>) -> Result<()> {
+        if let Some(image) = self.0.iter_mut().find(|image| image.block == block) {
+            image.bytes = bytes;
+            return Ok(());
+        }
+        self.0.try_push(BlockImage { block, bytes })
+    }
+
+    /// Absence selects the backing view of the current pass.
+    pub(super) fn get(&self, block: BlockAddress) -> Option<&[u8]> {
+        self.0
+            .iter()
+            .find(|image| image.block == block)
+            .map(|image| image.bytes.as_slice())
+    }
+
+    /// Remaining images in deterministic journal order.
+    pub(super) fn images(&self) -> &[BlockImage] {
+        &self.0
+    }
+
+    /// Transfer postimages once no projection can read this set.
+    pub(super) fn take(&mut self) -> Vec<BlockImage> {
+        core::mem::take(&mut self.0)
+    }
+
+    /// Retire the image with its allocation.
+    fn discard(&mut self, block: BlockAddress) {
+        self.0.retain(|image| image.block != block);
     }
 }
 

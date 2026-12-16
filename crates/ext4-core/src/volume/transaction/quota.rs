@@ -16,11 +16,13 @@ use crate::volume::view::EpochReadView;
 use alloc::vec::Vec;
 
 use super::*;
+mod ledger;
 use crate::disk_format::quota::{
     Crossings, QUOTA_PAGE_BYTES, QuotaDelta, QuotaHeader, QuotaPage, QuotaRecordEdit,
 };
 use crate::volume::quota::QuotaStream;
 use crate::{Ext4ProjectId, QuotaBytes, QuotaInodes, QuotaKind, QuotaSpaceLimits, QuotaSubject};
+use ledger::QuotaFileEdit;
 
 impl<'storage> MutationResolvePass<'storage, '_, '_> {
     /// Collects provisional events for this pass only. Discard them on suspension
@@ -213,9 +215,11 @@ impl MetadataMutation<'_, '_> {
             };
             let predecessor = self.volume.read_allocated_inode_record(id)?;
             let before = match predecessor {
-                Some(raw) if !raw.flags()?.is_attribute_value() => {
-                    Some(InodeCharge::read(&raw, &mut self.volume, &[])?)
-                }
+                Some(raw) if !raw.flags()?.is_attribute_value() => Some(InodeCharge::read(
+                    &raw,
+                    &mut self.volume,
+                    &StagedBlocks::default(),
+                )?),
                 _ => None,
             };
             for (kind, ledger) in &mut changes {
@@ -296,7 +300,7 @@ impl InodeCharge {
     fn read(
         raw: &RawInodeRecord<Vec<u8>>,
         volume: &mut EpochReadView<'_, '_>,
-        xattrs: &[BlockImage],
+        xattrs: &StagedBlocks,
     ) -> Result<Self> {
         let superblock = volume.superblock;
         let inode = raw.parse()?;

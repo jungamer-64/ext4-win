@@ -20,6 +20,7 @@ use crate::volume::view::EpochReadView;
 use alloc::vec::Vec;
 
 use super::*;
+mod value_inode;
 
 /// Whether this public edit requires replacing the physical attribute storage.
 enum XattrEdit {
@@ -43,10 +44,10 @@ struct PreviousXattrStorage {
 /// address conversion or suspend for I/O.
 pub(super) fn xattr_image(
     volume: &mut EpochReadView<'_, '_>,
-    staged: &[BlockImage],
+    staged: &StagedBlocks,
     block: BlockAddress,
 ) -> Result<Vec<u8>> {
-    if let Some(bytes) = staged_xattr_bytes(staged, block) {
+    if let Some(bytes) = staged.get(block) {
         return memory::copied_slice(bytes);
     }
     read_committed_xattr_image(volume, block)
@@ -57,24 +58,15 @@ pub(super) fn xattr_image(
 /// Propagates device reads, allocation, and any projection failure.
 pub(super) fn with_xattr_image<T>(
     volume: &mut EpochReadView<'_, '_>,
-    staged: &[BlockImage],
+    staged: &StagedBlocks,
     block: BlockAddress,
     project: impl FnOnce(&[u8]) -> Result<T>,
 ) -> Result<T> {
-    if let Some(bytes) = staged_xattr_bytes(staged, block) {
+    if let Some(bytes) = staged.get(block) {
         project(bytes)
     } else {
         project(&read_committed_xattr_image(volume, block)?)
     }
-}
-
-/// Borrows the latest staged image for one physical xattr block.
-fn staged_xattr_bytes(staged: &[BlockImage], block: BlockAddress) -> Option<&[u8]> {
-    staged
-        .iter()
-        .rev()
-        .find(|image| image.block == block)
-        .map(|image| image.bytes.as_slice())
 }
 
 /// Reads exactly one whole xattr block through the epoch's device view.
@@ -274,23 +266,6 @@ impl MetadataMutation<'_, '_> {
         })
     }
 
-    /// Stages the latest image for a mutated external xattr block.
-    /// # Errors
-    ///
-    /// Returns an error when recording a new staged block image cannot allocate.
-    fn stage_xattr_block(&mut self, block: BlockAddress, bytes: Vec<u8>) -> Result<()> {
-        if let Some(image) = self
-            .xattr_updates
-            .iter_mut()
-            .find(|image| image.block == block)
-        {
-            image.bytes = bytes;
-        } else {
-            self.xattr_updates.try_push(BlockImage { block, bytes })?;
-        }
-        Ok(())
-    }
-
     /// Reads an external xattr block, preferring this transaction's staged image.
     /// # Errors
     ///
@@ -321,7 +296,7 @@ impl MetadataMutation<'_, '_> {
         };
         if self.volume.superblock.attribute_value_storage()
             == xattr_storage::AttributeValueStorage::LocalOnly
-            && let Some(bytes) = staged_xattr_bytes(&self.xattr_updates, block)
+            && let Some(bytes) = self.xattr_updates.get(block)
         {
             let parsed =
                 xattr_storage::parse_external_xattr_block(bytes, block, &self.volume.superblock)?;
@@ -557,7 +532,7 @@ impl MetadataMutation<'_, '_> {
                     self.allocate_cluster()?
                 };
                 let bytes = bound.external_bytes(block, &self.volume.superblock)?;
-                self.stage_xattr_block(block, bytes)?;
+                self.xattr_updates.stage(block, bytes)?;
                 raw_inode.clear_inline_xattr_region()?;
                 raw_inode.set_xattr_block(Some(block))?;
             }
@@ -636,7 +611,7 @@ impl MetadataMutation<'_, '_> {
             &self.volume.superblock,
             updated,
         )?;
-        self.stage_xattr_block(block, bytes)?;
+        self.xattr_updates.stage(block, bytes)?;
         Ok(())
     }
 }
