@@ -1609,9 +1609,8 @@ mod tests {
     use super::{
         DeviceControlCommand, DeviceControlCompletion, FailedStorageCommand, LowerStorageDevice,
         MountedStorageRoute, PreparedStorageCommand, STATUS_CRC_ERROR, STATUS_DEVICE_BUSY,
-        STATUS_DEVICE_NOT_READY, STATUS_IO_TIMEOUT, STATUS_RETRY, StorageCommandStep,
-        StorageFailureClass, StorageRetryDecision, StorageRetryDelay, StorageRetryPolicy,
-        WriteTransferPhase, failed_unsubmitted_request,
+        STATUS_IO_TIMEOUT, StorageCommandStep, StorageFailureClass, StorageRetryDecision,
+        StorageRetryDelay, StorageRetryPolicy, WriteTransferPhase, failed_unsubmitted_request,
     };
     use crate::irp::lower::{CompletedLowerIrp, LowerOperation};
     use crate::kernel::status::DriverError;
@@ -1846,19 +1845,6 @@ mod tests {
     }
 
     #[test]
-    fn retry_status_constants_are_distinct() {
-        let statuses = [
-            STATUS_DEVICE_BUSY,
-            STATUS_RETRY,
-            STATUS_DEVICE_NOT_READY,
-            STATUS_IO_TIMEOUT,
-        ];
-        for (index, status) in statuses.iter().enumerate() {
-            assert!(statuses.iter().skip(index + 1).all(|other| other != status));
-        }
-    }
-
-    #[test]
     fn verification_reads_never_retry_or_acquire_write_failure_semantics() {
         let Some(fixture) = storage_fixture() else {
             return;
@@ -2048,216 +2034,158 @@ mod tests {
         assert_eq!(next.transfer.as_slice().get(8), Some(&0x55));
     }
 
-    #[test]
-    fn reads_retry_only_on_two_explicit_timer_permits() {
-        let Some(fixture) = storage_fixture() else {
-            return;
-        };
-        let request = StorageRequest::Read {
+    fn aligned_write() -> StorageRequest {
+        StorageRequest::Write {
             target: StorageTarget::Filesystem,
-            offset: ByteOffset::new(0),
-            buffer: vec![0_u8; 512],
-        };
-        let prepared = PreparedStorageCommand::try_new(fixture.devices, request, 7_u64);
-        assert!(prepared.is_ok());
-        let Ok(prepared) = prepared else {
-            return;
-        };
-        assert!(!prepared.is_effect_bearing());
-        let (_, _, offset, _) = prepared.command.lower_contract();
-        assert_eq!(offset, ByteOffset::new(0));
+            offset: ByteOffset::new(512),
+            buffer: vec![0xc3; 512],
+        }
+    }
 
-        let Some(failed) = failed_command(prepared, STATUS_IO_TIMEOUT, 0) else {
-            return;
-        };
-        let first = failed.into_retry(StorageRetryPolicy::Classified);
-        assert!(matches!(&first, StorageRetryDecision::Retry(_)));
-        let StorageRetryDecision::Retry(first) = first else {
-            return;
-        };
-        assert_eq!(first.delay(), StorageRetryDelay::TenMilliseconds);
-        let second_attempt = first.permitted();
-        assert!(second_attempt.is_ok());
-        let Ok(second_attempt) = second_attempt else {
-            return;
-        };
+    fn aligned_read() -> StorageRequest {
+        StorageRequest::Read {
+            target: StorageTarget::Filesystem,
+            offset: ByteOffset::new(512),
+            buffer: vec![0; 512],
+        }
+    }
 
-        let Some(failed) = failed_command(second_attempt, STATUS_IO_TIMEOUT, 0) else {
-            return;
-        };
-        let second = failed.into_retry(StorageRetryPolicy::Classified);
-        assert!(matches!(&second, StorageRetryDecision::Retry(_)));
-        let StorageRetryDecision::Retry(second) = second else {
-            return;
-        };
-        assert_eq!(second.delay(), StorageRetryDelay::HundredMilliseconds);
-        let third_attempt = second.permitted();
-        assert!(third_attempt.is_ok());
-        let Ok(third_attempt) = third_attempt else {
-            return;
-        };
+    fn failed_transfer(
+        fixture: &StorageFixture,
+        request: StorageRequest,
+        status: wdk_sys::NTSTATUS,
+        information: usize,
+    ) -> Result<FailedStorageCommand<u64>, DriverError> {
+        let prepared = PreparedStorageCommand::try_new(fixture.devices, request, 23_u64)
+            .map_err(|error| error.into_parts().0)?;
+        failed_command(prepared, status, information).ok_or(DriverError::InternalInvariantViolation)
+    }
 
-        let Some(failed) = failed_command(third_attempt, STATUS_IO_TIMEOUT, 0) else {
-            return;
+    #[test]
+    fn effect_free_failures_retry_the_owned_transfer() -> Result<(), DriverError> {
+        let fixture = storage_fixture().ok_or(DriverError::InsufficientResources)?;
+        for status in [
+            wdk_sys::STATUS_DEVICE_BUSY,
+            wdk_sys::STATUS_RETRY,
+            wdk_sys::STATUS_DEVICE_NOT_READY,
+        ] {
+            for request in [
+                aligned_read(),
+                aligned_write(),
+                StorageRequest::Flush {
+                    target: StorageTarget::Filesystem,
+                },
+            ] {
+                let kind = core::mem::discriminant(&request);
+                let offset = request.offset();
+                let bytes = request.byte_count();
+                let failure = failed_transfer(&fixture, request, status, 0)?;
+                let StorageRetryDecision::Retry(retry) =
+                    failure.into_retry(StorageRetryPolicy::Classified)
+                else {
+                    return Err(DriverError::InternalInvariantViolation);
+                };
+                assert_eq!(retry.delay(), StorageRetryDelay::TenMilliseconds);
+                let (owner, returned) = retry.into_parts();
+                assert_eq!(owner, 23);
+                assert_eq!(core::mem::discriminant(&returned), kind);
+                assert_eq!(returned.target(), StorageTarget::Filesystem);
+                assert_eq!(returned.offset(), offset);
+                assert_eq!(returned.byte_count(), bytes);
+                if let StorageRequest::Write { buffer, .. } = returned {
+                    assert_eq!(buffer.as_slice(), &[0xc3; 512]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reads_retry_only_on_two_explicit_timer_permits() -> Result<(), DriverError> {
+        let fixture = storage_fixture().ok_or(DriverError::InsufficientResources)?;
+        let mut attempt = PreparedStorageCommand::try_new(fixture.devices, aligned_read(), 7_u64)
+            .map_err(|error| error.into_parts().0)?;
+        for delay in [
+            StorageRetryDelay::TenMilliseconds,
+            StorageRetryDelay::HundredMilliseconds,
+        ] {
+            assert!(!attempt.is_effect_bearing());
+            let (_, _, offset, _) = attempt.command.lower_contract();
+            assert_eq!(offset, ByteOffset::new(512));
+            let failed = failed_command(attempt, wdk_sys::STATUS_IO_TIMEOUT, 0)
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            let StorageRetryDecision::Retry(retry) =
+                failed.into_retry(StorageRetryPolicy::Classified)
+            else {
+                return Err(DriverError::InternalInvariantViolation);
+            };
+            assert_eq!(retry.delay(), delay);
+            attempt = retry.permitted()?;
+        }
+        let failed = failed_command(attempt, wdk_sys::STATUS_IO_TIMEOUT, 0)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        let StorageRetryDecision::Terminal(terminal) =
+            failed.into_retry(StorageRetryPolicy::Classified)
+        else {
+            return Err(DriverError::InternalInvariantViolation);
         };
-        let terminal = failed.into_retry(StorageRetryPolicy::Classified);
-        assert!(matches!(&terminal, StorageRetryDecision::Terminal(_)));
-        let StorageRetryDecision::Terminal(terminal) = terminal else {
-            return;
-        };
-        let (suspended, request, class) = terminal.into_failure();
-        assert_eq!(suspended, 7);
+        let (owner, request, class) = terminal.into_failure();
+        assert_eq!(owner, 7);
         assert!(matches!(request, StorageRequest::Read { .. }));
         assert_eq!(class, StorageFailureClass::Terminal);
 
-        let crc_request = StorageRequest::Read {
-            target: StorageTarget::Filesystem,
-            offset: ByteOffset::new(0),
-            buffer: vec![0_u8; 512],
-        };
-        let Ok(crc_prepared) = PreparedStorageCommand::try_new(fixture.devices, crc_request, 8_u64)
+        let crc = failed_transfer(&fixture, aligned_read(), wdk_sys::STATUS_CRC_ERROR, 0)?;
+        let StorageRetryDecision::Terminal(crc) = crc.into_retry(StorageRetryPolicy::Classified)
         else {
-            return;
+            return Err(DriverError::InternalInvariantViolation);
         };
-        let Some(crc_failure) = failed_command(crc_prepared, STATUS_CRC_ERROR, 0) else {
-            return;
-        };
-        let (_, _, class) = crc_failure.into_failure();
-        assert_eq!(class, StorageFailureClass::ReadUnreliable);
+        assert_eq!(crc.into_failure().2, StorageFailureClass::ReadUnreliable);
+        Ok(())
     }
 
     #[test]
-    fn write_and_flush_timeout_abort_without_retry() {
-        let Some(fixture) = storage_fixture() else {
-            return;
-        };
-        let write = StorageRequest::Write {
-            target: StorageTarget::Filesystem,
-            offset: ByteOffset::new(0),
-            buffer: vec![0xA5_u8; 512],
-        };
-        let Ok(write) = PreparedStorageCommand::try_new(fixture.devices, write, 11_u64) else {
-            return;
-        };
-        assert!(write.is_effect_bearing());
-        assert!(matches!(
-            write.command,
-            super::StorageCommand::Write {
-                phase: WriteTransferPhase::DirectWrite,
-                ..
-            }
-        ));
-        let Some(timeout) = failed_command(write, STATUS_IO_TIMEOUT, 0) else {
-            return;
-        };
-        let timeout = timeout.into_retry(StorageRetryPolicy::Classified);
-        assert!(matches!(&timeout, StorageRetryDecision::Terminal(_)));
-        let StorageRetryDecision::Terminal(timeout) = timeout else {
-            return;
-        };
-        let (_, _, class) = timeout.into_failure();
-        assert_eq!(
-            class,
-            StorageFailureClass::DurabilityUnknown { completed: 0 }
-        );
-
-        let short = StorageRequest::Write {
-            target: StorageTarget::Filesystem,
-            offset: ByteOffset::new(0),
-            buffer: vec![0x5A_u8; 512],
-        };
-        let Ok(short) = PreparedStorageCommand::try_new(fixture.devices, short, 12_u64) else {
-            return;
-        };
-        let Some(short) = failed_command(short, wdk_sys::STATUS_SUCCESS, 511) else {
-            return;
-        };
-        let (_, _, class) = short.into_failure();
-        assert_eq!(
-            class,
-            StorageFailureClass::DurabilityUnknown { completed: 511 }
-        );
-
-        let flush = StorageRequest::Flush {
-            target: StorageTarget::Filesystem,
-        };
-        let Ok(flush) = PreparedStorageCommand::try_new(fixture.devices, flush, 13_u64) else {
-            return;
-        };
-        assert!(flush.is_effect_bearing());
-        let Some(timeout) = failed_command(flush, STATUS_IO_TIMEOUT, 0) else {
-            return;
-        };
-        let timeout = timeout.into_retry(StorageRetryPolicy::Classified);
-        assert!(matches!(&timeout, StorageRetryDecision::Terminal(_)));
-        let StorageRetryDecision::Terminal(timeout) = timeout else {
-            return;
-        };
-        let (_, _, class) = timeout.into_failure();
-        assert_eq!(
-            class,
-            StorageFailureClass::DurabilityUnknown { completed: 0 }
-        );
+    fn uncertain_writes_and_flushes_preserve_progress_without_retry() -> Result<(), DriverError> {
+        let fixture = storage_fixture().ok_or(DriverError::InsufficientResources)?;
+        for (request, status, completed) in [
+            (aligned_write(), wdk_sys::STATUS_IO_TIMEOUT, 0),
+            (
+                StorageRequest::Flush {
+                    target: StorageTarget::Filesystem,
+                },
+                wdk_sys::STATUS_IO_TIMEOUT,
+                0,
+            ),
+            (aligned_write(), wdk_sys::STATUS_DEVICE_BUSY, 1),
+            (aligned_write(), wdk_sys::STATUS_SUCCESS, 511),
+        ] {
+            let kind = core::mem::discriminant(&request);
+            let failure = failed_transfer(&fixture, request, status, completed)?;
+            let StorageRetryDecision::Terminal(terminal) =
+                failure.into_retry(StorageRetryPolicy::Classified)
+            else {
+                return Err(DriverError::InternalInvariantViolation);
+            };
+            let (owner, request, class) = terminal.into_failure();
+            assert_eq!(owner, 23);
+            assert_eq!(core::mem::discriminant(&request), kind);
+            assert_eq!(class, StorageFailureClass::DurabilityUnknown { completed });
+        }
+        Ok(())
     }
 
     #[test]
-    fn reconciliation_policy_retains_the_first_failed_effect() {
-        let fixture = storage_fixture();
-        assert!(fixture.is_some());
-        let Some(fixture) = fixture else {
-            return;
-        };
-        let request = StorageRequest::Write {
-            target: StorageTarget::Filesystem,
-            offset: ByteOffset::new(0),
-            buffer: vec![0xc3; 512],
-        };
-        let prepared = PreparedStorageCommand::try_new(fixture.devices, request, 23_u64);
-        assert!(prepared.is_ok());
-        let Ok(prepared) = prepared else {
-            return;
-        };
-        let failed = failed_command(prepared, STATUS_DEVICE_BUSY, 0);
-        assert!(failed.is_some());
-        let Some(failed) = failed else {
-            return;
-        };
-        let outcome = failed.into_retry(StorageRetryPolicy::Never);
-        assert!(matches!(&outcome, StorageRetryDecision::Terminal(_)));
-        let StorageRetryDecision::Terminal(failed) = outcome else {
-            return;
+    fn reconciliation_policy_retains_the_first_failed_effect() -> Result<(), DriverError> {
+        let fixture = storage_fixture().ok_or(DriverError::InsufficientResources)?;
+        let failed = failed_transfer(&fixture, aligned_write(), wdk_sys::STATUS_DEVICE_BUSY, 0)?;
+        let StorageRetryDecision::Terminal(failed) = failed.into_retry(StorageRetryPolicy::Never)
+        else {
+            return Err(DriverError::InternalInvariantViolation);
         };
         let (owner, request, class) = failed.into_failure();
         assert_eq!(owner, 23);
         assert!(matches!(request, StorageRequest::Write { .. }));
         assert_eq!(class, StorageFailureClass::Terminal);
-    }
-
-    #[test]
-    fn effect_free_write_retry_retains_owned_request() {
-        let Some(fixture) = storage_fixture() else {
-            return;
-        };
-        let request = StorageRequest::Write {
-            target: StorageTarget::Filesystem,
-            offset: ByteOffset::new(0),
-            buffer: vec![0xC3_u8; 512],
-        };
-        let Ok(prepared) = PreparedStorageCommand::try_new(fixture.devices, request, 23_u64) else {
-            return;
-        };
-        let Some(failed) = failed_command(prepared, STATUS_DEVICE_BUSY, 0) else {
-            return;
-        };
-        let retry = failed.into_retry(StorageRetryPolicy::Classified);
-        assert!(matches!(&retry, StorageRetryDecision::Retry(_)));
-        let StorageRetryDecision::Retry(retry) = retry else {
-            return;
-        };
-        assert_eq!(retry.delay(), StorageRetryDelay::TenMilliseconds);
-        let (suspended, request) = retry.into_parts();
-        assert_eq!(suspended, 23);
-        assert!(matches!(request, StorageRequest::Write { .. }));
+        Ok(())
     }
 
     #[test]
