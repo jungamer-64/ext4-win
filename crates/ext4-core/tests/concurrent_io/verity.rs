@@ -82,11 +82,18 @@ fn verity_covers_staged_ordered_and_journaled_file_images() -> Result<()> {
         let file = fixture.a;
         fixture.disk.encode_inode(NodeId::File(file), flags, None)?;
         fixture.cache = MetadataCache::try_new(&fixture.epoch)?;
+        // Cover the maximum 16,128-byte appended signature as well as a short one.
+        // These are synthetic framing bytes, not signature trust fixtures.
+        let signature = if flags == 0x0008_0000 {
+            FsveritySignature::new(&vec![0x5a; 16_128])?
+        } else {
+            FsveritySignature::new(&[0x30, 2, 5, 0])?
+        };
         let enable = FsverityEnable::new(
             FsverityHashAlgorithm::Sha256,
             FsverityBlockSize::new(4096)?,
-            FsveritySalt::empty(),
-            FsveritySignature::new(&[0x30, 2, 5, 0])?,
+            FsveritySalt::new(&[1, 2, 3])?,
+            signature,
         );
         let created = fixture.mutate(|pass| {
             let target = pass.file(file)?;

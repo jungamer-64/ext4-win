@@ -1064,6 +1064,7 @@ impl EpochReadView<'_, '_> {
             crypto,
         )?;
         let descriptor = FsverityDescriptor::parse(&descriptor_image)?;
+        drop(descriptor_image);
         let layout = Ext4VerityMetadataLayout::from_metadata_end(
             file.size(),
             block_size,
