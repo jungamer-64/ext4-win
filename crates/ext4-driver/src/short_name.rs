@@ -703,6 +703,50 @@ pub(crate) fn has_stored_linkset(xattrs: &XattrSet) -> bool {
         .is_some()
 }
 
+/// The checked update needed after forgetting an exact link.
+#[derive(Debug)]
+enum LinksetRemoval {
+    /// No entry matched; keep the original stored bytes.
+    Unchanged,
+    /// Every entry matched; remove the entire attribute.
+    RemoveAttribute,
+    /// Matching entries were discarded, preserving each survivor verbatim.
+    Survivors(DriverVec<u8>),
+}
+
+/// Validates a whole linkset before retaining any encoded records.
+/// # Errors
+/// Returns malformed linkset data or a failed allocation for a mixed set of survivors.
+fn linkset_without(bytes: &[u8], parent: u32, name: &[u8]) -> DriverResult<LinksetRemoval> {
+    // Forgetting a link retires its exact spelling even in a stale parent incarnation.
+    let removes = |record: &LinkRecord<'_>| record.parent == parent && record.name == name;
+    let mut removed = false;
+    let mut retained = false;
+    records(bytes, |record| {
+        if removes(&record) {
+            removed = true;
+        } else {
+            retained = true;
+        }
+        Ok(())
+    })?;
+    if !removed {
+        return Ok(LinksetRemoval::Unchanged);
+    }
+    if !retained {
+        return Ok(LinksetRemoval::RemoveAttribute);
+    }
+
+    let mut survivors = DriverVec::try_copied_from_slice(&VERSION)?;
+    records(bytes, |record| {
+        if !removes(&record) {
+            survivors.try_extend_from_copy_slice(record.encoded)?;
+        }
+        Ok(())
+    })?;
+    Ok(LinksetRemoval::Survivors(survivors))
+}
+
 /// Removes only this link's projection while the inode is still staged and live.
 /// # Errors
 /// Returns malformed records, inode policy, allocation or xattr staging failures.
@@ -717,24 +761,20 @@ pub(crate) fn forget(
     let Some(value) = xattrs.get(&key) else {
         return Ok(());
     };
-    let mut bytes = DriverVec::try_copied_from_slice(&VERSION)?;
-    let mut removed = false;
-    records(value.bytes(), |record| {
-        if record.parent == NodeId::Directory(parent).inode().as_u32()
-            && record.name == name.bytes()
-        {
-            removed = true;
-        } else {
-            bytes.try_extend_from_copy_slice(record.encoded)?;
-        }
-        Ok(())
-    })?;
+    let change = linkset_without(
+        value.bytes(),
+        NodeId::Directory(parent).inode().as_u32(),
+        name.bytes(),
+    )?;
     drop(xattrs);
-    if removed {
-        let selected = mutation.node(node)?;
-        if bytes.len() == VERSION.len() {
+    match change {
+        LinksetRemoval::Unchanged => {}
+        LinksetRemoval::RemoveAttribute => {
+            let selected = mutation.node(node)?;
             mutation.remove_xattr(selected, &key)?;
-        } else {
+        }
+        LinksetRemoval::Survivors(bytes) => {
+            let selected = mutation.node(node)?;
             mutation.set_xattr(selected, key, XattrValue::new(bytes.as_slice())?)?;
         }
     }
@@ -748,6 +788,55 @@ pub(crate) fn forget(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_a_link_checks_the_full_set_and_preserves_only_exact_survivors() {
+        let result = (|| -> DriverResult<()> {
+            let current = b"\x02\0\0\0\x07\0\0\0\x03\0\x05oneONE~1";
+            let stale = b"\x02\0\0\0\x06\0\0\0\x03\0\x05oneOLD~1";
+            let foreign = b"\x03\0\0\0\x09\0\0\0\x03\0\x05oneFAR~1";
+            let other = b"\x02\0\0\0\x07\0\0\0\x03\0\x05twoTWO~1";
+
+            assert!(matches!(
+                linkset_without(&VERSION, 2, b"one")?,
+                LinksetRemoval::Unchanged
+            ));
+            let mut bytes = DriverVec::try_copied_from_slice(&VERSION)?;
+            bytes.try_extend_from_copy_slice(current)?;
+            bytes.try_extend_from_copy_slice(stale)?;
+            assert!(matches!(
+                linkset_without(bytes.as_slice(), 2, b"ONE")?,
+                LinksetRemoval::Unchanged
+            ));
+            assert!(matches!(
+                linkset_without(bytes.as_slice(), 2, b"one")?,
+                LinksetRemoval::RemoveAttribute
+            ));
+            bytes.try_extend_from_copy_slice(foreign)?;
+            bytes.try_extend_from_copy_slice(other)?;
+            let LinksetRemoval::Survivors(survivors) =
+                linkset_without(bytes.as_slice(), 2, b"one")?
+            else {
+                return Err(DriverError::InternalInvariantViolation);
+            };
+            let mut expected = DriverVec::try_copied_from_slice(&VERSION)?;
+            expected.try_extend_from_copy_slice(foreign)?;
+            expected.try_extend_from_copy_slice(other)?;
+            assert_eq!(survivors, expected);
+
+            let truncated = bytes
+                .as_slice()
+                .split_last()
+                .ok_or(DriverError::InvalidWindowsMetadata)?
+                .1;
+            assert!(matches!(
+                linkset_without(truncated, 2, b"absent"),
+                Err(DriverError::InvalidWindowsMetadata)
+            ));
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
 
     #[test]
     fn candidates_are_dos_components_with_sequence_and_extension() {
