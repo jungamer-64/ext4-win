@@ -60,6 +60,34 @@ pub(crate) struct ExternalJournalCandidates {
 }
 
 impl ExternalJournalCandidates {
+    fn empty() -> Self {
+        Self {
+            candidates: DriverVec::new(),
+            matched_index: None,
+        }
+    }
+
+    /// A device can have multiple interface paths but must receive only one shared probe.
+    /// # Errors
+    /// Allocation failure must stop discovery since skipping a distinct device can hide an ambiguous match.
+    fn consider(
+        &mut self,
+        filesystem_base: NonNull<c_void>,
+        candidate: SharedExternalJournalCandidate,
+    ) -> DriverResult<()> {
+        if candidate.base_identity == filesystem_base
+            || self
+                .candidates
+                .iter()
+                .any(|existing| existing.base_identity == candidate.base_identity)
+        {
+            return Ok(());
+        }
+        self.candidates
+            .try_push_owned(candidate)
+            .map_err(|error| error.into_parts().0)
+    }
+
     /// Scans visible and hidden volume interfaces, excluding aliases of the filesystem or a prior
     /// candidate. Interfaces that cannot be opened for a shared probe are skipped.
     /// # Errors
@@ -68,7 +96,7 @@ impl ExternalJournalCandidates {
     #[cfg(not(test))]
     pub(crate) fn enumerate(filesystem: KernelDevice) -> DriverResult<Self> {
         let filesystem_base = base_device_identity(filesystem)?;
-        let mut candidates: DriverVec<SharedExternalJournalCandidate> = DriverVec::new();
+        let mut candidates = Self::empty();
         for class in [VolumeInterfaceClass::Visible, VolumeInterfaceClass::Hidden] {
             let mut list = VolumeInterfaces::enumerate(class)
                 .map_err(|_| DriverError::ExternalJournalDiscoveryFailed)?;
@@ -77,26 +105,11 @@ impl ExternalJournalCandidates {
                 .map_err(|_| DriverError::ExternalJournalDiscoveryFailed)?
             {
                 if let Some(candidate) = open_shared_candidate(path)? {
-                    let duplicate = candidate.base_identity == filesystem_base
-                        || candidates
-                            .iter()
-                            .any(|existing| existing.base_identity == candidate.base_identity);
-                    let push_result = if duplicate {
-                        Ok(())
-                    } else {
-                        candidates.try_push_owned(candidate)
-                    };
-                    if let Err(error) = push_result {
-                        let (driver_error, _candidate) = error.into_parts();
-                        return Err(driver_error);
-                    }
+                    candidates.consider(filesystem_base, candidate)?;
                 }
             }
         }
-        Ok(Self {
-            candidates,
-            matched_index: None,
-        })
+        Ok(candidates)
     }
 
     /// Unit-test builds cannot call the live PnP manager.
@@ -445,31 +458,88 @@ fn release_file_and_handle(file_object: NonNull<wdk_sys::FILE_OBJECT>, handle: w
     reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
 )]
 mod tests {
-    use super::DriverError;
-    use crate::memory;
+    use super::{
+        DriverError, DriverResult, DriverVec, ExternalJournalCandidates, KernelDevice,
+        SharedExternalJournalCandidate,
+    };
+    use core::ptr::NonNull;
 
+    /// # Errors
+    /// Propagates candidate allocation and selection failures for the two distinct journal volumes.
     #[test]
     #[expect(
-        unsafe_code,
-        reason = "the test passes a boxed DEVICE_OBJECT as a raw kernel device to the host discovery guard"
+        clippy::panic_in_result_fn,
+        reason = "assertions check retained device and path identities after discovery, independently of fallible path allocation"
     )]
-    fn live_discovery_is_not_forged_by_host_tests() {
-        let Ok(mut device_fixture) =
-            memory::boxed_try_with(|| Ok(wdk_sys::DEVICE_OBJECT::default()))
-        else {
-            return;
+    #[expect(
+        unsafe_code,
+        reason = "the fixture borrows stable top devices to compare their identities against distinct underlying volume identities"
+    )]
+    fn journal_selection_excludes_aliases_and_requires_one_matching_volume() -> DriverResult<()> {
+        let mut first = wdk_sys::DEVICE_OBJECT::default();
+        let mut second = wdk_sys::DEVICE_OBJECT::default();
+        let mut alias = wdk_sys::DEVICE_OBJECT::default();
+        let mut file = wdk_sys::FILE_OBJECT::default();
+        let file_object = NonNull::from(&mut file);
+        let mut filesystem = wdk_sys::DEVICE_OBJECT::default();
+        let filesystem_base = NonNull::from(&mut filesystem).cast();
+        let device = |raw: &mut wdk_sys::DEVICE_OBJECT| {
+            // SAFETY: These fixtures stay in scope through selection. The actor compares
+            // identities only and never issues a request to the stack devices.
+            unsafe { KernelDevice::from_raw(core::ptr::from_mut(raw)) }
+                .ok_or(DriverError::InvalidParameter)
         };
-        let device = unsafe {
-            // SAFETY: The boxed DEVICE_OBJECT remains alive through the host-guard call.
-            super::KernelDevice::from_raw(device_fixture.as_mut())
+        let first = device(&mut first)?;
+        let second = device(&mut second)?;
+        let alias = device(&mut alias)?;
+        let first_base = NonNull::new(first.as_ptr())
+            .ok_or(DriverError::InvalidParameter)?
+            .cast();
+        let second_base = NonNull::new(second.as_ptr())
+            .ok_or(DriverError::InvalidParameter)?
+            .cast();
+        let discover = || -> DriverResult<ExternalJournalCandidates> {
+            let mut candidates = ExternalJournalCandidates::empty();
+            for (path, device, base_identity) in [
+                (b'F', first, filesystem_base),
+                (b'A', first, first_base),
+                (b'B', second, second_base),
+                (b'C', alias, second_base),
+            ] {
+                candidates.consider(
+                    filesystem_base,
+                    SharedExternalJournalCandidate {
+                        path: DriverVec::try_copied_from_slice(&[u16::from(path), 0])?,
+                        _file_object: file_object,
+                        device,
+                        base_identity,
+                    },
+                )?;
+            }
+            Ok(candidates)
         };
-        assert!(device.is_some());
-        let Some(device) = device else {
-            return;
-        };
+
+        let unmatched = discover()?;
+        assert_eq!(unmatched.len(), 2);
+        assert_eq!(unmatched.device(0), Some(first));
+        assert_eq!(unmatched.device(1), Some(second));
         assert!(matches!(
-            super::ExternalJournalCandidates::enumerate(device),
-            Err(DriverError::ExternalJournalDiscoveryFailed)
+            unmatched.into_selected(),
+            Err(DriverError::ExternalJournalNotFound)
         ));
+
+        let mut unique = discover()?;
+        unique.record_match(1)?;
+        let selected = unique.into_selected()?;
+        assert_eq!(selected.base_identity, second_base);
+        assert_eq!(selected.path.as_slice(), &[u16::from(b'B'), 0]);
+
+        let mut ambiguous = discover()?;
+        ambiguous.record_match(0)?;
+        assert_eq!(
+            ambiguous.record_match(1),
+            Err(DriverError::ExternalJournalAmbiguous)
+        );
+        Ok(())
     }
 }
