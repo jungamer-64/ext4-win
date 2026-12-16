@@ -327,13 +327,11 @@ fn metadata_image<'a>(
         Some(index) => index,
         None => {
             let block_size = volume.superblock.block_size();
-            let mut bytes = memory::repeated_vec(
-                0,
-                usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
-            )?;
-            volume
+            let length =
+                usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+            let bytes = volume
                 .device
-                .read_exact_at(block_size.offset_of(block)?, &mut bytes)?;
+                .read_copied_mount_window(block_size.offset_of(block)?, length)?;
             metadata.try_push(JournalBlock::new(block, bytes))?;
             metadata
                 .len()
