@@ -1325,24 +1325,54 @@ fn source_snapshot(repository_root: &Path) -> TaskResult<SourceSnapshot> {
     for relative_path in relative_paths {
         let absolute_path = repository_root.join(Path::new(&relative_path));
         let contents = if absolute_path.is_file() {
-            Some(fs::read(&absolute_path)?)
+            Some(hash_source_contents(fs::File::open(&absolute_path)?)?)
         } else {
             None
         };
-        hash_source_record(&mut hasher, &relative_path, contents.as_deref());
+        hash_source_record(&mut hasher, &relative_path, contents);
     }
     Ok(SourceSnapshot(hasher.finalize().into()))
 }
 
+/// Hashes the observed bytes of one opened source to EOF and counts those same bytes.
+///
+/// # Errors
+/// Returns a terminal read failure or an unrepresentable byte count.
+fn hash_source_contents(mut reader: impl io::Read) -> io::Result<(usize, [u8; 32])> {
+    let mut hasher = Sha256::new();
+    let mut len = 0_usize;
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let count = match reader.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            return Ok((len, hasher.finalize().into()));
+        }
+        let bytes = buffer
+            .get(..count)
+            .ok_or_else(|| io::Error::other("source read exceeded its buffer"))?;
+        len = len
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("source snapshot byte count overflow"))?;
+        hasher.update(bytes);
+    }
+}
+
 /// Adds one unambiguous path and file-state record to a source snapshot.
-fn hash_source_record(hasher: &mut Sha256, relative_path: &str, contents: Option<&[u8]>) {
+fn hash_source_record(
+    hasher: &mut Sha256,
+    relative_path: &str,
+    contents: Option<(usize, [u8; 32])>,
+) {
     hasher.update(relative_path.len().to_le_bytes());
     hasher.update(relative_path.as_bytes());
     match contents {
-        Some(bytes) => {
+        Some((len, digest)) => {
             hasher.update([1]);
-            hasher.update(bytes.len().to_le_bytes());
-            hasher.update(Sha256::digest(bytes));
+            hasher.update(len.to_le_bytes());
+            hasher.update(digest);
         }
         None => hasher.update([0]),
     }
@@ -1620,6 +1650,125 @@ mod tests {
         );
         assert!(required_version_line(report, "host:").is_err());
     }
+
+    /// Compares the selected Git inputs to the original buffered record framing.
+    #[test]
+    fn source_snapshot_matches_whole_file_framing() -> TaskResult<()> {
+        let repository_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()?;
+        let directory = create_task_directory(&repository_root, "source-stream-test")?;
+        let verification = (|| -> TaskResult<()> {
+            let mut initialize = Command::new("git");
+            initialize.current_dir(&directory).args(["init", "--quiet"]);
+            run_checked(initialize, "streaming source fixture initialization")?;
+
+            fs::create_dir(directory.join("crates"))?;
+            fs::write(directory.join("Cargo.toml"), b"")?;
+            fs::write(directory.join(".gitignore"), b"/crates/ignored.rs\n")?;
+            fs::write(directory.join("crates/ignored.rs"), b"ignored bytes")?;
+            let large: Vec<_> = (0_u32..6200)
+                .flat_map(u32::to_le_bytes)
+                .take(24_613)
+                .collect();
+            fs::write(directory.join("crates/large.rs"), &large)?;
+            let missing = directory.join("crates/missing.rs");
+            fs::write(&missing, b"staged then removed")?;
+            let mut add = Command::new("git");
+            add.current_dir(&directory)
+                .args(["add", "--", "crates/missing.rs"]);
+            run_checked(add, "streaming source fixture staging")?;
+            fs::remove_file(&missing)?;
+
+            let mut buffered = Sha256::new();
+            for (path, bytes) in [
+                ("Cargo.toml", Some(b"".as_slice())),
+                ("crates/large.rs", Some(large.as_slice())),
+                ("crates/missing.rs", None),
+            ] {
+                buffered.update(path.len().to_le_bytes());
+                buffered.update(path.as_bytes());
+                if let Some(bytes) = bytes {
+                    buffered.update([1]);
+                    buffered.update(bytes.len().to_le_bytes());
+                    buffered.update(Sha256::digest(bytes));
+                } else {
+                    buffered.update([0]);
+                }
+            }
+            let expected = SourceSnapshot(buffered.finalize().into());
+            let actual = source_snapshot(&directory)?;
+            if actual != expected {
+                return Err(
+                    io::Error::other("source records differ from the buffered snapshot").into(),
+                );
+            }
+            fs::create_dir(&missing)?;
+            if source_snapshot(&directory)? != expected {
+                return Err(io::Error::other(
+                    "a tracked directory must remain an absent-content record",
+                )
+                .into());
+            }
+            Ok(())
+        })();
+        let cleanup = remove_task_directory(&repository_root, &directory, "source-stream-test");
+        combine_verification_and_cleanup(verification, cleanup)
+    }
+
+    /// Alternates interruptions and short reads and can fail instead of returning EOF.
+    struct SourceReadFixture<'a> {
+        /// Bytes not yet returned to the reader.
+        remaining: &'a [u8],
+        /// Whether to interrupt the next read.
+        interrupt: bool,
+        /// Whether the completed prefix is followed by a terminal I/O error.
+        fail: bool,
+    }
+
+    impl io::Read for SourceReadFixture<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if core::mem::take(&mut self.interrupt) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let target = buffer
+                .get_mut(..buffer.len().min(3))
+                .ok_or_else(|| io::Error::other("source test buffer range"))?;
+            let count = io::Read::read(&mut self.remaining, target)?;
+            if count != 0 {
+                self.interrupt = true;
+            } else if self.fail {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "synthetic source read failure",
+                ));
+            }
+            Ok(count)
+        }
+    }
+
+    /// Retries interrupted short reads and never publishes a partial record after a hard error.
+    #[test]
+    fn source_stream_retries_interruptions_and_returns_terminal_read_errors() {
+        let bytes = b"streamed source bytes";
+        let expected: (usize, [u8; 32]) = (bytes.len(), Sha256::digest(bytes).into());
+        let stream = |fail| SourceReadFixture {
+            remaining: bytes,
+            interrupt: true,
+            fail,
+        };
+        assert_eq!(hash_source_contents(stream(false)).ok(), Some(expected));
+        assert_eq!(
+            hash_source_contents(stream(true))
+                .err()
+                .map(|error| (error.kind(), error.to_string())),
+            Some((
+                io::ErrorKind::PermissionDenied,
+                "synthetic source read failure".to_owned(),
+            ))
+        );
+    }
+
     /// Snapshot records distinguish content changes, missing files, and path changes.
     #[test]
     fn source_records_bind_path_state_and_content() {
@@ -1631,7 +1780,11 @@ mod tests {
     /// Returns the digest of one normalized source record.
     fn record_digest(path: &str, contents: Option<&[u8]>) -> [u8; 32] {
         let mut hasher = Sha256::new();
-        hash_source_record(&mut hasher, path, contents);
+        hash_source_record(
+            &mut hasher,
+            path,
+            contents.map(|bytes| (bytes.len(), Sha256::digest(bytes).into())),
+        );
         hasher.finalize().into()
     }
 }
