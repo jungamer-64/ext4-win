@@ -195,7 +195,7 @@ impl WindowsName {
     ///
     /// # Errors
     /// Reports unpaired surrogates and length overflow during the first pass. Reserving the
-    /// encoded bytes, writing them and validating or copying the ext4 component can fail.
+    /// encoded bytes, writing them and transferring them to the validated ext4 owner can fail.
     pub(crate) fn to_ext4(&self) -> DriverResult<Ext4Name> {
         let (length, chars) = Self::ext4_chars(self.utf16.iter().copied())?;
         let mut bytes = DriverVec::try_with_capacity(length)?;
@@ -207,7 +207,7 @@ impl WindowsName {
                     .map_err(|error| error.into_parts().0)?;
             }
         }
-        Ok(Ext4Name::new(bytes.as_slice())?)
+        bytes.into_ext4_name()
     }
 
     /// Returns the UTF-16 Windows name.
@@ -521,6 +521,23 @@ mod tests {
         let wire = full.to_ext4()?;
         assert_eq!(wire.bytes().len(), 255);
         assert_eq!(WindowsName::from_ext4(&wire)?, full);
+        Ok(())
+    }
+
+    #[test]
+    fn windows_name_preserves_ext4_length_and_unicode_error_order() -> super::DriverResult<()> {
+        let ascii = WindowsName::from_utf16(&[0x0041, 0x002d, 0x0031])?;
+        assert_eq!(ascii.to_ext4()?.bytes(), b"A-1");
+
+        let mut units = super::DriverVec::try_repeated_copy(0x754c_u16, 86)?;
+        let too_long = WindowsName::from_utf16(units.as_slice())?;
+        assert_eq!(
+            too_long.to_ext4(),
+            Err(super::DriverError::Core(ext4_core::Error::InvalidName))
+        );
+        units.try_push(0xd800)?;
+        let unpaired = WindowsName::from_utf16(units.as_slice())?;
+        assert_eq!(unpaired.to_ext4(), Err(super::DriverError::InvalidName));
         Ok(())
     }
 

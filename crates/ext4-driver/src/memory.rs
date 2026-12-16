@@ -294,6 +294,16 @@ impl<T> KernelVec<T, Global> {
     }
 }
 
+impl KernelVec<u8, Global> {
+    /// Transfers component bytes to ext4's validated name owner without exposing a raw vector.
+    /// Both owners use the same global allocator.
+    /// # Errors
+    /// Returns the ext4 validation or compact-copy error in the driver error domain.
+    pub(crate) fn into_ext4_name(self) -> DriverResult<ext4_core::Ext4Name> {
+        ext4_core::Ext4Name::from_owned(self.inner).map_err(DriverError::from)
+    }
+}
+
 /// Builds one fully initialized standard vector for an external ownership boundary.
 ///
 /// Most driver code uses [`KernelVec`] so later growth cannot allocate accidentally. Core storage

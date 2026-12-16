@@ -48,6 +48,21 @@ impl Ext4Name {
         })
     }
 
+    /// Validates an owned name and reuses its allocation when it has no spare capacity.
+    /// Larger caller buffers are copied so a component does not retain unused capacity.
+    /// # Errors
+    /// Returns an error if [`Self::validate_bytes`] rejects the name or a compact copy cannot
+    /// allocate.
+    pub fn from_owned(bytes: Vec<u8>) -> Result<Self> {
+        Self::validate_bytes(&bytes)?;
+        let bytes = if bytes.len() == bytes.capacity() {
+            bytes
+        } else {
+            memory::copied_slice(&bytes)?
+        };
+        Ok(Self { bytes })
+    }
+
     /// Stores a raw on-disk dirent name.
     ///
     /// Encrypted ext4 directories can contain ciphertext bytes that are not
@@ -189,6 +204,32 @@ mod tests {
         for bytes in [b"x".as_slice(), "caf\u{e9}".as_bytes(), longest.as_slice()] {
             Ext4Name::validate_bytes(bytes)?;
             assert_eq!(Ext4Name::new(bytes)?.bytes(), bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn owned_components_reuse_exact_storage_without_retaining_a_larger_buffer() -> Result<()> {
+        let exact = memory::copied_slice("caf\u{e9}".as_bytes())?;
+        let original = exact.as_ptr();
+        let name = Ext4Name::from_owned(exact)?;
+        assert_eq!(name.bytes().as_ptr(), original);
+        assert_eq!(name.bytes(), "caf\u{e9}".as_bytes());
+
+        let mut spare = memory::repeated_vec(b'x', 1024)?;
+        spare.truncate(1);
+        let oversized = spare.as_ptr();
+        let name = Ext4Name::from_owned(spare)?;
+        assert_eq!(name.bytes(), b"x");
+        assert_ne!(name.bytes().as_ptr(), oversized);
+        assert_eq!(name.bytes.capacity(), name.bytes.len());
+
+        let long = [b'y'; 256];
+        for bytes in [b"".as_slice(), b"with/slash", b"with\0nul", &long, &[0xff]] {
+            assert_eq!(
+                Ext4Name::from_owned(memory::copied_slice(bytes)?),
+                Ext4Name::new(bytes)
+            );
         }
         Ok(())
     }
