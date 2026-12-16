@@ -101,10 +101,11 @@ struct GeneratedMappings {
 /// # Errors
 /// Returns source, parser, conversion or normalization-conformance failure.
 fn build(cache: &Path) -> GenerationResult<Vec<u8>> {
-    // Retain the source texts and parsed maps through conformance, but not table encoding.
     let (assigned, mappings) = {
-        let sources = source::load(cache)?;
+        let mut sources = source::load(cache)?;
         let properties = parse_properties(&sources)?;
+        // The parsed properties own their scalars; only conformance still needs source text.
+        sources.retain(|name, _| *name == "NormalizationTest.txt");
         let mappings = generate_mappings(&properties)?;
         validate_normalization(
             &properties,
