@@ -201,10 +201,16 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
     /// Propagates image allocation and primary read errors, invalid free counters, and
     /// failures encoding the label, error flag, write time or final checksum.
     fn updated_superblock_bytes(&mut self, write_time: Option<Ext4Timestamp>) -> Result<Vec<u8>> {
-        let mut bytes = memory::repeated_vec(0_u8, 1024)?;
-        self.volume
-            .device
-            .read_exact_at(ByteOffset::new(SUPERBLOCK_OFFSET), &mut bytes)?;
+        let offset = ByteOffset::new(SUPERBLOCK_OFFSET);
+        let mut bytes = if write_time.is_some() {
+            self.volume
+                .device
+                .read_copied_exact_unstamped(1024, || Ok(offset))?
+        } else {
+            let mut bytes = memory::repeated_vec(0_u8, 1024)?;
+            self.volume.device.read_exact_at(offset, &mut bytes)?;
+            bytes
+        };
         self.volume
             .superblock
             .apply_free_cluster_delta_to_raw(&mut bytes, self.free_clusters_delta)?;

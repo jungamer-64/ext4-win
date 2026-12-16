@@ -282,6 +282,55 @@ pub(super) fn durable_label_change(
 }
 
 #[test]
+fn dirty_primary_label_resolves_without_a_second_lower_read() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let home = *fixture
+        .disk
+        .filesystem
+        .first_chunk::<4096>()
+        .ok_or(Error::DeviceRange)?;
+    let label = Ext4VolumeLabel::new(b"committed")?;
+    let (ticket, durable) = durable_label_change(&mut fixture)?;
+    let visibility = fixture
+        .coordinator
+        .acquire_visibility(ticket)
+        .ok_or(Error::ClusterReferenceConflict)?;
+    let (dirty, checkpoint) = durable
+        .publish(visibility, &mut fixture.coordinator)
+        .map_err(|(error, _durable)| error)?
+        .into_parts();
+    assert_eq!(dirty.identity().label(), label);
+    assert_eq!(fixture.disk.filesystem.first_chunk::<4096>(), Some(&home));
+
+    // A second resolution may use the published overlay, but cannot commit before checkpoint.
+    let effects = fixture.disk.storage_effects;
+    let next = fixture.coordinator.admit_mutation()?;
+    let mut ready =
+        MutationResolveOperation::new(&fixture.profile).accept(OperationEvent::Admitted)?;
+    let mut cache = MetadataCache::default();
+    let mut crypto = PlainCrypto;
+    let result = {
+        let mut pass = ready.begin_pass(
+            fixture.coordinator.mutation_context(cache.access(&dirty))?,
+            Ext4Timestamp::from_seconds(3),
+            &mut crypto,
+        )?;
+        pass.set_volume_label(Ext4VolumeLabel::new(b"not-committed")?)?;
+        pass.resolve(next, &fixture.coordinator)
+    };
+    let MutationResolveTransition::Complete(resolved) = ready.finish(result) else {
+        return Err(Error::DeviceIo);
+    };
+    drop(resolved?);
+    assert!(fixture.coordinator.acquire_commit(next)?.is_none());
+    assert_eq!(fixture.disk.storage_effects, effects);
+    drop(checkpoint);
+    fixture.remount()?;
+    assert_eq!(fixture.epoch.identity().label(), label);
+    Ok(())
+}
+
+#[test]
 fn failed_or_foreign_commit_flush_cannot_publish() -> Result<()> {
     for wrong_target in [false, true] {
         let mut fixture = Fixture::new()?;
