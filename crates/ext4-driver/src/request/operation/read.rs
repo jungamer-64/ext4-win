@@ -645,19 +645,10 @@ impl MountedVolumeOperation for ReadRequestOperation {
         failure: StorageFailureClass,
         access: &mut MountedVolumeAccess<'_>,
     ) {
-        if matches!(
-            failure,
-            StorageFailureClass::DurabilityUnknown { .. } | StorageFailureClass::ReadUnreliable
-        ) {
-            match failure {
-                StorageFailureClass::ReadUnreliable => {
-                    access.record_read_unreliable();
-                }
-                StorageFailureClass::DurabilityUnknown { .. } => {
-                    access.record_durability_unknown();
-                }
-                StorageFailureClass::Terminal => {}
-            }
+        match failure {
+            StorageFailureClass::ReadUnreliable => access.record_read_unreliable(),
+            StorageFailureClass::DurabilityUnknown { .. } => access.record_durability_unknown(),
+            StorageFailureClass::Terminal => {}
         }
     }
 }

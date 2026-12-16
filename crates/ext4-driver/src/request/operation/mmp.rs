@@ -2,6 +2,11 @@
 use super::*;
 
 impl MountedVolumeOperation for ext4_core::MmpOperation {
+    #[cfg(not(test))]
+    fn mounted_lower_deadline(&self) -> Option<ext4_core::MmpDeadline> {
+        self.submission_deadline()
+    }
+
     fn advance_mounted(
         self: Box<Self>,
         event: CompletionEvent,

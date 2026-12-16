@@ -302,15 +302,6 @@ impl MountedVolumeOperation for CleanupOperation {
             }
         }
     }
-
-    fn record_mounted_storage_failure(
-        &mut self,
-        _failure: StorageFailureClass,
-        _access: &mut MountedVolumeAccess<'_>,
-    ) {
-        crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
-            .bugcheck();
-    }
 }
 
 impl crate::irp::FinalizationOperation for CleanupOperation {

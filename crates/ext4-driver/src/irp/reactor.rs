@@ -371,12 +371,47 @@ pub(crate) trait MountedVolumeOperation: fmt::Debug + Send + 'static {
         access: &mut MountedVolumeAccess<'_>,
     ) -> OperationTransition;
 
-    /// Records a lower-storage failure inside the mounted access scope.
+    /// Physical ownership maintenance must still be current after acquiring the native gate.
+    #[cfg(not(test))]
+    fn mounted_lower_deadline(&self) -> Option<ext4_core::MmpDeadline> {
+        None
+    }
+
+    /// Only operations that submit storage commands can receive this callback. They must
+    /// account for the effect before their state machine receives the returned transfer.
     fn record_mounted_storage_failure(
         &mut self,
-        failure: StorageFailureClass,
-        access: &mut MountedVolumeAccess<'_>,
-    );
+        _failure: StorageFailureClass,
+        _access: &mut MountedVolumeAccess<'_>,
+    ) {
+        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+    }
+}
+
+/// The reactor borrows the binding for exactly one callback. Suspended requests retain
+/// their own leases and cannot carry this borrow into a worker or lower-device completion.
+impl<T: MountedVolumeOperation> CompletionOperation for T {
+    #[cfg(not(test))]
+    fn storage_submission_source(&self) -> crate::state::StorageSubmissionSource {
+        MountedVolumeOperation::storage_submission_source(self)
+    }
+
+    #[cfg(not(test))]
+    fn lower_deadline(&self) -> Option<ext4_core::MmpDeadline> {
+        self.mounted_lower_deadline()
+    }
+
+    fn advance(
+        self: Box<Self>,
+        event: CompletionEvent,
+        target: &mut ReactorTarget,
+    ) -> OperationTransition {
+        target.with_mounted_access(|access| self.advance_mounted(event, access))
+    }
+
+    fn record_storage_failure(&mut self, failure: StorageFailureClass, target: &mut ReactorTarget) {
+        target.with_mounted_access(|access| self.record_mounted_storage_failure(failure, access));
+    }
 }
 
 /// Authority consumed by one allocation-free reactor publication.

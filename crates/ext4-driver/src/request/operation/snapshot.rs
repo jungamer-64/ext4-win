@@ -87,14 +87,6 @@ impl MountedVolumeOperation for SnapshotWait {
             }
         }
     }
-    fn record_mounted_storage_failure(
-        &mut self,
-        _failure: StorageFailureClass,
-        _access: &mut MountedVolumeAccess<'_>,
-    ) {
-        crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
-            .bugcheck();
-    }
 }
 /// Each phase owns the work that must end before freeze authority may be released.
 #[derive(Debug)]

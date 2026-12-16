@@ -65,13 +65,4 @@ impl MountedVolumeOperation for ControlOperation {
             }
         }
     }
-
-    fn record_mounted_storage_failure(
-        &mut self,
-        _failure: StorageFailureClass,
-        _access: &mut MountedVolumeAccess<'_>,
-    ) {
-        crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
-            .bugcheck();
-    }
 }

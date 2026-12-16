@@ -17,7 +17,7 @@ use crate::{
     kernel::{
         operational_trace::{OperationalOutcome, OperationalPath},
         status::{DriverError, DriverResult},
-        storage::{SectorSizeInformation, StorageFailureClass},
+        storage::SectorSizeInformation,
     },
     memory,
     state::{
@@ -31,7 +31,6 @@ use crate::{
 use super::{DriverMutationPass, operation::AdmitOperationError};
 use crate::irp::reactor::{
     CompletionEvent, CompletionOperation, MountedVolumeOperation, OperationTransition,
-    ReactorTarget,
 };
 use crate::quota_control::{QuotaControl, byte_limit};
 
@@ -154,15 +153,6 @@ impl MountedVolumeOperation for VolumeQueryOperation {
             .operational_trace()
             .record_result(OperationalPath::VolumeQuery, &result);
         OperationTransition::Complete(owned.prepare_result(result))
-    }
-
-    fn record_mounted_storage_failure(
-        &mut self,
-        _failure: StorageFailureClass,
-        _access: &mut MountedVolumeAccess<'_>,
-    ) {
-        crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
-            .bugcheck();
     }
 }
 
