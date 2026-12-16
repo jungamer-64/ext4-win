@@ -1193,7 +1193,12 @@ impl MutationResolvePass<'_, '_, '_> {
                     .ok_or(Error::DirectoryEntryNotFound)?;
                 self.mutation
                     .stage_directory_block(location.physical, location.block.into_bytes())?;
-                self.add_directory_entry(parent, new_name, child, kind)?;
+                self.mutation
+                    .insert_encoded_directory_entry(&mut raw_parent, replacement)?;
+                raw_parent.touch_contents(self.now)?;
+                self.mutation
+                    .inode_updates
+                    .finish_edit(edit, raw_parent.into())?;
                 Ok(Some(removed))
             }
             Err(error) => Err(error),

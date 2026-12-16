@@ -1609,3 +1609,36 @@ fn append_only_metadata_changes_are_rejected() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn rename_outgrowing_a_full_leaf_keeps_the_parent_edit() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let short = Ext4Name::new(b"x")?;
+    let long = Ext4Name::new(&[b'z'; 255])?;
+    let (dir, file) = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let dir = pass.create_directory(
+            root,
+            &Ext4Name::new(b"grow")?,
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+        )?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        for byte in b'a'..=b'o' {
+            pass.create_file(dir, &Ext4Name::new(&[byte; 255])?, metadata)?;
+        }
+        let file = pass.create_file(dir, &short, metadata)?;
+        Ok((dir.id(), file.id()))
+    })?;
+    fixture.mutate(|pass| {
+        let dir = pass.directory(dir)?;
+        pass.rename_child(dir, &short, dir, &long, NamespaceDestination::Vacant)
+    })?;
+    fixture.remount()?;
+    assert!(matches!(fixture.read(|pass| pass.lookup_child(dir,&long))?,
+        ChildLookup::Found(child) if *child.node() == NodeId::File(file)));
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(dir, &short))?,
+        ChildLookup::NotFound
+    ));
+    Ok(())
+}
