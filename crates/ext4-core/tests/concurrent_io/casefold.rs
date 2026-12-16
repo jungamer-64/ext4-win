@@ -60,6 +60,11 @@ fn casefold_namespace_mutations_preserve_spelling_and_inheritance() -> Result<()
             .map(|file| file.id())
         })?;
         fixture.remount()?;
+        let suffix_alias = Ext4Name::new("strasse\u{200d}".as_bytes())?;
+        let folded = fixture.read(|pass| pass.lookup_child(directory, &suffix_alias))?;
+        assert!(
+            matches!(folded, ChildLookup::Found(ref child) if child.name() == &stored && *child.node() == NodeId::File(file))
+        );
         let found = fixture.read(|pass| pass.lookup_child(directory, &alias))?;
         assert!(
             matches!(found, ChildLookup::Found(ref child) if child.name() == &stored && *child.node() == NodeId::File(file))
@@ -195,6 +200,12 @@ fn folded_lookup_and_resumed_htree_enumeration_publish_the_stored_spelling() -> 
     assert!(
         matches!(fixture.read(|pass| pass.lookup_child(directory, &alias))?,
         ChildLookup::Found(child) if child.name() == &stored && *child.node() == NodeId::File(file))
+    );
+
+    let suffix_alias = Ext4Name::new("strasse\u{200d}".as_bytes())?;
+    let folded = fixture.read(|pass| pass.lookup_child(directory, &suffix_alias))?;
+    assert!(
+        matches!(folded, ChildLookup::Found(ref child) if child.name() == &stored && *child.node() == NodeId::File(file))
     );
 
     let mut walk = DirectoryReader::new(directory, DirectoryScanCursor::start());

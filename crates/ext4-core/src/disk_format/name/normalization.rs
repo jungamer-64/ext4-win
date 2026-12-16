@@ -195,6 +195,10 @@ impl Table {
             return Ok(NameKey::Identity(input.as_bytes()));
         };
         let prefix = input.as_bytes().get(..start).ok_or(Error::InvalidName)?;
+        // With no emitted scalar after the prefix, there is nothing to encode.
+        if output.is_empty() {
+            return Ok(NameKey::BorrowedPrefix(prefix));
+        }
         encode(prefix, output).map(NameKey::Unicode)
     }
 }
@@ -218,8 +222,8 @@ pub(super) fn fold(bytes: &[u8]) -> Result<NameKey<'_>> {
 /// Returns allocation failure or an invalid scalar in the scratch buffer.
 fn encode(prefix: &[u8], scalars: Vec<OrderedScalar>) -> Result<Vec<u8>> {
     let mut output = Vec::new();
-    // Prefix-only and short keys do not need another scalar pass. A failed
-    // reservation leaves the unchanged fallible appends to decide the result.
+    // Short keys do not need another scalar pass. A failed reservation leaves
+    // the unchanged fallible appends to decide the result.
     if !scalars.is_empty()
         && prefix.len().saturating_add(scalars.len()) >= MIN_EXACT_OUTPUT_BYTES
         && let Some(length) = scalars.iter().try_fold(prefix.len(), |length, row| {
@@ -302,7 +306,6 @@ mod tests {
                 "A\u{0301}\u{0308}\u{0323}".into(),
                 "a\u{0323}\u{0301}\u{0308}".into(),
             ),
-            (alloc::format!("{prefix}\u{200d}"), prefix.clone()),
         ] {
             let name = Ext4Name::new(input.as_bytes())?;
             let key = names.key(name.bytes())?;

@@ -124,6 +124,8 @@ pub(crate) enum NameKey<'a> {
     Opaque(&'a [u8]),
     /// Admitted Unicode whose complete normalized key is the original byte sequence.
     Identity(&'a [u8]),
+    /// Admitted Unicode whose complete normalized key is an unchanged input prefix.
+    BorrowedPrefix(&'a [u8]),
     /// Complete normalized name, potentially longer than an on-disk directory component.
     Unicode(Vec<u8>),
 }
@@ -131,7 +133,7 @@ impl NameKey<'_> {
     /// Bytes used identically by equality and index hashing.
     pub(crate) fn bytes(&self) -> &[u8] {
         match self {
-            Self::Opaque(bytes) | Self::Identity(bytes) => bytes,
+            Self::Opaque(bytes) | Self::Identity(bytes) | Self::BorrowedPrefix(bytes) => bytes,
             Self::Unicode(bytes) => bytes,
         }
     }
@@ -265,8 +267,8 @@ mod tests {
                 ("q\u{6771}\u{301}\u{323}", "q\u{6771}\u{323}\u{301}"),
                 ("ab\u{301}\u{200d}\u{323}", "ab\u{301}\u{323}"),
                 ("z\u{301}\u{300}", "z\u{301}\u{300}"),
-                ("a\u{200d}", "a"),
-                ("\u{200d}", ""),
+                ("\u{200d}a", "a"),
+                ("a\u{200d}B", "ab"),
             ] {
                 let name = Ext4Name::new(input.as_bytes())?;
                 let key = names.key(name.bytes())?;
@@ -276,12 +278,53 @@ mod tests {
                 assert_eq!(name.bytes(), input.as_bytes());
             }
         }
-        let future = "id-X\u{1fae0}".as_bytes();
+        let future = "id-readme\u{200d}\u{1fae0}".as_bytes();
         let strict = NameSemantics::from_encoding(1, 1)?;
         assert_eq!(strict.key(future).err(), Some(Error::InvalidName));
         let opaque = NameSemantics::from_encoding(1, 0)?.key(future)?;
         assert!(matches!(opaque, NameKey::Opaque(_)));
         assert!(core::ptr::eq(opaque.bytes(), future));
+        Ok(())
+    }
+
+    #[test]
+    fn trailing_ignorables_leave_a_borrowed_comparison_prefix() -> Result<()> {
+        use crate::disk_format::directory_hash::DirectoryHashScheme;
+        use crate::disk_format::superblock::{
+            DirectoryHashSeed, DirectoryHashSignedness, DirectoryHashVersion,
+        };
+
+        let scheme = DirectoryHashScheme::from_metadata(
+            DirectoryHashSeed::from_words([0; 4]),
+            DirectoryHashVersion::HalfMd4,
+            DirectoryHashSignedness::Unsigned,
+        );
+        let longest = "q".repeat(252);
+        for flags in [0, 1] {
+            let names = NameSemantics::from_encoding(1, flags)?;
+            for (prefix, suffix) in [
+                ("a", "\u{200d}"),
+                ("x\u{6771}\u{4eac}", "\u{fe0f}\u{200d}"),
+                (longest.as_str(), "\u{200d}"),
+                ("", "\u{fe0f}\u{200d}"),
+            ] {
+                let input = alloc::format!("{prefix}{suffix}");
+                let name = Ext4Name::new(input.as_bytes())?;
+                let expected = name.bytes().get(..prefix.len()).ok_or(Error::InvalidName)?;
+                let key = names.key(name.bytes())?;
+                assert!(matches!(key, NameKey::BorrowedPrefix(_)));
+                assert!(core::ptr::eq(key.bytes(), expected));
+                assert_eq!(key.bytes(), prefix.as_bytes());
+                assert_eq!(names.hash(&name, scheme)?, scheme.hash(expected));
+                let alias = if prefix.is_empty() {
+                    "\u{200d}"
+                } else {
+                    prefix
+                };
+                assert!(names.equivalent(&name, &Ext4Name::new(alias.as_bytes())?)?);
+                assert_eq!(name.bytes(), input.as_bytes());
+            }
+        }
         Ok(())
     }
 
