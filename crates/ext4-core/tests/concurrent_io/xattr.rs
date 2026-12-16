@@ -3,6 +3,40 @@
 use super::*;
 
 #[test]
+fn committed_single_extent_attribute_returns_the_full_block() -> Result<()> {
+    let mut fixture = fixture_with_incompatible_features(0x400)?;
+    let node = NodeId::File(fixture.a);
+    let name = XattrName::new(XattrNamespace::User, b"one-block")?;
+    let mut payload = [0x71; 4096];
+    *payload.first_mut().ok_or(Error::DeviceRange)? = 0x21;
+    *payload.last_mut().ok_or(Error::DeviceRange)? = 0x42;
+    fixture.mutate(|pass| {
+        let target = pass.node(node)?;
+        pass.set_xattr(target, name.clone(), XattrValue::new(&payload)?)
+    })?;
+    fixture.remount()?;
+
+    // Confirm the read uses an indirect value with one initialized inode-root extent.
+    let binding = fixture_inode_offset(&fixture.disk, node)? + 168;
+    let disk = &fixture.disk.filesystem;
+    let value_inode = fixture_u32(disk, binding)?;
+    assert_ne!(value_inode, 0);
+    let table = usize::try_from(fixture_u32(disk, 4104)?).map_err(|_| Error::ArithmeticOverflow)?;
+    let value_offset = table * 4096
+        + usize::try_from(value_inode - 1).map_err(|_| Error::ArithmeticOverflow)? * 256;
+    assert_eq!(fixture_u32(disk, value_offset + 40)?, 0x0001_f30a);
+    assert_eq!(fixture_u32(disk, value_offset + 44)? >> 16, 0);
+    assert_eq!(fixture_u32(disk, value_offset + 52)?, 0);
+    assert_eq!(fixture_u32(disk, value_offset + 56)?, 1);
+
+    let value = fixture
+        .read(|pass| pass.read_xattr(node, &name))?
+        .ok_or(Error::InvalidXattr)?;
+    assert_eq!(value.bytes(), payload);
+    Ok(())
+}
+
+#[test]
 fn staged_external_attributes_publish_latest_local_and_value_inode_bytes() -> Result<()> {
     for value_inodes in [false, true] {
         let mut fixture = if value_inodes {

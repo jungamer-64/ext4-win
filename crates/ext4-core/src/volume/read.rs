@@ -1724,13 +1724,35 @@ impl EpochReadView<'_, '_> {
         let InodeStorage::Extents(root) = data.storage() else {
             return Err(Error::InvalidXattr);
         };
+        let block_size = self.superblock.block_size();
         let mut mapping = ExtentMappingCursor::new(
             root,
-            self.superblock.block_size(),
+            block_size,
             crate::volume::orphan::extent_context(self.superblock, data),
         )?;
-        let mut bytes = memory::repeated_vec(0, reference.size)?;
-        self.read_inode_stream_range(&mut mapping, 0, &mut bytes)?;
+        let size = data.size().bytes();
+        let block_bytes = u64::from(block_size.bytes());
+        let bytes = if reference.size <= MAX_READ_WINDOW_BYTES
+            && size.is_multiple_of(block_bytes)
+            && self.device.exact_reads_are_passthrough()
+            && let Some(blocks) = size.checked_div(block_bytes).and_then(NonZeroU64::new)
+            && mapping.has_single_initialized_root_prefix(blocks)
+            && let ExtentBlockRun::Initialized {
+                physical_start,
+                blocks: mapped,
+            } = mapping.map_run(LogicalBlock::from_u32(0), blocks, &mut self.device)?
+            && mapped == blocks
+        {
+            // The stream walk would issue one exact unstamped read of the whole value.
+            self.device
+                .read_copied_exact_unstamped(reference.size, || {
+                    block_size.offset_of(physical_start)
+                })?
+        } else {
+            let mut bytes = memory::repeated_vec(0, reference.size)?;
+            self.read_inode_stream_range(&mut mapping, 0, &mut bytes)?;
+            bytes
+        };
         reference.admit_value(&header, bytes, self.superblock.checksum_seed().as_u32())
     }
     /// Resolves inline and external attributes, including values stored in separate inodes.

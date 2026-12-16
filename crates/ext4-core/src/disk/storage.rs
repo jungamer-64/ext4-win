@@ -622,6 +622,11 @@ impl<'transcript> OperationDevice<'transcript> {
         self.read_exact_with_stamp(offset, out, None)
     }
 
+    /// Whether exact unstamped reads can bypass overlay processing.
+    pub(crate) fn exact_reads_are_passthrough(&self) -> bool {
+        self.overlay.is_none_or(StorageReadOverlay::is_passthrough)
+    }
+
     /// Acquires a window for an immutable mount scan. Only a bare transcript can yield its
     /// newest completed buffer; views with a cache or overlay copy the requested bytes.
     /// # Errors
@@ -664,7 +669,7 @@ impl<'transcript> OperationDevice<'transcript> {
         length: usize,
         offset: impl FnOnce() -> Result<ByteOffset>,
     ) -> Result<Vec<u8>> {
-        if self.overlay.is_none_or(StorageReadOverlay::is_passthrough) {
+        if self.exact_reads_are_passthrough() {
             return self.transcript.read_copied_window(offset()?, length);
         }
         let mut bytes = memory::repeated_vec(0_u8, length)?;

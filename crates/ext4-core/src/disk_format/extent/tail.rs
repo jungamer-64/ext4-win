@@ -963,6 +963,18 @@ impl ExtentMappingCursor {
             context,
         })
     }
+
+    /// Whether the first `blocks` logical blocks fit one initialized extent in the validated inode root.
+    /// This query neither changes the cursor nor loads another node.
+    pub(crate) fn has_single_initialized_root_prefix(&self, blocks: NonZeroU64) -> bool {
+        self.path.first().is_some_and(|node| {
+            matches!(&node.entries, MappingEntries::SingleLeaf(extent)
+                if extent.logical_start().as_u64() == 0
+                    && extent.initialization() == ExtentInitialization::Initialized
+                    && extent.len().as_u64() >= blocks.get())
+        })
+    }
+
     /// Reads the rightmost validated route to find the exclusive payload allocation boundary.
     /// # Errors
     /// Returns malformed ancestor intervals, checksum, allocation, or backing-read failures.
