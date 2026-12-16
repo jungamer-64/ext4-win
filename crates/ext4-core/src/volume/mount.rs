@@ -269,10 +269,6 @@ enum MountStep {
 pub struct MountOperation {
     /// Physical effect history, independent of virtual recovery.
     media_outcome: MountMediaOutcome,
-    /// Physical external-journal availability, admitted only with its matching validation token.
-    external_access: super::DeviceWriteAccess,
-    /// Physical primary-device availability selected independently of mounted media authority.
-    device_access: super::DeviceWriteAccess,
     /// One origin for physical ownership, committed epochs and all later grants.
     mount: MountIdentity,
     /// Independent ownership is established before journal replay and retained through publication.
@@ -283,15 +279,12 @@ pub struct MountOperation {
     primary_uuid: FilesystemUuid,
     /// Host clock sampled at the current consuming event boundary.
     now: super::MmpTime,
-    /// Media authority fixed before the first mount operation.
-    access: super::MountAccess,
-    /// Private replay destination. Writable bootstrap discards it before claiming ownership;
-    /// read-only publication seals it into the epoch.
-    recovery: Option<super::recovery::RecoveryOverlay>,
+    /// Recovery and publication authority admitted for this operation.
+    policy: MountPolicy,
     /// Filesystem-device transcript used only for restartable metadata resolution.
     filesystem: StorageTranscript,
     /// Exclusive-device identity evidence; loaded journal cursors are always read afresh.
-    external: Option<Box<ValidatedExternalJournal>>,
+    external: Option<AttachedJournal>,
     /// Private key snapshot transferred into the first committed epoch at publication.
     fscrypt_keys: FscryptKeySet,
     /// Explicit mount and durability phase.
