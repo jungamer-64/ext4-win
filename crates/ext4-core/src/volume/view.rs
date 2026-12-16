@@ -29,6 +29,18 @@ enum KeySetDependency {
     Required,
 }
 
+/// Recovery has no publication, an observing reader cannot claim allocation
+/// ownership, and only a resolving operation pins an entire live epoch.
+#[derive(Debug)]
+enum ViewOrigin<'pass, 'state> {
+    /// Mount-private ownership is available after allocation validation.
+    Recovery(Option<&'state ClusterReferenceIndex>),
+    /// Exact publication pinned for native preflight and mutation resolution.
+    Resolving(&'state CommittedEpoch),
+    /// Reusable transcript checked against resource versions at each resumption.
+    Reading(PublishedEpochId, ReadObservation<'pass, 'state>),
+}
+
 /// Ephemeral read facade reconstructed for each completion-driven resolve pass.
 ///
 /// It borrows immutable epoch state and an operation-owned storage transcript; it is never stored
@@ -38,7 +50,7 @@ pub(super) struct EpochReadView<'storage, 'epoch> {
     /// Retains key usage across the remainder of mutation resolution, including plaintext staging.
     key_dependency: KeySetDependency,
     /// Only a live observing pass can record resource versions.
-    origin: ViewOrigin<'storage,'epoch>,
+    origin: ViewOrigin<'storage, 'epoch>,
     /// Concrete operation storage view.
     pub(super) device: OperationDevice<'storage>,
     /// Current validated superblock snapshot.
@@ -55,12 +67,10 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
     ) -> Self {
         Self {
             key_dependency: KeySetDependency::Independent,
-            observation: None,
             device,
             superblock: epoch.superblock,
             fscrypt_keys: &epoch.fscrypt_keys,
-            clusters: epoch.clusters.as_ref().map(ext4_shared::Shared::get),
-            publication: Some(epoch.publication_id()),
+            origin: ViewOrigin::Resolving(epoch),
         }
     }
 
@@ -73,18 +83,20 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
     ) -> Self {
         Self {
             key_dependency: KeySetDependency::Independent,
-            observation: None,
             device,
             superblock,
             fscrypt_keys,
-            clusters,
-            publication: None,
+            origin: ViewOrigin::Recovery(clusters),
         }
     }
 
     /// Returns the publication that authorized this view, when already mounted.
     pub(super) const fn published_epoch(&self) -> Option<PublishedEpochId> {
-        self.publication
+        match &self.origin {
+            ViewOrigin::Reading(id, _) => Some(*id),
+            ViewOrigin::Resolving(epoch) => Some(epoch.publication_id()),
+            ViewOrigin::Recovery(_) => None,
+        }
     }
 
     /// Constructs a read view whose lower bytes are checked against committed inode versions.
@@ -94,14 +106,21 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
         versions: &'epoch ResourceVersionTable,
         observed: &'storage mut ReadObservations,
     ) -> Self {
-        let mut view = Self::committed(device, epoch);
-        view.observation = Some(ReadObservation { observed, versions });
-        view
+        Self {
+            origin: ViewOrigin::Reading(
+                epoch.publication_id(),
+                ReadObservation { observed, versions },
+            ),
+            device,
+            superblock: epoch.superblock,
+            fscrypt_keys: &epoch.fscrypt_keys,
+            key_dependency: KeySetDependency::Independent,
+        }
     }
 
     /// Distinguishes an observing read from the non-observing mount and mutation views.
     pub(super) const fn tracks_read_observations(&self) -> bool {
-        self.observation.is_some()
+        matches!(self.origin, ViewOrigin::Reading(..))
     }
 
     /// Records an inode dependency before mapping or reading its disk representation.
@@ -117,7 +136,7 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
     /// The observation set can fail to retain the resource. On failure this call does not
     /// mark a new key dependency.
     pub(super) fn observe_resource(&mut self, resource: MutationResource) -> Result<()> {
-        if let Some(observation) = &mut self.observation {
+        if let ViewOrigin::Reading(_, observation) = &mut self.origin {
             observation
                 .observed
                 .include(resource, observation.versions.version(resource))?;
@@ -138,9 +157,10 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
 
     /// Current inode version for decoded directory progress, absent during mount or resolution.
     pub(super) fn inode_version(&self, inode: InodeId) -> Option<ResourceVersion> {
-        self.observation
-            .as_ref()
-            .map(|observation| observation.versions.version(MutationResource::inode(inode)))
+        let ViewOrigin::Reading(_, observation) = &self.origin else {
+            return None;
+        };
+        Some(observation.versions.version(MutationResource::inode(inode)))
     }
 
     /// Returns the committed allocation ownership required by mutation resolution.
@@ -148,6 +168,11 @@ impl<'storage, 'epoch> EpochReadView<'storage, 'epoch> {
     ///
     /// Returns [`Error::ClusterReferenceConflict`] whenever this view has no cluster index.
     pub(super) fn committed_clusters(&self) -> Result<&ClusterReferenceIndex> {
-        self.clusters.ok_or(Error::ClusterReferenceConflict)
+        match &self.origin {
+            ViewOrigin::Recovery(clusters) => *clusters,
+            ViewOrigin::Resolving(epoch) => epoch.clusters.as_ref().map(ext4_shared::Shared::get),
+            ViewOrigin::Reading(..) => None,
+        }
+        .ok_or(Error::ClusterReferenceConflict)
     }
 }

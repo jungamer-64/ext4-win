@@ -1519,8 +1519,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 u64::try_from(merkle_tree.blocks().len()).map_err(|_| Error::ArithmeticOverflow)?,
                 descriptor_bytes,
             )?;
-            let metadata =
-                verity_metadata_image(layout, merkle_tree.into_blocks(), &descriptor_image)?;
+            let metadata = layout.encode_image(merkle_tree.into_blocks(), &descriptor_image)?;
             drop(descriptor_image);
             if inode.protection().is_encrypted() {
                 pass.stage_encrypted_inode_stream_write(

@@ -298,123 +298,111 @@ impl EpochReadPass<'_, '_, '_> {
     }
 }
 
-impl<'storage,'epoch, Pass: ReadSource<'storage,'epoch>> CommittedReadPass for Pass {
+/// Committed reads borrow the same data path. Mutation resolution also records
+/// directory relations for intent revalidation before any writes.
+pub(super) trait ReadSource<'storage, 'epoch> {
+    /// Borrow the epoch and its crypto provider for one synchronous projection.
+    fn parts(
+        &mut self,
+    ) -> (
+        &mut EpochReadView<'storage, 'epoch>,
+        &mut dyn CryptographicOperation,
+    );
+    /// Register the directory before accepting a namespace-dependent result.
+    fn observe_directory(&mut self, directory: DirectoryNodeId) -> Result<()>;
+}
+
+impl<'storage, 'epoch> ReadSource<'storage, 'epoch> for EpochReadPass<'_, 'storage, 'epoch> {
+    fn parts(
+        &mut self,
+    ) -> (
+        &mut EpochReadView<'storage, 'epoch>,
+        &mut dyn CryptographicOperation,
+    ) {
+        (self.view, self.crypto)
+    }
+    fn observe_directory(&mut self, _directory: DirectoryNodeId) -> Result<()> {
+        // The observing view records the inode version directly at read time.
+        Ok(())
+    }
+}
+
+impl<'storage, 'epoch, Pass: ReadSource<'storage, 'epoch>> CommittedReadPass for Pass {
     fn load_access(&mut self, node: NodeId) -> Result<Ext4Access> {
-        self.view.load_access(node)
+        self.parts().0.load_access(node)
     }
     fn child_access(
         &mut self,
         parent: DirectoryNodeId,
         security: Ext4Security,
     ) -> Result<Ext4Access> {
-        self.view.child_access(parent, security)
+        self.parts().0.child_access(parent, security)
     }
 
-    /// Loads a regular file by validated identity.
-    /// # Errors
-    ///
-    /// Returns an error when storage is incomplete or the inode is not a regular file.
     fn load_file(&mut self, id: FileNodeId) -> Result<FileNode> {
-        self.view.load_file(id)
+        self.parts().0.load_file(id)
     }
 
-    /// Loads a directory by validated identity.
-    /// # Errors
-    ///
-    /// Returns an error when storage is incomplete or the inode is not a directory.
     fn load_directory(&mut self, id: DirectoryNodeId) -> Result<DirectoryNode> {
-        self.view.load_directory(id)
+        self.observe_directory(id)?;
+        self.parts().0.load_directory(id)
     }
 
-    /// Loads a symbolic link by validated identity.
-    /// # Errors
-    ///
-    /// Returns an error when storage is incomplete or the inode is not a symbolic link.
     fn load_symlink(&mut self, id: SymlinkNodeId) -> Result<SymlinkNode> {
-        self.view.load_symlink(id)
+        self.parts().0.load_symlink(id)
     }
 
-    /// Reads complete metadata of one namespace inode whose node kind is not yet known.
-    /// # Errors
-    ///
-    /// Rejects metadata-owned and invalid identities. Propagates inode reads, authentication
-    /// and parsing failures.
     fn load_inode_metadata(&mut self, inode: InodeId) -> Result<super::NodeMetadataSnapshot> {
-        self.view.load_inode_metadata(inode)
+        self.parts().0.load_inode_metadata(inode)
     }
 
-    /// Reads the public xattrs for the inode identified by `node`.
-    /// # Errors
-    ///
-    /// Propagates failures reading the inode or xattr storage, validating separately stored
-    /// values or allocating the public set.
     fn read_xattrs(&mut self, node: NodeId) -> Result<XattrSet> {
-        self.view.read_inode_xattrs(node.inode())
+        self.parts().0.read_inode_xattrs(node.inode())
     }
 
-    /// Looks up one name in a complete public xattr snapshot. An absent name returns `None`.
-    /// # Errors
-    ///
-    /// Propagates errors loading or validating any entry in the set, allocating the snapshot
-    /// or extracting a match from its checked position.
     fn read_xattr(&mut self, node: NodeId, name: &XattrName) -> Result<Option<XattrValue>> {
-        self.view.read_inode_xattr(node.inode(), name)
+        self.parts().0.read_inode_xattr(node.inode(), name)
     }
 
-    /// Reads up to `out.len()` bytes at the requested file offset, stopping at EOF.
-    /// # Errors
-    ///
-    /// Propagates stale file identity, mapping and storage failures. Protected files can also
-    /// fail key lookup, decryption or verification of the requested blocks.
     fn read_file(
         &mut self,
         file: FileNodeId,
         offset: FileOffset,
         out: &mut [u8],
     ) -> Result<ReadBytes> {
-        let file = self.view.load_file(file)?;
-        self.view.read_file(&file, offset, out, self.crypto)
+        let file = self.parts().0.load_file(file)?;
+        let (view, crypto) = self.parts();
+        view.read_file(&file, offset, out, crypto)
     }
 
-    /// Reads one symbolic-link target into an owned byte vector.
-    /// # Errors
-    ///
-    /// Rejects a stale symlink or unsupported payload protection. Reading inline or mapped
-    /// bytes and allocating the target can fail.
     fn read_symlink(&mut self, symlink: SymlinkNodeId) -> Result<Vec<u8>> {
-        let symlink = self.view.load_symlink(symlink)?;
-        self.view.read_symlink(&symlink)
+        let symlink = self.parts().0.load_symlink(symlink)?;
+        self.parts().0.read_symlink(&symlink)
     }
 
-    /// Advances the reader to one projected live entry, or returns `None` at the end.
-    /// # Errors
-    ///
-    /// Propagates directory traversal, entry validation, name projection, storage and
-    /// allocation failures.
     fn next_directory_entry(
         &mut self,
         reader: &mut DirectoryReader,
     ) -> Result<Option<ScannedDirectoryEntry>> {
-        self.view.next_directory_entry(reader, self.crypto)
+        self.observe_directory(reader.directory())?;
+        let (view, crypto) = self.parts();
+        view.next_directory_entry(reader, crypto)
     }
 
-    /// Enumerates every reachable hard link to a non-directory inode.
-    /// # Errors
-    ///
-    /// Rejects a stale target, a directory visited twice, no matching entries or a link count
-    /// that disagrees with the scan. Directory reads, name projection and allocation can fail.
     fn read_hard_links(&mut self, target: HardLinkNodeId) -> Result<HardLinks> {
-        self.view.read_hard_links(target, self.crypto)
+        let (view, crypto) = self.parts();
+        let links = view.read_hard_links(target, crypto)?;
+        for link in links.entries() {
+            self.observe_directory(link.parent())?;
+        }
+        Ok(links)
     }
 
-    /// Searches under the loaded parent using its ext4 comparison and encryption rules.
-    /// # Errors
-    ///
-    /// Propagates parent and entry reads, name preparation or projection, and child validation
-    /// failures. A valid search with no match returns `ChildLookup::NotFound`.
     fn lookup_child(&mut self, parent: DirectoryNodeId, name: &Ext4Name) -> Result<ChildLookup> {
-        let parent = self.view.load_directory(parent)?;
-        self.view.lookup_child(&parent, name, self.crypto)
+        self.observe_directory(parent)?;
+        let parent = self.parts().0.load_directory(parent)?;
+        let (view, crypto) = self.parts();
+        view.lookup_child(&parent, name, crypto)
     }
 }
 

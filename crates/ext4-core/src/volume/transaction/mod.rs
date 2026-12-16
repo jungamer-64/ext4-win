@@ -8,7 +8,7 @@ use crate::disk::endian::put_le_u16;
 #[cfg(test)]
 use crate::disk::endian::put_le_u32;
 use crate::disk::storage::OperationDevice;
-use crate::disk_format::acl::{AclKind, Ext4Access};
+use crate::disk_format::acl::AclKind;
 use crate::disk_format::dir::DirectoryEntryKind;
 #[cfg(test)]
 use crate::disk_format::extent::ExtentInitialization;
@@ -19,7 +19,7 @@ use crate::disk_format::extent::LogicalBlock;
 use crate::disk_format::extent::{Extent, MutableExtentTree, SerializedExtentTree};
 use crate::disk_format::inode::{
     DirectoryEntryMutationCapability, Ext4Security, Ext4Times, Ext4Timestamp, FileAllocationSize,
-    FileOffset, Inode, InodeId, InodeKind, ReadBytes,
+    Inode, InodeId, InodeKind,
 };
 use crate::disk_format::journal::{CleanJournal, Journal, JournalBlock, PreparedCleanJournal};
 use crate::disk_format::name::Ext4Name;
@@ -27,22 +27,20 @@ use crate::disk_format::superblock::{
     ClusterAddress, Ext4VolumeLabel, Superblock, SuperblockUpdate,
 };
 use crate::disk_format::xattr as xattr_storage;
-use crate::disk_format::xattr::{XattrName, XattrSet, XattrValue};
+use crate::disk_format::xattr::{XattrSet, XattrValue};
 use crate::error::{Error, Result};
 use crate::memory;
 use crate::memory::FallibleVec;
 use crate::protection::crypto::CryptographicOperation;
 use crate::protection::fscrypt::{FscryptContextV2, FscryptFileNonce};
 use crate::volume::block_group::{ClusterReferenceDelta, ClusterReferenceIndex};
-use crate::volume::directory::ScannedDirectoryEntry;
-use crate::volume::directory_read::DirectoryReader;
 use crate::volume::inode_record::LiveInodeRecord;
 use crate::volume::node::{
-    ChildLookup, DirectoryNode, DirectoryNodeId, FileNode, FileNodeId, HardLinkNodeId, HardLinks,
-    NodeId, NodeMetadataSnapshot, NodeMetadataUpdate, SymlinkNode, SymlinkNodeId,
+    DirectoryNodeId, FileNodeId, HardLinkNodeId, NodeId, NodeMetadataSnapshot, NodeMetadataUpdate,
+    SymlinkNodeId,
 };
 use crate::volume::session::{
-    CommitClaim, CommittedEpoch, MutationCoordinatorState, MutationResource,
+    CommitAcquisition, CommittedEpoch, MutationCoordinatorState, MutationResource,
     ObservedResourceVersionSet, ResourceVersion, ResourceVersionPublication,
 };
 use crate::volume::view::EpochReadView;
@@ -72,7 +70,7 @@ mod xattr;
 
 pub(super) use orphan::{OrphanBatchCompletion, prepare_orphan_batch};
 
-use commit::{directory_entry_kind, reject_reserved_directory_name, verity_metadata_image};
+use commit::{directory_entry_kind, reject_reserved_directory_name};
 use staging::{
     BitmapInitializationTransition, BlockImage, EncryptedBlockBase, GroupDelta, RangeWrite,
     StagedFileWrite,
@@ -548,7 +546,7 @@ impl ReservedMutation {
 #[derive(Debug)]
 pub struct CommitReadyMutation {
     /// Scheduler ticket whose commit and visibility grants protect this publication.
-    claim: CommitClaim,
+    claim: CommitAcquisition,
     /// Ordered data writes before journal descriptor/data records.
     ordered_data_writes: Vec<crate::StorageRequest>,
     /// Dirty-superblock, descriptor, and journal payload writes.
@@ -573,7 +571,7 @@ pub struct DurableMutation(PreparedMutationPublication);
 #[derive(Debug)]
 struct PreparedMutationPublication {
     /// Scheduler ticket whose commit and visibility grants protect this publication.
-    claim: CommitClaim,
+    claim: CommitAcquisition,
     /// Overlay epoch ready for an allocation-free swap.
     durable_epoch: CommittedEpoch,
     /// Independent checkpoint work and overlay-free epoch.
@@ -1514,7 +1512,17 @@ impl MutationResolvePass<'_, '_, '_> {
     }
 }
 
-impl MutationResolvePass<'_, '_, '_> {
+impl<'storage, 'epoch> super::operation::ReadSource<'storage, 'epoch>
+    for MutationResolvePass<'storage, 'epoch, '_>
+{
+    fn parts(
+        &mut self,
+    ) -> (
+        &mut EpochReadView<'storage, 'epoch>,
+        &mut dyn CryptographicOperation,
+    ) {
+        (&mut self.mutation.volume, self.crypto)
+    }
     /// Retains a committed directory relation until its mutation intent can revalidate it.
     /// # Errors
     /// Returns allocation failure without accepting an untracked dependency.

@@ -92,6 +92,80 @@ impl ExternalJournalRequirement {
     }
 }
 
+mod probe;
+use probe::ExternalJournalLoadTransition;
+pub use probe::{
+    ExternalJournalProbeOperation, ExternalJournalProbeOutcome, ExternalJournalProbeTransition,
+    MountProbeOperation, MountProbeTransition, ProbedMount, ValidatedExternalJournal,
+};
+impl ProbedMount {
+    /// UUID used to pin the next-mount policy before recovery can accept any effect.
+    pub const fn uuid(&self) -> FilesystemUuid {
+        self.uuid
+    }
+    /// Consumes primary admission and fixes media authority for the entire mounted session.
+    /// # Errors
+    /// Rejects a writable mount on a read-only device before checking the primary metadata
+    /// for the requested mode. The primary read, ownership block placement or allocation
+    /// of the observation operation can fail before any recovery write.
+    pub fn start(
+        mut self,
+        fscrypt_keys: FscryptKeySet,
+        access: super::MountAccess,
+        device_access: super::DeviceWriteAccess,
+        owner: super::MmpOwner,
+        now: super::MmpTime,
+    ) -> Result<MountOperation> {
+        let mount = owner.mount();
+        if access == super::MountAccess::ReadWrite
+            && device_access == super::DeviceWriteAccess::ReadOnly
+        {
+            return Err(Error::ReadOnlyFilesystem);
+        }
+        let primary = {
+            let mut device = OperationDevice::new(&mut self.filesystem);
+            match Superblock::read_for_mount(&mut device, access)? {
+                PrimarySuperblockRead::Valid(primary) => primary,
+                PrimarySuperblockRead::ChecksumInvalid(primary) => primary.recovery_bootstrap(),
+            }
+        };
+        let mmp = primary.mmp();
+        let ownership = match (mmp, access) {
+            (
+                _,
+                super::MountAccess::ReadOnly {
+                    recovery: super::ReadOnlyRecovery::Replay | super::ReadOnlyRecovery::NoLoad,
+                },
+            ) => MountOwnership::Unprotected,
+            (Some(parameters), _) => MountOwnership::Observing(memory::try_box(
+                super::MmpOperation::acquire(parameters, owner, super::MediaAccess::ReadOnly)?,
+            )?),
+            (None, _) => MountOwnership::Unprotected,
+        };
+        Ok(MountOperation {
+            mount,
+            ownership,
+            mmp_parameters: mmp,
+            primary_uuid: self.uuid,
+            now,
+            access,
+            device_access,
+            media_outcome: MountMediaOutcome::Unchanged,
+            external_access: super::DeviceWriteAccess::ReadOnly,
+            recovery: match access {
+                super::MountAccess::ReadOnly {
+                    recovery: super::ReadOnlyRecovery::Memory { limit },
+                } => Some(super::recovery::RecoveryOverlay::new(limit)),
+                _ => None,
+            },
+            filesystem: self.filesystem,
+            external: None,
+            fscrypt_keys,
+            state: MountState::Resolving,
+        })
+    }
+}
+
 /// Physical recovery outcome, independent of a mount failure reason.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MountMediaOutcome {
@@ -680,7 +754,7 @@ impl MountOperation {
                 primary,
                 mut operation,
             } => {
-                operation.candidate.complete(completion)?;
+                operation.complete(completion)?;
                 self.state = MountState::LoadingExternal { primary, operation };
             }
             MountState::ValidatingRoot(publication) => {
@@ -878,7 +952,7 @@ impl MountOperation {
                             let operation =
                                 match memory::try_box(ExternalJournalProbeOperation::new(
                                     requirement,
-                                    external.device_length,
+                                    external.device_length(),
                                 )) {
                                     Ok(operation) => operation,
                                     Err(error) => return MountStep::Yield(self.fail(error)),

@@ -396,6 +396,9 @@ impl FscryptContextV2 {
     }
 }
 
+mod keyless;
+pub(crate) use keyless::FscryptNoKeyName;
+
 /// Raw fscrypt master key material supplied at the mount boundary.
 ///
 /// Owned key bytes are erased on drop. Callers retain erasure responsibility for the raw input
