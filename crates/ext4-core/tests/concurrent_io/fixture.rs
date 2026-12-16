@@ -639,7 +639,7 @@ impl Disk {
     ///
     /// # Errors
     /// Propagates pass setup, I/O or resolution failures and rejects a missing callback result.
-    fn resolve<F, R>(
+    pub(super) fn resolve<F, R>(
         &mut self,
         profile: &MountedProfile,
         epoch: &CommittedEpoch,
