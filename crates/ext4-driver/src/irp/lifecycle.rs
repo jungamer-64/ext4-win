@@ -1548,8 +1548,7 @@ impl OwnedIrp {
     pub(crate) fn actor_request(&self) -> ActorRequest<'_> {
         match &self.context {
             QueueContextOwnership::Captured(context) => ActorRequest::Captured(context.prepared()),
-            QueueContextOwnership::Cleanup => ActorRequest::Cleanup,
-            QueueContextOwnership::Close => ActorRequest::Close,
+            QueueContextOwnership::Finalize(kind) => ActorRequest::Finalize(*kind),
         }
     }
 
@@ -1992,8 +1991,12 @@ impl KernelIrp {
             QueueContextOwnership::Captured(context) => {
                 into_device_actor_mailbox(context).cast::<c_void>()
             }
-            QueueContextOwnership::Cleanup => queue_context_marker(CLEANUP_QUEUE_CONTEXT_MARKER),
-            QueueContextOwnership::Close => queue_context_marker(CLOSE_QUEUE_CONTEXT_MARKER),
+            QueueContextOwnership::Finalize(super::FinalizationRequest::Cleanup) => {
+                queue_context_marker(CLEANUP_QUEUE_CONTEXT_MARKER)
+            }
+            QueueContextOwnership::Finalize(super::FinalizationRequest::Close) => {
+                queue_context_marker(CLOSE_QUEUE_CONTEXT_MARKER)
+            }
         };
     }
 
@@ -2018,13 +2021,13 @@ impl KernelIrp {
             context.as_ptr().cast_const(),
             queue_context_marker(CLEANUP_QUEUE_CONTEXT_MARKER).cast_const(),
         ) {
-            return QueueContextOwnership::Cleanup;
+            return QueueContextOwnership::Finalize(super::FinalizationRequest::Cleanup);
         }
         if core::ptr::eq(
             context.as_ptr().cast_const(),
             queue_context_marker(CLOSE_QUEUE_CONTEXT_MARKER).cast_const(),
         ) {
-            return QueueContextOwnership::Close;
+            return QueueContextOwnership::Finalize(super::FinalizationRequest::Close);
         }
         let context = context.cast::<QueueContext>();
         unsafe {

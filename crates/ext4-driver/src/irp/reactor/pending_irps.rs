@@ -813,27 +813,8 @@ impl CompletionReactor {
                     });
                     owned.install_active_cancellation(NonNull::from(envelope));
                 }
-                let admitted = self.with_finalization(|pool| {
-                    self.with_target(|target| {
-                        crate::request::dispatch::admit_owned(owned, target, self.trace, pool)
-                    })
-                });
-                let completion = match admitted {
-                    Ok(crate::request::dispatch::AdmittedRequest::OrderedMutation(request)) => {
-                        self.install_ordered_mutation(index, request);
-                        continue;
-                    }
-                    Ok(crate::request::dispatch::AdmittedRequest::Operation(operation)) => {
-                        self.install_admitted_at(index, operation);
-                        continue;
-                    }
-                    Ok(crate::request::dispatch::AdmittedRequest::Complete(completion)) => {
-                        completion
-                    }
-                    Err(error) => {
-                        let (error, owned) = error.into_parts();
-                        owned.prepare_result(Err(error))
-                    }
+                let Some(completion) = self.admit_at(index, owned) else {
+                    continue;
                 };
                 self.retire_cancel_slot(index);
                 self.release_disk_accounting(index);

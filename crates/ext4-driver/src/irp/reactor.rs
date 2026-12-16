@@ -682,7 +682,7 @@ enum SlotPayload {
     /// Scheduler or the sole actor owns no shell payload in this slot.
     Empty,
     /// A captured update with handle ordering but no filesystem activity.
-    OrderedMutation(crate::request::dispatch::OrderedMutation),
+    OrderedMutation(crate::request::admission::OrderedMutation),
     /// Operation parked behind a scheduler grant or timer.
     Waiting(SuspendedOperation),
     /// Next event, retained unchanged until handle dependencies have cleared.
@@ -1265,11 +1265,32 @@ impl CompletionReactor {
         });
     }
 
+    /// Initial CSQ removal and return from media verification share the same handoff.
+    /// A terminal reply stays with the caller until its slot and accounting have retired.
+    fn admit_at(&self, index: usize, owned: OwnedIrp) -> Option<super::PreparedIrpCompletion> {
+        use crate::request::admission::{AdmittedRequest, admit_owned};
+        let result = self.with_finalization(|pool| {
+            self.with_target(|target| admit_owned(owned, target, self.trace, pool))
+        });
+        match result {
+            Ok(AdmittedRequest::OrderedMutation(request)) => {
+                self.install_ordered_mutation(index, request)
+            }
+            Ok(AdmittedRequest::Operation(operation)) => self.install_admitted_at(index, operation),
+            Ok(AdmittedRequest::Complete(completion)) => return Some(completion),
+            Err(error) => {
+                let (error, owned) = error.into_parts();
+                return Some(owned.prepare_result(Err(error)));
+            }
+        }
+        None
+    }
+
     /// Both initial and repeated preflight enter handle ordering exactly once.
     fn install_ordered_mutation(
         &self,
         index: usize,
-        request: crate::request::dispatch::OrderedMutation,
+        request: crate::request::admission::OrderedMutation,
     ) {
         let cancelled = self.take_cancel_bit(index);
         self.with_slots(|slots| {
@@ -1619,29 +1640,10 @@ impl CompletionReactor {
                     {
                         KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
                     }
-                    let admitted = self.with_finalization(|pool| {
-                        self.with_target(|target| {
-                            crate::request::dispatch::admit_owned(owned, target, self.trace, pool)
-                        })
-                    });
-                    match admitted {
-                        Ok(crate::request::dispatch::AdmittedRequest::OrderedMutation(request)) => {
-                            self.install_ordered_mutation(index, request);
-                            return;
-                        }
-                        Ok(crate::request::dispatch::AdmittedRequest::Operation(operation)) => {
-                            self.install_admitted_at(index, operation);
-                            return;
-                        }
-                        Ok(crate::request::dispatch::AdmittedRequest::Complete(completion)) => {
-                            transition = OperationTransition::Complete(completion)
-                        }
-                        Err(error) => {
-                            let (error, owned) = error.into_parts();
-                            transition =
-                                OperationTransition::Complete(owned.prepare_result(Err(error)));
-                        }
-                    }
+                    let Some(completion) = self.admit_at(index, owned) else {
+                        return;
+                    };
+                    transition = OperationTransition::Complete(completion);
                     continue;
                 }
                 OperationTransition::SubmitOwnershipLower {

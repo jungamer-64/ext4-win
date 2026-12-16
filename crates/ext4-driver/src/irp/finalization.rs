@@ -41,22 +41,17 @@ impl FinalizationPool {
             close: Some(close),
         }
     }
-    /// Transfers the single reserved continuation; the finalization execution slot prevents reuse.
-    pub(crate) fn activate(
-        &mut self,
-        kind: FinalizationRequest,
-        owned: OwnedIrp,
-    ) -> Box<dyn CompletionOperation> {
+    /// The actor reserves the exact continuation before closing the handle gate. A rejected
+    /// request must return it unused. Accepted requests return it at terminal completion.
+    pub(crate) fn take(&mut self, kind: FinalizationRequest) -> Box<dyn FinalizationOperation> {
         let slot = match kind {
             FinalizationRequest::Cleanup => &mut self.cleanup,
             FinalizationRequest::Close => &mut self.close,
         };
-        slot.take()
-            .unwrap_or_else(|| {
-                crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
-                    .bugcheck()
-            })
-            .activate(owned)
+        slot.take().unwrap_or_else(|| {
+            crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
+                .bugcheck()
+        })
     }
     /// Restores a cleared continuation before the request releases its execution slot.
     pub(crate) fn restore(&mut self, operation: Box<dyn FinalizationOperation>) {
@@ -158,7 +153,7 @@ mod tests {
                     OwnedIrp::from_test_raw(device, core::ptr::from_mut(&mut irp))
                 }
                 .ok_or(crate::kernel::status::DriverError::InvalidParameter)?;
-                let operation = pool.activate(kind, owned);
+                let operation = pool.take(kind).activate(owned);
                 let result = operation.advance(
                     CompletionEvent::Dispatch(crate::irp::reactor::DispatchEvent::Admitted),
                     &mut ReactorTarget::ControlDevice(

@@ -1,6 +1,7 @@
 //! Opened-handle typestates, raw-volume authority, and file-object decoding.
 
 use super::*;
+use crate::irp::FinalizationRequest;
 use core::cell::Ref;
 
 /// Core-owned live-directory continuation stored directly in the CCB.
@@ -347,20 +348,24 @@ impl HandleLifecycle {
         }
     }
 
-    /// Closes ordinary request admission at CLEANUP dispatch entry.
-    fn begin_cleanup_admission(&self) -> HandleLifecycleState {
+    /// Closes ordinary admission before cleanup joins the handle lane.
+    /// # Errors
+    /// FileClosed leaves the completed or closing handle untouched.
+    fn begin_cleanup_admission(&self) -> DriverResult<()> {
         match self.state.compare_exchange(
             HandleLifecycleState::OpenHandle.as_raw(),
             HandleLifecycleState::CleanupDraining.as_raw(),
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => HandleLifecycleState::CleanupDraining,
-            Err(value) if value == HandleLifecycleState::CleanupDraining.as_raw() => {
-                HandleLifecycleState::CleanupDraining
-            }
-            Err(value) if value == HandleLifecycleState::CleanedHandle.as_raw() => {
-                HandleLifecycleState::CleanedHandle
+            Ok(_) => Ok(()),
+            Err(value) if value == HandleLifecycleState::CleanupDraining.as_raw() => Ok(()),
+            Err(value)
+                if value == HandleLifecycleState::CleanedHandle.as_raw()
+                    || value == HandleLifecycleState::ClosingHandle.as_raw()
+                    || value == HandleLifecycleState::ClosedHandle.as_raw() =>
+            {
+                Err(DriverError::FileClosed)
             }
             Err(_) => KernelWideInconsistency::file_object_lifecycle_corruption().bugcheck(),
         }
@@ -726,7 +731,6 @@ impl OpenedVolumeHandle {
             self.raw_write_outcome = RawWriteOutcome::Uncertain { completed };
         }
     }
-
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1590,7 +1594,7 @@ impl<'owner> OpenedObject<'owner> {
 
     /// Enters this handle's synchronous cleanup transition.
     pub(crate) fn begin_cleanup(&self) -> CleanupStart {
-        self.handle().begin_cleanup()
+        self.handle().state.lifecycle.begin_cleanup()
     }
 
     /// Records that this handle's cleanup now owns its share removal.
@@ -1616,12 +1620,14 @@ impl<'owner> OpenedObject<'owner> {
 
     /// Publishes lifecycle completion after every cleanup-owned release has finished.
     pub(crate) fn finish_cleanup(&self) {
-        self.handle().finish_cleanup();
+        self.handle().state.lifecycle.finish_cleanup();
     }
 
     /// Selects the only legal terminal release before close detaches both contexts.
     pub(crate) fn close_release_plan(&self, close_kind: FileObjectCloseKind) -> CloseReleasePlan {
         self.handle()
+            .state
+            .lifecycle
             .close_release_plan(close_kind, self.file_object.cleanup_complete())
     }
 
@@ -1745,17 +1751,10 @@ pub(crate) enum OpenedFileObject<'owner> {
 
 impl<'owner> OpenedFileObject<'owner> {
     /// Selects the quota cursor of the decoded FILE_OBJECT regardless of open kind.
-    #[expect(
-        unsafe_code,
-        reason = "the decoded active volume handle retains the quota cursor until the current actor step returns"
-    )]
     fn quota_cursor(&self) -> &QuotaCursor {
         match self {
             Self::Node(opened) => &opened.handle().state.quota_cursor,
-            Self::Volume(opened) => unsafe {
-                // SAFETY: The active FILE_OBJECT borrow retains this driver-owned volume CCB.
-                &opened.handle.as_ref().quota_cursor
-            },
+            Self::Volume(opened) => &opened.handle().quota_cursor,
         }
     }
 
@@ -1768,6 +1767,39 @@ impl<'owner> OpenedFileObject<'owner> {
     pub(crate) fn publish_quota_position(&self, next: Option<ext4_core::Ext4Uid>) {
         self.quota_cursor().publish(next);
     }
+    /// Shares the CCB lifecycle only while the active IRP retains this context pair.
+    fn lifecycle(&self) -> &HandleLifecycle {
+        match self {
+            Self::Node(opened) => &opened.handle().state.lifecycle,
+            Self::Volume(opened) => &opened.handle().lifecycle,
+        }
+    }
+
+    /// Observes the same atomic gate that publishes cleanup and close.
+    pub(crate) fn admission_state(&self) -> HandleLifecycleState {
+        self.lifecycle().state()
+    }
+
+    /// Dispatch holds the reserved continuation and the live IRP. Once this publishes
+    /// the transition, activation and lane installation must not fail.
+    /// # Errors
+    /// Cleanup on an already released handle returns FileClosed without claiming any resources.
+    pub(crate) fn begin_finalization(&self, kind: FinalizationRequest) -> DriverResult<()> {
+        let lifecycle = self.lifecycle();
+        match kind {
+            FinalizationRequest::Cleanup => lifecycle.begin_cleanup_admission()?,
+            FinalizationRequest::Close => {
+                let file = match self {
+                    Self::Node(opened) => opened.file_object,
+                    Self::Volume(opened) => opened.file_object,
+                };
+                lifecycle
+                    .begin_close_admission(file.close_kind_or_bugcheck(), file.cleanup_complete());
+            }
+        }
+        Ok(())
+    }
+
     /// Uses the volume-open flag to select the node or direct-volume decoder.
     ///
     /// # Errors
@@ -1780,7 +1812,6 @@ impl<'owner> OpenedFileObject<'owner> {
             OpenedObject::decode(file_object).map(Self::Node)
         }
     }
-
 }
 
 /// Direct user volume open decoded from its typed FILE_OBJECT context pair.
@@ -1798,16 +1829,10 @@ impl<'owner> OpenedVolume<'owner> {
     /// Requires the data-write right retained by this direct-volume handle's create check.
     /// # Errors
     /// Returns access denied for metadata-only or read-only volume handles.
-    #[expect(
-        unsafe_code,
-        reason = "the decoded active FILE_OBJECT retains its immutable create authority"
-    )]
     pub(crate) fn require_data_write(&self) -> DriverResult<()> {
-        let handle = unsafe {
-            // SAFETY: Decode validated this CCB; the active FILE_OBJECT retains it through this call.
-            self.handle.as_ref()
-        };
-        handle.raw_access.require(RawVolumeOperationKind::Write)
+        self.handle()
+            .raw_access
+            .require(RawVolumeOperationKind::Write)
     }
 
     /// Lower-device control authority fixed in the native volume header at mount publication.
@@ -1932,43 +1957,34 @@ impl<'owner> OpenedVolume<'owner> {
         })
     }
 
-    /// Begins this handle's idempotent cleanup transition.
+    /// Keeps the CCB borrow inside the lifetime of this decoded volume open.
     #[expect(
         unsafe_code,
-        reason = "the active volume file retains the decoded CCB while its lifecycle distinguishes first cleanup from an already completed one"
+        reason = "the active volume FILE_OBJECT pins its decoded FsContext2 until context detachment"
     )]
-    pub(crate) fn begin_cleanup(&self) -> CleanupStart {
+    fn handle(&self) -> &OpenedVolumeHandle {
         unsafe {
-            // SAFETY: Decode validated the live `OpenedVolumeHandle` context pointer.
+            // SAFETY: Volume decode checked the context pair. Detachment consumes the open
+            // and actor serialization excludes concurrent mutation during this shared borrow.
             self.handle.as_ref()
         }
-        .begin_cleanup()
+    }
+
+    /// Begins this handle's idempotent cleanup transition.
+    pub(crate) fn begin_cleanup(&self) -> CleanupStart {
+        self.handle().lifecycle.begin_cleanup()
     }
 
     /// Publishes completion after its share claim has been removed.
-    #[expect(
-        unsafe_code,
-        reason = "the live volume file still pins its CCB after share removal, allowing cleanup completion to be published before close"
-    )]
     pub(crate) fn finish_cleanup(&self) {
-        unsafe {
-            // SAFETY: Decode validated the live `OpenedVolumeHandle` context pointer.
-            self.handle.as_ref()
-        }
-        .finish_cleanup();
+        self.handle().lifecycle.finish_cleanup();
     }
 
-    /// Selects the only legal terminal close release.
-    #[expect(
-        unsafe_code,
-        reason = "the decoded CCB and live file cleanup flag must be observed together to choose the terminal release before detaching contexts"
-    )]
+    /// Consumes the close claim while the cleanup flag is still readable.
     pub(crate) fn close_release_plan(&self, close_kind: FileObjectCloseKind) -> CloseReleasePlan {
-        unsafe {
-            // SAFETY: Decode validated the live `OpenedVolumeHandle` context pointer.
-            self.handle.as_ref()
-        }
-        .close_release_plan(close_kind, self.file_object.cleanup_complete())
+        self.handle()
+            .lifecycle
+            .close_release_plan(close_kind, self.file_object.cleanup_complete())
     }
 
     /// Consumes the unique close authority and clears the volume stream and CCB projections.

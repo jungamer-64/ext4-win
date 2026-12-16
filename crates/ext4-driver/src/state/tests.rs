@@ -30,8 +30,8 @@ use crate::kernel::status::DriverError;
 use super::{
     CleanupStart, CloseReleasePlan, ControlDeviceLifecycle, ControlDevicePhase, DataTransferMode,
     DeviceExtensionKind, DirectoryPattern, DismountedAccess, DriverDeviceKind, FileControlBlock,
-    FileControlBlockLedger, FileControlBlockOpenState, FileObjectCloseKind, HandleAdmissionState,
-    HandleDeletion, KernelDevice, KernelFileObject, MountedVolumeState, NativeFileByteRange,
+    FileControlBlockLedger, FileControlBlockOpenState, FileObjectCloseKind, HandleDeletion,
+    HandleLifecycleState, KernelDevice, KernelFileObject, MountedVolumeState, NativeFileByteRange,
     NativeResidencyRecheck, NoIntermediateTransfer, OpenedDirectory, OpenedFileObject,
     OpenedHandle, OpenedLocation, OpenedNodeMode, OpenedObject, OpenedRegularFile,
     OpenedVolumeHandle, RawExtentPolicy, RawVolumeAccess, RawVolumeIoPermit,
@@ -1400,43 +1400,65 @@ fn reparse_point_directory_handle_rejects_directory_operations() {
 }
 
 #[test]
-fn handle_lifecycle_makes_completed_cleanup_idempotent() {
-    let Some(handle) = directory_handle(OpenedNodeMode::Direct, DataTransferMode::Cached) else {
-        return;
-    };
-    assert_eq!(
-        handle.begin_cleanup_admission(),
-        HandleAdmissionState::CleanupDraining
+fn finalization_uses_the_active_file_context_and_preserves_cleanup_ownership()
+-> Result<(), DriverError> {
+    use crate::irp::FinalizationRequest;
+    let fixture = test_file_control_block(
+        NonNull::dangling(),
+        NodeId::Directory(DirectoryNodeId::ROOT),
     );
-    assert_eq!(handle.begin_cleanup(), CleanupStart::First);
-    handle.finish_cleanup();
-    assert_eq!(handle.begin_cleanup(), CleanupStart::AlreadyComplete);
-    assert_eq!(
-        handle.admission_state(),
-        HandleAdmissionState::CleanedHandle
-    );
-    handle.begin_close_admission(FileObjectCloseKind::Ordinary, true);
-    assert_eq!(
-        handle.admission_state(),
-        HandleAdmissionState::ClosingHandle
-    );
-    assert_eq!(
-        handle.close_release_plan(FileObjectCloseKind::Ordinary, true),
-        CloseReleasePlan::CleanedHandle
-    );
-    assert_eq!(handle.admission_state(), HandleAdmissionState::ClosedHandle);
-}
-
-#[test]
-fn active_cancelled_open_selects_combined_share_and_reference_release() {
-    let Some(handle) = directory_handle(OpenedNodeMode::Direct, DataTransferMode::Cached) else {
-        return;
-    };
-    handle.begin_close_admission(FileObjectCloseKind::CancelledOpen, false);
-    assert_eq!(
-        handle.close_release_plan(FileObjectCloseKind::CancelledOpen, false),
-        CloseReleasePlan::CancelledOpen
-    );
+    for cancelled in [false, true] {
+        let mut handle = directory_handle(OpenedNodeMode::Direct, DataTransferMode::Cached)
+            .ok_or(DriverError::InvalidParameter)?;
+        let mut file = file_object_with_contexts(
+            fixture.0.stream_header().as_ptr(),
+            core::ptr::addr_of_mut!(handle).cast(),
+        );
+        if cancelled {
+            file.Flags |= wdk_sys::FO_FILE_OPEN_CANCELLED;
+        }
+        with_active_file_object(&mut file, |active| {
+            let opened = OpenedFileObject::decode(active)?;
+            assert_eq!(opened.admission_state(), HandleLifecycleState::OpenHandle);
+            let OpenedFileObject::Node(node) = &opened else {
+                return Err(DriverError::ObjectTypeMismatch);
+            };
+            let expected = if cancelled {
+                CloseReleasePlan::CancelledOpen
+            } else {
+                opened.begin_finalization(FinalizationRequest::Cleanup)?;
+                assert_eq!(
+                    opened.admission_state(),
+                    HandleLifecycleState::CleanupDraining
+                );
+                assert_eq!(node.begin_cleanup(), CleanupStart::First);
+                node.finish_cleanup();
+                active.mark_cleanup_complete();
+                assert_eq!(node.begin_cleanup(), CleanupStart::AlreadyComplete);
+                assert_eq!(
+                    opened.begin_finalization(FinalizationRequest::Cleanup),
+                    Err(DriverError::FileClosed)
+                );
+                assert_eq!(
+                    opened.admission_state(),
+                    HandleLifecycleState::CleanedHandle
+                );
+                CloseReleasePlan::CleanedHandle
+            };
+            opened.begin_finalization(FinalizationRequest::Close)?;
+            assert_eq!(
+                opened.admission_state(),
+                HandleLifecycleState::ClosingHandle
+            );
+            assert_eq!(
+                node.close_release_plan(active.close_kind_or_bugcheck()),
+                expected
+            );
+            assert_eq!(opened.admission_state(), HandleLifecycleState::ClosedHandle);
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]

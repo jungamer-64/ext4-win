@@ -160,14 +160,8 @@ fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation() {
             super::OwnedIrp::from_queued_raw(device, raw)
         };
         assert!(matches!(
-            (kind, owned.actor_request()),
-            (
-                crate::irp::FinalizationRequest::Cleanup,
-                crate::irp::ActorRequest::Cleanup
-            ) | (
-                crate::irp::FinalizationRequest::Close,
-                crate::irp::ActorRequest::Close
-            )
+            owned.actor_request(),
+            crate::irp::ActorRequest::Finalize(captured) if captured == kind
         ));
         super::release_operation_reservation(&reactor.terminal_pending);
         let _status = owned
@@ -195,7 +189,7 @@ fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation() {
 )]
 fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
     use crate::irp::scheduler::{Admission, AdmissionStart, HandleId, Phase, WaitCondition};
-    use crate::request::dispatch::AdmittedRequest;
+    use crate::request::admission::OrderedMutation;
     use crate::request::operation::MutationRequestKind;
     let mut raw_device = wdk_sys::DEVICE_OBJECT::default();
     let mut raw_file = wdk_sys::FILE_OBJECT::default();
@@ -274,21 +268,10 @@ fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
         let index = reactor
             .reserve_active_slot(ExecutionClass::Ordinary)
             .expect("the label update needs a separate ordinary slot");
-        let mut target =
-            super::ReactorTarget::ControlDevice(crate::administration::ControlCatalog::empty());
-        let admitted = AdmittedRequest::mutation(
+        let request = OrderedMutation {
             owned,
-            MutationRequestKind::SetVolumeInformation,
-            OperationAdmission::Handle {
-                file_object,
-                lane: HandleOperationLane::Ordinary,
-            },
-            &mut target,
-        )
-        .expect("admission must capture the ordered label update without a mounted session");
-        assert!(matches!(admitted, AdmittedRequest::OrderedMutation(_)));
-        let AdmittedRequest::OrderedMutation(request) = admitted else {
-            return;
+            kind: MutationRequestKind::SetVolumeInformation,
+            file_object,
         };
         reactor.install_ordered_mutation(index, request);
         reactor.with_scheduler(|scheduler| {

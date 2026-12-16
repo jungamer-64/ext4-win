@@ -683,13 +683,13 @@ impl QueueContextOwnership {
             Self::Captured(context) => context.disk_accounting.take().unwrap_or_else(|| {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
             }),
-            Self::Cleanup | Self::Close => DiskAccounting::capture_lifecycle(target),
+            Self::Finalize(_) => DiskAccounting::capture_lifecycle(target),
         }
     }
     /// Derives the independent progress lane from the immutable captured request.
     pub(super) fn execution_class(&self) -> super::scheduler::ExecutionClass {
         match self {
-            Self::Cleanup | Self::Close => super::scheduler::ExecutionClass::Finalization,
+            Self::Finalize(_) => super::scheduler::ExecutionClass::Finalization,
             Self::Captured(context) => context.execution_class(),
         }
     }
@@ -719,7 +719,7 @@ impl QueueContextOwnership {
                 PreparedRequest::KeyControl(control) => Ok(*control),
                 _ => Err(DriverError::AccessDenied),
             },
-            Self::Cleanup | Self::Close => Err(DriverError::AccessDenied),
+            Self::Finalize(_) => Err(DriverError::AccessDenied),
         }
     }
 
@@ -734,7 +734,7 @@ impl QueueContextOwnership {
                 PreparedRequest::NamespaceInformation(subject) => Ok(subject),
                 _ => Err(DriverError::AccessDenied),
             },
-            Self::Cleanup | Self::Close => Err(DriverError::AccessDenied),
+            Self::Finalize(_) => Err(DriverError::AccessDenied),
         }
     }
 
@@ -745,7 +745,7 @@ impl QueueContextOwnership {
     pub(super) fn read(&self) -> DriverResult<&PreparedRead> {
         match self {
             Self::Captured(context) => context.read(),
-            Self::Cleanup | Self::Close => Err(DriverError::InternalInvariantViolation),
+            Self::Finalize(_) => Err(DriverError::InternalInvariantViolation),
         }
     }
 
@@ -756,7 +756,7 @@ impl QueueContextOwnership {
     pub(super) fn read_mut(&mut self) -> DriverResult<&mut PreparedRead> {
         match self {
             Self::Captured(context) => context.read_mut(),
-            Self::Cleanup | Self::Close => Err(DriverError::InternalInvariantViolation),
+            Self::Finalize(_) => Err(DriverError::InternalInvariantViolation),
         }
     }
 
@@ -767,7 +767,7 @@ impl QueueContextOwnership {
     pub(super) fn write(&self) -> DriverResult<&PreparedWrite> {
         match self {
             Self::Captured(context) => context.write(),
-            Self::Cleanup | Self::Close => Err(DriverError::InternalInvariantViolation),
+            Self::Finalize(_) => Err(DriverError::InternalInvariantViolation),
         }
     }
 
@@ -780,7 +780,7 @@ impl QueueContextOwnership {
     ) -> DriverResult<(SecuritySelection, &mut CapturedRequestorOutput)> {
         match self {
             Self::Captured(context) => context.query_security_parts(),
-            Self::Cleanup | Self::Close => Err(DriverError::InternalInvariantViolation),
+            Self::Finalize(_) => Err(DriverError::InternalInvariantViolation),
         }
     }
 
@@ -792,7 +792,7 @@ impl QueueContextOwnership {
     ) -> DriverResult<(AllocationStart, &mut CapturedRequestorOutput)> {
         match self {
             Self::Captured(context) => context.allocation_parts(),
-            Self::Cleanup | Self::Close => Err(DriverError::InternalInvariantViolation),
+            Self::Finalize(_) => Err(DriverError::InternalInvariantViolation),
         }
     }
 
@@ -803,7 +803,7 @@ impl QueueContextOwnership {
     pub(super) fn set_security_parts(&self) -> DriverResult<(SecuritySelection, &[u8])> {
         match self {
             Self::Captured(context) => context.set_security_parts(),
-            Self::Cleanup | Self::Close => Err(DriverError::InternalInvariantViolation),
+            Self::Finalize(_) => Err(DriverError::InternalInvariantViolation),
         }
     }
 
@@ -814,7 +814,7 @@ impl QueueContextOwnership {
     pub(super) fn query_directory(&self) -> DriverResult<&PreparedQueryDirectory> {
         match self {
             Self::Captured(context) => context.query_directory(),
-            Self::Cleanup | Self::Close => Err(DriverError::InternalInvariantViolation),
+            Self::Finalize(_) => Err(DriverError::InternalInvariantViolation),
         }
     }
 
@@ -825,7 +825,7 @@ impl QueueContextOwnership {
     pub(super) fn query_ea(&self) -> DriverResult<&PreparedQueryEa> {
         match self {
             Self::Captured(context) => context.query_ea(),
-            Self::Cleanup | Self::Close => Err(DriverError::InternalInvariantViolation),
+            Self::Finalize(_) => Err(DriverError::InternalInvariantViolation),
         }
     }
 
@@ -836,7 +836,7 @@ impl QueueContextOwnership {
     pub(super) fn quota_query(&mut self) -> DriverResult<&mut PreparedQueryQuota> {
         match self {
             Self::Captured(context) => context.quota_query(),
-            Self::Cleanup | Self::Close => Err(DriverError::InternalInvariantViolation),
+            Self::Finalize(_) => Err(DriverError::InternalInvariantViolation),
         }
     }
 }
@@ -870,11 +870,15 @@ impl QueueContext {
         match major {
             DispatchMajor::Cleanup => {
                 stack.file_object().map_err(IrpCompletion::from_error)?;
-                return Ok(QueueContextOwnership::Cleanup);
+                return Ok(QueueContextOwnership::Finalize(
+                    crate::irp::FinalizationRequest::Cleanup,
+                ));
             }
             DispatchMajor::Close => {
                 stack.file_object().map_err(IrpCompletion::from_error)?;
-                return Ok(QueueContextOwnership::Close);
+                return Ok(QueueContextOwnership::Finalize(
+                    crate::irp::FinalizationRequest::Close,
+                ));
             }
             _ => {}
         }
@@ -2357,7 +2361,7 @@ mod tests {
                     );
                     let device = captured.target.device;
                     let irp = captured.publish();
-                    let mut owned = unsafe {
+                    let owned = unsafe {
                         // SAFETY: Queue publication transferred this fixture's unique IRP;
                         // its original stack, VPB and devices remain live through completion.
                         super::super::OwnedIrp::from_queued_raw(device, irp)
@@ -2368,7 +2372,7 @@ mod tests {
                         crate::kernel::stream::storage::SnapshotPhase::Frozen,
                     ] {
                         assert!(
-                            !crate::request::operation::snapshot_should_wait(&mut owned, phase),
+                            !crate::request::operation::snapshot_should_wait(&owned, phase),
                             "kernel verification must resume frozen lower I/O during {phase:?}"
                         );
                     }
@@ -2604,8 +2608,11 @@ mod tests {
         let mut file_object = wdk_sys::FILE_OBJECT::default();
 
         for (major, expected) in [
-            (DispatchMajor::Cleanup, QueueContextOwnership::Cleanup),
-            (DispatchMajor::Close, QueueContextOwnership::Close),
+            (
+                DispatchMajor::Cleanup,
+                crate::irp::FinalizationRequest::Cleanup,
+            ),
+            (DispatchMajor::Close, crate::irp::FinalizationRequest::Close),
         ] {
             let mut irp = wdk_sys::IRP::default();
             let mut stack = wdk_sys::IO_STACK_LOCATION {
@@ -2621,14 +2628,8 @@ mod tests {
                 let context = PendingIrp::capture(target, major);
                 assert!(context.is_ok());
                 assert!(matches!(
-                    (context.as_ref().map(|pending| &pending.context), expected),
-                    (
-                        Ok(QueueContextOwnership::Cleanup),
-                        QueueContextOwnership::Cleanup
-                    ) | (
-                        Ok(QueueContextOwnership::Close),
-                        QueueContextOwnership::Close
-                    )
+                    context.as_ref().map(|pending| &pending.context),
+                    Ok(QueueContextOwnership::Finalize(kind)) if *kind == expected
                 ));
             }
         }
@@ -3496,7 +3497,7 @@ mod tests {
                     }
                     let device = captured.target.device;
                     let irp = captured.publish();
-                    let mut owned = unsafe {
+                    let owned = unsafe {
                         // SAFETY: Publication transfers this fixture's sole queued ownership;
                         // local IRP, stack, file and input remain live until completion below.
                         super::super::OwnedIrp::from_queued_raw(device, irp)
@@ -3506,7 +3507,7 @@ mod tests {
                         crate::kernel::stream::storage::SnapshotPhase::Frozen,
                     ] {
                         assert_eq!(
-                            crate::request::operation::snapshot_should_wait(&mut owned, phase),
+                            crate::request::operation::snapshot_should_wait(&owned, phase),
                             major == DispatchMajor::LockControl
                                 && expected == ExecutionClass::Ordinary,
                             "{major:?} minor={minor} must preserve release progress during {phase:?}"
@@ -3633,7 +3634,7 @@ mod tests {
             );
             let device = captured.target.device;
             let irp = captured.publish();
-            let mut owned = unsafe {
+            let owned = unsafe {
                 // SAFETY: Publication transfers this fixture's sole queued ownership; the local
                 // IRP, stack and file remain live until completion below.
                 super::super::OwnedIrp::from_queued_raw(device, irp)
@@ -3643,7 +3644,7 @@ mod tests {
                 (SnapshotPhase::Frozen, waits_frozen),
             ] {
                 assert_eq!(
-                    crate::request::operation::snapshot_should_wait(&mut owned, phase),
+                    crate::request::operation::snapshot_should_wait(&owned, phase),
                     waits,
                     "{major:?} flags={flags:x} during {phase:?}"
                 );
@@ -3714,13 +3715,23 @@ mod tests {
             return;
         };
 
-        kernel_irp.publish_queue_context(QueueContextOwnership::Cleanup);
+        kernel_irp.publish_queue_context(QueueContextOwnership::Finalize(
+            crate::irp::FinalizationRequest::Cleanup,
+        ));
         let cleanup = kernel_irp.take_queue_context();
-        assert!(matches!(cleanup, QueueContextOwnership::Cleanup));
+        assert!(matches!(
+            cleanup,
+            QueueContextOwnership::Finalize(crate::irp::FinalizationRequest::Cleanup)
+        ));
 
-        kernel_irp.publish_queue_context(QueueContextOwnership::Close);
+        kernel_irp.publish_queue_context(QueueContextOwnership::Finalize(
+            crate::irp::FinalizationRequest::Close,
+        ));
         let close = kernel_irp.take_queue_context();
-        assert!(matches!(close, QueueContextOwnership::Close));
+        assert!(matches!(
+            close,
+            QueueContextOwnership::Finalize(crate::irp::FinalizationRequest::Close)
+        ));
 
         let overlay = unsafe {
             // SAFETY: The test reads the tail overlay after both unique queue-context takes.

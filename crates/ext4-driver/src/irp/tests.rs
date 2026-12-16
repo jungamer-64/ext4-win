@@ -135,7 +135,7 @@ fn irp_status(irp: &wdk_sys::IRP) -> wdk_sys::NTSTATUS {
 )]
 fn context_free_close_completes_and_cleanup_returns_the_irp_to_its_caller()
 -> Result<(), DriverError> {
-    use crate::request::dispatch::{AdmittedRequest, admit_owned};
+    use crate::request::admission::{AdmittedRequest, admit_owned};
 
     let mut raw_device = wdk_sys::DEVICE_OBJECT::default();
     let device = kernel_device_fixture(&mut raw_device).expect("fixture device is live");
