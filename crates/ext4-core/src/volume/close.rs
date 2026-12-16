@@ -124,7 +124,10 @@ impl CleanCloseOperation {
 
     /// Completes one exact transfer. The host retains cancellation until durability completes.
     #[must_use]
-    pub fn advance(mut self: Box<Self>, completion: crate::StorageCompletion) -> CleanCloseTransition {
+    pub fn advance(
+        mut self: Box<Self>,
+        completion: crate::StorageCompletion,
+    ) -> CleanCloseTransition {
         let result = match core::mem::replace(&mut self.phase, CleanClosePhase::Complete) {
             CleanClosePhase::ReadPending(preparation) => self
                 .filesystem
