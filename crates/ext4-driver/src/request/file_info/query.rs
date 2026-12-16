@@ -411,6 +411,7 @@ fn query_hard_link_information(
         WindowsHardLinks::try_from_ext4(&ext4_links, read)?
     };
     let (packed, result) = stage_hard_link_information(length.as_usize(), &links)?;
+    drop(links);
     request.with_active(|active| {
         let output = active.buffered_output(length)?;
         let destination = output
