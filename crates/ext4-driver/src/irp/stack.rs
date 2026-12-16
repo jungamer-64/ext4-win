@@ -2,14 +2,14 @@
 
 use super::*;
 
-/// Decoded mount-volume stack parameters.
+/// The mount IRP pins both native identities until completion.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MountVolumeStack {
-    /// VPB supplied by the I/O Manager for the target volume.
+    /// Volume association supplied by the I/O Manager.
     pub(super) vpb: KernelVpb,
-    /// Lower storage device object to mount.
+    /// Storage side of the association.
     pub(super) target_device: KernelDevice,
-    /// Output buffer length supplied with the mount request.
+    /// Capacity from the mount stack.
     pub(super) output_buffer_length: IrpBufferLength,
 }
 
@@ -36,9 +36,9 @@ unsafe impl Send for VerifyVolumeTarget {}
 pub(crate) struct FileSystemControlStack {
     /// Declared input length, before any code-specific minimum is checked.
     pub(super) input_buffer_length: IrpBufferLength,
-    /// Declared output capacity, not necessarily the size of the captured writable prefix.
+    /// Requestor-supplied upper bound on output.
     pub(super) output_buffer_length: IrpBufferLength,
-    /// Requested FSCTL code.
+    /// Validated against the supported filesystem controls.
     pub(super) fs_control_code: FsControlCode,
 }
 
@@ -50,50 +50,50 @@ pub(crate) struct DeviceControlStack {
     pub(super) input_buffer_length: IrpBufferLength,
     /// Output byte count from `DeviceIoControl.OutputBufferLength`.
     pub(super) output_buffer_length: IrpBufferLength,
-    /// Requested IOCTL code.
+    /// Unclassified control code.
     pub(super) io_control_code: wdk_sys::ULONG,
 }
 
 impl MountVolumeStack {
-    /// Returns the VPB supplied for the mount.
+    /// VPB to bind when the mounted volume is published.
     pub(crate) const fn vpb(self) -> KernelVpb {
         self.vpb
     }
 
-    /// Returns the lower storage device object.
+    /// Target for the primary device probe.
     pub(crate) const fn target_device(self) -> KernelDevice {
         self.target_device
     }
 
-    /// Returns the mount request output buffer length.
+    /// Preserved across asynchronous mount admission.
     pub(crate) const fn output_buffer_length(self) -> IrpBufferLength {
         self.output_buffer_length
     }
 }
 
 impl FileSystemControlStack {
-    /// Returns the declared input size for the selected FSCTL's length checks.
+    /// Bounds the payload independently of reply capacity.
     pub(crate) const fn input_buffer_length(self) -> IrpBufferLength {
         self.input_buffer_length
     }
 
-    /// Returns the declared output capacity, which capture can limit before queueing.
+    /// The captured writable prefix may be shorter.
     pub(crate) const fn output_buffer_length(self) -> IrpBufferLength {
         self.output_buffer_length
     }
 
-    /// Returns the FSCTL code.
+    /// Selects any required requestor-context capture.
     pub(crate) const fn fs_control_code(self) -> FsControlCode {
         self.fs_control_code
     }
 }
 
 impl DeviceControlStack {
-    /// Returns the declared input length without checking the IOCTL transfer method.
+    /// Valid even before the transfer method is checked.
     pub(crate) const fn input_buffer_length(self) -> IrpBufferLength {
         self.input_buffer_length
     }
-    /// Returns the declared output capacity, not proof of a retained system buffer.
+    /// A nonzero capacity alone cannot establish a system buffer.
     pub(crate) const fn output_buffer_length(self) -> IrpBufferLength {
         self.output_buffer_length
     }
@@ -103,65 +103,65 @@ impl DeviceControlStack {
         self.input_buffer_length.is_empty() && self.output_buffer_length.is_empty()
     }
 
-    /// Returns the exact requested IOCTL code.
+    /// Includes method bits even for a payload-free request.
     pub(crate) const fn io_control_code(self) -> wdk_sys::ULONG {
         self.io_control_code
     }
 }
 
-/// Decoded create/open stack parameters.
+/// Initial attributes travel separately from open policy.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CreateStack {
-    /// Caller-supplied initial file attributes, interpreted only when creating or replacing.
+    /// Raw `Create.FileAttributes` mask.
     pub(super) file_attributes: u32,
-    /// Decoded create parameters.
+    /// Access, sharing, disposition and options validated together.
     pub(super) parameters: CreateParameters,
 }
 
 impl CreateStack {
-    /// Returns the decoded create parameters.
+    /// Requested open policy before resolving the target.
     pub(crate) const fn parameters(self) -> CreateParameters {
         self.parameters
     }
-    /// Returns creation attributes without applying them to an ordinary existing open.
+    /// Only creation and replacement can apply these attributes.
     pub(crate) const fn file_attributes(self) -> u32 {
         self.file_attributes
     }
 }
 
-/// Decoded query-volume-information stack parameters.
+/// Volume reply layout and bounds before device access.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QueryVolumeStack {
-    /// Output buffer length.
+    /// Volume reply bytes.
     pub(super) length: IrpBufferLength,
-    /// Requested filesystem information class.
+    /// Supported `FsInformationClass` selected at dispatch.
     pub(super) information_class: QueryVolumeInformationClass,
 }
 
-/// Decoded set-volume-information stack parameters.
+/// Volume changes require separate authorization on a direct-volume handle.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SetVolumeStack {
-    /// Input buffer length.
+    /// Declared payload bytes.
     pub(super) length: IrpBufferLength,
-    /// Requested filesystem information class.
+    /// Decoded without reading the payload.
     pub(super) information_class: SetVolumeInformationClass,
 }
 
-/// Decoded query-file-information stack parameters.
+/// A valid file query still requires handle authorization.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QueryFileStack {
-    /// Output buffer length.
+    /// Total file reply budget in bytes.
     pub(super) length: IrpBufferLength,
-    /// Requested file information class.
+    /// Supported native `FileInformationClass`.
     pub(super) information_class: QueryFileInformationClass,
 }
 
-/// Decoded set-file-information stack parameters.
+/// Set-information input with an IRP-scoped parent borrow.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SetFileStack<'owner> {
-    /// Input buffer length.
+    /// Byte count supplied by the I/O Manager.
     pub(super) length: IrpBufferLength,
-    /// Mutation semantics, including Windows-resolved destination authority.
+    /// Includes the native target only for rename and link operations.
     pub(super) operation: SetFileOperation<'owner>,
 }
 
@@ -210,16 +210,16 @@ pub(crate) enum SetFileOperation<'owner> {
     ShortName,
 }
 
-/// Decoded query-directory stack parameters.
+/// Directory scan options independent of the captured pattern.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QueryDirectoryStack {
-    /// Initial CCB cursor position.
+    /// Cursor flags before consulting the handle.
     pub(super) cursor_position: DirectoryCursorPosition,
-    /// Directory entry emission cardinality.
+    /// Derived from `SL_RETURN_SINGLE_ENTRY`.
     pub(super) entry_emission: DirectoryEntryEmission,
-    /// Output buffer length.
+    /// Capacity for one enumeration page.
     pub(super) length: IrpBufferLength,
-    /// Requested directory information class.
+    /// Native layout validated before the scan starts.
     pub(super) information_class: DirectoryInformationClass,
 }
 
@@ -266,37 +266,37 @@ impl DirectoryNotifyInformationClass {
     }
 }
 
-/// Decoded query-EA stack parameters.
+/// Enumeration parameters independent of the optional name list.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QueryEaStack {
-    /// FILE_OBJECT cursor transition selected by the caller.
+    /// An explicit EA index is one-based.
     pub(super) cursor_position: EaCursorPosition,
-    /// EA entry emission cardinality.
+    /// Single-entry flag from the request stack.
     pub(super) entry_emission: EaEntryEmission,
-    /// Output buffer length.
+    /// Reply bytes, independent of the input name list length.
     pub(super) length: IrpBufferLength,
 }
 
-/// Decoded set-EA stack parameters.
+/// Set-EA input can contain multiple linked records.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SetEaStack {
-    /// Input FILE_FULL_EA_INFORMATION byte length.
+    /// Declared bytes before validating individual offsets.
     pub(super) length: IrpBufferLength,
 }
 
-/// Decoded query-security stack parameters.
+/// The descriptor selection precedes output capture.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QuerySecurityStack {
-    /// Selected security descriptor components.
+    /// Validated security information mask.
     pub(super) selection: SecuritySelection,
-    /// Output buffer length.
+    /// Uncapped requestor capacity.
     pub(super) length: IrpBufferLength,
 }
 
-/// Decoded set-security stack parameters.
+/// Set-security input must be captured before queueing.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SetSecurityStack {
-    /// Selected security descriptor components.
+    /// Mask validated independently of descriptor contents.
     pub(super) selection: SecuritySelection,
     /// Caller-supplied security descriptor, valid only during requestor-context capture.
     pub(super) security_descriptor: NonNull<c_void>,
@@ -381,26 +381,26 @@ pub(super) fn signed_special_offset(value: u32) -> i64 {
 /// Decoded read stack parameters.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReadStack {
-    /// Requested byte count.
+    /// Declared output bytes.
     pub(super) length: IrpBufferLength,
-    /// Semantic starting point decoded from ByteOffset.
+    /// Absolute offset or unresolved handle position.
     pub(super) starting_point: ReadStartingPoint,
-    /// Key used for byte-range lock ownership checks.
+    /// Caller-supplied `Read.Key`.
     pub(super) key: ByteRangeLockKey,
 }
 
 impl ReadStack {
-    /// Returns the requested byte count.
+    /// Upper bound before accounting for EOF.
     pub(crate) const fn length(self) -> IrpBufferLength {
         self.length
     }
 
-    /// Returns the requested semantic starting point.
+    /// Current-position reads still need the synchronized handle cursor.
     pub(crate) const fn starting_point(self) -> ReadStartingPoint {
         self.starting_point
     }
 
-    /// Returns the byte-range lock key.
+    /// Used with the file object and process for lock checks.
     pub(crate) const fn key(self) -> ByteRangeLockKey {
         self.key
     }
@@ -409,96 +409,96 @@ impl ReadStack {
 /// Decoded write stack parameters.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WriteStack {
-    /// Requested byte count.
+    /// Declared input bytes.
     pub(super) length: IrpBufferLength,
-    /// Semantic starting point decoded from ByteOffset.
+    /// Only writes admit the end-of-file sentinel.
     pub(super) starting_point: WriteStartingPoint,
-    /// Key used for byte-range lock ownership checks.
+    /// Caller-supplied `Write.Key`.
     pub(super) key: ByteRangeLockKey,
 }
 
 impl WriteStack {
-    /// Returns the requested byte count.
+    /// Bounds the input mapping retained by the IRP.
     pub(crate) const fn length(self) -> IrpBufferLength {
         self.length
     }
 
-    /// Returns the requested semantic starting point.
+    /// Append resolves against the committed EOF when the write runs.
     pub(crate) const fn starting_point(self) -> WriteStartingPoint {
         self.starting_point
     }
 
-    /// Returns the byte-range lock key.
+    /// Used to check conflicting byte-range locks.
     pub(crate) const fn key(self) -> ByteRangeLockKey {
         self.key
     }
 }
 
 impl QueryVolumeStack {
-    /// Returns the output buffer length.
+    /// Capacity before class-specific minimum checks.
     pub(crate) const fn length(self) -> IrpBufferLength {
         self.length
     }
 
-    /// Returns the requested filesystem information class.
+    /// Selects the reply layout and any quota-specific requestor capture.
     pub(crate) const fn information_class(self) -> QueryVolumeInformationClass {
         self.information_class
     }
 }
 
 impl SetVolumeStack {
-    /// Returns the input buffer length.
+    /// Bounds the buffered input for both fixed controls and variable-length labels.
     pub(crate) const fn length(self) -> IrpBufferLength {
         self.length
     }
 
-    /// Returns the requested filesystem information class.
+    /// Distinguishes a privileged quota-control request from a label mutation.
     pub(crate) const fn information_class(self) -> SetVolumeInformationClass {
         self.information_class
     }
 }
 
 impl QueryFileStack {
-    /// Returns the output buffer length.
+    /// Name queries may return a partial name.
     pub(crate) const fn length(self) -> IrpBufferLength {
         self.length
     }
 
-    /// Returns the requested file information class.
+    /// Stat queries require a subject captured in the issuing thread.
     pub(crate) const fn information_class(self) -> QueryFileInformationClass {
         self.information_class
     }
 }
 
 impl<'owner> SetFileStack<'owner> {
-    /// Returns the input buffer length.
+    /// Bounds record decoding independently of any embedded name length.
     pub(crate) const fn length(self) -> IrpBufferLength {
         self.length
     }
 
-    /// Returns complete operation semantics without reinterpreting the native stack.
+    /// Distinguishes Cache Manager advances from explicit size changes.
     pub(crate) const fn operation(self) -> SetFileOperation<'owner> {
         self.operation
     }
 }
 
 impl QueryDirectoryStack {
-    /// Returns the initial directory cursor position.
+    /// An independent scan preserves the handle cursor.
     pub(crate) const fn cursor_position(self) -> DirectoryCursorPosition {
         self.cursor_position
     }
 
-    /// Returns directory entry emission cardinality.
+    /// Single-entry mode stops after the first matching entry.
     pub(crate) const fn entry_emission(self) -> DirectoryEntryEmission {
         self.entry_emission
     }
 
-    /// Returns the output buffer length.
+    /// Budget shared by packed records and inter-record padding.
     pub(crate) const fn length(self) -> IrpBufferLength {
         self.length
     }
 
-    /// Returns the requested directory information class.
+    /// Determines which metadata each matching name needs.
     pub(crate) const fn information_class(self) -> DirectoryInformationClass {
         self.information_class
     }
@@ -517,43 +517,43 @@ impl NotifyDirectoryStack {
 }
 
 impl QueryEaStack {
-    /// Returns the FILE_OBJECT cursor transition selected by the caller.
+    /// A named EA selection ignores the enumeration position.
     pub(crate) const fn cursor_position(self) -> EaCursorPosition {
         self.cursor_position
     }
 
-    /// Returns EA entry emission cardinality.
+    /// Single-entry mode also limits selection from a supplied name list.
     pub(crate) const fn entry_emission(self) -> EaEntryEmission {
         self.entry_emission
     }
 
-    /// Returns the output buffer length.
+    /// Only complete EA records can contribute to the returned byte count.
     pub(crate) const fn length(self) -> IrpBufferLength {
         self.length
     }
 }
 
 impl SetEaStack {
-    /// Returns the input FILE_FULL_EA_INFORMATION byte length.
+    /// Bounds the entire EA chain, including padding between records.
     pub(crate) const fn length(self) -> IrpBufferLength {
         self.length
     }
 }
 
 impl QuerySecurityStack {
-    /// Returns selected security descriptor components.
+    /// Components to include in the projected descriptor.
     pub(crate) const fn selection(self) -> SecuritySelection {
         self.selection
     }
 
-    /// Returns the output buffer length.
+    /// Capture bounds the mapping by the descriptor size limit.
     pub(crate) const fn length(self) -> IrpBufferLength {
         self.length
     }
 }
 
 impl SetSecurityStack {
-    /// Returns selected security descriptor components.
+    /// Identifies the descriptor components the caller intends to change.
     pub(crate) const fn selection(self) -> SecuritySelection {
         self.selection
     }

@@ -4,48 +4,28 @@ use super::*;
 #[cfg(not(test))]
 use crate::memory::DriverVec;
 
-/// Decoded create/open parameters.
+/// Create options fixed before target lookup and handle authorization.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CreateParameters {
-    /// Desired access mask requested by the opener.
     desired_access: DesiredAccess,
-    /// Share-access bits requested by the opener.
     share_access: ShareAccess,
-    /// How to handle an existing name or a missing final component.
     disposition: CreateDisposition,
-    /// Restricts the resolved target to a directory, a non-directory, or either.
     target_requirement: CreateTargetRequirement,
-    /// Unbuffered and write-through opens both require flush-through completion.
     write_commitment: WriteCommitment,
-    /// Whether the open permits intermediate buffering of file data.
     transfer_buffering: CreateTransferBuffering,
-    /// Controls how a new open handles a conflicting oplock or requests a reservation.
     oplock_policy: OplockCreatePolicy,
-    /// Whether this handle maintains a synchronous cursor and allows alertable waits.
     synchronization_mode: CreateSynchronizationMode,
-    /// Whether to open the final reparse point itself rather than follow it.
     reparse_point_mode: CreateReparsePointMode,
-    /// Interpretation of `FILE_OBJECT::FileName`.
     name_interpretation: CreateNameInterpretation,
-    /// Namespace deletion requested for the returned handle.
     deletion: CreateDeletion,
-    /// Extended-attribute input length supplied with create.
     ea_length: IrpBufferLength,
-    /// I/O-stack access-check policy selected for this create.
     access_check: CreateAccessCheck,
-    /// Windows-visible path-name comparison policy.
     name_case: NameCase,
-    /// Whether the caller requests the named object or its containing directory.
     target_selection: CreateTargetSelection,
-    /// Create flags whose semantics this filesystem does not implement.
     unsupported_flags: UnsupportedCreateFlags,
-    /// Ordinary stream or fixed-allocation Memory Manager paging-file protocol.
     file_mode: CreateFileMode,
-    /// Whether excluding readers additionally requires native write permission.
     require_writable_exclusive: bool,
-    /// Caller cannot interpret files carrying a required Windows EA.
     no_ea_knowledge: bool,
-    /// Native privilege protocol selected for the open.
     intent: CreateIntent,
 }
 
@@ -125,12 +105,12 @@ impl CreateParameters {
         self.intent
     }
 
-    /// Reports FILE_NO_EA_KNOWLEDGE without treating it as an optional hint.
+    /// `FILE_NO_EA_KNOWLEDGE` precludes opening files with required EAs.
     pub(crate) const fn no_ea_knowledge(self) -> bool {
         self.no_ea_knowledge
     }
 
-    /// Reports the admission check required by FILE_DISALLOW_EXCLUSIVE.
+    /// `FILE_DISALLOW_EXCLUSIVE` requires write permission when excluding readers.
     pub(crate) const fn require_writable_exclusive(self) -> bool {
         self.require_writable_exclusive
     }
@@ -173,7 +153,7 @@ impl CreateParameters {
         self.target_requirement
     }
 
-    /// Whether writes need a flush before completion rather than just a journal commit.
+    /// Unbuffered and write-through opens both require a flush before acknowledgment.
     pub(crate) const fn write_commitment(self) -> WriteCommitment {
         self.write_commitment
     }
@@ -208,7 +188,7 @@ impl CreateParameters {
         self.deletion
     }
 
-    /// Returns the input EA length.
+    /// Byte count for the create-time EA list, independent of later EA updates.
     pub(crate) const fn ea_length(self) -> IrpBufferLength {
         self.ea_length
     }
@@ -218,17 +198,17 @@ impl CreateParameters {
         self.access_check
     }
 
-    /// Returns Windows-visible path-name comparison policy.
+    /// Requested name comparison before applying per-directory policy.
     pub(crate) const fn name_case(self) -> NameCase {
         self.name_case
     }
 
-    /// Returns the namespace object selected by this create.
+    /// Distinguishes an open of the parent from an open of the named object.
     pub(crate) const fn target_selection(self) -> CreateTargetSelection {
         self.target_selection
     }
 
-    /// Returns the required stream lifetime and data-I/O protocol.
+    /// Selects ordinary stream or fixed-allocation paging-file semantics.
     pub(crate) const fn file_mode(self) -> CreateFileMode {
         self.file_mode
     }

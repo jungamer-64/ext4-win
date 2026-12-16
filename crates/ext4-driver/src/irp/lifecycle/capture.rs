@@ -72,7 +72,7 @@ pub(crate) enum PreparedDirectoryPattern {
 pub(crate) enum PreparedEaSelection {
     /// Enumerate from the scalar cursor position captured in `QueryEaStack`.
     Enumerate,
-    /// Requestor-owned FILE_GET_EA_INFORMATION bytes.
+    /// Private copy of the caller's `FILE_GET_EA_INFORMATION` chain.
     Names(DriverVec<u8>),
 }
 
@@ -85,12 +85,10 @@ pub(crate) enum PreparedDirectoryControl {
     NotifyChangeDirectory(crate::kernel::requestor_subject::NotificationSubject),
 }
 
-/// Complete QueryDirectory payload sealed at queue entry.
+/// Directory query with its pattern captured before queueing.
 #[derive(Debug)]
 pub(crate) struct PreparedQueryDirectory {
-    /// Scalar stack fields that remain valid with the pending IRP.
     stack: QueryDirectoryStack,
-    /// Requestor-owned filename pattern.
     pattern: PreparedDirectoryPattern,
 }
 
@@ -106,23 +104,18 @@ impl PreparedQueryDirectory {
     }
 }
 
-/// Complete QueryEa payload sealed at queue entry.
+/// EA selection and enumeration state sealed at queue entry.
 #[derive(Debug)]
 pub(crate) struct PreparedQueryEa {
-    /// Scalar stack fields that remain valid with the pending IRP.
     stack: QueryEaStack,
-    /// Requestor-owned EA selection.
     selection: PreparedEaSelection,
 }
 
 /// Read parameters and system mapping captured before queue insertion.
 #[derive(Debug)]
 pub(crate) struct PreparedRead {
-    /// Handle or paging origin sealed before the IRP can leave requestor context.
     kind: DataIoKind,
-    /// Operation-local cache policy sealed before leaving requestor context.
     cache_policy: super::DataCachePolicy,
-    /// Scalar read parameters copied from the requestor's stack location.
     stack: ReadStack,
     /// Exact system-mapped output range kept live by the pending IRP.
     output: CapturedReadOutput,
@@ -281,11 +274,8 @@ impl CapturedReadOutput {
 /// Write parameters and system mapping captured before queue insertion.
 #[derive(Debug)]
 pub(crate) struct PreparedWrite {
-    /// Handle or paging origin sealed before the IRP can leave requestor context.
     kind: DataIoKind,
-    /// Operation-local cache policy sealed before leaving requestor context.
     cache_policy: super::DataCachePolicy,
-    /// Scalar write parameters copied from the requestor's stack location.
     stack: WriteStack,
     /// Exact system-mapped input range kept live by the pending IRP.
     input: CapturedWriteInput,
@@ -1095,13 +1085,9 @@ pub(crate) enum PreparedKeyControl {
 /// Pointer-free mount scalars plus stable kernel object identities.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MountAdmission {
-    /// Filesystem control device receiving the mount.
     file_system_device: KernelDevice,
-    /// VPB supplied by the I/O Manager.
     vpb: KernelVpb,
-    /// Lower storage target.
     target_device: KernelDevice,
-    /// Caller output capacity.
     output_buffer_length: IrpBufferLength,
 }
 

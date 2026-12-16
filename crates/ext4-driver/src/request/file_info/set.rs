@@ -2515,10 +2515,8 @@ fn set_regular_file_size(
     }
     Ok(())
 }
-/// Passes one checked buffered set-information input to its typed record decoder.
 /// # Errors
-///
-/// Returns an error when the IRP buffer cannot be captured or typed record decoding fails.
+/// A failed IRP capture skips decoding. Otherwise the record decoder supplies the error.
 fn decode_file_information_input<T>(
     active: &ActiveIrp<'_>,
     length: IrpBufferLength,
@@ -2528,10 +2526,9 @@ fn decode_file_information_input<T>(
     decode(input)
 }
 
-/// Passes exactly the fixed-size prefix to the decoder, ignoring any trailing input bytes.
+/// Only the fixed native prefix reaches the decoder. Trailing bytes are ignored.
 /// # Errors
-///
-/// Returns `BufferTooSmall` before decoding a short prefix and propagates field-read errors.
+/// A short prefix yields `BufferTooSmall`. Otherwise the decoder owns any field-read error.
 fn decode_fixed_file_information<T>(
     bytes: &[u8],
     record_length: usize,
@@ -2543,10 +2540,8 @@ fn decode_fixed_file_information<T>(
     decode(LittleEndianInput::new(record))
 }
 
-/// Decodes `FILE_BASIC_INFORMATION` without treating an arbitrary `Copy` type as a wire record.
 /// # Errors
-///
-/// Returns a buffered-input capture error or a truncated basic-information record.
+/// Capture and [basic record](decode_basic_information_record) errors precede time updates.
 fn read_basic_information_input(
     active: &ActiveIrp<'_>,
     length: IrpBufferLength,
@@ -2554,10 +2549,9 @@ fn read_basic_information_input(
     decode_file_information_input(active, length, decode_basic_information_record)
 }
 
-/// Preserves the four signed timestamp fields and raw attribute bits for the update policy.
 /// # Errors
-///
-/// Returns an error when `bytes` is shorter than the complete fixed record.
+/// [Record bounds](decode_fixed_file_information) include native padding after `FileAttributes`.
+/// Signed timestamps pass through to [sentinel validation](BasicTimeUpdates::decode).
 fn decode_basic_information_record(bytes: &[u8]) -> DriverResult<wdk_sys::FILE_BASIC_INFORMATION> {
     decode_fixed_file_information(
         bytes,
@@ -2597,10 +2591,9 @@ fn decode_basic_information_record(bytes: &[u8]) -> DriverResult<wdk_sys::FILE_B
     )
 }
 
-/// Decodes the signed EOF field from `FILE_END_OF_FILE_INFORMATION`.
+/// EOF and valid-data-length requests share this signed input layout.
 /// # Errors
-///
-/// Returns a capture error or `BufferTooSmall` if the fixed EOF record is incomplete.
+/// Propagates capture and [EOF record](decode_end_of_file_record) errors.
 fn read_end_of_file_input(
     active: &ActiveIrp<'_>,
     length: IrpBufferLength,
@@ -2608,10 +2601,9 @@ fn read_end_of_file_input(
     decode_file_information_input(active, length, decode_end_of_file_record)
 }
 
-/// Reads `EndOfFile` as a signed byte count. The resize plan checks its domain separately.
 /// # Errors
-///
-/// Returns an error when `bytes` is shorter than the complete fixed record.
+/// Only [record bounds](decode_fixed_file_information) apply here.
+/// [Size conversion](file_size_from_large_integer) rejects negative EOF.
 fn decode_end_of_file_record(bytes: &[u8]) -> DriverResult<LARGE_INTEGER> {
     decode_fixed_file_information(
         bytes,
@@ -2627,10 +2619,8 @@ fn decode_end_of_file_record(bytes: &[u8]) -> DriverResult<LARGE_INTEGER> {
     )
 }
 
-/// Decodes the signed allocation-size field from `FILE_ALLOCATION_INFORMATION`.
 /// # Errors
-///
-/// Returns a capture error or `BufferTooSmall` for a truncated allocation record.
+/// Rejects unavailable input or a malformed [allocation record](decode_allocation_size_record).
 fn read_allocation_size_input(
     active: &ActiveIrp<'_>,
     length: IrpBufferLength,
@@ -2638,10 +2628,8 @@ fn read_allocation_size_input(
     decode_file_information_input(active, length, decode_allocation_size_record)
 }
 
-/// Preserves the signed `AllocationSize` in bytes; this does not set the logical EOF.
 /// # Errors
-///
-/// Returns an error when `bytes` is shorter than the complete fixed record.
+/// Only [layout errors](decode_fixed_file_information) propagate. Allocation size remains signed.
 fn decode_allocation_size_record(bytes: &[u8]) -> DriverResult<LARGE_INTEGER> {
     decode_fixed_file_information(
         bytes,
@@ -2657,10 +2645,8 @@ fn decode_allocation_size_record(bytes: &[u8]) -> DriverResult<LARGE_INTEGER> {
     )
 }
 
-/// Decodes the signed cursor from `FILE_POSITION_INFORMATION`.
 /// # Errors
-///
-/// Returns a capture error or `BufferTooSmall` if the cursor record is incomplete.
+/// Rejects a missing system buffer or [incomplete cursor](decode_position_record).
 fn read_position_input(
     active: &ActiveIrp<'_>,
     length: IrpBufferLength,
@@ -2668,10 +2654,9 @@ fn read_position_input(
     decode_file_information_input(active, length, decode_position_record)
 }
 
-/// Reads `CurrentByteOffset` as a signed value without changing the file object.
 /// # Errors
-///
-/// Returns an error when `bytes` is shorter than the complete fixed record.
+/// Propagates [field access errors](decode_fixed_file_information).
+/// [Position assignment](set_position_information) checks sign and alignment.
 fn decode_position_record(bytes: &[u8]) -> DriverResult<LARGE_INTEGER> {
     decode_fixed_file_information(
         bytes,
@@ -2687,10 +2672,8 @@ fn decode_position_record(bytes: &[u8]) -> DriverResult<LARGE_INTEGER> {
     )
 }
 
-/// Decodes `FILE_DISPOSITION_INFORMATION::DeleteFile` as a domain boolean.
 /// # Errors
-///
-/// Rejects an unavailable system buffer or a truncated legacy disposition.
+/// Propagates capture failure or a missing [delete byte](decode_legacy_disposition_record).
 fn read_legacy_disposition_input(
     active: &ActiveIrp<'_>,
     length: IrpBufferLength,
@@ -2698,10 +2681,8 @@ fn read_legacy_disposition_input(
     decode_file_information_input(active, length, decode_legacy_disposition_record)
 }
 
-/// Treats every nonzero `DeleteFile` byte as true, without interpreting extended flags.
 /// # Errors
-///
-/// Returns an error when `bytes` is shorter than the complete fixed record.
+/// Only the [prefix check](decode_fixed_file_information) can fail. Any nonzero byte means delete.
 fn decode_legacy_disposition_record(bytes: &[u8]) -> DriverResult<bool> {
     decode_fixed_file_information(
         bytes,
@@ -2715,10 +2696,8 @@ fn decode_legacy_disposition_record(bytes: &[u8]) -> DriverResult<bool> {
     )
 }
 
-/// Decodes `FILE_DISPOSITION_INFORMATION_EX::Flags` as its checked wire integer.
 /// # Errors
-///
-/// Rejects an unavailable system buffer or a truncated extended disposition.
+/// Rejects unreadable input or [incomplete disposition flags](decode_extended_disposition_record).
 fn read_extended_disposition_input(
     active: &ActiveIrp<'_>,
     length: IrpBufferLength,
@@ -2726,10 +2705,9 @@ fn read_extended_disposition_input(
     decode_file_information_input(active, length, decode_extended_disposition_record)
 }
 
-/// Preserves all disposition bits. `decode_extended_disposition` validates flag combinations.
 /// # Errors
-///
-/// Returns an error when `bytes` is shorter than the complete fixed record.
+/// Reports [wire errors](decode_fixed_file_information) before
+/// [disposition policy](decode_extended_disposition) checks flag combinations.
 fn decode_extended_disposition_record(bytes: &[u8]) -> DriverResult<u32> {
     decode_fixed_file_information(
         bytes,
@@ -2743,10 +2721,8 @@ fn decode_extended_disposition_record(bytes: &[u8]) -> DriverResult<u32> {
     )
 }
 
-/// Decodes `FILE_CASE_SENSITIVE_INFORMATION` without interpreting its flags.
 /// # Errors
-///
-/// Returns a capture error or `BufferTooSmall` if the case-sensitivity flags are missing.
+/// Propagates capture failure or a missing [directory flag word](decode_case_sensitive_record).
 fn read_case_sensitive_input(active: &ActiveIrp<'_>, length: IrpBufferLength) -> DriverResult<u32> {
     decode_file_information_input(active, length, decode_case_sensitive_record)
 }
@@ -2779,10 +2755,9 @@ fn decode_short_name(bytes: &[u8]) -> DriverResult<Option<crate::short_name::Sho
         .map_err(|_| DriverError::InvalidName)
 }
 
-/// Extracts the raw directory flags; `decode_case_sensitive_flags` checks the supported values.
 /// # Errors
-///
-/// Returns an error when `bytes` is shorter than the complete fixed record.
+/// A [record error](decode_fixed_file_information) prevents reading the flag word.
+/// Unknown bits reach [marker validation](decode_case_sensitive_flags).
 fn decode_case_sensitive_record(bytes: &[u8]) -> DriverResult<u32> {
     decode_fixed_file_information(
         bytes,
