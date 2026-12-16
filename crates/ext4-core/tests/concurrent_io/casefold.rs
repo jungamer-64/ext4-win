@@ -411,3 +411,72 @@ fn unchanged_rename_and_empty_write_leave_the_epoch_and_media_untouched() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn folded_rename_only_replaces_the_selected_entry() -> Result<()> {
+    for features in [0, 0x8000] {
+        let mut fixture = casefold_fixture(features, 1)?;
+        let stored = Ext4Name::new("Straße".as_bytes())?;
+        let alias = Ext4Name::new(b"strasse")?;
+        let other = Ext4Name::new(b"other")?;
+        let (directory, source, victim) = fixture.mutate(|pass| {
+            let root = pass.directory(DirectoryNodeId::ROOT)?;
+            let parent = pass.create_directory(
+                root,
+                &Ext4Name::new(b"folded")?,
+                NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+            )?;
+            pass.set_directory_casefold(parent, DirectoryCasefold::Enabled)?;
+            let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+            let source = pass.create_file(parent, &stored, metadata)?;
+            let victim = pass.create_file(parent, &other, metadata)?;
+            Ok((parent.id(), source.id(), victim.id()))
+        })?;
+        let effects = fixture.disk.storage_effects;
+        for requested in [&stored, &alias] {
+            assert_eq!(
+                fixture.mutate(|pass| {
+                    let parent = pass.directory(directory)?;
+                    pass.rename_child(
+                        parent,
+                        &alias,
+                        parent,
+                        requested,
+                        NamespaceDestination::Replace {
+                            existing_name: &other,
+                        },
+                    )
+                }),
+                Err(Error::NameAlreadyExists)
+            );
+        }
+        assert_eq!(fixture.disk.storage_effects, effects);
+        assert!(
+            matches!(fixture.read(|pass|pass.lookup_child(directory,&other))?,
+            ChildLookup::Found(child) if *child.node()==NodeId::File(victim))
+        );
+        let spelling = Ext4Name::new(b"OTHER")?;
+        fixture.mutate(|pass| {
+            let parent = pass.directory(directory)?;
+            pass.rename_child(
+                parent,
+                &alias,
+                parent,
+                &spelling,
+                NamespaceDestination::Replace {
+                    existing_name: &other,
+                },
+            )
+        })?;
+        fixture.remount()?;
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(directory, &stored))?,
+            ChildLookup::NotFound
+        ));
+        assert!(
+            matches!(fixture.read(|pass| pass.lookup_child(directory, &other))?,
+            ChildLookup::Found(child) if child.name() == &spelling && *child.node() == NodeId::File(source))
+        );
+    }
+    Ok(())
+}

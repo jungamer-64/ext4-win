@@ -54,15 +54,6 @@ use crate::disk_format::inode::InodeInlineData;
 use crate::disk_format::name::NameSemantics;
 use crate::volume::htree::HtreePath;
 
-/// Existing target outcome for a replace-capable rename.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ExistingRenameTarget {
-    /// A distinct target entry was removed from the namespace.
-    Removed,
-    /// The target entry already names the source inode.
-    SameInode,
-}
-
 /// Hash profile and the selected mutation route, with a root image only for insertion.
 struct HtreeMutationContext<Root> {
     /// Root-selected directory name hashing rules.
@@ -287,7 +278,8 @@ impl MutationResolvePass<'_, '_, '_> {
                     pass.ensure_child_absent(target_parent.inode(), target_name)?;
                 }
                 NamespaceDestination::Replace { existing_name } => {
-                    let existing = pass.find_child_entry(target_parent.inode(), existing_name)?;
+                    let existing =
+                        pass.find_replacement(target_parent.inode(), existing_name, target_name)?;
                     if existing.inode() == source_inode_id {
                         add_link = false;
                         if existing_name == target_name {
@@ -678,7 +670,16 @@ impl MutationResolvePass<'_, '_, '_> {
             let source_parent = source_parent.inode();
             let target_parent = target_parent.inode();
             let source = pass.find_child_entry(source_parent, source_name)?;
-            if source_parent == target_parent && source_name == target_name {
+            let moving = source_parent != target_parent;
+            let replacement = match destination {
+                NamespaceDestination::Vacant => None,
+                NamespaceDestination::Replace { existing_name } => {
+                    let existing =
+                        pass.find_replacement(target_parent, existing_name, target_name)?;
+                    Some((existing_name, existing))
+                }
+            };
+            if !moving && source_name == target_name {
                 return Ok(());
             }
             let child_raw = pass.mutation.raw_inode_for_policy(source.inode())?;
@@ -687,7 +688,6 @@ impl MutationResolvePass<'_, '_, '_> {
             if child_inode.kind() == InodeKind::Directory && source.inode() == InodeId::ROOT {
                 return Err(Error::CannotRemoveRoot);
             }
-            let moving = source_parent != target_parent;
             if moving || pass.mutation.volume.superblock.has_projects() {
                 let target_raw = pass.mutation.raw_inode_for_policy(target_parent)?;
                 pass.require_project_destination(&child_raw, &target_raw)?;
@@ -699,44 +699,23 @@ impl MutationResolvePass<'_, '_, '_> {
                 }
             }
             let kind = directory_entry_kind(child_inode.kind());
-            let (renames_source, confirmed_vacant) = if source_parent == target_parent {
-                let parent = pass.mutation.inode_for_policy(target_parent)?;
-                match pass.find_child_entry_in(&parent, target_name) {
-                    Ok(target) => (target.name() == source.name(), false),
-                    // Nothing edits this directory before the vacancy check. Keep the
-                    // original repeated checks for folded or crypto-backed lookup.
-                    Err(Error::DirectoryEntryNotFound) => (
-                        false,
-                        !parent.protection().is_encrypted() && !parent.flags().has_casefold(),
-                    ),
-                    Err(error) => return Err(error),
-                }
-            } else {
-                (false, false)
-            };
-            match destination {
-                NamespaceDestination::Vacant if !renames_source && !confirmed_vacant => {
-                    pass.ensure_child_absent(target_parent, target_name)?;
-                }
-                NamespaceDestination::Replace { existing_name } => {
-                    reject_reserved_directory_name(existing_name)?;
-                    if existing_name != target_name && !renames_source && !confirmed_vacant {
-                        pass.ensure_child_absent(target_parent, target_name)?;
+            if let Some((existing_name, existing)) = replacement {
+                if existing.inode() == source.inode() {
+                    // A distinct hard link already names this inode. Only the source
+                    // entry itself can be respelled by this operation.
+                    if moving || existing.name() != source.name() {
+                        return Ok(());
                     }
+                } else {
+                    pass.remove_existing_rename_target(
+                        target_parent,
+                        existing_name,
+                        existing.inode(),
+                        child_inode.kind(),
+                    )?;
                 }
-                NamespaceDestination::Vacant => {}
-            }
-
-            if let NamespaceDestination::Replace { existing_name } = destination {
-                let existing_target = pass.remove_existing_rename_target(
-                    target_parent,
-                    existing_name,
-                    source.inode(),
-                    child_inode.kind(),
-                )?;
-                if matches!(existing_target, ExistingRenameTarget::SameInode) && !renames_source {
-                    return Ok(());
-                }
+            } else if moving {
+                pass.ensure_child_absent(target_parent, target_name)?;
             }
 
             if source_parent == target_parent {
@@ -805,6 +784,43 @@ impl MutationResolvePass<'_, '_, '_> {
         Ok(())
     }
 
+    /// A caller can select a different spelling under its own case rules. If ext4
+    /// resolves the requested spelling too, it must select the same stored entry.
+    /// # Errors
+    /// Rejects missing or reserved victims, a conflicting entry and lookup failures.
+    fn find_replacement(
+        &mut self,
+        parent: InodeId,
+        existing_name: &Ext4Name,
+        requested: &Ext4Name,
+    ) -> Result<RawDirectoryEntry> {
+        reject_reserved_directory_name(existing_name)?;
+        let inode = self.mutation.inode_for_policy(parent)?;
+        let existing = self.find_child_entry_in(&inode, existing_name)?;
+        if requested != existing_name {
+            self.require_available_spelling(&inode, requested, &existing)?;
+        }
+        Ok(existing)
+    }
+
+    /// # Errors
+    /// A different directory entry blocks the new spelling even when both entries
+    /// name the same inode. Lookup errors other than absence also abort the edit.
+    fn require_available_spelling(
+        &mut self,
+        parent: &Inode,
+        name: &Ext4Name,
+        selected: &RawDirectoryEntry,
+    ) -> Result<()> {
+        match self.find_child_entry_in(parent, name) {
+            Ok(entry) if entry.name() != selected.name() || entry.inode() != selected.inode() => {
+                Err(Error::NameAlreadyExists)
+            }
+            Ok(_) | Err(Error::DirectoryEntryNotFound) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Removes the existing target entry for a replace-capable rename.
     /// # Errors
     ///
@@ -814,19 +830,10 @@ impl MutationResolvePass<'_, '_, '_> {
         &mut self,
         target_parent: InodeId,
         target_name: &Ext4Name,
-        source: InodeId,
+        target: InodeId,
         source_kind: InodeKind,
-    ) -> Result<ExistingRenameTarget> {
-        let target = match self.find_child_entry(target_parent, target_name) {
-            Ok(target) => target,
-            Err(Error::DirectoryEntryNotFound) => return Err(Error::DirectoryEntryNotFound),
-            Err(error) => return Err(error),
-        };
-        if target.inode() == source {
-            return Ok(ExistingRenameTarget::SameInode);
-        }
-
-        let target_kind = self.mutation.inode_for_policy(target.inode())?.kind();
+    ) -> Result<()> {
+        let target_kind = self.mutation.inode_for_policy(target)?.kind();
         let target_parent = TransactionDirectory {
             id: DirectoryNodeId::new(target_parent),
         };
@@ -845,7 +852,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 self.remove_symlink(target_parent, target_name)?;
             }
         }
-        Ok(ExistingRenameTarget::Removed)
+        Ok(())
     }
 
     /// Removes one symbolic-link name, reclaiming its inode only after the final link.
@@ -1157,11 +1164,7 @@ impl MutationResolvePass<'_, '_, '_> {
             kind,
             self.crypto,
         )?;
-        match self.find_child_entry_in(&parent_inode, new_name) {
-            Ok(target) if target.name() != source.name() => return Err(Error::NameAlreadyExists),
-            Ok(_) | Err(Error::DirectoryEntryNotFound) => {}
-            Err(error) => return Err(error),
-        }
+        self.require_available_spelling(&parent_inode, new_name, source)?;
         if source.name() == replacement.name() && source.stored_hash() == replacement.stored_hash()
         {
             return Ok(None);
