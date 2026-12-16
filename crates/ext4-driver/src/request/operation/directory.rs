@@ -229,7 +229,11 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                         } => {
                             if !query.needs_metadata() {
                                 match query.append_match_all_name(&entry) {
-                                    Ok(true) => return self.finish(query, None),
+                                    Ok(true) => {
+                                        // The staged prefix owns its bytes and publication cursor.
+                                        drop(continuation);
+                                        return self.finish(query, None);
+                                    }
                                     Ok(false) => {
                                         self.phase = DirectoryPhase::Walking {
                                             query,
@@ -260,11 +264,15 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                                         }
                                     }
                                     Ok(DirectorySelection::Full) => {
+                                        drop(continuation);
                                         return self.finish(query, None);
                                     }
                                     Ok(DirectorySelection::Record(record)) => {
                                         match query.append_observed(record) {
-                                            Ok(true) => return self.finish(query, None),
+                                            Ok(true) => {
+                                                drop(continuation);
+                                                return self.finish(query, None);
+                                            }
                                             Ok(false) => {
                                                 self.phase = DirectoryPhase::Walking {
                                                     query,
@@ -347,7 +355,10 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                                     event = OperationEvent::Admitted;
                                     continue;
                                 }
-                                Ok(DirectorySelection::Full) => return self.finish(query, None),
+                                Ok(DirectorySelection::Full) => {
+                                    drop(walk);
+                                    return self.finish(query, None);
+                                }
                                 Ok(DirectorySelection::Record(record)) => record,
                                 Err(error) => return self.fail(error),
                             };
@@ -366,7 +377,10 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                             match ea_size.and_then(|size| {
                                 query.append_metadata(record, metadata, size.unwrap_or(0))
                             }) {
-                                Ok(true) => return self.finish(query, None),
+                                Ok(true) => {
+                                    drop(walk);
+                                    return self.finish(query, None);
+                                }
                                 Ok(false) => self.phase = DirectoryPhase::Walking { query, walk },
                                 Err(error) => return self.fail(error),
                             }
