@@ -225,7 +225,7 @@ impl MutationResolvePass<'_, '_, '_> {
         self.edit(|pass| {
             reject_reserved_directory_name(target_name)?;
             let source_inode_id = source.inode();
-            let (source_edit, mut raw_source) = pass.mutation.edit_live_inode(source_inode_id)?;
+            let raw_source = pass.mutation.raw_inode_for_policy(source_inode_id)?;
             let source_inode = raw_source.parse()?;
             let _namespace = source_inode.namespace_mutation()?;
             let target_raw = pass.mutation.raw_inode_for_policy(target_parent.inode())?;
@@ -233,6 +233,7 @@ impl MutationResolvePass<'_, '_, '_> {
             pass.require_project_destination(&raw_source, &target_raw)?;
             pass.require_child_encryption_policy(&source_inode, &target_parent_inode)?;
 
+            drop(raw_source);
             let mut add_link = true;
             match destination {
                 NamespaceDestination::Vacant => {
@@ -242,16 +243,20 @@ impl MutationResolvePass<'_, '_, '_> {
                     let existing = pass.find_child_entry(target_parent.inode(), existing_name)?;
                     if existing.inode() == source_inode_id {
                         add_link = false;
-                        if existing_name != target_name {
-                            let renamed = pass.rename_directory_entry(
-                                target_parent.inode(),
-                                &existing,
-                                target_name,
-                                source.entry_kind(),
-                            )?;
-                            if renamed.inode() != source_inode_id {
-                                return Err(Error::InvalidDirectoryEntry);
-                            }
+                        if existing_name == target_name {
+                            return Ok(());
+                        }
+                        let Some(renamed) = pass.rename_directory_entry(
+                            target_parent.inode(),
+                            &existing,
+                            target_name,
+                            source.entry_kind(),
+                        )?
+                        else {
+                            return Ok(());
+                        };
+                        if renamed.inode() != source_inode_id {
+                            return Err(Error::InvalidDirectoryEntry);
                         }
                     } else {
                         let existing_kind =
@@ -269,6 +274,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 }
             }
 
+            let (source_edit, mut raw_source) = pass.mutation.edit_live_inode(source_inode_id)?;
             if add_link {
                 pass.add_directory_entry(
                     target_parent.inode(),
@@ -627,7 +633,6 @@ impl MutationResolvePass<'_, '_, '_> {
             if source_parent == target_parent && source_name == target_name {
                 return Ok(());
             }
-            pass.mutation.stage_live_inode(source.inode())?;
             let child_raw = pass.mutation.raw_inode_for_policy(source.inode())?;
             let child_inode = child_raw.parse()?;
             let _namespace = child_inode.namespace_mutation()?;
@@ -687,8 +692,11 @@ impl MutationResolvePass<'_, '_, '_> {
             }
 
             if source_parent == target_parent {
-                let renamed =
-                    pass.rename_directory_entry(source_parent, &source, target_name, kind)?;
+                let Some(renamed) =
+                    pass.rename_directory_entry(source_parent, &source, target_name, kind)?
+                else {
+                    return Ok(());
+                };
                 if renamed.inode() != source.inode() {
                     return Err(Error::InvalidDirectoryEntry);
                 }
@@ -1076,7 +1084,8 @@ impl MutationResolvePass<'_, '_, '_> {
         Ok(removed)
     }
 
-    /// Replaces one observed source spelling using the destination's plaintext comparison contract.
+    /// Returns the displaced record, or None if the requested spelling already has the
+    /// exact stored representation. A comparison alias alone must not acquire an inode edit.
     /// # Errors
     /// Returns changed source identity, duplicate target, policy, allocation or journal staging failure.
     fn rename_directory_entry(
@@ -1085,9 +1094,8 @@ impl MutationResolvePass<'_, '_, '_> {
         source: &RawDirectoryEntry,
         new_name: &Ext4Name,
         kind: DirectoryEntryKind,
-    ) -> Result<RawDirectoryEntry> {
-        let (edit, mut raw_parent) = self.mutation.edit_live_inode(parent)?;
-        let mut parent_inode = raw_parent.parse()?;
+    ) -> Result<Option<RawDirectoryEntry>> {
+        let mut parent_inode = self.mutation.inode_for_policy(parent)?;
         if parent_inode.kind() != InodeKind::Directory {
             return Err(Error::WrongInodeKind);
         }
@@ -1100,7 +1108,6 @@ impl MutationResolvePass<'_, '_, '_> {
             kind,
             self.crypto,
         )?;
-        // The unfinished edit still exposes the predecessor copied into raw_parent.
         match self.find_child_entry_in(&parent_inode, new_name) {
             Ok(target) if target.name() != source.name() => return Err(Error::NameAlreadyExists),
             Ok(_) | Err(Error::DirectoryEntryNotFound) => {}
@@ -1108,8 +1115,9 @@ impl MutationResolvePass<'_, '_, '_> {
         }
         if source.name() == replacement.name() && source.stored_hash() == replacement.stored_hash()
         {
-            return source.try_clone();
+            return Ok(None);
         }
+        let (edit, mut raw_parent) = self.mutation.edit_live_inode(parent)?;
         if parent_inode.flags().has_inline_data() {
             if let Some(result) =
                 self.mutation
@@ -1136,7 +1144,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 self.mutation
                     .inode_updates
                     .finish_edit(edit, raw_parent.into())?;
-                return Ok(result);
+                return Ok(Some(result));
             }
             self.mutation.require_extent_storage(&mut raw_parent)?;
             parent_inode = raw_parent.parse()?;
@@ -1165,7 +1173,7 @@ impl MutationResolvePass<'_, '_, '_> {
             self.mutation
                 .inode_updates
                 .finish_edit(edit, raw_parent.into())?;
-            return Ok(removed);
+            return Ok(Some(removed));
         }
         match location.block.rename(source.name(), &replacement) {
             Ok(Some(removed)) => {
@@ -1175,7 +1183,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 self.mutation
                     .inode_updates
                     .finish_edit(edit, raw_parent.into())?;
-                Ok(removed)
+                Ok(Some(removed))
             }
             Ok(None) => Err(Error::DirectoryEntryNotFound),
             Err(Error::NoSpace) => {
@@ -1186,7 +1194,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 self.mutation
                     .stage_directory_block(location.physical, location.block.into_bytes())?;
                 self.add_directory_entry(parent, new_name, child, kind)?;
-                Ok(removed)
+                Ok(Some(removed))
             }
             Err(error) => Err(error),
         }
