@@ -369,6 +369,14 @@ impl From<ext4_core::SpecialInode> for DirectoryFileMetadata {
     }
 }
 
+/// A checked name ready to encode into a metadata-bearing directory record.
+enum DirectoryWireName<'a> {
+    /// The Windows projection already needed for expression matching.
+    Projected(&'a WindowsName),
+    /// The unchanged ext4 component admitted for match-all at this record's exact width.
+    Scanned(&'a ext4_core::Ext4Name),
+}
+
 /// Packs one variable-length directory information record.
 /// # Errors
 ///
@@ -378,7 +386,7 @@ fn pack_directory_record(
     start: usize,
     class: DirectoryInformationClass,
     file_index: u32,
-    name: &WindowsName,
+    name: DirectoryWireName<'_>,
     metadata: DirectoryMetadata,
     layout: DirectoryRecordLayout,
 ) -> DriverResult<()> {
@@ -423,9 +431,16 @@ fn pack_directory_record(
         record_field_offset(start, DIRECTORY_FILE_ATTRIBUTES_OFFSET)?,
         metadata.file_attributes,
     )?;
+    let name_bytes = match name {
+        DirectoryWireName::Projected(name) => utf16_byte_len(name.utf16())?,
+        DirectoryWireName::Scanned(_) => layout
+            .unpadded_size
+            .checked_sub(layout.name_offset)
+            .ok_or(DriverError::InternalInvariantViolation)?,
+    };
     LittleEndianOutput::new(buffer).write_u32(
         record_field_offset(start, DIRECTORY_FILE_NAME_LENGTH_OFFSET)?,
-        u32::try_from(utf16_byte_len(name.utf16())?).map_err(|_| DriverError::InvalidParameter)?,
+        u32::try_from(name_bytes).map_err(|_| DriverError::InvalidParameter)?,
     )?;
     if let Some(offset) = class.ea_size_offset() {
         let value = if class.reparse_tag_offset().is_none()
@@ -485,11 +500,15 @@ fn pack_directory_record(
             }
         }
     }
-    write_utf16(
-        buffer,
-        field_offset(start, layout.name_offset)?,
-        name.utf16(),
-    )
+    let offset = field_offset(start, layout.name_offset)?;
+    match name {
+        DirectoryWireName::Projected(name) => write_utf16(buffer, offset, name.utf16()),
+        DirectoryWireName::Scanned(name) => {
+            let text = core::str::from_utf8(name.bytes())
+                .map_err(|_| DriverError::InternalInvariantViolation)?;
+            write_scanned_name_units(buffer, offset, name_bytes, text)
+        }
+    }
 }
 
 /// Clears a record before individual fields are written.
@@ -673,6 +692,18 @@ fn pack_scanned_name_record(
     text: &str,
 ) -> DriverResult<()> {
     let offset = pack_name_header(buffer, start, file_index, layout, name_bytes)?;
+    write_scanned_name_units(buffer, offset, name_bytes, text)
+}
+
+/// Encodes every admitted UTF-16 unit into its exact private name range.
+/// # Errors
+/// Returns an output-range or inconsistent unit-count error.
+fn write_scanned_name_units(
+    buffer: &mut [u8],
+    offset: usize,
+    name_bytes: usize,
+    text: &str,
+) -> DriverResult<()> {
     let (units, remainder) = mutable_bytes(buffer, offset, name_bytes)?.as_chunks_mut::<2>();
     let mut encoded = text.encode_utf16();
     for unit in units {
@@ -721,8 +752,8 @@ pub(crate) struct DirectoryRecord {
     short_name: Option<crate::short_name::ShortName>,
     /// Validated identity and opaque continuation for this reserved record.
     entry: ext4_core::ScannedDirectoryEntry,
-    /// Windows-visible name retained while metadata is loaded.
-    name: WindowsName,
+    /// Owned projection needed for matching; metadata match-all uses the admitted entry name.
+    name: Option<WindowsName>,
     /// Capacity-checked layout selected before metadata I/O.
     layout: DirectoryRecordLayout,
     /// Partial leading record reports overflow and does not consume the entry.
@@ -980,17 +1011,38 @@ impl DirectoryQuery {
         entry: ext4_core::ScannedDirectoryEntry,
         short_name: Option<crate::short_name::ShortName>,
     ) -> DriverResult<DirectorySelection> {
-        let Some(name) = select_directory_name(
-            WindowsName::from_ext4(entry.entry().name()),
-            short_name,
-            self.pattern.get(),
-            &mut self.cursor,
-            entry.next_cursor(),
-        )?
-        else {
-            return Ok(DirectorySelection::Skip);
+        let (name, layout) = if self.class != DirectoryInformationClass::Names
+            && matches!(self.pattern.get(), DirectoryPattern::All)
+        {
+            let units = match WindowsName::ext4_text(entry.entry().name()) {
+                Ok((_, units)) => units,
+                Err(DriverError::InvalidName) => {
+                    self.cursor = *entry.next_cursor();
+                    return Ok(DirectorySelection::Skip);
+                }
+                Err(error) => return Err(error),
+            };
+            let name_bytes = units
+                .checked_mul(core::mem::size_of::<u16>())
+                .ok_or(DriverError::InvalidParameter)?;
+            (
+                None,
+                DirectoryRecordLayout::from_name_bytes(self.class, name_bytes)?,
+            )
+        } else {
+            let Some(name) = select_directory_name(
+                WindowsName::from_ext4(entry.entry().name()),
+                short_name,
+                self.pattern.get(),
+                &mut self.cursor,
+                entry.next_cursor(),
+            )?
+            else {
+                return Ok(DirectorySelection::Skip);
+            };
+            let layout = DirectoryRecordLayout::new(self.class, &name)?;
+            (Some(name), layout)
         };
-        let layout = DirectoryRecordLayout::new(self.class, &name)?;
         let Some(extent) = layout.admit(
             self.written,
             self.length.as_usize(),
@@ -1072,11 +1124,22 @@ impl DirectoryQuery {
                 start,
                 class,
                 file_index,
-                &record.name,
+                record.name.as_ref().map_or(
+                    DirectoryWireName::Scanned(record.entry.entry().name()),
+                    DirectoryWireName::Projected,
+                ),
                 metadata,
                 record.layout,
             ),
-            None => pack_name_record(buffer, start, file_index, &record.name),
+            None => pack_name_record(
+                buffer,
+                start,
+                file_index,
+                record
+                    .name
+                    .as_ref()
+                    .ok_or(DriverError::InternalInvariantViolation)?,
+            ),
         };
         self.append_reserved(
             record.layout,

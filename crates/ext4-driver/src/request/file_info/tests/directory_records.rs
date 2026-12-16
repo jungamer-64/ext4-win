@@ -8,6 +8,56 @@ use crate::request::file_info::test_support::*;
 use alloc::vec;
 
 #[test]
+fn scanned_metadata_names_match_projected_records_with_alias_ids_and_eas() {
+    let result = (|| -> DriverResult<()> {
+        let file =
+            test_metadata(FileMetadataKind::File).ok_or(DriverError::InternalInvariantViolation)?;
+        let name = ext4_core::Ext4Name::new("📁日本.txt".as_bytes())?;
+        let projected = WindowsName::from_ext4(&name)?;
+        let alias = crate::short_name::ShortName::from_utf16(&[
+            76, 79, 78, 71, 70, 73, 126, 49, 46, 84, 88, 84,
+        ])?;
+        let metadata = DirectoryMetadata {
+            file: file.into(),
+            ea_size: 29,
+            short_name: Some(alias),
+        };
+        for class in [
+            DirectoryInformationClass::Directory,
+            DirectoryInformationClass::Both,
+            DirectoryInformationClass::IdBoth,
+            DirectoryInformationClass::IdExtdBoth,
+            DirectoryInformationClass::IdAllExtdBoth,
+        ] {
+            let layout = DirectoryRecordLayout::new(class, &projected)?;
+            let mut expected = vec![0xa5_u8; layout.padded_size];
+            let mut actual = expected.clone();
+            pack_directory_record(
+                &mut expected,
+                0,
+                class,
+                7,
+                DirectoryWireName::Projected(&projected),
+                metadata,
+                layout,
+            )?;
+            pack_directory_record(
+                &mut actual,
+                0,
+                class,
+                7,
+                DirectoryWireName::Scanned(&name),
+                metadata,
+                layout,
+            )?;
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
 fn short_name_units_match_owned_components_without_the_unused_tail() {
     let result = (|| -> DriverResult<()> {
         for spelling in ["Q", "LONGCA~1.TXT", "!#$%&'().X", "-@^_`{}~.1"] {
@@ -54,7 +104,7 @@ fn both_directory_classes_serialize_the_bound_alias() {
                 0,
                 class,
                 1,
-                &name,
+                DirectoryWireName::Projected(&name),
                 DirectoryMetadata {
                     file: file.into(),
                     ea_size: 0,
@@ -99,7 +149,7 @@ fn directory_metadata_preserves_large_eof_and_allocation_charge() {
             0,
             class,
             1,
-            &name,
+            DirectoryWireName::Projected(&name),
             DirectoryMetadata {
                 file: file.into(),
                 ea_size: 0,
@@ -140,7 +190,7 @@ fn directory_metadata_returns_regular_file_ea_charge() {
                 0,
                 class,
                 1,
-                &name,
+                DirectoryWireName::Projected(&name),
                 DirectoryMetadata {
                     file: file.into(),
                     ea_size: 29,
@@ -295,7 +345,7 @@ fn identity_directory_records_preserve_exact_windows_layouts() {
                 0,
                 class,
                 7,
-                &name,
+                DirectoryWireName::Projected(&name),
                 super::DirectoryMetadata {
                     file: metadata.into(),
                     ea_size: 44,
@@ -357,7 +407,7 @@ fn all_extended_directory_records_return_both_ids_and_the_bound_name() {
                 0,
                 class,
                 7,
-                &name,
+                DirectoryWireName::Projected(&name),
                 DirectoryMetadata {
                     file: metadata.into(),
                     ea_size: 44,
