@@ -82,11 +82,6 @@ impl NativeAdmissionBudget {
     }
 }
 
-/// Scheduler-local identity for the per-handle CLEANUP terminal barrier.
-pub(crate) const CLEANUP_HANDLE_BARRIER: u64 = 2;
-/// Scheduler-local identity for the terminal CLOSE drain.
-pub(crate) const CLOSE_HANDLE_BARRIER: u64 = 3;
-
 /// Generation-checked identity of one bounded scheduler slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SlotId {
@@ -124,15 +119,6 @@ impl HandleId {
     }
 }
 
-/// Requests whose FILE_OBJECT lifetime legally continues after CLEANUP.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PostCleanupRequest {
-    /// Explicit device flush that accesses no user-visible handle authority.
-    FlushBuffers,
-    /// Terminal context release after every earlier post-cleanup request drains.
-    Close,
-}
-
 /// Exact per-handle scheduler lane selected at operation admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HandleOperationLane {
@@ -140,10 +126,10 @@ pub(crate) enum HandleOperationLane {
     Ordinary,
     /// Unlock or oplock response that must progress independently of ordinary handle work.
     Release,
-    /// Terminal cleanup barrier that closes ordinary admission.
-    Cleanup,
-    /// Explicitly legal post-cleanup request.
-    PostCleanup(PostCleanupRequest),
+    /// May outlive cleanup and still orders against preceding writes.
+    Flush,
+    /// Drains every preceding operation, including releases, before the first callback.
+    Finalize(super::FinalizationRequest),
 }
 
 /// Pointer-free operation admission classification.
@@ -257,12 +243,19 @@ pub(crate) enum WaitCondition {
         /// Visible epoch whose home-block checkpoint is awaiting publication.
         epoch: EpochSequence,
     },
+    /// A previously ordered update may run only after the independent snapshot releases.
+    SnapshotOpen,
+    /// Progress depends on a condition, without transferring an epoch or checkpoint lease.
+    Barrier(Barrier),
+}
+
+/// The exact predicate carried from suspension through the consuming release event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Barrier {
     /// Flush waits for every queued or granted commit to become durable.
     VolumeDurability,
     /// Session termination joins physical mutations, discard and MMP regardless of journal health.
     SessionDrain,
-    /// A previously ordered update may run only after the independent snapshot releases.
-    SnapshotOpen,
     /// Snapshot exclusion must yield if an outstanding break can require ordinary writes.
     SnapshotDrain,
     /// Clean close waits until journal space is clean.
@@ -275,11 +268,6 @@ pub(crate) enum WaitCondition {
     HandleRelease {
         /// Release generation observed while the handle was still counted.
         observed: crate::state::HandleReleaseGeneration,
-    },
-    /// Per-handle terminal or durability barrier.
-    Barrier {
-        /// Typed barrier identity expected by the suspended operation.
-        identity: u64,
     },
 }
 
@@ -1061,32 +1049,6 @@ impl Scheduler {
             return None;
         }
         self.enter_phase(index, |phase| matches!(phase, Phase::HandleTurn))
-    }
-
-    /// Checks whether a barrier is currently releasable.
-    pub(crate) fn terminal_barrier_is_releasable(&self, index: usize, identity: u64) -> bool {
-        let Some(slot) = self.slots.get(index) else {
-            return false;
-        };
-        if slot.handle_dependencies != 0 {
-            return false;
-        }
-        matches!(
-            (slot.admission, identity),
-            (
-                Some(Admission::Handle {
-                    lane: HandleOperationLane::Cleanup,
-                    ..
-                }),
-                CLEANUP_HANDLE_BARRIER
-            ) | (
-                Some(Admission::Handle {
-                    lane: HandleOperationLane::PostCleanup(PostCleanupRequest::Close),
-                    ..
-                }),
-                CLOSE_HANDLE_BARRIER
-            )
-        )
     }
 
     /// Consumes grants required by mutation publication.

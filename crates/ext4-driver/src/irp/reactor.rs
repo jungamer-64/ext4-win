@@ -72,8 +72,8 @@ use super::scheduler::{
     Admission as SchedulerAdmission, AdmissionStart, CancelDisposition, HandleId, IntentDisposition,
 };
 pub(crate) use super::scheduler::{
-    CLEANUP_HANDLE_BARRIER, CLOSE_HANDLE_BARRIER, HandleOperationLane, IntentRequest,
-    MAX_OPERATIONS, PostCleanupRequest, WaitCondition,
+    Barrier, HandleOperationLane, IntentRequest,
+    MAX_OPERATIONS, WaitCondition,
 };
 use super::scheduler::{ExecutionClass, Phase, Scheduler, SlotId};
 use super::{
@@ -103,13 +103,6 @@ use crate::kernel::storage::{
 fn unexpected_actor_action(action: fmt::Arguments<'_>) -> ! {
     panic!("{action}")
 }
-
-/// The filesystem close barrier precedes the independent physical ownership-release barrier.
-pub(crate) const MMP_RELEASE_BARRIER: u64 = 4;
-/// Discard admission is independent of handle barriers and filesystem finalization.
-pub(crate) const TRIM_ADMISSION_BARRIER: u64 = 5;
-/// A releasing handle on the volume has removed its share claim since the wait began.
-pub(crate) const HANDLE_RELEASE_BARRIER: u64 = 6;
 
 /// Operation representation moved through storage-command envelopes.
 type SuspendedOperation = Box<dyn CompletionOperation>;
@@ -193,25 +186,6 @@ pub(crate) trait CompletionOperation: fmt::Debug + Send + 'static {
 
     /// Records a terminal lower-storage classification before the matching completion event.
     fn record_storage_failure(&mut self, failure: StorageFailureClass, target: &mut ReactorTarget);
-}
-
-/// One terminal-barrier release bound to an operation waiting behind earlier requests.
-#[derive(Debug)]
-pub(crate) struct BarrierPermit {
-    /// Scheduler-local barrier identity.
-    barrier: u64,
-}
-
-impl BarrierPermit {
-    /// Issued only by this reactor after every operation preceding the barrier has terminated.
-    const fn released(barrier: u64) -> Self {
-        Self { barrier }
-    }
-
-    /// Consumes the permit into its scheduler-local identity.
-    pub(crate) const fn into_identity(self) -> u64 {
-        self.barrier
-    }
 }
 
 /// The reactor delivers scheduler grants and device query results only to
@@ -324,13 +298,6 @@ impl CompletionEvent {
         }
     }
 
-    /// Turns one authoritative readiness observation into a grant, rejection, or continued wait.
-    /// Failure is checked even while earlier commit/checkpoint work still occupies its lane.
-    fn durability_wait(identity: u64, readiness: DriverResult<bool>) -> Option<Self> {
-        Self::grant_wait(readiness.map(|ready| ready.then_some(())), |()| {
-            Self::BarrierReleased(BarrierPermit::released(identity))
-        })
-    }
     /// Contentious grants remain pending; an independently revoked session becomes a concrete event.
     fn grant_wait<G>(
         grant: DriverResult<Option<G>>,
@@ -2224,69 +2191,11 @@ impl CompletionReactor {
                     CompletionEvent::Dispatch(DispatchEvent::CheckpointGranted(grant))
                 })
             }),
-            WaitCondition::VolumeDurability => {
-                let has_commit_work = self.with_scheduler(|scheduler| scheduler.has_commit_work());
-                let readiness = self.with_mounted_access(|access| {
-                    access.authorize_durability()?;
-                    Ok(!has_commit_work)
-                });
-                CompletionEvent::durability_wait(0, readiness)
-            }
-            WaitCondition::SnapshotDrain => {
-                let publication = self.with_mounted_access(|access| {
-                    access.authorize_durability()?;
-                    Ok(access.publication_is_idle())
-                });
-                let readiness = publication.and_then(|idle| {
-                    self.with_scheduler(|scheduler| scheduler.snapshot_ready(idle))
-                });
-                CompletionEvent::durability_wait(1, readiness)
-            }
             WaitCondition::SnapshotOpen => {
                 if self.snapshot_open() {
                     self.resume_after_snapshot(index);
                 }
                 return;
-            }
-            WaitCondition::SessionDrain => {
-                let ownership_drained = self.with_scheduler(|scheduler| scheduler.ownership_idle());
-                let drained = self.with_mounted_access(|access| access.session_work_drained());
-                CompletionEvent::durability_wait(
-                    SESSION_DRAIN_BARRIER,
-                    Ok(ownership_drained && drained),
-                )
-            }
-            WaitCondition::JournalClean => {
-                let has_commit_work = self.with_scheduler(|scheduler| scheduler.has_commit_work());
-                let readiness = self.with_mounted_access(|access| {
-                    access.authorize_durability()?;
-                    Ok(!has_commit_work && access.publication_is_idle())
-                });
-                CompletionEvent::durability_wait(1, readiness)
-            }
-            WaitCondition::TrimAvailable => {
-                let readiness = self.with_mounted_access(|access| access.trim_ready());
-                CompletionEvent::durability_wait(TRIM_ADMISSION_BARRIER, readiness)
-            }
-            WaitCondition::MmpRelease => {
-                let readiness = self.with_mounted_access(|access| access.mmp_close_ready());
-                CompletionEvent::durability_wait(MMP_RELEASE_BARRIER, readiness)
-            }
-            WaitCondition::HandleRelease { observed } => {
-                let released = self
-                    .with_mounted_access(|access| access.handle_release_generation())
-                    != observed;
-                CompletionEvent::durability_wait(HANDLE_RELEASE_BARRIER, Ok(released))
-            }
-            WaitCondition::Barrier { identity } => {
-                if !self.with_scheduler(|scheduler| {
-                    scheduler.terminal_barrier_is_releasable(index, identity)
-                }) {
-                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-                }
-                Some(CompletionEvent::BarrierReleased(BarrierPermit::released(
-                    identity,
-                )))
             }
         };
         let Some(event) = event else {
@@ -2309,9 +2218,6 @@ impl CompletionReactor {
 // SAFETY: Stable device placement and documented spin-lock/reactor-thread disciplines serialize
 // every interior field.
 unsafe impl Sync for CompletionReactor {}
-
-/// Session work has no remaining physical completion owner.
-pub(crate) const SESSION_DRAIN_BARRIER: u64 = 0x5344;
 
 /// Returns the single bit assigned to one validated bounded slot index.
 fn slot_bit(index: usize) -> u64 {
