@@ -801,7 +801,60 @@ struct FsverityMerkleLevel {
     blocks: u64,
 }
 
-/// Descriptor-derived tree geometry shared by metadata sizing and read verification.
+/// Checked scalar dimensions shared by size calculation and proof layout.
+#[derive(Debug)]
+struct FsverityTreeDimensions {
+    /// Width of a serialized Merkle block.
+    block_bytes: u64,
+    /// Number of digest slots per Merkle block.
+    hashes_per_block: u64,
+    /// Number of data blocks covered by the descriptor.
+    data_blocks: u64,
+}
+
+impl FsverityTreeDimensions {
+    /// Visits each leaf-to-root level without retaining a level table.
+    /// # Errors
+    /// Rejects invalid digest packing and propagates checked sizing or visitor errors.
+    fn visit_descriptor_levels(
+        descriptor: &FsverityDescriptor,
+        mut visit: impl FnMut(u64, u64) -> Result<()>,
+    ) -> Result<Self> {
+        let block_bytes = u64::from(descriptor.block_size().bytes());
+        let digest_bytes = u64::try_from(descriptor.algorithm().digest_bytes())
+            .map_err(|_| Error::ArithmeticOverflow)?;
+        let hashes_per_block = block_bytes
+            .checked_div(digest_bytes)
+            .ok_or(Error::InvalidVerityMetadata)?;
+        if hashes_per_block < 2 {
+            return Err(Error::InvalidVerityMetadata);
+        }
+
+        let data_blocks = round_up_div_u64(descriptor.data_size(), block_bytes)?;
+        let mut child_hashes = data_blocks;
+        while child_hashes > 1 {
+            let blocks = round_up_div_u64(child_hashes, hashes_per_block)?;
+            visit(child_hashes, blocks)?;
+            child_hashes = blocks;
+        }
+        Ok(Self {
+            block_bytes,
+            hashes_per_block,
+            data_blocks,
+        })
+    }
+
+    /// Converts the total number of stored tree blocks to bytes.
+    /// # Errors
+    /// Returns an error when the serialized byte count overflows.
+    fn tree_bytes(&self, tree_blocks: u64) -> Result<u64> {
+        tree_blocks
+            .checked_mul(self.block_bytes)
+            .ok_or(Error::ArithmeticOverflow)
+    }
+}
+
+/// Descriptor-derived table retained by read verification.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct FsverityTreeGeometry {
     /// Merkle levels in leaf-to-root verification order.
@@ -821,28 +874,15 @@ impl FsverityTreeGeometry {
     /// A Merkle block must hold at least two digests. Checked level sizing, tree offsets
     /// and storage for the level descriptions can fail.
     fn from_descriptor(descriptor: &FsverityDescriptor) -> Result<Self> {
-        let block_bytes = u64::from(descriptor.block_size().bytes());
-        let digest_bytes = u64::try_from(descriptor.algorithm().digest_bytes())
-            .map_err(|_| Error::ArithmeticOverflow)?;
-        let hashes_per_block = block_bytes
-            .checked_div(digest_bytes)
-            .ok_or(Error::InvalidVerityMetadata)?;
-        if hashes_per_block < 2 {
-            return Err(Error::InvalidVerityMetadata);
-        }
-
-        let data_blocks = round_up_div_u64(descriptor.data_size(), block_bytes)?;
         let mut levels = Vec::new();
-        let mut child_hashes = data_blocks;
-        while child_hashes > 1 {
-            let blocks = round_up_div_u64(child_hashes, hashes_per_block)?;
-            levels.try_push(FsverityMerkleLevel {
-                start_block: 0,
-                child_hashes,
-                blocks,
+        let dimensions =
+            FsverityTreeDimensions::visit_descriptor_levels(descriptor, |child_hashes, blocks| {
+                levels.try_push(FsverityMerkleLevel {
+                    start_block: 0,
+                    child_hashes,
+                    blocks,
+                })
             })?;
-            child_hashes = blocks;
-        }
 
         let mut tree_blocks = 0_u64;
         for level in levels.iter_mut().rev() {
@@ -851,14 +891,11 @@ impl FsverityTreeGeometry {
                 .checked_add(level.blocks)
                 .ok_or(Error::ArithmeticOverflow)?;
         }
-        let tree_bytes = tree_blocks
-            .checked_mul(block_bytes)
-            .ok_or(Error::ArithmeticOverflow)?;
         Ok(Self {
             levels,
-            hashes_per_block,
-            data_blocks,
-            tree_bytes,
+            hashes_per_block: dimensions.hashes_per_block,
+            data_blocks: dimensions.data_blocks,
+            tree_bytes: dimensions.tree_bytes(tree_blocks)?,
         })
     }
 }
@@ -1125,10 +1162,17 @@ impl FsverityMerkleTree {
     /// Returns the serialized Merkle tree byte count implied by a descriptor.
     ///
     /// # Errors
-    /// Propagates invalid digest packing, level allocation failures and overflow while
-    /// computing offsets or the stored tree length.
+    /// Propagates invalid digest packing and overflow while sizing levels or the stored tree.
     pub fn stored_tree_bytes_for_descriptor(descriptor: &FsverityDescriptor) -> Result<u64> {
-        Ok(FsverityTreeGeometry::from_descriptor(descriptor)?.tree_bytes)
+        let mut tree_blocks = 0_u64;
+        let dimensions =
+            FsverityTreeDimensions::visit_descriptor_levels(descriptor, |_, blocks| {
+                tree_blocks = tree_blocks
+                    .checked_add(blocks)
+                    .ok_or(Error::ArithmeticOverflow)?;
+                Ok(())
+            })?;
+        dimensions.tree_bytes(tree_blocks)
     }
 
     /// Root hash produced by this tree.
@@ -1649,6 +1693,108 @@ mod tests {
             ),
             Err(Error::ArithmeticOverflow)
         );
+    }
+
+    #[test]
+    fn stored_tree_size_matches_owned_levels_across_fanout_boundaries() -> Result<()> {
+        for (width, filesystem_log) in [(1024, 0), (4096, 2), (65_536, 6)] {
+            let block = FsverityBlockSize::new(width)?;
+            let filesystem = BlockSize::from_superblock_log(filesystem_log)?;
+            let bytes = u64::from(width);
+            for (algorithm, digest_bytes) in [
+                (FsverityHashAlgorithm::Sha256, 32),
+                (FsverityHashAlgorithm::Sha512, 64),
+            ] {
+                let descriptor = |size| {
+                    FsverityDescriptor::new(
+                        algorithm,
+                        block,
+                        size,
+                        FsverityRootHash::zero(),
+                        FsveritySalt::empty(),
+                    )
+                };
+                let fanout = bytes
+                    .checked_div(digest_bytes)
+                    .ok_or(Error::ArithmeticOverflow)?;
+                let first_edge = bytes.checked_mul(fanout).ok_or(Error::ArithmeticOverflow)?;
+                let second_edge = first_edge
+                    .checked_mul(fanout)
+                    .ok_or(Error::ArithmeticOverflow)?;
+                let plus =
+                    |size: u64, extra| size.checked_add(extra).ok_or(Error::ArithmeticOverflow);
+                for (size, blocks) in [
+                    (0, 0),
+                    (1, 0),
+                    (bytes, 0),
+                    (plus(bytes, 1)?, 1),
+                    (first_edge, 1),
+                    (plus(first_edge, 1)?, 3),
+                    (second_edge, plus(fanout, 1)?),
+                    (plus(second_edge, 1)?, plus(fanout, 4)?),
+                ] {
+                    let descriptor = descriptor(size)?;
+                    let expected = bytes.checked_mul(blocks).ok_or(Error::ArithmeticOverflow)?;
+                    let geometry = FsverityTreeGeometry::from_descriptor(&descriptor)?;
+                    assert_eq!(
+                        FsverityMerkleTree::stored_tree_bytes_for_descriptor(&descriptor)?,
+                        expected
+                    );
+                    assert_eq!(geometry.tree_bytes, expected);
+                    if size == plus(first_edge, 1)? {
+                        assert_eq!(
+                            geometry.levels,
+                            [
+                                FsverityMerkleLevel {
+                                    start_block: 1,
+                                    child_hashes: plus(fanout, 1)?,
+                                    blocks: 2,
+                                },
+                                FsverityMerkleLevel {
+                                    start_block: 0,
+                                    child_hashes: 2,
+                                    blocks: 1,
+                                },
+                            ],
+                        );
+                    }
+                    let file = FileSize::from_bytes(size);
+                    let layout = Ext4VerityMetadataLayout::new(file, filesystem, expected, 256)?;
+                    assert_eq!(
+                        Ext4VerityMetadataLayout::from_metadata_end(
+                            file,
+                            filesystem,
+                            layout.metadata_end(),
+                            256,
+                            &descriptor,
+                        )?,
+                        layout
+                    );
+                }
+
+                // Preserve the original checked rounding boundary rather than accepting
+                // an extra byte just below u64::MAX with a different ceiling formula.
+                let padding = bytes.checked_sub(1).ok_or(Error::ArithmeticOverflow)?;
+                let largest = u64::MAX
+                    .checked_sub(padding)
+                    .ok_or(Error::ArithmeticOverflow)?;
+                let last = descriptor(largest)?;
+                assert_eq!(
+                    FsverityMerkleTree::stored_tree_bytes_for_descriptor(&last)?,
+                    FsverityTreeGeometry::from_descriptor(&last)?.tree_bytes
+                );
+                let too_large = descriptor(plus(largest, 1)?)?;
+                assert_eq!(
+                    FsverityMerkleTree::stored_tree_bytes_for_descriptor(&too_large),
+                    Err(Error::ArithmeticOverflow)
+                );
+                assert_eq!(
+                    FsverityTreeGeometry::from_descriptor(&too_large),
+                    Err(Error::ArithmeticOverflow)
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
