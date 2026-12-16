@@ -802,10 +802,14 @@ impl MetadataMutation<'_, '_> {
                 references.try_push(reference)?;
             }
         }
-        self.release_cluster_reference(block)?;
         if refcount > 1 {
+            self.release_cluster_reference(block)?;
             self.decrement_xattr_block_ref(block, bytes, refcount)
         } else {
+            // The collected value references do not borrow the retiring block.
+            drop(parsed);
+            drop(bytes);
+            self.release_cluster_reference(block)?;
             for reference in references {
                 self.release_attribute_value(reference)?;
             }
