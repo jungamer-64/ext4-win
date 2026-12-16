@@ -76,18 +76,22 @@ pub(crate) struct TimestampField {
 }
 
 impl TimestampField {
+    /// Shares its base word with the value hash on EA inodes.
     pub(crate) const ACCESS: Self = Self {
         base: INODE_ATIME_OFFSET,
         extra: INODE_ATIME_EXTRA_OFFSET,
     };
+    /// Content modification time, independent of metadata changes.
     pub(crate) const MODIFICATION: Self = Self {
         base: INODE_MTIME_OFFSET,
         extra: INODE_MTIME_EXTRA_OFFSET,
     };
+    /// Inode status change time, including namespace and permission updates.
     pub(crate) const CHANGE: Self = Self {
         base: INODE_CTIME_OFFSET,
         extra: INODE_CTIME_EXTRA_OFFSET,
     };
+    /// Both seconds and extension require space beyond the base inode.
     pub(crate) const CREATION: Self = Self {
         base: INODE_CRTIME_OFFSET,
         extra: INODE_CRTIME_EXTRA_OFFSET,

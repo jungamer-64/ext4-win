@@ -309,6 +309,8 @@ pub(super) trait ReadSource<'storage, 'epoch> {
         &mut dyn CryptographicOperation,
     );
     /// Register the directory before accepting a namespace-dependent result.
+    /// # Errors
+    /// Dependency recording can exhaust memory before the directory is read.
     fn observe_directory(&mut self, directory: DirectoryNodeId) -> Result<()>;
 }
 
@@ -443,6 +445,8 @@ impl EpochReadOperation {
     }
 
     /// A projection inherits only the observations needed to interpret this entry.
+    /// # Errors
+    /// Rejects a foreign mount or unobserved entry. Copying the dependency subset can fail.
     pub(super) fn project(
         &self,
         profile: &MountedProfile,
@@ -457,6 +461,8 @@ impl EpochReadOperation {
 
     /// A new page drops observations of consumed entries before revalidation. A
     /// resumed lower read still depends on every unfinished projection.
+    /// # Errors
+    /// Cancellation, transfer failure or changed dependencies invalidate this continuation.
     pub(super) fn resume(
         &mut self,
         event: super::StorageEvent,
@@ -590,6 +596,8 @@ impl MutationResolveOperation {
 
 impl MutationResolveReady {
     /// All attempts, including native preflight, interpret bytes against one publication.
+    /// # Errors
+    /// A different mount or publication cannot reuse the retained buffers.
     fn bind<'pass>(
         &'pass mut self,
         cache: crate::MetadataCacheAccess<'pass>,

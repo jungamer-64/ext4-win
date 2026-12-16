@@ -28,6 +28,8 @@ pub enum MountEvent {
 
 impl StorageEvent {
     /// Integrate the returned buffer before lending any transcript bytes to a pass.
+    /// # Errors
+    /// Returns cancellation or the transcript's transfer identity, length or device error.
     pub(super) fn accept(
         self,
         storage: &mut crate::disk::storage::StorageTranscript,

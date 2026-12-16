@@ -89,6 +89,8 @@ impl ExternalJournalProbeOperation {
     }
 
     /// Integrates the exclusive probe read before continuing with the private cursor.
+    /// # Errors
+    /// Rejects a short, failed or unexpected candidate-device transfer.
     pub(super) fn complete(&mut self, completion: crate::StorageCompletion) -> Result<()> {
         self.candidate.complete(completion)
     }

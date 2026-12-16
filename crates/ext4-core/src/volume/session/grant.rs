@@ -60,6 +60,8 @@ pub(super) struct CommitGeneration(u64);
 
 impl CommitGeneration {
     /// Never issue an identity that could alias a prior grant after wraparound.
+    /// # Errors
+    /// Exhaustion leaves the generation and the available commit slot untouched.
     pub(super) fn issue(
         &mut self,
         mount: MountIdentity,

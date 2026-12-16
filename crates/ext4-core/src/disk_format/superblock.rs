@@ -3069,6 +3069,7 @@ pub(crate) struct SuperblockUpdate {
 }
 
 impl SuperblockUpdate {
+    /// Inode-only changes need no primary block write until a counter or label changes.
     pub(crate) const EMPTY: Self = Self {
         clusters: FreeClusterDelta::ZERO,
         inodes: 0,
