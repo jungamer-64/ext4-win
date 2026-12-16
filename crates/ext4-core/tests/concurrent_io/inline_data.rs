@@ -292,14 +292,16 @@ fn inline_file_keeps_its_private_marker_across_the_prefix_boundary() -> Result<(
     let node = NodeId::File(file);
     let offset = fixture_inode_offset(&fixture.disk, node)?;
     let free = fixture.epoch.geometry().free_cluster_count();
-    let payload = [b'p'; 61];
-    for (len, shrink) in [
-        (0_usize, true),
-        (60, false),
-        (61, false),
-        (60, true),
-        (0, true),
+    for (len, shrink, fill) in [
+        (0_usize, true, b'p'),
+        (60, false, b'p'),
+        (60, false, b'q'),
+        (61, false, b'p'),
+        (61, false, b'q'),
+        (60, true, b'q'),
+        (0, true, b'q'),
     ] {
+        let payload = [fill; 61];
         let expected = payload.get(..len).ok_or(Error::DeviceRange)?;
         let size = FileSize::from_bytes(u64::try_from(len).map_err(|_| Error::ArithmeticOverflow)?);
         fixture.mutate(|pass| {

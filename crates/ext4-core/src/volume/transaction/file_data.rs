@@ -372,6 +372,10 @@ impl MutationResolvePass<'_, '_, '_> {
                     let composed;
                     let payload = if offset == FileOffset::ZERO && bytes.len() == total {
                         // This write supplies the complete successor, including any extension.
+                        if !extends_file {
+                            // A layout miss can still convert from the unchanged raw inode.
+                            drop(inode);
+                        }
                         bytes
                     } else {
                         // Keep the decoded prefix; conversion still reads the unchanged raw inode.
