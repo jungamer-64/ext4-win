@@ -1407,8 +1407,32 @@ impl EpochReadView<'_, '_> {
             return Ok(ReadBytes::from_usize(count));
         }
         let context = self.extent_tree_context(inode);
-        let mut extent_tree =
-            ExtentMappingCursor::new(inode.extent_root()?, self.superblock.block_size(), context)?;
+        let root = inode.extent_root()?;
+        let block_size = self.superblock.block_size();
+        if inode.kind() == InodeKind::File
+            && !inode.protection().is_encrypted()
+            && !inode.protection().is_verity()
+            && offset
+                .bytes()
+                .checked_add(readable)
+                .is_some_and(|end| end <= u64::from(block_size.bytes()))
+            && let Ok(len) = usize::try_from(readable)
+            && (1..=MAX_READ_WINDOW_BYTES).contains(&len)
+            && self.device.exact_reads_are_passthrough()
+            && let Some(origin) = ExtentMappingCursor::single_initialized_root_origin(root)
+        {
+            // This clipped range stays in logical block zero and needs the same single read.
+            let target = out.get_mut(..len).ok_or(Error::DeviceRange)?;
+            let position = block_size
+                .offset_of(origin)?
+                .get()
+                .checked_add(offset.bytes())
+                .ok_or(Error::ArithmeticOverflow)?;
+            self.device
+                .read_exact_at(ByteOffset::new(position), target)?;
+            return Ok(ReadBytes::from_usize(len));
+        }
+        let mut extent_tree = ExtentMappingCursor::new(root, block_size, context)?;
         let readable_len = usize::try_from(readable).map_err(|_| Error::ArithmeticOverflow)?;
         self.read_inode_stream_range(
             &mut extent_tree,

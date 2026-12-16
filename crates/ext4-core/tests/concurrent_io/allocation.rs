@@ -34,6 +34,70 @@ fn checksummed_flex_group_allocation_survives_a_normal_remount() -> Result<()> {
 }
 
 #[test]
+fn ordinary_first_block_reads_preserve_clipping_and_pending_output() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    let data = (0_u8..=u8::MAX).cycle().take(4096).collect::<Vec<_>>();
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.write_file_range(file, FileOffset::ZERO, &data)
+    })?;
+    fixture.remount()?;
+
+    // Independently confirm one initialized logical-zero extent in the authenticated inode root.
+    let inode = fixture_inode_offset(&fixture.disk, NodeId::File(file))?;
+    let disk = &fixture.disk.filesystem;
+    assert_eq!(fixture_u32(disk, inode + 40)?, 0x0001_f30a);
+    assert_eq!(fixture_u32(disk, inode + 44)? >> 16, 0);
+    assert_eq!(fixture_u32(disk, inode + 52)?, 0);
+    assert_eq!(fixture_u32(disk, inode + 56)? & 0xffff, 1);
+
+    for (offset, length, expected) in [
+        (0_usize, 4096, 4096),
+        (17, 73, 73),
+        (4093, 8, 3),
+        (4096, 4, 0),
+        (4097, 1, 0),
+        (0, 0, 0),
+    ] {
+        let mut output = vec![0xa5; length];
+        let start = FileOffset::from_bytes(u64::try_from(offset).map_err(|_| Error::DeviceRange)?);
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, start, &mut output))?,
+            ReadBytes::from_usize(expected)
+        );
+        let (prefix, suffix) = output
+            .split_at_checked(expected)
+            .ok_or(Error::DeviceRange)?;
+        if expected != 0 {
+            let end = offset
+                .checked_add(expected)
+                .ok_or(Error::ArithmeticOverflow)?;
+            assert_eq!(prefix, data.get(offset..end).ok_or(Error::DeviceRange)?);
+        }
+        assert!(suffix.iter().all(|byte| *byte == 0xa5));
+    }
+
+    let mut byte = [0xa5];
+    let (pending, request) = fixture.suspend_payload(file, &mut byte)?;
+    assert_eq!(byte, [0xa5]);
+    let completion = fixture.disk.complete(request)?;
+    match pending.run(
+        OperationEvent::StorageCompleted(completion),
+        fixture
+            .coordinator
+            .read_context(fixture.cache.access(&fixture.epoch))?,
+        &mut PlainCrypto,
+        |pass| pass.read_file(file, FileOffset::ZERO, &mut byte),
+    ) {
+        ReadTransition::Complete(result) => assert_eq!(result?, ReadBytes::from_usize(1)),
+        ReadTransition::SubmitLower { .. } => return Err(Error::DeviceIo),
+    }
+    assert_eq!(byte, [0]);
+    Ok(())
+}
+
+#[test]
 fn fragmented_truncation_keeps_early_blocks_and_releases_the_clipped_and_later_extents()
 -> Result<()> {
     let mut fixture = Fixture::new()?;
