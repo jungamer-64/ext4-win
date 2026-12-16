@@ -322,8 +322,9 @@ pub(crate) fn read_alias(
     let Some(generation) = unencrypted_alias_parent(read, parent)? else {
         return Ok(None);
     };
-    let value = read.read_xattr(node, &xattr_name()?)?;
-    alias_in_value(value.as_ref(), parent, generation, name)
+    let xattrs = read.read_xattrs(node)?;
+    let value = xattrs.get_by_components(XattrNamespace::User, SHORT_NAMES_LOCAL);
+    alias_in_value(value, parent, generation, name)
 }
 
 /// Observes the parent whose incarnation authorizes aliases; encrypted parents expose none.
