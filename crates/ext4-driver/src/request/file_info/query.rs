@@ -1327,6 +1327,9 @@ fn volume_relative_name(
             } else {
                 WindowsName::from_ext4(child.name())?
             };
+            if *parent == DirectoryNodeId::ROOT {
+                return assemble_relative_name(core::slice::from_ref(&child_name));
+            }
             let mut components = DriverVec::new();
             components
                 .try_push_owned(child_name)
