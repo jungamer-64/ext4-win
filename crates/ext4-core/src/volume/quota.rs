@@ -1,6 +1,14 @@
 //! Operation-local access to private ext4 quota metadata.
 
-use super::scope::*;
+use crate::disk::block::ByteOffset;
+use crate::disk_format::extent::{ExtentBlockRun, ExtentMappingCursor, LogicalBlock};
+use crate::disk_format::inode::{Ext4LinkCount, InodeId, InodeKind, InodeStorage};
+use crate::disk_format::superblock::Superblock;
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::volume::session::MutationResource;
+use alloc::vec::Vec;
+
 use super::view::EpochReadView;
 use crate::disk_format::quota::{QUOTA_PAGE_BYTES, QuotaHeader, QuotaPage};
 use crate::disk_format::superblock::RecoveryState;

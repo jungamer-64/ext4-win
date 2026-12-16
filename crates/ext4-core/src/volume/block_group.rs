@@ -1,6 +1,17 @@
 //! Block-group allocation bitmaps and mounted cluster-reference accounting.
 
-use super::scope::*;
+use crate::disk::block::{BlockAddress, ByteOffset};
+use crate::disk::endian::{DiskOffset, le_u32};
+use crate::disk::storage::OperationDevice;
+use crate::disk_format::group::BlockGroupDescriptor;
+use crate::disk_format::inode::InodeId;
+use crate::disk_format::superblock::{
+    BlockGroupId, ClusterAddress, SparseSuperblockLayout, Superblock,
+};
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+use alloc::vec::Vec;
 
 mod index;
 pub(super) use index::AllocationIndexBuild;
@@ -221,7 +232,7 @@ fn parse_resize_pointer_block(bytes: &[u8]) -> Result<Vec<BlockAddress>> {
         let offset = index
             .checked_mul(pointer_bytes)
             .ok_or(Error::ArithmeticOverflow)?;
-        let block = le_u32(bytes, disk_offset(offset))?;
+        let block = le_u32(bytes, DiskOffset::new(offset))?;
         if block != 0 {
             blocks.try_push(BlockAddress::new(u64::from(block)))?;
         }

@@ -1,5 +1,14 @@
 //! Physical relocation without changing logical contents or their authentication coordinates.
 
+use crate::disk::block::BlockAddress;
+use crate::disk_format::extent::{Extent, ExtentInitialization, ExtentLength, LogicalBlock};
+use crate::disk_format::inode::FileOffset;
+use crate::disk_format::superblock::ClusterAddress;
+use crate::error::{Error, Result};
+use crate::memory::FallibleVec;
+use crate::volume::block_group::round_up_div;
+use alloc::vec::Vec;
+
 use super::*;
 use crate::ClusterCount;
 

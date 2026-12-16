@@ -18,6 +18,8 @@ use core::num::NonZeroU32;
 const SUPERBLOCK_OFFSET: u64 = 1024;
 /// Fixed byte length of an ext4 superblock.
 const SUPERBLOCK_SIZE: usize = 1024;
+/// Free inode count is always a single little-endian word.
+const FREE_INODES_OFFSET: usize = 16;
 /// Byte offset of `s_r_blocks_count_lo` inside the superblock.
 const RESERVED_BLOCKS_COUNT_LO_OFFSET: usize = 8;
 /// Byte offset of `s_r_blocks_count_hi` inside the superblock.
@@ -2296,7 +2298,7 @@ impl Superblock {
 
         let inode_count = InodeCount::new(le_u32(raw, disk_offset(0))?)?;
         let block_count_lo = le_u32(raw, disk_offset(4))?;
-        let free_inodes_count = FreeInodeCount::new(le_u32(raw, disk_offset(16))?);
+        let free_inodes_count = FreeInodeCount::new(le_u32(raw, disk_offset(FREE_INODES_OFFSET))?);
         let first_data_block = BlockAddress::new(u64::from(le_u32(raw, disk_offset(20))?));
         let log_block_size = le_u32(raw, disk_offset(24))?;
         let log_cluster_size = le_u32(raw, disk_offset(28))?;
@@ -3050,6 +3052,80 @@ impl Superblock {
         let updated =
             current.apply_cluster_delta(delta, self.blocks_per_cluster, self.cluster_count)?;
         updated.write_to(raw, self.descriptor_layout().has_high_fields())
+    }
+}
+
+/// Metadata to merge at the current publication and serialize into the same journal transaction.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SuperblockUpdate {
+    /// Sum of the transactions' group changes, needed during allocation admission.
+    pub(crate) clusters: FreeClusterDelta,
+    /// Sum of allocated and retired inode slots.
+    pub(crate) inodes: i64,
+    /// Replacement label, if requested.
+    pub(crate) label: Option<Ext4VolumeLabel>,
+    /// A committed error survives clean close.
+    pub(crate) mark_error: bool,
+}
+
+impl SuperblockUpdate {
+    pub(crate) const EMPTY: Self = Self {
+        clusters: FreeClusterDelta::ZERO,
+        inodes: 0,
+        label: None,
+        mark_error: false,
+    };
+
+    /// Only changes to primary fields require the volume metadata intent.
+    pub(crate) fn required(self) -> bool {
+        !self.clusters.is_zero() || self.inodes != 0 || self.label.is_some() || self.mark_error
+    }
+
+    /// Applies the same checked deltas to a private recovery view or the current epoch.
+    /// # Errors
+    /// Rejects counters outside the mounted geometry before publication.
+    pub(crate) fn apply(self, mut base: Superblock) -> Result<Superblock> {
+        base.apply_free_cluster_delta(self.clusters)?;
+        base.apply_free_inode_delta(self.inodes)?;
+        if let Some(label) = self.label {
+            base.apply_volume_label(label);
+        }
+        if self.mark_error {
+            base.mark_filesystem_error();
+        }
+        Ok(base)
+    }
+
+    /// Recovery preserves the original write clock. Unowned fields remain those of the loaded image.
+    /// # Errors
+    /// Rejects truncated fields, invalid counters, or an unencodable time before journal assembly.
+    pub(crate) fn encode(
+        self,
+        mut base: Superblock,
+        raw: &mut [u8],
+        seconds: Option<u64>,
+    ) -> Result<()> {
+        base.apply_free_cluster_delta_to_raw(raw, self.clusters)?;
+        if self.inodes != 0 {
+            base.free_inodes_count =
+                FreeInodeCount::new(le_u32(raw, disk_offset(FREE_INODES_OFFSET))?);
+            base.apply_free_inode_delta(self.inodes)?;
+            put_le_u32(
+                raw,
+                disk_offset(FREE_INODES_OFFSET),
+                base.free_inodes_count.as_u32(),
+            )?;
+        }
+        if let Some(label) = self.label {
+            label.write_to(raw)?;
+        }
+        if self.mark_error {
+            Superblock::mark_filesystem_error_in_raw(raw)?;
+        }
+        if let Some(now) = seconds {
+            Superblock::update_write_time(raw, now)?;
+        }
+        Superblock::refresh_checksum(raw)
     }
 }
 

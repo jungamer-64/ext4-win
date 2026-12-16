@@ -1,11 +1,23 @@
 //! Mount admission, recovery, and first publication.
 
+use crate::disk::block::{BlockSize, ByteOffset, DeviceLength};
+use crate::disk_format::superblock::Superblock;
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::protection::fscrypt::FscryptKeySet;
+use crate::volume::block_group::ClusterReferenceIndex;
+use crate::volume::node::DirectoryNodeId;
+use crate::volume::session::{
+    CommittedEpoch, MountIdentity, MountedProfile, MutationCoordinatorState,
+};
+use crate::volume::view::EpochReadView;
+
 use alloc::boxed::Box;
 use core::mem::MaybeUninit;
 
 use super::block_group::AllocationIndexBuild;
 use super::orphan::{OrphanRecoveryQueue, ValidatedOrphanInventory, orphan_metadata_budget};
-use super::scope::*;
+
 use super::session_marker::prepare_session_checkpoint;
 use super::transaction::{
     OrphanBatchCompletion, StorageRequestSequence, StorageRequestSequenceStep, prepare_orphan_batch,
@@ -1437,8 +1449,11 @@ impl MountOperation {
     fn finish_read_only(mut self: Box<Self>, mut recovered: UnpublishedMount) -> MountStep {
         let result = (|| {
             let mut device = OperationDevice::new(&mut self.filesystem);
-            let mut raw = [0_u8; 1024];
-            device.read_exact_at(ByteOffset::new(1024), &mut raw)?;
+            let mut raw = [0_u8; crate::ExtVolumeSignature::BYTE_LEN];
+            device.read_exact_at(
+                ByteOffset::new(crate::ExtVolumeSignature::BYTE_OFFSET),
+                &mut raw,
+            )?;
             let superblock = Superblock::parse_read_only(&raw)?;
             let mut view = EpochReadView::recovery(device, superblock, &self.fscrypt_keys, None);
             if !ValidatedOrphanInventory::observe_file(&mut view)? {
@@ -1728,9 +1743,12 @@ impl MountOperation {
                     self.now.unix_seconds(),
                 ),
                 super::MountAccess::ReadOnly { .. } => {
-                    let mut raw = [0_u8; 1024];
+                    let mut raw = [0_u8; crate::ExtVolumeSignature::BYTE_LEN];
                     filesystem
-                        .read_exact_at(ByteOffset::new(1024), &mut raw)
+                        .read_exact_at(
+                            ByteOffset::new(crate::ExtVolumeSignature::BYTE_OFFSET),
+                            &mut raw,
+                        )
                         .map(|()| raw)
                 }
             }

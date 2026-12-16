@@ -1,6 +1,44 @@
 //! Inode record typestates staged by mounted volume transactions.
 
-use super::scope::*;
+use crate::disk::block::{BlockAddress, BlockSize, ByteOffset};
+use crate::disk::endian::{DiskOffset, le_u16, le_u32, put_le_u16, put_le_u32};
+use crate::disk::storage::OperationDevice;
+use crate::disk_format::dir::{DirectoryBlock, DirectoryChecksum, DirectoryEntryEncoding};
+use crate::disk_format::extent::{
+    Extent, ExtentLength, ExtentTreeContext, LogicalBlock, MutableExtentTree,
+};
+#[cfg(test)]
+use crate::disk_format::inode::record::INODE_MTIME_EXTRA_OFFSET;
+#[cfg(test)]
+use crate::disk_format::inode::record::INODE_MTIME_OFFSET;
+use crate::disk_format::inode::record::{
+    EXT4_INODE_MIN_EXTRA_ISIZE, INODE_BLOCK_OFFSET, INODE_BLOCKS_HIGH_OFFSET,
+    INODE_BLOCKS_LO_OFFSET, INODE_CTIME_OFFSET, INODE_DTIME_OFFSET, INODE_EXTRA_ISIZE_OFFSET,
+    INODE_FILE_ACL_HI_OFFSET, INODE_FILE_ACL_LO_OFFSET, INODE_FLAGS_OFFSET,
+    INODE_GENERATION_OFFSET, INODE_GID_HI_OFFSET, INODE_GID_LO_OFFSET, INODE_LINKS_COUNT_OFFSET,
+    INODE_MODE_OFFSET, INODE_PROJECT_ID_OFFSET, INODE_SIZE_HIGH_OFFSET, INODE_SIZE_LO_OFFSET,
+    INODE_UID_HI_OFFSET, INODE_UID_LO_OFFSET, INODE_VERSION_LO_OFFSET,
+};
+use crate::disk_format::inode::{
+    DirectorySize, DirectoryStorageKind, EncodedInodeBlockCount, EncodedInodeSize, Ext4LinkCount,
+    Ext4Owner, Ext4Permissions, Ext4Times, Ext4Timestamp, FileAllocationSize, FileSize, Inode,
+    InodeBlockCountUnit, InodeDataEncoding, InodeFlags, InodeId, InodeKind, InodeMode,
+    InodeStorage, LinkCountAfterDecrement, NewDirectoryMetadata, NewFileMetadata,
+    NewSymlinkMetadata, SymlinkTarget,
+};
+use crate::disk_format::superblock::{InodeTimestampEncoding, Superblock};
+use crate::disk_format::xattr as xattr_storage;
+use crate::disk_format::xattr::{InodeXattrSet, XattrValue};
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+#[cfg(test)]
+use crate::volume::node::NodeMetadataSnapshot;
+#[cfg(test)]
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::disk_format::inode::record::TimestampField;
 use crate::disk_format::inode::{AttributeInode, InodeData, InodeRecordLayout};
 
 mod delta;
@@ -168,7 +206,7 @@ impl RawInodeRecord<Vec<u8>> {
         {
             return Ok(crate::Ext4ProjectId::from_u32(le_u32(
                 &self.bytes,
-                disk_offset(INODE_PROJECT_ID_OFFSET),
+                DiskOffset::new(INODE_PROJECT_ID_OFFSET),
             )?));
         }
         Ok(crate::Ext4ProjectId::DEFAULT_PROJECT)
@@ -219,7 +257,7 @@ impl AllocatedInodeRecord {
     /// Returns a source-read, storage range, or field encoding error.
     pub(super) fn with_next_generation(mut self, device: &mut OperationDevice<'_>) -> Result<Self> {
         device.read_metadata_exact_at(self.raw.offset, &mut self.raw.bytes)?;
-        let offset = disk_offset(INODE_GENERATION_OFFSET);
+        let offset = DiskOffset::new(INODE_GENERATION_OFFSET);
         let generation = le_u32(&self.raw.bytes, offset)?.checked_add(1).unwrap_or(1);
         self.raw.bytes.fill(0);
         put_le_u32(&mut self.raw.bytes, offset, generation)?;
@@ -249,9 +287,13 @@ impl AllocatedInodeRecord {
             .set_flags(InodeFlags::from_u32(0).into_attribute_value())?;
         self.raw
             .set_encoded_size(self.raw.encoding.encode_file_size(size)?)?;
-        put_le_u32(&mut self.raw.bytes, disk_offset(8), checksum)?;
-        put_le_u32(&mut self.raw.bytes, disk_offset(12), 0)?;
-        put_le_u32(&mut self.raw.bytes, disk_offset(36), 1)?;
+        put_le_u32(&mut self.raw.bytes, DiskOffset::new(8), checksum)?;
+        put_le_u32(&mut self.raw.bytes, DiskOffset::new(12), 0)?;
+        put_le_u32(
+            &mut self.raw.bytes,
+            DiskOffset::new(INODE_VERSION_LO_OFFSET),
+            1,
+        )?;
         self.raw.into_attribute()
     }
     /// Initializes this allocation as an empty extent-backed file.
@@ -435,7 +477,7 @@ impl LiveInodeRecord {
         if InodeRecordLayout::parse(bytes)?.contains(INODE_PROJECT_ID_OFFSET, size_of::<u32>()) {
             put_le_u32(
                 bytes,
-                disk_offset(INODE_PROJECT_ID_OFFSET),
+                DiskOffset::new(INODE_PROJECT_ID_OFFSET),
                 project.id.as_u32(),
             )?;
         } else if project.id != crate::Ext4ProjectId::DEFAULT_PROJECT {
@@ -731,7 +773,7 @@ impl LiveInodeRecord {
     /// # Errors
     /// Returns malformed inode fields or failed deletion serialization.
     pub(super) fn retire_replayed(self, block_size: BlockSize) -> Result<DeletedInodeRecord> {
-        let recorded = le_u32(&self.raw.bytes, disk_offset(INODE_CTIME_OFFSET))?.max(1);
+        let recorded = le_u32(&self.raw.bytes, DiskOffset::new(INODE_CTIME_OFFSET))?.max(1);
         self.finish_deletion(recorded, block_size)
     }
 
@@ -796,12 +838,12 @@ impl AttributeInodeRecord {
     pub(super) fn set_references(&mut self, references: core::num::NonZeroU64) -> Result<()> {
         put_le_u32(
             &mut self.raw.bytes,
-            disk_offset(12),
+            DiskOffset::new(12),
             u32::try_from(references.get() >> 32).map_err(|_| Error::ArithmeticOverflow)?,
         )?;
         put_le_u32(
             &mut self.raw.bytes,
-            disk_offset(36),
+            DiskOffset::new(INODE_VERSION_LO_OFFSET),
             u32::try_from(references.get() & u64::from(u32::MAX))
                 .map_err(|_| Error::ArithmeticOverflow)?,
         )
@@ -1123,7 +1165,7 @@ impl RawInodeRecord<Vec<u8>> {
     pub(super) fn set_mode(&mut self, mode: InodeMode) -> Result<()> {
         put_le_u16(
             &mut self.bytes,
-            disk_offset(INODE_MODE_OFFSET),
+            DiskOffset::new(INODE_MODE_OFFSET),
             mode.as_u16(),
         )
     }
@@ -1134,10 +1176,10 @@ impl RawInodeRecord<Vec<u8>> {
     /// Returns an error when the existing mode is truncated, encodes an unsupported kind, or cannot
     /// be rewritten.
     pub(super) fn set_permissions(&mut self, permissions: Ext4Permissions) -> Result<()> {
-        let mode = InodeMode::from_disk(le_u16(&self.bytes, disk_offset(INODE_MODE_OFFSET))?)?;
+        let mode = InodeMode::from_disk(le_u16(&self.bytes, DiskOffset::new(INODE_MODE_OFFSET))?)?;
         put_le_u16(
             &mut self.bytes,
-            disk_offset(INODE_MODE_OFFSET),
+            DiskOffset::new(INODE_MODE_OFFSET),
             InodeMode::new(mode.kind(), permissions).as_u16(),
         )
     }
@@ -1151,23 +1193,23 @@ impl RawInodeRecord<Vec<u8>> {
         let gid = owner.gid().as_u32();
         put_le_u16(
             &mut self.bytes,
-            disk_offset(INODE_UID_LO_OFFSET),
+            DiskOffset::new(INODE_UID_LO_OFFSET),
             u16::try_from(uid & u32::from(u16::MAX)).map_err(|_| Error::ArithmeticOverflow)?,
         )?;
         put_le_u16(
             &mut self.bytes,
-            disk_offset(INODE_GID_LO_OFFSET),
+            DiskOffset::new(INODE_GID_LO_OFFSET),
             u16::try_from(gid & u32::from(u16::MAX)).map_err(|_| Error::ArithmeticOverflow)?,
         )?;
         if self.bytes.len() > INODE_UID_HI_OFFSET {
             put_le_u16(
                 &mut self.bytes,
-                disk_offset(INODE_UID_HI_OFFSET),
+                DiskOffset::new(INODE_UID_HI_OFFSET),
                 u16::try_from(uid >> 16).map_err(|_| Error::ArithmeticOverflow)?,
             )?;
             put_le_u16(
                 &mut self.bytes,
-                disk_offset(INODE_GID_HI_OFFSET),
+                DiskOffset::new(INODE_GID_HI_OFFSET),
                 u16::try_from(gid >> 16).map_err(|_| Error::ArithmeticOverflow)?,
             )?;
         }
@@ -1181,7 +1223,7 @@ impl RawInodeRecord<Vec<u8>> {
     pub(super) fn set_links_count(&mut self, links: Ext4LinkCount) -> Result<()> {
         put_le_u16(
             &mut self.bytes,
-            disk_offset(INODE_LINKS_COUNT_OFFSET),
+            DiskOffset::new(INODE_LINKS_COUNT_OFFSET),
             links.on_disk_count(),
         )
     }
@@ -1191,7 +1233,11 @@ impl RawInodeRecord<Vec<u8>> {
     ///
     /// Returns an error when `i_links_count` cannot be cleared for deletion.
     pub(super) fn set_deleted_links_count(&mut self) -> Result<()> {
-        put_le_u16(&mut self.bytes, disk_offset(INODE_LINKS_COUNT_OFFSET), 0)
+        put_le_u16(
+            &mut self.bytes,
+            DiskOffset::new(INODE_LINKS_COUNT_OFFSET),
+            0,
+        )
     }
 
     /// Writes the inode flags field.
@@ -1201,7 +1247,7 @@ impl RawInodeRecord<Vec<u8>> {
     pub(super) fn set_flags(&mut self, flags: InodeFlags) -> Result<()> {
         put_le_u32(
             &mut self.bytes,
-            disk_offset(INODE_FLAGS_OFFSET),
+            DiskOffset::new(INODE_FLAGS_OFFSET),
             flags.as_u32(),
         )
     }
@@ -1213,12 +1259,12 @@ impl RawInodeRecord<Vec<u8>> {
     pub(super) fn set_encoded_size(&mut self, size: EncodedInodeSize) -> Result<()> {
         put_le_u32(
             &mut self.bytes,
-            disk_offset(INODE_SIZE_LO_OFFSET),
+            DiskOffset::new(INODE_SIZE_LO_OFFSET),
             size.low(),
         )?;
         put_le_u32(
             &mut self.bytes,
-            disk_offset(INODE_SIZE_HIGH_OFFSET),
+            DiskOffset::new(INODE_SIZE_HIGH_OFFSET),
             size.high(),
         )
     }
@@ -1233,12 +1279,12 @@ impl RawInodeRecord<Vec<u8>> {
     ) -> Result<()> {
         put_le_u32(
             &mut self.bytes,
-            disk_offset(INODE_BLOCKS_LO_OFFSET),
+            DiskOffset::new(INODE_BLOCKS_LO_OFFSET),
             block_count.low(),
         )?;
         put_le_u16(
             &mut self.bytes,
-            disk_offset(INODE_BLOCKS_HIGH_OFFSET),
+            DiskOffset::new(INODE_BLOCKS_HIGH_OFFSET),
             block_count.high(),
         )?;
         let flags = match block_count.unit() {
@@ -1254,7 +1300,7 @@ impl RawInodeRecord<Vec<u8>> {
     /// order. Earlier fields may already have been written.
     fn initialize_timestamps(&mut self, now: Ext4Timestamp) -> Result<()> {
         self.touch_contents(now)?;
-        self.set_timestamp_field(now, INODE_ATIME_OFFSET, INODE_ATIME_EXTRA_OFFSET)?;
+        TimestampField::ACCESS.write(&mut self.bytes, now)?;
         self.set_creation_time(now)
     }
 
@@ -1262,7 +1308,7 @@ impl RawInodeRecord<Vec<u8>> {
     /// # Errors
     /// Rejects a malformed layout or a change time outside the available encoding.
     fn touch_metadata(&mut self, now: Ext4Timestamp) -> Result<()> {
-        self.set_timestamp_field(now, INODE_CTIME_OFFSET, INODE_CTIME_EXTRA_OFFSET)
+        TimestampField::CHANGE.write(&mut self.bytes, now)
     }
 
     /// Writes status-change and contents-modification times without implying a read.
@@ -1271,17 +1317,14 @@ impl RawInodeRecord<Vec<u8>> {
     /// before the modification time.
     fn touch_contents(&mut self, now: Ext4Timestamp) -> Result<()> {
         self.touch_metadata(now)?;
-        self.set_timestamp_field(now, INODE_MTIME_OFFSET, INODE_MTIME_EXTRA_OFFSET)
+        TimestampField::MODIFICATION.write(&mut self.bytes, now)
     }
 
     /// Writes creation time when the inode declares that field.
     /// # Errors
     /// Returns malformed storage or a timestamp outside the available epoch range.
     pub(super) fn set_creation_time(&mut self, now: Ext4Timestamp) -> Result<()> {
-        if InodeRecordLayout::parse(&self.bytes)?.contains(INODE_CRTIME_OFFSET, 4) {
-            self.set_timestamp_field(now, INODE_CRTIME_OFFSET, INODE_CRTIME_EXTRA_OFFSET)?;
-        }
-        Ok(())
+        TimestampField::CREATION.write(&mut self.bytes, now)
     }
 
     /// Writes the inode deletion time field.
@@ -1289,7 +1332,11 @@ impl RawInodeRecord<Vec<u8>> {
     ///
     /// Returns an error when the deletion time field is not writable.
     pub(super) fn set_deletion_time(&mut self, seconds: u32) -> Result<()> {
-        put_le_u32(&mut self.bytes, disk_offset(INODE_DTIME_OFFSET), seconds)
+        put_le_u32(
+            &mut self.bytes,
+            DiskOffset::new(INODE_DTIME_OFFSET),
+            seconds,
+        )
     }
 
     /// Writes the serialized extent root into `i_block`.
@@ -1315,21 +1362,9 @@ impl RawInodeRecord<Vec<u8>> {
     /// Propagates the first layout or timestamp encoding failure without rolling back
     /// previously written fields.
     pub(super) fn set_ext4_times(&mut self, times: Ext4Times) -> Result<()> {
-        self.set_timestamp_field(
-            times.accessed(),
-            INODE_ATIME_OFFSET,
-            INODE_ATIME_EXTRA_OFFSET,
-        )?;
-        self.set_timestamp_field(
-            times.changed(),
-            INODE_CTIME_OFFSET,
-            INODE_CTIME_EXTRA_OFFSET,
-        )?;
-        self.set_timestamp_field(
-            times.modified(),
-            INODE_MTIME_OFFSET,
-            INODE_MTIME_EXTRA_OFFSET,
-        )?;
+        TimestampField::ACCESS.write(&mut self.bytes, times.accessed())?;
+        TimestampField::CHANGE.write(&mut self.bytes, times.changed())?;
+        TimestampField::MODIFICATION.write(&mut self.bytes, times.modified())?;
         if let Some(created) = times.created() {
             self.set_creation_time(created)?;
         }
@@ -1345,14 +1380,14 @@ impl RawInodeRecord<Vec<u8>> {
         let raw = block.map_or(0, BlockAddress::get);
         put_le_u32(
             &mut self.bytes,
-            disk_offset(INODE_FILE_ACL_LO_OFFSET),
+            DiskOffset::new(INODE_FILE_ACL_LO_OFFSET),
             u32::try_from(raw & u64::from(u32::MAX)).map_err(|_| Error::ArithmeticOverflow)?,
         )?;
         let high = raw >> 32;
         if self.bytes.len() > INODE_FILE_ACL_HI_OFFSET {
             put_le_u16(
                 &mut self.bytes,
-                disk_offset(INODE_FILE_ACL_HI_OFFSET),
+                DiskOffset::new(INODE_FILE_ACL_HI_OFFSET),
                 u16::try_from(high).map_err(|_| Error::ArithmeticOverflow)?,
             )?;
         } else if high != 0 {
@@ -1417,23 +1452,7 @@ impl RawInodeRecord<Vec<u8>> {
     /// Returns an error when checksum fields cannot be cleared or rewritten, or the generation seed
     /// field is truncated.
     pub(super) fn refresh_checksum(&mut self, superblock: &Superblock) -> Result<()> {
-        if superblock.metadata_checksum() != MetadataChecksum::Crc32c {
-            return Ok(());
-        }
-        let (checksum, high) = self.checksum(superblock)?;
-        put_le_u16(
-            &mut self.bytes,
-            disk_offset(INODE_CHECKSUM_LO_OFFSET),
-            u16::try_from(checksum & u32::from(u16::MAX)).map_err(|_| Error::ArithmeticOverflow)?,
-        )?;
-        if high {
-            put_le_u16(
-                &mut self.bytes,
-                disk_offset(INODE_CHECKSUM_HI_OFFSET),
-                u16::try_from(checksum >> 16).map_err(|_| Error::ArithmeticOverflow)?,
-            )?;
-        }
-        Ok(())
+        crate::disk_format::inode::record::refresh_checksum(&mut self.bytes, self.id, superblock)
     }
 
     /// Establishes extra-field storage in a newly zeroed inode record.
@@ -1442,11 +1461,11 @@ impl RawInodeRecord<Vec<u8>> {
     /// Returns an error when the `i_extra_isize` field is present but cannot be read or initialized.
     fn initialize_extra_fields(&mut self) -> Result<()> {
         if self.bytes.len() > INODE_EXTRA_ISIZE_OFFSET
-            && le_u16(&self.bytes, disk_offset(INODE_EXTRA_ISIZE_OFFSET))? == 0
+            && le_u16(&self.bytes, DiskOffset::new(INODE_EXTRA_ISIZE_OFFSET))? == 0
         {
             put_le_u16(
                 &mut self.bytes,
-                disk_offset(INODE_EXTRA_ISIZE_OFFSET),
+                DiskOffset::new(INODE_EXTRA_ISIZE_OFFSET),
                 EXT4_INODE_MIN_EXTRA_ISIZE,
             )?;
         }
@@ -1472,7 +1491,7 @@ impl RecoverableOrphanInode {
         if matches!(data.storage(), InodeStorage::UnsupportedBlockMap) {
             return Err(Error::UnsupportedBlockMap);
         }
-        if le_u16(&raw.bytes, disk_offset(INODE_LINKS_COUNT_OFFSET))? == 0 {
+        if le_u16(&raw.bytes, DiskOffset::new(INODE_LINKS_COUNT_OFFSET))? == 0 {
             Ok(Self::Unlinked(raw))
         } else {
             if data.kind() != InodeKind::File || data.protection().is_verity() {
@@ -1524,7 +1543,7 @@ impl RecoverableOrphanInode {
             Self::Unlinked(mut raw) => {
                 // Recovery has no wall-clock authority. Preserve the unlink event's recorded
                 // change time as the nonzero freed-inode marker, never a chain successor.
-                let deletion_time = le_u32(&raw.bytes, disk_offset(INODE_CTIME_OFFSET))?.max(1);
+                let deletion_time = le_u32(&raw.bytes, DiskOffset::new(INODE_CTIME_OFFSET))?.max(1);
                 raw.set_deletion_time(deletion_time)?;
                 let size = match InodeData::parse(raw.id, &raw.bytes, raw.encoding)?.kind() {
                     InodeKind::Directory => raw
@@ -1559,27 +1578,7 @@ impl<Bytes: AsRef<[u8]>> RawInodeRecord<Bytes> {
     /// # Errors
     /// Returns a checksum mismatch or a malformed record error; no bytes are modified.
     pub(super) fn verify_checksum(&self, superblock: &Superblock) -> Result<()> {
-        if superblock.metadata_checksum() != MetadataChecksum::Crc32c {
-            return Ok(());
-        }
-        let (mut expected, high) = self.checksum(superblock)?;
-        let mut stored = u32::from(le_u16(
-            self.bytes.as_ref(),
-            disk_offset(INODE_CHECKSUM_LO_OFFSET),
-        )?);
-        if high {
-            stored |= u32::from(le_u16(
-                self.bytes.as_ref(),
-                disk_offset(INODE_CHECKSUM_HI_OFFSET),
-            )?) << 16;
-        } else {
-            expected &= u32::from(u16::MAX);
-        }
-        if stored == expected {
-            Ok(())
-        } else {
-            Err(Error::ChecksumMismatch)
-        }
+        crate::disk_format::inode::record::verify_checksum(self.bytes.as_ref(), self.id, superblock)
     }
 
     /// Returns the raw inode mode field without imposing a supported kind.
@@ -1587,7 +1586,7 @@ impl<Bytes: AsRef<[u8]>> RawInodeRecord<Bytes> {
     ///
     /// Returns an error when the inode mode field is not fully present.
     pub(super) fn mode(&self) -> Result<u16> {
-        le_u16(self.bytes.as_ref(), disk_offset(INODE_MODE_OFFSET))
+        le_u16(self.bytes.as_ref(), DiskOffset::new(INODE_MODE_OFFSET))
     }
 
     /// Parses the fixed legacy block-map shape used by ext4's reserved resize inode.
@@ -1623,7 +1622,7 @@ impl<Bytes: AsRef<[u8]>> RawInodeRecord<Bytes> {
             .ok_or(Error::ArithmeticOverflow)?;
         Ok(BlockAddress::new(u64::from(le_u32(
             self.bytes.as_ref(),
-            disk_offset(offset),
+            DiskOffset::new(offset),
         )?)))
     }
 
@@ -1643,7 +1642,7 @@ impl<Bytes: AsRef<[u8]>> RawInodeRecord<Bytes> {
     pub(super) fn flags(&self) -> Result<InodeFlags> {
         Ok(InodeFlags::from_u32(le_u32(
             self.bytes.as_ref(),
-            disk_offset(INODE_FLAGS_OFFSET),
+            DiskOffset::new(INODE_FLAGS_OFFSET),
         )?))
     }
 
@@ -1657,12 +1656,12 @@ impl<Bytes: AsRef<[u8]>> RawInodeRecord<Bytes> {
         }
         let low = u64::from(le_u32(
             self.bytes.as_ref(),
-            disk_offset(INODE_FILE_ACL_LO_OFFSET),
+            DiskOffset::new(INODE_FILE_ACL_LO_OFFSET),
         )?);
         let high = if self.bytes.as_ref().len() > INODE_FILE_ACL_HI_OFFSET {
             u64::from(le_u16(
                 self.bytes.as_ref(),
-                disk_offset(INODE_FILE_ACL_HI_OFFSET),
+                DiskOffset::new(INODE_FILE_ACL_HI_OFFSET),
             )?)
         } else {
             0
@@ -1723,7 +1722,7 @@ mod tests {
             let mut encoded = memory::copied_slice(original.raw.bytes())?;
             put_le_u16(
                 &mut encoded,
-                disk_offset(INODE_MODE_OFFSET),
+                DiskOffset::new(INODE_MODE_OFFSET),
                 MODE_REGULAR | 0o600,
             )?;
             encoded
@@ -1742,8 +1741,8 @@ mod tests {
                 DeltaInodeImage::parse(&encoded, original.raw.bytes.len())?.restore(original)?;
             assert_eq!(mode(replayed.raw()), Ok(MODE_REGULAR | 0o600));
             assert_eq!(replayed.raw.bytes().get(40..100), Some(root.as_slice()));
-            assert_eq!(le_u32(replayed.raw.bytes(), disk_offset(28))?, 0);
-            assert_eq!(le_u16(replayed.raw.bytes(), disk_offset(116))?, 0);
+            assert_eq!(le_u32(replayed.raw.bytes(), DiskOffset::new(28))?, 0);
+            assert_eq!(le_u16(replayed.raw.bytes(), DiskOffset::new(116))?, 0);
             Ok(())
         })();
         assert_eq!(result, Ok(()));
@@ -1756,7 +1755,7 @@ mod tests {
             let mut encoded = memory::copied_slice(original.raw.bytes())?;
             put_le_u16(
                 &mut encoded,
-                disk_offset(INODE_MODE_OFFSET),
+                DiskOffset::new(INODE_MODE_OFFSET),
                 MODE_REGULAR | 0o600,
             )?;
             let replayed =
@@ -1786,20 +1785,36 @@ mod tests {
     fn timestamp_updates_preserve_the_declared_xattr_boundary() -> Result<()> {
         let mut record = raw_record(11)?;
         record.bytes = memory::repeated_vec(0_u8, 256)?;
-        put_le_u16(&mut record.bytes, disk_offset(128), 4)?;
-        put_le_u32(&mut record.bytes, disk_offset(132), 0xea02_0000)?;
+        put_le_u16(&mut record.bytes, DiskOffset::new(128), 4)?;
+        put_le_u32(&mut record.bytes, DiskOffset::new(132), 0xea02_0000)?;
         let original = memory::copied_slice(record.bytes.get(132..).ok_or(Error::InvalidInode)?)?;
         record.touch_contents(Ext4Timestamp::new(100, 123)?)?;
         assert_eq!(record.bytes.get(132..), Some(original.as_slice()));
-        put_le_u16(&mut record.bytes, disk_offset(128), 32)?;
+        put_le_u16(&mut record.bytes, DiskOffset::new(128), 32)?;
         record.touch_contents(Ext4Timestamp::new(4_294_967_297, 1)?)?;
-        assert_eq!(le_u32(&record.bytes, disk_offset(INODE_MTIME_OFFSET))?, 1);
         assert_eq!(
-            le_u32(&record.bytes, disk_offset(INODE_MTIME_EXTRA_OFFSET))?,
+            le_u32(&record.bytes, DiskOffset::new(INODE_MTIME_OFFSET))?,
+            1
+        );
+        assert_eq!(
+            le_u32(&record.bytes, DiskOffset::new(INODE_MTIME_EXTRA_OFFSET))?,
             5
         );
         Ok(())
     }
+
+    /// `i_mode` type bits for ext4 directories.
+    const MODE_DIRECTORY: u16 = 0x4000;
+    /// `i_mode` type bits for regular files.
+    const MODE_REGULAR: u16 = 0x8000;
+    /// `i_mode` type bits for symbolic links.
+    const MODE_SYMLINK: u16 = 0xA000;
+    /// `i_mode` mask that preserves inode type bits.
+    const MODE_KIND_MASK: u16 = 0xF000;
+    /// `i_flags` bit indicating extent-based block mapping.
+    const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
+    /// `i_flags` bit indicating an HTree-indexed directory.
+    const EXT4_INDEX_FL: u32 = 0x0000_1000;
 
     use super::*;
     use crate::disk_format::inode::{Ext4Gid, Ext4Uid};
@@ -1866,10 +1881,10 @@ mod tests {
                 block_size()?,
                 crate::disk_format::superblock::InodeCount::new(count)?,
             )?;
-            assert_eq!(le_u32(deleted.raw.bytes(), disk_offset(20))?, count);
+            assert_eq!(le_u32(deleted.raw.bytes(), DiskOffset::new(20))?, count);
             assert_eq!(links(&deleted.raw)?, 0);
-            assert_eq!(le_u32(deleted.raw.bytes(), disk_offset(4))?, 0);
-            assert_eq!(le_u32(deleted.raw.bytes(), disk_offset(28))?, 0);
+            assert_eq!(le_u32(deleted.raw.bytes(), DiskOffset::new(4))?, 0);
+            assert_eq!(le_u32(deleted.raw.bytes(), DiskOffset::new(28))?, 0);
             assert_eq!(flags(&deleted.raw)?, 0x0008_0000);
         }
         Ok(())
@@ -1888,7 +1903,7 @@ mod tests {
     ///
     /// Returns an error when the mode field is truncated.
     fn mode(record: &RawInodeRecord<Vec<u8>>) -> Result<u16> {
-        le_u16(record.bytes(), disk_offset(INODE_MODE_OFFSET))
+        le_u16(record.bytes(), DiskOffset::new(INODE_MODE_OFFSET))
     }
 
     /// Reads the serialized link-count field from a raw test record.
@@ -1896,7 +1911,7 @@ mod tests {
     ///
     /// Returns an error when the link-count field is truncated.
     fn links(record: &RawInodeRecord<Vec<u8>>) -> Result<u16> {
-        le_u16(record.bytes(), disk_offset(INODE_LINKS_COUNT_OFFSET))
+        le_u16(record.bytes(), DiskOffset::new(INODE_LINKS_COUNT_OFFSET))
     }
 
     /// Reads the serialized flags field from a raw test record.
@@ -1904,7 +1919,7 @@ mod tests {
     ///
     /// Returns an error when the flags field is truncated.
     fn flags(record: &RawInodeRecord<Vec<u8>>) -> Result<u32> {
-        le_u32(record.bytes(), disk_offset(INODE_FLAGS_OFFSET))
+        le_u32(record.bytes(), DiskOffset::new(INODE_FLAGS_OFFSET))
     }
 
     /// Builds an initialized live file inode for typestate tests.
@@ -2038,7 +2053,7 @@ mod tests {
         assert_eq!(
             put_le_u16(
                 &mut record.bytes,
-                disk_offset(INODE_BLOCKS_HIGH_OFFSET),
+                DiskOffset::new(INODE_BLOCKS_HIGH_OFFSET),
                 u16::MAX,
             ),
             Ok(())
@@ -2056,7 +2071,7 @@ mod tests {
             Ok(false)
         );
         assert_eq!(
-            le_u16(record.bytes(), disk_offset(INODE_BLOCKS_HIGH_OFFSET)),
+            le_u16(record.bytes(), DiskOffset::new(INODE_BLOCKS_HIGH_OFFSET)),
             Ok(0)
         );
     }
@@ -2097,7 +2112,7 @@ mod tests {
         assert_eq!(
             put_le_u32(
                 &mut record.bytes,
-                disk_offset(DOUBLE_INDIRECT_OFFSET),
+                DiskOffset::new(DOUBLE_INDIRECT_OFFSET),
                 17_432,
             ),
             Ok(())
@@ -2110,7 +2125,7 @@ mod tests {
         );
 
         assert_eq!(
-            put_le_u32(&mut record.bytes, disk_offset(INODE_BLOCK_OFFSET), 1),
+            put_le_u32(&mut record.bytes, DiskOffset::new(INODE_BLOCK_OFFSET), 1),
             Ok(())
         );
         assert_eq!(

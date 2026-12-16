@@ -1,6 +1,18 @@
 //! Read-only media verification uses a fresh transcript without mounted cache or epoch overlays.
 
-use super::scope::*;
+use crate::disk::block::{ByteOffset, DeviceLength};
+#[cfg(test)]
+use crate::disk::endian::DiskOffset;
+#[cfg(test)]
+use crate::disk::endian::put_le_u16;
+#[cfg(test)]
+use crate::disk::endian::put_le_u32;
+use crate::disk::storage::OperationDevice;
+use crate::disk_format::superblock::Superblock;
+use crate::error::{Error, Result};
+#[cfg(test)]
+use crate::memory;
+
 use crate::disk::storage::{StorageTarget, StorageTranscript};
 use alloc::boxed::Box;
 
@@ -72,9 +84,11 @@ impl MediaVerificationOperation {
             return MediaVerificationTransition::Complete(Err(error));
         }
         let result = (|| {
-            let mut bytes = [0; 1024];
-            OperationDevice::new(&mut self.physical)
-                .read_exact_at(ByteOffset::new(1024), &mut bytes)?;
+            let mut bytes = [0; crate::ExtVolumeSignature::BYTE_LEN];
+            OperationDevice::new(&mut self.physical).read_exact_at(
+                ByteOffset::new(crate::ExtVolumeSignature::BYTE_OFFSET),
+                &mut bytes,
+            )?;
             let observed = match self.access {
                 super::MediaAccess::ReadWrite => Superblock::parse_read_write(&bytes),
                 super::MediaAccess::ReadOnly => Superblock::parse_read_only(&bytes),

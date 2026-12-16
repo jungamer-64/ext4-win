@@ -1,6 +1,53 @@
 //! Journaled write transaction domain for mounted ext4 volumes.
 
-use super::scope::*;
+use crate::disk::block::{BlockAddress, BlockSize, ByteOffset};
+#[cfg(test)]
+use crate::disk::endian::DiskOffset;
+#[cfg(test)]
+use crate::disk::endian::put_le_u16;
+#[cfg(test)]
+use crate::disk::endian::put_le_u32;
+use crate::disk::storage::OperationDevice;
+use crate::disk_format::acl::{AclKind, Ext4Access};
+use crate::disk_format::dir::DirectoryEntryKind;
+#[cfg(test)]
+use crate::disk_format::extent::ExtentInitialization;
+#[cfg(test)]
+use crate::disk_format::extent::ExtentLength;
+#[cfg(test)]
+use crate::disk_format::extent::LogicalBlock;
+use crate::disk_format::extent::{Extent, MutableExtentTree, SerializedExtentTree};
+use crate::disk_format::inode::{
+    DirectoryEntryMutationCapability, Ext4Security, Ext4Times, Ext4Timestamp, FileAllocationSize,
+    FileOffset, Inode, InodeId, InodeKind, ReadBytes,
+};
+use crate::disk_format::journal::{CleanJournal, Journal, JournalBlock, PreparedCleanJournal};
+use crate::disk_format::name::Ext4Name;
+use crate::disk_format::superblock::{
+    ClusterAddress, Ext4VolumeLabel, Superblock, SuperblockUpdate,
+};
+use crate::disk_format::xattr as xattr_storage;
+use crate::disk_format::xattr::{XattrName, XattrSet, XattrValue};
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+use crate::protection::crypto::CryptographicOperation;
+use crate::protection::fscrypt::{FscryptContextV2, FscryptFileNonce};
+use crate::volume::block_group::{ClusterReferenceDelta, ClusterReferenceIndex};
+use crate::volume::directory::ScannedDirectoryEntry;
+use crate::volume::directory_read::DirectoryReader;
+use crate::volume::inode_record::LiveInodeRecord;
+use crate::volume::node::{
+    ChildLookup, DirectoryNode, DirectoryNodeId, FileNode, FileNodeId, HardLinkNodeId, HardLinks,
+    NodeId, NodeMetadataSnapshot, NodeMetadataUpdate, SymlinkNode, SymlinkNodeId,
+};
+use crate::volume::session::{
+    CommitClaim, CommittedEpoch, MutationCoordinatorState, MutationResource,
+    ObservedResourceVersionSet, ResourceVersion, ResourceVersionPublication,
+};
+use crate::volume::view::EpochReadView;
+use alloc::vec::Vec;
+
 use crate::volume::inode_record::ExtentInodeRecord;
 
 mod allocation;
@@ -25,9 +72,7 @@ mod xattr;
 
 pub(super) use orphan::{OrphanBatchCompletion, prepare_orphan_batch};
 
-use commit::{
-    directory_entry_kind, reject_reserved_directory_name, verity_metadata_image,
-};
+use commit::{directory_entry_kind, reject_reserved_directory_name, verity_metadata_image};
 use staging::{
     BitmapInitializationTransition, BlockImage, EncryptedBlockBase, GroupDelta, RangeWrite,
     StagedFileWrite,
@@ -386,14 +431,8 @@ struct MetadataMutation<'storage, 'epoch> {
     zero_retirement_ranges: Vec<InodeAllocationClusterRange>,
     /// Completion cannot acknowledge physical zeroes before their home checkpoint.
     completion_durability: MutationCompletionDurability,
-    /// Superblock free-cluster delta accumulated by this transaction.
-    free_clusters_delta: FreeClusterDelta,
-    /// Superblock free-inode delta accumulated by this transaction.
-    free_inodes_delta: i64,
-    /// Superblock volume label replacement staged by this transaction.
-    volume_label_update: Option<Ext4VolumeLabel>,
-    /// Explicit persistent filesystem error to include in this transaction's superblock image.
-    mark_filesystem_error: bool,
+    /// Updated with the group descriptors before reservation.
+    primary: SuperblockUpdate,
     /// Committed directory relations used by this mutation and its post-commit publications.
     directory_dependencies: Vec<InodeId>,
     /// Operator-selected space policies installed after accounting on this transaction's inodes.
@@ -424,8 +463,8 @@ pub enum MutationResolution {
 /// Fully resolved mutation with resource versions and provisional allocation choices.
 #[derive(Debug)]
 pub struct ResolvedMutation {
-    /// Durable health-state change projected only after this mutation commits.
-    mark_filesystem_error: bool,
+    /// Changes to revalidate against the granted epoch.
+    primary: SuperblockUpdate,
     /// Observable durability required before the mutation can be acknowledged.
     completion_durability: MutationCompletionDurability,
     /// Resource set and versions observed by this resolve pass.
@@ -441,12 +480,6 @@ pub struct ResolvedMutation {
     journal_blocks: Vec<JournalBlock>,
     /// Cluster-reference changes merged into the latest disjoint committed epoch at commit grant.
     cluster_deltas: Vec<ClusterReferenceDelta>,
-    /// Free-cluster counter change merged at commit grant.
-    free_clusters_delta: FreeClusterDelta,
-    /// Free-inode counter change merged at commit grant.
-    free_inodes_delta: i64,
-    /// Optional label replacement merged at commit grant.
-    volume_label_update: Option<Ext4VolumeLabel>,
 }
 
 impl ResolvedMutation {
@@ -1357,7 +1390,7 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Returns the first failure when this pass has already rejected a staging operation.
     pub fn set_volume_label(&mut self, label: Ext4VolumeLabel) -> Result<()> {
         self.edit(|pass| {
-            pass.mutation.volume_label_update = Some(label);
+            pass.mutation.primary.label = Some(label);
             Ok(())
         })
     }
@@ -1368,7 +1401,7 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Returns an already rejected or unavailable writable mutation pass.
     pub fn mark_volume_dirty(&mut self) -> Result<()> {
         self.edit(|pass| {
-            pass.mutation.mark_filesystem_error = true;
+            pass.mutation.primary.mark_error = true;
             Ok(())
         })
     }
@@ -1623,10 +1656,7 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             cluster_deltas: Vec::new(),
             zero_retirement_ranges: Vec::new(),
             completion_durability: MutationCompletionDurability::JournalCommit,
-            free_clusters_delta: FreeClusterDelta::ZERO,
-            free_inodes_delta: 0,
-            volume_label_update: None,
-            mark_filesystem_error: false,
+            primary: SuperblockUpdate::EMPTY,
             directory_dependencies: Vec::new(),
             quota_limits: Vec::new(),
             user_quota: crate::QuotaPolicy::default(),
@@ -1660,16 +1690,7 @@ impl MetadataMutation<'_, '_> {
     /// # Errors
     /// Returns an error when free-cluster or free-inode deltas cannot be applied.
     fn committed_superblock(&self) -> Result<Superblock> {
-        let mut superblock = self.volume.superblock;
-        superblock.apply_free_cluster_delta(self.free_clusters_delta)?;
-        superblock.apply_free_inode_delta(self.free_inodes_delta)?;
-        if let Some(label) = self.volume_label_update {
-            superblock.apply_volume_label(label);
-        }
-        if self.mark_filesystem_error {
-            superblock.mark_filesystem_error();
-        }
-        Ok(superblock)
+        self.primary.apply(self.volume.superblock)
     }
 
     /// Returns the staged inode record when present, otherwise the device image.
@@ -1966,10 +1987,10 @@ mod allocation_range_tests {
             (100, 0x200),
             (224, 8),
         ] {
-            put_le_u32(&mut primary, disk_offset(offset), value)?;
+            put_le_u32(&mut primary, DiskOffset::new(offset), value)?;
         }
         for (offset, value) in [(56, 0xef53), (58, 1), (88, 256)] {
-            put_le_u16(&mut primary, disk_offset(offset), value)?;
+            put_le_u16(&mut primary, DiskOffset::new(offset), value)?;
         }
         Superblock::parse_read_write(&primary)
     }

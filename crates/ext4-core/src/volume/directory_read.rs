@@ -1,8 +1,40 @@
 //! Bounded directory walks with owned continuation across lower-I/O completions.
 
+use crate::disk::storage::OperationDevice;
+#[cfg(test)]
+use crate::disk_format::dir::DirectoryChecksum;
+#[cfg(test)]
+use crate::disk_format::dir::DirectoryEntryKind;
+#[cfg(test)]
+use crate::disk_format::dir::DxEntry;
+use crate::disk_format::dir::{
+    DirectoryEntry as RawDirectoryEntry, DirectoryEntryEncoding, DirectoryIndexHash, DxIndex,
+    HtreeRoot,
+};
+use crate::disk_format::directory_hash::DirectoryHash;
+#[cfg(test)]
+use crate::disk_format::directory_hash::DirectoryHashScheme;
+use crate::disk_format::extent::{ExtentMappingCursor, LogicalBlock};
+#[cfg(test)]
+use crate::disk_format::inode::InodeId;
+use crate::disk_format::inode::{DirectoryStorageKind, InodeStorage};
+use crate::disk_format::name::Ext4Name;
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+use crate::protection::crypto::CryptographicOperation;
+use crate::volume::block_group::round_up_div;
+use crate::volume::directory::{
+    DirectoryCursorName, DirectoryScanCursor, DirectoryScanPosition, ScannedDirectoryEntry,
+};
+use crate::volume::node::{DirectoryEntry, DirectoryNode, DirectoryNodeId, NodeId};
+use crate::volume::session::{MountIdentity, MountedProfile, ReadObservations, ResourceVersion};
+use crate::volume::view::EpochReadView;
+use alloc::vec::Vec;
+
 use super::htree::{HtreePath, HtreeReadRewind};
 use super::read::raw_directory_name_is_visible;
-use super::scope::*;
+
 use crate::disk::storage::{StorageTarget, StorageTranscript};
 use crate::disk_format::dir::DirectoryRecord;
 

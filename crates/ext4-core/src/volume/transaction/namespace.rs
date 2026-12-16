@@ -1,5 +1,29 @@
 //! Directory namespace mutation and directory-entry staging.
 
+use crate::disk::block::BlockAddress;
+use crate::disk_format::dir::{
+    DirectoryBlock, DirectoryChecksum, DirectoryEntry as RawDirectoryEntry, DirectoryEntryEncoding,
+    DirectoryEntryKind, DirectoryIndexHash, DxEntry, DxIndex, HtreeRoot, create_htree_root,
+    replace_htree_parent, write_htree_node, write_htree_root_index,
+};
+use crate::disk_format::directory_hash::DirectoryHashScheme;
+use crate::disk_format::extent::{BlockMapping, LogicalBlock, MutableExtentTree};
+use crate::disk_format::inode::{
+    DirectorySize, DirectoryStorageKind, Ext4LinkCount, FileAllocationSize, FileDataPersistence,
+    FileSize, Inode, InodeId, InodeKind, InodeStorage, LinkCountAfterDecrement,
+    NewDirectoryMetadata, NewFileMetadata, NewSymlinkMetadata, SymlinkTarget,
+};
+use crate::disk_format::name::Ext4Name;
+use crate::disk_format::superblock::DirectoryIndexing;
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+use crate::volume::block_group::{BitmapBitState, InodeBitmapPosition, round_up_div};
+use crate::volume::directory::DirectoryLookup;
+use crate::volume::inode_record::{LiveInodeRecord, StagedInodeRecord};
+use crate::volume::node::{DirectoryNodeId, FileNodeId, SymlinkNodeId};
+use alloc::vec::Vec;
+
 use core::ops::ControlFlow;
 
 use super::*;

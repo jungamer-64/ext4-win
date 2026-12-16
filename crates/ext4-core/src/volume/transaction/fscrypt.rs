@@ -1,5 +1,13 @@
 //! Fscrypt context selection from the transaction's authoritative staged inode and xattr images.
 
+use crate::disk_format::dir::{DirectoryEntry as RawDirectoryEntry, DirectoryEntryKind};
+use crate::disk_format::inode::{Inode, InodeId};
+use crate::disk_format::name::Ext4Name;
+use crate::error::{Error, Result};
+use crate::protection::crypto::CryptographicOperation;
+use crate::protection::fscrypt::{FscryptContextV2, FscryptInodeKey, FscryptNoKeyName};
+use crate::volume::directory::PreparedDirectoryLookup;
+
 use super::*;
 
 impl MetadataMutation<'_, '_> {

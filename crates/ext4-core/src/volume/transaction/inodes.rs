@@ -1,6 +1,11 @@
 //! Exclusive ownership of inode postimages within a restartable mutation pass.
 
-use super::*;
+use crate::disk_format::inode::InodeId;
+use crate::error::{Error, Result};
+use crate::memory::FallibleVec;
+use crate::volume::inode_record::{DeletedInodeRecord, LiveInodeRecord, StagedInodeRecord};
+use alloc::vec::Vec;
+
 use crate::volume::inode_record::AttributeInodeRecord;
 
 /// Insertion-ordered postimages with one slot per inode, including retired inode identities.

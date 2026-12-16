@@ -1,6 +1,21 @@
 //! Mount-private orphan inventory and checkpointed cleanup ownership.
 
-use super::scope::*;
+use crate::disk::block::BlockAddress;
+use crate::disk::endian::{DiskOffset, le_u32};
+use crate::disk_format::extent::ExtentTreeContext;
+use crate::disk_format::inode::record::INODE_DTIME_OFFSET;
+use crate::disk_format::inode::{
+    Ext4LinkCount, FileAllocationSize, InodeId, InodeKind, InodeStorage,
+};
+use crate::disk_format::superblock::{ClusterAddress, MetadataChecksum, Superblock};
+use crate::disk_format::xattr as xattr_storage;
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+use crate::volume::inode_record::{RawInodeRecord, RecoverableOrphanInode};
+use crate::volume::view::EpochReadView;
+use alloc::vec::Vec;
+
 use crate::QuotaInodes;
 use crate::disk_format::inode::InodeData;
 use crate::disk_format::orphan::OrphanBlockContext;
@@ -135,7 +150,7 @@ impl ValidatedOrphanInventory {
             let raw = volume
                 .read_allocated_inode_record(inode)?
                 .ok_or(Error::InvalidOrphanTracking)?;
-            let next = match le_u32(raw.bytes(), disk_offset(INODE_DTIME_OFFSET))? {
+            let next = match le_u32(raw.bytes(), DiskOffset::new(INODE_DTIME_OFFSET))? {
                 0 => None,
                 value => Some(InodeId::try_from(value).map_err(|_| Error::InvalidOrphanTracking)?),
             };
@@ -713,7 +728,7 @@ fn visit_orphan_file(
                     .device
                     .read_exact_for_inspection(width, || block_size.offset_of(block))?;
                 for entry in orphan_block_entries(context, &bytes, block)? {
-                    if le_u32(entry, disk_offset(0))? != 0 {
+                    if le_u32(entry, DiskOffset::new(0))? != 0 {
                         return Err(Error::InvalidOrphanTracking);
                     }
                 }
@@ -729,7 +744,7 @@ fn visit_orphan_file(
                 .read_exact_at(block_size.offset_of(block)?, &mut bytes)?;
             let entries = orphan_block_entries(context, &bytes, block)?;
             for (slot, entry) in entries.iter().enumerate() {
-                let value = le_u32(entry, disk_offset(0))?;
+                let value = le_u32(entry, DiskOffset::new(0))?;
                 if value == 0 {
                     continue;
                 }

@@ -7,6 +7,45 @@ use crate::volume::fast_commit::ResolvedDeltaImages;
 use crate::volume::inode_record::DeltaInodeImage;
 use crate::volume::orphan::ValidatedOrphanInventory;
 
+use crate::disk::block::BlockAddress;
+#[cfg(test)]
+use crate::disk::block::DeviceLength;
+#[cfg(test)]
+use crate::disk::endian::le_u16;
+#[cfg(test)]
+use crate::disk::endian::put_le_u16;
+#[cfg(test)]
+use crate::disk::endian::put_le_u32;
+use crate::disk::endian::{DiskOffset, le_u32};
+use crate::disk_format::extent::{
+    Extent, ExtentInitialization, ExtentLength, LogicalBlock, MutableExtentTree,
+};
+use crate::disk_format::group::{
+    AllocationBitmapInitialization, AllocationBitmapKind, BlockGroupDescriptor,
+};
+use crate::disk_format::inode::record::INODE_GENERATION_OFFSET;
+use crate::disk_format::inode::{DirectorySize, Ext4LinkCount, InodeId, InodeKind, InodeStorage};
+#[cfg(test)]
+use crate::disk_format::superblock::Superblock;
+use crate::disk_format::superblock::{BlockGroupId, ClusterAddress, FreeClusterDelta};
+use crate::disk_format::xattr as xattr_storage;
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+#[cfg(test)]
+use crate::protection::fscrypt::FscryptKeySet;
+#[cfg(test)]
+use crate::volume::block_group::ClusterReferenceIndex;
+use crate::volume::block_group::{
+    BitmapBitState, ClusterBitmapPosition, InodeBitmapPosition, cluster_bitmap_bit_state,
+    inode_bitmap_bit_state, set_cluster_bitmap_bit, set_inode_bitmap_bit,
+};
+use crate::volume::inode_record::{LiveInodeRecord, StagedInodeRecord};
+use crate::volume::view::EpochReadView;
+#[cfg(test)]
+use alloc::vec;
+use alloc::vec::Vec;
+
 /// The directory visitor borrows the whole mutation, so staged bytes are addressed by index.
 #[derive(Debug)]
 enum CensusBitmap {
@@ -421,7 +460,7 @@ impl MetadataMutation<'_, '_> {
             .ok_or(Error::InvalidInode)?;
         if inode_bitmap_bit_state(&bitmap.bytes, position)? == BitmapBitState::Used {
             let raw = self.volume.read_live_inode_record(id)?;
-            if le_u32(raw.raw().bytes(), disk_offset(INODE_GENERATION_OFFSET))?
+            if le_u32(raw.raw().bytes(), DiskOffset::new(INODE_GENERATION_OFFSET))?
                 != image.generation()?
             {
                 return Err(Error::UnsupportedJournal);
@@ -683,7 +722,6 @@ impl MetadataMutation<'_, '_> {
                 -1
             };
             self.record_group_free_clusters_delta(group, FreeClusterDelta::from_i64(delta))?;
-            self.free_clusters_delta = self.free_clusters_delta.checked_add(delta)?;
         }
         Ok(())
     }
@@ -725,14 +763,18 @@ mod tests {
                 .into_iter()
                 .zip(buffer.as_chunks_mut::<32>().0)
                 {
-                    put_le_u32(entry, disk_offset(0), blocks)?;
-                    put_le_u32(entry, disk_offset(4), inodes)?;
-                    put_le_u32(entry, disk_offset(8), table)?;
-                    put_le_u16(entry, disk_offset(12), if group == 0 { 8155 } else { 8156 })?;
-                    put_le_u16(entry, disk_offset(14), free)?;
-                    put_le_u16(entry, disk_offset(16), u16::from(group == 0))?;
-                    put_le_u16(entry, disk_offset(18), flags)?;
-                    put_le_u16(entry, disk_offset(28), unused)?;
+                    put_le_u32(entry, DiskOffset::new(0), blocks)?;
+                    put_le_u32(entry, DiskOffset::new(4), inodes)?;
+                    put_le_u32(entry, DiskOffset::new(8), table)?;
+                    put_le_u16(
+                        entry,
+                        DiskOffset::new(12),
+                        if group == 0 { 8155 } else { 8156 },
+                    )?;
+                    put_le_u16(entry, DiskOffset::new(14), free)?;
+                    put_le_u16(entry, DiskOffset::new(16), u16::from(group == 0))?;
+                    put_le_u16(entry, DiskOffset::new(18), flags)?;
+                    put_le_u16(entry, DiskOffset::new(28), unused)?;
                     crate::disk_format::group::write_block_group_descriptor_checksum(
                         superblock,
                         BlockGroupId::from_u32(group),
@@ -743,7 +785,7 @@ mod tests {
             4096 | MATCHING | CONSERVATIVE => {
                 buffer.get_mut(16..).ok_or(Error::DeviceRange)?.fill(0xff);
                 if offset == 4096 {
-                    put_le_u16(buffer, disk_offset(0), 0x07ff)?;
+                    put_le_u16(buffer, DiskOffset::new(0), 0x07ff)?;
                 }
             }
             5376 | 7680 | 7168 => {
@@ -753,17 +795,21 @@ mod tests {
                     buffer
                 };
                 let root = offset == 5376;
-                put_le_u16(inode, disk_offset(0), if root { 0x41ed } else { 0x81a4 })?;
-                put_le_u16(inode, disk_offset(26), if root { 2 } else { 1 })?;
-                put_le_u32(inode, disk_offset(32), 0x80000)?;
-                put_le_u16(inode, disk_offset(40), 0xf30a)?;
-                put_le_u16(inode, disk_offset(44), 4)?;
+                put_le_u16(
+                    inode,
+                    DiskOffset::new(0),
+                    if root { 0x41ed } else { 0x81a4 },
+                )?;
+                put_le_u16(inode, DiskOffset::new(26), if root { 2 } else { 1 })?;
+                put_le_u32(inode, DiskOffset::new(32), 0x80000)?;
+                put_le_u16(inode, DiskOffset::new(40), 0xf30a)?;
+                put_le_u16(inode, DiskOffset::new(44), 4)?;
                 if root {
-                    put_le_u32(inode, disk_offset(4), 1024)?;
-                    put_le_u32(inode, disk_offset(28), 2)?;
-                    put_le_u16(inode, disk_offset(42), 1)?;
-                    put_le_u16(inode, disk_offset(56), 1)?;
-                    put_le_u32(inode, disk_offset(60), 37)?;
+                    put_le_u32(inode, DiskOffset::new(4), 1024)?;
+                    put_le_u32(inode, DiskOffset::new(28), 2)?;
+                    put_le_u16(inode, DiskOffset::new(42), 1)?;
+                    put_le_u16(inode, DiskOffset::new(56), 1)?;
+                    put_le_u32(inode, DiskOffset::new(60), 37)?;
                 }
             }
             37888 => {
@@ -778,7 +824,7 @@ mod tests {
                     (18, 0x202),
                     (20, 0x2e2e),
                 ] {
-                    put_le_u16(buffer, disk_offset(at), value)?;
+                    put_le_u16(buffer, DiskOffset::new(at), value)?;
                 }
             }
             IMPLICIT => {}
@@ -818,10 +864,10 @@ mod tests {
             (100, 0x10),
             (224, 8),
         ] {
-            put_le_u32(&mut primary, disk_offset(offset), value)?;
+            put_le_u32(&mut primary, DiskOffset::new(offset), value)?;
         }
         for (offset, value) in [(56, 0xef53), (58, 1), (88, 256)] {
-            put_le_u16(&mut primary, disk_offset(offset), value)?;
+            put_le_u16(&mut primary, DiskOffset::new(offset), value)?;
         }
         let superblock = Superblock::parse_read_write(&primary)?;
         let mut transcript = StorageTranscript::new(
@@ -855,7 +901,7 @@ mod tests {
             }
             mutation.reconcile_unlinked_inodes(&[target], &ValidatedOrphanInventory::empty())?;
             assert_eq!(mutation.replay_inode_bit(target)?, BitmapBitState::Free);
-            assert_eq!(mutation.free_inodes_delta, 1);
+            assert_eq!(mutation.primary.inodes, 1);
             // Later block accounting can require either descriptor even without an inode change.
             for group in [1, 2] {
                 mutation.group_delta_mut(BlockGroupId::from_u32(group))?;
@@ -899,7 +945,7 @@ mod tests {
             .iter()
             .find(|image| image.block().get() == 2)
             .ok_or(Error::DeviceIo)?;
-        assert_eq!(le_u16(descriptors.bytes(), disk_offset(92))?, 128);
+        assert_eq!(le_u16(descriptors.bytes(), DiskOffset::new(92))?, 128);
         assert_eq!(actual, reference);
         Ok(())
     }

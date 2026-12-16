@@ -1,5 +1,24 @@
 //! Extended-attribute mutation and storage staging.
 
+use crate::disk::block::BlockAddress;
+use crate::disk_format::acl::{AclKind, Ext4Access};
+use crate::disk_format::extent::{BlockMapping, LogicalBlock, MutableExtentTree};
+use crate::disk_format::inode::{
+    Ext4Timestamp, FileDataPersistence, FileSize, Inode, InodeId, InodeKind, InodeStorage,
+};
+use crate::disk_format::superblock::XattrMutationSupport;
+use crate::disk_format::xattr as xattr_storage;
+use crate::disk_format::xattr::{InodeXattrSet, XattrName, XattrSet, XattrValue};
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+use crate::volume::inode_record::{
+    AttributeInodeRecord, InlinePayloadUpdate, LiveInodeRecord, RawInodeRecord, StagedInodeRecord,
+};
+use crate::volume::node::{NodeId, NodeMetadataSnapshot, NodeMetadataUpdate};
+use crate::volume::view::EpochReadView;
+use alloc::vec::Vec;
+
 use super::*;
 
 /// Whether this public edit requires replacing the physical attribute storage.

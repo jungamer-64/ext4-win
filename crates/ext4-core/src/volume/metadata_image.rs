@@ -1,6 +1,12 @@
 //! Unique full-block postimages assembled before journal publication.
 
-use super::scope::*;
+use crate::disk::block::{BlockAddress, BlockSize, ByteOffset};
+use crate::disk_format::journal::JournalBlock;
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+use crate::volume::view::EpochReadView;
+use alloc::vec::Vec;
 
 /// Coalesces byte-range edits under one block-coordinate conversion and one authoritative image.
 #[derive(Debug)]

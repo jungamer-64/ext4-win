@@ -1,6 +1,14 @@
 //! Mount-local key publication, serialized with filesystem commits but issuing no storage I/O.
 
-use super::scope::*;
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::protection::fscrypt::{FscryptKeyIdentifier, FscryptKeySet, FscryptMasterKey};
+use crate::volume::session::{
+    CommitClaim, CommittedEpoch, MutationCoordinatorState, MutationResource,
+    ObservedResourceVersionSet, ResourceVersionPublication,
+};
+use alloc::vec::Vec;
+
 use super::session::PublishedEpochId;
 use super::{CommitLease, MutationLease, VisibilityLease};
 

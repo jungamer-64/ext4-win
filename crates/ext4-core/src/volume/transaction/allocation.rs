@@ -1,5 +1,56 @@
 //! Cluster, inode, bitmap, and block-group allocation transitions.
 
+use crate::disk::block::BlockAddress;
+#[cfg(test)]
+use crate::disk::block::ByteOffset;
+#[cfg(test)]
+use crate::disk::block::DeviceLength;
+#[cfg(test)]
+use crate::disk::endian::DiskOffset;
+#[cfg(test)]
+use crate::disk::endian::put_le_u16;
+#[cfg(test)]
+use crate::disk::endian::put_le_u32;
+#[cfg(test)]
+use crate::disk_format::extent::ExtentLength;
+use crate::disk_format::extent::{Extent, LogicalBlock, MutableExtentTree};
+use crate::disk_format::group::{
+    AllocationBitmapInitialization, AllocationBitmapKind, BlockGroupDescriptor,
+};
+#[cfg(test)]
+use crate::disk_format::inode::Ext4Owner;
+#[cfg(test)]
+use crate::disk_format::inode::Ext4Permissions;
+#[cfg(test)]
+use crate::disk_format::inode::Ext4Timestamp;
+#[cfg(test)]
+use crate::disk_format::inode::InodeFlags;
+#[cfg(test)]
+use crate::disk_format::inode::NewFileMetadata;
+use crate::disk_format::inode::{
+    FileDataPersistence, Inode, InodeId, InodeKind, InodeMode, InodeStorage,
+};
+use crate::disk_format::superblock::{BlockGroupId, ClusterAddress, FreeClusterDelta, Superblock};
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+#[cfg(test)]
+use crate::protection::fscrypt::FscryptKeySet;
+#[cfg(test)]
+use crate::volume::block_group::ClusterReferenceIndex;
+use crate::volume::block_group::{
+    BitmapBitState, ClusterBitmapPosition, ClusterReferenceDelta, InodeBitmapPosition,
+    cluster_bitmap_bit_state, inode_bitmap_bit_state, materialize_uninitialized_block_bitmap,
+    materialize_uninitialized_inode_bitmap, read_group_metadata_layouts, set_cluster_bitmap_bit,
+    set_inode_bitmap_bit,
+};
+use crate::volume::inode_record::{AllocatedInodeRecord, RawInodeRecord};
+#[cfg(test)]
+use crate::volume::session::CommittedEpoch;
+#[cfg(test)]
+use crate::volume::view::EpochReadView;
+use alloc::vec::Vec;
+
 use super::*;
 use crate::disk_format::journal::fast_commit::{DeltaProgram, ParsedDelta};
 
@@ -440,7 +491,7 @@ impl MetadataMutation<'_, '_> {
         // Staged frees and claims share the transaction's accounting. Ordinary mutation has no
         // authority to consume the reserved pool, including exact-placement allocation.
         let mut superblock = self.volume.superblock;
-        superblock.apply_free_cluster_delta(self.free_clusters_delta)?;
+        superblock.apply_free_cluster_delta(self.primary.clusters)?;
         if superblock.available_cluster_count().as_u64() == 0 {
             return Err(Error::NoSpace);
         }
@@ -450,7 +501,7 @@ impl MetadataMutation<'_, '_> {
             .ok_or(Error::InvalidSuperblock)?;
         set_cluster_bitmap_bit(bitmap.bytes.as_mut_slice(), position, BitmapBitState::Used)?;
         self.record_group_free_clusters_delta(position.group(), FreeClusterDelta::from_i64(-1))?;
-        self.free_clusters_delta = self.free_clusters_delta.checked_add(-1)?;
+
         self.record_cluster_reference_delta(cluster, 1)?;
         self.stage_cluster_zeroes(cluster)?;
         Ok(Some(first_block))
@@ -573,7 +624,7 @@ impl MetadataMutation<'_, '_> {
         if cluster_bitmap_bit_state(bitmap.bytes.as_slice(), position)? == BitmapBitState::Used {
             set_cluster_bitmap_bit(bitmap.bytes.as_mut_slice(), position, BitmapBitState::Free)?;
             self.record_group_free_clusters_delta(group, FreeClusterDelta::from_i64(1))?;
-            self.free_clusters_delta = self.free_clusters_delta.checked_add(1)?;
+
             self.zero_retired_cluster(cluster)?;
             Ok(())
         } else {
@@ -853,6 +904,7 @@ impl MetadataMutation<'_, '_> {
     ) -> Result<()> {
         let entry = self.group_delta_mut(group)?;
         entry.free_clusters_delta = entry.free_clusters_delta.checked_add(delta.as_i64())?;
+        self.primary.clusters = self.primary.clusters.checked_add(delta.as_i64())?;
         Ok(())
     }
 
@@ -897,8 +949,9 @@ impl MetadataMutation<'_, '_> {
             .free_inodes_delta
             .checked_add(delta)
             .ok_or(Error::ArithmeticOverflow)?;
-        self.free_inodes_delta = self
-            .free_inodes_delta
+        self.primary.inodes = self
+            .primary
+            .inodes
             .checked_add(delta)
             .ok_or(Error::ArithmeticOverflow)?;
         Ok(())
@@ -1087,10 +1140,10 @@ mod tests {
             (224, 8),
             (372, 2),
         ] {
-            put_le_u32(&mut primary, disk_offset(offset), value)?;
+            put_le_u32(&mut primary, DiskOffset::new(offset), value)?;
         }
         for (offset, value) in [(56, 0xef53), (58, 1), (88, 256)] {
-            put_le_u16(&mut primary, disk_offset(offset), value)?;
+            put_le_u16(&mut primary, DiskOffset::new(offset), value)?;
         }
         let superblock = Superblock::parse_read_write(&primary)?;
         let epoch = CommittedEpoch::initial(
@@ -1142,11 +1195,11 @@ mod tests {
                 .into_iter()
                 .zip(buffer.as_chunks_mut::<32>().0)
                 {
-                    put_le_u32(entry, disk_offset(0), bitmap)?;
-                    put_le_u32(entry, disk_offset(4), inodes)?;
-                    put_le_u32(entry, disk_offset(8), table)?;
-                    put_le_u16(entry, disk_offset(12), free)?;
-                    put_le_u16(entry, disk_offset(18), flags)?;
+                    put_le_u32(entry, DiskOffset::new(0), bitmap)?;
+                    put_le_u32(entry, DiskOffset::new(4), inodes)?;
+                    put_le_u32(entry, DiskOffset::new(8), table)?;
+                    put_le_u16(entry, DiskOffset::new(12), free)?;
+                    put_le_u16(entry, DiskOffset::new(18), flags)?;
                     crate::disk_format::group::write_block_group_descriptor_checksum(
                         &superblock,
                         BlockGroupId::from_u32(group),
@@ -1191,10 +1244,10 @@ mod tests {
             (96, 0x42),
             (224, 8),
         ] {
-            put_le_u32(&mut primary, disk_offset(offset), value)?;
+            put_le_u32(&mut primary, DiskOffset::new(offset), value)?;
         }
         for (offset, value) in [(56, 0xef53), (58, 1), (88, 256)] {
-            put_le_u16(&mut primary, disk_offset(offset), value)?;
+            put_le_u16(&mut primary, DiskOffset::new(offset), value)?;
         }
         let superblock = Superblock::parse_read_write(&primary)?;
         Ok(CommittedEpoch::initial(
@@ -1259,7 +1312,7 @@ mod tests {
             };
             assert_eq!(bitmap.block.get(), 8196);
             assert_eq!(bitmap.bytes.first(), Some(&3));
-            assert_eq!(mutation.free_inodes_delta, -2);
+            assert_eq!(mutation.primary.inodes, -2);
             Ok(())
         };
         for (expected, size) in [
@@ -1279,14 +1332,14 @@ mod tests {
                 2048 => {
                     for (at, block) in [(0, 3), (4, 4), (8, 5), (32, 8195), (36, 8196), (40, 8197)]
                     {
-                        put_le_u32(buffer, disk_offset(at), block)?;
+                        put_le_u32(buffer, DiskOffset::new(at), block)?;
                     }
-                    put_le_u16(buffer, disk_offset(44), 8155)?;
-                    put_le_u16(buffer, disk_offset(46), 128)?;
+                    put_le_u16(buffer, DiskOffset::new(44), 8155)?;
+                    put_le_u16(buffer, DiskOffset::new(46), 128)?;
                 }
                 BITMAP => buffer.fill(0),
-                TABLE => put_le_u32(buffer, disk_offset(100), 41)?,
-                _ => put_le_u32(buffer, disk_offset(100), 81)?,
+                TABLE => put_le_u32(buffer, DiskOffset::new(100), 41)?,
+                _ => put_le_u32(buffer, DiskOffset::new(100), 81)?,
             }
             let count = request.byte_count();
             transcript.complete(StorageCompletion::success(
@@ -1337,7 +1390,7 @@ mod tests {
                     let next = mutation.find_free_cluster_run(width)?;
                     assert_eq!(epoch.superblock.first_block_of_cluster(next)?.get(), 8232);
                     assert_eq!(mutation.block_bitmap_updates, prior_bitmap);
-                    assert_eq!(mutation.free_clusters_delta.as_i64(), -2);
+                    assert_eq!(mutation.primary.clusters.as_i64(), -2);
                     assert_eq!(mutation.cluster_deltas.len(), 2);
                     assert_eq!(mutation.file_writes.len(), 2);
                     assert_eq!(mutation.allocate_cluster_at(next)?.get(), 8232);
@@ -1377,9 +1430,9 @@ mod tests {
                     for (offset, value) in
                         [(0, 3), (4, 4), (8, 5), (32, 8195), (36, 8196), (40, 8197)]
                     {
-                        put_le_u32(buffer, disk_offset(offset), value)?;
+                        put_le_u32(buffer, DiskOffset::new(offset), value)?;
                     }
-                    put_le_u16(buffer, disk_offset(44), 8155)?;
+                    put_le_u16(buffer, DiskOffset::new(44), 8155)?;
                 }
                 3072 => buffer.fill(0xff),
                 NEXT_BITMAP_OFFSET => memory::copy_exact(

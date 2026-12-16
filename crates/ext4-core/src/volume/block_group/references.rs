@@ -1,10 +1,15 @@
 //! Run-compressed ownership counts for committed allocation clusters.
 
+use crate::disk_format::superblock::ClusterAddress;
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+use crate::volume::block_group::ClusterReferenceDelta;
+use alloc::vec::Vec;
+
 use core::num::NonZeroU32;
 
 use ext4_shared::Shared;
-
-use super::*;
 
 /// Sorted, disjoint, nonempty cluster intervals with positive per-cluster counts.
 /// Adjacent equal-count intervals coalesce. Space depends on ownership boundaries,

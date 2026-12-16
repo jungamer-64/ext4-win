@@ -1,7 +1,9 @@
 //! Inode parsing and domain typing.
 
+pub(crate) mod record;
 use alloc::vec::Vec;
 use core::num::{NonZeroU16, NonZeroU64};
+use record::*;
 
 use crate::disk::block::BlockSize;
 use crate::disk::endian::{DiskOffset, le_u16, le_u32};
@@ -581,7 +583,7 @@ impl InodeRecordLayout {
         let extra = if raw.len() == 128 {
             0
         } else {
-            usize::from(le_u16(raw, disk_offset(128))?)
+            usize::from(le_u16(raw, disk_offset(INODE_EXTRA_ISIZE_OFFSET))?)
         };
         let extra_end = 128_usize
             .checked_add(extra)
@@ -1243,7 +1245,7 @@ impl SpecialInode {
         raw: &[u8],
         encoding: InodeDataEncoding,
     ) -> Result<Option<Self>> {
-        let mode = le_u16(raw, disk_offset(0))?;
+        let mode = le_u16(raw, disk_offset(INODE_MODE_OFFSET))?;
         let kind = match mode & MODE_KIND_MASK {
             0x1000 => SpecialInodeKind::Fifo,
             0x2000 => SpecialInodeKind::CharacterDevice,
@@ -1251,7 +1253,7 @@ impl SpecialInode {
             0xC000 => SpecialInodeKind::Socket,
             _ => return Ok(None),
         };
-        let flags = InodeFlags::from_u32(le_u32(raw, disk_offset(32))?);
+        let flags = InodeFlags::from_u32(le_u32(raw, disk_offset(INODE_FLAGS_OFFSET))?);
         if flags.has_extent_tree()
             || flags.has_inline_data()
             || flags.has_indexed_directory()
@@ -1261,14 +1263,17 @@ impl SpecialInode {
         {
             return Err(Error::InvalidInode);
         }
-        Ext4LinkCount::new(le_u16(raw, disk_offset(26))?)?;
+        Ext4LinkCount::new(le_u16(raw, disk_offset(INODE_LINKS_COUNT_OFFSET))?)?;
         Ok(Some(Self {
             inode,
             kind,
-            generation: InodeGeneration::from_u32(le_u32(raw, disk_offset(100))?),
+            generation: InodeGeneration::from_u32(le_u32(
+                raw,
+                disk_offset(INODE_GENERATION_OFFSET),
+            )?),
             allocation_size: encoding.decode_allocation_size(
-                le_u32(raw, disk_offset(28))?,
-                le_u16(raw, disk_offset(116))?,
+                le_u32(raw, disk_offset(INODE_BLOCKS_LO_OFFSET))?,
+                le_u16(raw, disk_offset(INODE_BLOCKS_HIGH_OFFSET))?,
                 flags,
             )?,
             permissions: Ext4Permissions::new(mode & PERMISSION_BITS)?,
@@ -1874,18 +1879,18 @@ impl AttributeInode {
             || data.flags.has_inline_data()
             || data.flags.protection().is_encrypted()
             || data.flags.protection().is_verity()
-            || le_u16(raw, disk_offset(26))? != 1
+            || le_u16(raw, disk_offset(INODE_LINKS_COUNT_OFFSET))? != 1
         {
             return Err(Error::InvalidXattr);
         }
         // The high half occupies i_ctime; the low half occupies Linux i_osd1/i_version.
-        let count = (u64::from(le_u32(raw, disk_offset(12))?) << 32)
-            | u64::from(le_u32(raw, disk_offset(36))?);
+        let count = (u64::from(le_u32(raw, disk_offset(INODE_CTIME_OFFSET))?) << 32)
+            | u64::from(le_u32(raw, disk_offset(INODE_VERSION_LO_OFFSET))?);
         let references = core::num::NonZeroU64::new(count).ok_or(Error::InvalidXattr)?;
         Ok(Self {
             data,
             references,
-            value_checksum: le_u32(raw, disk_offset(8))?,
+            value_checksum: le_u32(raw, disk_offset(INODE_ATIME_OFFSET))?,
         })
     }
     /// Allocation geometry carries no namespace mutation authority.
@@ -1932,8 +1937,8 @@ impl InodeData {
         if raw.len() < 128 {
             return Err(Error::TruncatedStructure);
         }
-        let raw_mode = le_u16(raw, disk_offset(0))?;
-        let flags = InodeFlags::from_u32(le_u32(raw, disk_offset(32))?);
+        let raw_mode = le_u16(raw, disk_offset(INODE_MODE_OFFSET))?;
+        let flags = InodeFlags::from_u32(le_u32(raw, disk_offset(INODE_FLAGS_OFFSET))?);
         if flags.has_casefold()
             && (raw_mode & MODE_KIND_MASK != MODE_DIRECTORY || !encoding.casefold)
         {
@@ -1942,16 +1947,19 @@ impl InodeData {
         let mode = InodeMode::from_disk(raw_mode)?;
         let size = encoding.decode_size(
             mode.kind(),
-            le_u32(raw, disk_offset(4))?,
-            le_u32(raw, disk_offset(108))?,
+            le_u32(raw, disk_offset(INODE_SIZE_LO_OFFSET))?,
+            le_u32(raw, disk_offset(INODE_SIZE_HIGH_OFFSET))?,
         )?;
         let allocation_size = encoding.decode_allocation_size(
-            le_u32(raw, disk_offset(28))?,
-            le_u16(raw, disk_offset(116))?,
+            le_u32(raw, disk_offset(INODE_BLOCKS_LO_OFFSET))?,
+            le_u16(raw, disk_offset(INODE_BLOCKS_HIGH_OFFSET))?,
             flags,
         )?;
-        let generation = InodeGeneration::from_u32(le_u32(raw, disk_offset(100))?);
-        let block_slice = raw.get(40..100).ok_or(Error::TruncatedStructure)?;
+        let generation =
+            InodeGeneration::from_u32(le_u32(raw, disk_offset(INODE_GENERATION_OFFSET))?);
+        let block_slice = raw
+            .get(INODE_BLOCK_OFFSET..INODE_GENERATION_OFFSET)
+            .ok_or(Error::TruncatedStructure)?;
         let mut block = [0_u8; 60];
         memory::copy_exact(&mut block, block_slice)?;
         let storage = if flags.has_inline_data() {
@@ -2027,7 +2035,7 @@ impl Inode {
         }
         let owner = Ext4Owner::from_disk(raw)?;
         let times = parse_times(raw)?;
-        let count = le_u16(raw, disk_offset(26))?;
+        let count = le_u16(raw, disk_offset(INODE_LINKS_COUNT_OFFSET))?;
         let links_count = if data.kind() == InodeKind::Directory && count == 1 {
             if encoding.directory_links != DirectoryLinkEncoding::Uncounted
                 || !data.flags.has_indexed_directory()
@@ -2262,25 +2270,14 @@ fn parse_gid(raw: &[u8]) -> Result<u32> {
 /// Returns an error when any required inode timestamp field is outside the raw inode bytes.
 fn parse_times(raw: &[u8]) -> Result<Ext4Times> {
     let layout = InodeRecordLayout::parse(raw)?;
-    let read = |base: usize, extra: usize| -> Result<Ext4Timestamp> {
-        Ext4Timestamp::decode(
-            le_u32(raw, disk_offset(base))?,
-            if layout.contains(extra, 4) {
-                Some(le_u32(raw, disk_offset(extra))?)
-            } else {
-                None
-            },
-        )
-    };
-    let created = if layout.contains(INODE_CRTIME_OFFSET, 4) {
-        Some(read(INODE_CRTIME_OFFSET, 148)?)
-    } else {
-        None
-    };
+    let created = layout
+        .contains(INODE_CRTIME_OFFSET, 4)
+        .then(|| TimestampField::CREATION.read(raw, layout))
+        .transpose()?;
     Ok(Ext4Times::new(
-        read(INODE_ATIME_OFFSET, 140)?,
-        read(INODE_MTIME_OFFSET, 136)?,
-        read(INODE_CTIME_OFFSET, 132)?,
+        TimestampField::ACCESS.read(raw, layout)?,
+        TimestampField::MODIFICATION.read(raw, layout)?,
+        TimestampField::CHANGE.read(raw, layout)?,
         created,
     ))
 }

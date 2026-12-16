@@ -3,14 +3,16 @@
 //! A reservation excludes allocation without changing the ext4 bitmap or committed ownership.
 //! Its exact lower completion releases that exclusion even after session revocation. Dropping a
 //! pending operation cannot release ranges still owned by a lower device.
-use alloc::vec::Vec;
 use core::num::{NonZeroU32, NonZeroU64};
 use ext4_shared::Shared;
 
-use super::scope::{
-    AllocationBitmapInitialization, AllocationBitmapKind, BitmapBitState, BlockGroupDescriptor,
-    ClusterAddress, ClusterBitmapPosition, Superblock, cluster_bitmap_bit_state,
+use crate::disk_format::group::{
+    AllocationBitmapInitialization, AllocationBitmapKind, BlockGroupDescriptor,
 };
+use crate::disk_format::superblock::{ClusterAddress, Superblock};
+use crate::volume::block_group::{BitmapBitState, ClusterBitmapPosition, cluster_bitmap_bit_state};
+use alloc::vec::Vec;
+
 use super::session::{
     CommittedEpoch, CommittedReadContext, EpochSequence, MountIdentity, MountedProfile,
     MutationCoordinatorState,

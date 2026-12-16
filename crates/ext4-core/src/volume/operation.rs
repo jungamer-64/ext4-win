@@ -1,7 +1,23 @@
 //! Completion-driven reads with current metadata and revalidated inode dependencies.
 
-use super::scope::*;
-use super::transaction::{MutationResolvePass, MutationResolution};
+use crate::disk::storage::OperationDevice;
+use crate::disk_format::acl::Ext4Access;
+use crate::disk_format::inode::{Ext4Security, Ext4Timestamp, FileOffset, InodeId, ReadBytes};
+use crate::disk_format::name::Ext4Name;
+use crate::disk_format::xattr::{XattrName, XattrSet, XattrValue};
+use crate::error::{Error, Result};
+use crate::protection::crypto::CryptographicOperation;
+use crate::volume::directory::ScannedDirectoryEntry;
+use crate::volume::directory_read::DirectoryReader;
+use crate::volume::node::{
+    ChildLookup, DirectoryNode, DirectoryNodeId, FileNode, FileNodeId, HardLinkNodeId, HardLinks,
+    LoadedNode, NodeId, SymlinkNode, SymlinkNodeId,
+};
+use crate::volume::session::{MountIdentity, MountedProfile, ReadObservations};
+use crate::volume::view::EpochReadView;
+use alloc::vec::Vec;
+
+use super::transaction::{MutationResolution, MutationResolvePass};
 use crate::disk::storage::{StorageTarget, StorageTranscript};
 
 /// One consuming transition of a committed-epoch read operation.

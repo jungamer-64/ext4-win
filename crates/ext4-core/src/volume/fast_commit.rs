@@ -2,7 +2,17 @@
 use super::block_group::AllocationIndexBuild;
 use super::metadata_image::MetadataImages;
 use super::orphan::ValidatedOrphanInventory;
-use super::scope::*;
+
+use crate::disk::block::DeviceLength;
+use crate::disk::storage::OperationDevice;
+use crate::disk_format::journal::PreparedCleanJournal;
+use crate::disk_format::superblock::Superblock;
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::protection::fscrypt::FscryptKeySet;
+use crate::volume::block_group::ClusterReferenceIndex;
+use crate::volume::view::EpochReadView;
+
 use super::transaction::StorageRequestSequence;
 use crate::disk::storage::{StorageTarget, StorageTranscript};
 use crate::disk_format::journal::{DeltaCandidateJournal, DeltaRecoverySeed};

@@ -1,7 +1,20 @@
 //! Recorded inode bytes establish layout validity without granting allocation or publication.
 use super::{AllocatedInodeRecord, InodeRecordLayout, LiveInodeRecord};
 use crate::disk_format::xattr::ParsedXattrs;
-use crate::volume::scope::*;
+
+use crate::disk::block::BlockSize;
+use crate::disk::endian::{DiskOffset, le_u16, le_u32};
+use crate::disk_format::extent::{ExtentTreeContext, MutableExtentTree};
+use crate::disk_format::inode::record::{
+    INODE_FLAGS_OFFSET, INODE_GENERATION_OFFSET, INODE_LINKS_COUNT_OFFSET, INODE_MODE_OFFSET,
+};
+use crate::disk_format::inode::{
+    DirectorySize, FileAllocationSize, InodeFlags, InodeKind, InodeMode, InodeStorage,
+};
+use crate::disk_format::xattr as xattr_storage;
+use crate::error::{Error, Result};
+use crate::memory;
+use alloc::vec::Vec;
 
 /// Inline payload includes the complete attribute body; mapping operands carry no such body.
 #[derive(Debug)]
@@ -32,7 +45,7 @@ impl<'a> DeltaInodeImage<'a> {
             return Err(Error::InvalidInode);
         }
         let layout = InodeRecordLayout::parse(bytes)?;
-        let payload = if InodeFlags::from_u32(le_u32(bytes, disk_offset(INODE_FLAGS_OFFSET))?)
+        let payload = if InodeFlags::from_u32(le_u32(bytes, DiskOffset::new(INODE_FLAGS_OFFSET))?)
             .has_inline_data()
         {
             if bytes.len() != record_bytes {
@@ -64,7 +77,7 @@ impl<'a> DeltaInodeImage<'a> {
     /// # Errors
     /// Rejects a truncated generation field.
     pub(in crate::volume) fn generation(&self) -> Result<u32> {
-        le_u32(self.bytes, disk_offset(INODE_GENERATION_OFFSET))
+        le_u32(self.bytes, DiskOffset::new(INODE_GENERATION_OFFSET))
     }
 
     /// Restores metadata and resident file bytes without changing mapping or attribute ownership.
@@ -75,7 +88,7 @@ impl<'a> DeltaInodeImage<'a> {
         let inode = base.parse()?;
         let directory = inode.kind() == InodeKind::Directory;
         let recorded_flags =
-            InodeFlags::from_u32(le_u32(self.bytes, disk_offset(INODE_FLAGS_OFFSET))?);
+            InodeFlags::from_u32(le_u32(self.bytes, DiskOffset::new(INODE_FLAGS_OFFSET))?);
         let flags_match = if directory {
             inode.flags().same_directory_policy(recorded_flags)
         } else {
@@ -84,9 +97,10 @@ impl<'a> DeltaInodeImage<'a> {
         let original = base.raw.bytes();
         let original_layout = InodeRecordLayout::parse(original)?;
         if self.layout.xattr_offset() != original_layout.xattr_offset()
-            || le_u16(self.bytes, disk_offset(INODE_LINKS_COUNT_OFFSET))? == 0
+            || le_u16(self.bytes, DiskOffset::new(INODE_LINKS_COUNT_OFFSET))? == 0
             || inode.kind()
-                != InodeMode::from_disk(le_u16(self.bytes, disk_offset(INODE_MODE_OFFSET))?)?.kind()
+                != InodeMode::from_disk(le_u16(self.bytes, DiskOffset::new(INODE_MODE_OFFSET))?)?
+                    .kind()
             || !flags_match
             || (directory && !recorded_flags.has_extent_tree() && !recorded_flags.has_inline_data())
             || original.get(100..108) != self.bytes.get(100..108)

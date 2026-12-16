@@ -1,5 +1,38 @@
 //! Regular-file payload, size, and fs-verity mutations.
 
+#[cfg(test)]
+use crate::disk::block::DeviceLength;
+use crate::disk::block::{BlockAddress, BlockSize, ByteOffset};
+#[cfg(test)]
+use crate::disk::storage::OperationDevice;
+use crate::disk_format::extent::{
+    BlockMapping, Extent, ExtentInitialization, ExtentLength, ExtentMappingCursor, LogicalBlock,
+    MutableExtentTree,
+};
+#[cfg(test)]
+use crate::disk_format::inode::Ext4Timestamp;
+use crate::disk_format::inode::{
+    FileAllocationSize, FileDataPersistence, FileOffset, FilePayloadMutationCapability, FileSize,
+    FileSizeMutationCapability, Inode, InodeKind, InodeStorage,
+};
+use crate::disk_format::superblock::Superblock;
+use crate::disk_format::xattr as xattr_storage;
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+use crate::protection::fscrypt::FscryptContentsKey;
+#[cfg(test)]
+use crate::protection::fscrypt::FscryptKeySet;
+use crate::protection::verity::{
+    Ext4VerityMetadataLayout, FsverityDescriptor, FsverityEnable, FsverityMerkleTree,
+};
+#[cfg(test)]
+use crate::volume::block_group::ClusterReferenceIndex;
+use crate::volume::block_group::round_up_div;
+#[cfg(test)]
+use crate::volume::view::EpochReadView;
+use alloc::vec::Vec;
+
 use super::*;
 
 /// Treatment of whole blocks covered by a zero write. Partial blocks retain their mapping.
@@ -1638,9 +1671,10 @@ impl MutationResolvePass<'_, '_, '_> {
             .bytes()
             .checked_rem(block_size)
             .ok_or(Error::InvalidSuperblock)?;
-        let BlockMapping::Physical(physical) =
-            map_extents(extents, LogicalBlock::try_from(logical_block)?)
-        else {
+        let BlockMapping::Physical(physical) = crate::disk_format::extent::map_extents(
+            extents,
+            LogicalBlock::try_from(logical_block)?,
+        ) else {
             return Ok(());
         };
         let zero_len = block_size
@@ -1690,9 +1724,10 @@ impl MutationResolvePass<'_, '_, '_> {
             .bytes()
             .checked_rem(block_size)
             .ok_or(Error::InvalidSuperblock)?;
-        let BlockMapping::Physical(physical) =
-            map_extents(extents, LogicalBlock::try_from(logical_block)?)
-        else {
+        let BlockMapping::Physical(physical) = crate::disk_format::extent::map_extents(
+            extents,
+            LogicalBlock::try_from(logical_block)?,
+        ) else {
             return Ok(());
         };
         let contents_key = self

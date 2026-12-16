@@ -2,6 +2,21 @@
 use super::*;
 use crate::disk_format::inode::InodeInlineData;
 
+use crate::disk_format::dir::{
+    DirectoryBlock, DirectoryChecksum, DirectoryEntry as RawDirectoryEntry, DirectoryEntryEncoding,
+};
+use crate::disk_format::extent::{LogicalBlock, MutableExtentTree};
+use crate::disk_format::inode::{
+    DirectorySize, FileDataPersistence, FileSize, Inode, InodeId, InodeStorage,
+};
+use crate::disk_format::xattr as xattr_storage;
+use crate::disk_format::xattr::{InodeXattrSet, XattrValue};
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+use crate::volume::inode_record::{InlinePayloadUpdate, LiveInodeRecord};
+use alloc::vec::Vec;
+
 impl MetadataMutation<'_, '_> {
     /// Attempts inline storage for a new file. A disabled feature, encryption,
     /// zero-on-deallocation policy or insufficient xattr space leaves storage unchanged.

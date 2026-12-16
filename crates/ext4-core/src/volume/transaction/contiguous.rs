@@ -1,5 +1,11 @@
 //! Bounded initialization of a physically contiguous, initialized file prefix.
 
+use crate::disk::block::{BlockAddress, BlockSize};
+use crate::disk_format::extent::LogicalBlock;
+use crate::disk_format::inode::{FileDataPersistence, FileOffset, FileSize};
+use crate::error::{Error, Result};
+use crate::volume::block_group::round_up_div;
+
 use super::*;
 
 /// Largest payload owned by one contiguous-initialization transaction.

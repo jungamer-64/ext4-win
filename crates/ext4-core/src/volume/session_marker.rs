@@ -20,7 +20,7 @@ use crate::{Error, Result};
 #[inline(never)]
 pub(super) fn prepare_session_checkpoint(
     device: &mut OperationDevice<'_>,
-    raw: &[u8; 1024],
+    raw: &[u8; crate::ExtVolumeSignature::BYTE_LEN],
     block_size: BlockSize,
     journal: &Journal<CleanJournal>,
     flush_before: &[StorageTarget],
@@ -35,7 +35,7 @@ pub(super) fn prepare_session_checkpoint(
 /// Returns source suspension, range or allocation failure before submission.
 fn prepare_primary_images(
     device: &mut OperationDevice<'_>,
-    raw: &[u8; 1024],
+    raw: &[u8; crate::ExtVolumeSignature::BYTE_LEN],
     block_size: BlockSize,
 ) -> Result<Vec<JournalBlock>> {
     let block = Superblock::primary_block(block_size);
@@ -43,14 +43,19 @@ fn prepare_primary_images(
     // Keep the original read replayable, but allocate the private image only on completion.
     let mut bytes = device.read_copied_mount_window(block_size.offset_of(block)?, length)?;
     let offset = usize::try_from(
-        1024_u64
+        crate::ExtVolumeSignature::BYTE_OFFSET
             .checked_sub(block_size.offset_of(block)?.get())
             .ok_or(Error::InvalidSuperblock)?,
     )
     .map_err(|_| Error::ArithmeticOverflow)?;
     memory::copy_exact(
         bytes
-            .get_mut(offset..offset.checked_add(1024).ok_or(Error::ArithmeticOverflow)?)
+            .get_mut(
+                offset
+                    ..offset
+                        .checked_add(raw.len())
+                        .ok_or(Error::ArithmeticOverflow)?,
+            )
             .ok_or(Error::InvalidSuperblock)?,
         raw,
     )?;

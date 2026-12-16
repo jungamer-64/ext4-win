@@ -1326,7 +1326,7 @@ fn entry_offset(entry_index: usize) -> Result<usize> {
 }
 
 /// Maps a logical block through a normalized extent list.
-fn map_extents(extents: &[Extent], logical_block: LogicalBlock) -> BlockMapping {
+pub(crate) fn map_extents(extents: &[Extent], logical_block: LogicalBlock) -> BlockMapping {
     for extent in extents {
         match extent.map_logical(logical_block) {
             BlockMapping::Physical(block) => return BlockMapping::Physical(block),

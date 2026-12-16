@@ -1,5 +1,14 @@
 //! Persistent inode retirement policy and its physical completion boundary.
 
+use crate::disk::block::BlockAddress;
+use crate::disk_format::extent::MutableExtentTree;
+use crate::disk_format::inode::{FileDataPersistence, Inode, InodeStorage};
+use crate::disk_format::superblock::ClusterAddress;
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+use crate::volume::inode_record::LiveInodeRecord;
+
 use super::*;
 use crate::volume::orphan::require_zero_retirement_profile;
 

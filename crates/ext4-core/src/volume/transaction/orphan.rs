@@ -1,5 +1,18 @@
 //! Bounded orphan metadata mutation using the ordinary allocation and JBD2 serializers.
 
+use crate::disk::block::BlockAddress;
+use crate::disk::endian::{DiskOffset, le_u32, put_le_u32};
+use crate::disk_format::inode::record::INODE_DTIME_OFFSET;
+use crate::disk_format::inode::{Ext4Owner, InodeId, InodeStorage};
+use crate::disk_format::journal::{CleanJournal, Journal, JournalBlock, PreparedCleanJournal};
+use crate::disk_format::superblock::Superblock;
+use crate::error::{Error, Result};
+use crate::memory::FallibleVec;
+use crate::volume::block_group::{ClusterBitmapPosition, ClusterReferenceIndex, round_up_div};
+use crate::volume::inode_record::{RecoverableOrphanInode, StagedInodeRecord};
+use crate::volume::view::EpochReadView;
+use alloc::vec::Vec;
+
 use super::*;
 use crate::disk_format::extent::ExtentTail;
 use crate::volume::orphan::{
@@ -72,7 +85,7 @@ pub(in crate::volume) fn prepare_orphan_batch(
         .read_allocated_inode_record(target.tracking.inode)?
         .ok_or(Error::InvalidOrphanTracking)?;
     if let OrphanSource::Chain { next } = target.tracking.source
-        && (le_u32(raw.bytes(), disk_offset(INODE_DTIME_OFFSET))?
+        && (le_u32(raw.bytes(), DiskOffset::new(INODE_DTIME_OFFSET))?
             != next.map_or(0, InodeId::as_u32)
             || superblock.last_orphan() != Some(target.tracking.inode))
     {
@@ -304,10 +317,10 @@ fn clear_orphan_tracking(
                 .bytes_mut()
                 .get_mut(offset..end)
                 .ok_or(Error::InvalidSuperblock)?;
-            if le_u32(raw, disk_offset(0xe8))? != target.tracking.inode.as_u32() {
+            if le_u32(raw, DiskOffset::new(0xe8))? != target.tracking.inode.as_u32() {
                 return Err(Error::InvalidOrphanTracking);
             }
-            put_le_u32(raw, disk_offset(0xe8), next.map_or(0, InodeId::as_u32))?;
+            put_le_u32(raw, DiskOffset::new(0xe8), next.map_or(0, InodeId::as_u32))?;
             Superblock::refresh_checksum(raw)?;
             *superblock = Superblock::parse_orphan_cleanup(raw)?;
         }

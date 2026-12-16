@@ -1,5 +1,20 @@
 //! Quota charges and ledger postimages owned by an ordinary metadata transaction.
 
+use crate::disk::block::ByteOffset;
+#[cfg(test)]
+use crate::disk::endian::DiskOffset;
+#[cfg(test)]
+use crate::disk::endian::put_le_u32;
+use crate::disk_format::extent::{BlockMapping, LogicalBlock, MutableExtentTree};
+use crate::disk_format::inode::{Ext4Owner, Ext4Timestamp, FileDataPersistence, FileSize, InodeId};
+use crate::disk_format::xattr as xattr_storage;
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+use crate::volume::inode_record::{RawInodeRecord, StagedInodeRecord};
+use crate::volume::view::EpochReadView;
+use alloc::vec::Vec;
+
 use super::*;
 use crate::disk_format::quota::{
     Crossings, QUOTA_PAGE_BYTES, QuotaDelta, QuotaHeader, QuotaPage, QuotaRecordEdit,
@@ -730,10 +745,10 @@ mod tests {
         use core::num::NonZeroU64;
 
         let mut info = [0_u8; 32];
-        put_le_u32(&mut info, disk_offset(0), 0xd9c0_1f11)?;
-        put_le_u32(&mut info, disk_offset(4), 1)?;
-        put_le_u32(&mut info, disk_offset(20), 3)?;
-        put_le_u32(&mut info, disk_offset(28), 2)?;
+        put_le_u32(&mut info, DiskOffset::new(0), 0xd9c0_1f11)?;
+        put_le_u32(&mut info, DiskOffset::new(4), 1)?;
+        put_le_u32(&mut info, DiskOffset::new(20), 3)?;
+        put_le_u32(&mut info, DiskOffset::new(28), 2)?;
         let header = QuotaHeader::parse(QuotaKind::User, &info, 3072)?;
         let page = header.available.ok_or(Error::InvalidQuota)?;
         let location = ByteOffset::new(8192);
@@ -798,14 +813,14 @@ mod tests {
     #[test]
     fn quota_route_borrows_existing_links_and_snapshots_only_missing_parents() -> Result<()> {
         let mut info = [0_u8; 32];
-        put_le_u32(&mut info, disk_offset(0), 0xd9c0_1f11)?;
-        put_le_u32(&mut info, disk_offset(4), 1)?;
-        put_le_u32(&mut info, disk_offset(20), 3)?;
+        put_le_u32(&mut info, DiskOffset::new(0), 0xd9c0_1f11)?;
+        put_le_u32(&mut info, DiskOffset::new(4), 1)?;
+        put_le_u32(&mut info, DiskOffset::new(20), 3)?;
         let mut header = QuotaHeader::parse(QuotaKind::User, &info, 3072)?;
         let root = QuotaPage::ROOT;
         let offset = ByteOffset::new(8192);
         let mut scratch = memory::repeated_vec(0, QUOTA_PAGE_BYTES)?;
-        put_le_u32(&mut scratch, disk_offset(4), 2)?;
+        put_le_u32(&mut scratch, DiskOffset::new(4), 2)?;
         let route = route_step(header, &[], root, 1, || Ok((offset, &scratch)))?;
         assert!(matches!(route, RouteStep::Follow(child) if child.index() == 2));
 

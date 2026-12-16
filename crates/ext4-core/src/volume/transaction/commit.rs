@@ -1,5 +1,32 @@
 //! Transaction commit serialization and journal handoff.
 
+use crate::disk::block::{BlockSize, ByteOffset};
+use crate::disk::endian::{DiskOffset, put_le_u32};
+use crate::disk_format::dir::DirectoryEntryKind;
+use crate::disk_format::group::BlockGroupDescriptor;
+#[cfg(test)]
+use crate::disk_format::inode::FileSize;
+use crate::disk_format::inode::{Ext4Timestamp, FileDataPersistence, InodeKind};
+use crate::disk_format::journal::JournalBlock;
+use crate::disk_format::name::Ext4Name;
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+use crate::protection::verity::Ext4VerityMetadataLayout;
+#[cfg(test)]
+use crate::protection::verity::FsverityDescriptor;
+#[cfg(test)]
+use crate::protection::verity::FsverityMerkleTree;
+use crate::volume::block_group::ClusterReferenceIndex;
+use crate::volume::inode_record::StagedInodeRecord;
+use crate::volume::node::NodeMetadataUpdate;
+use crate::volume::session::{
+    CommitClaim, CommittedEpoch, MutationCoordinatorState, MutationResource,
+    ObservedResourceVersionSet,
+};
+use crate::volume::view::EpochReadView;
+use alloc::vec::Vec;
+
 use super::super::metadata_image::MetadataImages;
 use super::*;
 use core::borrow::Borrow;
@@ -91,13 +118,9 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             let (offset, bytes) = descriptor.into_write_parts();
             writes.try_push(RangeWrite { offset, bytes })?;
         }
-        if !self.free_clusters_delta.is_zero()
-            || self.free_inodes_delta != 0
-            || self.volume_label_update.is_some()
-            || self.mark_filesystem_error
-        {
+        if self.primary.required() {
             writes.try_push(RangeWrite {
-                offset: ByteOffset::new(SUPERBLOCK_OFFSET),
+                offset: ByteOffset::new(crate::ExtVolumeSignature::BYTE_OFFSET),
                 bytes: self.updated_superblock_bytes(write_time)?,
             })?;
         }
@@ -201,29 +224,21 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
     /// Propagates image allocation and primary read errors, invalid free counters, and
     /// failures encoding the label, error flag, write time or final checksum.
     fn updated_superblock_bytes(&mut self, write_time: Option<Ext4Timestamp>) -> Result<Vec<u8>> {
-        let offset = ByteOffset::new(SUPERBLOCK_OFFSET);
+        let offset = ByteOffset::new(crate::ExtVolumeSignature::BYTE_OFFSET);
         let mut bytes = if write_time.is_some() {
             self.volume
                 .device
-                .read_copied_exact_unstamped(1024, || Ok(offset))?
+                .read_copied_exact_unstamped(crate::ExtVolumeSignature::BYTE_LEN, || Ok(offset))?
         } else {
-            let mut bytes = memory::repeated_vec(0_u8, 1024)?;
+            let mut bytes = memory::repeated_vec(0_u8, crate::ExtVolumeSignature::BYTE_LEN)?;
             self.volume.device.read_exact_at(offset, &mut bytes)?;
             bytes
         };
-        self.volume
-            .superblock
-            .apply_free_cluster_delta_to_raw(&mut bytes, self.free_clusters_delta)?;
-        if let Some(label) = self.volume_label_update {
-            label.write_to(&mut bytes)?;
-        }
-        if self.mark_filesystem_error {
-            Superblock::mark_filesystem_error_in_raw(&mut bytes)?;
-        }
-        if let Some(now) = write_time {
-            Superblock::update_write_time(&mut bytes, u64::try_from(now.seconds()).unwrap_or(0))?;
-        }
-        Superblock::refresh_checksum(&mut bytes)?;
+        self.primary.encode(
+            self.volume.superblock,
+            &mut bytes,
+            write_time.map(|now| u64::try_from(now.seconds()).unwrap_or(0)),
+        )?;
         Ok(bytes)
     }
 }
@@ -314,11 +329,7 @@ impl MetadataMutation<'_, '_> {
             let resource = MutationResource::inode(*ancestor);
             observed.include(resource, coordinator.resource_version(resource))?;
         }
-        if !self.free_clusters_delta.is_zero()
-            || self.free_inodes_delta != 0
-            || self.volume_label_update.is_some()
-            || self.mark_filesystem_error
-        {
+        if self.primary.required() {
             observed.include(
                 MutationResource::VOLUME_METADATA,
                 coordinator.resource_version(MutationResource::VOLUME_METADATA),
@@ -336,7 +347,7 @@ impl MetadataMutation<'_, '_> {
             }
         }
         Ok(MutationResolution::Changed(ResolvedMutation {
-            mark_filesystem_error: self.mark_filesystem_error,
+            primary: self.primary,
             completion_durability: self.completion_durability,
             observed,
             key_version,
@@ -344,9 +355,6 @@ impl MetadataMutation<'_, '_> {
             data_writes,
             journal_blocks,
             cluster_deltas: core::mem::take(&mut self.cluster_deltas),
-            free_clusters_delta: self.free_clusters_delta,
-            free_inodes_delta: self.free_inodes_delta,
-            volume_label_update: self.volume_label_update,
         }))
     }
 }
@@ -424,15 +432,7 @@ impl ReservedMutation {
             .map_err(memory::shared_failure)?;
         let durable_keys = current_epoch.fscrypt_keys.try_clone()?;
         let checkpoint_keys = durable_keys.try_clone()?;
-        let mut superblock = current_epoch.superblock;
-        superblock.apply_free_cluster_delta(self.resolved.free_clusters_delta)?;
-        superblock.apply_free_inode_delta(self.resolved.free_inodes_delta)?;
-        if let Some(label) = self.resolved.volume_label_update {
-            superblock.apply_volume_label(label);
-        }
-        if self.resolved.mark_filesystem_error {
-            superblock.mark_filesystem_error();
-        }
+        let superblock = self.resolved.primary.apply(current_epoch.superblock)?;
 
         let mut ordered_data_writes = Vec::new();
         ordered_data_writes
@@ -701,7 +701,7 @@ pub(super) fn verity_metadata_image(
     .map_err(|_| Error::ArithmeticOverflow)?;
     put_le_u32(
         &mut image,
-        disk_offset(tail_offset),
+        DiskOffset::new(tail_offset),
         u32::try_from(descriptor.len()).map_err(|_| Error::ArithmeticOverflow)?,
     )?;
     Ok(image)

@@ -1,5 +1,60 @@
 //! Mount-private resumable allocation validation.
 
+#[cfg(test)]
+use crate::disk::block::DeviceLength;
+use crate::disk::block::{BlockAddress, BlockSize, ByteOffset};
+#[cfg(test)]
+use crate::disk::endian::DiskOffset;
+#[cfg(test)]
+use crate::disk::endian::le_u32;
+#[cfg(test)]
+use crate::disk::endian::put_le_u16;
+#[cfg(test)]
+use crate::disk::endian::put_le_u32;
+use crate::disk::storage::OperationDevice;
+#[cfg(test)]
+use crate::disk_format::extent::ExtentMappingCursor;
+#[cfg(test)]
+use crate::disk_format::extent::ExtentTreeContext;
+use crate::disk_format::group::{
+    AllocationBitmapInitialization, AllocationBitmapKind, BlockGroupDescriptor,
+};
+#[cfg(test)]
+use crate::disk_format::inode::FileOffset;
+#[cfg(test)]
+use crate::disk_format::inode::Inode;
+use crate::disk_format::inode::{InodeId, InodeStorage};
+use crate::disk_format::superblock::{BlockGroupId, ClusterAddress, Superblock};
+use crate::disk_format::xattr as xattr_storage;
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+#[cfg(test)]
+use crate::protection::crypto::CryptographicOperation;
+#[cfg(test)]
+use crate::protection::fscrypt::FscryptContextV2;
+#[cfg(test)]
+use crate::protection::fscrypt::FscryptKeySet;
+#[cfg(test)]
+use crate::protection::fscrypt::FscryptMasterKey;
+#[cfg(test)]
+use crate::volume::block_group::set_inode_bitmap_bit;
+use crate::volume::block_group::{
+    BitmapBitState, ClusterBitmapPosition, ClusterReferenceIndex, InodeBitmapPosition,
+    inode_bitmap_bit_state, materialize_uninitialized_block_bitmap,
+    materialize_uninitialized_inode_bitmap,
+};
+use crate::volume::inode_record::RawInodeRecord;
+#[cfg(test)]
+use crate::volume::node::LoadedNode;
+#[cfg(test)]
+use crate::volume::session::CommittedEpoch;
+#[cfg(test)]
+use crate::volume::view::EpochReadView;
+#[cfg(test)]
+use alloc::vec;
+use alloc::vec::Vec;
+
 use super::*;
 use crate::disk::storage::StorageTranscript;
 use crate::disk_format::extent::{ExtentAllocation, ExtentAllocationCursor};
@@ -1697,10 +1752,10 @@ mod tests {
             (100, if cluster_log == 0 { 0 } else { 0x200 }),
             (224, 8),
         ] {
-            put_le_u32(&mut primary, disk_offset(offset), value)?;
+            put_le_u32(&mut primary, DiskOffset::new(offset), value)?;
         }
         for (offset, value) in [(56, 0xef53), (58, 1), (88, 256)] {
-            put_le_u16(&mut primary, disk_offset(offset), value)?;
+            put_le_u16(&mut primary, DiskOffset::new(offset), value)?;
         }
         let superblock = Superblock::parse_read_write(&primary)?;
         let mut transcript = StorageTranscript::new(
@@ -1723,7 +1778,7 @@ mod tests {
             return Err(Error::DeviceIo);
         };
         for (offset, value) in [(0, 3), (4, 4), (8, 5)] {
-            put_le_u32(buffer, disk_offset(offset), value)?;
+            put_le_u32(buffer, DiskOffset::new(offset), value)?;
         }
         let size = request.byte_count();
         transcript.complete(StorageCompletion::success(
@@ -1766,7 +1821,7 @@ mod tests {
         assert_eq!(offset.get(), 2048);
         assert_eq!(buffer.len(), 1024);
         for (offset, value) in [(0, 3), (4, 4), (8, 5), (32, 8195), (36, 8196), (40, 8197)] {
-            put_le_u32(buffer, disk_offset(offset), value)?;
+            put_le_u32(buffer, DiskOffset::new(offset), value)?;
         }
         let count = request.byte_count();
         transcript.complete(StorageCompletion::success(
@@ -1834,7 +1889,7 @@ mod tests {
             };
             if start == 90 {
                 for (offset, branch) in (0..).step_by(4).zip(branches.clone()) {
-                    put_le_u32(buffer, disk_offset(offset), branch)?;
+                    put_le_u32(buffer, DiskOffset::new(offset), branch)?;
                 }
             } else {
                 let branch = u32::try_from(start).map_err(|_| Error::ArithmeticOverflow)?;
@@ -1844,7 +1899,7 @@ mod tests {
                             .checked_mul(4)
                             .and_then(|relative| offset.checked_add(relative))
                             .ok_or(Error::ArithmeticOverflow)?;
-                        put_le_u32(buffer, disk_offset(at), reserved)?;
+                        put_le_u32(buffer, DiskOffset::new(at), reserved)?;
                     }
                 }
             }
@@ -2097,11 +2152,11 @@ mod tests {
         ] {
             let (superblock, _) = allocation_fixture(cluster_log, 4097, 128)?;
             let mut bytes = [0_u8; 256];
-            put_le_u16(&mut bytes, disk_offset(0), 0x81a4)?;
-            put_le_u16(&mut bytes, disk_offset(26), links)?;
-            put_le_u32(&mut bytes, disk_offset(32), flags)?;
+            put_le_u16(&mut bytes, DiskOffset::new(0), 0x81a4)?;
+            put_le_u16(&mut bytes, DiskOffset::new(26), links)?;
+            put_le_u32(&mut bytes, DiskOffset::new(32), flags)?;
             for (offset, value) in [(40, 0xf30a), (44, 4)] {
-                put_le_u16(&mut bytes, disk_offset(offset), value)?;
+                put_le_u16(&mut bytes, DiskOffset::new(offset), value)?;
             }
             let raw = RawInodeRecord {
                 id: InodeId::try_from(12)?,
@@ -2248,7 +2303,7 @@ mod tests {
             match offset.get() {
                 2048 => {
                     for (offset, value) in [(0, 3), (4, 4), (8, 5)] {
-                        put_le_u32(buffer, disk_offset(offset), value)?;
+                        put_le_u32(buffer, DiskOffset::new(offset), value)?;
                     }
                 }
                 3072 => {
@@ -2393,7 +2448,7 @@ mod tests {
             );
             assert_eq!(buffer.len(), 1024);
             for (offset, value) in [(0, 0xea02_0000), (4, owners), (8, 1)] {
-                put_le_u32(buffer, disk_offset(offset), value)?;
+                put_le_u32(buffer, DiskOffset::new(offset), value)?;
             }
             let count = request.byte_count();
             transcript.complete(StorageCompletion::success(
@@ -2611,7 +2666,7 @@ mod tests {
                     for (offset, value) in
                         [(0, 3), (4, 4), (8, 5), (32, 8195), (36, 8196), (40, 8197)]
                     {
-                        put_le_u32(buffer, disk_offset(offset), value)?;
+                        put_le_u32(buffer, DiskOffset::new(offset), value)?;
                     }
                 }
                 3 | 8195 => {
@@ -2682,11 +2737,11 @@ mod tests {
                         (44, 4),
                         (56, 1),
                     ] {
-                        put_le_u16(buffer, disk_offset(offset), value)?;
+                        put_le_u16(buffer, DiskOffset::new(offset), value)?;
                     }
                     for (offset, value) in [(4, 1024), (28, 2), (32, 0x0008_0000), (60, data_block)]
                     {
-                        put_le_u32(buffer, disk_offset(offset), value)?;
+                        put_le_u32(buffer, DiskOffset::new(offset), value)?;
                     }
                     table_reads += 1;
                 }
@@ -2749,7 +2804,7 @@ mod tests {
         assert_eq!(offset.get(), 5120 + 26 * 1024);
         assert_eq!(buffer.len(), 6 * 1024);
         for (number, record) in (104..128).zip(buffer.as_chunks_mut::<256>().0.iter_mut()) {
-            put_le_u32(record, disk_offset(0), number)?;
+            put_le_u32(record, DiskOffset::new(0), number)?;
         }
         let count = request.byte_count();
         transcript.complete(StorageCompletion::success(
@@ -2767,7 +2822,7 @@ mod tests {
             )?;
             assert_eq!(raw.id.as_u32(), bit + 1);
             assert_eq!(raw.offset.get(), 5120 + u64::from(bit) * 256);
-            assert_eq!(le_u32(raw.bytes, disk_offset(0))?, bit);
+            assert_eq!(le_u32(raw.bytes, DiskOffset::new(0))?, bit);
             // A cached record must survive release of the preceding storage transcript.
             transcript = StorageTranscript::new(StorageTarget::Filesystem, transcript.len());
         }
@@ -2873,19 +2928,19 @@ mod tests {
             );
             let mut root = [0_u8; 60];
             for (offset, value) in [(0, 0xf30a), (2, 3), (4, 4), (6, 1)] {
-                put_le_u16(&mut root, disk_offset(offset), value)?;
+                put_le_u16(&mut root, DiskOffset::new(offset), value)?;
             }
             for (offset, value) in [(16, 7), (24, 8), (28, 8), (36, 64), (40, 9)] {
-                put_le_u32(&mut root, disk_offset(offset), value)?;
+                put_le_u32(&mut root, DiskOffset::new(offset), value)?;
             }
             let mut images = Vec::new();
             for (physical, logical, start) in [(7, 0, 40), (9, 64, 50)] {
                 let mut leaf = memory::repeated_vec(0_u8, 1024)?;
                 for (offset, value) in [(0, 0xf30a), (2, 1), (4, 84), (16, 2)] {
-                    put_le_u16(&mut leaf, disk_offset(offset), value)?;
+                    put_le_u16(&mut leaf, DiskOffset::new(offset), value)?;
                 }
-                put_le_u32(&mut leaf, disk_offset(12), logical)?;
-                put_le_u32(&mut leaf, disk_offset(20), start)?;
+                put_le_u32(&mut leaf, DiskOffset::new(12), logical)?;
+                put_le_u32(&mut leaf, DiskOffset::new(20), start)?;
                 images.try_push((physical, leaf))?;
             }
             images.try_push((40, memory::repeated_vec(1, 1024)?))?;
@@ -2910,7 +2965,7 @@ mod tests {
                 descriptor.get_mut(16..48).ok_or(Error::DeviceRange)?,
                 &Sha256::digest(&proof),
             )?;
-            put_le_u32(&mut descriptor, disk_offset(1020), 256)?;
+            put_le_u32(&mut descriptor, DiskOffset::new(1020), 256)?;
             images.try_push((50, proof))?;
             images.try_push((51, descriptor))?;
             Ok(StreamFixture {
@@ -3063,11 +3118,11 @@ mod tests {
                 mut images,
             } = stream_fixture()?;
             let mut raw = [0_u8; 256];
-            put_le_u16(&mut raw, disk_offset(0), 0x8000)?;
-            put_le_u16(&mut raw, disk_offset(26), 1)?;
-            put_le_u32(&mut raw, disk_offset(4), 2048)?;
-            put_le_u32(&mut raw, disk_offset(28), 8)?;
-            put_le_u32(&mut raw, disk_offset(32), 0x0018_0000)?;
+            put_le_u16(&mut raw, DiskOffset::new(0), 0x8000)?;
+            put_le_u16(&mut raw, DiskOffset::new(26), 1)?;
+            put_le_u32(&mut raw, DiskOffset::new(4), 2048)?;
+            put_le_u32(&mut raw, DiskOffset::new(28), 8)?;
+            put_le_u32(&mut raw, DiskOffset::new(32), 0x0018_0000)?;
             memory::copy_exact(
                 raw.get_mut(40..100).ok_or(Error::DeviceRange)?,
                 root.bytes(),

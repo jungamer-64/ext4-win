@@ -1,10 +1,78 @@
 //! Read-only traversal and metadata projection for mounted volumes.
 
+#[cfg(test)]
+use crate::disk::block::DeviceLength;
+use crate::disk::block::{BlockAddress, BlockSize, ByteOffset};
+#[cfg(test)]
+use crate::disk::endian::DiskOffset;
+#[cfg(test)]
+use crate::disk::endian::le_u32;
+#[cfg(test)]
+use crate::disk::endian::put_le_u32;
+#[cfg(test)]
+use crate::disk::storage::OperationDevice;
+use crate::disk_format::acl::{AclKind, Ext4Access};
+use crate::disk_format::dir::{
+    DirectoryBlock, DirectoryChecksum, DirectoryEntry as RawDirectoryEntry, DirectoryEntryEncoding,
+    DirectoryIndexHash, DxIndex, HtreeRoot,
+};
+use crate::disk_format::directory_hash::{DirectoryHash, DirectoryHashScheme};
+use crate::disk_format::extent::{
+    BlockMapping, ExtentBlockRun, ExtentMappingCursor, ExtentTreeContext, LogicalBlock,
+};
+use crate::disk_format::group::{
+    AllocationBitmapInitialization, AllocationBitmapKind, BlockGroupDescriptor,
+};
+use crate::disk_format::inode::{
+    DirectoryStorageKind, Ext4Security, FileOffset, FileSize, Inode, InodeId, InodeKind,
+    InodeStorage, ReadBytes,
+};
+use crate::disk_format::name::Ext4Name;
+use crate::disk_format::superblock::{
+    BlockGroupId, ClusterAddress, MetadataChecksum, Superblock, XattrMutationSupport,
+};
+use crate::disk_format::xattr as xattr_storage;
+use crate::disk_format::xattr::{InodeXattrSet, XattrName, XattrSet, XattrValue};
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+use crate::protection::crypto::CryptographicOperation;
+#[cfg(test)]
+use crate::protection::fscrypt::FscryptKeySet;
+use crate::protection::fscrypt::{
+    FscryptContentsKey, FscryptContextV2, FscryptInodeKey, FscryptNoKeyName,
+};
+use crate::protection::verity::{Ext4VerityMetadataLayout, FsverityDescriptor, FsverityVerifier};
+use crate::volume::block_group::{
+    BitmapBitState, ClusterBitmapPosition, InodeBitmapPosition, cluster_bitmap_bit_state,
+    inode_bitmap_bit_state, inode_offset_on_device, materialize_uninitialized_inode_bitmap,
+    round_up_div,
+};
+use crate::volume::directory::{DirectoryLookup, DirectoryScanCursor, PreparedDirectoryLookup};
+use crate::volume::directory_read::DirectoryReader;
+use crate::volume::inode_record::{LiveInodeRecord, RawInodeRecord};
+use crate::volume::node::{
+    ChildLookup, DirectoryNode, DirectoryNodeId, FileNode, FileNodeId, HardLinkEntry,
+    HardLinkNodeId, HardLinks, LoadedNode, NodeId, NodeMetadataSnapshot, SymlinkNode,
+    SymlinkNodeId,
+};
+#[cfg(test)]
+use crate::volume::session::CommittedEpoch;
+#[cfg(test)]
+use crate::volume::session::MountIdentity;
+#[cfg(test)]
+use crate::volume::session::MutationCoordinatorState;
+use crate::volume::session::MutationResource;
+#[cfg(test)]
+use crate::volume::session::ReadObservations;
+use crate::volume::view::EpochReadView;
+use alloc::vec::Vec;
+
 use core::num::NonZeroU64;
 
 use super::htree::HtreePath;
 use super::node::DirectoryEntryTarget;
-use super::scope::*;
+
 use crate::SpecialInode;
 use crate::disk_format::inode::InodeInlineData;
 
@@ -1901,10 +1969,10 @@ mod tests {
         if full_final_group {
             // Model one additional backing block. The existing final padding bit is already set,
             // so the same checksummed bitmap represents that extra cluster as allocated.
-            let blocks = le_u32(&primary, disk_offset(4))?
+            let blocks = le_u32(&primary, DiskOffset::new(4))?
                 .checked_add(1)
                 .ok_or(Error::ArithmeticOverflow)?;
-            put_le_u32(&mut primary, disk_offset(4), blocks)?;
+            put_le_u32(&mut primary, DiskOffset::new(4), blocks)?;
             Superblock::refresh_checksum(&mut primary)?;
             length = length.checked_add(1024).ok_or(Error::ArithmeticOverflow)?;
         }

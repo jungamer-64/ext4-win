@@ -1,5 +1,22 @@
 //! Staged transaction images.
 
+#[cfg(test)]
+use crate::disk::block::DeviceLength;
+use crate::disk::block::{BlockAddress, ByteOffset};
+use crate::disk::storage::OperationDevice;
+use crate::disk_format::inode::FileDataPersistence;
+#[cfg(test)]
+use crate::disk_format::superblock::Superblock;
+use crate::disk_format::superblock::{BlockGroupId, FreeClusterDelta};
+use crate::error::{Error, Result};
+use crate::memory;
+use crate::memory::FallibleVec;
+#[cfg(test)]
+use crate::protection::fscrypt::FscryptKeySet;
+#[cfg(test)]
+use crate::volume::view::EpochReadView;
+use alloc::vec::Vec;
+
 use super::*;
 /// One checked file-block update before it reaches an owned stage.
 enum FileWritePayload<'a> {
