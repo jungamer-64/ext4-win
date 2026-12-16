@@ -139,6 +139,12 @@ impl MetadataMutation<'_, '_> {
     /// Returns allocation, device read, arithmetic or invalid staged-range failures.
     pub(super) fn file_block_bytes(&mut self, physical: BlockAddress) -> Result<Vec<u8>> {
         let (offset, end, width) = self.file_block_span(physical)?;
+        if self.file_writes.is_empty() {
+            return self
+                .volume
+                .device
+                .read_copied_exact_unstamped(width, || Ok(offset));
+        }
         let mut bytes = memory::repeated_vec(0_u8, width)?;
         Self::read_file_block_span(
             &mut self.volume.device,
@@ -463,6 +469,102 @@ mod tests {
     use super::*;
     use crate::disk::storage::StorageTranscript;
     use crate::{CompletedStorageTransfer, StorageCompletion, StorageRequest, StorageTarget};
+
+    /// # Errors
+    /// Returns fixture parsing, read replay, or staged range failures.
+    /// # Panics
+    /// Fails if a block read aliases the transcript or omits the committed or staged overlays.
+    #[test]
+    fn owned_transaction_block_replay_keeps_each_source_independent() -> Result<()> {
+        use crate::disk_format::journal::{JournalBlock, JournalOverlay};
+        use crate::volume::trim::AllocationExclusions;
+
+        let disk = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tools/xtask/fixtures/journal/external-1k-v2-32.filesystem.img"
+        ));
+        let superblock =
+            Superblock::parse_read_only(disk.get(1024..2048).ok_or(Error::DeviceRange)?)?;
+        assert_eq!(superblock.block_size().bytes(), 1024);
+        let physical = BlockAddress::new(1);
+        let offset = superblock.block_size().offset_of(physical)?;
+        let keys = FscryptKeySet::empty();
+        let read =
+            |transcript: &mut StorageTranscript, overlay: Option<&JournalOverlay<'_>>, staged| {
+                let device = match overlay {
+                    Some(overlay) => OperationDevice::with_overlay(transcript, overlay, None),
+                    None => OperationDevice::new(transcript),
+                };
+                let volume = EpochReadView::recovery(device, superblock, &keys, None);
+                let mut mutation = MetadataMutation::begin(
+                    volume,
+                    AllocationExclusionSource::Discard(AllocationExclusions::unreserved()),
+                );
+                if staged {
+                    let mut write = |offset, bytes: &[u8]| {
+                        mutation.stage_borrowed_file_write(
+                            FileDataPersistence::Ordered,
+                            ByteOffset::new(offset),
+                            bytes,
+                        )
+                    };
+                    write(1025, &[0x62; 2])?;
+                    write(1026, &[0x63; 2])?;
+                }
+                mutation.file_block_bytes(physical)
+            };
+        let mut transcript =
+            StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(4096));
+        assert_eq!(
+            read(&mut transcript, None, false),
+            Err(Error::OperationSuspended)
+        );
+        let mut request = transcript.take_pending_request()?;
+        assert_eq!(request.target(), StorageTarget::Filesystem);
+        assert_eq!(request.offset(), Some(offset));
+        assert_eq!(request.byte_count(), 1024);
+        let StorageRequest::Read { buffer, .. } = &mut request else {
+            return Err(Error::DeviceIo);
+        };
+        let lower = buffer.as_ptr();
+        buffer.fill(0x42);
+        transcript.complete(StorageCompletion::success(
+            CompletedStorageTransfer::from_request(request),
+            1024,
+        ))?;
+
+        let mut image = read(&mut transcript, None, false)?;
+        assert_ne!(image.as_ptr(), lower);
+        assert_eq!(image.as_slice(), &[0x42; 1024]);
+        image.fill(0);
+        let images = [JournalBlock::new(
+            physical,
+            memory::repeated_vec(0x51_u8, 1024)?,
+        )];
+        let overlay = JournalOverlay::new(superblock.block_size(), &images);
+        assert_eq!(
+            read(&mut transcript, Some(&overlay), false)?.as_slice(),
+            &[0x51; 1024]
+        );
+        let mut expected = [0x51; 1024];
+        memory::copy_exact(
+            expected.get_mut(1..4).ok_or(Error::DeviceRange)?,
+            &[0x62, 0x63, 0x63],
+        )?;
+        assert_eq!(
+            read(&mut transcript, Some(&overlay), true)?.as_slice(),
+            expected
+        );
+        assert_eq!(
+            read(&mut transcript, None, false)?.as_slice(),
+            &[0x42; 1024]
+        );
+        assert!(matches!(
+            transcript.take_pending_request(),
+            Err(Error::DeviceIo)
+        ));
+        Ok(())
+    }
 
     /// # Errors
     /// Returns fixture allocation, storage replay, or block-overlay failures.
