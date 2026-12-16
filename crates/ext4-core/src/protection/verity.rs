@@ -1383,6 +1383,10 @@ fn hash_level(
             copy_into(&mut block, offset, hash.bytes())?;
         }
         parent_hashes.try_push(hasher.hash(&block, crypto)?)?;
+        // A compact sole block is already the complete serialized level.
+        if hashes.len() <= hashes_per_block && block.capacity() == block.len() {
+            return Ok((block, parent_hashes));
+        }
         level_blocks.try_extend_from_slice(&block)?;
         remaining = tail;
     }
@@ -1878,32 +1882,32 @@ mod tests {
     }
 
     #[test]
-    fn fsverity_unsalted_tree_hashes_full_blocks_and_only_pads_the_tail() -> Result<()> {
+    fn fsverity_single_group_hashes_full_blocks_and_only_pads_the_tail() -> Result<()> {
         let mut crypto = TestCryptographicOperation;
         let block_size = FsverityBlockSize::new(1024)?;
-        let mut data = repeating_data(1024)?;
+        let full_block = repeating_data(1024)?;
+        let mut data = full_block.clone();
         data.try_extend_from_slice(b"tail")?;
         let mut tail = memory::repeated_vec(0_u8, 1024)?;
         copy_into(&mut tail, 0, b"tail")?;
+        let unsalted = FsveritySalt::empty();
+        let max_salt = FsveritySalt::new(&[0xa5; FSVERITY_MAX_SALT_BYTES])?;
 
         for algorithm in [FsverityHashAlgorithm::Sha256, FsverityHashAlgorithm::Sha512] {
-            let tree = FsverityMerkleTree::build(
-                &data,
-                algorithm,
-                block_size,
-                &FsveritySalt::empty(),
-                &mut crypto,
-            )?;
-            let mut parent = memory::repeated_vec(0_u8, 1024)?;
-            let full = hash_bytes(algorithm, &repeating_data(1024)?, &mut crypto)?;
-            let last = hash_bytes(algorithm, &tail, &mut crypto)?;
-            copy_into(&mut parent, 0, &full)?;
-            copy_into(&mut parent, full.len(), &last)?;
-            assert_eq!(tree.blocks(), parent);
-            assert_eq!(
-                tree.root_hash().digest_bytes(algorithm)?,
-                hash_bytes(algorithm, &parent, &mut crypto)?
-            );
+            for salt in [&unsalted, &max_salt] {
+                let tree =
+                    FsverityMerkleTree::build(&data, algorithm, block_size, salt, &mut crypto)?;
+                let mut parent = memory::repeated_vec(0_u8, 1024)?;
+                let full = hash_block(algorithm, salt, &full_block, &mut crypto)?;
+                let last = hash_block(algorithm, salt, &tail, &mut crypto)?;
+                copy_into(&mut parent, 0, full.bytes())?;
+                copy_into(&mut parent, full.bytes().len(), last.bytes())?;
+                assert_eq!(tree.blocks(), parent);
+                assert_eq!(
+                    tree.root_hash().digest_bytes(algorithm)?,
+                    hash_block(algorithm, salt, &parent, &mut crypto)?.bytes()
+                );
+            }
         }
         Ok(())
     }
