@@ -8,6 +8,29 @@ use crate::request::file_info::test_support::*;
 use alloc::vec;
 
 #[test]
+fn short_name_units_match_owned_components_without_the_unused_tail() {
+    let result = (|| -> DriverResult<()> {
+        for spelling in ["Q", "LONGCA~1.TXT", "!#$%&'().X", "-@^_`{}~.1"] {
+            let units = spelling.encode_utf16().collect::<alloc::vec::Vec<_>>();
+            let alias = crate::short_name::ShortName::from_utf16(&units)?;
+            let owned = alias.windows_name()?;
+            let mut storage = [0xa5a5_u16; 12];
+            assert_eq!(short_name_units(alias, &mut storage)?, owned.utf16());
+            assert_eq!(owned.utf16(), units);
+            assert!(
+                storage
+                    .get(units.len()..)
+                    .ok_or(DriverError::InternalInvariantViolation)?
+                    .iter()
+                    .all(|unit| *unit == 0xa5a5)
+            );
+        }
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
 fn both_directory_classes_serialize_the_bound_alias() {
     let result = (|| -> DriverResult<()> {
         let Some(file) = test_metadata(super::FileMetadataKind::File) else {

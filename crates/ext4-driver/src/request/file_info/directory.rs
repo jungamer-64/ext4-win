@@ -502,7 +502,7 @@ pub(super) fn clear_record(buffer: &mut [u8], start: usize, length: usize) -> Dr
     Ok(())
 }
 
-/// Borrows just the initialized alias for BOTH and AlternateName output. ShortName
+/// Borrows just the initialized alias for matching or wire output. ShortName
 /// already guarantees a nonempty ASCII DOS component; copy_utf16 counts bytes.
 /// # Errors
 /// Rejects a length outside the fixed short-name field.
@@ -761,7 +761,10 @@ fn select_directory_name(
                 return Ok(Some(name));
             }
             let alias_matches = match short_name {
-                Some(alias) => pattern.matches_alias(&alias.windows_name()?)?,
+                Some(alias) => {
+                    let mut storage = [0_u16; 12];
+                    pattern.matches_alias_units(short_name_units(alias, &mut storage)?)?
+                }
                 None => false,
             };
             if pattern.matches(&name)? || alias_matches {

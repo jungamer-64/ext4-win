@@ -169,14 +169,14 @@ impl DirectoryPattern {
         }
     }
 
-    /// POSIX exact searches retain their long-name namespace; Windows searches also match aliases.
+    /// POSIX exact searches retain their long-name namespace; Windows searches also match validated aliases.
     /// # Errors
     /// Returns native expression failure before enumeration progress is published.
-    pub(crate) fn matches_alias(&self, name: &WindowsName) -> DriverResult<bool> {
+    pub(crate) fn matches_alias_units(&self, units: &[u16]) -> DriverResult<bool> {
         match self {
             Self::All => Ok(true),
             Self::Expression(expression) if expression.matching == NameCase::Insensitive => {
-                expression.matches(name)
+                expression.matches_units(units)
             }
             Self::Expression(_) => Ok(false),
         }
@@ -215,9 +215,16 @@ impl DirectoryNameExpression {
     /// # Errors
     /// Returns native expression evaluation failure.
     fn matches(&self, name: &WindowsName) -> DriverResult<bool> {
+        self.matches_units(name.utf16())
+    }
+
+    /// Applies this expression to already validated UTF-16 units for the duration of the call.
+    /// # Errors
+    /// Returns counted-string overflow or native expression evaluation failure.
+    fn matches_units(&self, units: &[u16]) -> DriverResult<bool> {
         crate::kernel::name_expression::matches(
             self.units.as_slice(),
-            name.utf16(),
+            units,
             self.matching == NameCase::Insensitive,
         )
     }
