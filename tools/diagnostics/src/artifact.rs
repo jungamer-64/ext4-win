@@ -98,6 +98,11 @@ impl Snapshot {
             .map(Vec::as_slice)
             .ok_or_else(|| invalid("artifact not in analysis snapshot"))
     }
+
+    /// Drops an input's owned bytes without removing its verified digest.
+    pub(crate) fn discard_bytes(&mut self, kind: &str) {
+        drop(self.contents.remove(kind));
+    }
 }
 
 /// Formats a byte sequence as two lowercase ASCII digits per byte.
