@@ -1651,6 +1651,16 @@ impl IrModule {
                     owner,
                     Some(
                         "ext4_core::volume::mount::MountOperation"
+                            | "ext4_core::volume::mount::probe::MountProbeOperation"
+                            | "ext4_core::volume::mount::probe::ExternalJournalProbeOperation"
+                            | "ext4_core::volume::operation::EpochReadOperation"
+                            | "ext4_core::volume::operation::MutationResolveOperation"
+                            | "ext4_core::volume::operation::MutationResolveReady"
+                            | "ext4_core::volume::directory_read::DirectoryReadOperation"
+                            | "ext4_core::volume::trim::TrimScanOperation"
+                            | "ext4_core::volume::media_verification::MediaVerificationOperation"
+                            | "ext4_core::volume::mmp::MmpOperation"
+                            | "ext4_core::volume::close::CleanCloseOperation"
                             | "ext4win::request::operation::directory::DirectoryRequestOperation"
                             | "ext4win::request::operation::read::ReadRequestOperation"
                             | "ext4win::request::operation::mdl::MdlOperation"
@@ -3070,6 +3080,16 @@ mod tests {
                 "<ext4_core::volume::mount::MountOperation>::advance",
                 "operation",
                 "",
+            ),
+            (
+                "<ext4_core::volume::mount::probe::MountProbeOperation>::advance",
+                "operation",
+                "",
+            ),
+            (
+                "<ext4_core::volume::operation::EpochReadOperation>::run",
+                "phase",
+                "define internal void @phase() {\n  call void @operation()\n  ret void\n}\n",
             ),
             (
                 "<ext4win::request::operation::directory::DirectoryRequestOperation as ext4win::irp::reactor::MountedVolumeOperation>::advance_mounted",
