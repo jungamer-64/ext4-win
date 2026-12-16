@@ -1046,14 +1046,20 @@ impl FsverityMerkleTree {
         }
 
         let block_bytes = block_size.to_usize()?;
-        let mut hashes = hash_data_blocks(data, algorithm, block_bytes, salt, crypto)?;
+        let mut hasher = MerkleBuildHasher {
+            algorithm,
+            salt,
+            salted_input: Vec::new(),
+        };
+        let mut hashes = hash_data_blocks(data, block_bytes, &mut hasher, crypto)?;
         let mut levels = Vec::new();
         while hashes.len() > 1 {
             let (level_blocks, parent_hashes) =
-                hash_level(&hashes, algorithm, block_bytes, salt, crypto)?;
+                hash_level(&hashes, block_bytes, &mut hasher, crypto)?;
             levels.try_push(level_blocks)?;
             hashes = parent_hashes;
         }
+        drop(hasher);
         let root_digest = hashes.pop().ok_or(Error::InvalidVerityMetadata)?;
         memory::reverse_checked(&mut levels)?;
         let blocks = flatten_merkle_levels(levels)?;
@@ -1186,6 +1192,62 @@ fn round_up_div_u64(value: u64, divisor: u64) -> Result<u64> {
         .ok_or(Error::ArithmeticOverflow)
 }
 
+/// Build-local hash input staging shared by data and Merkle levels.
+struct MerkleBuildHasher<'salt> {
+    /// Algorithm fixed for this tree.
+    algorithm: FsverityHashAlgorithm,
+    /// Salt fixed for this tree.
+    salt: &'salt FsveritySalt,
+    /// Empty until the first salted hash. The padded prefix then stays unchanged.
+    salted_input: Vec<u8>,
+}
+
+impl MerkleBuildHasher<'_> {
+    /// Hashes one fully initialized build block with an exact, reusable salted input.
+    /// # Errors
+    /// Returns checked input-layout, allocation, or provider failures.
+    fn hash(
+        &mut self,
+        block: &[u8],
+        crypto: &mut dyn CryptographicOperation,
+    ) -> Result<FsverityDigest> {
+        let input = if self.salt.is_empty() {
+            block
+        } else {
+            let prefix = self.algorithm.compression_input_bytes();
+            if self.salted_input.is_empty() {
+                let salt = self.salt.bytes();
+                let padding = prefix
+                    .checked_sub(salt.len())
+                    .ok_or(Error::InvalidVerityMetadata)?;
+                let length = prefix
+                    .checked_add(block.len())
+                    .ok_or(Error::ArithmeticOverflow)?;
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(length)
+                    .map_err(|_| Error::OutOfMemory)?;
+                bytes.try_extend_from_slice(salt)?;
+                for _ in 0..padding {
+                    bytes.try_push(0)?;
+                }
+                bytes.try_extend_from_slice(block)?;
+                self.salted_input = bytes;
+            } else {
+                // Every build block has the same width, including the padded EOF block.
+                memory::copy_exact(
+                    self.salted_input
+                        .get_mut(prefix..)
+                        .ok_or(Error::InvalidVerityMetadata)?,
+                    block,
+                )?;
+            }
+            self.salted_input.as_slice()
+        };
+        FsverityDigest::new(self.algorithm, hash_bytes(self.algorithm, input, crypto)?)
+    }
+}
+
 /// Hashes complete data blocks directly and zero-pads only a short final block.
 /// # Errors
 ///
@@ -1193,9 +1255,8 @@ fn round_up_div_u64(value: u64, divisor: u64) -> Result<u64> {
 /// the final block, hashing or retaining the digests.
 fn hash_data_blocks(
     data: &[u8],
-    algorithm: FsverityHashAlgorithm,
     block_bytes: usize,
-    salt: &FsveritySalt,
+    hasher: &mut MerkleBuildHasher<'_>,
     crypto: &mut dyn CryptographicOperation,
 ) -> Result<Vec<FsverityDigest>> {
     if block_bytes == 0 {
@@ -1221,7 +1282,7 @@ fn hash_data_blocks(
             )?;
             padded.as_slice()
         };
-        hashes.try_push(hash_block(algorithm, salt, block, crypto)?)?;
+        hashes.try_push(hasher.hash(block, crypto)?)?;
         remaining = tail;
     }
     Ok(hashes)
@@ -1234,11 +1295,11 @@ fn hash_data_blocks(
 /// slot. Building the padded blocks, hashing them and retaining either output can fail.
 fn hash_level(
     hashes: &[FsverityDigest],
-    algorithm: FsverityHashAlgorithm,
     block_bytes: usize,
-    salt: &FsveritySalt,
+    hasher: &mut MerkleBuildHasher<'_>,
     crypto: &mut dyn CryptographicOperation,
 ) -> Result<(Vec<u8>, Vec<FsverityDigest>)> {
+    let algorithm = hasher.algorithm;
     let digest_bytes = algorithm.digest_bytes();
     let hashes_per_block = block_bytes
         .checked_div(digest_bytes)
@@ -1264,7 +1325,7 @@ fn hash_level(
                 .ok_or(Error::ArithmeticOverflow)?;
             copy_into(&mut block, offset, hash.bytes())?;
         }
-        parent_hashes.try_push(hash_block(algorithm, salt, &block, crypto)?)?;
+        parent_hashes.try_push(hasher.hash(&block, crypto)?)?;
         level_blocks.try_extend_from_slice(&block)?;
         remaining = tail;
     }
@@ -1777,6 +1838,84 @@ mod tests {
                 hash_bytes(algorithm, &parent, &mut crypto)?
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fsverity_build_preserves_max_salt_and_unsalted_vectors() -> Result<()> {
+        use sha2::{Digest as _, Sha256};
+
+        let mut data = repeating_data(40 * 1024 - 17)?;
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte ^= u8::try_from(index / 1024).map_err(|_| Error::ArithmeticOverflow)?;
+        }
+        let block_size = FsverityBlockSize::new(1024)?;
+        let max_salt = FsveritySalt::new(&[0xa5; FSVERITY_MAX_SALT_BYTES])?;
+        let plain = FsveritySalt::empty();
+        let mut crypto = TestCryptographicOperation;
+        // SHA-256 fingerprints cover each root digest followed by every stored block.
+        for (algorithm, salt, tree_len, expected) in [
+            (
+                FsverityHashAlgorithm::Sha256,
+                &max_salt,
+                3072,
+                [
+                    0xcb, 0x2b, 0xa2, 0x56, 0xd1, 0xe9, 0xcf, 0x47, 0x92, 0xf2, 0x9c, 0xa7, 0xbb,
+                    0x97, 0xbb, 0xc2, 0x3e, 0xcf, 0xc7, 0x16, 0xe4, 0x9a, 0xe6, 0x0c, 0x9b, 0x7b,
+                    0x69, 0xee, 0x57, 0xc4, 0xbc, 0x77,
+                ],
+            ),
+            (
+                FsverityHashAlgorithm::Sha256,
+                &plain,
+                3072,
+                [
+                    0xf7, 0x21, 0x2b, 0x58, 0xe4, 0xbb, 0xb7, 0x24, 0x45, 0x2e, 0x34, 0x38, 0xc7,
+                    0x54, 0x5b, 0x30, 0x09, 0x76, 0x82, 0x70, 0xc4, 0xac, 0x41, 0x7c, 0x6d, 0xf7,
+                    0xee, 0x30, 0x3c, 0xdf, 0xf5, 0x72,
+                ],
+            ),
+            (
+                FsverityHashAlgorithm::Sha512,
+                &max_salt,
+                4096,
+                [
+                    0x22, 0x32, 0xbd, 0xd8, 0xa3, 0x8d, 0x5b, 0xe0, 0x86, 0xbb, 0x57, 0x6e, 0x2f,
+                    0x76, 0x73, 0x0f, 0xa1, 0x0c, 0x02, 0x64, 0xf5, 0xb7, 0xa9, 0xa8, 0xde, 0x43,
+                    0x05, 0x7b, 0x76, 0xf8, 0x54, 0xd8,
+                ],
+            ),
+            (
+                FsverityHashAlgorithm::Sha512,
+                &plain,
+                4096,
+                [
+                    0xb0, 0x55, 0x14, 0xc8, 0x94, 0x12, 0xc7, 0x14, 0x36, 0x0c, 0xfd, 0xbb, 0xb4,
+                    0xf9, 0x28, 0x7f, 0x83, 0x90, 0x77, 0xfc, 0x1e, 0xd3, 0x36, 0x92, 0x65, 0x3d,
+                    0x9b, 0xf3, 0xdb, 0xa4, 0x14, 0x72,
+                ],
+            ),
+        ] {
+            let tree = FsverityMerkleTree::build(&data, algorithm, block_size, salt, &mut crypto)?;
+            let root = tree.root_hash();
+            let fingerprint: [u8; 32] = Sha256::new()
+                .chain_update(root.digest_bytes(algorithm)?)
+                .chain_update(tree.blocks())
+                .finalize()
+                .into();
+            assert_eq!(tree.blocks().len(), tree_len);
+            assert_eq!(fingerprint, expected);
+        }
+
+        let empty = FsverityMerkleTree::build(
+            &[],
+            FsverityHashAlgorithm::Sha512,
+            block_size,
+            &max_salt,
+            &mut crypto,
+        )?;
+        assert_eq!(empty.root_hash(), FsverityRootHash::zero());
+        assert!(empty.blocks().is_empty());
         Ok(())
     }
 
