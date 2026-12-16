@@ -1355,7 +1355,16 @@ fn hash_block(
         block
     } else {
         let padded_salt_bytes = algorithm.compression_input_bytes();
-        salted = memory::repeated_vec(0_u8, padded_salt_bytes)?;
+        let length = padded_salt_bytes
+            .checked_add(block.len())
+            .ok_or(Error::ArithmeticOverflow)?;
+        salted = Vec::new();
+        salted
+            .try_reserve_exact(length)
+            .map_err(|_| Error::OutOfMemory)?;
+        for _ in 0..padded_salt_bytes {
+            salted.try_push(0)?;
+        }
         memory::copy_exact(
             salted
                 .get_mut(..salt.bytes().len())
@@ -2023,6 +2032,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fsverity_read_proofs_cover_padded_eof_with_or_without_salt() -> Result<()> {
+        let block_size = FsverityBlockSize::new(1024)?;
+        let mut padded = repeating_data(40 * 1024)?;
+        for (index, byte) in padded.iter_mut().enumerate() {
+            *byte ^= u8::try_from(index / 1024).map_err(|_| Error::ArithmeticOverflow)?;
+        }
+        let data_size = padded
+            .len()
+            .checked_sub(17)
+            .ok_or(Error::ArithmeticOverflow)?;
+        padded
+            .get_mut(data_size..)
+            .ok_or(Error::InvalidVerityMetadata)?
+            .fill(0);
+        let unpadded = padded
+            .get(..data_size)
+            .ok_or(Error::InvalidVerityMetadata)?;
+        let salted = FsveritySalt::new(&[0xa5; FSVERITY_MAX_SALT_BYTES])?;
+        let plain = FsveritySalt::empty();
+        let mut crypto = TestCryptographicOperation;
+        for algorithm in [FsverityHashAlgorithm::Sha256, FsverityHashAlgorithm::Sha512] {
+            for salt in [&salted, &plain] {
+                let tree =
+                    FsverityMerkleTree::build(unpadded, algorithm, block_size, salt, &mut crypto)?;
+                let verifier = FsverityVerifier::new(FsverityDescriptor::new(
+                    algorithm,
+                    block_size,
+                    u64::try_from(data_size).map_err(|_| Error::ArithmeticOverflow)?,
+                    tree.root_hash(),
+                    salt.try_clone()?,
+                )?)?;
+                for data_block in [0, 17, 39] {
+                    verify_stored_data_block(
+                        &verifier,
+                        &padded,
+                        tree.blocks(),
+                        data_block,
+                        &mut crypto,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
