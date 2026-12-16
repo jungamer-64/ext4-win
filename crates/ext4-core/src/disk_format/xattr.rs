@@ -855,15 +855,6 @@ enum ParsedDiskXattrSlot<'a> {
     InlineData,
 }
 
-/// Serialized entry paired with its disk-order key.
-#[derive(Debug)]
-struct PreparedDiskXattr<'value> {
-    /// Sort key encoded in the ext4 entry.
-    key: DiskXattrKey<'value>,
-    /// Original value, borrowed until serialization.
-    value: &'value XattrValue,
-}
-
 /// ext4 entry sort key.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct DiskXattrKey<'name> {
@@ -1065,40 +1056,51 @@ fn parse_xattr_entries<'a>(
     Ok(ParsedXattrs { entries })
 }
 
-/// Prepares the single disk-order entry representation used by layout and serialization.
+/// Builds local plan rows in disk order before checking their fit in the region.
 /// # Errors
-/// Propagates allocation failure or forbidden placement of private payload.
-fn disk_entries(
+/// Propagates allocation or checked ordering failure, or rejects private inline data
+/// in an external block.
+fn planned_disk_entries(
     set: &InodeXattrSet,
     placement: XattrValuePlacement,
-) -> Result<Vec<PreparedDiskXattr<'_>>> {
+) -> Result<Vec<PlannedAttribute<'_>>> {
+    let accepts_inline = placement == XattrValuePlacement::InInode;
+    let count = set
+        .public
+        .entries
+        .len()
+        .checked_add(usize::from(set.encryption_context.is_some()))
+        .and_then(|count| {
+            count.checked_add(usize::from(accepts_inline && set.inline_data.is_some()))
+        })
+        .ok_or(Error::ArithmeticOverflow)?;
     let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(count)
+        .map_err(|_| Error::OutOfMemory)?;
     for entry in &set.public.entries {
-        entries.try_push(PreparedDiskXattr {
-            key: disk_key(&entry.name),
-            value: &entry.value,
-        })?;
+        entries.try_push(PlannedAttribute::local(disk_key(&entry.name), &entry.value))?;
     }
     if let Some(value) = &set.encryption_context {
-        entries.try_push(PreparedDiskXattr {
-            key: DiskXattrKey {
+        entries.try_push(PlannedAttribute::local(
+            DiskXattrKey {
                 index: EXT4_XATTR_INDEX_ENCRYPTION,
                 local: ENCRYPTION_CONTEXT_NAME,
             },
             value,
-        })?;
+        ))?;
     }
     if let Some(value) = &set.inline_data {
-        if placement != XattrValuePlacement::InInode {
+        if !accepts_inline {
             return Err(Error::NoSpace);
         }
-        entries.try_push(PreparedDiskXattr {
-            key: DiskXattrKey {
+        entries.try_push(PlannedAttribute::local(
+            DiskXattrKey {
                 index: EXT4_XATTR_INDEX_SYSTEM,
                 local: INLINE_DATA_NAME,
             },
             value,
-        })?;
+        ))?;
     }
     memory::heap_sort_by(&mut entries, |left, right| left.key.cmp_disk(&right.key))?;
     Ok(entries)
@@ -1173,9 +1175,21 @@ enum PlannedValueStorage {
 #[derive(Debug)]
 struct PlannedAttribute<'value> {
     /// The exact format key to encode.
-    prepared: PreparedDiskXattr<'value>,
+    key: DiskXattrKey<'value>,
+    /// The original value, borrowed until it is encoded or staged.
+    value: &'value XattrValue,
     /// Selected by the pure layout admission pass.
     storage: PlannedValueStorage,
+}
+impl<'value> PlannedAttribute<'value> {
+    /// Starts with local storage; layout may promote eligible values to value inodes.
+    const fn local(key: DiskXattrKey<'value>, value: &'value XattrValue) -> Self {
+        Self {
+            key,
+            value,
+            storage: PlannedValueStorage::Local,
+        }
+    }
 }
 /// Complete layout admission, consumed before any allocation-bearing value preparation.
 #[derive(Debug)]
@@ -1248,25 +1262,17 @@ impl<'value> XattrStoragePlan<'value> {
         placement: XattrValuePlacement,
         values: AttributeValueStorage,
     ) -> Result<Self> {
-        let prepared = disk_entries(set, placement)?;
+        let mut entries = planned_disk_entries(set, placement)?;
         let offset = match placement {
             XattrValuePlacement::InInode => EXT4_XATTR_INODE_HEADER_BYTES,
             XattrValuePlacement::ExternalBlock => EXT4_XATTR_BLOCK_HEADER_BYTES,
         };
         let mut charge =
-            serialized_entries_end(offset, prepared.iter().map(|entry| entry.key.local.len()))?;
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(prepared.len())
-            .map_err(|_| Error::OutOfMemory)?;
-        for prepared in prepared {
+            serialized_entries_end(offset, entries.iter().map(|entry| entry.key.local.len()))?;
+        for entry in &entries {
             charge = charge
-                .checked_add(align_up(prepared.value.bytes().len())?)
+                .checked_add(align_up(entry.value.bytes().len())?)
                 .ok_or(Error::ArithmeticOverflow)?;
-            entries.try_push(PlannedAttribute {
-                prepared,
-                storage: PlannedValueStorage::Local,
-            })?;
         }
         while charge > align_down(capacity) {
             if values == AttributeValueStorage::LocalOnly {
@@ -1276,14 +1282,14 @@ impl<'value> XattrStoragePlan<'value> {
                 .iter_mut()
                 .filter(|entry| {
                     entry.storage == PlannedValueStorage::Local
-                        && !entry.prepared.value.bytes().is_empty()
-                        && !(entry.prepared.key.index == EXT4_XATTR_INDEX_SYSTEM
-                            && entry.prepared.key.local == INLINE_DATA_NAME)
+                        && !entry.value.bytes().is_empty()
+                        && !(entry.key.index == EXT4_XATTR_INDEX_SYSTEM
+                            && entry.key.local == INLINE_DATA_NAME)
                 })
-                .max_by_key(|entry| entry.prepared.value.bytes().len())
+                .max_by_key(|entry| entry.value.bytes().len())
                 .ok_or(Error::NoSpace)?;
             charge = charge
-                .checked_sub(align_up(candidate.prepared.value.bytes().len())?)
+                .checked_sub(align_up(candidate.value.bytes().len())?)
                 .ok_or(Error::ArithmeticOverflow)?;
             candidate.storage = PlannedValueStorage::Inode;
         }
@@ -1332,17 +1338,17 @@ impl<'value> XattrStoragePlan<'value> {
             .map_err(|_| Error::OutOfMemory)?;
         for entry in self.entries {
             let value = match entry.storage {
-                PlannedValueStorage::Local => EncodedValue::Local(entry.prepared.value),
+                PlannedValueStorage::Local => EncodedValue::Local(entry.value),
                 PlannedValueStorage::Inode => {
-                    let location = allocate(entry.prepared.value.bytes())?;
-                    if location.size != entry.prepared.value.bytes().len() {
+                    let location = allocate(entry.value.bytes())?;
+                    if location.size != entry.value.bytes().len() {
                         return Err(Error::InvalidXattr);
                     }
                     EncodedValue::Inode(location)
                 }
             };
             entries.try_push(EncodedAttribute {
-                key: entry.prepared.key,
+                key: entry.key,
                 value,
             })?;
         }
@@ -2164,6 +2170,84 @@ mod tests {
     }
 
     #[test]
+    fn xattr_layout_binds_equal_sized_values_in_disk_order() -> crate::Result<()> {
+        use super::{
+            AttributeValueLocation,
+            AttributeValueStorage::{Inodes, LocalOnly},
+            POSIX_ACL_ACCESS_NAME, XattrStoragePlan,
+            XattrValuePlacement::{ExternalBlock, InInode},
+        };
+        use crate::Error;
+        use crate::disk::checksum::ext4_crc32c;
+        use crate::disk_format::inode::InodeId;
+
+        let first = [0x35; 20];
+        let unicode = [0xa6; 20];
+        let tail = [0x77; 24];
+        let acl = [1, 0, 0, 0, 1, 0, 7, 0, 4, 0, 5, 0, 32, 0, 5, 0];
+        let mut set = InodeXattrSet::empty();
+        for (namespace, name, value) in [
+            (XattrNamespace::User, "監査".as_bytes(), unicode.as_slice()),
+            (
+                XattrNamespace::System,
+                POSIX_ACL_ACCESS_NAME,
+                acl.as_slice(),
+            ),
+            (XattrNamespace::User, b"aa", &[]),
+            (XattrNamespace::User, b"z", first.as_slice()),
+        ] {
+            set.public_mut()
+                .insert(XattrName::new(namespace, name)?, XattrValue::new(value)?)?;
+        }
+        set.set_inline_data(XattrValue::new(&tail)?);
+
+        // All five headers and the terminator use 108 bytes. The 24-byte private tail
+        // cannot be moved; among the two 20-byte values the later disk key moves first.
+        assert!(matches!(
+            XattrStoragePlan::prepare(&set, 187, InInode, LocalOnly),
+            Err(Error::NoSpace)
+        ));
+        assert!(matches!(
+            XattrStoragePlan::prepare(&set, 1024, ExternalBlock, Inodes),
+            Err(Error::NoSpace)
+        ));
+        for (capacity, storage, indirect) in [
+            (188, LocalOnly, &[][..]),
+            (168, Inodes, &[unicode.as_slice()][..]),
+            (164, Inodes, &[first.as_slice(), unicode.as_slice()][..]),
+        ] {
+            let mut to_bind = (21_u32..).zip(indirect.iter().copied());
+            let bound =
+                XattrStoragePlan::prepare(&set, capacity, InInode, storage)?.bind(|value| {
+                    let (id, expected) = to_bind.next().ok_or(Error::InvalidXattr)?;
+                    assert_eq!(value, expected);
+                    Ok(AttributeValueLocation {
+                        inode: InodeId::try_from(id)?,
+                        size: value.len(),
+                        checksum: ext4_crc32c(0x1234, value),
+                    })
+                })?;
+            assert_eq!(to_bind.next(), None);
+            let bytes = bound.inline_bytes()?;
+            let parsed = parse_inline_xattrs(&bytes)?;
+            assert_eq!(parsed.inline_data(), Some(tail.as_slice()));
+            let mut to_resolve = (21_u32..).zip(indirect.iter().copied());
+            assert_eq!(
+                parsed.resolve(|reference| {
+                    let (id, expected) = to_resolve.next().ok_or(Error::InvalidXattr)?;
+                    assert_eq!(reference.inode.as_u32(), id);
+                    assert_eq!(reference.size, expected.len());
+                    reference.verify_checksum(ext4_crc32c(0x1234, expected))?;
+                    XattrValue::new(expected)
+                })?,
+                set
+            );
+            assert_eq!(to_resolve.next(), None);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn acl_and_private_keys_match_fixed_body_and_block_images() -> crate::Result<()> {
         use super::{AttributeValueStorage, XattrStoragePlan, XattrValuePlacement};
         use crate::Error;
@@ -2471,7 +2555,7 @@ mod tests {
         let plan = XattrStoragePlan::for_inode(&set, 128, 4096, AttributeValueStorage::Inodes)?;
         // Equal-length user names have the same order in this set and on disk.
         for (entry, (name, _)) in plan.entries.iter().zip(set.public().entries()) {
-            assert!(core::ptr::eq(entry.prepared.key.local, name.local()));
+            assert!(core::ptr::eq(entry.key.local, name.local()));
         }
         let bound = plan.bind(|bytes| {
             assert!(core::ptr::eq(bytes, large));
