@@ -1309,13 +1309,19 @@ fn hash_level(
     }
     let mut level_blocks = Vec::new();
     let mut parent_hashes = Vec::new();
+    let mut block = Vec::new();
     let mut remaining = hashes;
     while !remaining.is_empty() {
         let group_len = core::cmp::min(remaining.len(), hashes_per_block);
         let (hash_group, tail) = remaining
             .split_at_checked(group_len)
             .ok_or(Error::InvalidVerityMetadata)?;
-        let mut block = memory::repeated_vec(0_u8, block_bytes)?;
+        if block.is_empty() {
+            block = memory::repeated_vec(0_u8, block_bytes)?;
+        } else {
+            // The last group may leave digest slots from the previous group untouched.
+            block.fill(0);
+        }
         for (index, hash) in hash_group.iter().enumerate() {
             if hash.algorithm() != algorithm {
                 return Err(Error::InvalidVerityMetadata);
@@ -1329,6 +1335,7 @@ fn hash_level(
         level_blocks.try_extend_from_slice(&block)?;
         remaining = tail;
     }
+    drop(block);
     Ok((level_blocks, parent_hashes))
 }
 
@@ -1905,6 +1912,17 @@ mod tests {
                 .into();
             assert_eq!(tree.blocks().len(), tree_len);
             assert_eq!(fingerprint, expected);
+            // Forty data blocks leave eight digests in the last leaf for either algorithm.
+            let populated = algorithm
+                .digest_bytes()
+                .checked_mul(8)
+                .ok_or(Error::ArithmeticOverflow)?;
+            let tail = tree
+                .blocks()
+                .last_chunk::<1024>()
+                .and_then(|leaf| leaf.get(populated..))
+                .ok_or(Error::InvalidVerityMetadata)?;
+            assert!(tail.iter().all(|byte| *byte == 0));
         }
 
         let empty = FsverityMerkleTree::build(
