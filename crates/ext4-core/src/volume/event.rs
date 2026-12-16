@@ -1,32 +1,23 @@
-//! Completion events delivered by a filesystem operation executor.
+//! Input alphabets of the resumable filesystem operations.
 
-use super::{CheckpointLease, CommitLease, MutationLease, VisibilityLease};
 use crate::StorageCompletion;
 
-/// The only stimuli capable of advancing a completion-driven filesystem operation.
-///
-/// An executor never probes operations for readiness. It moves exactly one event into exactly one
-/// suspended operation, which then consumes itself into its next transition.
+/// A single step of an operation waiting only for storage.
 #[derive(Debug)]
-pub enum OperationEvent {
-    /// A complete operation-owned monotonic delay elapsed.
-    TimerElapsed,
-    /// First admission into a scheduler lane.
+pub enum StorageEvent {
+    /// Start or continue an admitted operation.
     Admitted,
-    /// One lower-storage transfer whose IRP and buffer are no longer used by the lower stack.
+    /// The device released the buffer and reported its result.
     StorageCompleted(StorageCompletion),
-    /// Mount-time lower device-length query completed through its private IRP envelope.
-    DeviceLengthCompleted(crate::Result<crate::DeviceLength>),
-    /// Physical write availability queried independently of filesystem mount policy.
-    DeviceWriteAccessCompleted(crate::Result<crate::DeviceWriteAccess>),
-    /// Top-level cancellation observed by the active-operation lane.
+    /// Stop before interpreting further input.
     CancelRequested,
-    /// The complete mutation resource set was acquired atomically.
-    IntentGranted(MutationLease),
-    /// The journal commit slot was granted.
-    CommitGranted(CommitLease),
-    /// The short durable-epoch visibility gate was granted.
-    VisibilityGranted(VisibilityLease),
-    /// The checkpoint slot was granted independently of visibility.
-    CheckpointGranted(CheckpointLease),
+}
+
+/// Mount also waits for the monotonic delay in the MMP ownership protocol.
+#[derive(Debug)]
+pub enum MountEvent {
+    /// Resume the device protocol.
+    Storage(StorageEvent),
+    /// The entire requested delay has elapsed.
+    TimerElapsed,
 }

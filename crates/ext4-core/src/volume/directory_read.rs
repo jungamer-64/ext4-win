@@ -836,16 +836,8 @@ pub enum DirectoryReadTransition {
 /// used for a newly admitted walk. Unrelated publications preserve decoded progress.
 #[derive(Debug)]
 pub struct DirectoryReadOperation {
-    /// Session that owns retained namespace and entry dependencies.
-    mount: MountIdentity,
-    /// Dependencies of decoded progress and unfinished entry projection.
-    observed: ReadObservations,
-    /// Provenance against which this walk last retired raw whole-block metadata.
-    metadata_stamp: Option<super::CacheReadStamp>,
-    /// Single directory's decoded progress.
+    read: super::EpochReadOperation,
     reader: DirectoryReader,
-    /// Unfinished decoding reads plus a fixed recent-read reuse budget.
-    storage: StorageTranscript,
 }
 
 impl DirectoryReadOperation {

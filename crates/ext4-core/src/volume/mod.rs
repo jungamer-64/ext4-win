@@ -48,7 +48,7 @@ pub use trim::{
 
 pub use close::{CleanCloseDurability, CleanCloseOperation, CleanCloseTransition};
 pub use directory::{DirectoryScanCursor, ScannedDirectoryEntry};
-pub use event::OperationEvent;
+pub use event::{MountEvent, StorageEvent};
 pub use mount::{
     CompletedMount, ExternalJournalProbeOperation, ExternalJournalProbeOutcome,
     ExternalJournalProbeTransition, ExternalJournalRequirement, MountFailure, MountMediaOutcome,

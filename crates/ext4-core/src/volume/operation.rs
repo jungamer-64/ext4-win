@@ -409,71 +409,6 @@ impl EpochReadPass<'_, '_, '_> {
     }
 }
 
-impl CommittedReadPass for EpochReadPass<'_, '_, '_> {
-    fn load_access(&mut self, node: NodeId) -> Result<Ext4Access> {
-        self.view.load_access(node)
-    }
-    fn child_access(
-        &mut self,
-        parent: DirectoryNodeId,
-        security: Ext4Security,
-    ) -> Result<Ext4Access> {
-        self.view.child_access(parent, security)
-    }
-
-    fn load_file(&mut self, id: FileNodeId) -> Result<FileNode> {
-        self.load_file(id)
-    }
-
-    fn load_directory(&mut self, id: DirectoryNodeId) -> Result<DirectoryNode> {
-        self.load_directory(id)
-    }
-
-    fn load_symlink(&mut self, id: SymlinkNodeId) -> Result<SymlinkNode> {
-        self.load_symlink(id)
-    }
-
-    fn load_inode_metadata(&mut self, inode: InodeId) -> Result<super::NodeMetadataSnapshot> {
-        self.load_inode_metadata(inode)
-    }
-
-    fn read_xattrs(&mut self, node: NodeId) -> Result<XattrSet> {
-        self.read_xattrs(node)
-    }
-
-    fn read_xattr(&mut self, node: NodeId, name: &XattrName) -> Result<Option<XattrValue>> {
-        self.read_xattr(node, name)
-    }
-
-    fn read_file(
-        &mut self,
-        file: FileNodeId,
-        offset: FileOffset,
-        out: &mut [u8],
-    ) -> Result<ReadBytes> {
-        self.read_file(file, offset, out)
-    }
-
-    fn read_symlink(&mut self, symlink: SymlinkNodeId) -> Result<Vec<u8>> {
-        self.read_symlink(symlink)
-    }
-
-    fn next_directory_entry(
-        &mut self,
-        reader: &mut DirectoryReader,
-    ) -> Result<Option<ScannedDirectoryEntry>> {
-        self.next_directory_entry(reader)
-    }
-
-    fn read_hard_links(&mut self, target: HardLinkNodeId) -> Result<HardLinks> {
-        self.read_hard_links(target)
-    }
-
-    fn lookup_child(&mut self, parent: DirectoryNodeId, name: &Ext4Name) -> Result<ChildLookup> {
-        self.lookup_child(parent, name)
-    }
-}
-
 /// Operation-owned transcript and dependency versions for one logical read.
 ///
 /// Each pass requires a current coordinator context. A changed inode or key dependency terminates
@@ -593,14 +528,7 @@ impl EpochReadOperation {
 
 /// Owned mutation resolver after its event has been integrated and before one synchronous pass.
 #[derive(Debug)]
-pub struct MutationResolveReady {
-    /// Immutable epoch selected for the entire resolve transcript.
-    epoch: Option<super::EpochSequence>,
-    /// Mount session that owns every retained read buffer.
-    mount: MountIdentity,
-    /// Operation-owned filesystem transcript.
-    filesystem: StorageTranscript,
-}
+pub struct MutationResolveReady(MutationResolveOperation);
 
 /// Owned mutation resolver suspended only on concrete storage completions.
 #[derive(Debug)]
