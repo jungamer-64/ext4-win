@@ -3,6 +3,120 @@
 use super::*;
 
 #[test]
+fn staged_external_attributes_publish_latest_local_and_value_inode_bytes() -> Result<()> {
+    for value_inodes in [false, true] {
+        let mut fixture = if value_inodes {
+            fixture_with_incompatible_features(0x400)?
+        } else {
+            Fixture::new()?
+        };
+        let node = NodeId::File(fixture.a);
+        let local = XattrName::new(XattrNamespace::User, &[b'l'; 64])?;
+        let other = XattrName::new(XattrNamespace::User, &[b'r'; 64])?;
+        let original = [0x41; 1200];
+        let replacement = [0x42; 1200];
+        let other_value = vec![0x63; if value_inodes { 4097 } else { 1100 }];
+        let ticket = fixture.coordinator.admit_mutation()?;
+        let (resolved, ()) = fixture.disk.resolve(
+            &fixture.profile,
+            &fixture.epoch,
+            &fixture.coordinator,
+            ticket,
+            &mut PlainCrypto,
+            |pass| {
+                let target = pass.node(node)?;
+                pass.set_xattr(target, local.clone(), XattrValue::new(&original)?)?;
+                pass.set_xattr(target, other.clone(), XattrValue::new(&other_value)?)?;
+                let staged = pass.staged_xattrs(node)?;
+                assert_eq!(
+                    staged.get(&local).map(XattrValue::bytes),
+                    Some(original.as_slice())
+                );
+                assert_eq!(
+                    staged.get(&other).map(XattrValue::bytes),
+                    Some(other_value.as_slice())
+                );
+                pass.set_xattr(target, local.clone(), XattrValue::new(&replacement)?)
+            },
+        )?;
+        let reserved = resolved.reserve(
+            fixture.coordinator.grant_intent(ticket),
+            &fixture.coordinator,
+        )?;
+        let published = reserved
+            .node_metadata_updates()
+            .iter()
+            .find_map(|update| match update {
+                NodeMetadataUpdate::Live { metadata, xattrs } if metadata.node() == node => {
+                    Some(xattrs)
+                }
+                _ => None,
+            })
+            .ok_or(Error::InvalidInode)?;
+        assert_eq!(
+            published.get(&local).map(XattrValue::bytes),
+            Some(replacement.as_slice())
+        );
+        assert_eq!(
+            published.get(&other).map(XattrValue::bytes),
+            Some(other_value.as_slice())
+        );
+
+        let ready = reserved.prepare_commit(
+            fixture
+                .coordinator
+                .acquire_commit(ticket)?
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache,
+        )?;
+        fixture.epoch =
+            fixture
+                .disk
+                .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+        fixture.remount()?;
+        let committed = fixture.read(|pass| pass.read_xattrs(node))?;
+        assert_eq!(
+            committed.get(&local).map(XattrValue::bytes),
+            Some(replacement.as_slice())
+        );
+        assert_eq!(
+            committed.get(&other).map(XattrValue::bytes),
+            Some(other_value.as_slice())
+        );
+
+        // Both names need an external block; only the larger value in the EA_INODE case
+        // is indirect. The second disk entry starts after the 32-byte header and first 80 bytes.
+        let disk = &fixture.disk.filesystem;
+        let pointer = fixture_inode_offset(&fixture.disk, node)?
+            .checked_add(104)
+            .ok_or(Error::ArithmeticOverflow)?;
+        let block = fixture_u32(disk, pointer)?;
+        assert_ne!(block, 0);
+        let start = usize::try_from(block)
+            .map_err(|_| Error::ArithmeticOverflow)?
+            .checked_mul(4096)
+            .ok_or(Error::ArithmeticOverflow)?;
+        assert_eq!(
+            fixture_u32(
+                disk,
+                start.checked_add(36).ok_or(Error::ArithmeticOverflow)?
+            )?,
+            0
+        );
+        assert_eq!(
+            fixture_u32(
+                disk,
+                start.checked_add(116).ok_or(Error::ArithmeticOverflow)?
+            )? != 0,
+            value_inodes
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn attribute_value_inodes_replace_delete_and_preserve_inline_payload() -> Result<()> {
     for features in [0x400, 0x8400] {
         let mut fixture = fixture_with_incompatible_features(features)?;

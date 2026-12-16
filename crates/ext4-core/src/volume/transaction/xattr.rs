@@ -518,6 +518,18 @@ impl MetadataMutation<'_, '_> {
         let Some(block) = raw_inode.xattr_block()? else {
             return Ok(inline);
         };
+        if self.volume.superblock.attribute_value_storage()
+            == xattr_storage::AttributeValueStorage::LocalOnly
+            && let Some(bytes) = staged_xattr_bytes(&self.xattr_updates, block)
+        {
+            let parsed =
+                xattr_storage::parse_external_xattr_block(bytes, block, &self.volume.superblock)?;
+            if parsed.attribute_references().next().is_none() {
+                // No value-inode reads are needed while this staged slice is borrowed.
+                let external = parsed.resolve(|_| Err(Error::InvalidXattr))?;
+                return xattr_storage::merge_xattr_sets(inline, external);
+            }
+        }
         let bytes = self.xattr_block_bytes(block)?;
         let external =
             xattr_storage::parse_external_xattr_block(&bytes, block, &self.volume.superblock)?
