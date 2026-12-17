@@ -1820,13 +1820,21 @@ mod tests {
             "crates/Z case.rs\0tools/\u{96ea} source.rs\0crates/z case.rs"
         );
         let paths = source_snapshot_paths(stdout.as_bytes())?;
-        assert!(paths.iter().copied().eq([
+        if !paths.iter().copied().eq([
             "crates/Z case.rs",
             "crates/z case.rs",
             "tools/\u{96ea} source.rs",
-        ]));
+        ]) {
+            return Err(
+                io::Error::other("Git source paths changed their sorted unique spelling").into(),
+            );
+        }
         for path in paths {
-            assert!(stdout.split('\0').any(|field| core::ptr::eq(field, path)));
+            if !stdout.split('\0').any(|field| core::ptr::eq(field, path)) {
+                return Err(
+                    io::Error::other(format!("Git source path was not borrowed: {path}")).into(),
+                );
+            }
         }
         Ok(())
     }
@@ -1842,9 +1850,20 @@ mod tests {
             .err()
             .ok_or_else(|| io::Error::other("invalid Git source path accepted"))?
             .downcast::<alloc::string::FromUtf8Error>()?;
-        assert_eq!(actual.as_bytes(), expected.as_bytes());
-        assert_eq!(actual.utf8_error(), expected.utf8_error());
-        assert_eq!(actual.to_string(), expected.to_string());
+        if actual.as_bytes() != expected.as_bytes() {
+            return Err(io::Error::other(
+                "Git source path error lost the first invalid record's bytes",
+            )
+            .into());
+        }
+        if actual.utf8_error() != expected.utf8_error() {
+            return Err(
+                io::Error::other("Git source path UTF-8 error position or width changed").into(),
+            );
+        }
+        if actual.to_string() != expected.to_string() {
+            return Err(io::Error::other("Git source path UTF-8 error text changed").into());
+        }
         Ok(())
     }
 
