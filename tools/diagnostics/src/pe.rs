@@ -1,6 +1,5 @@
 //! Link-map attribution of AMD64 fixed prolog frames, independent of the load address.
 use crate::invalid;
-use alloc::collections::BTreeMap;
 use serde_json::{Value, json};
 use std::io;
 
@@ -27,8 +26,18 @@ impl Frame {
 /// # Errors
 /// Returns invalid runtime function tables, PE records, or unwind data.
 pub(crate) fn frames(bytes: &[u8], map: &str) -> io::Result<Vec<Frame>> {
-    let table = pe_unwind::decode(bytes).map_err(|error| invalid(error.to_string()))?;
-    let mut symbols = BTreeMap::<u64, Vec<String>>::new();
+    let pe_unwind::FrameTable { image_base, frames } =
+        pe_unwind::decode(bytes).map_err(|error| invalid(error.to_string()))?;
+    // Decoding admits non-overlapping ranges in strictly increasing start order.
+    let mut frames: Vec<Frame> = frames
+        .into_iter()
+        .map(|frame| Frame {
+            begin: frame.begin,
+            end: frame.end,
+            stack: frame.fixed_bytes,
+            symbols: Vec::new(),
+        })
+        .collect();
     for line in map.lines() {
         let mut fields = line.split_whitespace();
         if !fields.next().is_some_and(|value| value.contains(':')) {
@@ -39,22 +48,14 @@ pub(crate) fn frames(bytes: &[u8], map: &str) -> io::Result<Vec<Frame>> {
             && address.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
             let absolute = u64::from_str_radix(address, 16).map_err(io::Error::other)?;
-            if let Some(rva) = absolute.checked_sub(table.image_base) {
-                symbols.entry(rva).or_default().push(name.into());
+            if let Some(rva) = absolute.checked_sub(image_base)
+                && let Ok(index) = frames.binary_search_by_key(&rva, |frame| frame.begin)
+                && let Some(frame) = frames.get_mut(index)
+            {
+                frame.symbols.push(name.into());
             }
         }
     }
-    let mut frames: Vec<Frame> = table
-        .frames
-        .iter()
-        .map(|frame| Frame {
-            begin: frame.begin,
-            end: frame.end,
-            stack: frame.fixed_bytes,
-            // Decoded frame starts are distinct, so each alias list is used once.
-            symbols: symbols.remove(&frame.begin).unwrap_or_default(),
-        })
-        .collect();
     #[expect(
         clippy::disallowed_methods,
         reason = "`Reverse<u64>` keys order totally, so comparison cannot panic; the stable sort keeps tied frames in runtime-function table order"
