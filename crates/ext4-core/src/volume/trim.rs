@@ -607,86 +607,98 @@ fn select(
     let first_cluster = geometry.cluster(position)?;
     let group = superblock.cluster_group_of(first_cluster)?;
     let descriptor = BlockGroupDescriptor::read_from(reader, &superblock, group)?;
-    let bitmap = match descriptor.block_bitmap_initialization() {
+    // Authenticate an initialized bitmap before deriving the scan bounds or checking its bits.
+    let scan = |bitmap: Option<&[u8]>| -> Result<TrimSelection> {
+        let group_first = u64::from(group.as_u32())
+            .checked_mul(u64::from(superblock.clusters_per_group().as_u32()))
+            .ok_or(Error::InvalidClusterGeometry)?;
+        let group_end = group_first
+            .checked_add(u64::from(superblock.clusters_in_group(group)?))
+            .ok_or(Error::InvalidClusterGeometry)?;
+        let mut cluster = first_cluster.get();
+        while cluster < group_end {
+            let free = |cluster: u64| -> Result<bool> {
+                let address = ClusterAddress::new(cluster);
+                if epoch
+                    .clusters
+                    .as_ref()
+                    .ok_or(Error::ReadOnlyFilesystem)?
+                    .get()
+                    .count(address)
+                    != 0
+                {
+                    return Ok(false);
+                }
+                let bit = u32::try_from(
+                    cluster
+                        .checked_sub(group_first)
+                        .ok_or(Error::InvalidClusterGeometry)?,
+                )
+                .map_err(|_| Error::InvalidClusterGeometry)?;
+                Ok(match bitmap {
+                    Some(bitmap) => {
+                        cluster_bitmap_bit_state(bitmap, ClusterBitmapPosition::new(group, bit))?
+                            == BitmapBitState::Free
+                    }
+                    None => true,
+                })
+            };
+            if !free(cluster)? {
+                cluster = cluster
+                    .checked_add(1)
+                    .ok_or(Error::InvalidClusterGeometry)?;
+                position = geometry.boundary(ClusterAddress::new(cluster))?;
+                continue;
+            }
+            let start = position;
+            while cluster < group_end && free(cluster)? {
+                cluster = cluster
+                    .checked_add(1)
+                    .ok_or(Error::InvalidClusterGeometry)?;
+            }
+            let end = geometry.boundary(ClusterAddress::new(cluster))?;
+            if let Some(mut range) = alignment.inward(start, end)? {
+                let remaining = TRIM_BATCH_BYTES
+                    .checked_sub(selection.bytes)
+                    .ok_or(Error::DeviceRange)?;
+                if range.length.get() > remaining {
+                    range.length = NonZeroU64::new(remaining).ok_or(Error::DeviceRange)?;
+                }
+                selection.bytes = selection
+                    .bytes
+                    .checked_add(range.length.get())
+                    .ok_or(Error::DeviceRange)?;
+                selection.ranges.try_push(SelectedRange {
+                    clusters: geometry.span(range)?,
+                    bytes: range,
+                })?;
+                if selection.bytes == TRIM_BATCH_BYTES
+                    || selection.ranges.len() == TRIM_BATCH_RANGES
+                {
+                    selection.next = geometry.cursor(range.end()?);
+                    return Ok(selection);
+                }
+            }
+            position = end;
+        }
+        selection.next = geometry.cursor(position);
+        Ok(selection)
+    };
+    match descriptor.block_bitmap_initialization() {
+        AllocationBitmapInitialization::Initialized if reader.exact_reads_are_passthrough() => {
+            descriptor.inspect_bitmap(reader, &superblock, AllocationBitmapKind::Block, |bitmap| {
+                scan(Some(bitmap))
+            })
+        }
         AllocationBitmapInitialization::Initialized => {
-            Some(descriptor.read_bitmap(reader, &superblock, AllocationBitmapKind::Block)?)
+            let bitmap =
+                descriptor.read_bitmap(reader, &superblock, AllocationBitmapKind::Block)?;
+            scan(Some(&bitmap))
         }
         // Mounted ownership already includes every descriptor-selected static block. A group's
         // uninitialized raw bitmap has no authority; zero-reference gaps are its derived free space.
-        AllocationBitmapInitialization::Uninitialized => None,
-    };
-    let group_first = u64::from(group.as_u32())
-        .checked_mul(u64::from(superblock.clusters_per_group().as_u32()))
-        .ok_or(Error::InvalidClusterGeometry)?;
-    let group_end = group_first
-        .checked_add(u64::from(superblock.clusters_in_group(group)?))
-        .ok_or(Error::InvalidClusterGeometry)?;
-    let mut cluster = first_cluster.get();
-    while cluster < group_end {
-        let free = |cluster: u64| -> Result<bool> {
-            let address = ClusterAddress::new(cluster);
-            if epoch
-                .clusters
-                .as_ref()
-                .ok_or(Error::ReadOnlyFilesystem)?
-                .get()
-                .count(address)
-                != 0
-            {
-                return Ok(false);
-            }
-            let bit = u32::try_from(
-                cluster
-                    .checked_sub(group_first)
-                    .ok_or(Error::InvalidClusterGeometry)?,
-            )
-            .map_err(|_| Error::InvalidClusterGeometry)?;
-            Ok(match &bitmap {
-                Some(bitmap) => {
-                    cluster_bitmap_bit_state(bitmap, ClusterBitmapPosition::new(group, bit))?
-                        == BitmapBitState::Free
-                }
-                None => true,
-            })
-        };
-        if !free(cluster)? {
-            cluster = cluster
-                .checked_add(1)
-                .ok_or(Error::InvalidClusterGeometry)?;
-            position = geometry.boundary(ClusterAddress::new(cluster))?;
-            continue;
-        }
-        let start = position;
-        while cluster < group_end && free(cluster)? {
-            cluster = cluster
-                .checked_add(1)
-                .ok_or(Error::InvalidClusterGeometry)?;
-        }
-        let end = geometry.boundary(ClusterAddress::new(cluster))?;
-        if let Some(mut range) = alignment.inward(start, end)? {
-            let remaining = TRIM_BATCH_BYTES
-                .checked_sub(selection.bytes)
-                .ok_or(Error::DeviceRange)?;
-            if range.length.get() > remaining {
-                range.length = NonZeroU64::new(remaining).ok_or(Error::DeviceRange)?;
-            }
-            selection.bytes = selection
-                .bytes
-                .checked_add(range.length.get())
-                .ok_or(Error::DeviceRange)?;
-            selection.ranges.try_push(SelectedRange {
-                clusters: geometry.span(range)?,
-                bytes: range,
-            })?;
-            if selection.bytes == TRIM_BATCH_BYTES || selection.ranges.len() == TRIM_BATCH_RANGES {
-                selection.next = geometry.cursor(range.end()?);
-                return Ok(selection);
-            }
-        }
-        position = end;
+        AllocationBitmapInitialization::Uninitialized => scan(None),
     }
-    selection.next = geometry.cursor(position);
-    Ok(selection)
 }
 
 #[cfg(test)]
@@ -704,6 +716,182 @@ fn select(
 )]
 mod tests {
     use super::*;
+    use crate::disk::block::BlockAddress;
+    use crate::disk::storage::StorageReadOverlay;
+    use crate::disk_format::journal::JournalBlock;
+    use crate::volume::block_group::AllocationIndexBuild;
+    use crate::volume::orphan::ValidatedOrphanInventory;
+    use crate::{CompletedStorageTransfer, DeviceLength, StorageCompletion};
+
+    /// Existing checksummed 4 KiB fixture, read only from immutable bytes throughout the scan.
+    const TRIM_FIXTURE: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/xtask/fixtures/journal/external-4k-v3-64.filesystem.img"
+    ));
+
+    /// A lower physical offset and the entire fixture slice supplied to that request.
+    type TrimRead = (u64, &'static [u8]);
+
+    /// Completes a filesystem read; there is no executor for writes, flushes or discard.
+    /// # Errors
+    /// Rejects every other request or an unrepresentable or out-of-fixture byte span.
+    fn fixture_read(mut request: StorageRequest) -> Result<(StorageCompletion, TrimRead)> {
+        let StorageRequest::Read {
+            target: StorageTarget::Filesystem,
+            offset,
+            buffer,
+        } = &mut request
+        else {
+            return Err(Error::DeviceIo);
+        };
+        let offset = offset.get();
+        let start = usize::try_from(offset).map_err(|_| Error::DeviceRange)?;
+        let width = buffer.len();
+        let end = start.checked_add(width).ok_or(Error::DeviceRange)?;
+        let bytes = TRIM_FIXTURE.get(start..end).ok_or(Error::DeviceRange)?;
+        crate::memory::copy_exact(buffer, bytes)?;
+        Ok((
+            StorageCompletion::success(CompletedStorageTransfer::from_request(request), width),
+            (offset, bytes),
+        ))
+    }
+
+    /// Replays the ordinary mount allocation census without constructing a session-write request.
+    /// # Errors
+    /// Propagates primary, allocation, index and fixture transfer failures.
+    fn fixture_epoch(length: DeviceLength) -> Result<CommittedEpoch> {
+        let primary = TRIM_FIXTURE
+            .get(1024..2048)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(Error::InvalidSuperblock)?;
+        let superblock = Superblock::parse_read_write(primary)?;
+        let mut source = StorageTranscript::new(StorageTarget::Filesystem, length);
+        let mut builder = AllocationIndexBuild::new_for_plain_mount();
+        let orphans = ValidatedOrphanInventory::empty();
+        let index = loop {
+            match builder.advance(&mut source, &superblock, &orphans) {
+                Err(Error::OperationSuspended) => {
+                    let (done, _) = fixture_read(source.take_pending_request()?)?;
+                    source.complete(done)?;
+                }
+                Err(error) => return Err(error),
+                Ok(index) => break index,
+            }
+        };
+        Ok(CommittedEpoch::initial(
+            superblock,
+            crate::FscryptKeySet::empty(),
+            Some(Shared::try_new(index).map_err(crate::memory::shared_failure)?),
+            crate::MountAccess::ReadWrite,
+            MountIdentity::new()?,
+            None,
+        ))
+    }
+
+    /// Drives an authenticated read-only trim scan without requesting discard ownership.
+    /// # Errors
+    /// Propagates scan, cache and transfer failures or an unexpected third read.
+    fn fixture_selection(
+        epoch: &CommittedEpoch,
+        length: DeviceLength,
+        cursor: TrimCursor,
+        alignment: u32,
+    ) -> Result<(TrimSelection, Vec<TrimRead>)> {
+        let profile = MountedProfile::new(
+            &epoch.mount,
+            epoch.superblock,
+            length,
+            Some(StorageTarget::ExternalJournal),
+            crate::MediaAccess::ReadWrite,
+        );
+        let coordinator = MutationCoordinatorState::new(None, epoch);
+        let mut cache = crate::MetadataCache::try_new(epoch)?;
+        let mut scan = TrimScanOperation::new(&profile, cursor, TrimAlignment::new(alignment)?);
+        let mut event = StorageEvent::Admitted;
+        let mut reads = Vec::new();
+        loop {
+            match scan.advance(event, coordinator.read_context(cache.access(epoch))?) {
+                TrimScanTransition::SubmitLower { request, suspended } => {
+                    if reads.len() == 2 {
+                        return Err(Error::DeviceIo);
+                    }
+                    let (done, bytes) = fixture_read(request)?;
+                    reads.try_push(bytes)?;
+                    scan = suspended;
+                    event = StorageEvent::StorageCompleted(done);
+                }
+                TrimScanTransition::Complete(result) => {
+                    assert!(!coordinator.has_pending_trim());
+                    return Ok((result?, reads));
+                }
+            }
+        }
+    }
+
+    /// Compares every selected physical interval, overlap claim, total and terminal cursor.
+    /// # Errors
+    /// Rejects an overflow while converting checked fixture blocks to bytes.
+    fn assert_fixture_ranges(selection: TrimSelection, expected: &[(u64, u64)]) -> Result<()> {
+        assert!(selection.next.is_complete());
+        assert_eq!(selection.ranges.len(), expected.len());
+        let mut bytes = 0_u64;
+        for (range, &(first, end)) in selection.ranges.iter().zip(expected) {
+            let offset = first.checked_mul(4096).ok_or(Error::DeviceRange)?;
+            let length = end
+                .checked_sub(first)
+                .and_then(|blocks| blocks.checked_mul(4096))
+                .ok_or(Error::DeviceRange)?;
+            assert_eq!(range.clusters.first.get(), first);
+            assert_eq!(range.clusters.end.get(), end);
+            assert_eq!(range.bytes.offset().get(), offset);
+            assert_eq!(range.bytes.length_bytes(), length);
+            bytes = bytes.checked_add(length).ok_or(Error::DeviceRange)?;
+        }
+        assert_eq!(selection.bytes, bytes);
+        Ok(())
+    }
+
+    /// Initialized group zero, inward clipping, completed cursor and covered overlay all agree.
+    #[test]
+    fn initialized_group_scan_matches_full_fixture_reads_and_ranges() -> Result<()> {
+        let length = DeviceLength::from_bytes(
+            u64::try_from(TRIM_FIXTURE.len()).map_err(|_| Error::DeviceRange)?,
+        );
+        let mut epoch = fixture_epoch(length)?;
+        assert!(epoch.is_passthrough());
+        let descriptor = TRIM_FIXTURE.get(4096..8192).ok_or(Error::DeviceRange)?;
+        let bitmap = TRIM_FIXTURE.get(12288..16384).ok_or(Error::DeviceRange)?;
+        let full = [(9, 19), (20, 35), (292, 4096)];
+        let clipped = [(12, 18), (20, 34), (292, 4096)];
+        let lower = [(4096, descriptor), (12288, bitmap)];
+        let mid_run = TrimCursor {
+            next: Some(ByteOffset::new(40963)),
+        };
+        for (cursor, alignment, expected) in [
+            (TrimCursor::start(), 4096, full.as_slice()),
+            (mid_run, 8192, clipped.as_slice()),
+            (TrimCursor::start(), 64 * 1024 * 1024, &[]),
+        ] {
+            let (selection, reads) = fixture_selection(&epoch, length, cursor, alignment)?;
+            assert_eq!(reads, lower);
+            assert_fixture_ranges(selection, expected)?;
+        }
+
+        let (done, reads) = fixture_selection(&epoch, length, TrimCursor { next: None }, 4096)?;
+        assert!(reads.is_empty());
+        assert_fixture_ranges(done, &[])?;
+
+        // A full same-bitmap postimage remains authoritative without a lower bitmap request.
+        epoch.overlay.try_push(JournalBlock::new(
+            BlockAddress::new(3),
+            crate::memory::copied_slice(bitmap)?,
+        ))?;
+        assert!(!epoch.is_passthrough());
+        let (selection, reads) = fixture_selection(&epoch, length, TrimCursor::start(), 4096)?;
+        assert_eq!(reads, [(4096, descriptor)]);
+        assert_fixture_ranges(selection, &full)?;
+        Ok(())
+    }
     #[test]
     fn device_alignment_never_expands_free_intervals() -> Result<()> {
         let alignment = TrimAlignment::new(4096)?;
