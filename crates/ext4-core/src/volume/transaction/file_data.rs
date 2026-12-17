@@ -1610,6 +1610,13 @@ impl MutationResolvePass<'_, '_, '_> {
                     if let Some(key) = &key {
                         key.decrypt_block(logical.as_u64(), target, self.crypto)?;
                     }
+                } else if key.is_none()
+                    && self.mutation.file_writes.is_empty()
+                    && self.mutation.volume.device.exact_reads_are_passthrough()
+                {
+                    // Inspect the same full unstamped read, but only copy the EOF prefix.
+                    let block = self.mutation.inspect_committed_file_block(physical)?;
+                    memory::copy_exact(target, block.get(..len).ok_or(Error::DeviceRange)?)?;
                 } else if key.is_some()
                     || !self
                         .mutation

@@ -74,6 +74,96 @@ fn verity_uses_the_exact_short_tail_after_inline_conversion() -> Result<()> {
 }
 
 #[test]
+fn verity_enable_reads_the_committed_partial_tail_after_remount() -> Result<()> {
+    const WIDTH: usize = 4096;
+    const TAIL: &[u8] = b"committed EOF ends here!";
+    const EOF: usize = WIDTH + TAIL.len();
+
+    for (algorithm, salt) in [
+        (FsverityHashAlgorithm::Sha256, &[][..]),
+        (
+            FsverityHashAlgorithm::Sha512,
+            b"public test salt".as_slice(),
+        ),
+    ] {
+        let mut disk = Disk::fixture();
+        disk.enable_verity_feature()?;
+        let mut fixture = Fixture::from_disk(disk)?;
+        let mut expected = [b'Q'; EOF];
+        for (byte, value) in expected
+            .get_mut(WIDTH..)
+            .ok_or(Error::DeviceRange)?
+            .iter_mut()
+            .zip(TAIL)
+        {
+            *byte = *value;
+        }
+        let file = fixture.mutate(|pass| {
+            let root = pass.directory(DirectoryNodeId::ROOT)?;
+            let file = pass.create_file(
+                root,
+                &Ext4Name::new(b"committed-verity")?,
+                NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+            )?;
+            pass.write_file_range(file, FileOffset::ZERO, &expected)?;
+            Ok(file.id())
+        })?;
+        fixture.remount()?;
+
+        let node = NodeId::File(file);
+        let tail_offset = FileOffset::from_bytes(4096);
+        let physical = fixture.read(|pass| {
+            let tail = pass
+                .node_data_allocation(node, tail_offset)?
+                .and_then(DataAllocationRun::physical)
+                .ok_or(Error::InvalidExtentTree)?;
+            usize::try_from(tail.get()).map_err(|_| Error::DeviceRange)
+        })?;
+        let on_disk = fixture
+            .disk
+            .filesystem
+            .get(physical..)
+            .and_then(<[u8]>::first_chunk::<WIDTH>)
+            .ok_or(Error::DeviceRange)?;
+        assert_eq!(on_disk.get(..TAIL.len()), Some(TAIL));
+        assert!(
+            on_disk
+                .get(TAIL.len()..)
+                .is_some_and(|pad| pad.iter().all(|byte| *byte == 0))
+        );
+        let inode_flags = |disk: &Disk| {
+            let offset = fixture_inode_offset(disk, node)?;
+            fixture_u32(
+                disk.filesystem.get(offset..).ok_or(Error::InvalidInode)?,
+                32,
+            )
+        };
+        assert_eq!(inode_flags(&fixture.disk)? & 0x0010_0000, 0);
+        let enable = FsverityEnable::new(
+            algorithm,
+            FsverityBlockSize::new(4096)?,
+            FsveritySalt::new(salt)?,
+            FsveritySignature::empty(),
+        );
+        // No creation or file writes are staged by the verity operation.
+        fixture.mutate(|pass| {
+            let target = pass.file(file)?;
+            pass.enable_verity(target, &enable)
+        })?;
+        fixture.remount()?;
+        assert_ne!(inode_flags(&fixture.disk)? & 0x0010_0000, 0);
+        let mut actual = [0xa5; EOF + 8];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+            ReadBytes::from_usize(EOF),
+        );
+        assert_eq!(actual.get(..EOF), Some(expected.as_slice()));
+        assert_eq!(actual.get(EOF..), Some([0xa5; 8].as_slice()));
+    }
+    Ok(())
+}
+
+#[test]
 fn verity_covers_staged_ordered_and_journaled_file_images() -> Result<()> {
     for flags in [0x0008_0000, 0x0008_4000] {
         let mut disk = Disk::fixture();
