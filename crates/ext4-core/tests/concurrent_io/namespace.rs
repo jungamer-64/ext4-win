@@ -130,6 +130,59 @@ fn linear_directory_converts_to_one_or_two_htree_leaves_without_losing_bindings(
 }
 
 #[test]
+fn staged_full_linear_directory_converts_without_losing_bindings() -> Result<()> {
+    for (added_len, expected_size) in [(116, 8192), (117, 12288)] {
+        let mut fixture = Fixture::new()?;
+        let directory = fixture.mutate(|pass| {
+            let root = pass.directory(DirectoryNodeId::ROOT)?;
+            pass.create_directory(
+                root,
+                &Ext4Name::new(b"staged-index-conversion")?,
+                NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+            )
+            .map(|directory| directory.id())
+        })?;
+        let names = (b'a'..=b'o')
+            .map(|byte| Ext4Name::new(&[byte; 255]))
+            .chain(core::iter::once(Ext4Name::new(&vec![b'z'; added_len])))
+            .collect::<Result<Vec<_>>>()?;
+        let files = fixture.mutate(|pass| {
+            let directory = pass.directory(directory)?;
+            let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+            let mut files = Vec::new();
+            for name in &names {
+                files.push(pass.create_file(directory, name, metadata)?.id());
+            }
+            Ok(files)
+        })?;
+
+        fixture.remount()?;
+        let node = NodeId::Directory(directory);
+        let flags = fixture_inode_offset(&fixture.disk, node)?
+            .checked_add(32)
+            .ok_or(Error::ArithmeticOverflow)?;
+        assert_eq!(
+            fixture_u32(&fixture.disk.filesystem, flags)? & 0x1000,
+            0x1000
+        );
+        assert_eq!(
+            fixture
+                .read(|pass| pass.load_node_metadata(node))?
+                .size()
+                .bytes(),
+            expected_size
+        );
+        for (name, id) in names.iter().zip(files) {
+            assert!(matches!(
+                fixture.read(|pass| pass.lookup_child(directory, name))?,
+                ChildLookup::Found(child) if *child.node() == NodeId::File(id)
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn replacements_select_distinct_staged_victims_and_survive_remount() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let root = DirectoryNodeId::ROOT;

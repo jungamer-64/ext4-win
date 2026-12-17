@@ -558,6 +558,14 @@ impl StagedBlocks {
             .map(|image| image.bytes.as_slice())
     }
 
+    /// Borrows an existing image without removing or reordering its stage slot.
+    pub(super) fn get_mut(&mut self, block: BlockAddress) -> Option<&mut Vec<u8>> {
+        self.0
+            .iter_mut()
+            .find(|image| image.block == block)
+            .map(|image| &mut image.bytes)
+    }
+
     /// Remaining images in deterministic journal order.
     pub(super) fn images(&self) -> &[BlockImage] {
         &self.0

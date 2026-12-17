@@ -1438,23 +1438,55 @@ impl MetadataMutation<'_, '_> {
         let block_size = self.volume.superblock.block_size();
         let block_size_u64 = u64::from(block_size.bytes());
         let block_count = round_up_div(parent_inode.size().bytes(), block_size_u64)?;
+        let reuse_staged = !parent_inode.flags().has_inline_data()
+            && !parent_inode.flags().has_casefold()
+            && !parent_inode.protection().is_encrypted();
         for logical in 0..block_count {
-            let (physical, mut block) = self.read_mutation_directory_block(
-                &parent_inode,
-                &tree,
-                LogicalBlock::try_from(logical)?,
-            )?;
-            if block.insert(&entry)? {
-                self.directory_updates.stage(physical, block.into_bytes())?;
-                return Ok(());
-            }
+            let physical = match tree.map_logical(LogicalBlock::try_from(logical)?) {
+                BlockMapping::Physical(physical) => physical,
+                BlockMapping::Uninitialized | BlockMapping::Hole => {
+                    return Err(Error::InvalidDirectoryEntry);
+                }
+            };
+            let block = if reuse_staged
+                && let Some(staged) = self.directory_updates.get_mut(physical)
+            {
+                let block_bytes =
+                    usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+                if staged.len() != block_bytes {
+                    return Err(Error::InvalidDirectoryEntry);
+                }
+                let checksum = self.volume.directory_checksum(&parent_inode);
+                let encoding = DirectoryEntryEncoding::for_inode(&parent_inode);
+                // On an exact ext4 block, insert checks the full leaf before updating a fit.
+                // Its checked aligned record, bounded name and verified tail make the stores
+                // infallible after that point, so error and no-fit keep the old bytes.
+                let mut block = DirectoryBlock::new(core::mem::take(staged), checksum, encoding);
+                let attempted = block.insert(&entry);
+                *staged = block.into_bytes();
+                if attempted? {
+                    return Ok(());
+                }
+                None
+            } else {
+                let mut block = self.read_mutation_directory_block_at(&parent_inode, physical)?;
+                if block.insert(&entry)? {
+                    self.directory_updates.stage(physical, block.into_bytes())?;
+                    return Ok(());
+                }
+                Some(block)
+            };
             if block_count == 1
                 && !matches!(
                     self.volume.superblock.directory_indexing(),
                     DirectoryIndexing::Disabled
                 )
             {
-                // A no-space result leaves the sole linear block unchanged.
+                // The staged no-fit probe has already restored the original slot.
+                let block = match block {
+                    Some(block) => block,
+                    None => self.read_mutation_directory_block_at(&parent_inode, physical)?,
+                };
                 return self.convert_linear_directory_to_htree(
                     raw_parent,
                     &parent_inode,
@@ -2121,6 +2153,20 @@ impl MetadataMutation<'_, '_> {
                 return Err(Error::InvalidDirectoryEntry);
             }
         };
+        Ok((
+            physical,
+            self.read_mutation_directory_block_at(inode, physical)?,
+        ))
+    }
+
+    /// Reads the exact staged or committed block after the caller resolves its logical mapping.
+    /// # Errors
+    /// Rejects the wrong staged width and propagates backing reads and allocation failures.
+    fn read_mutation_directory_block_at(
+        &mut self,
+        inode: &Inode,
+        physical: BlockAddress,
+    ) -> Result<DirectoryBlock> {
         let block_size = self.volume.superblock.block_size();
         let block_bytes =
             usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
@@ -2136,13 +2182,10 @@ impl MetadataMutation<'_, '_> {
                 .read_metadata_exact_at(block_size.offset_of(physical)?, &mut bytes)?;
             bytes
         };
-        Ok((
-            physical,
-            DirectoryBlock::new(
-                bytes,
-                self.volume.directory_checksum(inode),
-                DirectoryEntryEncoding::for_inode(inode),
-            ),
+        Ok(DirectoryBlock::new(
+            bytes,
+            self.volume.directory_checksum(inode),
+            DirectoryEntryEncoding::for_inode(inode),
         ))
     }
 
