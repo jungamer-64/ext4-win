@@ -23,12 +23,13 @@ impl Frame<'_> {
 }
 
 /// Ranks fixed frames and borrows matching symbols using the image's preferred base.
-/// The returned rows borrow the link map, not the PE image.
+/// Releases the PE image after decoding its owned frame table; rows borrow only the map.
 /// # Errors
 /// Returns invalid runtime function tables, PE records, or unwind data.
-pub(crate) fn frames<'map>(bytes: &[u8], map: &'map str) -> io::Result<Vec<Frame<'map>>> {
+pub(crate) fn frames<'map>(bytes: Vec<u8>, map: &'map str) -> io::Result<Vec<Frame<'map>>> {
     let pe_unwind::FrameTable { image_base, frames } =
-        pe_unwind::decode(bytes).map_err(|error| invalid(error.to_string()))?;
+        pe_unwind::decode(&bytes).map_err(|error| invalid(error.to_string()))?;
+    drop(bytes);
     // Decoding admits non-overlapping ranges in strictly increasing start order.
     let mut frames: Vec<Frame<'map>> = frames
         .into_iter()

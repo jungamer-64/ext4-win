@@ -122,6 +122,15 @@ impl Snapshot {
             .map(Vec::as_slice)
             .ok_or_else(|| invalid("artifact not in analysis snapshot"))
     }
+
+    /// Moves a selected input's original allocation without removing its verified digest.
+    /// # Errors
+    /// Returns an error if the input is no longer owned by the snapshot.
+    pub(crate) fn take_bytes(&mut self, kind: &str) -> io::Result<Vec<u8>> {
+        self.contents
+            .remove(kind)
+            .ok_or_else(|| invalid("artifact not in analysis snapshot"))
+    }
 }
 
 /// Formats a byte sequence as two lowercase ASCII digits per byte.
@@ -282,6 +291,38 @@ mod tests {
             .ok_or_else(|| invalid("oversized stream unexpectedly fits"))?;
         assert_eq!(error.kind(), too_large.kind());
         assert_eq!(error.to_string(), too_large.to_string());
+        Ok(())
+    }
+
+    /// Verified bytes move out of the snapshot without copying or losing either digest.
+    #[test]
+    fn snapshot_moves_analysis_inputs_without_copying() -> io::Result<()> {
+        let sys = b"synthetic image".to_vec();
+        let map = b"synthetic link map".to_vec();
+        let sys_pointer = sys.as_ptr();
+        let map_pointer = map.as_ptr();
+        let digests = BTreeMap::from([
+            (String::from("sys"), digest(&sys)),
+            (String::from("map"), digest(&map)),
+        ]);
+        let mut snapshot = Snapshot {
+            identity: "1".repeat(32),
+            source: "2".repeat(64),
+            digests: digests.clone(),
+            contents: BTreeMap::from([(String::from("sys"), sys), (String::from("map"), map)]),
+        };
+
+        let map = snapshot.take_bytes("map")?;
+        assert_eq!(map.as_ptr(), map_pointer);
+        assert_eq!(snapshot.bytes("sys")?.as_ptr(), sys_pointer);
+        let sys = snapshot.take_bytes("sys")?;
+        assert_eq!(sys.as_ptr(), sys_pointer);
+        assert_eq!(sys, b"synthetic image");
+        drop(sys);
+
+        assert!(snapshot.contents.is_empty());
+        assert_eq!(snapshot.digests, digests);
+        assert_eq!(map, b"synthetic link map");
         Ok(())
     }
 

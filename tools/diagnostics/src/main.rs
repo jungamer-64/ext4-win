@@ -136,10 +136,11 @@ fn parse_arguments(
 /// # Errors
 /// Returns artifact, parsing, or numeric-input failures.
 fn execute_stack(arguments: &ParsedArguments) -> io::Result<Value> {
-    let snapshot =
+    let mut snapshot =
         artifact::Snapshot::read(Path::new(arguments.required_input()?), &["sys", "map"])?;
-    let map = text(snapshot.bytes("map")?)?;
-    let frames = pe::frames(snapshot.bytes("sys")?, map)?;
+    let map_bytes = snapshot.take_bytes("map")?;
+    let map = text(&map_bytes)?;
+    let frames = pe::frames(snapshot.take_bytes("sys")?, map)?;
     let limit = positive(arguments.option("--limit").unwrap_or("20"))?;
     let mut addresses = Vec::new();
     for rva in arguments.options.get("--rva").into_iter().flatten() {
