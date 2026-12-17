@@ -53,6 +53,7 @@ use crate::volume::node::LoadedNode;
 use crate::volume::session::CommittedEpoch;
 #[cfg(test)]
 use crate::volume::view::EpochReadView;
+use alloc::borrow::Cow;
 #[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
@@ -662,7 +663,13 @@ impl AllocationIndexBuild {
                     *group = next_group;
                     *bit = 0;
                 } else {
-                    advance_inode_scan(scan, reader, superblock, &mut self.ranges)?;
+                    advance_inode_scan(
+                        scan,
+                        reader,
+                        superblock,
+                        self.plain_mount,
+                        &mut self.ranges,
+                    )?;
                 }
             }
             IndexPhase::Xattrs {
@@ -817,6 +824,7 @@ fn advance_inode_scan(
     scan: &mut InodeAllocationScan,
     reader: &mut OperationDevice<'_>,
     superblock: &Superblock,
+    plain_mount: bool,
     ranges: &mut Vec<AllocationRange>,
 ) -> Result<()> {
     match scan {
@@ -849,6 +857,7 @@ fn advance_inode_scan(
                     reader,
                     superblock.block_size(),
                     remaining,
+                    plain_mount,
                     ranges,
                 )?;
                 *next = next.checked_add(count).ok_or(Error::ArithmeticOverflow)?;
@@ -1209,6 +1218,7 @@ fn collect_resize_branch_ranges(
     reader: &mut OperationDevice<'_>,
     block_size: BlockSize,
     blocks: &[BlockAddress],
+    plain_mount: bool,
     ranges: &mut Vec<AllocationRange>,
 ) -> Result<usize> {
     const MAX_POINTER_READ_BYTES: usize = 64 * 1024;
@@ -1227,8 +1237,16 @@ fn collect_resize_branch_ranges(
         .take_while(|(actual, expected)| actual.get() == *expected)
         .count();
     let bytes = count.checked_mul(width).ok_or(Error::ArithmeticOverflow)?;
-    let bytes = read_resize_pointer_blocks(reader, block_size, first, bytes)?;
-    let mut unread = bytes.as_slice();
+    // Choose the backing before appending any ranges. Only a bare plain mount may decode
+    // straight from the retained completion; the range walk owns every result it appends.
+    let bytes = if plain_mount && reader.has_bare_mount_transcript() {
+        reader.read_exact_for_inspection(bytes, || block_size.offset_of(first))?
+    } else {
+        Cow::Owned(read_resize_pointer_blocks(
+            reader, block_size, first, bytes,
+        )?)
+    };
+    let mut unread: &[u8] = bytes.as_ref();
     for &branch in blocks.iter().take(count) {
         let (pointers, remaining) = unread.split_at_checked(width).ok_or(Error::DeviceIo)?;
         unread = remaining;
@@ -1895,7 +1913,36 @@ mod tests {
 
     #[test]
     fn resize_branch_reads_stop_at_the_window_limit_and_at_address_gaps() -> Result<()> {
+        assert_resize_branch_windows(false)
+    }
+
+    #[test]
+    fn resize_branch_reads_keep_overlaid_pointer_values() -> Result<()> {
+        assert_resize_branch_windows(true)
+    }
+
+    fn assert_resize_branch_windows(overlaid: bool) -> Result<()> {
         let (superblock, _) = allocation_fixture(0, 4096, 128)?;
+        let mut overlay =
+            crate::volume::recovery::RecoveryOverlay::new(crate::RecoveryMemoryLimit::DEFAULT);
+        if overlaid {
+            // A normal partial overlay supplies one nonzero reserved pointer, not a full window.
+            overlay.write(
+                StorageTarget::Filesystem,
+                ByteOffset::new(164 * 1024 + 17 * 4),
+                &2306_u32.to_le_bytes(),
+            )?;
+        }
+        let advance = |transcript: &mut StorageTranscript,
+                       scan: &mut InodeAllocationScan,
+                       ranges: &mut Vec<AllocationRange>| {
+            let mut reader = if overlaid {
+                OperationDevice::with_overlay(transcript, &overlay, None)
+            } else {
+                OperationDevice::new(transcript)
+            };
+            advance_inode_scan(scan, &mut reader, &superblock, true, ranges)
+        };
         let mut transcript = StorageTranscript::new(
             StorageTarget::Filesystem,
             DeviceLength::from_bytes(4096 * 1024),
@@ -1922,12 +1969,7 @@ mod tests {
         for (start, blocks) in [(90, 1), (100, 64), (164, 1), (170, 2)] {
             let before = ranges.len();
             assert_eq!(
-                advance_inode_scan(
-                    &mut scan,
-                    &mut OperationDevice::new(&mut transcript),
-                    &superblock,
-                    &mut ranges,
-                ),
+                advance(&mut transcript, &mut scan, &mut ranges),
                 Err(Error::OperationSuspended)
             );
             assert_eq!(ranges.len(), before);
@@ -1946,6 +1988,9 @@ mod tests {
                 let branch = u32::try_from(start).map_err(|_| Error::ArithmeticOverflow)?;
                 for (offset, branch) in (0_usize..).step_by(1024).zip(branch..).take(blocks) {
                     for (index, reserved) in pointers(branch) {
+                        if overlaid && branch == 164 && index == 17 {
+                            continue;
+                        }
                         let at = index
                             .checked_mul(4)
                             .and_then(|relative| offset.checked_add(relative))
@@ -1961,12 +2006,7 @@ mod tests {
                 CompletedStorageTransfer::from_request(request),
                 count,
             ))?;
-            advance_inode_scan(
-                &mut scan,
-                &mut OperationDevice::new(&mut transcript),
-                &superblock,
-                &mut ranges,
-            )?;
+            advance(&mut transcript, &mut scan, &mut ranges)?;
             transcript.retire_decoded_stage(1)?;
             // Decoding must not consume or modify the exact completed window.
             let replay = read_resize_pointer_blocks(
@@ -1978,12 +2018,7 @@ mod tests {
             assert_ne!(replay.as_ptr(), lower);
             assert_eq!(replay, original);
         }
-        advance_inode_scan(
-            &mut scan,
-            &mut OperationDevice::new(&mut transcript),
-            &superblock,
-            &mut ranges,
-        )?;
+        advance(&mut transcript, &mut scan, &mut ranges)?;
         assert!(matches!(scan, InodeAllocationScan::Next));
         let starts = branches.flat_map(|branch| {
             core::iter::once(u64::from(branch))

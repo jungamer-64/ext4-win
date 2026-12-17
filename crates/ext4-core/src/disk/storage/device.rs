@@ -111,6 +111,13 @@ impl<'transcript> OperationDevice<'transcript> {
         Ok(bytes)
     }
 
+    /// Whether a mount read sees only the filesystem transcript, without a cache or overlay.
+    pub(crate) fn has_bare_mount_transcript(&self) -> bool {
+        self.transcript.target == StorageTarget::Filesystem
+            && self.overlay.is_none()
+            && self.cache.is_none()
+    }
+
     /// Inspects one complete retained filesystem block without copying or consuming it.
     /// Returns false without I/O when the target is not the filesystem or a cache or overlay is
     /// attached. The inspection must finish before the consumer can retire the decoded stage.
@@ -122,10 +129,7 @@ impl<'transcript> OperationDevice<'transcript> {
         block: BlockAddress,
         inspect: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<bool> {
-        if self.transcript.target != StorageTarget::Filesystem
-            || self.overlay.is_some()
-            || self.cache.is_some()
-        {
+        if !self.has_bare_mount_transcript() {
             return Ok(false);
         }
         let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
