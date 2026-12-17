@@ -116,11 +116,11 @@ fn available_data_page(
     Ok(data)
 }
 
-/// Inserts into a private available page only if it can stay on the available list.
+/// Inserts into a private available page that stays linked or is the sole available page.
 /// # Errors
 /// Returns duplicate-record or charge-admission errors before changing the staged page.
 fn insert_staged_available(
-    header: QuotaHeader,
+    header: &mut QuotaHeader,
     staged: &mut [PageImage],
     route: &[Option<QuotaPage>; 4],
     key: u32,
@@ -136,22 +136,32 @@ fn insert_staged_available(
     let Ok(bytes) = <&mut [u8; QUOTA_PAGE_BYTES]>::try_from(image.bytes.as_mut_slice()) else {
         return Ok(None);
     };
-    let Ok(data) = available_data_page(header, available, bytes) else {
+    let Ok(data) = available_data_page(*header, available, bytes) else {
         return Ok(None);
     };
     let Some(entries) = data.entries.checked_add(1) else {
         return Ok(None);
     };
     let successor = QuotaDataPage { entries, ..data };
-    if successor.is_full() || route.contains(&Some(available)) {
+    if route.contains(&Some(available))
+        || (successor.is_full()
+            && (key == 0 || successor.next.is_some() || header.unused == Some(available)))
+    {
         return Ok(None);
     }
-    // The decoder bounds occupancy by the complete fixed-width slots. The ordinary
-    // insert checks every slot for duplicates and calculates the charge before writing.
-    // The remaining writes target one exact record and the in-range page header.
-    // The count increment has already been checked, and the page still has a free
-    // slot, so neither the available head nor either list link needs updating.
-    let (_, crossings) = header.insert_record(bytes, key, edit, now)?;
+    // The exact page has checked occupancy and links. The ordinary insert scans every
+    // slot for duplicates and computes the charge before writing one exact-width record
+    // and the bounded page header. For a final insert the nonzero key must occupy the
+    // sole empty slot, and neither list link can change.
+    let (full, crossings) = header.insert_record(bytes, key, edit, now)?;
+    if full {
+        let mut data = header.data_page(bytes)?;
+        if !data.is_full() || data.next.is_some() || data.previous.is_some() {
+            return Err(Error::InvalidQuota);
+        }
+        header.available = data.next.take();
+        data.write(bytes)?;
+    }
     Ok(Some((available, crossings)))
 }
 
@@ -302,7 +312,7 @@ impl QuotaFileEdit {
         now: u64,
     ) -> Result<(QuotaPage, Crossings)> {
         if let Some(inserted) =
-            insert_staged_available(self.header, &mut self.pages, route, key, edit, now)?
+            insert_staged_available(&mut self.header, &mut self.pages, route, key, edit, now)?
         {
             return Ok(inserted);
         }
@@ -602,7 +612,7 @@ mod tests {
     ///
     /// # Panics
     /// Fails if a nonfinal insertion changes allocation or bytes relative to the
-    /// ordinary encoder, a duplicate changes the page, or the last slot does not defer.
+    /// ordinary encoder, a duplicate changes the page, or the linked last slot does not defer.
     #[test]
     fn nonfinal_quota_inserts_reuse_staged_data_until_the_last_slot() -> Result<()> {
         let mut info = [0_u8; 32];
@@ -610,7 +620,7 @@ mod tests {
         put_le_u32(&mut info, DiskOffset::new(4), 1)?;
         put_le_u32(&mut info, DiskOffset::new(20), 4)?;
         put_le_u32(&mut info, DiskOffset::new(28), 2)?;
-        let header = QuotaHeader::parse(QuotaKind::User, &info, 4096)?;
+        let mut header = QuotaHeader::parse(QuotaKind::User, &info, 4096)?;
         let page = header.available.ok_or(Error::InvalidQuota)?;
         let mut bytes = memory::repeated_vec(0, QUOTA_PAGE_BYTES)?;
         put_le_u32(&mut bytes, DiskOffset::new(0), 3)?;
@@ -633,7 +643,7 @@ mod tests {
             bytes,
         }];
         assert_eq!(
-            insert_staged_available(header, &mut staged, &route, 2000, edit, 100),
+            insert_staged_available(&mut header, &mut staged, &route, 2000, edit, 100),
             Err(Error::InvalidQuota)
         );
         assert_eq!(staged.first().ok_or(Error::InvalidQuota)?.bytes, expected);
@@ -641,7 +651,7 @@ mod tests {
             let (full, crossings) = header.insert_record(&mut expected, uid, edit, 100)?;
             assert!(!full);
             assert_eq!(
-                insert_staged_available(header, &mut staged, &route, uid, edit, 100)?,
+                insert_staged_available(&mut header, &mut staged, &route, uid, edit, 100)?,
                 Some((page, crossings))
             );
             let image = staged.first().ok_or(Error::InvalidQuota)?;
@@ -650,7 +660,7 @@ mod tests {
             assert_eq!(image.physical, physical);
         }
         assert_eq!(
-            insert_staged_available(header, &mut staged, &route, 2013, edit, 100)?,
+            insert_staged_available(&mut header, &mut staged, &route, 2013, edit, 100)?,
             None
         );
         let image = staged.first().ok_or(Error::InvalidQuota)?;
@@ -658,9 +668,81 @@ mod tests {
         assert_eq!(data.entries, 13);
         assert_eq!(data.next, Some(next));
         assert_eq!(data.previous, None);
+        assert_eq!(header.available, Some(page));
         assert_eq!(image.bytes, expected);
         let (full, _) = header.insert_record(&mut expected, 2013, edit, 100)?;
         assert!(full);
+        Ok(())
+    }
+
+    #[test]
+    fn final_unlinked_quota_insert_keeps_its_page_and_clears_the_head() -> Result<()> {
+        let mut info = [0_u8; 32];
+        put_le_u32(&mut info, DiskOffset::new(0), 0xd9c0_1f11)?;
+        put_le_u32(&mut info, DiskOffset::new(4), 1)?;
+        put_le_u32(&mut info, DiskOffset::new(20), 3)?;
+        put_le_u32(&mut info, DiskOffset::new(28), 2)?;
+        let mut header = QuotaHeader::parse(QuotaKind::User, &info, 3072)?;
+        let page = header.available.ok_or(Error::InvalidQuota)?;
+        let mut bytes = memory::repeated_vec(0, QUOTA_PAGE_BYTES)?;
+        let charge = QuotaDelta::between(
+            (QuotaBytes::from_bytes(0), QuotaInodes::from_count(0)),
+            (QuotaBytes::from_bytes(4096), QuotaInodes::from_count(1)),
+        );
+        let edit = QuotaRecordEdit::Usage(charge, crate::QuotaPolicy::default());
+        for uid in 2000..=2012 {
+            let (full, _) = header.insert_record(&mut bytes, uid, edit, 100)?;
+            assert!(!full);
+        }
+        let route = [Some(QuotaPage::ROOT), None, None, None];
+        let physical = Some(ByteOffset::new(8192));
+        let pointer = bytes.as_ptr();
+        let mut expected = memory::copied_slice(&bytes)?;
+        let mut staged = [PageImage {
+            page,
+            physical,
+            bytes,
+        }];
+        let before_header = header;
+        assert_eq!(
+            insert_staged_available(&mut header, &mut [], &route, 2013, edit, 100)?,
+            None
+        );
+        assert_eq!(
+            insert_staged_available(&mut header, &mut staged, &route, 0, edit, 100)?,
+            None
+        );
+        assert_eq!(
+            insert_staged_available(&mut header, &mut staged, &route, 2000, edit, 100),
+            Err(Error::InvalidQuota)
+        );
+        assert_eq!(header, before_header);
+        assert_eq!(staged.first().ok_or(Error::InvalidQuota)?.bytes, expected);
+
+        let (full, crossings) = before_header.insert_record(&mut expected, 2013, edit, 100)?;
+        assert!(full);
+        let mut data = before_header.data_page(&expected)?;
+        let mut expected_header = before_header;
+        expected_header.available = data.next.take();
+        data.write(&mut expected)?;
+
+        assert_eq!(
+            insert_staged_available(&mut header, &mut staged, &route, 2013, edit, 100)?,
+            Some((page, crossings))
+        );
+        let image = staged.first().ok_or(Error::InvalidQuota)?;
+        assert_eq!(header, expected_header);
+        assert_eq!(header.available, None);
+        assert_eq!(image.physical, physical);
+        assert_eq!(image.bytes.as_ptr(), pointer);
+        assert_eq!(image.bytes, expected);
+        let after = header.data_page(&image.bytes)?;
+        assert!(after.is_full());
+        assert_eq!(after.next, None);
+        assert_eq!(after.previous, None);
+        let record = header.record(&image.bytes, 2013)?;
+        assert_eq!(record.space_used.as_u64(), 4096);
+        assert_eq!(record.inodes_used.as_u64(), 1);
         Ok(())
     }
 

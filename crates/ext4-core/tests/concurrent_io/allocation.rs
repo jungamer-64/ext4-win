@@ -578,16 +578,19 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
         check_info(&fixture.disk, 5)?;
     }
 
-    // These subjects share the same radix route and fill the existing data page.
-    // The first two are inserted by initial file charges before their limits are set.
+    // Thirteen distinct inode charges fill the same staged data page before the limits
+    // are applied. The final record also receives a real payload block charge.
     let hard = NonZeroU64::new(96).map(QuotaBlocks::from_nonzero_kib);
     fixture.mutate(|pass| {
         let root = pass.directory(DirectoryNodeId::ROOT)?;
-        for (uid, name) in [(2001, b"quota-a"), (2002, b"quota-b")] {
+        for uid in 2001..=2013 {
+            let name = Ext4Name::new(format!("quota-{uid}").as_bytes())?;
             let owner = Ext4Owner::new(Ext4Uid::from_u32(uid), Ext4Gid::from_u32(1000));
             let metadata = NewFileMetadata::new(owner, Ext4Permissions::new(0o644)?);
-            let file = pass.create_file(root, &Ext4Name::new(name)?, metadata)?;
-            pass.write_file_range(file, FileOffset::ZERO, &[b'q'; 4096])?;
+            let file = pass.create_file(root, &name, metadata)?;
+            if matches!(uid, 2001 | 2002 | 2013) {
+                pass.write_file_range(file, FileOffset::ZERO, &[b'q'; 4096])?;
+            }
         }
         for uid in 2001..=2013 {
             pass.set_quota_space_limits(
@@ -608,19 +611,20 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
         } else {
             hard
         };
-        let (space, inodes) = if matches!(uid, 2001 | 2002) {
-            (4096, 1)
+        let space = if matches!(uid, 2001 | 2002 | 2013) {
+            4096
         } else {
-            (0, 0)
+            0
         };
+        let inodes = u64::from(uid != 2000);
         assert_eq!(record.space_hard_limit, limit);
         assert_eq!(record.space_used.as_u64(), space);
         assert_eq!(record.inodes_used.as_u64(), inodes);
     }
     let missing = QuotaSubject::User(Ext4Uid::from_u32(2014));
     assert_eq!(fixture.read(|pass| pass.quota_record(missing))?, None);
-    // The two file blocks are charged; filling the existing quota page costs no block.
-    let free_after_charges = free.checked_sub(2).ok_or(Error::ArithmeticOverflow)?;
+    // The three file blocks are charged; filling the existing quota page costs no block.
+    let free_after_charges = free.checked_sub(3).ok_or(Error::ArithmeticOverflow)?;
     assert_eq!(
         fixture_u32(&fixture.disk.filesystem, size)?,
         prior_eof.max(6 * 1024)
@@ -635,7 +639,36 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
         Some(free_after_charges)
     );
     check_info(&fixture.disk, 0)?;
+    let ledger = quota_fixture_bytes(&fixture.disk, inode, 2, 6)?;
+    check_filled_user_quota_page(&ledger)?;
     check_branched_user_quota_growth(&mut fixture, inode, size, free_after_charges)
+}
+
+/// Checks that the full former head is detached and kept its physical record and radix order.
+/// # Errors
+/// Propagates incomplete ledger bounds or field offset failures.
+/// # Panics
+/// Panics when the page links, occupancy, record IDs or radix references differ.
+fn check_filled_user_quota_page(ledger: &[u8]) -> Result<()> {
+    const PAGE: usize = 1024;
+    let data = ledger.get(5 * PAGE..6 * PAGE).ok_or(Error::InvalidQuota)?;
+    assert_eq!(fixture_u32(data, 0)?, 0);
+    assert_eq!(fixture_u32(data, 4)?, 0);
+    assert_eq!(fixture_u32(data, 8)? & 0xffff, 14);
+    for (index, uid) in (2000..=2013_u32).enumerate() {
+        let record = index
+            .checked_mul(72)
+            .and_then(|offset| offset.checked_add(16))
+            .ok_or(Error::ArithmeticOverflow)?;
+        assert_eq!(fixture_u32(data, record)?, uid);
+        let digit = usize::try_from(uid & 0xff).map_err(|_| Error::ArithmeticOverflow)?;
+        let reference = digit
+            .checked_mul(4)
+            .and_then(|offset| offset.checked_add(4 * PAGE))
+            .ok_or(Error::ArithmeticOverflow)?;
+        assert_eq!(fixture_u32(ledger, reference)?, 5);
+    }
+    Ok(())
 }
 
 /// Adds two new branches under the same parent, after the first record page has filled.
@@ -671,7 +704,7 @@ fn check_branched_user_quota_growth(
         Some(free_before_growth)
     );
 
-    let bytes = grown_quota_fixture_bytes(&fixture.disk, inode)?;
+    let bytes = quota_fixture_bytes(&fixture.disk, inode, 3, 9)?;
     // Pages 6 and 8 are new radix nodes. They both point to data page 7, leaving the
     // common parent and its earlier route to the full page at their original indexes.
     for (offset, value) in [
@@ -701,11 +734,16 @@ fn check_branched_user_quota_growth(
     Ok(())
 }
 
-/// Reads the three known initialized blocks of this RAM fixture's quota inode.
+/// Reads the requested ledger pages from this RAM fixture's known initialized extents.
 /// The ordinary user-file read API deliberately does not open internal quota inodes.
 /// # Errors
 /// Rejects invalid raw field or byte ranges in the fixture.
-fn grown_quota_fixture_bytes(disk: &Disk, inode: usize) -> Result<Vec<u8>> {
+fn quota_fixture_bytes(
+    disk: &Disk,
+    inode: usize,
+    expected_blocks: u32,
+    pages: usize,
+) -> Result<Vec<u8>> {
     const BLOCK: usize = 4096;
     let field = |offset| {
         fixture_u32(
@@ -742,8 +780,10 @@ fn grown_quota_fixture_bytes(disk: &Disk, inode: usize) -> Result<Vec<u8>> {
         let end = start.checked_add(len).ok_or(Error::ArithmeticOverflow)?;
         bytes.extend_from_slice(disk.filesystem.get(start..end).ok_or(Error::DeviceRange)?);
     }
-    assert_eq!(logical, 3);
-    bytes.truncate(9 * 1024);
+    assert_eq!(logical, expected_blocks);
+    let used = pages.checked_mul(1024).ok_or(Error::ArithmeticOverflow)?;
+    assert!(used <= bytes.len());
+    bytes.truncate(used);
     Ok(bytes)
 }
 
