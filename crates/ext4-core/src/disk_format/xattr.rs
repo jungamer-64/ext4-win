@@ -1209,23 +1209,31 @@ enum EncodedValue<'value> {
     /// Complete staged external-value identity and checksum.
     Inode(AttributeValueLocation),
 }
-impl EncodedValue<'_> {
+/// Borrowed form of either kind of fully resolved wire value.
+#[derive(Clone, Copy)]
+enum EncodedValueView<'row> {
+    /// The planned or resolved row points to the same original local bytes.
+    Local(&'row XattrValue),
+    /// Already allocated, staged value-inode information.
+    Inode(&'row AttributeValueLocation),
+}
+impl<'row> EncodedValueView<'row> {
     /// Local bytes participate in the containing region's offset allocation.
-    fn local(&self) -> Option<&[u8]> {
+    fn local(self) -> Option<&'row [u8]> {
         match self {
             Self::Local(value) => Some(value.bytes()),
             Self::Inode(_) => None,
         }
     }
     /// Value length is independent of its physical representation.
-    fn size(&self) -> usize {
+    fn size(self) -> usize {
         match self {
             Self::Local(value) => value.bytes().len(),
             Self::Inode(value) => value.size,
         }
     }
     /// Zero selects local storage on disk.
-    fn inode(&self) -> u32 {
+    fn inode(self) -> u32 {
         match self {
             Self::Local(_) => 0,
             Self::Inode(value) => value.inode.as_u32(),
@@ -1240,13 +1248,107 @@ struct EncodedAttribute<'value> {
     /// Complete local payload or external location.
     value: EncodedValue<'value>,
 }
+/// Borrowed row shared by both on-disk placement encoders.
+struct EncodedAttributeView<'row> {
+    /// Disk key from the already sorted row.
+    key: &'row DiskXattrKey<'row>,
+    /// Complete local payload or bound inode location.
+    value: EncodedValueView<'row>,
+}
+impl<'row> EncodedAttributeView<'row> {
+    /// Projects a row from a table already proved to contain only local values.
+    fn local(entry: &'row PlannedAttribute<'row>) -> Self {
+        Self {
+            key: &entry.key,
+            value: EncodedValueView::Local(entry.value),
+        }
+    }
+
+    /// Projects a row whose placement and any value-inode binding are complete.
+    fn resolved(entry: &'row EncodedAttribute<'row>) -> Self {
+        Self {
+            key: &entry.key,
+            value: match &entry.value {
+                EncodedValue::Local(value) => EncodedValueView::Local(value),
+                EncodedValue::Inode(location) => EncodedValueView::Inode(location),
+            },
+        }
+    }
+}
+
+/// Borrows one bound table without allocating a different row collection.
+enum BoundEntryIter<'row> {
+    /// Layout-admitted table containing only local rows.
+    Local(core::slice::Iter<'row, PlannedAttribute<'row>>),
+    /// Separately bound table containing value-inode rows as well as any local rows.
+    Resolved(core::slice::Iter<'row, EncodedAttribute<'row>>),
+}
+impl<'row> Iterator for BoundEntryIter<'row> {
+    type Item = EncodedAttributeView<'row>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Local(entries) => entries.next().map(EncodedAttributeView::local),
+            Self::Resolved(entries) => entries.next().map(EncodedAttributeView::resolved),
+        }
+    }
+}
+impl DoubleEndedIterator for BoundEntryIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Local(entries) => entries.next_back().map(EncodedAttributeView::local),
+            Self::Resolved(entries) => entries.next_back().map(EncodedAttributeView::resolved),
+        }
+    }
+}
+
+/// Sorted bound rows, with placement in the same tag as the table representation.
+#[derive(Debug)]
+enum BoundEntries<'value> {
+    /// Admitted inode body with no pending value-inode allocations.
+    LocalInInode(Vec<PlannedAttribute<'value>>),
+    /// Admitted external block with no pending value-inode allocations.
+    LocalInBlock(Vec<PlannedAttribute<'value>>),
+    /// Inode-body rows with every value-inode location resolved.
+    ResolvedInInode(Vec<EncodedAttribute<'value>>),
+    /// External-block rows with every value-inode location resolved.
+    ResolvedInBlock(Vec<EncodedAttribute<'value>>),
+}
+impl BoundEntries<'_> {
+    /// Returns the region's assignment without needing a second stored discriminant.
+    const fn placement(&self) -> XattrValuePlacement {
+        match self {
+            Self::LocalInInode(_) | Self::ResolvedInInode(_) => XattrValuePlacement::InInode,
+            Self::LocalInBlock(_) | Self::ResolvedInBlock(_) => XattrValuePlacement::ExternalBlock,
+        }
+    }
+
+    /// Reports whether the admitted table contains any rows.
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::LocalInInode(entries) | Self::LocalInBlock(entries) => entries.is_empty(),
+            Self::ResolvedInInode(entries) | Self::ResolvedInBlock(entries) => entries.is_empty(),
+        }
+    }
+
+    /// Projects the same row representation in forward or reverse disk order.
+    fn iter(&self) -> BoundEntryIter<'_> {
+        match self {
+            Self::LocalInInode(entries) | Self::LocalInBlock(entries) => {
+                BoundEntryIter::Local(entries.iter())
+            }
+            Self::ResolvedInInode(entries) | Self::ResolvedInBlock(entries) => {
+                BoundEntryIter::Resolved(entries.iter())
+            }
+        }
+    }
+}
+
 /// Every external value has been staged; encoding cannot start another value allocation.
 #[derive(Debug)]
 pub(crate) struct BoundXattrs<'value> {
-    /// Disk-order entries with no pending allocation variant.
-    entries: Vec<EncodedAttribute<'value>>,
-    /// The selected containing format.
-    placement: XattrValuePlacement,
+    /// The admitted placement and its disk-order entries with no pending allocations.
+    entries: BoundEntries<'value>,
     /// Admitted local region size.
     capacity: usize,
 }
@@ -1332,11 +1434,27 @@ impl<'value> XattrStoragePlan<'value> {
         self,
         mut allocate: impl FnMut(&[u8]) -> Result<AttributeValueLocation>,
     ) -> Result<BoundXattrs<'value>> {
+        let Self {
+            entries: planned,
+            placement,
+            capacity,
+        } = self;
+        if planned
+            .iter()
+            .all(|entry| entry.storage == PlannedValueStorage::Local)
+        {
+            let entries = match placement {
+                XattrValuePlacement::InInode => BoundEntries::LocalInInode(planned),
+                XattrValuePlacement::ExternalBlock => BoundEntries::LocalInBlock(planned),
+            };
+            return Ok(BoundXattrs { entries, capacity });
+        }
+
         let mut entries = Vec::new();
         entries
-            .try_reserve_exact(self.entries.len())
+            .try_reserve_exact(planned.len())
             .map_err(|_| Error::OutOfMemory)?;
-        for entry in self.entries {
+        for entry in planned {
             let value = match entry.storage {
                 PlannedValueStorage::Local => EncodedValue::Local(entry.value),
                 PlannedValueStorage::Inode => {
@@ -1352,23 +1470,23 @@ impl<'value> XattrStoragePlan<'value> {
                 value,
             })?;
         }
-        Ok(BoundXattrs {
-            entries,
-            placement: self.placement,
-            capacity: self.capacity,
-        })
+        let entries = match placement {
+            XattrValuePlacement::InInode => BoundEntries::ResolvedInInode(entries),
+            XattrValuePlacement::ExternalBlock => BoundEntries::ResolvedInBlock(entries),
+        };
+        Ok(BoundXattrs { entries, capacity })
     }
 }
 impl BoundXattrs<'_> {
     /// The containing region fixed by layout admission.
     pub(crate) const fn placement(&self) -> XattrValuePlacement {
-        self.placement
+        self.entries.placement()
     }
     /// Encodes the complete admitted inode body.
     /// # Errors
     /// Rejects wrong placement or physical allocation/encoding failure.
     pub(crate) fn inline_bytes(&self) -> Result<Vec<u8>> {
-        if self.placement != XattrValuePlacement::InInode {
+        if self.placement() != XattrValuePlacement::InInode {
             return Err(Error::InvalidXattr);
         }
         let mut bytes = memory::repeated_vec(0, self.capacity)?;
@@ -1391,7 +1509,7 @@ impl BoundXattrs<'_> {
         block: BlockAddress,
         superblock: &Superblock,
     ) -> Result<Vec<u8>> {
-        if self.placement != XattrValuePlacement::ExternalBlock || self.entries.is_empty() {
+        if self.placement() != XattrValuePlacement::ExternalBlock || self.entries.is_empty() {
             return Err(Error::InvalidXattr);
         }
         let mut bytes = memory::repeated_vec(0, self.capacity)?;
@@ -1410,7 +1528,7 @@ impl BoundXattrs<'_> {
             return Err(Error::InvalidXattr);
         }
         let entries = &self.entries;
-        let placement = self.placement;
+        let placement = self.placement();
         let entries_end = serialized_entries_end(
             entry_offset,
             entries.iter().map(|entry| entry.key.local.len()),
@@ -1448,7 +1566,7 @@ impl BoundXattrs<'_> {
 
         let mut cursor = entry_offset;
         let mut previous_local_len = 0;
-        for entry in entries {
+        for entry in entries.iter() {
             let name_len = entry.key.local.len();
             if name_len > usize::from(u8::MAX) {
                 return Err(Error::InvalidXattr);
@@ -1488,14 +1606,14 @@ impl BoundXattrs<'_> {
                 disk_offset(cursor).checked_add_bytes(8)?,
                 u32::try_from(entry.value.size()).map_err(|_| Error::ArithmeticOverflow)?,
             )?;
-            let entry_hash = match &entry.value {
-                EncodedValue::Local(value) => match placement {
+            let entry_hash = match entry.value {
+                EncodedValueView::Local(value) => match placement {
                     XattrValuePlacement::InInode => 0,
                     XattrValuePlacement::ExternalBlock => {
                         external_entry_fingerprint(entry.key.local, value.bytes())
                     }
                 },
-                EncodedValue::Inode(location) => {
+                EncodedValueView::Inode(location) => {
                     EntryFingerprint::new(0, entry.key.local)
                         .name
                         .rotate_left(16)
@@ -2507,6 +2625,80 @@ mod tests {
                 Some(b"tail".as_slice())
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn all_local_xattr_binding_keeps_the_admitted_row_allocation() -> crate::Result<()> {
+        use super::{
+            AttributeValueStorage, BoundEntries, BoundEntryIter, BoundXattrs, EncodedAttributeView,
+            XattrStoragePlan, XattrValuePlacement,
+        };
+        use crate::Error;
+        use core::mem::size_of;
+
+        assert!(size_of::<BoundXattrs<'_>>() <= size_of::<XattrStoragePlan<'_>>());
+        assert!(size_of::<BoundEntryIter<'_>>() <= size_of::<[usize; 3]>());
+        assert!(size_of::<EncodedAttributeView<'_>>() <= size_of::<[usize; 3]>());
+
+        let mut set = InodeXattrSet::empty();
+        for (name, bytes) in [
+            (b"zzz".as_slice(), b"five!".as_slice()),
+            (b"a", b""),
+            (b"bb", b"few"),
+        ] {
+            set.public_mut().insert(
+                XattrName::new(XattrNamespace::User, name)?,
+                XattrValue::new(bytes)?,
+            )?;
+        }
+
+        for (placement, capacity) in [
+            (XattrValuePlacement::InInode, 128),
+            (XattrValuePlacement::ExternalBlock, 1024),
+        ] {
+            let plan = XattrStoragePlan::prepare(
+                &set,
+                capacity,
+                placement,
+                AttributeValueStorage::Inodes,
+            )?;
+            let table = plan.entries.as_ptr();
+            let reserved = plan.entries.capacity();
+            let bound = plan.bind(|_| Err(Error::InvalidXattr))?;
+            assert_eq!(bound.placement(), placement);
+            let rows = match &bound.entries {
+                BoundEntries::LocalInInode(rows) | BoundEntries::LocalInBlock(rows) => rows,
+                _ => return Err(Error::InvalidXattr),
+            };
+            assert_eq!(rows.as_ptr(), table);
+            assert_eq!(rows.capacity(), reserved);
+            assert_eq!(rows.len(), 3);
+            let mut projected = bound.entries.iter();
+            assert_eq!(
+                projected.next().map(|row| row.key.local),
+                Some(b"a".as_slice())
+            );
+            assert_eq!(
+                projected.next_back().map(|row| row.key.local),
+                Some(b"zzz".as_slice())
+            );
+            assert_eq!(
+                projected.next().and_then(|row| row.value.local()),
+                Some(b"few".as_slice())
+            );
+            assert!(projected.next().is_none());
+        }
+
+        let empty = InodeXattrSet::empty();
+        let bound = XattrStoragePlan::prepare(
+            &empty,
+            16,
+            XattrValuePlacement::InInode,
+            AttributeValueStorage::LocalOnly,
+        )?
+        .bind(|_| Err(Error::InvalidXattr))?;
+        assert_eq!(bound.inline_bytes()?, [0_u8; 16]);
         Ok(())
     }
 
