@@ -227,7 +227,7 @@ impl<'a> Image<'a> {
     /// # Errors
     /// Returns unmodeled opcodes, truncated operands, invalid flags, or excessive chains.
     fn stack(&self, rva: u64, active: &mut BTreeSet<u64>) -> Result<u64, UnwindError> {
-        if !rva.is_multiple_of(4) || active.len() >= 128 || !active.insert(rva) {
+        if !rva.is_multiple_of(4) || active.len() >= 128 || active.contains(&rva) {
             return Err(UnwindError("invalid or excessive chained unwind records"));
         }
         let header = field::<4>(self.at(rva, 4)?, 0)?;
@@ -305,9 +305,13 @@ impl<'a> Image<'a> {
             if u32_at(chain, 0)? >= u32_at(chain, 4)? {
                 return Err(UnwindError("invalid chained function range"));
             }
-            total = add(total, self.stack(u64::from(u32_at(chain, 8)?), active)?)?;
+            let next = u64::from(u32_at(chain, 8)?);
+            // Only records with a successor need to remain active while it decodes.
+            active.insert(rva);
+            let chained = self.stack(next, active);
+            active.remove(&rva);
+            total = add(total, chained?)?;
         }
-        active.remove(&rva);
         Ok(total)
     }
 }
@@ -424,6 +428,94 @@ mod tests {
             put(&mut bytes, offset, &value.to_le_bytes())?;
         }
         Ok(bytes)
+    }
+
+    /// Decodes only the ordinary positive fixture, including both ordered entry boundaries.
+    #[test]
+    fn unchained_fixed_frames_keep_numeric_table_and_entry_lookup() -> Result<(), UnwindError> {
+        let decoded = decode(&fixture()?)?;
+        assert_eq!(decoded.image_base, 0x0001_4000_0000);
+        assert_eq!(
+            decoded.frames,
+            [
+                RuntimeFrame {
+                    begin: 0x1000,
+                    end: 0x1100,
+                    fixed_bytes: 264
+                },
+                RuntimeFrame {
+                    begin: 0x1100,
+                    end: 0x1200,
+                    fixed_bytes: 24
+                },
+            ]
+        );
+        assert_eq!(
+            decoded.entry(0x1000)?.map(|frame| frame.fixed_bytes),
+            Some(264)
+        );
+        assert_eq!(
+            decoded.entry(0x1100)?.map(|frame| frame.fixed_bytes),
+            Some(24)
+        );
+        assert_eq!(decoded.entry(0x1200)?, None);
+        Ok(())
+    }
+
+    /// Three consecutive synthetic ranges reuse one prolog through one and two chain links.
+    #[test]
+    fn chained_fixed_frames_include_the_full_ancestor_chain() -> Result<(), UnwindError> {
+        let mut bytes = fixture()?;
+        for (location, value) in [
+            (0x124, 36_u32),
+            (1040, 0x1180),
+            (1048, 0x1180),
+            (1052, 0x1200),
+            (1056, 0x2070),
+        ] {
+            put(&mut bytes, location, &value.to_le_bytes())?;
+        }
+        for (record, begin, end, unwind) in [
+            (1104, 0x1000_u32, 0x1100_u32, 0x2040_u32),
+            (1136, 0x1100, 0x1180, 0x2050),
+        ] {
+            put(&mut bytes, record, &[33, 0, 0, 0])?;
+            for (displacement, value) in [(4, begin), (8, end), (12, unwind)] {
+                put(
+                    &mut bytes,
+                    offset(record, displacement)?,
+                    &value.to_le_bytes(),
+                )?;
+            }
+        }
+        let decoded = decode(&bytes)?;
+        assert_eq!(decoded.image_base, 0x0001_4000_0000);
+        assert_eq!(
+            decoded.frames,
+            [
+                RuntimeFrame {
+                    begin: 0x1000,
+                    end: 0x1100,
+                    fixed_bytes: 264
+                },
+                RuntimeFrame {
+                    begin: 0x1100,
+                    end: 0x1180,
+                    fixed_bytes: 264
+                },
+                RuntimeFrame {
+                    begin: 0x1180,
+                    end: 0x1200,
+                    fixed_bytes: 264
+                },
+            ]
+        );
+        assert_eq!(
+            decoded.entry(0x1180)?.map(|frame| frame.fixed_bytes),
+            Some(264)
+        );
+        assert_eq!(decoded.entry(0x1200)?, None);
+        Ok(())
     }
 
     /// Fixed allocations, entry lookup, chained records, and malformed wire data.
