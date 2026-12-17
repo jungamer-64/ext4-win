@@ -74,6 +74,104 @@ fn verity_uses_the_exact_short_tail_after_inline_conversion() -> Result<()> {
 }
 
 #[test]
+fn verity_enable_preserves_one_block_payload_with_committed_or_staged_metadata() -> Result<()> {
+    const WIDTH: usize = 4096;
+    let staged_time = Ext4Timestamp::from_seconds(123);
+
+    for (length, block_size, algorithm, salt, staged) in [
+        (67, 4096, FsverityHashAlgorithm::Sha256, &[][..], false),
+        (
+            WIDTH,
+            1024,
+            FsverityHashAlgorithm::Sha512,
+            b"public test salt".as_slice(),
+            false,
+        ),
+        (67, 4096, FsverityHashAlgorithm::Sha256, &[][..], true),
+    ] {
+        let mut disk = Disk::fixture();
+        disk.enable_verity_feature()?;
+        let mut fixture = Fixture::from_disk(disk)?;
+        let file = fixture.a;
+        let node = NodeId::File(file);
+        let mut expected = vec![b'R'; length];
+        *expected.last_mut().ok_or(Error::DeviceRange)? = b'!';
+        fixture.mutate(|pass| {
+            let target = pass.file(file)?;
+            pass.write_file_range(target, FileOffset::ZERO, &expected)
+        })?;
+        fixture.remount()?;
+
+        let inode = |disk: &Disk| fixture_inode_offset(disk, node);
+        let raw = fixture
+            .disk
+            .filesystem
+            .get(inode(&fixture.disk)?..)
+            .ok_or(Error::InvalidInode)?;
+        assert_eq!(fixture_u32(raw, 32)? & 0x0010_0000, 0);
+        assert_eq!(fixture_u32(raw, 40)?, 0x0001_f30a);
+        assert_eq!(fixture_u32(raw, 44)? >> 16, 0);
+        assert_eq!(fixture_u32(raw, 52)?, 0);
+        assert_eq!(fixture_u32(raw, 56)?, 1);
+        let physical = usize::try_from(fixture_u32(raw, 60)?)
+            .ok()
+            .and_then(|block| block.checked_mul(WIDTH))
+            .ok_or(Error::DeviceRange)?;
+        let stored = fixture
+            .disk
+            .filesystem
+            .get(physical..)
+            .and_then(<[u8]>::first_chunk::<WIDTH>)
+            .ok_or(Error::DeviceRange)?;
+        assert_eq!(stored.get(..length), Some(expected.as_slice()));
+        assert!(
+            stored
+                .get(length..)
+                .is_some_and(|tail| tail.iter().all(|byte| *byte == 0))
+        );
+
+        let enable = FsverityEnable::new(
+            algorithm,
+            FsverityBlockSize::new(block_size)?,
+            FsveritySalt::new(salt)?,
+            FsveritySignature::empty(),
+        );
+        fixture.mutate(|pass| {
+            if staged {
+                let inode = pass.node(node)?;
+                pass.set_times(
+                    inode,
+                    Ext4Times::new(staged_time, staged_time, staged_time, None),
+                )?;
+            }
+            let target = pass.file(file)?;
+            pass.enable_verity(target, &enable)
+        })?;
+        fixture.remount()?;
+        let raw = fixture
+            .disk
+            .filesystem
+            .get(inode(&fixture.disk)?..)
+            .ok_or(Error::InvalidInode)?;
+        assert_ne!(fixture_u32(raw, 32)? & 0x0010_0000, 0);
+        if staged {
+            assert_eq!(
+                fixture.read(|pass| Ok(pass.load_file(file)?.times().modified()))?,
+                staged_time
+            );
+        }
+        let mut actual = vec![0xa5; length + 8];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+            ReadBytes::from_usize(length),
+        );
+        assert_eq!(actual.get(..length), Some(expected.as_slice()));
+        assert_eq!(actual.get(length..), Some([0xa5; 8].as_slice()));
+    }
+    Ok(())
+}
+
+#[test]
 fn verity_enable_reads_the_committed_partial_tail_after_remount() -> Result<()> {
     const WIDTH: usize = 4096;
     const TAIL: &[u8] = b"committed EOF ends here!";

@@ -7,7 +7,7 @@ use crate::disk::block::{BlockAddress, BlockSize, ByteOffset};
 use crate::disk::storage::OperationDevice;
 use crate::disk_format::extent::{
     BlockMapping, Extent, ExtentInitialization, ExtentLength, ExtentMappingCursor, LogicalBlock,
-    MutableExtentTree,
+    MutableExtentTree, exact_initialized_single_root_origin,
 };
 #[cfg(test)]
 use crate::disk_format::inode::Ext4Timestamp;
@@ -1486,6 +1486,8 @@ impl MutationResolvePass<'_, '_, '_> {
     pub fn enable_verity(&mut self, file: TransactionFile, enable: &FsverityEnable) -> Result<()> {
         self.edit(|pass| {
             pass.mutation.volume.superblock.require_verity()?;
+            let committed_predecessor = pass.mutation.file_writes.is_empty()
+                && pass.mutation.inode_updates.find(file.inode()).is_none();
             let (edit, mut raw_inode) = pass.mutation.edit_live_inode(file.inode())?;
             pass.mutation.require_extent_storage(&mut raw_inode)?;
             let inode = raw_inode.parse()?;
@@ -1509,16 +1511,8 @@ impl MutationResolvePass<'_, '_, '_> {
                 &mut tree,
                 FileAllocationSize::from_bytes(inode.size().bytes()),
             )?;
-            let plaintext = pass.staged_file_plaintext(&inode, &tree)?;
-            let merkle_tree = FsverityMerkleTree::build(
-                &plaintext,
-                enable.algorithm(),
-                enable.block_size(),
-                enable.salt(),
-                pass.crypto,
-            )?;
-            // The tree owns its blocks. Do not retain the file image while staging metadata.
-            drop(plaintext);
+            let merkle_tree =
+                pass.build_verity_merkle_tree(&inode, &tree, enable, committed_predecessor)?;
             let descriptor = FsverityDescriptor::new(
                 enable.algorithm(),
                 enable.block_size(),
@@ -1563,6 +1557,50 @@ impl MutationResolvePass<'_, '_, '_> {
                 .finish_edit(edit, raw_inode.into())?;
             Ok(())
         })
+    }
+
+    /// Builds from one exact committed inode block when no earlier write can change its data.
+    /// The input borrow or the owned fallback ends before descriptor and metadata staging.
+    /// # Errors
+    /// Propagates plaintext read, decryption, allocation and Merkle construction failures.
+    fn build_verity_merkle_tree(
+        &mut self,
+        inode: &Inode,
+        tree: &MutableExtentTree,
+        enable: &FsverityEnable,
+        committed_predecessor: bool,
+    ) -> Result<FsverityMerkleTree> {
+        let build = |bytes: &[u8], crypto: &mut dyn CryptographicOperation| {
+            FsverityMerkleTree::build(
+                bytes,
+                enable.algorithm(),
+                enable.block_size(),
+                enable.salt(),
+                crypto,
+            )
+        };
+        let size = inode.size();
+        let width = u64::from(self.mutation.volume.superblock.block_size().bytes());
+        if committed_predecessor
+            && !inode.protection().is_encrypted()
+            && size.bytes() != 0
+            && size.bytes() <= width
+            && self.mutation.file_writes.is_empty()
+            && self.mutation.volume.device.exact_reads_are_passthrough()
+            && let Ok(len) = size.to_usize()
+            && let [extent] = tree.extents()
+            && extent.len().as_u64() == 1
+            && let BlockMapping::Physical(physical) = extent.map_logical(LogicalBlock::from_u32(0))
+            && let Ok(root) = inode.extent_root()
+            && exact_initialized_single_root_origin(root, 1) == Some(physical)
+        {
+            // Both the pre-edit root and the retained tree describe this same initialized block.
+            let block = self.mutation.inspect_committed_file_block(physical)?;
+            return build(block.get(..len).ok_or(Error::DeviceRange)?, self.crypto);
+        }
+
+        let plaintext = self.staged_file_plaintext(inode, tree)?;
+        build(&plaintext, self.crypto)
     }
 
     /// Reads the staged file image, preserving sparse and unwritten zero semantics before
