@@ -1353,6 +1353,53 @@ pub(crate) struct BoundXattrs<'value> {
     capacity: usize,
 }
 impl<'value> XattrStoragePlan<'value> {
+    /// Returns a region's aligned charge before any local row is promoted to a value inode.
+    /// # Errors
+    /// Propagates overflow in the entry table, terminator or aligned value lengths.
+    fn local_charge(
+        entries: &[PlannedAttribute<'_>],
+        placement: XattrValuePlacement,
+    ) -> Result<usize> {
+        let offset = match placement {
+            XattrValuePlacement::InInode => EXT4_XATTR_INODE_HEADER_BYTES,
+            XattrValuePlacement::ExternalBlock => EXT4_XATTR_BLOCK_HEADER_BYTES,
+        };
+        let mut charge =
+            serialized_entries_end(offset, entries.iter().map(|entry| entry.key.local.len()))?;
+        for entry in entries {
+            charge = charge
+                .checked_add(align_up(entry.value.bytes().len())?)
+                .ok_or(Error::ArithmeticOverflow)?;
+        }
+        Ok(charge)
+    }
+
+    /// Chooses a region using the same sorted local table for both capacity checks.
+    /// The table comes from an inode body without any private entries.
+    /// # Errors
+    /// Returns the first charge overflow, or NoSpace if neither region fits.
+    fn fit_local_regions(
+        entries: Vec<PlannedAttribute<'value>>,
+        body: usize,
+        block: usize,
+    ) -> Result<Self> {
+        let (capacity, placement) =
+            if Self::local_charge(&entries, XattrValuePlacement::InInode)? <= align_down(body) {
+                (body, XattrValuePlacement::InInode)
+            } else if Self::local_charge(&entries, XattrValuePlacement::ExternalBlock)?
+                <= align_down(block)
+            {
+                (block, XattrValuePlacement::ExternalBlock)
+            } else {
+                return Err(Error::NoSpace);
+            };
+        Ok(Self {
+            entries,
+            placement,
+            capacity,
+        })
+    }
+
     /// Fits an aligned region without staging writes. If value inodes are allowed, moves the
     /// largest eligible local values out first; `system.data` must remain in the region.
     /// # Errors
@@ -1365,17 +1412,7 @@ impl<'value> XattrStoragePlan<'value> {
         values: AttributeValueStorage,
     ) -> Result<Self> {
         let mut entries = planned_disk_entries(set, placement)?;
-        let offset = match placement {
-            XattrValuePlacement::InInode => EXT4_XATTR_INODE_HEADER_BYTES,
-            XattrValuePlacement::ExternalBlock => EXT4_XATTR_BLOCK_HEADER_BYTES,
-        };
-        let mut charge =
-            serialized_entries_end(offset, entries.iter().map(|entry| entry.key.local.len()))?;
-        for entry in &entries {
-            charge = charge
-                .checked_add(align_up(entry.value.bytes().len())?)
-                .ok_or(Error::ArithmeticOverflow)?;
-        }
+        let mut charge = Self::local_charge(&entries, placement)?;
         while charge > align_down(capacity) {
             if values == AttributeValueStorage::LocalOnly {
                 return Err(Error::NoSpace);
@@ -1411,8 +1448,15 @@ impl<'value> XattrStoragePlan<'value> {
         block: usize,
         values: AttributeValueStorage,
     ) -> Result<Self> {
-        // Only a different storage policy can make either rejected region fit.
         let local = AttributeValueStorage::LocalOnly;
+        if values == local && set.encryption_context.is_none() && set.inline_data.is_none() {
+            // Neither region adds or rejects a private row. The first table remains
+            // sorted and all-local even when the inode body has insufficient capacity.
+            let entries = planned_disk_entries(set, XattrValuePlacement::InInode)?;
+            return Self::fit_local_regions(entries, body, block);
+        }
+
+        // Only a different storage policy can make either rejected region fit.
         for storage in core::iter::once(local).chain((values != local).then_some(values)) {
             for (capacity, placement) in [
                 (body, XattrValuePlacement::InInode),
@@ -2238,6 +2282,68 @@ mod tests {
         assert_eq!(reference.inode, InodeId::try_from(42)?);
         assert_eq!(reference.size, 8192);
         reference.verify_checksum(0x1122_3344)?;
+        Ok(())
+    }
+
+    #[test]
+    fn local_xattr_block_fallback_reuses_body_rows_and_checks_both_charges() -> crate::Result<()> {
+        use super::AttributeValueStorage::LocalOnly;
+        use super::XattrValuePlacement::{ExternalBlock, InInode};
+        use super::{XattrStoragePlan, planned_disk_entries};
+        use crate::Error;
+
+        let mut set = InodeXattrSet::empty();
+        for (name, bytes) in [
+            (b"long".as_slice(), b"12345".as_slice()),
+            (b"m", b""),
+            (b"bb", b"odd"),
+        ] {
+            set.public_mut().insert(
+                XattrName::new(XattrNamespace::User, name)?,
+                XattrValue::new(bytes)?,
+            )?;
+        }
+
+        let encode = |plan: XattrStoragePlan<'_>| {
+            let (entry, base) = if plan.placement == InInode {
+                (4, 4)
+            } else {
+                (32, 0)
+            };
+            let mut bytes = memory::repeated_vec(0, plan.capacity)?;
+            plan.bind(|_| Err(Error::InvalidXattr))?
+                .write_into(&mut bytes, entry, base)?;
+            Ok::<_, Error>(bytes)
+        };
+
+        // Three 20-byte rows and a four-byte terminator precede 12 aligned value bytes.
+        for (body, placement, capacity) in [(80, InInode, 80), (79, ExternalBlock, 108)] {
+            let table = planned_disk_entries(&set, InInode)?;
+            let original = table.as_ptr();
+            let reserved = table.capacity();
+            let planned = XattrStoragePlan::fit_local_regions(table, body, 108)?;
+            assert_eq!(planned.entries.as_ptr(), original);
+            assert_eq!(planned.entries.capacity(), reserved);
+            assert_eq!((planned.placement, planned.capacity), (placement, capacity));
+            let fresh = XattrStoragePlan::prepare(&set, capacity, placement, LocalOnly)?;
+            let expected = encode(fresh)?;
+            assert_eq!(encode(planned)?, expected);
+            assert_eq!(
+                encode(XattrStoragePlan::for_inode(&set, body, 108, LocalOnly)?)?,
+                expected
+            );
+        }
+        assert!(matches!(
+            XattrStoragePlan::for_inode(&set, 79, 107, LocalOnly),
+            Err(Error::NoSpace)
+        ));
+
+        // A private inline tail must not be made eligible for the external region.
+        set.set_inline_data(XattrValue::new(b"private tail")?);
+        assert!(matches!(
+            XattrStoragePlan::for_inode(&set, 80, 4096, LocalOnly),
+            Err(Error::NoSpace)
+        ));
         Ok(())
     }
 
