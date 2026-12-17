@@ -77,6 +77,14 @@ struct DirectoryEntryLocation {
     entry: RawDirectoryEntry,
 }
 
+/// Whether the caller will use a matching block for an edit or only for lookup.
+enum DirectoryLookupPurpose {
+    /// Proving a miss need not retain the exact staged block.
+    Probe,
+    /// An edit locates its mutable leaf through the original owned path.
+    Edit,
+}
+
 /// Selection mode for a staged-aware HTree route.
 enum HtreePathTarget<'name> {
     /// Select the leaf routed by an exact raw name.
@@ -963,7 +971,9 @@ impl MutationResolvePass<'_, '_, '_> {
         if let InodeStorage::InlineData(data) = inode.storage() {
             return self.find_inline_child_entry(inode, data, query.query());
         }
-        if let Some(location) = self.directory_entry_location(inode, query.query())? {
+        if let Some(location) =
+            self.directory_entry_location(inode, query.query(), DirectoryLookupPurpose::Probe)?
+        {
             return Ok(location.entry);
         }
         Err(Error::DirectoryEntryNotFound)
@@ -1066,7 +1076,7 @@ impl MutationResolvePass<'_, '_, '_> {
             .mutation
             .prepare_directory_lookup(&parent_inode, name, self.crypto)?;
         if self
-            .directory_entry_location(&parent_inode, query.query())?
+            .directory_entry_location(&parent_inode, query.query(), DirectoryLookupPurpose::Probe)?
             .is_some()
         {
             return Err(Error::NameAlreadyExists);
@@ -1122,7 +1132,11 @@ impl MutationResolvePass<'_, '_, '_> {
             self.mutation.require_extent_storage(&mut raw_parent)?;
             parent_inode = raw_parent.parse()?;
         }
-        let Some(mut location) = self.directory_entry_location(&parent_inode, query.query())?
+        let Some(mut location) = self.directory_entry_location(
+            &parent_inode,
+            query.query(),
+            DirectoryLookupPurpose::Edit,
+        )?
         else {
             return Err(Error::DirectoryEntryNotFound);
         };
@@ -1201,8 +1215,11 @@ impl MutationResolvePass<'_, '_, '_> {
             self.mutation.require_extent_storage(&mut raw_parent)?;
             parent_inode = raw_parent.parse()?;
         }
-        let Some(mut location) =
-            self.directory_entry_location(&parent_inode, DirectoryLookup::Stored(source))?
+        let Some(mut location) = self.directory_entry_location(
+            &parent_inode,
+            DirectoryLookup::Stored(source),
+            DirectoryLookupPurpose::Edit,
+        )?
         else {
             return Err(Error::DirectoryEntryNotFound);
         };
@@ -1323,6 +1340,7 @@ impl MutationResolvePass<'_, '_, '_> {
         &mut self,
         inode: &Inode,
         query: DirectoryLookup<'_>,
+        purpose: DirectoryLookupPurpose,
     ) -> Result<Option<DirectoryEntryLocation>> {
         let tree = self.mutation.mutable_extent_tree(inode)?;
         match inode.directory_storage_kind()? {
@@ -1333,11 +1351,41 @@ impl MutationResolvePass<'_, '_, '_> {
                 )?;
                 let plain_name = query.plain_bytewise_name(inode);
                 for logical in 0..block_count {
-                    let (physical, block) = self.mutation.read_mutation_directory_block(
-                        inode,
-                        &tree,
-                        LogicalBlock::try_from(logical)?,
-                    )?;
+                    let physical = match tree.map_logical(LogicalBlock::try_from(logical)?) {
+                        BlockMapping::Physical(physical) => physical,
+                        BlockMapping::Uninitialized | BlockMapping::Hole => {
+                            return Err(Error::InvalidDirectoryEntry);
+                        }
+                    };
+                    if matches!(purpose, DirectoryLookupPurpose::Probe)
+                        && !inode.flags().has_inline_data()
+                        && let Some(name) = plain_name
+                        && let Some(staged) = self.mutation.directory_updates.get(physical)
+                    {
+                        let width =
+                            usize::try_from(self.mutation.volume.superblock.block_size().bytes())
+                                .map_err(|_| Error::ArithmeticOverflow)?;
+                        if staged.len() != width {
+                            return Err(Error::InvalidDirectoryEntry);
+                        }
+                        if let Some((block, entry)) = DirectoryBlock::find_name_in_staged_image(
+                            staged,
+                            self.mutation.volume.directory_checksum(inode),
+                            DirectoryEntryEncoding::for_inode(inode),
+                            name,
+                        )? {
+                            return Ok(Some(DirectoryEntryLocation {
+                                physical,
+                                block,
+                                entry,
+                            }));
+                        }
+                        continue;
+                    }
+
+                    let block = self
+                        .mutation
+                        .read_mutation_directory_block_at(inode, physical)?;
                     let selected = match plain_name {
                         Some(name) => block.find_name(name)?,
                         None => query.find(

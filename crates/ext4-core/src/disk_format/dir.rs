@@ -765,6 +765,29 @@ impl DirectoryBlock {
             .transpose()
     }
 
+    /// Owns the matching entry and leaf only after a staged image has completed a bytewise probe.
+    /// The caller has already checked that the image covers exactly one mapped directory block.
+    /// # Errors
+    /// Returns the original image copy error before any checksum or record decoding error.
+    /// Owning a selected name can also fail.
+    pub(crate) fn find_name_in_staged_image(
+        bytes: &[u8],
+        checksum: DirectoryChecksum,
+        encoding: DirectoryEntryEncoding,
+        name: &Ext4Name,
+    ) -> Result<Option<(Self, DirectoryEntry)>> {
+        let selected = Self::find_name_view_in(bytes, checksum, encoding, name);
+        if matches!(selected, Ok(None)) {
+            return Ok(None);
+        }
+        // A hit still owns its edit image. On a parse error preserve the old copy's
+        // allocation-error precedence rather than returning the speculative result.
+        let block = Self::new(memory::copied_slice(bytes)?, checksum, encoding);
+        selected?
+            .map(|entry| entry.to_owned().map(|entry| (block, entry)))
+            .transpose()
+    }
+
     /// Returns the first plain bytewise match only after validating the complete indexed leaf.
     /// # Errors
     /// Returns checksum, decoding, selected-name allocation or routing validation failures.
@@ -850,15 +873,26 @@ impl DirectoryBlock {
     /// # Errors
     /// Returns a checksum or record decoding failure anywhere in the block.
     fn find_name_view(&self, name: &Ext4Name) -> Result<Option<DirectoryEntryView<'_>>> {
-        self.verify_leaf_checksum()?;
-        let bytes = self
-            .bytes
-            .get(..self.live_limit()?)
+        Self::find_name_view_in(&self.bytes, self.checksum, self.encoding, name)
+    }
+
+    /// Applies the same full leaf checksum and physical record walk to owned and borrowed bytes.
+    /// # Errors
+    /// Returns the first checksum, framing, or record decoding failure.
+    fn find_name_view_in<'bytes>(
+        bytes: &'bytes [u8],
+        checksum: DirectoryChecksum,
+        encoding: DirectoryEntryEncoding,
+        name: &Ext4Name,
+    ) -> Result<Option<DirectoryEntryView<'bytes>>> {
+        checksum.verify_dirent_tail(bytes)?;
+        let bytes = bytes
+            .get(..checksum.dirent_live_limit(bytes.len())?)
             .ok_or(Error::InvalidDirectoryEntry)?;
         let mut offset = 0_usize;
         let mut found = None;
         while offset < bytes.len() {
-            let record = decode_record_at(bytes, offset, self.encoding)?;
+            let record = decode_record_at(bytes, offset, encoding)?;
             if found.is_none() {
                 found = record.entry.filter(|entry| entry.name() == name.bytes());
             }
@@ -1708,6 +1742,17 @@ mod tests {
                 let name = Ext4Name::new(bytes)?;
                 let expected = entries.iter().find(|entry| entry.name() == &name);
                 assert_eq!(block.find_name(&name)?.as_ref(), expected);
+                let staged_match = DirectoryBlock::find_name_in_staged_image(
+                    block.bytes(),
+                    checksum,
+                    DirectoryEntryEncoding::Standard,
+                    &name,
+                )?;
+                assert_eq!(staged_match.as_ref().map(|(_, entry)| entry), expected);
+                if let Some((owned, _)) = staged_match {
+                    assert_eq!(owned, block);
+                    assert_ne!(owned.bytes().as_ptr(), block.bytes().as_ptr());
+                }
                 assert_eq!(
                     block
                         .find_bytewise_htree_name(&name, scheme, || Ok(HtreeHashRange::root()))?

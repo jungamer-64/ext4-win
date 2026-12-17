@@ -655,6 +655,39 @@ fn bytewise_linear_lookup_observes_staged_rename_and_remounted_bindings() -> Res
 }
 
 #[test]
+fn staged_linear_duplicate_leaves_no_binding_on_rejected_pass() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let root = DirectoryNodeId::ROOT;
+    let repeated = Ext4Name::new(b"linear-staged-duplicate")?;
+    let other = Ext4Name::new(b"linear-staged-later")?;
+    let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+    let node = NodeId::Directory(root);
+    let flags = fixture_inode_offset(&fixture.disk, node)?
+        .checked_add(32)
+        .ok_or(Error::ArithmeticOverflow)?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, flags)? & 0x1000, 0);
+    let effects = fixture.disk.storage_effects;
+    assert_eq!(
+        fixture.mutate(|pass| {
+            let root = pass.directory(root)?;
+            pass.create_file(root, &repeated, metadata)?;
+            pass.create_file(root, &other, metadata)?;
+            pass.create_file(root, &repeated, metadata).map(|_| ())
+        }),
+        Err(Error::NameAlreadyExists)
+    );
+    assert_eq!(fixture.disk.storage_effects, effects);
+    fixture.remount()?;
+    for name in [&repeated, &other] {
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(root, name))?,
+            ChildLookup::NotFound
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn bytewise_inline_lookup_finds_both_regions_and_implicit_dots_after_remount() -> Result<()> {
     let mut fixture = inline_fixture()?;
     let root = DirectoryNodeId::ROOT;
