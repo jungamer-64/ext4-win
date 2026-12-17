@@ -150,7 +150,101 @@ fn fragmented_truncation_keeps_early_blocks_and_releases_the_clipped_and_later_e
     Ok(())
 }
 
-/// Confirms the row count, depth and exact initialized logical ranges from the on-disk inode.
+/// Exercises complete root gaps, checked fallbacks and preservation of caller bytes beyond EOF.
+#[test]
+fn multi_root_sparse_windows_preserve_exact_zeroes_and_old_fallbacks() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let sparse = fixture.a;
+    let unwritten = fixture.b;
+    fixture.mutate(|pass| {
+        let file = pass.file(sparse)?;
+        pass.truncate_file(file, FileSize::from_bytes(0))?;
+        for (offset, marker) in [(8192, b'L'), (24576, b'R'), (40960, b'T')] {
+            pass.write_file_range(file, FileOffset::from_bytes(offset), &[marker; 4096])?;
+        }
+        pass.extend_file(file, FileSize::from_bytes(140_003))?;
+        let file = pass.file(unwritten)?;
+        pass.reserve_file_allocation(file, FileAllocationSize::from_bytes(8192))?;
+        pass.extend_file(file, FileSize::from_bytes(12_301))
+    })?;
+    fixture.remount()?;
+
+    let inode = fixture_inode_offset(&fixture.disk, NodeId::File(sparse))?;
+    check_fragmented_inode_root(&fixture.disk, inode, &[(2, 1), (6, 1), (10, 1)])?;
+    let inode = fixture_inode_offset(&fixture.disk, NodeId::File(unwritten))?;
+    check_fragmented_inode_root(&fixture.disk, inode, &[(0, 1), (1, 0x8001)])?;
+
+    let markers = [
+        (8192, 12288, b'L'),
+        (24576, 28672, b'R'),
+        (40960, 45056, b'T'),
+    ];
+    for (start, count) in [
+        (0, 91),
+        (8189, 3),
+        (12289, 8195),
+        (24570, 6),
+        (24574, 6),
+        (12286, 6),
+        (24579, 37),
+        (45056, 64_000),
+        (45057, 65_537),
+        (140_000, 65_537),
+        (140_003, 9),
+    ] {
+        check_sparse_window_bytes(&mut fixture, sparse, 140_003, start, count, &markers)?;
+    }
+    for (start, count) in [(0, 9), (4097, 17), (8193, 500), (8189, 6), (12300, 10)] {
+        check_sparse_window_bytes(
+            &mut fixture,
+            unwritten,
+            12_301,
+            start,
+            count,
+            &[(0, 1, b'b')],
+        )?;
+    }
+    Ok(())
+}
+
+/// Compares the whole caller buffer, including its sentinel-filled suffix, with an exact oracle.
+/// # Errors
+/// Returns normal fixture I/O or failures converting its read coordinates.
+fn check_sparse_window_bytes(
+    fixture: &mut Fixture,
+    file: FileNodeId,
+    eof: u64,
+    start: u64,
+    count: usize,
+    markers: &[(u64, u64, u8)],
+) -> Result<()> {
+    let returned = count
+        .min(usize::try_from(eof.saturating_sub(start)).map_err(|_| Error::ArithmeticOverflow)?);
+    let mut expected = vec![0xa5; count];
+    for (index, byte) in expected
+        .get_mut(..returned)
+        .ok_or(Error::DeviceRange)?
+        .iter_mut()
+        .enumerate()
+    {
+        let position = start
+            .checked_add(u64::try_from(index).map_err(|_| Error::ArithmeticOverflow)?)
+            .ok_or(Error::ArithmeticOverflow)?;
+        *byte = markers
+            .iter()
+            .find_map(|&(first, end, marker)| (first..end).contains(&position).then_some(marker))
+            .unwrap_or(0);
+    }
+
+    let mut actual = vec![0xa5; count];
+    let read =
+        fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(start), &mut actual))?;
+    assert_eq!(read, ReadBytes::from_usize(returned));
+    assert_eq!(actual, expected, "sparse window at {start}");
+    Ok(())
+}
+
+/// Confirms the row count, depth and exact encoded logical ranges from the on-disk inode.
 /// # Errors
 /// Returns fixture range or offset errors.
 /// # Panics

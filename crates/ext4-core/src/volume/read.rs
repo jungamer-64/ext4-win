@@ -1581,12 +1581,22 @@ impl EpochReadView<'_, '_> {
                     out.get_mut(..len).ok_or(Error::DeviceRange)?.fill(0);
                     return Ok(ReadBytes::from_usize(len));
                 }
-                if let Some(origin) =
-                    ExtentMappingCursor::initialized_multi_root_window_origin(root, first, blocks)
+                let multi = ExtentMappingCursor::initialized_multi_root_window(root, first, blocks);
+                if let Some(ExtentBlockRun::Initialized { physical_start, .. }) = multi
                     && let Some(displacement) = offset.bytes().checked_rem(width)
                 {
                     let target = out.get_mut(..len).ok_or(Error::DeviceRange)?;
-                    self.read_initialized_root_window(block_size, origin, displacement, target)?;
+                    self.read_initialized_root_window(
+                        block_size,
+                        physical_start,
+                        displacement,
+                        target,
+                    )?;
+                    return Ok(ReadBytes::from_usize(len));
+                }
+                if let Some(ExtentBlockRun::Hole { .. }) = multi {
+                    // One unchanged hole run covers the entire clipped byte window.
+                    out.get_mut(..len).ok_or(Error::DeviceRange)?.fill(0);
                     return Ok(ReadBytes::from_usize(len));
                 }
             }
