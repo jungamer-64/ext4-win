@@ -11,7 +11,7 @@ use crate::{
         require_file, run_checked, run_checked_output, sha256_bytes, sha256_file,
     },
 };
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use artifact_identity::{ArtifactIdentity, BuildIdentity};
 use core::fmt::Write as _;
 use serde::{Deserialize, Serialize};
@@ -927,12 +927,12 @@ fn driver_license_packages(metadata: &LicenseMetadata) -> TaskResult<Vec<&Licens
         .find(|package| package.name == "ext4win" && package.source.is_none())
         .ok_or_else(|| io::Error::other("production metadata has no repository driver"))?;
     let mut pending = vec![driver.id.as_str()];
-    let mut visited = BTreeSet::new();
     let mut packages = BTreeMap::new();
     while let Some(id) = pending.pop() {
-        if !visited.insert(id) {
+        // A failed lookup exits before the next pop, so resolved packages also mark visits.
+        let Entry::Vacant(entry) = packages.entry(id) else {
             continue;
-        }
+        };
         let package = metadata
             .packages
             .iter()
@@ -944,7 +944,7 @@ fn driver_license_packages(metadata: &LicenseMetadata) -> TaskResult<Vec<&Licens
             .iter()
             .find(|node| node.id == id)
             .ok_or_else(|| io::Error::other(format!("missing license dependency node: {id}")))?;
-        packages.insert(id, package);
+        entry.insert(package);
         pending.extend(
             node.deps
                 .iter()
@@ -1537,6 +1537,81 @@ mod tests {
             return Err(io::Error::other("incomplete dependency evidence was accepted").into());
         }
         Ok(())
+    }
+
+    /// Shared and cyclic routes still publish sorted package identities and the first lookup error.
+    #[test]
+    fn license_closure_preserves_diamonds_cycles_and_error_order() -> TaskResult<()> {
+        let mut metadata: LicenseMetadata = serde_json::from_str(
+            r#"{
+            "packages": [
+                {"id":"shared","name":"base","version":"1","manifest_path":"base/Cargo.toml"},
+                {"id":"right","name":"extra","version":"1","manifest_path":"extra/Cargo.toml"},
+                {"id":"driver","name":"ext4win","version":"1","manifest_path":"driver/Cargo.toml"},
+                {"id":"left","name":"zeta","version":"1","manifest_path":"zeta/Cargo.toml"},
+                {"id":"tools","name":"tools","version":"1","manifest_path":"tools/Cargo.toml"}
+            ],
+            "resolve":{"nodes":[
+                {"id":"left","deps":[{"pkg":"shared","dep_kinds":[{"kind":null}]}]},
+                {"id":"right","deps":[{"pkg":"shared","dep_kinds":[{"kind":null}]}]},
+                {"id":"driver","deps":[
+                    {"pkg":"left","dep_kinds":[{"kind":null}]},
+                    {"pkg":"right","dep_kinds":[{"kind":"dev"},{"kind":null}]},
+                    {"pkg":"tools","dep_kinds":[{"kind":"build"},{"kind":"dev"}]}
+                ]},
+                {"id":"shared","deps":[]},
+                {"id":"tools","deps":[]}
+            ]}
+        }"#,
+        )?;
+        for cyclic in [false, true] {
+            if cyclic {
+                let shared = metadata
+                    .resolve
+                    .nodes
+                    .iter_mut()
+                    .find(|node| node.id == "shared")
+                    .ok_or_else(|| io::Error::other("synthetic shared node missing"))?;
+                shared.deps.push(LicenseDependency {
+                    pkg: "driver".to_owned(),
+                    dep_kinds: vec![LicenseDependencyKind { kind: None }],
+                });
+            }
+            let selected = driver_license_packages(&metadata)?;
+            if selected
+                .iter()
+                .map(|package| (package.id.as_str(), package.name.as_str()))
+                .collect::<Vec<_>>()
+                != [
+                    ("driver", "ext4win"),
+                    ("left", "zeta"),
+                    ("right", "extra"),
+                    ("shared", "base"),
+                ]
+            {
+                return Err(io::Error::other("shared dependency set or ID order changed").into());
+            }
+        }
+
+        let require_error = |metadata: &LicenseMetadata, expected: &str| -> TaskResult<()> {
+            match driver_license_packages(metadata) {
+                Err(error) if error.to_string() == expected => Ok(()),
+                Err(error) => {
+                    Err(io::Error::other(format!("expected {expected}, got {error}")).into())
+                }
+                Ok(_) => {
+                    Err(io::Error::other(format!("expected {expected}, got a closure")).into())
+                }
+            }
+        };
+        // The newer edge is visited first, even when the older edge's package is missing.
+        metadata.resolve.nodes.retain(|node| node.id != "right");
+        metadata.packages.retain(|package| package.id != "left");
+        require_error(&metadata, "missing license dependency node: right")?;
+        metadata.packages.retain(|package| package.id != "right");
+        require_error(&metadata, "missing license package: right")?;
+        metadata.packages.retain(|package| package.id != "driver");
+        require_error(&metadata, "production metadata has no repository driver")
     }
 
     /// Sealing carries actual upstream and project notices unchanged and detects later alteration.
