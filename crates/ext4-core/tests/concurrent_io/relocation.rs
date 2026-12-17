@@ -47,8 +47,17 @@ fn ordered_relocation_writes_one_full_destination_image_before_flush() -> Result
         let file = pass.file(file)?;
         pass.write_file_range(file, FileOffset::ZERO, &expected)
     })?;
+    let node = NodeId::File(file);
+    let original = fixture
+        .read(|pass| pass.node_data_allocation(node, FileOffset::ZERO))?
+        .and_then(|range| range.physical())
+        .ok_or(Error::InvalidExtentTree)?;
     let target = destination(&mut fixture)?;
     let geometry = fixture.epoch.geometry();
+    assert_eq!(
+        geometry.block_size().bytes(),
+        geometry.cluster_size().bytes()
+    );
     let offset = geometry
         .allocation_start()?
         .get()
@@ -59,6 +68,7 @@ fn ordered_relocation_writes_one_full_destination_image_before_flush() -> Result
                 .ok_or(Error::ArithmeticOverflow)?,
         )
         .ok_or(Error::ArithmeticOverflow)?;
+    assert!(original.get() < offset);
     let ticket = fixture.coordinator.admit_mutation()?;
     let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
@@ -142,6 +152,14 @@ fn ordered_relocation_writes_one_full_destination_image_before_flush() -> Result
         ReadBytes::from_usize(expected.len())
     );
     assert_eq!(actual, expected);
+    let remounted = fixture
+        .read(|pass| pass.node_data_allocation(node, FileOffset::ZERO))?
+        .and_then(|range| range.physical());
+    assert_eq!(remounted, Some(ByteOffset::new(offset)));
+    assert_eq!(
+        fixture.epoch.geometry().free_cluster_count(),
+        geometry.free_cluster_count()
+    );
     let start = usize::try_from(offset).map_err(|_| Error::ArithmeticOverflow)?;
     let end = start
         .checked_add(expected.len())

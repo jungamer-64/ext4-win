@@ -124,7 +124,7 @@ impl ClusterReferenceIndex {
 
     /// Builds a complete successor without mutating the published source. Deltas
     /// are one accumulated value per cluster; duplicate keys are a contract error.
-    /// Strictly increasing cluster keys can be walked directly without sorting a copy.
+    /// Strictly increasing keys are borrowed; a descending pair can use local storage.
     /// # Errors
     /// Rejects negative/overflowing counts, duplicate keys, address overflow and
     /// allocation failure. Every failure leaves the source epoch unchanged.
@@ -139,8 +139,8 @@ impl ClusterReferenceIndex {
     /// Checks deltas without allocating a successor snapshot. Commit always checks
     /// nonempty deltas against the current epoch, even when it can share that snapshot.
     /// # Errors
-    /// Rejects inconsistent counts, duplicate keys or overflowing output runs. If keys are
-    /// not strictly increasing, copying and sorting the delta list can also fail.
+    /// Rejects inconsistent counts, duplicate keys or overflowing output runs. Unordered
+    /// lists other than a distinct descending pair can also fail while copying and sorting.
     pub(in crate::volume) fn validate_deltas(
         &self,
         deltas: &[ClusterReferenceDelta],
@@ -158,17 +158,24 @@ impl ClusterReferenceIndex {
 
     /// Emits unchanged and updated intervals through the same ordered delta walk.
     /// # Errors
-    /// Rejects duplicate or conflicting deltas and arithmetic overflow. Strictly increasing
-    /// keys are borrowed; otherwise copying and sorting can fail. Propagates any error
+    /// Rejects duplicate or conflicting deltas and arithmetic overflow. A descending pair uses
+    /// two local rows; copying and sorting other unordered lists can fail. Propagates any error
     /// returned by the interval consumer.
     fn walk_deltas(
         &self,
         deltas: &[ClusterReferenceDelta],
         mut emit: impl FnMut(ClusterAddress, ClusterAddress, NonZeroU32) -> Result<()>,
     ) -> Result<()> {
+        let descending_pair;
         let mut scratch;
         let deltas = if deltas.is_sorted_by(|left, right| left.cluster < right.cluster) {
             deltas
+        } else if let [first, second] = deltas
+            && first.cluster > second.cluster
+        {
+            // The consumer sees canonical keys; the staged list retains its insertion order.
+            descending_pair = [*second, *first];
+            descending_pair.as_slice()
         } else {
             scratch = memory::copied_slice(deltas)?;
             crate::order::heap_sort_by(&mut scratch, |left, right| {
@@ -329,6 +336,56 @@ mod tests {
         let successor = ClusterReferenceIndex::successor_snapshot(&current, &zero)?;
         assert_eq!(successor.get(), &current.get().with_deltas(&zero)?);
         assert!(core::ptr::eq(successor.get(), current.get()));
+        Ok(())
+    }
+
+    /// Descending distinct rows emit the same walk without changing the source order.
+    #[test]
+    fn descending_pair_preserves_the_sorted_walk_and_zero_identity() -> Result<()> {
+        let cluster = ClusterAddress::new;
+        let change = |address, delta| ClusterReferenceDelta {
+            cluster: cluster(address),
+            delta,
+        };
+        let mut index = ClusterReferenceIndex::new();
+        index.append_owned_range(cluster(2), cluster(5), 1)?;
+        index.append_owned_range(cluster(11), cluster(14), 2)?;
+        let ascending = [change(3, -1), change(9, 1)];
+        let descending = [change(9, 1), change(3, -1)];
+        let walk = |changes: &[ClusterReferenceDelta]| {
+            let mut emitted = Vec::new();
+            index.walk_deltas(changes, |first, end, count| {
+                emitted.try_push((first.get(), end.get(), count.get()))
+            })?;
+            Ok::<_, Error>(emitted)
+        };
+        let expected = [(2, 3, 1), (4, 5, 1), (9, 10, 1), (11, 14, 2)];
+        assert_eq!(walk(&ascending)?, expected);
+        assert_eq!(walk(&descending)?, expected);
+        index.validate_deltas(&ascending)?;
+        index.validate_deltas(&descending)?;
+        assert_eq!(
+            index.with_deltas(&descending)?,
+            index.with_deltas(&ascending)?
+        );
+        assert_eq!(descending, [change(9, 1), change(3, -1)]);
+        assert_eq!(index.count(cluster(3)), 1);
+        assert_eq!(index.count(cluster(9)), 0);
+
+        let current = Shared::try_new(index).map_err(memory::shared_failure)?;
+        for zeroes in [[change(3, 0), change(9, 0)], [change(9, 0), change(3, 0)]] {
+            let same = ClusterReferenceIndex::successor_snapshot(&current, &zeroes)?;
+            assert!(core::ptr::eq(current.get(), same.get()));
+        }
+        let equal = [change(9, 0), change(9, 0)];
+        assert_eq!(
+            current.get().validate_deltas(&equal),
+            Err(Error::ClusterReferenceConflict)
+        );
+        assert_eq!(
+            ClusterReferenceIndex::successor_snapshot(&current, &equal).err(),
+            Some(Error::ClusterReferenceConflict)
+        );
         Ok(())
     }
 
