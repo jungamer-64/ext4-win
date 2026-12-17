@@ -198,6 +198,92 @@ fn singleton_initialized_read_windows_keep_exact_bytes() -> Result<()> {
 }
 
 #[test]
+fn empty_extent_root_stays_sparse_through_remount_and_eof() -> Result<()> {
+    const EOF: u64 = 12_325;
+    let mut fixture = Fixture::new()?;
+    let file = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        let file = pass.create_file(root, &Ext4Name::new(b"sparse-root")?, metadata)?;
+        pass.extend_file(file, FileSize::from_bytes(EOF))?;
+        Ok(file.id())
+    })?;
+    fixture.remount()?;
+    let node = NodeId::File(file);
+    let inode = fixture_inode_offset(&fixture.disk, node)?;
+    let field = |disk: &Disk, offset| {
+        fixture_u32(
+            &disk.filesystem,
+            inode.checked_add(offset).ok_or(Error::ArithmeticOverflow)?,
+        )
+    };
+    assert_eq!(field(&fixture.disk, 32)? & 0x8_0000, 0x8_0000);
+    assert_eq!(field(&fixture.disk, 40)?, 0xf30a);
+    assert_eq!(field(&fixture.disk, 44)?, 4);
+    let metadata = fixture.read(|pass| pass.load_node_metadata(node))?;
+    assert_eq!(metadata.size(), FileSize::from_bytes(EOF));
+    assert_eq!(metadata.allocation_size().bytes(), 0);
+    let effects = fixture.disk.storage_effects;
+
+    for (start, length, expected) in [
+        (4093, 10, 10),
+        (8191, 4098, 4098),
+        (12_321, 11, 4),
+        (EOF, 8, 0),
+        (16_384, 8, 0),
+    ] {
+        let mut bytes = vec![0xa5; length];
+        let count =
+            fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(start), &mut bytes))?;
+        assert_eq!(count, ReadBytes::from_usize(expected));
+        let (visible, untouched) = bytes.split_at_checked(expected).ok_or(Error::DeviceRange)?;
+        assert!(visible.iter().all(|&byte| byte == 0));
+        assert!(untouched.iter().all(|&byte| byte == 0xa5));
+    }
+
+    for (start, end) in [
+        (0, Some(16_384)),
+        (4096, Some(16_384)),
+        (12_288, Some(16_384)),
+        (16_384, None),
+    ] {
+        let offset = FileOffset::from_bytes(start);
+        let span = fixture.read(|pass| pass.node_data_allocation(node, offset))?;
+        match (end, span) {
+            (Some(end), Some(span)) => {
+                assert_eq!(span.start(), offset);
+                assert_eq!(span.end(), FileOffset::from_bytes(end));
+                assert_eq!(span.physical(), None);
+            }
+            (None, None) => {}
+            _ => return Err(Error::InvalidExtentTree),
+        }
+    }
+    assert_eq!(fixture.disk.storage_effects, effects);
+
+    // Allocating a real extent in the same inode switches back to the normal cursor.
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.write_file_range(file, FileOffset::from_bytes(4096), b"mapped")
+    })?;
+    fixture.remount()?;
+    assert_eq!(field(&fixture.disk, 40)? >> 16, 1);
+    assert_eq!(field(&fixture.disk, 44)? >> 16, 0);
+    assert_eq!(field(&fixture.disk, 52)?, 1);
+    let mut visible = [0xa5; 10];
+    let count =
+        fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(4094), &mut visible))?;
+    assert_eq!(count, ReadBytes::from_usize(visible.len()));
+    assert_eq!(&visible, b"\0\0mapped\0\0");
+    let hole = fixture
+        .read(|pass| pass.node_data_allocation(node, FileOffset::ZERO))?
+        .ok_or(Error::InvalidExtentTree)?;
+    assert_eq!(hole.end(), FileOffset::from_bytes(4096));
+    assert_eq!(hole.physical(), None);
+    Ok(())
+}
+
+#[test]
 fn physical_initialization_observation_is_scoped_to_its_issuing_mount() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;

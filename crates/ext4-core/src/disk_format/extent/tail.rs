@@ -755,6 +755,47 @@ mod tests {
     }
 
     #[test]
+    fn empty_inode_mapping_preserves_the_reserved_final_block() -> Result<()> {
+        let root = InodeExtentRoot::from_bytes(serialize_extent_root(&[])?);
+        let mut cursor = ExtentMappingCursor::new(
+            &root,
+            BlockSize::from_superblock_log(0)?,
+            ExtentTreeContext::none(),
+        )?;
+        let mut reader = NodeImages {
+            images: Vec::new(),
+            reads: Vec::new(),
+        };
+        assert_eq!(cursor.path.capacity(), 0);
+        let maximum = NonZeroU64::MAX;
+        let allocation_end = cursor.allocation_end(&mut reader)?;
+        assert_eq!(allocation_end, 0);
+        for (block, limit, expected) in [
+            (0, NonZeroU64::MIN, 1),
+            (0, maximum, 0xffff_ffff),
+            (4095, NonZeroU64::MIN, 1),
+            (0xffff_fffd, maximum, 2),
+            (0xffff_fffe, maximum, 1),
+        ] {
+            let hole = cursor.map_run(LogicalBlock::from_u32(block), limit, &mut reader)?;
+            let blocks = NonZeroU64::new(expected).ok_or(Error::InvalidExtentTree)?;
+            assert_eq!(hole, ExtentBlockRun::Hole { blocks });
+        }
+        let reserved = LogicalBlock::from_u32(u32::MAX);
+        assert_eq!(
+            cursor.map_run(reserved, maximum, &mut reader),
+            Err(Error::InvalidExtentTree)
+        );
+        assert_eq!(
+            cursor.map(reserved, &mut reader),
+            Err(Error::InvalidExtentTree)
+        );
+        assert!(reader.reads.is_empty());
+        assert!(cursor.path.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn mapping_decodes_full_leaf_and_branch_images_and_keeps_empty_roots_empty() -> Result<()> {
         let root = serialize_extent_root(&[])?;
         let MappingEntries::Leaf(empty) =
@@ -897,6 +938,14 @@ mod tests {
         }
         assert_eq!(cursor.allocation_end(&mut reader)?, 12);
         assert_eq!(reader.reads, [1, 2, 3]);
+        assert!(matches!(
+            cursor.path.first(),
+            Some(MappingNode {
+                block: None,
+                depth: 2,
+                ..
+            })
+        ));
         assert!(matches!(
             cursor.path.last().map(|node| &node.entries),
             Some(MappingEntries::SingleLeaf(_))
@@ -1080,7 +1129,7 @@ impl MappingNode {
 /// Raw buffers are released as soon as each node is validated and decoded.
 #[derive(Debug)]
 pub(crate) struct ExtentMappingCursor {
-    /// Only the active route is retained; a sibling selection retires descendants.
+    /// The decoded root and active descendants; empty only for a validated empty root leaf.
     path: Vec<MappingNode>,
     /// Volume geometry for external node reads.
     block_size: BlockSize,
@@ -1088,10 +1137,10 @@ pub(crate) struct ExtentMappingCursor {
     context: ExtentTreeContext,
 }
 impl ExtentMappingCursor {
-    /// Validates and retains the inode root, without loading external extent nodes.
+    /// Validates the inode root and retains its nonempty route without loading external nodes.
     /// # Errors
-    /// Rejects a malformed root and propagates allocation failures when decoding its entries
-    /// or inserting the decoded node into the path.
+    /// Rejects a malformed root and propagates allocation failures when decoding or
+    /// retaining a nonempty root.
     pub(crate) fn new(
         root: &InodeExtentRoot,
         block_size: BlockSize,
@@ -1099,7 +1148,11 @@ impl ExtentMappingCursor {
     ) -> Result<Self> {
         let root = MappingNode::decode(root.bytes(), None, NodeRoute::ROOT, None)?;
         let mut path = Vec::new();
-        path.try_push(root)?;
+        if root.depth != 0
+            || !matches!(&root.entries, MappingEntries::Leaf(extents) if extents.is_empty())
+        {
+            path.try_push(root)?;
+        }
         Ok(Self {
             path,
             block_size,
@@ -1147,7 +1200,9 @@ impl ExtentMappingCursor {
             NonZeroU64::MIN,
             reader,
         )?;
-        let node = self.path.last().ok_or(Error::InvalidExtentTree)?;
+        let Some(node) = self.path.last() else {
+            return Ok(0);
+        };
         let extents = node.entries.leaf_slice().ok_or(Error::InvalidExtentTree)?;
         Ok(extents.last().map_or(0, |extent| extent.end_logical()))
     }
@@ -1169,6 +1224,19 @@ impl ExtentMappingCursor {
             ExtentBlockRun::Hole { .. } => BlockMapping::Hole,
         })
     }
+    /// Clips a hole to the original routing boundary and the caller's maximum.
+    /// # Errors
+    /// Rejects a logical coordinate at or beyond the exclusive boundary.
+    fn hole_until(end: u64, logical: LogicalBlock, maximum: NonZeroU64) -> Result<ExtentBlockRun> {
+        let blocks = NonZeroU64::new(
+            end.checked_sub(logical.as_u64())
+                .ok_or(Error::InvalidExtentTree)?
+                .min(maximum.get()),
+        )
+        .ok_or(Error::InvalidExtentTree)?;
+        Ok(ExtentBlockRun::Hole { blocks })
+    }
+
     /// Reads only the missing descendants of the selected coordinate.
     /// # Errors
     /// Rejects invalid routing, cyclic paths and inconsistent run bounds. Loading a missing
@@ -1179,6 +1247,9 @@ impl ExtentMappingCursor {
         maximum: NonZeroU64,
         reader: &mut impl ExtentNodeReader,
     ) -> Result<ExtentBlockRun> {
+        if self.path.is_empty() {
+            return Self::hole_until(NodeRoute::ROOT.end(), logical, maximum);
+        }
         let mut level = 0_usize;
         loop {
             let node = self.path.get(level).ok_or(Error::InvalidExtentTree)?;
@@ -1227,13 +1298,7 @@ impl ExtentMappingCursor {
                     let end = extents
                         .get(index)
                         .map_or(node.upper, |extent| extent.logical_start().as_u64());
-                    let blocks = NonZeroU64::new(
-                        end.checked_sub(logical.as_u64())
-                            .ok_or(Error::InvalidExtentTree)?
-                            .min(maximum.get()),
-                    )
-                    .ok_or(Error::InvalidExtentTree)?;
-                    return Ok(ExtentBlockRun::Hole { blocks });
+                    return Self::hole_until(end, logical, maximum);
                 }
             };
             let index = branches.partition_point(|(key, _)| *key <= logical.as_u32());
@@ -1241,13 +1306,7 @@ impl ExtentMappingCursor {
                 let end = branches
                     .first()
                     .map_or(node.upper, |(key, _)| u64::from(*key));
-                let blocks = NonZeroU64::new(
-                    end.checked_sub(logical.as_u64())
-                        .ok_or(Error::InvalidExtentTree)?
-                        .min(maximum.get()),
-                )
-                .ok_or(Error::InvalidExtentTree)?;
-                return Ok(ExtentBlockRun::Hole { blocks });
+                return Self::hole_until(end, logical, maximum);
             };
             let (lower, block) = branches
                 .get(selected)
