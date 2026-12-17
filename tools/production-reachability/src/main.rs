@@ -10,7 +10,7 @@ use alloc::{
     vec::Vec,
 };
 use artifact_identity::{ArtifactIdentity, BuildIdentity};
-use core::fmt;
+use core::{borrow::Borrow, fmt, ops::Deref};
 use std::{env, fs, io, path::PathBuf, process::ExitCode};
 
 mod stack;
@@ -1678,17 +1678,19 @@ impl IrModule {
             if violations.len() >= MAX_REPORTED_VIOLATIONS {
                 break;
             }
-            let mut predecessors = BTreeMap::from([(root.clone(), None)]);
-            let mut queue = VecDeque::from([root.clone()]);
+            let root = root.as_str();
+            let mut predecessors = BTreeMap::from([(root, None)]);
+            let mut queue = VecDeque::from([root]);
             'search: while let Some(caller) = queue.pop_front() {
-                let node = self.functions.get(&caller).ok_or_else(|| {
+                let node = self.functions.get(caller).ok_or_else(|| {
                     GateError::InvalidIr(format!(
                         "operation stack audit function {caller} is absent"
                     ))
                 })?;
                 for callee in &node.direct_calls {
+                    let callee = callee.as_str();
                     if callee == root {
-                        let mut path = display_path(&caller, &predecessors, &self.functions)?;
+                        let mut path = display_path(caller, &predecessors, &self.functions)?;
                         path.push(function.display.clone());
                         violations.push(Violation {
                             category: "recursive operation execution",
@@ -1701,7 +1703,7 @@ impl IrModule {
                         && OperationStackPhase::from_display(&callee.display)
                             .is_some_and(|callee_phase| phase.conflicts_with(callee_phase))
                     {
-                        let mut path = display_path(&caller, &predecessors, &self.functions)?;
+                        let mut path = display_path(caller, &predecessors, &self.functions)?;
                         path.push(callee.display.clone());
                         violations.push(Violation {
                             category: "nested operation execution phases",
@@ -1710,8 +1712,8 @@ impl IrModule {
                         break 'search;
                     }
                     if !predecessors.contains_key(callee) {
-                        predecessors.insert(callee.clone(), Some(caller.clone()));
-                        queue.push_back(callee.clone());
+                        predecessors.insert(callee, Some(caller));
+                        queue.push_back(callee);
                     }
                 }
             }
@@ -2652,9 +2654,9 @@ fn bugcheck_predecessor_is_allowed(
 ///
 /// Returns an invalid-IR error when the predecessor graph has a missing node or
 /// a cycle.
-fn display_path(
+fn display_path<Symbol: Borrow<str> + Deref<Target = str> + Ord>(
     terminal: &str,
-    predecessors: &BTreeMap<String, Option<String>>,
+    predecessors: &BTreeMap<Symbol, Option<Symbol>>,
     functions: &BTreeMap<String, Function>,
 ) -> GateResult<Vec<String>> {
     let mut reversed = Vec::new();
