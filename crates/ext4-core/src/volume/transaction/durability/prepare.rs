@@ -55,6 +55,8 @@ impl ReservedMutation {
         if !self.resolved.is_current(coordinator) {
             return Err(Error::ClusterReferenceConflict);
         }
+        // These snapshots were available on the reservation, not to commit preparation.
+        drop(self.resolved.node_metadata_updates);
         let version_publication =
             coordinator.prepare_version_publication(&self.resolved.observed)?;
         // Publication owns the slot increments; snapshot preparation no longer needs the inputs.
