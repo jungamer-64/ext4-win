@@ -2022,6 +2022,21 @@ impl EpochReadView<'_, '_> {
                 .read_copied_exact_unstamped(reference.size, || {
                     block_size.offset_of(physical_start)
                 })?
+        } else if reference.size <= MAX_READ_WINDOW_BYTES
+            && !size.is_multiple_of(block_bytes)
+            && self.tracks_read_observations()
+            && self.device.exact_reads_are_passthrough()
+            && let Some(blocks) = round_up_div(size, block_bytes)
+                .ok()
+                .and_then(NonZeroU64::new)
+            && let Some(physical_start) =
+                ExtentMappingCursor::single_initialized_root_prefix_origin(root, blocks)
+        {
+            // The rounded run covers this window, but the unstamped read omits its trailing padding.
+            self.device
+                .read_copied_exact_unstamped(reference.size, || {
+                    block_size.offset_of(physical_start)
+                })?
         } else {
             let mut mapping = ExtentMappingCursor::new(
                 root,

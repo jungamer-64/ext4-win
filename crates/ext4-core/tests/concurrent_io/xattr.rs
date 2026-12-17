@@ -4,10 +4,24 @@ use super::*;
 
 #[test]
 fn committed_single_extent_attribute_returns_the_full_block() -> Result<()> {
+    check_committed_single_extent_attribute(b"one-block", 4096)
+}
+
+#[test]
+fn committed_single_extent_attribute_reads_exact_partial_value_bytes() -> Result<()> {
+    for length in [4097, 8193] {
+        check_committed_single_extent_attribute(b"partial-run", length)?;
+    }
+    Ok(())
+}
+
+/// Compares the committed overlay and checkpointed forms of one initialized value-inode run.
+fn check_committed_single_extent_attribute(name: &[u8], length: usize) -> Result<()> {
+    const WIDTH: usize = 4096;
     let mut fixture = fixture_with_incompatible_features(0x400)?;
     let node = NodeId::File(fixture.a);
-    let name = XattrName::new(XattrNamespace::User, b"one-block")?;
-    let mut payload = [0x71; 4096];
+    let name = XattrName::new(XattrNamespace::User, name)?;
+    let mut payload = vec![0x71; length];
     *payload.first_mut().ok_or(Error::DeviceRange)? = 0x21;
     *payload.last_mut().ok_or(Error::DeviceRange)? = 0x42;
     let binding = fixture_inode_offset(&fixture.disk, node)?
@@ -28,7 +42,7 @@ fn committed_single_extent_attribute_returns_the_full_block() -> Result<()> {
             let staged = pass.staged_xattrs(node)?;
             assert_eq!(
                 staged.get(&name).ok_or(Error::InvalidXattr)?.bytes(),
-                payload
+                payload.as_slice()
             );
             Ok(())
         },
@@ -72,7 +86,7 @@ fn committed_single_extent_attribute_returns_the_full_block() -> Result<()> {
     let overlaid = fixture
         .read(|pass| pass.read_xattr(node, &name))?
         .ok_or(Error::InvalidXattr)?;
-    assert_eq!(overlaid.bytes(), payload);
+    assert_eq!(overlaid.bytes(), payload.as_slice());
 
     drop(checkpoint);
     fixture.remount()?;
@@ -81,18 +95,39 @@ fn committed_single_extent_attribute_returns_the_full_block() -> Result<()> {
     let disk = &fixture.disk.filesystem;
     let value_inode = fixture_u32(disk, binding)?;
     assert_ne!(value_inode, 0);
+    let slot = value_inode.checked_sub(1).ok_or(Error::InvalidInode)?;
+    assert!(slot < fixture_u32(disk, 1064)?);
     let table = usize::try_from(fixture_u32(disk, 4104)?).map_err(|_| Error::ArithmeticOverflow)?;
-    let value_offset = table * 4096
-        + usize::try_from(value_inode - 1).map_err(|_| Error::ArithmeticOverflow)? * 256;
-    assert_eq!(fixture_u32(disk, value_offset + 40)?, 0x0001_f30a);
-    assert_eq!(fixture_u32(disk, value_offset + 44)? >> 16, 0);
-    assert_eq!(fixture_u32(disk, value_offset + 52)?, 0);
-    assert_eq!(fixture_u32(disk, value_offset + 56)?, 1);
+    let slot = usize::try_from(slot).map_err(|_| Error::ArithmeticOverflow)?;
+    let value_offset = table
+        .checked_mul(WIDTH)
+        .and_then(|base| {
+            slot.checked_mul(256)
+                .and_then(|delta| base.checked_add(delta))
+        })
+        .ok_or(Error::ArithmeticOverflow)?;
+    let raw = disk.get(value_offset..).ok_or(Error::InvalidInode)?;
+    let size = u32::try_from(length).map_err(|_| Error::ArithmeticOverflow)?;
+    let blocks = u32::try_from(length.div_ceil(WIDTH)).map_err(|_| Error::ArithmeticOverflow)?;
+    assert_eq!(fixture_u32(raw, 4)?, size);
+    assert_eq!(fixture_u32(raw, 108)?, 0);
+    assert_eq!(fixture_u32(raw, 40)?, 0x0001_f30a);
+    assert_eq!(fixture_u32(raw, 44)? >> 16, 0);
+    assert_eq!(fixture_u32(raw, 52)?, 0);
+    assert_eq!(fixture_u32(raw, 56)?, blocks);
+    let physical = usize::try_from(fixture_u32(raw, 60)?)
+        .ok()
+        .and_then(|block| block.checked_mul(WIDTH))
+        .ok_or(Error::ArithmeticOverflow)?;
+    assert_eq!(
+        disk.get(physical..).and_then(|bytes| bytes.get(..length)),
+        Some(payload.as_slice()),
+    );
 
     let value = fixture
         .read(|pass| pass.read_xattr(node, &name))?
         .ok_or(Error::InvalidXattr)?;
-    assert_eq!(value.bytes(), payload);
+    assert_eq!(value.bytes(), payload.as_slice());
     Ok(())
 }
 
