@@ -336,6 +336,126 @@ fn folded_lookup_and_resumed_htree_enumeration_publish_the_stored_spelling() -> 
 }
 
 #[test]
+fn mounted_casefold_htree_fitting_insert_and_split_preserve_routes() -> Result<()> {
+    let mut fixture = casefold_fixture(0x8000, 0)?;
+    let directory = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let directory = pass.create_directory(
+            root,
+            &Ext4Name::new(b"folded-insertion")?,
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+        )?;
+        pass.set_directory_casefold(directory, DirectoryCasefold::Enabled)?;
+        Ok(directory.id())
+    })?;
+    let mut bindings = add_long_folded_htree_names(&mut fixture, directory, 0..40)?;
+    fixture.remount()?;
+    let before = folded_htree_leaf_shape(&fixture.disk, directory)?;
+    let short = Ext4Name::new("Stra\u{00df}e-fit".as_bytes())?;
+    let fit = fixture.mutate(|pass| {
+        let directory = pass.directory(directory)?;
+        Ok(pass
+            .create_file(
+                directory,
+                &short,
+                NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+            )?
+            .id())
+    })?;
+    fixture.remount()?;
+    assert_eq!(folded_htree_leaf_shape(&fixture.disk, directory)?, before);
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(directory, &Ext4Name::new(b"STRASSE-FIT")?))?,
+        ChildLookup::Found(child) if child.name() == &short && *child.node() == NodeId::File(fit)
+    ));
+
+    bindings.extend(add_long_folded_htree_names(
+        &mut fixture,
+        directory,
+        40..80,
+    )?);
+    fixture.remount()?;
+    let grown = folded_htree_leaf_shape(&fixture.disk, directory)?;
+    assert_eq!(grown.1, before.1);
+    assert!(grown.0 > before.0);
+    assert!(grown.2 > before.2);
+    for (index, (stored, file)) in bindings.into_iter().enumerate() {
+        let alias = Ext4Name::new(format!("STRASSE-{index:02}-{}", "X".repeat(180)).as_bytes())?;
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(directory, &alias))?,
+            ChildLookup::Found(child) if child.name() == &stored && *child.node() == NodeId::File(file)
+        ));
+    }
+    let mut reader = DirectoryReader::new(directory, DirectoryScanCursor::start());
+    let mut seen = 0_usize;
+    while let Some(entry) = fixture.read(|pass| pass.next_directory_entry(&mut reader))? {
+        if !matches!(entry.entry().name().bytes(), b"." | b"..") {
+            seen = seen.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+        }
+    }
+    assert_eq!(seen, 81);
+    Ok(())
+}
+
+/// Populates a valid directory with naturally folded names large enough to exercise HTree splits.
+/// # Errors
+/// Returns name, insertion, commit or checkpoint errors from the fixture.
+fn add_long_folded_htree_names(
+    fixture: &mut Fixture,
+    directory: DirectoryNodeId,
+    indexes: core::ops::Range<u32>,
+) -> Result<Vec<(Ext4Name, FileNodeId)>> {
+    fixture.mutate(|pass| {
+        let directory = pass.directory(directory)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        let mut bindings = Vec::new();
+        for index in indexes.clone() {
+            let name =
+                Ext4Name::new(format!("Stra\u{00df}e-{index:02}-{}", "x".repeat(180)).as_bytes())?;
+            let file = pass.create_file(directory, &name, metadata)?;
+            bindings.push((name, file.id()));
+        }
+        Ok(bindings)
+    })
+}
+
+/// Reads the directory's size, physical root and zero-level leaf-route count directly from RAM.
+/// # Errors
+/// Returns fixture field or extent-offset errors.
+/// # Panics
+/// Panics if the fixture stops exercising an unencrypted, computed-folded, zero-level HTree.
+fn folded_htree_leaf_shape(disk: &Disk, directory: DirectoryNodeId) -> Result<(u32, u64, u32)> {
+    let inode = fixture_inode_offset(disk, NodeId::Directory(directory))?;
+    let field = |offset| {
+        fixture_u32(
+            &disk.filesystem,
+            inode.checked_add(offset).ok_or(Error::ArithmeticOverflow)?,
+        )
+    };
+    assert_eq!(field(32)? & 0x4000_1800, 0x4000_1000);
+    assert_eq!(field(40)? & 0xffff, 0xf30a);
+    assert_eq!(field(44)? >> 16, 0);
+    assert_eq!(field(52)?, 0);
+    let first = (u64::from(field(56)? >> 16) << 32) | u64::from(field(60)?);
+    let offset = usize::try_from(first)
+        .map_err(|_| Error::ArithmeticOverflow)?
+        .checked_mul(4096)
+        .ok_or(Error::ArithmeticOverflow)?;
+    let root = |field| {
+        fixture_u32(
+            &disk.filesystem,
+            offset.checked_add(field).ok_or(Error::ArithmeticOverflow)?,
+        )
+    };
+    let info = root(28)?;
+    assert_ne!(info & 0xff, 6);
+    assert_eq!(info & 0x00ff_0000, 0);
+    let routes = root(32)? >> 16;
+    assert!(routes >= 2);
+    Ok((field(4)?, first, routes))
+}
+
+#[test]
 fn casefold_htree_routes_aliases_and_preserves_invalid_encoding_policy() -> Result<()> {
     let mut fixture = casefold_fixture(0x8000, 0)?;
     let directory = fixture.mutate(|pass| {

@@ -7,7 +7,7 @@ use crate::disk::checksum::ext4_crc32c;
 use crate::disk::endian::{DiskOffset, le_u16, le_u32, put_le_u16, put_le_u32};
 use crate::disk_format::directory_hash::{DirectoryHash, DirectoryHashScheme};
 use crate::disk_format::inode::InodeId;
-use crate::disk_format::name::Ext4Name;
+use crate::disk_format::name::{Ext4Name, NameSemantics};
 use crate::disk_format::superblock::{
     ChecksumSeed, DirectoryHashSeed, DirectoryHashSignedness, DirectoryHashVersion,
 };
@@ -818,6 +818,55 @@ impl DirectoryBlock {
         self.check_bytewise_htree_leaf(scheme, || Ok(range), |_| Ok(()))
     }
 
+    /// Proves an ordinary folded insertion fits before validating the routed hashes without
+    /// owning leaf names. A missing slot or duplicate leaves the original path authoritative.
+    /// # Errors
+    /// Returns invalid entry framing, checksum, normalization or route failures.
+    pub(crate) fn validate_fitting_folded_htree_leaf(
+        &self,
+        entry: &DirectoryEntry,
+        scheme: DirectoryHashScheme,
+        range: HtreeHashRange,
+        names: NameSemantics,
+    ) -> Result<bool> {
+        if self.encoding != DirectoryEntryEncoding::Standard
+            || !matches!(names, NameSemantics::Folded(_))
+        {
+            return Ok(false);
+        }
+        self.verify_leaf_checksum()?;
+        let bytes = self
+            .bytes
+            .get(..self.live_limit()?)
+            .ok_or(Error::InvalidDirectoryEntry)?;
+        entry.require_encoding(self.encoding)?;
+        let needed = entry.encoded_len()?;
+        let mut fits = false;
+        let mut duplicate = false;
+        self.visit_leaf_records(bytes, |record| {
+            let used = if let Some(live) = record.entry {
+                duplicate |= live.name() == entry.name().bytes();
+                self.encoding.record_len(live.name())?
+            } else {
+                0
+            };
+            fits |= record
+                .length
+                .checked_sub(used)
+                .ok_or(Error::InvalidDirectoryEntry)?
+                >= needed;
+            Ok(())
+        })?;
+        if !fits || duplicate {
+            return Ok(false);
+        }
+
+        self.validate_computed_htree_hashes(bytes, range, |raw| {
+            Ok(names.hash_name_bytes(raw, scheme)?.major)
+        })?;
+        Ok(true)
+    }
+
     /// Authenticates and decodes the full leaf before checking its dot and hash boundaries.
     /// The decode callback may retain local data, but its caller may only use it on success.
     /// # Errors
@@ -836,7 +885,18 @@ impl DirectoryBlock {
         self.visit_leaf_entries(bytes, decoded)?;
         // Match the owned path's error order. Route checks follow all record decoding,
         // and every live name must belong to the range even after an exact hit.
-        let range = range()?;
+        self.validate_computed_htree_hashes(bytes, range()?, |raw| Ok(scheme.hash(raw).major))
+    }
+
+    /// Checks non-dot, unhashed records in physical order after complete leaf authentication.
+    /// # Errors
+    /// Returns the first invalid record, name, hash or routed interval failure.
+    fn validate_computed_htree_hashes(
+        &self,
+        bytes: &[u8],
+        range: HtreeHashRange,
+        mut hash: impl FnMut(&[u8]) -> Result<u32>,
+    ) -> Result<()> {
         self.visit_leaf_entries(bytes, |entry| {
             let DirectoryEntryNameView::Unhashed(raw) = entry.name else {
                 return Err(Error::InvalidDirectoryEntry);
@@ -844,7 +904,7 @@ impl DirectoryBlock {
             if matches!(raw, b"." | b"..") {
                 return Err(Error::InvalidDirectoryEntry);
             }
-            range.validate_hash(scheme.hash(raw).major)
+            range.validate_hash(hash(raw)?)
         })
     }
 
@@ -856,12 +916,26 @@ impl DirectoryBlock {
         bytes: &[u8],
         mut visit: impl FnMut(DirectoryEntryView<'_>) -> Result<()>,
     ) -> Result<()> {
-        let mut offset = 0_usize;
-        while offset < bytes.len() {
-            let record = decode_record_at(bytes, offset, self.encoding)?;
+        self.visit_leaf_records(bytes, |record| {
             if let Some(entry) = record.entry {
                 visit(entry)?;
             }
+            Ok(())
+        })
+    }
+
+    /// Traverses all checked live and free records in physical order.
+    /// # Errors
+    /// Propagates framing, traversal arithmetic or visitor failures.
+    fn visit_leaf_records(
+        &self,
+        bytes: &[u8],
+        mut visit: impl FnMut(DirectoryRecordView<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let mut offset = 0_usize;
+        while offset < bytes.len() {
+            let record = decode_record_at(bytes, offset, self.encoding)?;
+            visit(record)?;
             offset = offset
                 .checked_add(record.length)
                 .ok_or(Error::ArithmeticOverflow)?;
@@ -1782,6 +1856,69 @@ mod tests {
                 );
                 assert_eq!(block.contains_name(&name)?, expected.is_some());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn folded_htree_fit_uses_owned_names_route_and_preserves_split_and_duplicate_paths()
+    -> Result<()> {
+        let scheme = DirectoryHashScheme::from_metadata(
+            DirectoryHashSeed::from_words([1, 2, 3, 4]),
+            DirectoryHashVersion::HalfMd4,
+            DirectoryHashSignedness::Signed,
+        );
+        let checksum = DirectoryChecksum::metadata_csum(ChecksumSeed::from_u32(7), inode(2)?, 0);
+        let encoding = DirectoryEntryEncoding::Standard;
+        let entries = [
+            DirectoryEntry::new(
+                inode(12)?,
+                &Ext4Name::new("Stra\u{00df}e".as_bytes())?,
+                DirectoryEntryKind::File,
+            )?,
+            DirectoryEntry::new(
+                inode(13)?,
+                &Ext4Name::new("\u{00c9}clair".as_bytes())?,
+                DirectoryEntryKind::File,
+            )?,
+        ];
+        let candidate = DirectoryEntry::new(
+            inode(14)?,
+            &Ext4Name::new(b"ALPHA")?,
+            DirectoryEntryKind::File,
+        )?;
+        let range = HtreeHashRange::root();
+        for flags in [0, 1] {
+            let names = NameSemantics::from_encoding(1, flags)?;
+            let mut leaf = DirectoryBlock::from_entries(1024, checksum, &entries, encoding)?;
+            range.validate_leaf(
+                &leaf.entries()?,
+                DirectoryIndexHash::Computed(scheme),
+                names,
+            )?;
+            assert!(leaf.validate_fitting_folded_htree_leaf(&candidate, scheme, range, names)?);
+            assert!(leaf.insert(&candidate)?);
+            assert!(!leaf.validate_fitting_folded_htree_leaf(&candidate, scheme, range, names)?);
+            range.validate_leaf(
+                &leaf.entries()?,
+                DirectoryIndexHash::Computed(scheme),
+                names,
+            )?;
+            assert_eq!(leaf.find_name(candidate.name())?.as_ref(), Some(&candidate));
+
+            let long = |id, byte| {
+                DirectoryEntry::new(
+                    inode(id)?,
+                    &Ext4Name::new(&[byte; 255])?,
+                    DirectoryEntryKind::File,
+                )
+            };
+            let crowded = [long(20, b'a')?, long(21, b'b')?, long(22, b'c')?];
+            let mut leaf = DirectoryBlock::from_entries(1024, checksum, &crowded, encoding)?;
+            let extra = long(23, b'd')?;
+            assert!(!leaf.validate_fitting_folded_htree_leaf(&extra, scheme, range, names)?);
+            assert!(!leaf.insert(&extra)?);
+            assert_eq!(leaf.entries()?, crowded);
         }
         Ok(())
     }

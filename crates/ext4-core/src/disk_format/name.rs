@@ -180,7 +180,18 @@ impl NameSemantics {
         name: &Ext4Name,
         scheme: super::directory_hash::DirectoryHashScheme,
     ) -> Result<super::directory_hash::DirectoryHash> {
-        Ok(scheme.hash(self.key(name.bytes())?.bytes()))
+        self.hash_name_bytes(name.bytes(), scheme)
+    }
+
+    /// Uses the same comparison-key hash for a stored name whose record was already validated.
+    /// # Errors
+    /// Returns invalid encoding or comparison-key allocation failure.
+    pub(crate) fn hash_name_bytes(
+        self,
+        bytes: &[u8],
+        scheme: super::directory_hash::DirectoryHashScheme,
+    ) -> Result<super::directory_hash::DirectoryHash> {
+        Ok(scheme.hash(self.key(bytes)?.bytes()))
     }
 }
 

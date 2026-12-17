@@ -1616,7 +1616,19 @@ impl MetadataMutation<'_, '_> {
         {
             leaf.validate_bytewise_htree_leaf(scheme, range)?;
             (None, NameSemantics::Bytewise)
+        } else if let DirectoryIndexHash::Computed(scheme) = context.hash
+            && parent_inode.flags().has_casefold()
+            && !parent_inode.protection().is_encrypted()
+            && !parent_inode.protection().is_verity()
+            && let Ok(names @ NameSemantics::Folded(_)) =
+                self.volume.superblock.name_semantics(parent_inode)
+            && leaf
+                .validate_fitting_folded_htree_leaf(&entry, scheme, range, names)
+                .unwrap_or(false)
+        {
+            (None, names)
         } else {
+            // Splits and inconclusive probes keep owned decoding before route validation.
             let entries = leaf.entries()?;
             let names = self.volume.superblock.name_semantics(parent_inode)?;
             range.validate_leaf(&entries, context.hash, names)?;
