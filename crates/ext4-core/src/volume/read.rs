@@ -14,7 +14,7 @@ use crate::disk::storage::OperationDevice;
 use crate::disk_format::acl::{AclKind, Ext4Access};
 use crate::disk_format::dir::{
     DirectoryBlock, DirectoryChecksum, DirectoryEntry as RawDirectoryEntry, DirectoryEntryEncoding,
-    DirectoryIndexHash, DxIndex, HtreeRoot,
+    DirectoryIndexHash, DirectoryRecord, DxIndex, HtreeRoot,
 };
 use crate::disk_format::directory_hash::{DirectoryHash, DirectoryHashScheme};
 use crate::disk_format::extent::{
@@ -851,6 +851,38 @@ impl EpochReadView<'_, '_> {
             self.directory_checksum(inode),
             DirectoryEntryEncoding::for_inode(inode),
         ))
+    }
+
+    /// Reads a mapped linear leaf with the original owned-record resume semantics.
+    /// # Errors
+    /// Returns mapping, metadata read, checksum, record or allocation failures.
+    pub(super) fn read_linear_directory_records(
+        &mut self,
+        inode: &Inode,
+        tree: &mut ExtentMappingCursor,
+        logical: LogicalBlock,
+        start: u32,
+    ) -> Result<Vec<DirectoryRecord>> {
+        let physical = self.directory_logical_block_address(inode, tree, logical)?;
+        if self.tracks_read_observations()
+            && !inode.protection().is_encrypted()
+            && !inode.protection().is_verity()
+            && !inode.flags().has_casefold()
+            && let Some(bytes) = self
+                .device
+                .resident_metadata_block(physical, self.superblock.block_size())
+            && let Ok(records) = DirectoryBlock::records_from_image(
+                bytes,
+                self.directory_checksum(inode),
+                DirectoryEntryEncoding::for_inode(inode),
+                start,
+            )
+        {
+            return Ok(records);
+        }
+        // A failed resident probe still uses the copying path's original error order.
+        self.read_mapped_directory_block(inode, physical)?
+            .records_from(start)
     }
 
     /// Finds an ordinary bytewise name, borrowing a proved resident block before the owned read.

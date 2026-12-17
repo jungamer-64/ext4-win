@@ -567,12 +567,12 @@ impl LinearWalk {
             return Ok(WalkStep::End);
         }
         let Some(records) = &mut self.records else {
-            let block = view.read_directory_logical_block(
+            let records = view.read_linear_directory_records(
                 directory.inode(),
                 mapping,
                 LogicalBlock::try_from(self.logical)?,
+                self.offset,
             )?;
-            let records = block.records_from(self.offset)?;
             self.records = Some(records.into_iter());
             return Ok(WalkStep::Progress);
         };

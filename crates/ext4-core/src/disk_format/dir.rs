@@ -723,15 +723,26 @@ impl DirectoryBlock {
     /// Rejects a bad checksum or invalid record anywhere in the leaf, including before the
     /// resume offset. Offset arithmetic or retaining the selected entries can also fail.
     pub(crate) fn records_from(&self, start: u32) -> Result<Vec<DirectoryRecord>> {
-        self.verify_leaf_checksum()?;
-        let bytes = self
-            .bytes
-            .get(..self.live_limit()?)
+        Self::records_from_image(&self.bytes, self.checksum, self.encoding, start)
+    }
+
+    /// Applies the same leaf validation and resume coordinate to an immutable image.
+    /// # Errors
+    /// Returns checksum, record, offset or allocation failures from the full leaf walk.
+    pub(crate) fn records_from_image(
+        bytes: &[u8],
+        checksum: DirectoryChecksum,
+        encoding: DirectoryEntryEncoding,
+        start: u32,
+    ) -> Result<Vec<DirectoryRecord>> {
+        checksum.verify_dirent_tail(bytes)?;
+        let bytes = bytes
+            .get(..checksum.dirent_live_limit(bytes.len())?)
             .ok_or(Error::InvalidDirectoryEntry)?;
         let mut records = Vec::new();
         let mut offset = 0_usize;
         while offset < bytes.len() {
-            let record = decode_record_at(bytes, offset, self.encoding)?;
+            let record = decode_record_at(bytes, offset, encoding)?;
             if let Some(entry) = record.entry {
                 let position = u32::try_from(offset).map_err(|_| Error::ArithmeticOverflow)?;
                 if position >= start {

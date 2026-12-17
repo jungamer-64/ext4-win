@@ -644,6 +644,122 @@ fn linear_directory_resumes_each_entry_from_saved_cursor() -> Result<()> {
 }
 
 #[test]
+fn registered_linear_directory_pages_match_disabled_cache() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let root = DirectoryNodeId::ROOT;
+    let names = [
+        Ext4Name::new(b"cache-alpha")?,
+        Ext4Name::new(&[b'q'; 255])?,
+        Ext4Name::new("cache-候補".as_bytes())?,
+    ];
+    let ids = fixture.mutate(|pass| {
+        let directory = pass.directory(root)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        let mut ids = Vec::new();
+        for name in &names {
+            ids.push(pass.create_file(directory, name, metadata)?.id());
+        }
+        Ok(ids)
+    })?;
+    fixture.remount()?;
+    let block = fitting_linear_root_block(&fixture.disk)?;
+    let inode = fixture_inode_offset(&fixture.disk, NodeId::Directory(root))?;
+    let flags = inode.checked_add(32).ok_or(Error::ArithmeticOverflow)?;
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, flags)? & 0x4010_1800,
+        0
+    );
+    assert_eq!(fixture.epoch.geometry().block_size().bytes(), 4096);
+
+    let effects = fixture.disk.storage_effects;
+    let (registered, end) = resumed_linear_pages(&mut fixture, root)?;
+    let sought = registered
+        .iter()
+        .find(|record| record.entry().name().bytes().len() == 255)
+        .ok_or(Error::InvalidDirectoryEntry)?;
+    let mut seek = DirectoryScanCursor::start();
+    seek.seek_ordinal(sought.ordinal());
+    let mut reader = DirectoryReader::new(root, seek);
+    assert_eq!(
+        fixture
+            .read(|pass| pass.next_directory_entry(&mut reader))?
+            .as_ref(),
+        Some(sought)
+    );
+    assert_eq!(reader.cursor(), sought.next_cursor());
+
+    fixture.cache = MetadataCache::default();
+    let (disabled, disabled_end) = resumed_linear_pages(&mut fixture, root)?;
+    let mut reader = DirectoryReader::new(root, seek);
+    assert_eq!(
+        fixture
+            .read(|pass| pass.next_directory_entry(&mut reader))?
+            .as_ref(),
+        Some(sought)
+    );
+    assert_eq!(reader.cursor(), sought.next_cursor());
+    assert_eq!(registered, disabled);
+    assert_eq!(end, disabled_end);
+    assert_eq!(fitting_linear_root_block(&fixture.disk)?, block);
+    assert_eq!(fixture.disk.storage_effects, effects);
+
+    let mut expected = names.iter().zip(ids);
+    for record in &registered {
+        if names.contains(record.entry().name()) {
+            let (name, file) = expected.next().ok_or(Error::InvalidDirectoryEntry)?;
+            assert_eq!(record.entry().name(), name);
+            assert_eq!(
+                record.entry().target(),
+                DirectoryEntryTarget::Node(NodeId::File(file))
+            );
+        }
+    }
+    assert!(expected.next().is_none());
+    Ok(())
+}
+
+/// Restarts each page at the prior owned cursor, including a second read at the terminal cursor.
+/// # Errors
+/// Returns the underlying scan failure or a fixture that does not finish in the bounded page count.
+/// # Panics
+/// If the records, live ordinal or terminal observation do not agree.
+fn resumed_linear_pages(
+    fixture: &mut Fixture,
+    directory: DirectoryNodeId,
+) -> Result<(Vec<ScannedDirectoryEntry>, DirectoryScanCursor)> {
+    let mut cursor = DirectoryScanCursor::start();
+    let mut entries = Vec::new();
+    for _ in 0..16 {
+        let mut reader = DirectoryReader::new(directory, cursor);
+        let page = fixture.read(|pass| pass.next_directory_entry(&mut reader))?;
+        let Some(record) = page else {
+            let end = *reader.cursor();
+            assert_eq!(end.ordinal(), cursor.ordinal());
+            let mut terminal = DirectoryReader::new(directory, end);
+            assert!(
+                fixture
+                    .read(|pass| pass.next_directory_entry(&mut terminal))?
+                    .is_none()
+            );
+            assert_eq!(terminal.cursor(), &end);
+            return Ok((entries, end));
+        };
+        assert_eq!(record.ordinal(), cursor.ordinal());
+        cursor = *record.next_cursor();
+        assert_eq!(reader.cursor(), &cursor);
+        assert_eq!(
+            cursor.ordinal(),
+            u64::try_from(entries.len())
+                .map_err(|_| Error::ArithmeticOverflow)?
+                .checked_add(1)
+                .ok_or(Error::ArithmeticOverflow)?
+        );
+        entries.push(record);
+    }
+    Err(Error::InvalidDirectoryEntry)
+}
+
+#[test]
 fn bytewise_linear_lookup_observes_staged_rename_and_remounted_bindings() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let root = DirectoryNodeId::ROOT;
