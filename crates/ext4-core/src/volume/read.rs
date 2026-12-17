@@ -14,7 +14,7 @@ use crate::disk::storage::OperationDevice;
 use crate::disk_format::acl::{AclKind, Ext4Access};
 use crate::disk_format::dir::{
     DirectoryBlock, DirectoryChecksum, DirectoryEntry as RawDirectoryEntry, DirectoryEntryEncoding,
-    DirectoryIndexHash, DirectoryRecord, DxIndex, HtreeRoot,
+    DirectoryIndexHash, DirectoryRecord, DxIndex, HtreeHashRange, HtreeRoot,
 };
 use crate::disk_format::directory_hash::{DirectoryHash, DirectoryHashScheme};
 use crate::disk_format::extent::{
@@ -27,7 +27,7 @@ use crate::disk_format::inode::{
     DirectoryStorageKind, Ext4Security, FileOffset, FileSize, Inode, InodeId, InodeKind,
     InodeStorage, ReadBytes,
 };
-use crate::disk_format::name::Ext4Name;
+use crate::disk_format::name::{Ext4Name, NameKey, NameSemantics};
 use crate::disk_format::superblock::{
     BlockGroupId, ClusterAddress, MetadataChecksum, Superblock, XattrMutationSupport,
 };
@@ -75,6 +75,32 @@ use super::node::DirectoryEntryTarget;
 
 use crate::SpecialInode;
 use crate::disk_format::inode::InodeInlineData;
+
+/// Matches a routing-admitted identity query without refolding the validated leaf names.
+/// # Errors
+/// Returns the same dot, stored-hash, normalization or range failure before any selection.
+fn find_folded_identity_name(
+    entries: Vec<RawDirectoryEntry>,
+    range: HtreeHashRange,
+    scheme: DirectoryHashScheme,
+    names: NameSemantics,
+    wanted: &Ext4Name,
+) -> Result<Option<RawDirectoryEntry>> {
+    let mut selected = None;
+    for (ordinal, entry) in entries.iter().enumerate() {
+        if matches!(entry.name().bytes(), b"." | b"..") || entry.stored_hash().is_some() {
+            return Err(Error::InvalidDirectoryEntry);
+        }
+        let key = names.key(entry.name().bytes())?;
+        range.validate_hash(scheme.hash(key.bytes()).major)?;
+        if selected.is_none() && key.bytes() == wanted.bytes() {
+            selected = Some(ordinal);
+        }
+    }
+    // Keep the leaf-local target check after every routed record, even on a miss.
+    drop(names.key(wanted.bytes())?);
+    Ok(selected.and_then(|ordinal| entries.into_iter().nth(ordinal)))
+}
 
 /// Casefold affects comparison and routing, not the spelling published after selection.
 /// Never use this projection check to choose a bytewise lookup.
@@ -1012,14 +1038,35 @@ impl EpochReadView<'_, '_> {
                     return Ok(Some(entry));
                 }
                 drop(root_block);
-                let major = query.major(hash, names)?;
+                let (major, identity_name) = match (query, hash, names) {
+                    (
+                        DirectoryLookup::Name(name),
+                        DirectoryIndexHash::Computed(scheme),
+                        NameSemantics::Folded(_),
+                    ) if !inode.protection().is_encrypted() => {
+                        let key = names.key(name.bytes())?;
+                        let identity = matches!(&key, NameKey::Identity(_)).then_some(name);
+                        (scheme.hash(key.bytes()).major, identity)
+                    }
+                    _ => (query.major(hash, names)?, None),
+                };
                 let mut path = HtreePath::new(index, depth, major, ())?;
                 self.complete_htree_descent(inode, &mut tree, &mut path)?;
                 loop {
                     let leaf = self.read_directory_logical_block(inode, &mut tree, path.leaf()?)?;
-                    let selected = match (query.plain_bytewise_name(inode), hash) {
-                        (Some(name), DirectoryIndexHash::Computed(scheme)) => {
+                    let selected = match (query.plain_bytewise_name(inode), hash, identity_name) {
+                        (Some(name), DirectoryIndexHash::Computed(scheme), _) => {
                             leaf.find_bytewise_htree_name(name, scheme, || path.hash_range())?
+                        }
+                        (None, DirectoryIndexHash::Computed(scheme), Some(name)) => {
+                            let entries = leaf.entries()?;
+                            find_folded_identity_name(
+                                entries,
+                                path.hash_range()?,
+                                scheme,
+                                names,
+                                name,
+                            )?
                         }
                         _ => {
                             let entries = leaf.entries()?;

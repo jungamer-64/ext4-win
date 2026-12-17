@@ -295,11 +295,21 @@ fn folded_lookup_and_resumed_htree_enumeration_publish_the_stored_spelling() -> 
     let inode = fixture_inode_offset(&fixture.disk, NodeId::Directory(directory))?;
     let flags = inode.checked_add(32).ok_or(Error::ArithmeticOverflow)?;
     assert_ne!(fixture_u32(&fixture.disk.filesystem, flags)? & 0x1000, 0);
-    let alias = Ext4Name::new(b"strasse")?;
-    assert!(
-        matches!(fixture.read(|pass| pass.lookup_child(directory, &alias))?,
-        ChildLookup::Found(child) if child.name() == &stored && *child.node() == NodeId::File(file))
-    );
+    for (bytes, should_match) in [
+        (b"strasse".as_slice(), true),
+        (b"absent-folded".as_slice(), false),
+        (b"STRASSE".as_slice(), true),
+    ] {
+        let alias = Ext4Name::new(bytes)?;
+        let result = fixture.read(|pass| pass.lookup_child(directory, &alias))?;
+        if should_match {
+            assert!(
+                matches!(result, ChildLookup::Found(child) if child.name() == &stored && *child.node() == NodeId::File(file))
+            );
+        } else {
+            assert!(matches!(result, ChildLookup::NotFound));
+        }
+    }
 
     let suffix_alias = Ext4Name::new("strasse\u{200d}".as_bytes())?;
     let folded = fixture.read(|pass| pass.lookup_child(directory, &suffix_alias))?;
