@@ -626,7 +626,7 @@ pub(crate) fn parse_vtable(line: &str) -> GateResult<Option<Vec<(u64, String)>>>
         let element_type = element_type.trim();
         let size = if element_type == "ptr" {
             if let Some(symbol) = symbol_references(value)?.first() {
-                slots.push((offset, symbol.clone()));
+                slots.push((offset, (*symbol).to_owned()));
             }
             8
         } else if let Some(count) = element_type

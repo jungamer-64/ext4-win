@@ -1417,7 +1417,7 @@ impl IrModule {
 
             let references = symbol_references(line)?;
             for reference in references {
-                let Some(reference) = self.function_reference(&reference)? else {
+                let Some(reference) = self.function_reference(reference)? else {
                     continue;
                 };
                 self.address_taken.insert(reference.clone());
@@ -1456,7 +1456,7 @@ impl IrModule {
         let references = symbol_references(line)?;
         let mut known_references = Vec::new();
         for reference in references {
-            if let Some(reference) = self.function_reference(&reference)? {
+            if let Some(reference) = self.function_reference(reference)? {
                 known_references.push(reference);
             }
         }
@@ -2264,7 +2264,7 @@ fn parse_alias_definition(line: &str) -> GateResult<Option<(String, String)>> {
             {
                 return Err(GateError::InvalidIr(format!("unmodeled alias: {line}")));
             }
-            return Ok(Some((symbol.clone(), target.clone())));
+            return Ok(Some(((*symbol).to_owned(), (*target).to_owned())));
         }
         if !matches!(
             token,
@@ -2291,12 +2291,12 @@ fn parse_alias_definition(line: &str) -> GateResult<Option<(String, String)>> {
     Ok(None)
 }
 
-/// Extracts all unquoted LLVM symbol references from one line.
+/// Borrows each unquoted LLVM symbol reference from one line, in scan order.
 ///
 /// # Errors
 ///
 /// Returns an invalid-IR error if a UTF-8 symbol boundary cannot be advanced.
-fn symbol_references(line: &str) -> GateResult<Vec<String>> {
+fn symbol_references(line: &str) -> GateResult<Vec<&str>> {
     let mut symbols = Vec::new();
     let mut remaining = line;
     while let Some(marker_position) = remaining.find('@') {
@@ -2312,7 +2312,7 @@ fn symbol_references(line: &str) -> GateResult<Vec<String>> {
         if symbol_length > 0
             && let Some(symbol) = after_marker.get(..symbol_length)
         {
-            symbols.push(symbol.to_owned());
+            symbols.push(symbol);
         }
         let consumed = marker_position
             .saturating_add(1)
@@ -3326,6 +3326,49 @@ entry:
         require(
             violation.path.join(" -> ") == "root -> work -> core::panicking::panic_fmt",
             "reachable panic path differed",
+        )
+    }
+
+    /// Ordinary symbol references keep lexical order and aliases become owned graph entries.
+    #[test]
+    fn ordinary_alias_references_preserve_order_and_owned_graph() -> Result<(), GateError> {
+        let line =
+            r#"  call void @callee(ptr @alias.name-$0, ptr @"quoted slot", ptr @alias.name-$0)"#;
+        require(
+            super::symbol_references(line)? == ["callee", "alias.name-$0", "alias.name-$0"],
+            "unquoted reference order or spelling differed",
+        )?;
+
+        let source = String::from(
+            "@alias.name-$0 = internal alias void (), ptr @leaf_name\n\
+             @slot = internal constant ptr @alias.name-$0\n\
+             define void @DriverEntry() {\n  call void @alias.name-$0()\n  ret void\n}\n\
+             define internal void @leaf_name() {\n  ret void\n}\n",
+        );
+        let mut module = IrModule::parse(&source)?;
+        drop(source);
+        let entry = module
+            .functions
+            .get(super::DRIVER_ENTRY)
+            .ok_or_else(|| GateError::InvalidIr("ordinary entry missing".to_owned()))?;
+        require(
+            module.aliases.get("alias.name-$0").map(String::as_str) == Some("leaf_name")
+                && entry
+                    .direct_calls
+                    .iter()
+                    .map(String::as_str)
+                    .eq(["leaf_name"])
+                && entry.edges.contains("leaf_name")
+                && module.address_taken.contains("leaf_name"),
+            "ordinary alias did not preserve the owned graph",
+        )?;
+        let report = module.analyze_root_reachability()?;
+        require(
+            report.function_count == 2
+                && report.reachable_count == 2
+                && report.address_taken_count == 1
+                && report.violations.is_empty(),
+            "ordinary alias changed the reachability report",
         )
     }
 
