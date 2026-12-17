@@ -505,29 +505,7 @@ impl MetadataMutation<'_, '_> {
             }
             xattr_storage::XattrValuePlacement::ExternalBlock => {
                 let block = if let Some(block) = old_block {
-                    let bytes = self.xattr_block_bytes(block)?;
-                    let refcount = xattr_storage::external_xattr_refcount(&bytes)?;
-                    if refcount == 1 {
-                        let mut references = Vec::new();
-                        for reference in xattr_storage::parse_external_xattr_block(
-                            &bytes,
-                            block,
-                            &self.volume.superblock,
-                        )?
-                        .attribute_references()
-                        {
-                            references.try_push(reference)?;
-                        }
-                        for reference in references {
-                            self.release_attribute_value(reference)?;
-                        }
-                        block
-                    } else {
-                        let next = self.allocate_cluster()?;
-                        self.release_cluster_reference(block)?;
-                        self.decrement_xattr_block_ref(block, bytes, refcount)?;
-                        next
-                    }
+                    self.xattr_block_for_replacement(block)?
                 } else {
                     self.allocate_cluster()?
                 };
@@ -538,6 +516,51 @@ impl MetadataMutation<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Prepares the destination block for a replacement external xattr image.
+    ///
+    /// The full staged single-owner image lends bytes only until its old value references
+    /// have been copied out. Shared blocks still need an owned image for the refcount rewrite.
+    /// # Errors
+    /// Propagates block reads, validation, allocation, or reference release failures.
+    fn xattr_block_for_replacement(&mut self, block: BlockAddress) -> Result<BlockAddress> {
+        let owned;
+        let bytes = match self.xattr_updates.get(block) {
+            Some(staged)
+                if u32::try_from(staged.len())
+                    .is_ok_and(|width| width == self.volume.superblock.block_size().bytes())
+                    && matches!(xattr_storage::external_xattr_refcount(staged), Ok(1)) =>
+            {
+                staged
+            }
+            staged => {
+                owned = match staged {
+                    Some(bytes) => memory::copied_slice(bytes)?,
+                    None => read_committed_xattr_image(&mut self.volume, block)?,
+                };
+                let refcount = xattr_storage::external_xattr_refcount(&owned)?;
+                if refcount != 1 {
+                    let next = self.allocate_cluster()?;
+                    self.release_cluster_reference(block)?;
+                    self.decrement_xattr_block_ref(block, owned, refcount)?;
+                    return Ok(next);
+                }
+                owned.as_slice()
+            }
+        };
+        let mut references = Vec::new();
+        for reference in
+            xattr_storage::parse_external_xattr_block(bytes, block, &self.volume.superblock)?
+                .attribute_references()
+        {
+            references.try_push(reference)?;
+        }
+        // Only detached references cross the next staged mutation.
+        for reference in references {
+            self.release_attribute_value(reference)?;
+        }
+        Ok(block)
     }
 
     /// Recounts all storage owned by the inode after replacing its xattrs.

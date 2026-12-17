@@ -133,6 +133,10 @@ fn staged_external_attributes_publish_latest_local_and_value_inode_bytes() -> Re
             .checked_mul(4096)
             .ok_or(Error::ArithmeticOverflow)?;
         assert_eq!(
+            fixture_u32(disk, start.checked_add(4).ok_or(Error::ArithmeticOverflow)?)?,
+            1
+        );
+        assert_eq!(
             fixture_u32(
                 disk,
                 start.checked_add(36).ok_or(Error::ArithmeticOverflow)?
