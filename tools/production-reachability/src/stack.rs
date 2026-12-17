@@ -22,7 +22,7 @@ use alloc::{
 use core::fmt;
 
 use super::{
-    Function, FunctionSignature, GateError, GateResult, IndirectCall, IrModule, Violation,
+    AddressTakenBySignature, Function, GateError, GateResult, IndirectCall, IrModule, Violation,
     parse_call_site, split_top_level, symbol_references,
 };
 
@@ -184,7 +184,7 @@ struct StackWalk<'module> {
     /// Linked frame sizes.
     frames: &'module LinkedFrames,
     /// Conservative targets of indirect calls that are not vtable dispatches.
-    signatures: BTreeMap<FunctionSignature, Vec<String>>,
+    signatures: AddressTakenBySignature<'module>,
     /// Completed functions.
     memo: BTreeMap<String, Depth>,
     /// Functions on the current traversal path, in call order.
@@ -207,7 +207,7 @@ impl IrModule {
         let mut walk = StackWalk {
             module: self,
             frames,
-            signatures: self.address_taken_by_signature(),
+            signatures: Self::address_taken_by_signature(&self.address_taken, &self.functions),
             memo: BTreeMap::new(),
             active: Vec::new(),
         };
@@ -316,9 +316,9 @@ impl IrModule {
     fn stack_callees(
         &self,
         function: &Function,
-        signatures: &BTreeMap<FunctionSignature, Vec<String>>,
+        signatures: &AddressTakenBySignature<'_>,
     ) -> Result<BTreeSet<String>, StackFailure> {
-        let defined = |symbol: &String| self.functions.get(symbol).is_some_and(|f| f.defined);
+        let defined = |symbol: &str| self.functions.get(symbol).is_some_and(|f| f.defined);
         let mut callees: BTreeSet<String> = function
             .direct_calls
             .iter()
@@ -334,7 +334,14 @@ impl IrModule {
                 Some(offsets) => self.vtable_targets(&offsets, call)?,
                 None => signatures
                     .get(&call.signature)
-                    .map(|candidates| candidates.iter().filter(|c| defined(c)).cloned().collect())
+                    .map(|candidates| {
+                        candidates
+                            .iter()
+                            .copied()
+                            .filter(|c| defined(c))
+                            .map(str::to_owned)
+                            .collect()
+                    })
                     .unwrap_or_default(),
             };
             if targets.is_empty() {
@@ -756,6 +763,60 @@ mod tests {
                     .is_some_and(|stack| stack.depth == 2_164),
             "vtable dispatch reached a different slot or misreported depth",
         )
+    }
+
+    /// A typed callback set skips declarations and chooses the lexically first equal-depth chain.
+    #[test]
+    fn typed_dispatch_keeps_lexical_stack_ties() -> GateResult<()> {
+        let module = IrModule::parse(crate::tests::TYPED_DISPATCH_FIXTURE)?;
+        let linked = frames(&[
+            ("DriverEntry", 40),
+            ("zeta", 80),
+            ("alpha", 80),
+            ("wide", 4096),
+            ("direct_only", 4096),
+            ("publish", 24),
+        ]);
+        let mut walk = StackWalk {
+            module: &module,
+            frames: &linked,
+            signatures: IrModule::address_taken_by_signature(
+                &module.address_taken,
+                &module.functions,
+            ),
+            memo: BTreeMap::new(),
+            active: Vec::new(),
+        };
+        let depth = walk
+            .depth("DriverEntry")
+            .map_err(|failure| GateError::InvalidIr(failure.into_path().join(" -> ")))?;
+        let chain = walk.deepest_chain("DriverEntry");
+        let publication_depth = walk
+            .depth("publish")
+            .map_err(|failure| GateError::InvalidIr(failure.into_path().join(" -> ")))?;
+        let publication_chain = walk.deepest_chain("publish");
+        require(
+            depth == 136
+                && chain
+                    .iter()
+                    .map(String::as_str)
+                    .eq(["DriverEntry [48 B]", "alpha [88 B]"]),
+            "equal-depth typed dispatch changed the stack depth or ordered evidence",
+        )?;
+        require(
+            publication_depth == 4136
+                && publication_chain.iter().map(String::as_str).eq([
+                    "<ext4win::state::volume::MountedVolumeAccess>::publish_durable [32 B]",
+                    "wide [4104 B]",
+                ])
+                && walk.reaches("DriverEntry", "zeta")?
+                && !walk.reaches("DriverEntry", "foreign_option")?
+                && !walk.reaches("DriverEntry", "direct_only")?
+                && !walk.reaches("DriverEntry", "wide")?
+                && !walk.reaches("publish", "alpha")?,
+            "stack walk mixed root scopes or retained a declared/non-addressed target",
+        )?;
+        Ok(())
     }
 
     /// A chain that leaves less than one standard stack is reported with its deepest path.

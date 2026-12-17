@@ -409,6 +409,9 @@ struct FunctionSignature {
     variadic: bool,
 }
 
+/// Typed indirect targets whose names remain owned by the parsed address-taken set.
+type AddressTakenBySignature<'symbols> = BTreeMap<FunctionSignature, Vec<&'symbols str>>;
+
 impl fmt::Display for FunctionSignature {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}(", self.result)?;
@@ -1529,14 +1532,17 @@ impl IrModule {
     /// A reachable function must have a graph node. Displaying a violation also requires an
     /// intact predecessor chain; a cycle in the call graph alone does not fail this walk.
     fn analyze_root_reachability(&mut self) -> GateResult<AnalysisReport> {
-        let address_taken_by_signature = self.address_taken_by_signature();
+        let address_taken_by_signature =
+            Self::address_taken_by_signature(&self.address_taken, &self.functions);
         let mut unresolved = BTreeMap::<String, Vec<IndirectCall>>::new();
 
         for (caller, function) in &mut self.functions {
             for indirect in &function.indirect_calls {
                 let candidates = address_taken_by_signature.get(&indirect.signature);
                 if let Some(candidates) = candidates.filter(|candidates| !candidates.is_empty()) {
-                    function.edges.extend(candidates.iter().cloned());
+                    function
+                        .edges
+                        .extend(candidates.iter().copied().map(str::to_owned));
                 } else {
                     unresolved
                         .entry(caller.clone())
@@ -1930,7 +1936,8 @@ impl IrModule {
 
     /// Recomputes the indirect call sites that have no compatible address-taken target.
     fn unresolved_indirect_calls(&self) -> BTreeMap<String, Vec<IndirectCall>> {
-        let address_taken_by_signature = self.address_taken_by_signature();
+        let address_taken_by_signature =
+            Self::address_taken_by_signature(&self.address_taken, &self.functions);
         let mut unresolved = BTreeMap::<String, Vec<IndirectCall>>::new();
         for (caller, function) in &self.functions {
             for indirect in &function.indirect_calls {
@@ -1985,16 +1992,24 @@ impl IrModule {
     }
 
     /// Groups address-taken functions by normalized LLVM signature.
-    fn address_taken_by_signature(&self) -> BTreeMap<FunctionSignature, Vec<String>> {
-        let mut grouped = BTreeMap::<FunctionSignature, Vec<String>>::new();
-        for symbol in &self.address_taken {
-            let Some(function) = self.functions.get(symbol) else {
+    /// Each bucket owns one key; candidate names borrow the unchanged address-taken set.
+    fn address_taken_by_signature<'symbols>(
+        address_taken: &'symbols BTreeSet<String>,
+        functions: &BTreeMap<String, Function>,
+    ) -> AddressTakenBySignature<'symbols> {
+        let mut grouped = AddressTakenBySignature::new();
+        for symbol in address_taken {
+            let Some(function) = functions.get(symbol) else {
                 continue;
             };
-            grouped
-                .entry(function.signature.clone())
-                .or_default()
-                .push(symbol.clone());
+            if let Some(candidates) = grouped.get_mut(&function.signature) {
+                candidates.push(symbol.as_str());
+            } else {
+                grouped
+                    .entry(function.signature.clone())
+                    .or_default()
+                    .push(symbol.as_str());
+            }
         }
         grouped
     }
@@ -2774,6 +2789,86 @@ mod tests {
            ret void\n\
          escape:\n\
            ret void"
+    }
+
+    /// A private heterogeneous callback table, including one alias and repeated registrations.
+    pub(super) const TYPED_DISPATCH_FIXTURE: &str = r"
+@alpha_alias = internal alias i32 (i32), ptr @alpha
+@callbacks = private constant [7 x ptr] [ptr @zeta, ptr @alpha_alias, ptr @wide, ptr @alpha, ptr @foreign_option, ptr @zeta, ptr @wide]
+declare i32 @foreign_option(i32)
+
+define i32 @DriverEntry(ptr %selected) {
+entry:
+  %value = call i32 %selected(i32 7)
+  ret i32 %value
+}
+define internal i32 @zeta(i32 %value) {
+entry:
+  ret i32 %value
+}
+define internal i32 @alpha(i32 %value) {
+entry:
+  ret i32 %value
+}
+define internal i64 @wide(i64 %value) {
+entry:
+  ret i64 %value
+}
+define internal i32 @direct_only(i32 %value) {
+entry:
+  ret i32 %value
+}
+; <ext4win::state::volume::MountedVolumeAccess>::publish_durable
+define internal i64 @publish(ptr %selected) {
+entry:
+  %value = call i64 %selected(i64 23)
+  ret i64 %value
+}
+define internal i16 @detached_scope(ptr %external) {
+entry:
+  %value = call i16 %external(i16 3)
+  ret i16 %value
+}";
+
+    /// Expands exact typed candidates and keeps a detached call out of the root reports.
+    #[test]
+    fn typed_address_groups_preserve_root_and_publication_scope() -> Result<(), GateError> {
+        let mut module = IrModule::parse(TYPED_DISPATCH_FIXTURE)?;
+        let report = module.analyze_root_reachability()?;
+        require(
+            report.function_count == 8
+                && report.address_taken_count == 4
+                && report.reachable_count == 4
+                && report.violations.is_empty(),
+            "typed group changed production reachability or included a detached call",
+        )?;
+        let root = module.functions.get("DriverEntry");
+        let publish = module.functions.get("publish");
+        require(
+            root.is_some_and(|f| {
+                f.edges
+                    .iter()
+                    .map(String::as_str)
+                    .eq(["alpha", "foreign_option", "zeta"])
+            }) && publish.is_some_and(|f| f.edges.iter().map(String::as_str).eq(["wide"])),
+            "aliased duplicates or unrelated signatures changed ordered destinations",
+        )?;
+        let unresolved = module.unresolved_indirect_calls();
+        require(
+            unresolved.len() == 1
+                && unresolved.get("detached_scope").is_some_and(|calls| {
+                    matches!(calls.as_slice(), [call] if call.callee == "external"
+                        && call.signature.to_string() == "i16(i16)")
+                }),
+            "typed compatibility changed unresolved-call scope",
+        )?;
+        let mut publication = Vec::new();
+        module.audit_durable_publication(&mut publication)?;
+        require(
+            publication.is_empty(),
+            "publication acquired an unrelated finding",
+        )?;
+        Ok(())
     }
 
     /// Parses and runs only the reusable production-root graph analysis for focused fixtures.
