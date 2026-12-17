@@ -2,6 +2,106 @@
 
 use super::*;
 
+/// Same-pass User-local changes replace the whole inode body, with no backing allocation.
+#[test]
+fn staged_user_local_attributes_preserve_full_inode_body_and_remount() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    let node = NodeId::File(file);
+    let before_free = fixture.epoch.geometry().free_cluster_count();
+    let z = XattrName::new(XattrNamespace::User, b"z")?;
+    let aa = XattrName::new(XattrNamespace::User, b"aa")?;
+
+    fixture.mutate(|pass| {
+        let target = pass.node(node)?;
+        pass.set_xattr(target, z.clone(), XattrValue::new(b"old-long-value")?)?;
+        pass.set_xattr(target, aa.clone(), XattrValue::new(b"hello")?)?;
+        pass.set_xattr(target, z.clone(), XattrValue::new(b"now")?)?;
+        let set = pass.staged_xattrs(node)?;
+        assert_eq!(set.get(&z).map(XattrValue::bytes), Some(b"now".as_slice()));
+        assert_eq!(
+            set.get(&aa).map(XattrValue::bytes),
+            Some(b"hello".as_slice())
+        );
+        Ok(())
+    })?;
+    assert_eq!(fixture.epoch.geometry().free_cluster_count(), before_free);
+
+    let start = fixture_inode_offset(&fixture.disk, node)?;
+    let end = start.checked_add(256).ok_or(Error::InvalidInode)?;
+    let inode = fixture
+        .disk
+        .filesystem
+        .get(start..end)
+        .ok_or(Error::InvalidInode)?;
+    assert_eq!(fixture_u32(inode, 104)?, 0);
+    assert_eq!(inode.get(118..120), Some([0; 2].as_slice()));
+    let extra = u16::from_le_bytes(
+        inode
+            .get(128..130)
+            .ok_or(Error::InvalidInode)?
+            .try_into()
+            .map_err(|_| Error::InvalidInode)?,
+    );
+    let offset = 128_usize
+        .checked_add(usize::from(extra))
+        .ok_or(Error::InvalidInode)?;
+    let body = inode.get(offset..).ok_or(Error::InvalidInode)?;
+    assert!(body.len() >= 60 && body.len().is_multiple_of(4));
+    let z_value = body.len().checked_sub(12).ok_or(Error::InvalidXattr)?;
+    let z_offset = z_value.checked_sub(4).ok_or(Error::InvalidXattr)?;
+    let aa_offset = z_value;
+    let [zlo, zhi] = u16::try_from(z_offset)
+        .map_err(|_| Error::InvalidXattr)?
+        .to_le_bytes();
+    let [alo, ahi] = u16::try_from(aa_offset)
+        .map_err(|_| Error::InvalidXattr)?
+        .to_le_bytes();
+    assert_eq!(fixture_u32(body, 0)?, 0xea02_0000);
+    assert_eq!(
+        body.get(4..24),
+        Some(
+            [
+                1, 1, zlo, zhi, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, b'z', 0, 0, 0
+            ]
+            .as_slice()
+        )
+    );
+    assert_eq!(
+        body.get(24..44),
+        Some(
+            [
+                2, 1, alo, ahi, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, b'a', b'a', 0, 0
+            ]
+            .as_slice()
+        )
+    );
+    assert!(
+        body.get(44..z_value)
+            .ok_or(Error::InvalidXattr)?
+            .iter()
+            .all(|byte| *byte == 0)
+    );
+    assert_eq!(body.get(z_value..), Some(b"now\0hello\0\0\0".as_slice()));
+
+    fixture.remount()?;
+    let fetched = fixture.read(|pass| pass.read_xattr(node, &z))?;
+    assert_eq!(
+        fetched.as_ref().map(XattrValue::bytes),
+        Some(b"now".as_slice())
+    );
+    let set = fixture.read(|pass| pass.read_xattrs(node))?;
+    assert_eq!(set.entries().len(), 2);
+    assert_eq!(
+        set.get(&aa).map(XattrValue::bytes),
+        Some(b"hello".as_slice())
+    );
+    let mut payload = [0];
+    fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut payload))?;
+    assert_eq!(&payload, b"a");
+    Ok(())
+}
+
 #[test]
 fn committed_single_extent_attribute_returns_the_full_block() -> Result<()> {
     check_committed_single_extent_attribute(b"one-block", 4096)

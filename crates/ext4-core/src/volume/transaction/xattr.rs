@@ -30,6 +30,16 @@ enum XattrEdit {
     Missing,
 }
 
+/// How admitted inode-body bytes reach the working inode.
+enum XattrBodyWrite {
+    /// Preserve the independently encoded body before copying it.
+    Buffered,
+    /// Publish an inline payload change with its encoded attribute body.
+    Payload(InlinePayloadUpdate),
+    /// Permit a checked local User plan to fill an already staged private working inode.
+    StagedUser,
+}
+
 /// Existing inode-body value references and external block checked before replacing storage.
 struct PreviousXattrStorage {
     /// External attribute block currently named by the raw inode.
@@ -326,6 +336,10 @@ impl MetadataMutation<'_, '_> {
         update: impl FnOnce(&mut XattrSet) -> Result<XattrEdit>,
     ) -> Result<()> {
         self.require_xattr_mutation()?;
+        let staged_live = matches!(
+            self.inode_updates.find(node.inode()),
+            Some(StagedInodeRecord::Live(_))
+        );
         let (edit, mut raw_inode) = self.edit_live_inode(node.inode())?;
         let inode = raw_inode.parse()?;
         let _metadata = inode.metadata_mutation()?;
@@ -351,7 +365,20 @@ impl MetadataMutation<'_, '_> {
             drop(set);
             self.refresh_xattr_allocation_size(&mut raw_inode)?;
         } else {
-            self.store_xattr_set(&mut raw_inode, set, None)?;
+            let write = if staged_live
+                && matches!(change, XattrEdit::Store)
+                && inode.kind() == InodeKind::File
+                && !inode.protection().is_encrypted()
+                && !inode.protection().is_verity()
+                && matches!(inode.storage(), InodeStorage::Extents(_))
+                && raw_inode.raw().bytes().len()
+                    == usize::from(self.volume.superblock.inode_size().as_u16())
+            {
+                XattrBodyWrite::StagedUser
+            } else {
+                XattrBodyWrite::Buffered
+            };
+            self.store_xattr_set_with_body(&mut raw_inode, set, write)?;
         }
         raw_inode.touch_metadata(now)?;
         self.inode_updates.finish_edit(edit, raw_inode.into())?;
@@ -405,8 +432,21 @@ impl MetadataMutation<'_, '_> {
     pub(super) fn store_xattr_set(
         &mut self,
         raw_inode: &mut LiveInodeRecord,
-        mut set: InodeXattrSet,
+        set: InodeXattrSet,
         inline: Option<InlinePayloadUpdate>,
+    ) -> Result<()> {
+        let write = inline.map_or(XattrBodyWrite::Buffered, XattrBodyWrite::Payload);
+        self.store_xattr_set_with_body(raw_inode, set, write)
+    }
+
+    /// Plans and binds the attribute set for the chosen private destination.
+    /// # Errors
+    /// Propagates predecessor, representation, storage and allocation-charge failures.
+    fn store_xattr_set_with_body(
+        &mut self,
+        raw_inode: &mut LiveInodeRecord,
+        mut set: InodeXattrSet,
+        write: XattrBodyWrite,
     ) -> Result<()> {
         let previous = Self::previous_xattr_storage(raw_inode)?;
         if set.is_empty() {
@@ -431,13 +471,13 @@ impl MetadataMutation<'_, '_> {
         let plan =
             match xattr_storage::XattrStoragePlan::for_inode(&set, body_capacity, width, values) {
                 Ok(plan) => plan,
-                Err(Error::NoSpace) if inline.is_none() => {
+                Err(Error::NoSpace) if !matches!(write, XattrBodyWrite::Payload(_)) => {
                     self.convert_inline_for_xattr_growth(raw_inode, &mut set)?;
                     xattr_storage::XattrStoragePlan::for_inode(&set, body_capacity, width, values)?
                 }
                 Err(error) => return Err(error),
             };
-        self.apply_xattr_storage_plan(raw_inode, previous, plan, inline)?;
+        self.apply_xattr_storage_plan(raw_inode, previous, plan, write)?;
         drop(set);
         self.refresh_xattr_allocation_size(raw_inode)
     }
@@ -453,7 +493,7 @@ impl MetadataMutation<'_, '_> {
         inline: InlinePayloadUpdate,
     ) -> Result<()> {
         let previous = Self::previous_xattr_storage(raw_inode)?;
-        self.apply_xattr_storage_plan(raw_inode, previous, plan, Some(inline))
+        self.apply_xattr_storage_plan(raw_inode, previous, plan, XattrBodyWrite::Payload(inline))
     }
 
     /// Validates and collects the references released after an xattr layout is bound.
@@ -481,22 +521,32 @@ impl MetadataMutation<'_, '_> {
         raw_inode: &mut LiveInodeRecord,
         previous: PreviousXattrStorage,
         plan: xattr_storage::XattrStoragePlan<'_>,
-        inline: Option<InlinePayloadUpdate>,
+        write: XattrBodyWrite,
     ) -> Result<()> {
         let PreviousXattrStorage {
             block: old_block,
             inline: old_inline,
         } = previous;
         let bound = plan.bind(|value| self.create_attribute_value(value))?;
+        let no_old_backing = old_block.is_none() && old_inline.is_empty();
         for reference in old_inline {
             self.release_attribute_value(reference)?;
         }
         match bound.placement() {
             xattr_storage::XattrValuePlacement::InInode => {
+                if matches!(write, XattrBodyWrite::StagedUser) && no_old_backing {
+                    // Only the working copy is writable; the slot still owns its predecessor.
+                    let record = &mut *raw_inode;
+                    if bound.try_write_user_inline(move || record.writable_inline_xattr_region())? {
+                        return raw_inode.set_xattr_block(None);
+                    }
+                }
                 let bytes = bound.inline_bytes()?;
-                match inline {
-                    Some(update) => raw_inode.replace_inline_payload(update, &bytes)?,
-                    None => memory::copy_exact(raw_inode.writable_inline_xattr_region()?, &bytes)?,
+                match write {
+                    XattrBodyWrite::Payload(update) => {
+                        raw_inode.replace_inline_payload(update, &bytes)?
+                    }
+                    _ => memory::copy_exact(raw_inode.writable_inline_xattr_region()?, &bytes)?,
                 }
                 if let Some(block) = old_block {
                     self.release_xattr_block_ref(block)?;

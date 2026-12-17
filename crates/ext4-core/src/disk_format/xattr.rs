@@ -1534,17 +1534,57 @@ impl BoundXattrs<'_> {
             return Err(Error::InvalidXattr);
         }
         let mut bytes = memory::repeated_vec(0, self.capacity)?;
-        if self.entries.is_empty() {
-            return Ok(bytes);
-        }
-        put_le_u32(&mut bytes, disk_offset(0), EXT4_XATTR_MAGIC)?;
-        self.write_into(
-            &mut bytes,
-            EXT4_XATTR_INODE_HEADER_BYTES,
-            EXT4_XATTR_INODE_HEADER_BYTES,
-        )?;
+        self.write_zeroed_inline_body(&mut bytes)?;
         Ok(bytes)
     }
+
+    /// Rebuilds an exact, detached User-local inode body without allocating a second image.
+    /// Other layouts or widths return false before writing; the caller retains its old path.
+    /// # Errors
+    /// Propagates destination and encoding failures without publishing the private working copy.
+    pub(crate) fn try_write_user_inline<'region>(
+        &self,
+        destination: impl FnOnce() -> Result<&'region mut [u8]>,
+    ) -> Result<bool> {
+        let BoundEntries::LocalInInode(entries) = &self.entries else {
+            return Ok(false);
+        };
+        if entries.is_empty()
+            || !self.capacity.is_multiple_of(4)
+            || u16::try_from(self.capacity).is_err()
+            || !entries.iter().all(|entry| {
+                entry.key.index == EXT4_XATTR_INDEX_USER
+                    && u8::try_from(entry.key.local.len()).is_ok()
+            })
+        {
+            return Ok(false);
+        }
+        let bytes = destination()?;
+        if bytes.len() != self.capacity {
+            return Ok(false);
+        }
+        // LocalInInode already fits the combined aligned entry, terminator and value charge.
+        // This complete region also bounds every serialized name, size and offset.
+        bytes.fill(0);
+        self.write_zeroed_inline_body(bytes)?;
+        Ok(true)
+    }
+
+    /// Serializes the admitted body over known zero padding and a zero terminator.
+    /// # Errors
+    /// Propagates a header, bound or field-width failure.
+    fn write_zeroed_inline_body(&self, bytes: &mut [u8]) -> Result<()> {
+        if self.entries.is_empty() {
+            return Ok(());
+        }
+        put_le_u32(bytes, disk_offset(0), EXT4_XATTR_MAGIC)?;
+        self.write_into(
+            bytes,
+            EXT4_XATTR_INODE_HEADER_BYTES,
+            EXT4_XATTR_INODE_HEADER_BYTES,
+        )
+    }
+
     /// Encodes one complete external block with its physical checksum domain.
     /// # Errors
     /// Rejects wrong placement, empty block or physical allocation/encoding failure.
@@ -2805,6 +2845,39 @@ mod tests {
         )?
         .bind(|_| Err(Error::InvalidXattr))?;
         assert_eq!(bound.inline_bytes()?, [0_u8; 16]);
+        Ok(())
+    }
+
+    /// Exact User rows reuse the destination while ineligible regions remain untouched.
+    #[test]
+    fn direct_user_body_matches_the_owned_zeroed_image() -> crate::Result<()> {
+        use super::{AttributeValueStorage, XattrStoragePlan};
+        use crate::Error;
+
+        let mut set = InodeXattrSet::empty();
+        set.public_mut().insert(
+            XattrName::new(XattrNamespace::User, b"z")?,
+            XattrValue::new(b"three")?,
+        )?;
+        set.public_mut().insert(
+            XattrName::new(XattrNamespace::User, b"empty")?,
+            XattrValue::new(b"")?,
+        )?;
+        let bound = XattrStoragePlan::for_inode(&set, 96, 4096, AttributeValueStorage::LocalOnly)?
+            .bind(|_| Err(Error::InvalidXattr))?;
+        let expected = bound.inline_bytes()?;
+        let mut body = [0xa5; 96];
+        assert!(bound.try_write_user_inline(|| Ok(&mut body))?);
+        assert_eq!(body.as_slice(), expected.as_slice());
+
+        let mut shorter = [0x5a; 92];
+        assert!(!bound.try_write_user_inline(|| Ok(&mut shorter))?);
+        assert_eq!(shorter, [0x5a; 92]);
+
+        let external =
+            XattrStoragePlan::for_inode(&set, 32, 4096, AttributeValueStorage::LocalOnly)?
+                .bind(|_| Err(Error::InvalidXattr))?;
+        assert!(!external.try_write_user_inline(|| Err(Error::InvalidXattr))?);
         Ok(())
     }
 
