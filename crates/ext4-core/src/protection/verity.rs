@@ -1151,11 +1151,46 @@ impl FsverityMerkleTree {
             });
         }
 
+        match algorithm {
+            FsverityHashAlgorithm::Sha256 => Self::build_nonempty(
+                data,
+                algorithm,
+                block_size,
+                salt,
+                crypto,
+                |crypto, input| crypto.sha256(input),
+            ),
+            FsverityHashAlgorithm::Sha512 => Self::build_nonempty(
+                data,
+                algorithm,
+                block_size,
+                salt,
+                crypto,
+                |crypto, input| crypto.sha512(input),
+            ),
+        }
+    }
+
+    /// Builds nonempty data using the selected provider's fixed digest width.
+    /// # Errors
+    /// Reports inconsistent width, geometry, provider, or allocation failures.
+    fn build_nonempty<const DIGEST_BYTES: usize>(
+        data: &[u8],
+        algorithm: FsverityHashAlgorithm,
+        block_size: FsverityBlockSize,
+        salt: &FsveritySalt,
+        crypto: &mut dyn CryptographicOperation,
+        digest: MerkleBuildProvider<DIGEST_BYTES>,
+    ) -> Result<Self> {
         let block_bytes = block_size.to_usize()?;
+        if DIGEST_BYTES != algorithm.digest_bytes() {
+            return Err(Error::InvalidVerityMetadata);
+        }
         let mut hasher = MerkleBuildHasher {
             algorithm,
             salt,
             salted_input: Vec::new(),
+            digest,
         };
         let mut hashes = hash_data_blocks(data, block_bytes, &mut hasher, crypto)?;
         let mut levels = Vec::new();
@@ -1166,13 +1201,15 @@ impl FsverityMerkleTree {
             hashes = parent_hashes;
         }
         drop(hasher);
-        let root_digest = hashes.pop().ok_or(Error::InvalidVerityMetadata)?;
+        let root = hashes.pop().ok_or(Error::InvalidVerityMetadata)?;
+        let root_digest = FsverityDigest::new(algorithm, memory::copied_slice(&root)?)?;
         crate::order::reverse_checked(&mut levels)?;
         let blocks = flatten_merkle_levels(levels)?;
+        let root_hash = FsverityRootHash::from_digest(&root_digest)?;
         Ok(Self {
-            algorithm,
+            algorithm: root_digest.algorithm(),
             block_size,
-            root_hash: FsverityRootHash::from_digest(&root_digest)?,
+            root_hash,
             blocks,
         })
     }
@@ -1305,17 +1342,23 @@ fn round_up_div_u64(value: u64, divisor: u64) -> Result<u64> {
         .ok_or(Error::ArithmeticOverflow)
 }
 
+/// Provider operation whose result is already in this build's selected width.
+type MerkleBuildProvider<const DIGEST_BYTES: usize> =
+    fn(&mut dyn CryptographicOperation, &[u8]) -> Result<[u8; DIGEST_BYTES]>;
+
 /// Build-local hash input staging shared by data and Merkle levels.
-struct MerkleBuildHasher<'salt> {
+struct MerkleBuildHasher<'salt, const DIGEST_BYTES: usize> {
     /// Algorithm fixed for this tree.
     algorithm: FsverityHashAlgorithm,
     /// Salt fixed for this tree.
     salt: &'salt FsveritySalt,
     /// Empty until the first salted hash. The padded prefix then stays unchanged.
     salted_input: Vec<u8>,
+    /// The provider method paired with the checked digest width.
+    digest: MerkleBuildProvider<DIGEST_BYTES>,
 }
 
-impl MerkleBuildHasher<'_> {
+impl<const DIGEST_BYTES: usize> MerkleBuildHasher<'_, DIGEST_BYTES> {
     /// Hashes one fully initialized build block with an exact, reusable salted input.
     /// # Errors
     /// Returns checked input-layout, allocation, or provider failures.
@@ -1323,7 +1366,7 @@ impl MerkleBuildHasher<'_> {
         &mut self,
         block: &[u8],
         crypto: &mut dyn CryptographicOperation,
-    ) -> Result<FsverityDigest> {
+    ) -> Result<[u8; DIGEST_BYTES]> {
         let input = if self.salt.is_empty() {
             block
         } else {
@@ -1357,8 +1400,24 @@ impl MerkleBuildHasher<'_> {
             }
             self.salted_input.as_slice()
         };
-        FsverityDigest::new(self.algorithm, hash_bytes(self.algorithm, input, crypto)?)
+        (self.digest)(crypto, input)
     }
+}
+
+/// Retains a hash after provider success, reserving just one row for a proved singleton.
+/// # Errors
+/// Propagates a digest-table length overflow or allocation failure.
+fn push_build_digest<const DIGEST_BYTES: usize>(
+    hashes: &mut Vec<[u8; DIGEST_BYTES]>,
+    digest: [u8; DIGEST_BYTES],
+    singleton: bool,
+) -> Result<()> {
+    if singleton && hashes.is_empty() {
+        hashes
+            .try_reserve_exact(1)
+            .map_err(|_| Error::OutOfMemory)?;
+    }
+    hashes.try_push(digest)
 }
 
 /// Hashes complete data blocks directly and zero-pads only a short final block.
@@ -1366,12 +1425,12 @@ impl MerkleBuildHasher<'_> {
 ///
 /// Rejects a zero block width or inconsistent chunk range. Propagates failures preparing
 /// the final block, hashing or retaining the digests.
-fn hash_data_blocks(
+fn hash_data_blocks<const DIGEST_BYTES: usize>(
     data: &[u8],
     block_bytes: usize,
-    hasher: &mut MerkleBuildHasher<'_>,
+    hasher: &mut MerkleBuildHasher<'_, DIGEST_BYTES>,
     crypto: &mut dyn CryptographicOperation,
-) -> Result<Vec<FsverityDigest>> {
+) -> Result<Vec<[u8; DIGEST_BYTES]>> {
     if block_bytes == 0 {
         return Err(Error::InvalidVerityMetadata);
     }
@@ -1395,7 +1454,11 @@ fn hash_data_blocks(
             )?;
             padded.as_slice()
         };
-        hashes.try_push(hasher.hash(block, crypto)?)?;
+        push_build_digest(
+            &mut hashes,
+            hasher.hash(block, crypto)?,
+            data.len() <= block_bytes,
+        )?;
         remaining = tail;
     }
     Ok(hashes)
@@ -1404,16 +1467,15 @@ fn hash_data_blocks(
 /// Hashes one Merkle level into parent hashes.
 /// # Errors
 ///
-/// Rejects a block too small for a digest, a child from another algorithm or an invalid
-/// slot. Building the padded blocks, hashing them and retaining either output can fail.
-fn hash_level(
-    hashes: &[FsverityDigest],
+/// Rejects a block too small for a digest or an invalid slot. Building the padded
+/// blocks, hashing them and retaining either output can fail.
+fn hash_level<const DIGEST_BYTES: usize>(
+    hashes: &[[u8; DIGEST_BYTES]],
     block_bytes: usize,
-    hasher: &mut MerkleBuildHasher<'_>,
+    hasher: &mut MerkleBuildHasher<'_, DIGEST_BYTES>,
     crypto: &mut dyn CryptographicOperation,
-) -> Result<(Vec<u8>, Vec<FsverityDigest>)> {
-    let algorithm = hasher.algorithm;
-    let digest_bytes = algorithm.digest_bytes();
+) -> Result<(Vec<u8>, Vec<[u8; DIGEST_BYTES]>)> {
+    let digest_bytes = DIGEST_BYTES;
     let hashes_per_block = block_bytes
         .checked_div(digest_bytes)
         .ok_or(Error::ArithmeticOverflow)?;
@@ -1422,6 +1484,7 @@ fn hash_level(
     }
     let mut level_blocks = Vec::new();
     let mut parent_hashes = Vec::new();
+    let singleton = hashes.len() <= hashes_per_block;
     let mut block = Vec::new();
     let mut remaining = hashes;
     while !remaining.is_empty() {
@@ -1436,17 +1499,14 @@ fn hash_level(
             block.fill(0);
         }
         for (index, hash) in hash_group.iter().enumerate() {
-            if hash.algorithm() != algorithm {
-                return Err(Error::InvalidVerityMetadata);
-            }
             let offset = index
                 .checked_mul(digest_bytes)
                 .ok_or(Error::ArithmeticOverflow)?;
-            copy_into(&mut block, offset, hash.bytes())?;
+            copy_into(&mut block, offset, hash)?;
         }
-        parent_hashes.try_push(hasher.hash(&block, crypto)?)?;
+        push_build_digest(&mut parent_hashes, hasher.hash(&block, crypto)?, singleton)?;
         // A compact sole block is already the complete serialized level.
-        if hashes.len() <= hashes_per_block && block.capacity() == block.len() {
+        if singleton && block.capacity() == block.len() {
             return Ok((block, parent_hashes));
         }
         level_blocks.try_extend_from_slice(&block)?;
@@ -1497,21 +1557,6 @@ fn hash_block(
         FsverityHashAlgorithm::Sha512 => {
             crypto.sha512(input).map(FsverityVerificationDigest::Sha512)
         }
-    }
-}
-
-/// Hashes an arbitrary byte slice through the operation-owned provider.
-/// # Errors
-///
-/// Returns an error when digest allocation or provider execution fails.
-fn hash_bytes(
-    algorithm: FsverityHashAlgorithm,
-    bytes: &[u8],
-    crypto: &mut dyn CryptographicOperation,
-) -> Result<Vec<u8>> {
-    match algorithm {
-        FsverityHashAlgorithm::Sha256 => memory::copied_slice(&crypto.sha256(bytes)?),
-        FsverityHashAlgorithm::Sha512 => memory::copied_slice(&crypto.sha512(bytes)?),
     }
 }
 

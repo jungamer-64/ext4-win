@@ -207,6 +207,16 @@ fn verity_rejects_dax_without_storage_effects() -> Result<()> {
 
 #[test]
 fn verity_read_preserves_mixed_extents_and_zero_padded_eof() -> Result<()> {
+    for algorithm in [FsverityHashAlgorithm::Sha256, FsverityHashAlgorithm::Sha512] {
+        verify_mixed_extents_after_remount(algorithm)?;
+    }
+    Ok(())
+}
+
+/// Checks allocated, unwritten and sparse ranges and a short EOF under one hash algorithm.
+/// # Errors
+/// Propagates fixture allocation, verity enable, remount, or authenticated read failures.
+fn verify_mixed_extents_after_remount(algorithm: FsverityHashAlgorithm) -> Result<()> {
     const WIDTH: usize = 4096;
     const TAIL: &[u8] = b"verified EOF tail";
 
@@ -215,7 +225,7 @@ fn verity_read_preserves_mixed_extents_and_zero_padded_eof() -> Result<()> {
     let mut fixture = Fixture::from_disk(disk)?;
     let file = fixture.a;
     let enable = FsverityEnable::new(
-        FsverityHashAlgorithm::Sha256,
+        algorithm,
         FsverityBlockSize::new(4096)?,
         FsveritySalt::empty(),
         FsveritySignature::empty(),
