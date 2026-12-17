@@ -192,10 +192,9 @@ fn staged_external_attributes_publish_latest_local_and_value_inode_bytes() -> Re
             .map_err(|_| Error::ArithmeticOverflow)?
             .checked_mul(4096)
             .ok_or(Error::ArithmeticOverflow)?;
-        assert_eq!(
-            fixture_u32(disk, start.checked_add(4).ok_or(Error::ArithmeticOverflow)?)?,
-            1
-        );
+        let count_field = start.checked_add(4).ok_or(Error::ArithmeticOverflow)?;
+        let value_field = start.checked_add(116).ok_or(Error::ArithmeticOverflow)?;
+        assert_eq!(fixture_u32(disk, count_field)?, 1);
         assert_eq!(
             fixture_u32(
                 disk,
@@ -203,13 +202,44 @@ fn staged_external_attributes_publish_latest_local_and_value_inode_bytes() -> Re
             )?,
             0
         );
+        assert_eq!(fixture_u32(disk, value_field)? != 0, value_inodes);
+
+        // Replace a committed owner-one block in a fresh pass, not the staged image above.
+        let file = fixture.a;
+        let before_charge =
+            fixture.read(|pass| Ok(pass.load_file(file)?.allocation_size().bytes()))?;
+        assert_eq!(before_charge, if value_inodes { 16_384 } else { 8192 });
+        let before_free = fixture.epoch.geometry().free_cluster_count();
+        let committed_replacement = [0x43; 1200];
+        fixture.mutate(|pass| {
+            let target = pass.node(node)?;
+            pass.set_xattr(
+                target,
+                local.clone(),
+                XattrValue::new(&committed_replacement)?,
+            )
+        })?;
+        fixture.remount()?;
+        let (values, charge) = fixture.read(|pass| {
+            Ok((
+                pass.read_xattrs(node)?,
+                pass.load_file(file)?.allocation_size().bytes(),
+            ))
+        })?;
         assert_eq!(
-            fixture_u32(
-                disk,
-                start.checked_add(116).ok_or(Error::ArithmeticOverflow)?
-            )? != 0,
-            value_inodes
+            values.get(&local).map(XattrValue::bytes),
+            Some(committed_replacement.as_slice())
         );
+        assert_eq!(
+            values.get(&other).map(XattrValue::bytes),
+            Some(other_value.as_slice())
+        );
+        assert_eq!(charge, before_charge);
+        assert_eq!(fixture.epoch.geometry().free_cluster_count(), before_free);
+        let disk = &fixture.disk.filesystem;
+        assert_eq!(fixture_u32(disk, pointer)?, block);
+        assert_eq!(fixture_u32(disk, count_field)?, 1);
+        assert_eq!(fixture_u32(disk, value_field)? != 0, value_inodes);
     }
     Ok(())
 }
