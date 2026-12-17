@@ -163,9 +163,26 @@ impl MetadataMutation<'_, '_> {
         let block_size = self.volume.superblock.block_size();
         let offset = block_size.offset_of(physical)?;
         let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
-        let Some((earlier, [initializer])) = self.file_writes.split_at_mut_checked(append_index)
-        else {
-            return Ok(None);
+        Ok(Self::split_fresh_ordered_initializer(
+            &mut self.file_writes,
+            append_index,
+            physical,
+            offset,
+            width,
+        )
+        .map(|(_, image)| image))
+    }
+
+    /// Borrows only the exact fresh tail initializer separately from all earlier writes.
+    pub(super) fn split_fresh_ordered_initializer(
+        writes: &mut [StagedFileWrite],
+        append_index: usize,
+        physical: BlockAddress,
+        offset: ByteOffset,
+        width: usize,
+    ) -> Option<(&[StagedFileWrite], &mut Vec<u8>)> {
+        let (earlier, [initializer]) = writes.split_at_mut_checked(append_index)? else {
+            return None;
         };
         if initializer.persistence != FileDataPersistence::Ordered
             || initializer.block != physical
@@ -173,9 +190,9 @@ impl MetadataMutation<'_, '_> {
             || initializer.write.bytes.len() != width
             || earlier.iter().any(|write| write.block == physical)
         {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(&mut initializer.write.bytes))
+        Some((earlier, &mut initializer.write.bytes))
     }
 }
 

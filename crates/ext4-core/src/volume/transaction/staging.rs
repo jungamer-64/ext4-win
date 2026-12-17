@@ -213,6 +213,43 @@ impl MetadataMutation<'_, '_> {
         )
     }
 
+    /// Fills only a fresh, full, disjoint Ordered destination from the same source block read.
+    /// A false result leaves the original read-then-stage path responsible for all errors.
+    /// # Errors
+    /// Propagates source geometry, backing I/O or earlier staged-range failures. Any partial
+    /// destination image on failure belongs only to the rejected mutation pass.
+    pub(super) fn fill_relocation_initializer(
+        &mut self,
+        append_index: usize,
+        source: BlockAddress,
+        destination: BlockAddress,
+    ) -> Result<bool> {
+        let (offset, end, width) = self.file_block_span(source)?;
+        let Ok((destination_offset, destination_end, destination_width)) =
+            self.file_block_span(destination)
+        else {
+            return Ok(false);
+        };
+        if width != destination_width
+            || offset.get().max(destination_offset.get()) < end.min(destination_end)
+        {
+            return Ok(false);
+        }
+        let Some((earlier, image)) = Self::split_fresh_ordered_initializer(
+            &mut self.file_writes,
+            append_index,
+            destination,
+            destination_offset,
+            width,
+        ) else {
+            return Ok(false);
+        };
+        // The last row was checked disjoint. All prior staged writes and the device's
+        // committed overlay still participate, even when the earlier slice is empty.
+        Self::read_file_block_span(&mut self.volume.device, earlier, offset, end, image)?;
+        Ok(true)
+    }
+
     /// Copies a prefix only when the newest overlapping write is the exact full block.
     /// Otherwise the caller must use the ordinary full-block read and overlay path.
     /// # Errors
@@ -731,6 +768,149 @@ mod tests {
             transcript.take_pending_request(),
             Err(Error::DeviceIo)
         ));
+        Ok(())
+    }
+
+    /// # Errors
+    /// Returns fixture geometry, suspension, completion, and checked staging failures.
+    ///
+    /// # Panics
+    /// Fails if a non-tail or overlapping row is borrowed, a completed initializer changes
+    /// allocation, or the old committed/staged source precedence is not preserved.
+    #[test]
+    fn relocation_initializer_preserves_its_storage_and_source_overlay_order() -> Result<()> {
+        use crate::disk_format::journal::{JournalBlock, JournalOverlay};
+        use crate::volume::trim::AllocationExclusions;
+
+        let disk = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tools/xtask/fixtures/journal/external-1k-v2-32.filesystem.img"
+        ));
+        let superblock =
+            Superblock::parse_read_only(disk.get(1024..2048).ok_or(Error::DeviceRange)?)?;
+        let block_size = superblock.block_size();
+        assert_eq!(block_size.bytes(), 1024);
+        assert_eq!(superblock.blocks_per_cluster().as_u32(), 1);
+        let source = BlockAddress::new(1);
+        let destination = BlockAddress::new(2);
+        let source_offset = block_size.offset_of(source)?;
+        let destination_offset = block_size.offset_of(destination)?;
+        let keys = FscryptKeySet::empty();
+        let read = |transcript: &mut StorageTranscript,
+                    overlay: Option<&JournalOverlay<'_>>,
+                    staged_base| {
+            let device = match overlay {
+                Some(overlay) => OperationDevice::with_overlay(transcript, overlay, None),
+                None => OperationDevice::new(transcript),
+            };
+            let volume = EpochReadView::recovery(device, superblock, &keys, None);
+            let mut mutation = MetadataMutation::begin(
+                volume,
+                AllocationExclusionSource::Discard(AllocationExclusions::unreserved()),
+            );
+            if staged_base {
+                mutation.stage_file_write(
+                    FileDataPersistence::Ordered,
+                    RangeWrite {
+                        offset: source_offset,
+                        bytes: memory::repeated_vec(0x42_u8, 1024)?,
+                    },
+                )?;
+            }
+            for (offset, bytes) in [(1025, &[0x62; 3]), (1026, &[0x63; 3])] {
+                mutation.stage_borrowed_file_write(
+                    FileDataPersistence::Ordered,
+                    ByteOffset::new(offset),
+                    bytes,
+                )?;
+            }
+            let prior: Vec<_> = mutation
+                .file_writes
+                .iter()
+                .map(|row| row.write.clone())
+                .collect();
+            let index = mutation.file_writes.len();
+            mutation.stage_file_write(
+                FileDataPersistence::Ordered,
+                RangeWrite {
+                    offset: destination_offset,
+                    bytes: memory::repeated_vec(0_u8, 1024)?,
+                },
+            )?;
+            let image = mutation
+                .file_writes
+                .last()
+                .ok_or(Error::InvalidWriteRange)?;
+            let pointer = image.write.bytes.as_ptr();
+            assert!(!mutation.fill_relocation_initializer(index, destination, destination)?);
+            assert!(!mutation.fill_relocation_initializer(
+                index.checked_sub(1).ok_or(Error::ArithmeticOverflow)?,
+                source,
+                destination,
+            )?);
+            let copied = mutation.fill_relocation_initializer(index, source, destination);
+            let image = mutation.file_writes.pop().ok_or(Error::InvalidWriteRange)?;
+            assert_eq!(image.block, destination);
+            assert_eq!(image.persistence, FileDataPersistence::Ordered);
+            assert_eq!(image.write.offset, destination_offset);
+            assert_eq!(image.write.bytes.as_ptr(), pointer);
+            assert!(
+                mutation
+                    .file_writes
+                    .iter()
+                    .map(|row| &row.write)
+                    .eq(prior.iter())
+            );
+            if matches!(copied, Err(Error::OperationSuspended)) {
+                assert!(image.write.bytes.iter().all(|byte| *byte == 0));
+            }
+            assert!(copied?);
+            Ok(image.write.bytes)
+        };
+
+        let mut transcript =
+            StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(4096));
+        assert_eq!(
+            read(&mut transcript, None, false),
+            Err(Error::OperationSuspended)
+        );
+        let mut request = transcript.take_pending_request()?;
+        assert_eq!(
+            (request.offset(), request.byte_count()),
+            (Some(source_offset), 1024)
+        );
+        let StorageRequest::Read { buffer, .. } = &mut request else {
+            return Err(Error::DeviceIo);
+        };
+        buffer.fill(0x11);
+        transcript.complete(StorageCompletion::success(
+            CompletedStorageTransfer::from_request(request),
+            1024,
+        ))?;
+        let images = [JournalBlock::new(
+            source,
+            memory::repeated_vec(0x51_u8, 1024)?,
+        )];
+        let overlay = JournalOverlay::new(block_size, &images);
+        for (overlay, staged_base, base) in [
+            (None, false, 0x11),
+            (Some(&overlay), false, 0x51),
+            (Some(&overlay), true, 0x42),
+        ] {
+            let mut expected = [base; 1024];
+            memory::copy_exact(
+                expected.get_mut(1..5).ok_or(Error::DeviceRange)?,
+                &[0x62, 0x63, 0x63, 0x63],
+            )?;
+            assert_eq!(
+                read(&mut transcript, overlay, staged_base)?.as_slice(),
+                expected
+            );
+            assert!(matches!(
+                transcript.take_pending_request(),
+                Err(Error::DeviceIo)
+            ));
+        }
         Ok(())
     }
 

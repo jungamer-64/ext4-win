@@ -2,7 +2,7 @@
 
 use crate::disk::block::BlockAddress;
 use crate::disk_format::extent::{Extent, ExtentInitialization, ExtentLength, LogicalBlock};
-use crate::disk_format::inode::FileOffset;
+use crate::disk_format::inode::{FileDataPersistence, FileOffset};
 use crate::disk_format::superblock::ClusterAddress;
 use crate::error::{Error, Result};
 use crate::memory::FallibleVec;
@@ -124,13 +124,22 @@ impl MutationResolvePass<'_, '_, '_> {
                     );
                     let previous = physical_at(extent, logical)?;
                     if extent.initialization() == ExtentInitialization::Initialized {
-                        let bytes = pass.mutation.file_block_bytes(previous)?;
-                        pass.mutation.stage_complete_file_block(
-                            inode.data_persistence(),
-                            physical,
-                            initializer,
-                            bytes,
-                        )?;
+                        let persistence = inode.data_persistence();
+                        let reused = match (persistence, initializer) {
+                            (FileDataPersistence::Ordered, Some(index)) => pass
+                                .mutation
+                                .fill_relocation_initializer(index, previous, physical)?,
+                            _ => false,
+                        };
+                        if !reused {
+                            let bytes = pass.mutation.file_block_bytes(previous)?;
+                            pass.mutation.stage_complete_file_block(
+                                persistence,
+                                physical,
+                                initializer,
+                                bytes,
+                            )?;
+                        }
                     }
                     pass.mutation.release_cluster_reference(previous)?;
                     replacement.try_push(fragment(

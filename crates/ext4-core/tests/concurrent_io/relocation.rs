@@ -154,6 +154,56 @@ fn ordered_relocation_writes_one_full_destination_image_before_flush() -> Result
 }
 
 #[test]
+fn ordered_relocation_preserves_staged_source_ranges() -> Result<()> {
+    for full_base in [false, true] {
+        let mut fixture = Fixture::new()?;
+        let file = fixture.a;
+        let mut expected = [0_u8; 4096];
+        for (byte, value) in expected.iter_mut().zip((0..=u8::MAX).cycle()) {
+            *byte = value;
+        }
+        fixture.mutate(|pass| {
+            let target = pass.file(file)?;
+            pass.write_file_range(target, FileOffset::ZERO, &expected)
+        })?;
+        let target = destination(&mut fixture)?;
+        let prior = fixture
+            .read(|pass| pass.node_data_allocation(NodeId::File(file), FileOffset::ZERO))?
+            .and_then(|run| run.physical())
+            .ok_or(Error::InvalidExtentTree)?;
+        fixture.mutate(|pass| {
+            let file = pass.file(file)?;
+            if full_base {
+                pass.write_file_range(file, FileOffset::ZERO, &[0x26; 4096])?;
+            }
+            pass.write_file_range(file, FileOffset::from_bytes(7), b"abc")?;
+            pass.write_file_range(file, FileOffset::from_bytes(8), b"XYZ")?;
+            pass.move_file_clusters(file, FileOffset::ZERO, target, ClusterCount::new(1)?)
+        })?;
+        if full_base {
+            expected.fill(0x26);
+        }
+        for (byte, expected) in expected.iter_mut().skip(7).zip(b"aXYZ") {
+            *byte = *expected;
+        }
+
+        fixture.remount()?;
+        let mut actual = [0_u8; 4096];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut actual))?,
+            ReadBytes::from_usize(expected.len())
+        );
+        let moved = fixture
+            .read(|pass| pass.node_data_allocation(NodeId::File(file), FileOffset::ZERO))?
+            .and_then(|run| run.physical())
+            .ok_or(Error::InvalidExtentTree)?;
+        assert_ne!(moved, prior);
+        assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn relocation_requires_home_checkpoint_for_physical_destination_readers() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;
