@@ -1121,6 +1121,15 @@ impl ExtentMappingCursor {
     /// Finds the physical block for logical zero in a fully validated singleton inode leaf.
     /// An inconclusive probe leaves the caller's normal mapping and error path in place.
     pub(crate) fn single_initialized_root_origin(root: &InodeExtentRoot) -> Option<BlockAddress> {
+        Self::single_initialized_root_prefix_origin(root, NonZeroU64::MIN)
+    }
+
+    /// Finds the physical origin when one fully decoded initialized root extent covers the prefix.
+    /// A shorter extent, a nonzero logical start, or an inconclusive root keeps normal mapping.
+    pub(crate) fn single_initialized_root_prefix_origin(
+        root: &InodeExtentRoot,
+        blocks: NonZeroU64,
+    ) -> Option<BlockAddress> {
         let bytes = root.bytes();
         if header_entries(bytes).ok()? != 1 {
             return None;
@@ -1131,8 +1140,9 @@ impl ExtentMappingCursor {
             return None;
         };
         (extent.logical_start().as_u64() == 0
-            && extent.initialization() == ExtentInitialization::Initialized)
-            .then_some(extent.physical_start())
+            && extent.initialization() == ExtentInitialization::Initialized
+            && extent.len().as_u64() >= blocks.get())
+        .then_some(extent.physical_start())
     }
 
     /// Reads the rightmost validated route to find the exclusive payload allocation boundary.

@@ -88,6 +88,116 @@ fn whole_contiguous_eof_toggles_keep_the_run_and_payload_after_remount() -> Resu
 }
 
 #[test]
+fn singleton_initialized_read_windows_keep_exact_bytes() -> Result<()> {
+    for (capacity, blocks) in [(8192_usize, 2), (69_632, 17)] {
+        let mut fixture = Fixture::new()?;
+        let file = fixture.a;
+        let size = |bytes| {
+            u64::try_from(bytes)
+                .map(FileSize::from_bytes)
+                .map_err(|_| Error::ArithmeticOverflow)
+        };
+        let eof = size(capacity)?;
+        fixture.mutate(|pass| {
+            let file = pass.file(file)?;
+            pass.truncate_file(file, FileSize::from_bytes(0))
+        })?;
+        let mut storage = fixture.mutate(|pass| {
+            let file = pass.file(file)?;
+            pass.initialize_contiguous_file_tail(file, eof, None)
+        })?;
+        if storage.initialized_length() < eof {
+            storage = fixture.mutate(|pass| {
+                let file = pass.file(file)?;
+                pass.initialize_contiguous_file_tail(file, eof, Some(storage))
+            })?;
+        }
+        assert_eq!(storage.initialized_length(), eof);
+        fixture.mutate(|pass| {
+            let file = pass.file(file)?;
+            pass.set_contiguous_file_eof(file, eof, storage)?;
+            pass.write_file_range(file, FileOffset::from_bytes(4092), b"crossing")?;
+            let end_marker = eof
+                .bytes()
+                .checked_sub(4)
+                .ok_or(Error::ArithmeticOverflow)?;
+            pass.write_file_range(file, FileOffset::from_bytes(end_marker), b"tail")
+        })?;
+        fixture.remount()?;
+        let address =
+            usize::try_from(storage.physical().get()).map_err(|_| Error::ArithmeticOverflow)?;
+        let verify_extent = |disk: &Disk| -> Result<()> {
+            let inode = fixture_inode_offset(disk, NodeId::File(file))?;
+            let field = |offset| {
+                fixture_u32(
+                    &disk.filesystem,
+                    inode.checked_add(offset).ok_or(Error::ArithmeticOverflow)?,
+                )
+            };
+            assert_eq!(field(40)? >> 16, 1);
+            assert_eq!(field(44)? >> 16, 0);
+            assert_eq!(field(52)?, 0);
+            assert_eq!(field(56)? & 0xffff, blocks);
+            Ok(())
+        };
+        verify_extent(&fixture.disk)?;
+        let read =
+            |fixture: &mut Fixture, start: usize, requested: usize, visible: usize| -> Result<()> {
+                let mut out = vec![0xa5; requested];
+                let offset = FileOffset::from_bytes(
+                    u64::try_from(start).map_err(|_| Error::ArithmeticOverflow)?,
+                );
+                let length = core::cmp::min(requested, visible.saturating_sub(start));
+                let mapped = core::cmp::min(length, capacity.saturating_sub(start));
+                let count = fixture.read(|pass| pass.read_file(file, offset, &mut out))?;
+                assert_eq!(count, ReadBytes::from_usize(length));
+                if mapped != 0 {
+                    let first = address
+                        .checked_add(start)
+                        .ok_or(Error::ArithmeticOverflow)?;
+                    let end = first.checked_add(mapped).ok_or(Error::ArithmeticOverflow)?;
+                    assert_eq!(out.get(..mapped), fixture.disk.filesystem.get(first..end));
+                }
+                assert!(
+                    out.get(mapped..length)
+                        .ok_or(Error::DeviceRange)?
+                        .iter()
+                        .all(|&byte| byte == 0)
+                );
+                assert!(
+                    out.get(length..)
+                        .ok_or(Error::DeviceRange)?
+                        .iter()
+                        .all(|&byte| byte == 0xa5)
+                );
+                Ok(())
+            };
+        let last = capacity.checked_sub(3).ok_or(Error::ArithmeticOverflow)?;
+        for (start, length) in [(17, 13), (4096, 16), (4090, 28), (last, 9), (capacity, 8)] {
+            read(&mut fixture, start, length, capacity)?;
+        }
+        if capacity == 8192 {
+            read(&mut fixture, 0, capacity, capacity)?;
+        } else {
+            read(&mut fixture, 128, 65_536, capacity)?;
+            read(&mut fixture, 128, 65_537, capacity)?;
+            read(&mut fixture, 4096, 70_000, capacity)?;
+        }
+        let visible = capacity
+            .checked_add(4096)
+            .ok_or(Error::ArithmeticOverflow)?;
+        fixture.mutate(|pass| {
+            let file = pass.file(file)?;
+            pass.extend_file(file, size(visible)?)
+        })?;
+        fixture.remount()?;
+        verify_extent(&fixture.disk)?;
+        read(&mut fixture, last, 9, visible)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn physical_initialization_observation_is_scoped_to_its_issuing_mount() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;

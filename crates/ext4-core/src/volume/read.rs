@@ -1492,16 +1492,17 @@ impl EpochReadView<'_, '_> {
         if inode.kind() == InodeKind::File
             && !inode.protection().is_encrypted()
             && !inode.protection().is_verity()
-            && offset
-                .bytes()
-                .checked_add(readable)
-                .is_some_and(|end| end <= u64::from(block_size.bytes()))
             && let Ok(len) = usize::try_from(readable)
             && (1..=MAX_READ_WINDOW_BYTES).contains(&len)
             && self.device.exact_reads_are_passthrough()
-            && let Some(origin) = ExtentMappingCursor::single_initialized_root_origin(root)
+            && let Some(end) = offset.bytes().checked_add(readable)
+            && let Ok(blocks) = round_up_div(end, u64::from(block_size.bytes()))
+            && let Some(blocks) = NonZeroU64::new(blocks)
+            && let Some(origin) =
+                ExtentMappingCursor::single_initialized_root_prefix_origin(root, blocks)
         {
-            // This clipped range stays in logical block zero and needs the same single read.
+            // The initialized extent covers the clipped window, so the stream walk would
+            // issue the same unstamped read at the root's physical origin plus the file offset.
             let target = out.get_mut(..len).ok_or(Error::DeviceRange)?;
             let position = block_size
                 .offset_of(origin)?
