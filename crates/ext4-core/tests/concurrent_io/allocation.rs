@@ -579,9 +579,16 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
     }
 
     // These subjects share the same radix route and fill the existing data page.
-    // This clears the available head without appending another ledger page.
+    // The first two are inserted by initial file charges before their limits are set.
     let hard = NonZeroU64::new(96).map(QuotaBlocks::from_nonzero_kib);
     fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        for (uid, name) in [(2001, b"quota-a"), (2002, b"quota-b")] {
+            let owner = Ext4Owner::new(Ext4Uid::from_u32(uid), Ext4Gid::from_u32(1000));
+            let metadata = NewFileMetadata::new(owner, Ext4Permissions::new(0o644)?);
+            let file = pass.create_file(root, &Ext4Name::new(name)?, metadata)?;
+            pass.write_file_range(file, FileOffset::ZERO, &[b'q'; 4096])?;
+        }
         for uid in 2001..=2013 {
             pass.set_quota_space_limits(
                 QuotaSubject::User(Ext4Uid::from_u32(uid)),
@@ -601,12 +608,19 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
         } else {
             hard
         };
+        let (space, inodes) = if matches!(uid, 2001 | 2002) {
+            (4096, 1)
+        } else {
+            (0, 0)
+        };
         assert_eq!(record.space_hard_limit, limit);
-        assert_eq!(record.space_used.as_u64(), 0);
-        assert_eq!(record.inodes_used.as_u64(), 0);
+        assert_eq!(record.space_used.as_u64(), space);
+        assert_eq!(record.inodes_used.as_u64(), inodes);
     }
     let missing = QuotaSubject::User(Ext4Uid::from_u32(2014));
     assert_eq!(fixture.read(|pass| pass.quota_record(missing))?, None);
+    // The two file blocks are charged; filling the existing quota page costs no block.
+    let free_after_charges = free.checked_sub(2).ok_or(Error::ArithmeticOverflow)?;
     assert_eq!(
         fixture_u32(&fixture.disk.filesystem, size)?,
         prior_eof.max(6 * 1024)
@@ -618,10 +632,10 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
             .free_cluster_count()
             .as_u64()
             .checked_add(1),
-        Some(free)
+        Some(free_after_charges)
     );
     check_info(&fixture.disk, 0)?;
-    check_branched_user_quota_growth(&mut fixture, inode, size, free)
+    check_branched_user_quota_growth(&mut fixture, inode, size, free_after_charges)
 }
 
 /// Adds two new branches under the same parent, after the first record page has filled.
