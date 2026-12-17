@@ -160,12 +160,7 @@ fn execute_stack(arguments: &ParsedArguments) -> io::Result<Value> {
 /// Propagates artifact, text and budget errors. The completion check also rejects missing
 /// coverage, unsupported control flow or traversal beyond the requested block budget.
 fn execute_completion(arguments: &ParsedArguments) -> io::Result<Value> {
-    let mut snapshot = artifact::Snapshot::read(
-        Path::new(arguments.required_input()?),
-        &["sys", "map", "ir"],
-    )?;
-    snapshot.discard_bytes("sys");
-    snapshot.discard_bytes("map");
+    let snapshot = artifact::Snapshot::read_completion(Path::new(arguments.required_input()?))?;
     let report = completion::check(
         text(snapshot.bytes("ir")?)?,
         positive(arguments.option("--max-blocks").unwrap_or("64"))?,

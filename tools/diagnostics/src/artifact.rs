@@ -7,16 +7,16 @@ use std::{
     path::{Component, Path},
 };
 
-/// Owned bytes and recorded identity of exactly the inputs read for one analysis.
+/// Verified artifact identity and retained inputs for one diagnostic.
 #[derive(Debug)]
 pub(crate) struct Snapshot {
     /// Recorded build identity; this does not authorize loading a driver.
     pub(crate) identity: String,
     /// Source digest recorded at build time, without a current-checkout claim.
     pub(crate) source: String,
-    /// Digests of the immutable bytes analyzed.
+    /// Verified digests of every selected input.
     pub(crate) digests: BTreeMap<String, String>,
-    /// The analysis-owned copies; subsequent file replacement cannot alter this snapshot.
+    /// Bytes retained for parsing, independent of subsequent file replacement.
     contents: BTreeMap<String, Vec<u8>>,
 }
 
@@ -25,6 +25,24 @@ impl Snapshot {
     /// # Errors
     /// Returns malformed manifests, path escape, I/O, or digest mismatch errors.
     pub(crate) fn read(root: &Path, kinds: &[&str]) -> io::Result<Self> {
+        Self::read_with_digest_only(root, kinds, &[])
+    }
+
+    /// Verifies SYS, MAP and IR in bundle order, retaining only the IR for analysis.
+    /// # Errors
+    /// Returns malformed manifests, path escape, I/O, or digest mismatch errors.
+    pub(crate) fn read_completion(root: &Path) -> io::Result<Self> {
+        Self::read_with_digest_only(root, &["sys", "map", "ir"], &["sys", "map"])
+    }
+
+    /// Verifies every selected input, retaining bytes only for inputs that will be parsed.
+    /// # Errors
+    /// Returns the first manifest, confinement, I/O, or digest error in read order.
+    fn read_with_digest_only(
+        root: &Path,
+        kinds: &[&str],
+        digest_only: &[&str],
+    ) -> io::Result<Self> {
         let root = root.canonicalize()?;
         let mut records = BTreeMap::new();
         for line in fs::read_to_string(root.join("manifest-v1.txt"))?.lines() {
@@ -73,12 +91,18 @@ impl Snapshot {
             if !path.starts_with(&root) {
                 return Err(invalid("artifact path escapes bundle"));
             }
-            let bytes = fs::read(path)?;
-            let hash = digest(&bytes);
+            let (hash, bytes) = if digest_only.contains(kind) {
+                (digest_file(&path)?, None)
+            } else {
+                let bytes = fs::read(path)?;
+                (digest(&bytes), Some(bytes))
+            };
             if !hash.eq_ignore_ascii_case(record(&format!("artifact.{kind}.sha256"))?) {
                 return Err(invalid(format!("{kind} identity mismatch")));
             }
-            contents.insert((*kind).to_owned(), bytes);
+            if let Some(bytes) = bytes {
+                contents.insert((*kind).to_owned(), bytes);
+            }
             digests.insert((*kind).to_owned(), hash);
         }
         Ok(Self {
@@ -91,17 +115,12 @@ impl Snapshot {
 
     /// Borrows a selected immutable input.
     /// # Errors
-    /// Returns an error when this snapshot was not asked to read the input.
+    /// Returns an error when this snapshot did not retain the input bytes.
     pub(crate) fn bytes(&self, kind: &str) -> io::Result<&[u8]> {
         self.contents
             .get(kind)
             .map(Vec::as_slice)
             .ok_or_else(|| invalid("artifact not in analysis snapshot"))
-    }
-
-    /// Drops an input's owned bytes without removing its verified digest.
-    pub(crate) fn discard_bytes(&mut self, kind: &str) {
-        drop(self.contents.remove(kind));
     }
 }
 
@@ -126,10 +145,9 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
-/// Hashes one resolved image file without retaining its contents.
+/// Hashes one resolved file without retaining its contents.
 /// # Errors
 /// Returns open or read errors, or the original byte-vector size limit error.
-#[cfg(any(windows, test))]
 pub(crate) fn digest_file(path: &Path) -> io::Result<String> {
     let file = fs::File::open(path)?;
     let max_length = isize::MAX.unsigned_abs();
@@ -146,7 +164,6 @@ pub(crate) fn digest_file(path: &Path) -> io::Result<String> {
 /// Hashes through EOF with a fixed scratch buffer. Interrupted reads are retried.
 /// # Errors
 /// Returns a read error or exhaustion of the original admissible byte count.
-#[cfg(any(windows, test))]
 fn digest_reader(mut reader: impl io::Read, mut remaining: usize) -> io::Result<String> {
     let mut digest = Sha256::new();
     let mut scratch = [0_u8; 8192];
@@ -277,6 +294,64 @@ mod tests {
             digest(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    /// Completion keeps verified SYS/MAP digests but only owns the LLVM IR bytes it analyzes.
+    #[test]
+    fn completion_snapshot_retains_only_ir() -> io::Result<()> {
+        let instant = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "ext4win-completion-snapshot-{}-{instant}",
+            std::process::id()
+        ));
+        fs::create_dir(&root)?;
+        let operation = (|| {
+            let sys = b"synthetic SYS";
+            let map = b"";
+            let ir = b"synthetic LLVM IR";
+            fs::write(root.join("inert.sys"), sys)?;
+            fs::write(root.join("inert.map"), map)?;
+            fs::write(root.join("synthetic.ll"), ir)?;
+            fs::write(
+                root.join("manifest-v1.txt"),
+                format!(
+                    "manifest_version=1\nartifact_id={}\nsource_snapshot_sha256={}\nartifact.sys.path=inert.sys\nartifact.sys.sha256={}\nartifact.map.path=inert.map\nartifact.map.sha256={}\nartifact.ir.path=synthetic.ll\nartifact.ir.sha256={}\n",
+                    "1".repeat(32),
+                    "2".repeat(64),
+                    digest(sys),
+                    digest(map),
+                    digest(ir)
+                ),
+            )?;
+
+            let all_owned = Snapshot::read(&root, &["sys", "map", "ir"])?;
+            let completion = Snapshot::read_completion(&root)?;
+            fs::write(root.join("inert.sys"), b"replacement")?;
+            fs::write(root.join("synthetic.ll"), b"replacement")?;
+
+            assert_eq!(completion.digests, all_owned.digests);
+            assert!(completion.bytes("sys").is_err());
+            assert!(completion.bytes("map").is_err());
+            assert_eq!(completion.bytes("ir")?, ir);
+            assert_eq!(all_owned.bytes("sys")?, sys);
+            assert_eq!(all_owned.bytes("map")?, map);
+            assert_eq!(
+                Snapshot::read_completion(&root)
+                    .err()
+                    .map(|error| error.to_string())
+                    .as_deref(),
+                Some("sys identity mismatch")
+            );
+            Ok(())
+        })();
+        match (operation, fs::remove_dir_all(&root)) {
+            (Err(error), Err(cleanup)) => Err(invalid(format!("{error}; cleanup: {cleanup}"))),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
     }
 
     /// Immutable analysis bytes remain stable after replacement; damaged or ambiguous identities fail.
