@@ -781,7 +781,7 @@ fn seal_license_documents(
     cargo: &RepositoryCargo,
     directory: &Path,
 ) -> TaskResult<Vec<SealedLicenseDocument>> {
-    let metadata = run_checked_output(
+    let metadata_output = run_checked_output(
         cargo.command(&[
             "metadata",
             "--locked",
@@ -793,7 +793,8 @@ fn seal_license_documents(
         ]),
         "production dependency license metadata",
     )?;
-    let metadata: LicenseMetadata = serde_json::from_slice(&metadata.stdout)?;
+    let metadata: LicenseMetadata = serde_json::from_slice(&metadata_output.stdout)?;
+    drop(metadata_output);
     let packages = driver_license_packages(&metadata)?;
     let mut documents = Vec::new();
     let mut index = String::from(
