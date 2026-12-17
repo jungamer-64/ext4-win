@@ -776,6 +776,23 @@ impl DirectoryBlock {
             .transpose()
     }
 
+    /// Owns the first exact name after validating the complete staged linear leaf.
+    /// # Errors
+    /// Returns the original copy-before-validation failure, or a selected-name allocation failure.
+    pub(crate) fn probe_name_in_staged_image(
+        bytes: &[u8],
+        checksum: DirectoryChecksum,
+        encoding: DirectoryEntryEncoding,
+        name: &Ext4Name,
+    ) -> Result<Option<DirectoryEntry>> {
+        let selected = Self::find_name_view_in(bytes, checksum, encoding, name);
+        if selected.is_err() {
+            // The former owned-leaf path could fail to allocate before reporting this error.
+            drop(memory::copied_slice(bytes)?);
+        }
+        selected?.map(DirectoryEntryView::to_owned).transpose()
+    }
+
     /// Owns the matching entry and leaf only after a staged image has completed a bytewise probe.
     /// The caller has already checked that the image covers exactly one mapped directory block.
     /// # Errors
@@ -1855,6 +1872,16 @@ mod tests {
                     &name,
                 )?;
                 assert_eq!(staged_match.as_ref().map(|(_, entry)| entry), expected);
+                assert_eq!(
+                    DirectoryBlock::probe_name_in_staged_image(
+                        block.bytes(),
+                        checksum,
+                        DirectoryEntryEncoding::Standard,
+                        &name,
+                    )?
+                    .as_ref(),
+                    expected,
+                );
                 if let Some((owned, _)) = staged_match {
                     assert_eq!(owned, block);
                     assert_ne!(owned.bytes().as_ptr(), block.bytes().as_ptr());

@@ -77,9 +77,27 @@ struct DirectoryEntryLocation {
     entry: RawDirectoryEntry,
 }
 
+/// A selection either carries an owned edit image or just the result of a staged probe.
+enum DirectoryLookupHit {
+    /// Exact selection using the full owned leaf.
+    Located(DirectoryEntryLocation),
+    /// Only an owned entry from a fully validated staged leaf.
+    StagedProbe(RawDirectoryEntry),
+}
+
+impl DirectoryLookupHit {
+    /// Returns the selected entry without retaining any leaf image.
+    fn into_entry(self) -> RawDirectoryEntry {
+        match self {
+            Self::Located(location) => location.entry,
+            Self::StagedProbe(entry) => entry,
+        }
+    }
+}
+
 /// Whether the caller will use a matching block for an edit or only for lookup.
 enum DirectoryLookupPurpose {
-    /// Proving a miss need not retain the exact staged block.
+    /// Inspect the staged leaf without retaining it when the plain probe is decisive.
     Probe,
     /// An edit locates its mutable leaf through the original owned path.
     Edit,
@@ -974,7 +992,7 @@ impl MutationResolvePass<'_, '_, '_> {
         if let Some(location) =
             self.directory_entry_location(inode, query.query(), DirectoryLookupPurpose::Probe)?
         {
-            return Ok(location.entry);
+            return Ok(location.into_entry());
         }
         Err(Error::DirectoryEntryNotFound)
     }
@@ -1137,7 +1155,7 @@ impl MutationResolvePass<'_, '_, '_> {
             self.mutation.require_extent_storage(&mut raw_parent)?;
             parent_inode = raw_parent.parse()?;
         }
-        let Some(mut location) = self.directory_entry_location(
+        let Some(DirectoryLookupHit::Located(mut location)) = self.directory_entry_location(
             &parent_inode,
             query.query(),
             DirectoryLookupPurpose::Edit,
@@ -1220,7 +1238,7 @@ impl MutationResolvePass<'_, '_, '_> {
             self.mutation.require_extent_storage(&mut raw_parent)?;
             parent_inode = raw_parent.parse()?;
         }
-        let Some(mut location) = self.directory_entry_location(
+        let Some(DirectoryLookupHit::Located(mut location)) = self.directory_entry_location(
             &parent_inode,
             DirectoryLookup::Stored(source),
             DirectoryLookupPurpose::Edit,
@@ -1336,7 +1354,7 @@ impl MutationResolvePass<'_, '_, '_> {
         Ok(previous)
     }
 
-    /// Finds an exact entry and returns only its mutable leaf block.
+    /// Finds an exact entry and retains its leaf when the owned path supplies it.
     /// # Errors
     ///
     /// Returns an error when directory mapping, HTree routing, hash intervals, or a leaf dirent
@@ -1346,7 +1364,7 @@ impl MutationResolvePass<'_, '_, '_> {
         inode: &Inode,
         query: DirectoryLookup<'_>,
         purpose: DirectoryLookupPurpose,
-    ) -> Result<Option<DirectoryEntryLocation>> {
+    ) -> Result<Option<DirectoryLookupHit>> {
         let tree = self.mutation.mutable_extent_tree(inode)?;
         match inode.directory_storage_kind()? {
             DirectoryStorageKind::Linear => {
@@ -1373,17 +1391,24 @@ impl MutationResolvePass<'_, '_, '_> {
                         if staged.len() != width {
                             return Err(Error::InvalidDirectoryEntry);
                         }
+                        let checksum = self.mutation.volume.directory_checksum(inode);
+                        let encoding = DirectoryEntryEncoding::for_inode(inode);
+                        if !inode.protection().is_verity() {
+                            if let Some(entry) = DirectoryBlock::probe_name_in_staged_image(
+                                staged, checksum, encoding, name,
+                            )? {
+                                return Ok(Some(DirectoryLookupHit::StagedProbe(entry)));
+                            }
+                            continue;
+                        }
                         if let Some((block, entry)) = DirectoryBlock::find_name_in_staged_image(
-                            staged,
-                            self.mutation.volume.directory_checksum(inode),
-                            DirectoryEntryEncoding::for_inode(inode),
-                            name,
+                            staged, checksum, encoding, name,
                         )? {
-                            return Ok(Some(DirectoryEntryLocation {
+                            return Ok(Some(DirectoryLookupHit::Located(DirectoryEntryLocation {
                                 physical,
                                 block,
                                 entry,
-                            }));
+                            })));
                         }
                         continue;
                     }
@@ -1400,11 +1425,11 @@ impl MutationResolvePass<'_, '_, '_> {
                         )?,
                     };
                     if let Some(entry) = selected {
-                        return Ok(Some(DirectoryEntryLocation {
+                        return Ok(Some(DirectoryLookupHit::Located(DirectoryEntryLocation {
                             physical,
                             block,
                             entry,
-                        }));
+                        })));
                     }
                 }
                 Ok(None)
@@ -1447,11 +1472,11 @@ impl MutationResolvePass<'_, '_, '_> {
                         }
                     };
                     if let Some(entry) = selected {
-                        return Ok(Some(DirectoryEntryLocation {
+                        return Ok(Some(DirectoryLookupHit::Located(DirectoryEntryLocation {
                             physical,
                             block,
                             entry,
-                        }));
+                        })));
                     }
                     if !self.mutation.advance_mutation_htree_path(
                         inode,
