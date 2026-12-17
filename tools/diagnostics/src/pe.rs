@@ -56,10 +56,54 @@ pub(crate) fn frames(bytes: &[u8], map: &str) -> io::Result<Vec<Frame>> {
             }
         }
     }
+    rank_frames(&mut frames);
+    Ok(frames)
+}
+
+/// Ranks frames in place; decoded starts are unique and increasing before the sort.
+fn rank_frames(frames: &mut [Frame]) {
     #[expect(
         clippy::disallowed_methods,
-        reason = "`Reverse<u64>` keys order totally, so comparison cannot panic; the stable sort keeps tied frames in runtime-function table order"
+        reason = "Reverse<u64> and u64 compare without panicking; unique decoded starts retain the prior tie order without allocating heap scratch"
     )]
-    frames.sort_by_key(|frame| core::cmp::Reverse(frame.stack));
-    Ok(frames)
+    frames.sort_unstable_by_key(|frame| (core::cmp::Reverse(frame.stack), frame.begin));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Frame, rank_frames};
+    use core::cmp::Reverse;
+
+    /// Checks the full ranking when thousands of rows have tied stack depths.
+    ///
+    /// # Panics
+    /// Fails if any frame range, stack depth or alias differs from the old stable order.
+    #[test]
+    fn frame_ranking_matches_the_stable_order_across_many_ties() {
+        let depth = |index: u64| ((index & 7) ^ ((index >> 4) & 14)) << 3;
+        let mut rows: Vec<_> = (0..4096)
+            .map(|index| Frame {
+                begin: index << 5,
+                end: (index << 5) | 16,
+                stack: depth(index),
+                symbols: vec![format!("frame-{index}")],
+            })
+            .collect();
+        let mut old_order: Vec<_> = (0..4096).collect();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the integer key cannot panic, and this pure oracle checks the previous stable ranking"
+        )]
+        old_order.sort_by_key(|index| Reverse(depth(*index)));
+
+        rank_frames(&mut rows);
+
+        assert_eq!(rows.len(), old_order.len());
+        for (row, index) in rows.iter().zip(old_order) {
+            assert_eq!(row.begin, index << 5);
+            assert_eq!(row.end, (index << 5) | 16);
+            assert_eq!(row.stack, depth(index));
+            assert_eq!(row.symbols.as_slice(), [format!("frame-{index}")]);
+        }
+    }
 }
