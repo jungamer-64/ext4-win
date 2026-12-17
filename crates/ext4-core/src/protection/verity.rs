@@ -768,13 +768,13 @@ impl FsverityDescriptor {
     /// Hashes one zero-padded data or Merkle block using this descriptor's algorithm and salt.
     /// # Errors
     ///
-    /// Rejects a block of the wrong size. Propagates failures preparing salted input,
-    /// allocating the digest or running the hash provider.
+    /// Rejects a block of the wrong size. Propagates failures preparing salted input
+    /// or running the hash provider.
     fn hash_block(
         &self,
         block: &[u8],
         crypto: &mut dyn CryptographicOperation,
-    ) -> Result<FsverityDigest> {
+    ) -> Result<FsverityVerificationDigest> {
         if block.len() != self.block_size.to_usize()? {
             return Err(Error::InvalidVerityMetadata);
         }
@@ -979,6 +979,24 @@ impl FsverityVerifier {
     }
 }
 
+/// A verifier-local digest retained in the provider's exact output width.
+enum FsverityVerificationDigest {
+    /// The fixed result of SHA-256.
+    Sha256([u8; 32]),
+    /// The fixed result of SHA-512.
+    Sha512([u8; 64]),
+}
+
+impl FsverityVerificationDigest {
+    /// Borrows exactly the bytes authenticated by the next proof slot or descriptor root.
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Sha256(bytes) => bytes,
+            Self::Sha512(bytes) => bytes,
+        }
+    }
+}
+
 /// Leaf-to-root state machine authenticating one data block before it can be published.
 pub(crate) struct FsverityDataBlockVerification<'verifier> {
     /// Descriptor and canonical topology.
@@ -988,7 +1006,7 @@ pub(crate) struct FsverityDataBlockVerification<'verifier> {
     /// Next leaf-to-root level to authenticate.
     next_level: usize,
     /// Digest of the data or Merkle block authenticated by the next level.
-    digest: FsverityDigest,
+    digest: FsverityVerificationDigest,
 }
 
 impl FsverityDataBlockVerification<'_> {
@@ -1438,17 +1456,16 @@ fn hash_level(
     Ok((level_blocks, parent_hashes))
 }
 
-/// Hashes one fs-verity data or Merkle block with padded salt.
+/// Hashes one verifier data or Merkle block with padded salt.
 /// # Errors
 ///
-/// Reports salt padding or buffer growth failures. The selected provider must complete
-/// and its digest must fit the algorithm width.
+/// Reports salt padding, input buffer growth, or provider failures.
 fn hash_block(
     algorithm: FsverityHashAlgorithm,
     salt: &FsveritySalt,
     block: &[u8],
     crypto: &mut dyn CryptographicOperation,
-) -> Result<FsverityDigest> {
+) -> Result<FsverityVerificationDigest> {
     let mut salted;
     let input = if salt.is_empty() {
         block
@@ -1473,7 +1490,14 @@ fn hash_block(
         salted.try_extend_from_slice(block)?;
         salted.as_slice()
     };
-    FsverityDigest::new(algorithm, hash_bytes(algorithm, input, crypto)?)
+    match algorithm {
+        FsverityHashAlgorithm::Sha256 => {
+            crypto.sha256(input).map(FsverityVerificationDigest::Sha256)
+        }
+        FsverityHashAlgorithm::Sha512 => {
+            crypto.sha512(input).map(FsverityVerificationDigest::Sha512)
+        }
+    }
 }
 
 /// Hashes an arbitrary byte slice through the operation-owned provider.
@@ -2235,6 +2259,86 @@ mod tests {
         }
     }
 
+    /// Reference provider checking the exact padded data, leaf and root inputs for one read.
+    struct ReadProofHashes<'a> {
+        /// Descriptor algorithm expected for all three provider calls.
+        algorithm: FsverityHashAlgorithm,
+        /// Original salt, empty for the unpadded variant.
+        salt: &'a [u8],
+        /// Independent data, leaf and root blocks in proof traversal order.
+        blocks: [&'a [u8]; 3],
+        /// Number of admitted provider calls.
+        next: usize,
+    }
+
+    impl ReadProofHashes<'_> {
+        /// Checks algorithm, padding and block bytes before accepting a provider call.
+        /// # Errors
+        /// Rejects a missing provider input or impossible test dimensions.
+        fn check(&mut self, algorithm: FsverityHashAlgorithm, input: &[u8]) -> Result<()> {
+            assert_eq!(algorithm, self.algorithm);
+            let expected = self
+                .blocks
+                .get(self.next)
+                .ok_or(Error::CryptographicFailure)?;
+            let prefix = if self.salt.is_empty() {
+                0
+            } else {
+                match algorithm {
+                    FsverityHashAlgorithm::Sha256 => 64,
+                    FsverityHashAlgorithm::Sha512 => 128,
+                }
+            };
+            let (salt, block) = input
+                .split_at_checked(prefix)
+                .ok_or(Error::CryptographicFailure)?;
+            assert_eq!(salt.get(..self.salt.len()), Some(self.salt));
+            assert!(
+                salt.get(self.salt.len()..)
+                    .is_some_and(|padding| padding.iter().all(|byte| *byte == 0))
+            );
+            assert_eq!(block, *expected);
+            self.next = self.next.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+            Ok(())
+        }
+    }
+
+    impl CryptographicOperation for ReadProofHashes<'_> {
+        fn fill_random(&mut self, _: &mut [u8]) -> Result<()> {
+            Err(Error::CryptographicFailure)
+        }
+
+        fn hkdf_sha512(&mut self, _: &[u8], _: &[u8], _: &mut [u8]) -> Result<()> {
+            Err(Error::CryptographicFailure)
+        }
+
+        fn encrypt_aes_256_xts(&mut self, _: &[u8; 64], _: u64, _: &mut [u8]) -> Result<()> {
+            Err(Error::CryptographicFailure)
+        }
+
+        fn decrypt_aes_256_xts(&mut self, _: &[u8; 64], _: u64, _: &mut [u8]) -> Result<()> {
+            Err(Error::CryptographicFailure)
+        }
+
+        fn encrypt_aes_256_cbc_cs3(&mut self, _: &[u8; 32], _: &mut [u8]) -> Result<()> {
+            Err(Error::CryptographicFailure)
+        }
+
+        fn decrypt_aes_256_cbc_cs3(&mut self, _: &[u8; 32], _: &mut [u8]) -> Result<()> {
+            Err(Error::CryptographicFailure)
+        }
+
+        fn sha256(&mut self, input: &[u8]) -> Result<[u8; 32]> {
+            self.check(FsverityHashAlgorithm::Sha256, input)?;
+            TestCryptographicOperation.sha256(input)
+        }
+
+        fn sha512(&mut self, input: &[u8]) -> Result<[u8; 64]> {
+            self.check(FsverityHashAlgorithm::Sha512, input)?;
+            TestCryptographicOperation.sha512(input)
+        }
+    }
+
     #[test]
     fn fsverity_read_proofs_cover_padded_eof_with_or_without_salt() -> Result<()> {
         let block_size = FsverityBlockSize::new(1024)?;
@@ -2256,7 +2360,10 @@ mod tests {
         let salted = FsveritySalt::new(&[0xa5; FSVERITY_MAX_SALT_BYTES])?;
         let plain = FsveritySalt::empty();
         let mut crypto = TestCryptographicOperation;
-        for algorithm in [FsverityHashAlgorithm::Sha256, FsverityHashAlgorithm::Sha512] {
+        for (algorithm, fanout) in [
+            (FsverityHashAlgorithm::Sha256, 32),
+            (FsverityHashAlgorithm::Sha512, 16),
+        ] {
             for salt in [&salted, &plain] {
                 let tree =
                     FsverityMerkleTree::build(unpadded, algorithm, block_size, salt, &mut crypto)?;
@@ -2267,14 +2374,34 @@ mod tests {
                     tree.root_hash(),
                     salt.try_clone()?,
                 )?)?;
-                for data_block in [0, 17, 39] {
+                for data_block in [0_usize, 17, 39] {
+                    let data = padded
+                        .as_chunks::<1024>()
+                        .0
+                        .get(data_block)
+                        .ok_or(Error::InvalidVerityMetadata)?;
+                    let leaf_index = data_block
+                        .checked_div(fanout)
+                        .ok_or(Error::ArithmeticOverflow)?
+                        .checked_add(1)
+                        .ok_or(Error::ArithmeticOverflow)?;
+                    let blocks = tree.blocks().as_chunks::<1024>().0;
+                    let top = blocks.first().ok_or(Error::InvalidVerityMetadata)?;
+                    let leaf = blocks.get(leaf_index).ok_or(Error::InvalidVerityMetadata)?;
+                    let mut proof = ReadProofHashes {
+                        algorithm,
+                        salt: salt.bytes(),
+                        blocks: [data, leaf, top],
+                        next: 0,
+                    };
                     verify_stored_data_block(
                         &verifier,
                         &padded,
                         tree.blocks(),
-                        data_block,
-                        &mut crypto,
+                        u64::try_from(data_block).map_err(|_| Error::ArithmeticOverflow)?,
+                        &mut proof,
                     )?;
+                    assert_eq!(proof.next, 3);
                 }
             }
         }
@@ -2348,7 +2475,7 @@ mod tests {
         data: &[u8],
         tree: &[u8],
         data_block: u64,
-        crypto: &mut TestCryptographicOperation,
+        crypto: &mut dyn CryptographicOperation,
     ) -> Result<()> {
         let block_bytes = verifier.block_size().to_usize()?;
         let start = usize::try_from(data_block)
