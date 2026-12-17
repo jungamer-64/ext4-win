@@ -537,6 +537,7 @@ fn single_entry_pages_match_continuous_linear_scans_across_blocks() -> Result<()
         .ok_or(Error::InvalidInode)?;
     assert_eq!(fixture_u32(record, 32)? & 0x1000, 0);
     assert_eq!(fixture_u32(record, 4)?, 8192);
+    check_warm_linear_name_lookup(&mut fixture, root, &bindings)?;
     let mut walk = DirectoryReader::new(root, DirectoryScanCursor::start());
     let mut remaining = bindings.iter();
     for _ in 0..32 {
@@ -558,6 +559,39 @@ fn single_entry_pages_match_continuous_linear_scans_across_blocks() -> Result<()
         }
     }
     Err(Error::InvalidDirectoryEntry)
+}
+
+/// Exercises cold registration and subsequent warm queries in the same observing read pass.
+/// # Errors
+/// Propagates allocation, lookup or fixture admission failures.
+/// # Panics
+/// Panics if identity, stored spelling or the miss differs across the cache boundary.
+fn check_warm_linear_name_lookup(
+    fixture: &mut Fixture,
+    directory: DirectoryNodeId,
+    bindings: &[(Ext4Name, FileNodeId)],
+) -> Result<()> {
+    let (name, file) = bindings.last().ok_or(Error::InvalidDirectoryEntry)?;
+    let (first_name, first_file) = bindings.first().ok_or(Error::InvalidDirectoryEntry)?;
+    let absent = Ext4Name::new(&[b'z'; 255])?;
+    let effects = fixture.disk.storage_effects;
+
+    fixture.read(|pass| {
+        let cold = pass.lookup_child(directory, name)?;
+        let warm = pass.lookup_child(directory, name)?;
+        let missing = pass.lookup_child(directory, &absent)?;
+        let first = pass.lookup_child(directory, first_name)?;
+        assert!(matches!(cold, ChildLookup::Found(child)
+                if child.name() == name && *child.node() == NodeId::File(*file)));
+        assert!(matches!(warm, ChildLookup::Found(child)
+                if child.name() == name && *child.node() == NodeId::File(*file)));
+        assert!(matches!(missing, ChildLookup::NotFound));
+        assert!(matches!(first, ChildLookup::Found(child)
+                if child.name() == first_name && *child.node() == NodeId::File(*first_file)));
+        Ok(())
+    })?;
+    assert_eq!(fixture.disk.storage_effects, effects);
+    Ok(())
 }
 
 #[test]

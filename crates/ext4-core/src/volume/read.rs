@@ -805,6 +805,19 @@ impl EpochReadView<'_, '_> {
         tree: &mut ExtentMappingCursor,
         logical: LogicalBlock,
     ) -> Result<DirectoryBlock> {
+        let physical = self.directory_logical_block_address(inode, tree, logical)?;
+        self.read_mapped_directory_block(inode, physical)
+    }
+
+    /// Applies the directory length and initialized-mapping checks before either kind of read.
+    /// # Errors
+    /// Returns a routing failure or rejects a logical block outside the mapped directory.
+    fn directory_logical_block_address(
+        &mut self,
+        inode: &Inode,
+        tree: &mut ExtentMappingCursor,
+        logical: LogicalBlock,
+    ) -> Result<BlockAddress> {
         let block_count = round_up_div(
             inode.size().bytes(),
             u64::from(self.superblock.block_size().bytes()),
@@ -812,12 +825,20 @@ impl EpochReadView<'_, '_> {
         if logical.as_u64() >= block_count {
             return Err(Error::InvalidDirectoryEntry);
         }
-        let physical = match tree.map(logical, &mut self.device)? {
-            BlockMapping::Physical(physical) => physical,
-            BlockMapping::Uninitialized | BlockMapping::Hole => {
-                return Err(Error::InvalidDirectoryEntry);
-            }
-        };
+        match tree.map(logical, &mut self.device)? {
+            BlockMapping::Physical(physical) => Ok(physical),
+            BlockMapping::Uninitialized | BlockMapping::Hole => Err(Error::InvalidDirectoryEntry),
+        }
+    }
+
+    /// Reads the entire initialized directory block into a private image.
+    /// # Errors
+    /// Returns an allocation, address or metadata read failure.
+    fn read_mapped_directory_block(
+        &mut self,
+        inode: &Inode,
+        physical: BlockAddress,
+    ) -> Result<DirectoryBlock> {
         let block_size = self.superblock.block_size();
         let mut bytes = memory::repeated_vec(
             0_u8,
@@ -830,6 +851,34 @@ impl EpochReadView<'_, '_> {
             self.directory_checksum(inode),
             DirectoryEntryEncoding::for_inode(inode),
         ))
+    }
+
+    /// Finds an ordinary bytewise name, borrowing a proved resident block before the owned read.
+    /// # Errors
+    /// Returns the mapping, owned-read, directory validation or selected-name allocation error.
+    fn find_linear_bytewise_name_in_block(
+        &mut self,
+        inode: &Inode,
+        tree: &mut ExtentMappingCursor,
+        logical: LogicalBlock,
+        name: &Ext4Name,
+    ) -> Result<Option<RawDirectoryEntry>> {
+        let physical = self.directory_logical_block_address(inode, tree, logical)?;
+        if self.tracks_read_observations()
+            && let Some(bytes) = self
+                .device
+                .resident_metadata_block(physical, self.superblock.block_size())
+            && let Some(selected) = DirectoryBlock::find_name_in_resident_image(
+                bytes,
+                self.directory_checksum(inode),
+                DirectoryEntryEncoding::for_inode(inode),
+                name,
+            )
+        {
+            return selected;
+        }
+        self.read_mapped_directory_block(inode, physical)?
+            .find_name(name)
     }
 
     /// Loads only the interior nodes selected by the current validated route.
@@ -889,14 +938,15 @@ impl EpochReadView<'_, '_> {
                     round_up_div(inode.size().bytes(), u64::from(block_size.bytes()))?;
                 let plain_name = query.plain_bytewise_name(inode);
                 for logical in 0..block_count {
-                    let block = self.read_directory_logical_block(
-                        inode,
-                        &mut tree,
-                        LogicalBlock::try_from(logical)?,
-                    )?;
+                    let logical = LogicalBlock::try_from(logical)?;
                     let selected = match plain_name {
-                        Some(name) => block.find_name(name)?,
-                        None => query.find(block.entries()?, crypto, names)?,
+                        Some(name) => self
+                            .find_linear_bytewise_name_in_block(inode, &mut tree, logical, name)?,
+                        None => {
+                            let block =
+                                self.read_directory_logical_block(inode, &mut tree, logical)?;
+                            query.find(block.entries()?, crypto, names)?
+                        }
                     };
                     if let Some(entry) = selected {
                         return Ok(Some(entry));

@@ -197,6 +197,28 @@ impl<'transcript> OperationDevice<'transcript> {
         Ok(())
     }
 
+    /// Borrows a full metadata block only in an aligned, registration-enabled filesystem view.
+    /// A miss or an unproved range leaves the original copying read and its errors untouched.
+    pub(crate) fn resident_metadata_block(
+        &self,
+        block: BlockAddress,
+        block_size: BlockSize,
+    ) -> Option<&[u8]> {
+        let cache = self
+            .cache
+            .as_ref()
+            .filter(|cache| cache.registration_enabled() && cache.block_size() == block_size)?;
+        if self.transcript.target != StorageTarget::Filesystem
+            || !self.exact_reads_are_passthrough()
+        {
+            return None;
+        }
+        let offset = block_size.offset_of(block).ok()?;
+        let width = usize::try_from(block_size.bytes()).ok()?;
+        validate_device_range(self.transcript.len(), offset, width).ok()?;
+        cache.resident_range(block, 0..width)
+    }
+
     /// Copies a subrange of an already resident full metadata block, without reading or populating
     /// the transcript. A miss leaves the caller's normal whole-block path unchanged.
     /// # Errors
@@ -944,6 +966,67 @@ mod tests {
                 None
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn whole_resident_metadata_borrow_requires_registration_and_passthrough() -> Result<()> {
+        use crate::disk::block_cache::{CacheReuse, CacheStorage};
+
+        let size = BlockSize::from_superblock_log(0)?;
+        let other = BlockSize::from_superblock_log(1)?;
+        let block = BlockAddress::new(1);
+        let stamp = CacheReadStamp::new(1, 2, 3);
+        let mut storage = CacheStorage::try_new(size, 8192)?;
+        let mut transcript =
+            StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(4096));
+        {
+            let cache = BlockCacheAccess::new(CacheReuse::Register(&mut storage), stamp, size);
+            let device = OperationDevice::with_overlay(&mut transcript, &EmptyOverlay, Some(cache));
+            assert_eq!(device.resident_metadata_block(block, size), None);
+        }
+        let mut data = [0x42; 1024];
+        *data.last_mut().ok_or(Error::DeviceIo)? = 0x53;
+        storage.insert(block, &data);
+        {
+            let cache = BlockCacheAccess::new(CacheReuse::Register(&mut storage), stamp, size);
+            let device = OperationDevice::with_overlay(&mut transcript, &EmptyOverlay, Some(cache));
+            let borrowed = device
+                .resident_metadata_block(block, size)
+                .ok_or(Error::DeviceIo)?;
+            assert_eq!(borrowed, &data);
+            let registered = device
+                .cache
+                .as_ref()
+                .and_then(|cache| cache.resident_range(block, 0..data.len()))
+                .ok_or(Error::DeviceIo)?;
+            assert_eq!(borrowed.as_ptr(), registered.as_ptr());
+            assert_eq!(device.resident_metadata_block(block, other), None);
+        }
+        for reuse in [
+            CacheReuse::Lookup(&mut storage),
+            CacheReuse::Detached,
+            CacheReuse::Disabled,
+        ] {
+            let cache = BlockCacheAccess::new(reuse, stamp, size);
+            let device = OperationDevice::with_overlay(&mut transcript, &EmptyOverlay, Some(cache));
+            assert_eq!(device.resident_metadata_block(block, size), None);
+        }
+        {
+            let cache = BlockCacheAccess::new(CacheReuse::Register(&mut storage), stamp, size);
+            let device =
+                OperationDevice::with_overlay(&mut transcript, &DescriptorOverlay, Some(cache));
+            assert_eq!(device.resident_metadata_block(block, size), None);
+        }
+        assert!(matches!(transcript.read, TranscriptRead::Idle));
+        assert!(transcript.completed_reads.is_empty());
+
+        let mut short =
+            StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(2047));
+        let cache = BlockCacheAccess::new(CacheReuse::Register(&mut storage), stamp, size);
+        let device = OperationDevice::with_overlay(&mut short, &EmptyOverlay, Some(cache));
+        assert_eq!(device.resident_metadata_block(block, size), None);
+        assert!(matches!(short.read, TranscriptRead::Idle));
         Ok(())
     }
 

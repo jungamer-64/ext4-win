@@ -876,6 +876,19 @@ impl DirectoryBlock {
         Self::find_name_view_in(&self.bytes, self.checksum, self.encoding, name)
     }
 
+    /// Searches resident bytes without owning the block. A validation failure defers to the
+    /// copying path so its allocation-before-validation error order stays unchanged.
+    /// A successful walk owns only the selected entry; that name allocation can still fail.
+    pub(crate) fn find_name_in_resident_image(
+        bytes: &[u8],
+        checksum: DirectoryChecksum,
+        encoding: DirectoryEntryEncoding,
+        name: &Ext4Name,
+    ) -> Option<Result<Option<DirectoryEntry>>> {
+        let selected = Self::find_name_view_in(bytes, checksum, encoding, name).ok()?;
+        Some(selected.map(DirectoryEntryView::to_owned).transpose())
+    }
+
     /// Applies the same full leaf checksum and physical record walk to owned and borrowed bytes.
     /// # Errors
     /// Returns the first checksum, framing, or record decoding failure.
@@ -1742,6 +1755,14 @@ mod tests {
                 let name = Ext4Name::new(bytes)?;
                 let expected = entries.iter().find(|entry| entry.name() == &name);
                 assert_eq!(block.find_name(&name)?.as_ref(), expected);
+                let resident_match = DirectoryBlock::find_name_in_resident_image(
+                    block.bytes(),
+                    checksum,
+                    DirectoryEntryEncoding::Standard,
+                    &name,
+                )
+                .ok_or(Error::InvalidDirectoryEntry)??;
+                assert_eq!(resident_match.as_ref(), expected);
                 let staged_match = DirectoryBlock::find_name_in_staged_image(
                     block.bytes(),
                     checksum,
@@ -1761,6 +1782,37 @@ mod tests {
                 );
                 assert_eq!(block.contains_name(&name)?, expected.is_some());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resident_bytewise_lookup_defers_incomplete_images_even_after_an_early_match() -> Result<()> {
+        let encoding = DirectoryEntryEncoding::Standard;
+        let checksummed = DirectoryChecksum::metadata_csum(ChecksumSeed::from_u32(7), inode(2)?, 0);
+        let name = Ext4Name::new(b"head")?;
+        let entry = DirectoryEntry::new(inode(12)?, &name, DirectoryEntryKind::File)?;
+        let tail = DirectoryEntry::new(
+            inode(13)?,
+            &Ext4Name::new(b"tail")?,
+            DirectoryEntryKind::File,
+        )?;
+        for checksum in [DirectoryChecksum::None, checksummed] {
+            let mut block = DirectoryBlock::empty(1024, checksum, encoding)?;
+            block.initialize_free_space()?;
+            assert!(block.insert(&entry)?);
+            assert!(block.insert(&tail)?);
+            assert_eq!(block.find_name(&name)?.as_ref(), Some(&entry));
+            let shortened = block
+                .bytes()
+                .get(..1020)
+                .ok_or(Error::InvalidDirectoryEntry)?;
+            let owned = DirectoryBlock::new(memory::copied_slice(shortened)?, checksum, encoding);
+            assert!(owned.find_name(&name).is_err());
+            assert!(
+                DirectoryBlock::find_name_in_resident_image(shortened, checksum, encoding, &name)
+                    .is_none()
+            );
         }
         Ok(())
     }
