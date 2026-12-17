@@ -689,6 +689,132 @@ fn bytewise_linear_lookup_observes_staged_rename_and_remounted_bindings() -> Res
 }
 
 #[test]
+fn fitting_linear_rename_publishes_the_same_binding_with_or_without_a_cache() -> Result<()> {
+    let root = DirectoryNodeId::ROOT;
+    let original = Ext4Name::new(b"concurrent-a")?;
+    let renamed = Ext4Name::new(b"concurrent-A")?;
+    for registered in [true, false] {
+        let mut fixture = Fixture::new()?;
+        fixture.remount()?;
+        fixture.cache = if registered {
+            MetadataCache::try_new(&fixture.epoch)?
+        } else {
+            MetadataCache::default()
+        };
+        let file = fixture.a;
+        let block = fitting_linear_root_block(&fixture.disk)?;
+        let free = fixture.epoch.geometry().free_cluster_count();
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(root, &original))?,
+            ChildLookup::Found(child) if *child.node() == NodeId::File(file)
+        ));
+        commit_fitting_linear_rename(&mut fixture, &original, &renamed)?;
+        fixture.remount()?;
+
+        assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+        assert_eq!(fitting_linear_root_block(&fixture.disk)?, block);
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(root, &renamed))?,
+            ChildLookup::Found(child)
+                if *child.node() == NodeId::File(file) && child.name() == &renamed
+        ));
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(root, &original))?,
+            ChildLookup::NotFound
+        ));
+        let mut data = [0; 1];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut data))?,
+            ReadBytes::from_usize(1),
+        );
+        assert_eq!(data, [b'a']);
+    }
+    Ok(())
+}
+
+/// Proves the fixture's root remains one initialized, non-indexed 4 KiB directory block.
+/// # Errors
+/// Returns fixture inode-offset or raw-field errors.
+/// # Panics
+/// Panics if the directory shape no longer exercises the one-block linear update.
+fn fitting_linear_root_block(disk: &Disk) -> Result<u32> {
+    let node = NodeId::Directory(DirectoryNodeId::ROOT);
+    let inode = fixture_inode_offset(disk, node)?;
+    let field = |offset| {
+        fixture_u32(
+            &disk.filesystem,
+            inode.checked_add(offset).ok_or(Error::ArithmeticOverflow)?,
+        )
+    };
+    assert_eq!(field(4)?, 4096);
+    assert_eq!(field(32)? & 0x1000, 0);
+    assert_eq!(field(40)?, 0x0001_f30a);
+    assert_eq!(field(44)? >> 16, 0);
+    assert_eq!(field(52)?, 0);
+    assert_eq!(field(56)? & 0xffff, 1);
+    field(60)
+}
+
+/// Uses the real completion-driven resolver with this fixture's selected cache, then checkpoints.
+/// # Errors
+/// Returns rename, resolution, reservation, publication or storage failures.
+fn commit_fitting_linear_rename(
+    fixture: &mut Fixture,
+    original: &Ext4Name,
+    renamed: &Ext4Name,
+) -> Result<()> {
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let mut operation = MutationResolveOperation::new(&fixture.profile);
+    let mut event = StorageEvent::Admitted;
+    let resolved = loop {
+        let mut ready = operation.accept(event)?;
+        let mut pass = ready.begin_pass(
+            fixture
+                .coordinator
+                .mutation_context(fixture.cache.access(&fixture.epoch))?,
+            Ext4Timestamp::from_seconds(2),
+            fixture.crypto.as_mut(),
+        )?;
+        let result = (|| {
+            let root = pass.directory(DirectoryNodeId::ROOT)?;
+            pass.rename_child(root, original, root, renamed, NamespaceDestination::Vacant)?;
+            pass.resolve(ticket, &fixture.coordinator)
+        })();
+        match ready.finish(result) {
+            MutationResolveTransition::SubmitLower { request, suspended } => {
+                event = StorageEvent::StorageCompleted(fixture.disk.complete(request)?);
+                operation = suspended;
+            }
+            MutationResolveTransition::Complete(result) => break result?,
+        }
+    };
+    let MutationResolution::Changed(resolved) = resolved else {
+        return Err(Error::InvalidDirectoryEntry);
+    };
+    let prepared = resolved
+        .reserve(
+            fixture.coordinator.grant_intent(ticket),
+            &fixture.coordinator,
+        )?
+        .prepare_commit(
+            fixture
+                .coordinator
+                .acquire_commit(ticket)?
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache,
+        )?;
+    fixture.epoch = fixture.disk.commit(
+        &mut fixture.coordinator,
+        &mut fixture.cache,
+        ticket,
+        prepared,
+    )?;
+    Ok(())
+}
+
+#[test]
 fn staged_linear_duplicate_leaves_no_binding_on_rejected_pass() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let root = DirectoryNodeId::ROOT;

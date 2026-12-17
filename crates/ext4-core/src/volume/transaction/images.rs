@@ -159,7 +159,7 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
         }
         let ranges = self.metadata_range_writes(purpose)?;
         if let ImagePurpose::Mutation(_) = purpose {
-            let finished = [
+            let [blocks, inodes, directories] = [
                 core::mem::take(&mut self.block_bitmap_updates),
                 core::mem::take(&mut self.inode_bitmap_updates),
                 self.directory_updates.take(),
@@ -168,8 +168,11 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
                 &mut self.volume,
                 &mut images,
                 block_size,
-                finished.into_iter().flatten(),
+                blocks.into_iter().chain(inodes),
             )?;
+            for BlockImage { block, bytes } in directories {
+                images.patch_owned_directory_block(&mut self.volume, block, bytes)?;
+            }
         }
         let (volume, staged) = self.staged_metadata_blocks();
         Self::patch_block_images(
