@@ -847,6 +847,73 @@ mod tests {
     }
 
     #[test]
+    fn sparse_singleton_window_requires_complete_initialized_coverage() -> Result<()> {
+        let start = LogicalBlock::from_u32(2);
+        let width = ExtentLength::new(4)?;
+        let home = BlockAddress::new(100);
+        let initialized = Extent::initialized(start, width, home);
+        let root = InodeExtentRoot::from_bytes(serialize_extent_root(&[initialized])?);
+        let window = |root: &InodeExtentRoot, first, end| -> Result<Option<BlockAddress>> {
+            Ok(
+                ExtentMappingCursor::single_sparse_initialized_root_window_origin(
+                    root,
+                    LogicalBlock::from_u32(first),
+                    NonZeroU64::new(end).ok_or(Error::InvalidExtentTree)?,
+                ),
+            )
+        };
+        for (first, end, expected) in [
+            (2, 3, Some(100)),
+            (3, 6, Some(101)),
+            (5, 6, Some(103)),
+            (0, 2, None),
+            (1, 3, None),
+            (2, 2, None),
+            (3, 2, None),
+            (2, 7, None),
+            (6, 7, None),
+        ] {
+            assert_eq!(window(&root, first, end)?, expected.map(BlockAddress::new));
+        }
+        let uninitialized = Extent::uninitialized(start, width, home);
+        let root = InodeExtentRoot::from_bytes(serialize_extent_root(&[uninitialized])?);
+        assert_eq!(window(&root, 2, 6)?, None);
+        let zero = Extent::initialized(LogicalBlock::from_u32(0), width, home);
+        let root = InodeExtentRoot::from_bytes(serialize_extent_root(&[zero])?);
+        assert_eq!(window(&root, 0, 4)?, None);
+        assert_eq!(
+            ExtentMappingCursor::single_initialized_root_origin(&root),
+            Some(home)
+        );
+
+        let another = Extent::initialized(
+            LogicalBlock::from_u32(7),
+            ExtentLength::new(1)?,
+            BlockAddress::new(200),
+        );
+        let root = InodeExtentRoot::from_bytes(serialize_extent_root(&[initialized, another])?);
+        assert_eq!(window(&root, 2, 6)?, None);
+        let mut index = [0; 60];
+        write_header(&mut index, 1, 4, 1)?;
+        put_le_u32(&mut index, disk_offset(12), 2)?;
+        put_le_u32(&mut index, disk_offset(16), 7)?;
+        assert_eq!(window(&InodeExtentRoot::from_bytes(index), 2, 6)?, None);
+
+        let last = Extent::initialized(
+            LogicalBlock::from_u32(0xffff_fffc),
+            ExtentLength::new(3)?,
+            home,
+        );
+        let root = InodeExtentRoot::from_bytes(serialize_extent_root(&[last])?);
+        assert_eq!(
+            window(&root, 0xffff_fffe, 0xffff_ffff)?,
+            Some(BlockAddress::new(102))
+        );
+        assert_eq!(window(&root, u32::MAX, 0x1_0000_0000)?, None);
+        Ok(())
+    }
+
+    #[test]
     fn singleton_leaf_stays_inline_with_the_same_sparse_run_boundaries() -> Result<()> {
         let start = LogicalBlock::from_u32(2);
         let length = ExtentLength::new(3)?;
@@ -1185,6 +1252,37 @@ impl ExtentMappingCursor {
             && extent.initialization() == ExtentInitialization::Initialized
             && extent.len().as_u64() >= blocks.get())
         .then_some(extent.physical_start())
+    }
+
+    /// Finds the first physical block of a window wholly in a singleton initialized inode
+    /// leaf whose logical origin is nonzero. Inconclusive windows keep normal mapping.
+    pub(crate) fn single_sparse_initialized_root_window_origin(
+        root: &InodeExtentRoot,
+        first: LogicalBlock,
+        end: NonZeroU64,
+    ) -> Option<BlockAddress> {
+        let bytes = root.bytes();
+        if first.as_u64() >= end.get()
+            || header_entries(bytes).ok()? != 1
+            || le_u32(bytes, disk_offset(entry_offset(0).ok()?)).ok()? == 0
+        {
+            return None;
+        }
+        let node = MappingNode::decode(bytes, None, NodeRoute::ROOT, Some(0)).ok()?;
+        let MappingEntries::SingleLeaf(extent) = node.entries else {
+            return None;
+        };
+        if extent.initialization() != ExtentInitialization::Initialized
+            || end.get() > extent.end_logical()
+        {
+            return None;
+        }
+        let delta = first
+            .as_u64()
+            .checked_sub(extent.logical_start().as_u64())?;
+        Some(BlockAddress::new(
+            extent.physical_start().get().checked_add(delta)?,
+        ))
     }
 
     /// Reads the rightmost validated route to find the exclusive payload allocation boundary.

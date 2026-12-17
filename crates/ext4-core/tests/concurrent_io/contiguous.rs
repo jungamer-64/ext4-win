@@ -198,6 +198,91 @@ fn singleton_initialized_read_windows_keep_exact_bytes() -> Result<()> {
 }
 
 #[test]
+fn sparse_singleton_read_windows_preserve_bytes_and_holes() -> Result<()> {
+    const FIRST: u64 = 8192;
+    const EOF: u64 = 20_459;
+    const EXTENDED: u64 = 24_613;
+    let mut fixture = Fixture::new()?;
+    let payload: Vec<_> = (1_u8..=251).cycle().take(12_267).collect();
+    let file = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        let file = pass.create_file(root, &Ext4Name::new(b"sparse-singleton")?, metadata)?;
+        pass.write_file_range(file, FileOffset::from_bytes(FIRST), &payload)?;
+        Ok(file.id())
+    })?;
+    fixture.remount()?;
+    let node = NodeId::File(file);
+    let inode = fixture_inode_offset(&fixture.disk, node)?;
+    let verify_extent = |disk: &Disk| -> Result<()> {
+        let field = |offset| {
+            fixture_u32(
+                &disk.filesystem,
+                inode.checked_add(offset).ok_or(Error::ArithmeticOverflow)?,
+            )
+        };
+        assert_eq!(field(40)?, 0x0001_f30a);
+        assert_eq!(field(44)?, 4);
+        assert_eq!(field(52)?, 2);
+        assert_eq!(field(56)? & 0xffff, 3);
+        Ok(())
+    };
+    verify_extent(&fixture.disk)?;
+    let read = |fixture: &mut Fixture, start: u64, requested: usize, visible: u64| -> Result<()> {
+        let mut bytes = vec![0xa5; requested];
+        let count =
+            fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(start), &mut bytes))?;
+        let length = requested.min(
+            usize::try_from(visible.saturating_sub(start))
+                .map_err(|_| Error::ArithmeticOverflow)?,
+        );
+        assert_eq!(count, ReadBytes::from_usize(length));
+        let (out, untouched) = bytes.split_at_checked(length).ok_or(Error::DeviceRange)?;
+        for (index, &value) in out.iter().enumerate() {
+            let position = start
+                .checked_add(u64::try_from(index).map_err(|_| Error::ArithmeticOverflow)?)
+                .ok_or(Error::ArithmeticOverflow)?;
+            let payload_byte = position
+                .checked_sub(FIRST)
+                .and_then(|index| usize::try_from(index).ok())
+                .and_then(|index| payload.get(index))
+                .copied()
+                .unwrap_or(0);
+            assert_eq!(value, payload_byte);
+        }
+        assert!(untouched.iter().all(|&byte| byte == 0xa5));
+        Ok(())
+    };
+    for (start, requested) in [
+        (4094, 10),
+        (8190, 13),
+        (FIRST, 16),
+        (12_300, 13),
+        (12_285, 31),
+        (20_451, 11),
+        (EOF, 8),
+    ] {
+        read(&mut fixture, start, requested, EOF)?;
+    }
+    fixture.mutate(|pass| {
+        let file = pass.file(file)?;
+        pass.extend_file(file, FileSize::from_bytes(EXTENDED))
+    })?;
+    fixture.remount()?;
+    verify_extent(&fixture.disk)?;
+    for (start, requested) in [
+        (8194, 10_000),
+        (20_472, 8),
+        (20_454, 40),
+        (20_480, 7),
+        (EXTENDED, 8),
+    ] {
+        read(&mut fixture, start, requested, EXTENDED)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn empty_extent_root_stays_sparse_through_remount_and_eof() -> Result<()> {
     const EOF: u64 = 12_325;
     let mut fixture = Fixture::new()?;

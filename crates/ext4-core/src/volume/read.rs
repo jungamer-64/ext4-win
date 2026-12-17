@@ -1489,6 +1489,7 @@ impl EpochReadView<'_, '_> {
         let context = self.extent_tree_context(inode);
         let root = inode.extent_root()?;
         let block_size = self.superblock.block_size();
+        let width = u64::from(block_size.bytes());
         if inode.kind() == InodeKind::File
             && !inode.protection().is_encrypted()
             && !inode.protection().is_verity()
@@ -1496,18 +1497,29 @@ impl EpochReadView<'_, '_> {
             && (1..=MAX_READ_WINDOW_BYTES).contains(&len)
             && self.device.exact_reads_are_passthrough()
             && let Some(end) = offset.bytes().checked_add(readable)
-            && let Ok(blocks) = round_up_div(end, u64::from(block_size.bytes()))
+            && let Ok(blocks) = round_up_div(end, width)
             && let Some(blocks) = NonZeroU64::new(blocks)
-            && let Some(origin) =
+            && let Some((origin, displacement)) =
                 ExtentMappingCursor::single_initialized_root_prefix_origin(root, blocks)
+                    .map(|origin| (origin, offset.bytes()))
+                    .or_else(|| {
+                        let first =
+                            LogicalBlock::try_from(offset.bytes().checked_div(width)?).ok()?;
+                        let origin =
+                            ExtentMappingCursor::single_sparse_initialized_root_window_origin(
+                                root, first, blocks,
+                            )?;
+                        Some((origin, offset.bytes().checked_rem(width)?))
+                    })
         {
-            // The initialized extent covers the clipped window, so the stream walk would
-            // issue the same unstamped read at the root's physical origin plus the file offset.
+            // The clipped window fits in one initialized extent. For a sparse prefix the
+            // selected physical block already includes the logical displacement, so only
+            // the byte offset within that block remains for the same unstamped read.
             let target = out.get_mut(..len).ok_or(Error::DeviceRange)?;
             let position = block_size
                 .offset_of(origin)?
                 .get()
-                .checked_add(offset.bytes())
+                .checked_add(displacement)
                 .ok_or(Error::ArithmeticOverflow)?;
             self.device
                 .read_exact_at(ByteOffset::new(position), target)?;
