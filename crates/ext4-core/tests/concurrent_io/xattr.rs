@@ -10,14 +10,74 @@ fn committed_single_extent_attribute_returns_the_full_block() -> Result<()> {
     let mut payload = [0x71; 4096];
     *payload.first_mut().ok_or(Error::DeviceRange)? = 0x21;
     *payload.last_mut().ok_or(Error::DeviceRange)? = 0x42;
-    fixture.mutate(|pass| {
-        let target = pass.node(node)?;
-        pass.set_xattr(target, name.clone(), XattrValue::new(&payload)?)
-    })?;
+    let binding = fixture_inode_offset(&fixture.disk, node)?
+        .checked_add(168)
+        .ok_or(Error::ArithmeticOverflow)?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, binding)?, 0);
+
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let (resolved, ()) = fixture.disk.resolve_change(
+        &fixture.profile,
+        &fixture.epoch,
+        &fixture.coordinator,
+        ticket,
+        &mut PlainCrypto,
+        |pass| {
+            let target = pass.node(node)?;
+            pass.set_xattr(target, name.clone(), XattrValue::new(&payload)?)?;
+            let staged = pass.staged_xattrs(node)?;
+            assert_eq!(
+                staged.get(&name).ok_or(Error::InvalidXattr)?.bytes(),
+                payload
+            );
+            Ok(())
+        },
+    )?;
+    let ready = resolved
+        .reserve(
+            fixture.coordinator.grant_intent(ticket),
+            &fixture.coordinator,
+        )?
+        .prepare_commit(
+            fixture
+                .coordinator
+                .acquire_commit(ticket)?
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache,
+        )?;
+    let ordered = fixture.disk.sequence(ready.start())?;
+    let payloads = fixture.disk.transfer(ordered.submit())?;
+    let payloads = fixture.disk.sequence(payloads)?;
+    let commit = fixture.disk.transfer(payloads.submit())?;
+    let durability = fixture.disk.transfer(commit.submit())?;
+    let (request, pending) = durability.submit();
+    let durable = pending.complete(fixture.disk.complete(request)?)?;
+    let (epoch, checkpoint) = durable
+        .publish(
+            fixture
+                .coordinator
+                .acquire_visibility(ticket)
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+        )
+        .map_err(|(error, _durable)| error)?
+        .into_parts();
+    fixture.epoch = epoch;
+    fixture.cache.publish(&fixture.epoch);
+
+    // The home inode still has no binding. Only the committed overlay supplies it.
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, binding)?, 0);
+    let overlaid = fixture
+        .read(|pass| pass.read_xattr(node, &name))?
+        .ok_or(Error::InvalidXattr)?;
+    assert_eq!(overlaid.bytes(), payload);
+
+    drop(checkpoint);
     fixture.remount()?;
 
-    // Confirm the read uses an indirect value with one initialized inode-root extent.
-    let binding = fixture_inode_offset(&fixture.disk, node)? + 168;
+    // Recovery leaves the value bound to one initialized inode-root extent on disk.
     let disk = &fixture.disk.filesystem;
     let value_inode = fixture_u32(disk, binding)?;
     assert_ne!(value_inode, 0);
