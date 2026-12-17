@@ -1238,6 +1238,7 @@ fn copy_stable_artifact(
         .create_new(true)
         .open(destination)?;
     output.write_all(&bytes)?;
+    drop(bytes);
     output.sync_all()?;
     verify_sha256(destination, &before, "sealed production artifact")?;
     Ok(before)
@@ -1405,6 +1406,43 @@ fn hash_source_record(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    /// A stable plain-text snapshot preserves its digest and cannot replace an existing file.
+    #[test]
+    fn stable_copy_preserves_plain_text_and_exclusive_destination() -> TaskResult<()> {
+        let elapsed = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let directory = env::temp_dir().join(format!(
+            "ext4win-stable-copy-{}-{}",
+            host_process::id(),
+            elapsed.as_nanos()
+        ));
+        fs::create_dir(&directory)?;
+        let verification = (|| -> TaskResult<()> {
+            let source = directory.join("source.txt");
+            let destination = directory.join("destination.txt");
+            let text = b"ordinary plain text line\r\n".repeat(513);
+            let expected = "859EE07C13358C29D8FFDF764D3ED762D3279B3DC856949A3D18A97EEEF2C115";
+            fs::write(&source, &text)?;
+            let digest = copy_stable_artifact(&source, &destination, "plain text snapshot")?;
+            if digest != expected || fs::read(&source)? != text || fs::read(&destination)? != text {
+                return Err(io::Error::other("plain-text copy changed bytes or digest").into());
+            }
+
+            fs::write(&source, b"replacement plain text\r\n")?;
+            let duplicate =
+                copy_stable_artifact(&source, &destination, "plain text snapshot").err();
+            let conflict = duplicate
+                .as_deref()
+                .and_then(|error| error.downcast_ref::<io::Error>())
+                .map(io::Error::kind);
+            if conflict != Some(io::ErrorKind::AlreadyExists) || fs::read(&destination)? != text {
+                return Err(io::Error::other("exclusive copy changed its destination").into());
+            }
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(&directory).map_err(Into::into);
+        combine_verification_and_cleanup(verification, cleanup)
+    }
 
     /// Verification and later publication reject source changes inside their observation window.
     #[test]
