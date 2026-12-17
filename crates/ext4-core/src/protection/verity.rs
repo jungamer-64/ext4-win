@@ -857,7 +857,7 @@ impl FsverityTreeDimensions {
 /// Descriptor-derived table retained by read verification.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct FsverityTreeGeometry {
-    /// Merkle levels in leaf-to-root verification order.
+    /// Stored rows in leaf-to-root order, empty for zero levels or one implicit level.
     levels: Vec<FsverityMerkleLevel>,
     /// Number of digest slots in one Merkle block.
     hashes_per_block: u64,
@@ -877,6 +877,10 @@ impl FsverityTreeGeometry {
         let mut levels = Vec::new();
         let dimensions =
             FsverityTreeDimensions::visit_descriptor_levels(descriptor, |child_hashes, blocks| {
+                if levels.is_empty() && blocks == 1 {
+                    // This first level is also terminal; its row follows from the dimensions.
+                    return Ok(());
+                }
                 levels.try_push(FsverityMerkleLevel {
                     start_block: 0,
                     child_hashes,
@@ -891,12 +895,42 @@ impl FsverityTreeGeometry {
                 .checked_add(level.blocks)
                 .ok_or(Error::ArithmeticOverflow)?;
         }
+        if tree_blocks == 0 && dimensions.data_blocks > 1 {
+            tree_blocks = 1;
+        }
         Ok(Self {
             levels,
             hashes_per_block: dimensions.hashes_per_block,
             data_blocks: dimensions.data_blocks,
             tree_bytes: dimensions.tree_bytes(tree_blocks)?,
         })
+    }
+
+    /// An empty row table denotes one implicit level only for data spanning multiple blocks.
+    fn has_implicit_level(&self) -> bool {
+        self.levels.is_empty() && self.data_blocks > 1
+    }
+
+    /// Counts levels in proof order, including an implicit sole level.
+    fn level_count(&self) -> usize {
+        if self.has_implicit_level() {
+            1
+        } else {
+            self.levels.len()
+        }
+    }
+
+    /// Returns the checked level row at a proof index.
+    fn level_at(&self, index: usize) -> Option<FsverityMerkleLevel> {
+        if index == 0 && self.has_implicit_level() {
+            Some(FsverityMerkleLevel {
+                start_block: 0,
+                child_hashes: self.data_blocks,
+                blocks: 1,
+            })
+        } else {
+            self.levels.get(index).copied()
+        }
     }
 }
 
@@ -1015,10 +1049,10 @@ impl FsverityDataBlockVerification<'_> {
     /// # Errors
     /// Returns an error when the state contradicts descriptor-derived geometry.
     pub(crate) fn next_merkle_block(&self) -> Result<Option<FsverityMerkleBlockLocation>> {
-        let Some(level) = self.verifier.geometry.levels.get(self.next_level) else {
+        let Some(ref level) = self.verifier.geometry.level_at(self.next_level) else {
             return Ok(None);
         };
-        let (block_index, _digest_offset) = self.location_within_level(*level, self.child_index)?;
+        let (block_index, _digest_offset) = self.location_within_level(level, self.child_index)?;
         let tree_block = level
             .start_block
             .checked_add(block_index)
@@ -1039,13 +1073,9 @@ impl FsverityDataBlockVerification<'_> {
         block: &[u8],
         crypto: &mut dyn CryptographicOperation,
     ) -> Result<()> {
-        let level = self
-            .verifier
-            .geometry
-            .levels
-            .get(self.next_level)
-            .copied()
-            .ok_or(Error::InvalidVerityMetadata)?;
+        let Some(ref level) = self.verifier.geometry.level_at(self.next_level) else {
+            return Err(Error::InvalidVerityMetadata);
+        };
         let (block_index, digest_offset) = self.location_within_level(level, self.child_index)?;
         let digest_end = digest_offset
             .checked_add(self.verifier.descriptor.algorithm().digest_bytes())
@@ -1071,7 +1101,7 @@ impl FsverityDataBlockVerification<'_> {
     /// # Errors
     /// Returns an error when one or more levels were skipped or the computed root differs.
     pub(crate) fn finish(self) -> Result<()> {
-        if self.next_level != self.verifier.geometry.levels.len() {
+        if self.next_level != self.verifier.geometry.level_count() {
             return Err(Error::InvalidVerityMetadata);
         }
         if self.digest.bytes() == self.verifier.descriptor.root_digest_bytes()? {
@@ -1087,7 +1117,7 @@ impl FsverityDataBlockVerification<'_> {
     /// Returns an error when the child is outside the level or offset arithmetic overflows.
     fn location_within_level(
         &self,
-        level: FsverityMerkleLevel,
+        level: &FsverityMerkleLevel,
         child_index: u64,
     ) -> Result<(u64, usize)> {
         if child_index >= level.child_hashes {
@@ -1765,7 +1795,7 @@ mod tests {
     }
 
     #[test]
-    fn stored_tree_size_matches_owned_levels_across_fanout_boundaries() -> Result<()> {
+    fn stored_tree_size_matches_canonical_levels_across_fanout_boundaries() -> Result<()> {
         for (width, filesystem_log) in [(1024, 0), (4096, 2), (65_536, 6)] {
             let block = FsverityBlockSize::new(width)?;
             let filesystem = BlockSize::from_superblock_log(filesystem_log)?;
@@ -1810,6 +1840,29 @@ mod tests {
                         expected
                     );
                     assert_eq!(geometry.tree_bytes, expected);
+                    assert_eq!(geometry.level_at(geometry.level_count()), None);
+                    if blocks == 0 {
+                        assert_eq!(geometry.level_count(), 0);
+                        assert_eq!(geometry.levels.capacity(), 0);
+                    } else if blocks == 1 {
+                        let children = if size == first_edge { fanout } else { 2 };
+                        assert_eq!(geometry.level_count(), 1);
+                        assert_eq!(geometry.levels.capacity(), 0);
+                        assert_eq!(
+                            geometry.level_at(0),
+                            Some(FsverityMerkleLevel {
+                                start_block: 0,
+                                child_hashes: children,
+                                blocks: 1,
+                            })
+                        );
+                    } else {
+                        assert!(geometry.level_count() > 1);
+                        assert_eq!(geometry.level_count(), geometry.levels.len());
+                        for (index, level) in geometry.levels.iter().enumerate() {
+                            assert_eq!(geometry.level_at(index), Some(*level));
+                        }
+                    }
                     if size == plus(first_edge, 1)? {
                         assert_eq!(
                             geometry.levels,
