@@ -50,16 +50,17 @@ pub(crate) struct LinkedFrames {
 }
 
 impl LinkedFrames {
-    /// Binds link-map symbols to the unwind records of the image they describe.
+    /// Decodes the owned image and binds link-map symbols to its numeric unwind records.
     ///
     /// # Errors
     ///
     /// Returns an artifact error when the image's runtime-function table cannot be decoded or a
     /// map address is not hexadecimal.
-    pub(crate) fn parse(map: &str, image: &[u8]) -> GateResult<Self> {
-        let table = pe_unwind::decode(image).map_err(|error| {
+    pub(crate) fn parse(map: &str, image: Vec<u8>) -> GateResult<Self> {
+        let table = pe_unwind::decode(&image).map_err(|error| {
             GateError::InvalidArtifact(format!("signed driver unwind records: {error}"))
         })?;
+        drop(image);
         let mut symbols = BTreeMap::<String, Option<u64>>::new();
         for line in map.lines() {
             let mut fields = line.split_whitespace();

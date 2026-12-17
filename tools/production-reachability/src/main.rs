@@ -715,7 +715,7 @@ impl ArtifactBundle {
         let link_map = LinkMap::parse(&link_map_text)?;
         let image = PeImage::parse(&driver)?;
         link_map.verify_image(&image, &driver, &ir_identity)?;
-        let frames = LinkedFrames::parse(&link_map_text, &driver)?;
+        let frames = LinkedFrames::parse(&link_map_text, driver)?;
 
         Ok(Self {
             paths,
