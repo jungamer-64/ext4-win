@@ -172,29 +172,38 @@ fn operation(text: &str) -> Operation {
             .map(Operation::Complete)
             .unwrap_or(Operation::Unknown);
     }
+    // Comparison and branch recognition only models the required prefix, not trailing metadata.
     if let Some((value, comparison)) = text.split_once(" = icmp ") {
-        let words: Vec<_> = comparison.split_whitespace().collect();
-        if let [comparison, "ptr", pointer, null, ..] = words.as_slice()
-            && matches!(*comparison, "eq" | "ne")
+        let mut words = comparison.split_whitespace();
+        let prefix = (words.next(), words.next(), words.next(), words.next());
+        if let (Some(comparison @ ("eq" | "ne")), Some("ptr"), Some(pointer), Some(null)) = prefix
             && null.trim_end_matches(',') == "null"
         {
             return Operation::Compare(
                 value.into(),
                 pointer.trim_end_matches(',').into(),
-                *comparison == "eq",
+                comparison == "eq",
             );
         }
     }
-    let words: Vec<_> = text.split_whitespace().collect();
-    match words.as_slice() {
-        ["br", "label", target, ..] => {
+    let mut words = text.split_whitespace();
+    let prefix = (words.next(), words.next(), words.next());
+    match prefix {
+        (Some("br"), Some("label"), Some(target)) => {
             Operation::Jump(target.trim_start_matches('%').trim_end_matches(',').into())
         }
-        ["br", "i1", predicate, "label", yes, "label", no, ..] => Operation::Branch(
-            predicate.trim_end_matches(',').into(),
-            yes.trim_start_matches('%').trim_end_matches(',').into(),
-            no.trim_start_matches('%').trim_end_matches(',').into(),
-        ),
+        (Some("br"), Some("i1"), Some(predicate)) => {
+            let (Some("label"), Some(yes), Some("label"), Some(no)) =
+                (words.next(), words.next(), words.next(), words.next())
+            else {
+                return Operation::Unknown;
+            };
+            Operation::Branch(
+                predicate.trim_end_matches(',').into(),
+                yes.trim_start_matches('%').trim_end_matches(',').into(),
+                no.trim_start_matches('%').trim_end_matches(',').into(),
+            )
+        }
         _ => Operation::Unknown,
     }
 }
@@ -553,6 +562,37 @@ entry:
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn operation_recognizes_prefixes_with_ir_metadata() {
+        for (line, equals) in [
+            ("%same = icmp eq ptr %previous, null, !annotation !1", true),
+            (
+                "%same = icmp ne\tptr\t%previous, null ; comparison note",
+                false,
+            ),
+        ] {
+            assert!(matches!(
+                operation(line),
+                Operation::Compare(value, pointer, actual)
+                    if value == "%same" && pointer == "%previous" && actual == equals
+            ));
+        }
+
+        assert!(matches!(
+            operation("br label %exit, !annotation !1"),
+            Operation::Jump(target) if target == "exit"
+        ));
+        assert!(matches!(
+            operation("br i1 %pick, label %first, label %second, !prof !7"),
+            Operation::Branch(predicate, yes, no)
+                if predicate == "%pick" && yes == "first" && no == "second"
+        ));
+        assert!(matches!(
+            operation("ret void ; ordinary terminator"),
+            Operation::Unknown
+        ));
     }
 
     /// Both forms count as candidate sites; only the direct `call` models a completion.
