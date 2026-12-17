@@ -96,8 +96,52 @@ fn covers_encrypted_block(block_size: BlockSize, in_block: u64, len: usize) -> R
 enum InitializedOverwrite {
     /// A completely mapped range that fits one existing block.
     Single(OverwriteBlock),
+    /// A complete block-aligned Ordered overwrite covered by one initialized root extent.
+    OrderedRun(OrderedOverwriteRun),
     /// Ordered source slices and physical destinations; no inode allocation state changes.
     Multiple(Vec<OverwriteBlock>),
+}
+
+/// Contiguous physical destinations proved before any Ordered payload byte is staged.
+struct OrderedOverwriteRun {
+    /// First aligned device byte address.
+    start: ByteOffset,
+    /// Exact number of complete source blocks.
+    blocks: usize,
+}
+
+impl OrderedOverwriteRun {
+    /// Admits only a short complete window of the already decoded initialized root extent.
+    /// A non-fitting or unrepresentable window stays on the ordinary per-block mapping path.
+    fn from_window(
+        cursor: &ExtentMappingCursor,
+        superblock: &Superblock,
+        offset: FileOffset,
+        len: usize,
+    ) -> Option<Self> {
+        let block_size = superblock.block_size();
+        let width = u64::from(block_size.bytes());
+        let len = u64::try_from(len).ok()?;
+        if !offset.bytes().is_multiple_of(width) || !len.is_multiple_of(width) {
+            return None;
+        }
+        let blocks = len.checked_div(width)?;
+        if !(2..=16).contains(&blocks) {
+            return None;
+        }
+        usize::try_from(width).ok()?;
+        let logical = offset.logical_block(block_size).ok()?;
+        let physical = cursor.retained_initialized_root_window_origin(logical, blocks)?;
+        let last = BlockAddress::new(physical.get().checked_add(blocks.checked_sub(1)?)?);
+        superblock.cluster_of_block(physical).ok()?;
+        superblock.cluster_of_block(last).ok()?;
+        let start = block_size.offset_of(physical).ok()?;
+        start.get().checked_add(len)?;
+        Some(Self {
+            start,
+            blocks: usize::try_from(blocks).ok()?,
+        })
+    }
 }
 
 /// One block-sized or partial-block destination within a validated overwrite.
@@ -218,6 +262,20 @@ impl MutationResolvePass<'_, '_, '_> {
             block_size,
             self.mutation.volume.extent_tree_context(inode),
         )?;
+        if inode.data_persistence() == FileDataPersistence::Ordered
+            && !inode.protection().is_encrypted()
+            && !inode.protection().is_verity()
+            && let Some(run) = OrderedOverwriteRun::from_window(
+                &cursor,
+                &self.mutation.volume.superblock,
+                offset,
+                len,
+            )
+        {
+            return Ok(FileWritePlan::Overwrite(InitializedOverwrite::OrderedRun(
+                run,
+            )));
+        }
         let mut blocks = Vec::new();
         let mut completed = 0_usize;
         while completed < len {
@@ -308,6 +366,35 @@ impl MutationResolvePass<'_, '_, '_> {
         let block_size = self.mutation.volume.superblock.block_size();
         let (single, multiple) = match plan {
             InitializedOverwrite::Single(block) => (Some(block), Vec::new()),
+            InitializedOverwrite::OrderedRun(run) => {
+                let width =
+                    usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+                if run.blocks.checked_mul(width) != Some(bytes.len()) {
+                    return Err(Error::DeviceRange);
+                }
+                let mut remaining = bytes;
+                for index in 0..run.blocks {
+                    let (payload, tail) = remaining
+                        .split_at_checked(width)
+                        .ok_or(Error::DeviceRange)?;
+                    remaining = tail;
+                    let displacement = u64::try_from(index)
+                        .map_err(|_| Error::ArithmeticOverflow)?
+                        .checked_mul(u64::from(block_size.bytes()))
+                        .ok_or(Error::ArithmeticOverflow)?;
+                    let offset = run
+                        .start
+                        .get()
+                        .checked_add(displacement)
+                        .ok_or(Error::ArithmeticOverflow)?;
+                    self.mutation.stage_borrowed_file_write(
+                        persistence,
+                        ByteOffset::new(offset),
+                        payload,
+                    )?;
+                }
+                return Ok(());
+            }
             InitializedOverwrite::Multiple(blocks) => (None, blocks),
         };
         for block in single.into_iter().chain(multiple) {

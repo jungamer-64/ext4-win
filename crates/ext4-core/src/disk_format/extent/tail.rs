@@ -1176,6 +1176,19 @@ mod tests {
                 ExtentBlockRun::Hole { blocks: maximum }
             );
             assert_eq!(cursor.allocation_end(&mut reader)?, 5);
+            let expected_origin = (extent.initialization() == ExtentInitialization::Initialized)
+                .then_some(BlockAddress::new(101));
+            assert_eq!(
+                cursor.retained_initialized_root_window_origin(LogicalBlock::from_u32(3), 2),
+                expected_origin
+            );
+            for first in [0, 1, 4, 5] {
+                assert_eq!(
+                    cursor
+                        .retained_initialized_root_window_origin(LogicalBlock::from_u32(first), 2),
+                    None
+                );
+            }
         }
         assert!(reader.reads.is_empty());
         Ok(())
@@ -1438,6 +1451,34 @@ impl ExtentMappingCursor {
             block_size,
             context,
         })
+    }
+
+    /// Uses the already decoded inode root to prove an initialized whole-block window.
+    pub(crate) fn retained_initialized_root_window_origin(
+        &self,
+        first: LogicalBlock,
+        blocks: u64,
+    ) -> Option<BlockAddress> {
+        let [
+            MappingNode {
+                depth: 0,
+                entries: MappingEntries::SingleLeaf(extent),
+                ..
+            },
+        ] = self.path.as_slice()
+        else {
+            return None;
+        };
+        if extent.initialization() != ExtentInitialization::Initialized {
+            return None;
+        }
+        let start = first.as_u64();
+        Some(
+            extent
+                .subrange(start, start.checked_add(blocks)?)
+                .ok()?
+                .physical_start(),
+        )
     }
 
     /// Finds the physical block for logical zero in a fully validated singleton inode leaf.

@@ -362,6 +362,114 @@ fn initialized_overwrites_preserve_charge_and_read_back_after_remount() -> Resul
 }
 
 #[test]
+fn aligned_ordered_overwrites_keep_the_initialized_run_and_charge() -> Result<()> {
+    const WIDTH: usize = 4096;
+    const TOTAL: usize = 17 * WIDTH;
+    let at = |n| {
+        u64::try_from(n)
+            .map(FileOffset::from_bytes)
+            .map_err(|_| Error::ArithmeticOverflow)
+    };
+    let mut fixture = Fixture::new()?;
+    let file = fixture.a;
+    let node = NodeId::File(file);
+    let size = FileSize::from_bytes(at(TOTAL)?.bytes());
+    fixture.mutate(|pass| {
+        let target = pass.file(file)?;
+        pass.truncate_file(target, FileSize::from_bytes(0))
+    })?;
+    let mut storage = fixture.mutate(|pass| {
+        let target = pass.file(file)?;
+        pass.initialize_contiguous_file_tail(target, size, None)
+    })?;
+    if storage.initialized_length() < size {
+        storage = fixture.mutate(|pass| {
+            let target = pass.file(file)?;
+            pass.initialize_contiguous_file_tail(target, size, Some(storage))
+        })?;
+    }
+    assert_eq!(storage.initialized_length(), size);
+    fixture.mutate(|pass| {
+        let target = pass.file(file)?;
+        let physical = pass.set_contiguous_file_eof(target, size, storage)?;
+        assert_eq!(physical.physical(), storage.physical());
+        Ok(())
+    })?;
+    fixture.remount()?;
+
+    let home = usize::try_from(storage.physical().get()).map_err(|_| Error::DeviceRange)?;
+    let end = home.checked_add(TOTAL).ok_or(Error::ArithmeticOverflow)?;
+    let inode = fixture_inode_offset(&fixture.disk, node)?;
+    let field = |disk: &Disk, offset| {
+        let at = inode.checked_add(offset).ok_or(Error::ArithmeticOverflow)?;
+        fixture_u32(&disk.filesystem, at)
+    };
+    let verify_root = |disk: &Disk| -> Result<()> {
+        assert_eq!(field(disk, 32)? & 0x0010_4800, 0); // plain, not verity or journal data
+        assert_eq!(field(disk, 40)?, 0x0001_f30a);
+        assert_eq!(field(disk, 44)? >> 16, 0);
+        assert_eq!(field(disk, 52)?, 0);
+        assert_eq!(field(disk, 56)? & 0xffff, 17);
+        let first = (u64::from(field(disk, 56)? >> 16) << 32) | u64::from(field(disk, 60)?);
+        assert_eq!(
+            first.checked_mul(u64::try_from(WIDTH).map_err(|_| Error::ArithmeticOverflow)?),
+            Some(storage.physical().get())
+        );
+        Ok(())
+    };
+    verify_root(&fixture.disk)?;
+    let metadata = fixture.read(|pass| pass.load_node_metadata(node))?;
+    let charged = field(&fixture.disk, 28)?;
+    let free = fixture.epoch.geometry().free_cluster_count();
+    assert_eq!(metadata.size(), size);
+    assert_eq!(metadata.allocation_size().bytes(), size.bytes());
+
+    let mut expected = vec![0; TOTAL];
+    for (start, len, marker) in [
+        (WIDTH, 2 * WIDTH, b'A'),
+        (WIDTH, 16 * WIDTH, b'a'),
+        (0, TOTAL, b'0'),
+        (WIDTH - 1, 2, b'Z'),
+    ] {
+        let mut payload = vec![0; len];
+        let (blocks, remainder) = payload.as_chunks_mut::<WIDTH>();
+        for (index, block) in blocks.iter_mut().enumerate() {
+            let index = u8::try_from(index).map_err(|_| Error::ArithmeticOverflow)?;
+            block.fill(marker.checked_add(index).ok_or(Error::ArithmeticOverflow)?);
+        }
+        let index = u8::try_from(blocks.len()).map_err(|_| Error::ArithmeticOverflow)?;
+        remainder.fill(marker.checked_add(index).ok_or(Error::ArithmeticOverflow)?);
+        let finish = start.checked_add(len).ok_or(Error::ArithmeticOverflow)?;
+        let expected_range = expected.get_mut(start..finish).ok_or(Error::DeviceRange)?;
+        for (byte, source) in expected_range.iter_mut().zip(&payload) {
+            *byte = *source;
+        }
+        fixture.mutate(|pass| {
+            let target = pass.file(file)?;
+            pass.write_file_range(target, at(start)?, &payload)
+        })?;
+        fixture.remount()?;
+
+        verify_root(&fixture.disk)?;
+        assert_eq!(field(&fixture.disk, 28)?, charged);
+        assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+        let after = fixture.read(|pass| pass.load_node_metadata(node))?;
+        assert_eq!(after.size(), metadata.size());
+        assert_eq!(after.allocation_size(), metadata.allocation_size());
+        assert_eq!(
+            fixture.disk.filesystem.get(home..end),
+            Some(expected.as_slice())
+        );
+        let mut visible = vec![0xa5; TOTAL + 8];
+        let read = fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut visible))?;
+        assert_eq!(read, ReadBytes::from_usize(TOTAL));
+        assert_eq!(visible.get(..TOTAL), Some(expected.as_slice()));
+        assert_eq!(visible.get(TOTAL..), Some([0xa5; 8].as_slice()));
+    }
+    Ok(())
+}
+
+#[test]
 fn mixed_overwrite_fills_a_hole_or_unwritten_extent_without_extending() -> Result<()> {
     const WIDTH: usize = 4096;
     let at = |bytes| {
