@@ -1,13 +1,14 @@
 //! Mount-private orphan inventory and checkpointed cleanup ownership.
 
-use crate::disk::block::BlockAddress;
+use crate::disk::block::{BlockAddress, BlockSize};
 use crate::disk::endian::{DiskOffset, le_u32};
-use crate::disk_format::extent::ExtentTreeContext;
+use crate::disk::storage::OperationDevice;
+use crate::disk_format::extent::{ExtentTreeContext, exact_initialized_single_root_origin};
 use crate::disk_format::inode::record::INODE_DTIME_OFFSET;
 use crate::disk_format::inode::{
     Ext4LinkCount, FileAllocationSize, InodeId, InodeKind, InodeStorage,
 };
-use crate::disk_format::superblock::{ClusterAddress, MetadataChecksum, Superblock};
+use crate::disk_format::superblock::{ClusterAddress, MetadataChecksum, RecoveryState, Superblock};
 use crate::disk_format::xattr as xattr_storage;
 use crate::error::{Error, Result};
 use crate::memory;
@@ -668,11 +669,34 @@ fn visit_orphan_file(
         }
         let context = OrphanBlockContext::new(volume.superblock, file.inode, inode.generation());
         let tree_context = volume.extent_tree_context(&inode);
+        let root = inode.extent_root()?;
+        let mut active_overlay_proven = false;
+        if !file.present
+            && volume.superblock.recovery_state() == RecoveryState::Clean
+            && volume.superblock.last_orphan().is_none()
+            && let Some(origin) = exact_initialized_single_root_origin(root, blocks)
+            && let Some(last) = blocks
+                .checked_sub(1)
+                .and_then(|offset| origin.get().checked_add(offset))
+        {
+            // The full root validated. This sole data allocation starts at zero and
+            // covers exactly the tracker, so the old walk would yield this same range.
+            if volume.device.exact_reads_are_passthrough() {
+                return inspect_clean_orphan_blocks(
+                    &mut volume.device,
+                    block_size,
+                    context,
+                    (origin.get()..=last).map(BlockAddress::new),
+                );
+            }
+            // No lower read can occur in the old walk of this proved inode root.
+            active_overlay_proven = true;
+        }
         let mut logical = 0_u64;
         let mut allocation_items = 0_u64;
         let mut physical_blocks = Vec::new();
         crate::disk_format::extent::visit_allocations(
-            inode.extent_root()?,
+            root,
             block_size,
             &mut volume.device,
             tree_context,
@@ -719,23 +743,16 @@ fn visit_orphan_file(
         {
             return Err(Error::InvalidOrphanTracking);
         }
-        let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
-        if !file.present && volume.device.exact_reads_are_passthrough() {
-            // A clean tracker can only reject nonzero slots, never invoke a visitor that
-            // needs the device. Authenticate each complete retained read before testing it.
-            for block in physical_blocks {
-                let bytes = volume
-                    .device
-                    .read_exact_for_inspection(width, || block_size.offset_of(block))?;
-                for entry in orphan_block_entries(context, &bytes, block)? {
-                    if le_u32(entry, DiskOffset::new(0))? != 0 {
-                        return Err(Error::InvalidOrphanTracking);
-                    }
-                }
-            }
-            return Ok(());
+        if !file.present && !active_overlay_proven && volume.device.exact_reads_are_passthrough() {
+            return inspect_clean_orphan_blocks(
+                &mut volume.device,
+                block_size,
+                context,
+                physical_blocks,
+            );
         }
 
+        let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
         // A successful exact read fills every byte before a block is authenticated and visited.
         let mut bytes = memory::repeated_vec(0, width)?;
         for block in physical_blocks {
@@ -763,6 +780,28 @@ fn visit_orphan_file(
                         },
                     },
                 )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Authenticates each complete retained read before rejecting any nonzero slot.
+/// A clean tracker cannot invoke a visitor that would need the device.
+/// # Errors
+/// Returns the exact block read, framing, checksum or nonempty-tracker error.
+fn inspect_clean_orphan_blocks(
+    device: &mut OperationDevice<'_>,
+    block_size: BlockSize,
+    context: OrphanBlockContext,
+    blocks: impl IntoIterator<Item = BlockAddress>,
+) -> Result<()> {
+    let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+    for block in blocks {
+        let bytes = device.read_exact_for_inspection(width, || block_size.offset_of(block))?;
+        for entry in orphan_block_entries(context, &bytes, block)? {
+            if le_u32(entry, DiskOffset::new(0))? != 0 {
+                return Err(Error::InvalidOrphanTracking);
             }
         }
     }

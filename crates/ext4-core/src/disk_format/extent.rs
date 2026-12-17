@@ -1239,6 +1239,30 @@ fn parse_node(
     Ok(depth)
 }
 
+/// Proves the only allocation is one initialized inode-leaf run covering exactly logical zero
+/// through the requested block count. Inconclusive roots keep the ordinary allocation walk.
+pub(crate) fn exact_initialized_single_root_origin(
+    root: &InodeExtentRoot,
+    blocks: u64,
+) -> Option<BlockAddress> {
+    let bytes = root.bytes();
+    if header_entries(bytes).ok()? != 1 {
+        return None;
+    }
+    let mut origin = None;
+    parse_node(bytes, Some(0), NodeRoute::ROOT, |extent| {
+        if extent.logical_start().as_u64() == 0
+            && extent.initialization() == ExtentInitialization::Initialized
+            && extent.len().as_u64() == blocks
+        {
+            origin = Some(extent.physical_start());
+        }
+        Ok(())
+    })
+    .ok()?;
+    origin
+}
+
 /// Checks initialized coverage using only the inode-resident extent root.
 /// An indexed root requires a resolved mapping and is unsuitable for an allocation-free proof.
 /// # Errors
@@ -1760,6 +1784,44 @@ mod tests {
     use crate::error::Error;
     use crate::memory::FallibleVec;
     use alloc::vec::Vec;
+
+    #[test]
+    fn initialized_single_root_origin_requires_the_exact_complete_run() -> crate::Result<()> {
+        let root = |extents: &[Extent]| -> crate::Result<InodeExtentRoot> {
+            Ok(InodeExtentRoot::from_bytes(super::serialize_extent_root(
+                extents,
+            )?))
+        };
+        let origin = BlockAddress::new(300);
+        let first = LogicalBlock::from_u32(0);
+        for count in [1, 2, 512] {
+            let extent = Extent::initialized(first, ExtentLength::new(count)?, origin);
+            let root = root(&[extent])?;
+            assert_eq!(
+                super::exact_initialized_single_root_origin(&root, u64::from(count)),
+                Some(origin),
+            );
+            assert_eq!(
+                super::exact_initialized_single_root_origin(&root, u64::from(count - 1)),
+                None,
+            );
+            assert_eq!(
+                super::exact_initialized_single_root_origin(&root, u64::from(count + 1)),
+                None,
+            );
+        }
+
+        let two = ExtentLength::new(2)?;
+        let sparse = Extent::initialized(LogicalBlock::from_u32(1), two, origin);
+        let unwritten = Extent::uninitialized(first, two, origin);
+        let mapped = Extent::initialized(first, two, origin);
+        let next = Extent::initialized(LogicalBlock::from_u32(2), two, BlockAddress::new(500));
+        for extents in [&[][..], &[sparse], &[unwritten], &[mapped, next]] {
+            let root = root(extents)?;
+            assert_eq!(super::exact_initialized_single_root_origin(&root, 2), None);
+        }
+        Ok(())
+    }
 
     #[test]
     fn whole_initialized_prefix_reuses_one_run_at_the_logical_limit() -> crate::Result<()> {

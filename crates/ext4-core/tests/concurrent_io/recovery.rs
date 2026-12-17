@@ -726,19 +726,19 @@ fn check_clean_orphan_tracker(
     Ok(())
 }
 
-#[test]
-fn orphan_file_cleanup_preserves_a_linked_extent_without_a_tail() -> Result<()> {
-    let mut fixture = Fixture::new()?;
-    let (tracker, file) = (fixture.a, fixture.b);
+/// Writes a two-block ordinary file that the fixture can designate as orphan tracking storage.
+fn prepare_tracker_extent(fixture: &mut Fixture) -> Result<()> {
+    let tracker = fixture.a;
     fixture.mutate(|pass| {
         let tracker = pass.file(tracker)?;
         pass.truncate_file(tracker, FileSize::from_bytes(0))?;
         pass.write_file_range(tracker, FileOffset::ZERO, &[0; 8192])
-    })?;
-    let before = fixture.read(|pass| pass.load_node_metadata(NodeId::File(file)))?;
-    let free = fixture.epoch.geometry().free_cluster_count();
+    })
+}
+
+/// Designates the two-block file as a private tracker and returns its physical offsets and seed.
+fn install_fixture_orphan_tracker(fs: &mut Disk, tracker: FileNodeId) -> Result<([usize; 2], u32)> {
     let root = DirectoryNodeId::ROOT;
-    let fs = &mut fixture.disk;
     let seed = fixture_crc32c(
         u32::MAX,
         fs.filesystem.get(1128..1144).ok_or(Error::DeviceRange)?,
@@ -787,6 +787,82 @@ fn orphan_file_cleanup_preserves_a_linked_extent_without_a_tail() -> Result<()> 
         NodeId::File(tracker).inode().as_u32(),
     )?;
     fs.enable_ro_compatible_feature(0)?;
+    Ok((offsets, tracker_seed))
+}
+
+#[test]
+fn no_load_reads_an_empty_orphan_extent_in_physical_order() -> Result<()> {
+    for clean in [true, false] {
+        let mut fixture = Fixture::new()?;
+        prepare_tracker_extent(&mut fixture)?;
+        if clean {
+            let mut step = Box::try_new(CleanCloseOperation::new(&fixture.profile))
+                .map_err(|_| Error::OutOfMemory)?
+                .start(&fixture.coordinator, Ext4Timestamp::from_seconds(19));
+            loop {
+                step = match step {
+                    CleanCloseTransition::SubmitLower { request, suspended } => {
+                        suspended.advance(fixture.disk.complete(request)?)
+                    }
+                    CleanCloseTransition::Complete(result) => {
+                        let _durability = result?;
+                        break;
+                    }
+                };
+            }
+        }
+
+        let fs = &mut fixture.disk;
+        let (offsets, seed) = install_fixture_orphan_tracker(fs, fixture.a)?;
+        for offset in offsets {
+            fixture_put_tracker_block(fs, offset, fixture_tracker_block(offset, seed, 0)?)?;
+        }
+        assert_eq!(fixture_u32(&fs.filesystem, 1120)? & 4 == 0, clean);
+        assert_eq!(fixture_u32(&fs.filesystem, 1124)? & 0x0001_0000, 0);
+        let before = fs.storage_effects;
+        let mut actual = offsets.into_iter();
+        let (profile, _, _, _) = fs
+            .mount_observing(
+                MountAccess::ReadOnly {
+                    recovery: ReadOnlyRecovery::NoLoad,
+                },
+                |_, boundary, _| {
+                    if let MountBoundary::Lower(StorageRequest::Read {
+                        target: StorageTarget::Filesystem,
+                        offset,
+                        buffer,
+                    }) = boundary
+                    {
+                        let offset =
+                            usize::try_from(offset.get()).map_err(|_| Error::DeviceRange)?;
+                        if offsets.contains(&offset) {
+                            assert_eq!(buffer.len(), 4096);
+                            assert_eq!(actual.next(), Some(offset));
+                        }
+                    }
+                    Ok(())
+                },
+            )?
+            .into_parts();
+        assert_eq!(actual.next(), None);
+        assert_eq!(profile.journal_target(), None);
+        assert_eq!(profile.access(), MediaAccess::ReadOnly);
+        assert_eq!(fs.storage_effects, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn orphan_file_cleanup_preserves_a_linked_extent_without_a_tail() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    prepare_tracker_extent(&mut fixture)?;
+    let (tracker, file) = (fixture.a, fixture.b);
+    let before = fixture.read(|pass| pass.load_node_metadata(NodeId::File(file)))?;
+    let free = fixture.epoch.geometry().free_cluster_count();
+    let root = DirectoryNodeId::ROOT;
+    let fs = &mut fixture.disk;
+    let (offsets, tracker_seed) = install_fixture_orphan_tracker(fs, tracker)?;
+    let [tracker_offset, second] = offsets;
     let inode = NodeId::File(file).inode().as_u32();
     check_clean_orphan_tracker(fs, offsets, tracker_seed, inode)?;
     fixture_put_tracker_block(
@@ -794,7 +870,7 @@ fn orphan_file_cleanup_preserves_a_linked_extent_without_a_tail() -> Result<()> 
         tracker_offset,
         fixture_tracker_block(tracker_offset, tracker_seed, inode)?,
     )?;
-    let second = tracker_offset.checked_add(4096).ok_or(Error::DeviceRange)?;
+
     fixture_put_tracker_block(fs, second, fixture_tracker_block(second, tracker_seed, 0)?)?;
     fs.enable_ro_compatible_feature(0x0001_0000)?;
 
