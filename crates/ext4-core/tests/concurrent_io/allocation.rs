@@ -591,11 +591,22 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
         Ok(())
     })?;
     fixture.remount()?;
-    let last = QuotaSubject::User(Ext4Uid::from_u32(2013));
-    let record = fixture
-        .read(|pass| pass.quota_record(last))?
-        .ok_or(Error::InvalidQuota)?;
-    assert_eq!(record.space_hard_limit, hard);
+    for uid in 2000..=2013 {
+        let subject = QuotaSubject::User(Ext4Uid::from_u32(uid));
+        let record = fixture
+            .read(|pass| pass.quota_record(subject))?
+            .ok_or(Error::InvalidQuota)?;
+        let limit = if uid == 2000 {
+            NonZeroU64::new(64).map(QuotaBlocks::from_nonzero_kib)
+        } else {
+            hard
+        };
+        assert_eq!(record.space_hard_limit, limit);
+        assert_eq!(record.space_used.as_u64(), 0);
+        assert_eq!(record.inodes_used.as_u64(), 0);
+    }
+    let missing = QuotaSubject::User(Ext4Uid::from_u32(2014));
+    assert_eq!(fixture.read(|pass| pass.quota_record(missing))?, None);
     assert_eq!(
         fixture_u32(&fixture.disk.filesystem, size)?,
         prior_eof.max(6 * 1024)
@@ -610,7 +621,116 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
         Some(free)
     );
     check_info(&fixture.disk, 0)?;
+    check_branched_user_quota_growth(&mut fixture, inode, size, free)
+}
+
+/// Adds two new branches under the same parent, after the first record page has filled.
+/// # Errors
+/// Propagates ledger growth, remount, raw page reads, and record lookup failures.
+fn check_branched_user_quota_growth(
+    fixture: &mut Fixture,
+    inode: usize,
+    size: usize,
+    free_before_growth: u64,
+) -> Result<()> {
+    use core::num::NonZeroU64;
+    use ext4_core::{QuotaBlocks, QuotaSpaceLimits, QuotaSubject};
+
+    const PAGE: usize = 1024;
+    let hard = NonZeroU64::new(128).map(QuotaBlocks::from_nonzero_kib);
+    let subjects = [2256, 2512].map(|uid| QuotaSubject::User(Ext4Uid::from_u32(uid)));
+    fixture.mutate(|pass| {
+        for subject in subjects {
+            pass.set_quota_space_limits(subject, QuotaSpaceLimits { soft: None, hard })?;
+        }
+        Ok(())
+    })?;
+    fixture.remount()?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, size)?, 9 * 1024);
+    assert_eq!(
+        fixture
+            .epoch
+            .geometry()
+            .free_cluster_count()
+            .as_u64()
+            .checked_add(2),
+        Some(free_before_growth)
+    );
+
+    let bytes = grown_quota_fixture_bytes(&fixture.disk, inode)?;
+    // Pages 6 and 8 are new radix nodes. They both point to data page 7, leaving the
+    // common parent and its earlier route to the full page at their original indexes.
+    for (offset, value) in [
+        (20, 9),
+        (24, 0),
+        (28, 7),
+        (PAGE, 2),
+        (2 * PAGE, 3),
+        (3 * PAGE + 7 * 4, 4),
+        (3 * PAGE + 8 * 4, 6),
+        (3 * PAGE + 9 * 4, 8),
+        (4 * PAGE + 208 * 4, 5),
+        (4 * PAGE + 221 * 4, 5),
+        (6 * PAGE + 208 * 4, 7),
+        (8 * PAGE + 208 * 4, 7),
+    ] {
+        assert_eq!(fixture_u32(&bytes, offset)?, value);
+    }
+    for subject in subjects {
+        let record = fixture
+            .read(|pass| pass.quota_record(subject))?
+            .ok_or(Error::InvalidQuota)?;
+        assert_eq!(record.space_hard_limit, hard);
+        assert_eq!(record.space_used.as_u64(), 0);
+        assert_eq!(record.inodes_used.as_u64(), 0);
+    }
     Ok(())
+}
+
+/// Reads the three known initialized blocks of this RAM fixture's quota inode.
+/// The ordinary user-file read API deliberately does not open internal quota inodes.
+/// # Errors
+/// Rejects invalid raw field or byte ranges in the fixture.
+fn grown_quota_fixture_bytes(disk: &Disk, inode: usize) -> Result<Vec<u8>> {
+    const BLOCK: usize = 4096;
+    let field = |offset| {
+        fixture_u32(
+            &disk.filesystem,
+            inode.checked_add(offset).ok_or(Error::ArithmeticOverflow)?,
+        )
+    };
+    let root = field(40)?;
+    assert_eq!(root & 0xffff, 0xf30a);
+    assert_eq!(field(44)? >> 16, 0);
+    let entries = usize::try_from(root >> 16).map_err(|_| Error::ArithmeticOverflow)?;
+    assert!((1..=3).contains(&entries));
+    let mut bytes = Vec::new();
+    let mut logical = 0;
+    for (logical_at, length_at, block_at) in [(52, 56, 60), (64, 68, 72), (76, 80, 84)]
+        .into_iter()
+        .take(entries)
+    {
+        assert_eq!(field(logical_at)?, logical);
+        let blocks = field(length_at)?;
+        // The small fixture uses only initialized extents and 32-bit physical addresses.
+        assert!((1..=3).contains(&blocks));
+        logical = logical
+            .checked_add(blocks)
+            .ok_or(Error::ArithmeticOverflow)?;
+        let start = usize::try_from(field(block_at)?)
+            .map_err(|_| Error::ArithmeticOverflow)?
+            .checked_mul(BLOCK)
+            .ok_or(Error::ArithmeticOverflow)?;
+        let len = usize::try_from(blocks)
+            .map_err(|_| Error::ArithmeticOverflow)?
+            .checked_mul(BLOCK)
+            .ok_or(Error::ArithmeticOverflow)?;
+        let end = start.checked_add(len).ok_or(Error::ArithmeticOverflow)?;
+        bytes.extend_from_slice(disk.filesystem.get(start..end).ok_or(Error::DeviceRange)?);
+    }
+    assert_eq!(logical, 3);
+    bytes.truncate(9 * 1024);
+    Ok(bytes)
 }
 
 #[test]

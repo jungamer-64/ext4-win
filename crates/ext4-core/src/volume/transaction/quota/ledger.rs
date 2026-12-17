@@ -25,17 +25,30 @@ impl PageImage {
     }
 }
 
-/// An existing radix link needs no owned parent; a missing link requires a postimage.
+/// The already validated parent of a missing radix link.
+enum RouteParent {
+    /// Index of the sole staged postimage for the parent page.
+    Staged(usize),
+    /// Snapshot of a previously committed parent and its original location.
+    Committed {
+        /// Physical address supplied by the predecessor mapping.
+        physical: ByteOffset,
+        /// Exact validated routing page.
+        bytes: Vec<u8>,
+    },
+}
+
+/// Either a descent through an existing link or a parent that needs one new link.
 enum RouteStep {
     /// Descend into the named child.
     Follow(QuotaPage),
-    /// Retain the parent across allocation of the new child.
-    Extend(PageImage),
+    /// Locate or retain the parent across allocation of the new child.
+    Extend(RouteParent),
 }
 
-/// Reads the latest route with the successor header, snapshotting only a parent to be edited.
+/// Validates the latest route with the successor header before deciding how to extend it.
 /// # Errors
-/// Propagates page I/O, route validation, and allocation for a missing link.
+/// Propagates page I/O, route validation, and allocation for a missing committed link.
 fn route_step<'a>(
     header: QuotaHeader,
     staged: &[PageImage],
@@ -43,17 +56,21 @@ fn route_step<'a>(
     digit: u8,
     read: impl FnOnce() -> Result<(ByteOffset, &'a [u8])>,
 ) -> Result<RouteStep> {
-    let (physical, bytes) = if let Some(image) = staged.iter().find(|image| image.page == node) {
-        (image.physical, image.bytes.as_slice())
-    } else {
-        let (physical, bytes) = read()?;
-        (Some(physical), bytes)
-    };
+    if let Some((slot, image)) = staged
+        .iter()
+        .enumerate()
+        .find(|(_, image)| image.page == node)
+    {
+        return Ok(match header.route(&image.bytes, digit)? {
+            Some(child) => RouteStep::Follow(child),
+            None => RouteStep::Extend(RouteParent::Staged(slot)),
+        });
+    }
+    let (physical, bytes) = read()?;
     if let Some(child) = header.route(bytes, digit)? {
         return Ok(RouteStep::Follow(child));
     }
-    Ok(RouteStep::Extend(PageImage {
-        page: node,
+    Ok(RouteStep::Extend(RouteParent::Committed {
         physical,
         bytes: memory::copied_slice(bytes)?,
     }))
@@ -145,6 +162,47 @@ impl QuotaFileEdit {
             return Ok(());
         }
         pages.try_push(image)
+    }
+
+    /// Installs a new route after the child edit has finished.
+    /// # Errors
+    /// Returns an error if the staged identity or empty digit no longer matches, or
+    /// if retaining a previously committed parent fails allocation.
+    fn link_child(
+        pages: &mut Vec<PageImage>,
+        header: QuotaHeader,
+        node: QuotaPage,
+        parent: RouteParent,
+        digit: u8,
+        child: QuotaPage,
+    ) -> Result<()> {
+        match parent {
+            RouteParent::Staged(slot) => {
+                // Child allocation only copies staged images. Both the child and any
+                // available-list successor are checked against the whole current route
+                // before store, which only replaces by page ID or appends. The index and
+                // owned bytes therefore survive even if the staging table reallocates.
+                let image = pages
+                    .get_mut(slot)
+                    .filter(|image| image.page == node)
+                    .ok_or(Error::InvalidQuota)?;
+                header.insert_route(&mut image.bytes, digit, child)
+            }
+            RouteParent::Committed {
+                physical,
+                mut bytes,
+            } => {
+                header.insert_route(&mut bytes, digit, child)?;
+                Self::store(
+                    pages,
+                    PageImage {
+                        page: node,
+                        physical: Some(physical),
+                        bytes,
+                    },
+                )
+            }
+        }
     }
 
     /// Acquires a whole free page or appends a page to the quota inode.
@@ -267,11 +325,10 @@ impl QuotaFileEdit {
                     }
                     child
                 }
-                RouteStep::Extend(mut current) => {
+                RouteStep::Extend(parent) => {
                     if terminal {
                         let (child, crossings) = self.insert(view, &route, key, edit, now)?;
-                        self.header.insert_route(&mut current.bytes, digit, child)?;
-                        Self::store(&mut self.pages, current)?;
+                        Self::link_child(&mut self.pages, self.header, node, parent, digit, child)?;
                         return Ok(crossings);
                     }
                     let page = self.allocate_page(view)?;
@@ -280,8 +337,7 @@ impl QuotaFileEdit {
                         return Err(Error::InvalidQuota);
                     }
                     Self::store(&mut self.pages, page)?;
-                    self.header.insert_route(&mut current.bytes, digit, child)?;
-                    Self::store(&mut self.pages, current)?;
+                    Self::link_child(&mut self.pages, self.header, node, parent, digit, child)?;
                     child
                 }
             };
@@ -482,18 +538,17 @@ mod tests {
         Ok(())
     }
 
-    /// Follows committed and staged links, then snapshots missing routes on both mapped
-    /// and newly appended pages.
+    /// Links committed, staged mapped, and staged appended parents in turn.
     ///
     /// # Errors
-    /// Propagates header, allocation and routing errors. A missing link must yield an
-    /// editable parent without rereading a staged page.
+    /// Propagates header, allocation and routing errors. A staged route must not reread
+    /// the committed stream.
     ///
     /// # Panics
-    /// Fails if overwriting the read buffer loses a route, a staged child is not found,
-    /// or a parent has the wrong physical location.
+    /// Fails if the committed snapshot loses bytes, or linking a staged parent
+    /// changes its backing allocation, physical location, or any other route.
     #[test]
-    fn quota_route_borrows_existing_links_and_snapshots_only_missing_parents() -> Result<()> {
+    fn quota_route_snapshots_committed_parent_and_reuses_staged_parents() -> Result<()> {
         let mut info = [0_u8; 32];
         put_le_u32(&mut info, DiskOffset::new(0), 0xd9c0_1f11)?;
         put_le_u32(&mut info, DiskOffset::new(4), 1)?;
@@ -506,39 +561,61 @@ mod tests {
         let route = route_step(header, &[], root, 1, || Ok((offset, &scratch)))?;
         assert!(matches!(route, RouteStep::Follow(child) if child.index() == 2));
 
-        let RouteStep::Extend(mut parent) =
+        let RouteStep::Extend(parent @ RouteParent::Committed { .. }) =
             route_step(header, &[], root, 2, || Ok((offset, &scratch)))?
         else {
             return Err(Error::InvalidQuota);
         };
+        let mut expected = [0; QUOTA_PAGE_BYTES];
+        put_le_u32(&mut expected, DiskOffset::new(4), 2)?;
         scratch.fill(0);
-        assert_eq!(parent.physical, Some(offset));
         let added = header.append_page()?;
-        header.insert_route(&mut parent.bytes, 2, added)?;
-        let staged = [parent];
+        let mut staged = Vec::new();
+        QuotaFileEdit::link_child(&mut staged, header, root, parent, 2, added)?;
         let route = route_step(header, &staged, root, 2, || Err(Error::DeviceIo))?;
         assert!(matches!(route, RouteStep::Follow(child) if child == added));
-        let RouteStep::Extend(next) =
+
+        let image = staged.first().ok_or(Error::InvalidQuota)?;
+        let mapped_ptr = image.bytes.as_ptr();
+        assert_eq!(image.physical, Some(offset));
+        let RouteStep::Extend(parent @ RouteParent::Staged(0)) =
             route_step(header, &staged, root, 3, || Err(Error::DeviceIo))?
         else {
             return Err(Error::InvalidQuota);
         };
-        assert_eq!(next.physical, Some(offset));
-        assert_eq!(header.route(&next.bytes, 1)?.map(QuotaPage::index), Some(2));
-        assert_eq!(header.route(&next.bytes, 2)?, Some(added));
+        let appended_page = header.append_page()?;
+        let appended_ptr = scratch.as_ptr();
+        QuotaFileEdit::store(
+            &mut staged,
+            PageImage {
+                page: appended_page,
+                physical: None,
+                bytes: scratch,
+            },
+        )?;
+        QuotaFileEdit::link_child(&mut staged, header, root, parent, 3, appended_page)?;
+        let image = staged.first().ok_or(Error::InvalidQuota)?;
+        put_le_u32(&mut expected, DiskOffset::new(8), added.index())?;
+        put_le_u32(&mut expected, DiskOffset::new(12), appended_page.index())?;
+        assert_eq!(image.page, root);
+        assert_eq!(image.physical, Some(offset));
+        assert_eq!(image.bytes.as_ptr(), mapped_ptr);
+        assert_eq!(image.bytes.as_slice(), &expected);
 
-        let appended = PageImage {
-            page: added,
-            physical: None,
-            bytes: scratch,
-        };
-        let RouteStep::Extend(new_parent) =
-            route_step(header, &[appended], added, 0, || Err(Error::DeviceIo))?
+        let RouteStep::Extend(parent @ RouteParent::Staged(1)) =
+            route_step(header, &staged, appended_page, 0, || Err(Error::DeviceIo))?
         else {
             return Err(Error::InvalidQuota);
         };
-        assert_eq!(new_parent.page, added);
-        assert_eq!(new_parent.physical, None);
+        let child = header.append_page()?;
+        QuotaFileEdit::link_child(&mut staged, header, appended_page, parent, 0, child)?;
+        let image = staged.get(1).ok_or(Error::InvalidQuota)?;
+        expected.fill(0);
+        put_le_u32(&mut expected, DiskOffset::new(0), child.index())?;
+        assert_eq!(image.page, appended_page);
+        assert_eq!(image.physical, None);
+        assert_eq!(image.bytes.as_ptr(), appended_ptr);
+        assert_eq!(image.bytes.as_slice(), &expected);
         Ok(())
     }
 }
