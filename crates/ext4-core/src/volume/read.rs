@@ -1549,31 +1549,43 @@ impl EpochReadView<'_, '_> {
             && let Some(end) = offset.bytes().checked_add(readable)
             && let Ok(blocks) = round_up_div(end, width)
             && let Some(blocks) = NonZeroU64::new(blocks)
-            && let Some((origin, displacement)) =
-                ExtentMappingCursor::single_initialized_root_prefix_origin(root, blocks)
-                    .map(|origin| (origin, offset.bytes()))
-                    .or_else(|| {
-                        let first =
-                            LogicalBlock::try_from(offset.bytes().checked_div(width)?).ok()?;
-                        let origin =
-                            ExtentMappingCursor::single_sparse_initialized_root_window_origin(
-                                root, first, blocks,
-                            )?;
-                        Some((origin, offset.bytes().checked_rem(width)?))
-                    })
         {
-            // The clipped window fits in one initialized extent. For a sparse prefix the
-            // selected physical block already includes the logical displacement, so only
-            // the byte offset within that block remains for the same unstamped read.
-            let target = out.get_mut(..len).ok_or(Error::DeviceRange)?;
-            let position = block_size
-                .offset_of(origin)?
-                .get()
-                .checked_add(displacement)
-                .ok_or(Error::ArithmeticOverflow)?;
-            self.device
-                .read_exact_at(ByteOffset::new(position), target)?;
-            return Ok(ReadBytes::from_usize(len));
+            let mapped = ExtentMappingCursor::single_initialized_root_prefix_origin(root, blocks)
+                .map(|origin| (origin, offset.bytes()))
+                .or_else(|| {
+                    let first = LogicalBlock::try_from(offset.bytes().checked_div(width)?).ok()?;
+                    let origin = ExtentMappingCursor::single_sparse_initialized_root_window_origin(
+                        root, first, blocks,
+                    )?;
+                    Some((origin, offset.bytes().checked_rem(width)?))
+                });
+            if let Some((origin, displacement)) = mapped {
+                // The clipped window fits in one initialized extent. For a sparse prefix the
+                // selected physical block already includes the logical displacement, so only
+                // the byte offset within that block remains for the same unstamped read.
+                let target = out.get_mut(..len).ok_or(Error::DeviceRange)?;
+                let position = block_size
+                    .offset_of(origin)?
+                    .get()
+                    .checked_add(displacement)
+                    .ok_or(Error::ArithmeticOverflow)?;
+                self.device
+                    .read_exact_at(ByteOffset::new(position), target)?;
+                return Ok(ReadBytes::from_usize(len));
+            }
+            if self.tracks_read_observations()
+                && let Some(first) = offset
+                    .bytes()
+                    .checked_div(width)
+                    .and_then(|block| LogicalBlock::try_from(block).ok())
+                && ExtentMappingCursor::single_initialized_root_hole_window(root, first, blocks)
+                    .is_some()
+            {
+                // The same single hole run covers the complete clipped window, including
+                // unaligned edges. As in the stream path, bytes beyond EOF are not touched.
+                out.get_mut(..len).ok_or(Error::DeviceRange)?.fill(0);
+                return Ok(ReadBytes::from_usize(len));
+            }
         }
         let mut extent_tree = ExtentMappingCursor::new(root, block_size, context)?;
         let readable_len = usize::try_from(readable).map_err(|_| Error::ArithmeticOverflow)?;

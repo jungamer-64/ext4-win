@@ -914,6 +914,74 @@ mod tests {
     }
 
     #[test]
+    fn singleton_hole_window_requires_the_complete_original_hole_run() -> Result<()> {
+        let size = BlockSize::from_superblock_log(0)?;
+        let length = ExtentLength::new(3)?;
+        let home = BlockAddress::new(100);
+        let origin = LogicalBlock::from_u32(2);
+        let extent = Extent::initialized(origin, length, home);
+        let root = InodeExtentRoot::from_bytes(serialize_extent_root(&[extent])?);
+        let mut cursor = ExtentMappingCursor::new(&root, size, ExtentTreeContext::none())?;
+        let mut reader = NodeImages {
+            images: Vec::new(),
+            reads: Vec::new(),
+        };
+        let last = u32::MAX.checked_sub(1).ok_or(Error::ArithmeticOverflow)?;
+        for (first, end, expected) in [
+            (0, 2, Some(2)),
+            (1, 2, Some(1)),
+            (1, 3, None),
+            (2, 5, None),
+            (4, 6, None),
+            (5, 5, None),
+            (5, 6, Some(1)),
+            (5, 9, Some(4)),
+            (last, LOGICAL_BLOCK_EXCLUSIVE_END, Some(1)),
+            (last, 0x1_0000_0000, None),
+            (u32::MAX, 0x1_0000_0000, None),
+        ] {
+            let logical = LogicalBlock::from_u32(first);
+            let end = NonZeroU64::new(end).ok_or(Error::ArithmeticOverflow)?;
+            let probe =
+                ExtentMappingCursor::single_initialized_root_hole_window(&root, logical, end);
+            assert_eq!(probe.as_ref().map(|run| run.blocks().get()), expected);
+            if let Some(run) = probe {
+                assert_eq!(cursor.map_run(logical, run.blocks(), &mut reader)?, run);
+            }
+        }
+        assert!(reader.reads.is_empty());
+
+        let at_zero = Extent::initialized(LogicalBlock::from_u32(0), length, home);
+        let root = InodeExtentRoot::from_bytes(serialize_extent_root(&[at_zero])?);
+        let four = NonZeroU64::new(4).ok_or(Error::ArithmeticOverflow)?;
+        assert_eq!(
+            ExtentMappingCursor::single_initialized_root_hole_window(
+                &root,
+                LogicalBlock::from_u32(3),
+                four,
+            ),
+            Some(ExtentBlockRun::Hole {
+                blocks: NonZeroU64::MIN,
+            })
+        );
+        let other = Extent::initialized(LogicalBlock::from_u32(8), length, BlockAddress::new(200));
+        let unwritten = Extent::uninitialized(origin, length, home);
+        let two = NonZeroU64::new(2).ok_or(Error::ArithmeticOverflow)?;
+        for extents in [&[][..], &[unwritten][..], &[extent, other][..]] {
+            let root = InodeExtentRoot::from_bytes(serialize_extent_root(extents)?);
+            assert!(
+                ExtentMappingCursor::single_initialized_root_hole_window(
+                    &root,
+                    LogicalBlock::from_u32(0),
+                    two,
+                )
+                .is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn singleton_leaf_stays_inline_with_the_same_sparse_run_boundaries() -> Result<()> {
         let start = LogicalBlock::from_u32(2);
         let length = ExtentLength::new(3)?;
@@ -1283,6 +1351,37 @@ impl ExtentMappingCursor {
         Some(BlockAddress::new(
             extent.physical_start().get().checked_add(delta)?,
         ))
+    }
+
+    /// Proves a whole block window lies in a single prefix or suffix hole of an initialized
+    /// singleton inode leaf. Partial or inconclusive runs keep the ordinary cursor path.
+    pub(crate) fn single_initialized_root_hole_window(
+        root: &InodeExtentRoot,
+        first: LogicalBlock,
+        exclusive_end: NonZeroU64,
+    ) -> Option<ExtentBlockRun> {
+        let requested = NonZeroU64::new(exclusive_end.get().checked_sub(first.as_u64())?)?;
+        let bytes = root.bytes();
+        if header_entries(bytes).ok()? != 1 {
+            return None;
+        }
+        let node = MappingNode::decode(bytes, None, NodeRoute::ROOT, Some(0)).ok()?;
+        let MappingEntries::SingleLeaf(extent) = node.entries else {
+            return None;
+        };
+        if extent.initialization() != ExtentInitialization::Initialized {
+            return None;
+        }
+
+        let boundary = if first.as_u64() < extent.logical_start().as_u64() {
+            extent.logical_start().as_u64()
+        } else if first.as_u64() >= extent.end_logical() {
+            node.upper
+        } else {
+            return None;
+        };
+        let run = Self::hole_until(boundary, first, requested).ok()?;
+        (run.blocks() == requested).then_some(run)
     }
 
     /// Reads the rightmost validated route to find the exclusive payload allocation boundary.

@@ -193,6 +193,7 @@ fn singleton_initialized_read_windows_keep_exact_bytes() -> Result<()> {
         fixture.remount()?;
         verify_extent(&fixture.disk)?;
         read(&mut fixture, last, 9, visible)?;
+        read(&mut fixture, capacity, 8, visible)?;
     }
     Ok(())
 }
@@ -201,7 +202,7 @@ fn singleton_initialized_read_windows_keep_exact_bytes() -> Result<()> {
 fn sparse_singleton_read_windows_preserve_bytes_and_holes() -> Result<()> {
     const FIRST: u64 = 8192;
     const EOF: u64 = 20_459;
-    const EXTENDED: u64 = 24_613;
+    const EXTENDED: u64 = 114_693;
     let mut fixture = Fixture::new()?;
     let payload: Vec<_> = (1_u8..=251).cycle().take(12_267).collect();
     let file = fixture.mutate(|pass| {
@@ -230,8 +231,10 @@ fn sparse_singleton_read_windows_preserve_bytes_and_holes() -> Result<()> {
     verify_extent(&fixture.disk)?;
     let read = |fixture: &mut Fixture, start: u64, requested: usize, visible: u64| -> Result<()> {
         let mut bytes = vec![0xa5; requested];
+        let effects = fixture.disk.storage_effects;
         let count =
             fixture.read(|pass| pass.read_file(file, FileOffset::from_bytes(start), &mut bytes))?;
+        assert_eq!(fixture.disk.storage_effects, effects);
         let length = requested.min(
             usize::try_from(visible.saturating_sub(start))
                 .map_err(|_| Error::ArithmeticOverflow)?,
@@ -254,7 +257,9 @@ fn sparse_singleton_read_windows_preserve_bytes_and_holes() -> Result<()> {
         Ok(())
     };
     for (start, requested) in [
+        (0, 0),
         (4094, 10),
+        (8184, 8),
         (8190, 13),
         (FIRST, 16),
         (12_300, 13),
@@ -274,6 +279,11 @@ fn sparse_singleton_read_windows_preserve_bytes_and_holes() -> Result<()> {
         (8194, 10_000),
         (20_472, 8),
         (20_454, 40),
+        (20_480, 7),
+        (20_481, 65_536),
+        (20_481, 65_537),
+        (98_304, 65_537),
+        (114_690, 17),
         (20_480, 7),
         (EXTENDED, 8),
     ] {
