@@ -169,6 +169,105 @@ fn casefold_namespace_mutations_preserve_spelling_and_inheritance() -> Result<()
 }
 
 #[test]
+fn short_inline_casefold_insert_preserves_both_regions_and_stored_spelling() -> Result<()> {
+    let mut fixture = casefold_fixture(0x8000, 1)?;
+    let stored = Ext4Name::new("Stra\u{df}e".as_bytes())?;
+    let alias = Ext4Name::new(b"STRASSE")?;
+    let miss = Ext4Name::new(b"X-NOVEL")?;
+    let (folded, plain, original, bytewise_upper) = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let directory = NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?);
+        let folded = pass.create_directory(root, &Ext4Name::new(b"short-folded")?, directory)?;
+        let plain = pass.create_directory(root, &Ext4Name::new(b"short-plain")?, directory)?;
+        pass.set_directory_casefold(folded, DirectoryCasefold::Enabled)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        for entry in [b"Z", b"b", b"c", b"d"] {
+            pass.create_file(folded, &Ext4Name::new(entry)?, metadata)?;
+        }
+        let original = pass.create_file(folded, &stored, metadata)?;
+        let bytewise_original = pass.create_file(plain, &stored, metadata)?;
+        let bytewise_upper = pass.create_file(plain, &alias, metadata)?;
+        assert_ne!(bytewise_original.id(), bytewise_upper.id());
+        Ok((folded.id(), plain.id(), original.id(), bytewise_upper.id()))
+    })?;
+    fixture.remount()?;
+    check_short_folded_inline_regions(&fixture.disk, folded, plain, &stored)?;
+
+    let added = fixture.mutate(|pass| {
+        let directory = pass.directory(folded)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        pass.create_file(directory, &miss, metadata)
+            .map(|file| file.id())
+    })?;
+    fixture.remount()?;
+    check_short_folded_inline_regions(&fixture.disk, folded, plain, &stored)?;
+
+    let writes = fixture.disk.storage_effects;
+    let duplicate = fixture.mutate(|pass| {
+        let directory = pass.directory(folded)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        pass.create_file(directory, &alias, metadata)
+            .map(|file| file.id())
+    });
+    assert_eq!(duplicate, Err(Error::NameAlreadyExists));
+    assert_eq!(fixture.disk.storage_effects, writes);
+    for (directory, query, spelling, id) in [
+        (folded, &alias, &stored, original),
+        (folded, &miss, &miss, added),
+        (plain, &alias, &alias, bytewise_upper),
+    ] {
+        let found = fixture.read(|pass| pass.lookup_child(directory, query))?;
+        assert!(matches!(found, ChildLookup::Found(child)
+                if child.name() == spelling && *child.node() == NodeId::File(id)));
+    }
+    Ok(())
+}
+
+/// Distinguishes inline folded and bytewise inodes and verifies that the folded hit is in
+/// the second region, not in the first four short entries in its inode prefix.
+/// # Errors
+/// Propagates inode lookup or a missing raw byte range in the RAM fixture.
+fn check_short_folded_inline_regions(
+    disk: &Disk,
+    folded: DirectoryNodeId,
+    plain: DirectoryNodeId,
+    stored: &Ext4Name,
+) -> Result<()> {
+    for (directory, encoding) in [(folded, 0x4000_0000), (plain, 0)] {
+        let offset = fixture_inode_offset(disk, NodeId::Directory(directory))?;
+        let fields = |relative| {
+            offset
+                .checked_add(relative)
+                .ok_or(Error::ArithmeticOverflow)
+        };
+        let flags = fixture_u32(&disk.filesystem, fields(32)?)?;
+        assert_eq!(flags & 0x5000_0000, 0x1000_0000 | encoding);
+        if directory == folded {
+            let first = disk
+                .filesystem
+                .get(fields(44)?..fields(100)?)
+                .ok_or(Error::DeviceRange)?;
+            let tail = disk
+                .filesystem
+                .get(fields(128)?..fields(256)?)
+                .ok_or(Error::DeviceRange)?;
+            let spelling = stored.bytes();
+            let contains_spelling = |region: &[u8]| {
+                (0..region.len()).any(|start| {
+                    start
+                        .checked_add(spelling.len())
+                        .and_then(|end| region.get(start..end))
+                        == Some(spelling)
+                })
+            };
+            assert!(!contains_spelling(first));
+            assert!(contains_spelling(tail));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn folded_lookup_and_resumed_htree_enumeration_publish_the_stored_spelling() -> Result<()> {
     let mut fixture = casefold_fixture(0, 1)?;
     let directory = fixture.mutate(|pass| {

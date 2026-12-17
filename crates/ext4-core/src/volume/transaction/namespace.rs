@@ -51,7 +51,7 @@ fn reject_reserved_directory_name(name: &Ext4Name) -> Result<()> {
 }
 
 use crate::disk_format::inode::InodeInlineData;
-use crate::disk_format::name::NameSemantics;
+use crate::disk_format::name::{NameKey, NameSemantics};
 use crate::volume::htree::HtreePath;
 
 /// Hash profile and the selected mutation route, with a root image only for insertion.
@@ -1039,12 +1039,17 @@ impl MutationResolvePass<'_, '_, '_> {
             .superblock
             .name_semantics(&parent_inode)?;
         if parent_inode.flags().has_inline_data() {
+            let protection = parent_inode.protection();
             if let Some(()) = self.mutation.edit_inline_directory(
                 &mut raw_parent,
                 |inline_parent, first, second| {
                     let _inline_parent = inline_parent;
                     if names == crate::disk_format::name::NameSemantics::Bytewise {
                         if contains_inline_bytewise_name(first, second, disk_name)? {
+                            return Err(Error::NameAlreadyExists);
+                        }
+                    } else if !protection.is_encrypted() && !protection.is_verity() {
+                        if contains_inline_folded_name(first, second, names, disk_name)? {
                             return Err(Error::NameAlreadyExists);
                         }
                     } else {
@@ -2318,6 +2323,68 @@ impl MetadataMutation<'_, '_> {
     }
 }
 
+/// Retains checked comparison bytes without keeping heap storage across candidate checks.
+enum InlineWantedKey<'a> {
+    Borrowed(&'a [u8]),
+    Buffered { bytes: [u8; 24], len: u8 },
+}
+
+impl<'a> InlineWantedKey<'a> {
+    /// Keeps a borrowed key or copies a short owned result, leaving longer owned keys uncached.
+    fn from_checked(key: NameKey<'a>) -> Option<Self> {
+        match key {
+            NameKey::Opaque(bytes) | NameKey::Identity(bytes) | NameKey::BorrowedPrefix(bytes) => {
+                Some(Self::Borrowed(bytes))
+            }
+            NameKey::Unicode(normalized) => {
+                let len = u8::try_from(normalized.len()).ok()?;
+                let mut bytes = [0; 24];
+                memory::copy_exact(bytes.get_mut(..usize::from(len))?, &normalized).ok()?;
+                Some(Self::Buffered { bytes, len })
+            }
+        }
+    }
+
+    /// Borrows only the complete, already checked comparison bytes.
+    fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Borrowed(bytes) => Some(bytes),
+            Self::Buffered { bytes, len } => bytes.get(..usize::from(*len)),
+        }
+    }
+}
+
+/// Decodes both inline regions before comparing their names in storage order.
+/// # Errors
+/// Propagates region decoding, encoding, or allocation failures. Each candidate is
+/// validated before consulting the wanted key; an empty directory needs no wanted key.
+fn contains_inline_folded_name(
+    first: &DirectoryBlock,
+    second: &DirectoryBlock,
+    names: NameSemantics,
+    name: &Ext4Name,
+) -> Result<bool> {
+    let candidates = first.entries()?.into_iter().chain(second.entries()?);
+    let mut wanted = None;
+    for candidate in candidates {
+        let left = names.key(candidate.name().bytes())?;
+        if let Some(right) = wanted.as_ref().and_then(InlineWantedKey::bytes) {
+            if left.bytes() == right {
+                return Ok(true);
+            }
+            continue;
+        }
+        let right = names.key(name.bytes())?;
+        if left.bytes() == right.bytes() {
+            return Ok(true);
+        }
+        // The name and mount encoding are unchanged in this edit. Drop any owned
+        // normalized buffer before normalizing another candidate.
+        wanted = InlineWantedKey::from_checked(right);
+    }
+    Ok(false)
+}
+
 /// Checks both complete inline regions before reporting a bytewise duplicate.
 /// # Errors
 /// Returns a checksum or record decoding failure from either region, in storage order.
@@ -2380,6 +2447,92 @@ fn ordered_directory_entries(
 )]
 mod tests {
     use super::*;
+
+    /// # Errors
+    /// Propagates valid fixture region construction or key normalization failures.
+    /// # Panics
+    /// Fails if empty scans, late invalid candidates, or raw fallback change duplicate admission.
+    #[test]
+    fn inline_folded_duplicate_checks_late_candidates_and_encoding_policy() -> Result<()> {
+        let inode = InodeId::try_from(12_u32)?;
+        let make_region = |first: &Ext4Name, second: &Ext4Name| -> Result<DirectoryBlock> {
+            let entries = [
+                RawDirectoryEntry::new(inode, first, DirectoryEntryKind::File)?,
+                RawDirectoryEntry::new(inode, second, DirectoryEntryKind::File)?,
+            ];
+            DirectoryBlock::from_entries(
+                56,
+                DirectoryChecksum::None,
+                &entries,
+                DirectoryEntryEncoding::Standard,
+            )
+        };
+        let strict = NameSemantics::from_encoding(1, 1)?;
+        let opaque = NameSemantics::from_encoding(1, 0)?;
+        let stored = Ext4Name::new("Stra\u{df}e".as_bytes())?;
+        let upper = Ext4Name::new(b"STRASSE")?;
+        let one = Ext4Name::new(b"one")?;
+        let two = Ext4Name::new(b"two")?;
+        let invalid = Ext4Name::new(&[0xff])?;
+        let missing = Ext4Name::new(b"MISSING")?;
+        let empty = DirectoryBlock::new(
+            Vec::new(),
+            DirectoryChecksum::None,
+            DirectoryEntryEncoding::Standard,
+        );
+        assert!(!contains_inline_folded_name(
+            &empty, &empty, strict, &invalid
+        )?);
+        let first = make_region(&one, &two)?;
+        let second = make_region(&stored, &invalid)?;
+        assert!(contains_inline_folded_name(
+            &first, &second, strict, &upper
+        )?);
+        assert_eq!(
+            contains_inline_folded_name(&first, &second, strict, &missing),
+            Err(Error::InvalidName)
+        );
+        assert!(contains_inline_folded_name(
+            &first, &second, opaque, &invalid
+        )?);
+        assert!(!contains_inline_folded_name(
+            &first, &second, opaque, &missing
+        )?);
+        Ok(())
+    }
+
+    /// # Errors
+    /// Propagates unexpected normalization failures for the admitted comparison fixtures.
+    /// # Panics
+    /// Fails if short owned keys retain a heap buffer, borrowed keys lose their slice, or
+    /// long owned keys no longer use the uncached comparison.
+    #[test]
+    fn inline_wanted_key_retains_only_borrowed_or_short_checked_bytes() -> Result<()> {
+        let strict = NameSemantics::from_encoding(1, 1)?;
+        let opaque = NameSemantics::from_encoding(1, 0)?;
+        for (names, input, expected) in [
+            (strict, b"strasse".as_slice(), b"strasse".as_slice()),
+            (strict, "strasse\u{200d}".as_bytes(), b"strasse".as_slice()),
+            (opaque, &[0xff], &[0xff]),
+        ] {
+            let checked = names.key(input)?;
+            let cached = InlineWantedKey::from_checked(checked).ok_or(Error::InvalidName)?;
+            assert!(matches!(cached, InlineWantedKey::Borrowed(_)));
+            let bytes = cached.bytes().ok_or(Error::InvalidName)?;
+            assert_eq!(bytes, expected);
+            assert_eq!(bytes.as_ptr(), input.as_ptr());
+        }
+        let checked = strict.key(b"STRASSE")?;
+        assert!(matches!(checked, NameKey::Unicode(_)));
+        let cached = InlineWantedKey::from_checked(checked).ok_or(Error::InvalidName)?;
+        assert!(matches!(cached, InlineWantedKey::Buffered { len: 7, .. }));
+        assert_eq!(cached.bytes(), Some(b"strasse".as_slice()));
+        let long = [b'A'; 25];
+        let checked = strict.key(&long)?;
+        assert!(matches!(&checked, NameKey::Unicode(bytes) if bytes.len() == long.len()));
+        assert!(InlineWantedKey::from_checked(checked).is_none());
+        Ok(())
+    }
 
     /// # Errors
     /// Returns a fixture allocation, encoding, or dirent validation failure.
