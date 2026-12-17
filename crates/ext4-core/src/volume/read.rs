@@ -1564,13 +1564,7 @@ impl EpochReadView<'_, '_> {
                 // selected physical block already includes the logical displacement, so only
                 // the byte offset within that block remains for the same unstamped read.
                 let target = out.get_mut(..len).ok_or(Error::DeviceRange)?;
-                let position = block_size
-                    .offset_of(origin)?
-                    .get()
-                    .checked_add(displacement)
-                    .ok_or(Error::ArithmeticOverflow)?;
-                self.device
-                    .read_exact_at(ByteOffset::new(position), target)?;
+                self.read_initialized_root_window(block_size, origin, displacement, target)?;
                 return Ok(ReadBytes::from_usize(len));
             }
             if self.tracks_read_observations()
@@ -1578,13 +1572,23 @@ impl EpochReadView<'_, '_> {
                     .bytes()
                     .checked_div(width)
                     .and_then(|block| LogicalBlock::try_from(block).ok())
-                && ExtentMappingCursor::single_initialized_root_hole_window(root, first, blocks)
-                    .is_some()
             {
-                // The same single hole run covers the complete clipped window, including
-                // unaligned edges. As in the stream path, bytes beyond EOF are not touched.
-                out.get_mut(..len).ok_or(Error::DeviceRange)?.fill(0);
-                return Ok(ReadBytes::from_usize(len));
+                if ExtentMappingCursor::single_initialized_root_hole_window(root, first, blocks)
+                    .is_some()
+                {
+                    // The same single hole run covers the complete clipped window, including
+                    // unaligned edges. As in the stream path, bytes beyond EOF are not touched.
+                    out.get_mut(..len).ok_or(Error::DeviceRange)?.fill(0);
+                    return Ok(ReadBytes::from_usize(len));
+                }
+                if let Some(origin) =
+                    ExtentMappingCursor::initialized_multi_root_window_origin(root, first, blocks)
+                    && let Some(displacement) = offset.bytes().checked_rem(width)
+                {
+                    let target = out.get_mut(..len).ok_or(Error::DeviceRange)?;
+                    self.read_initialized_root_window(block_size, origin, displacement, target)?;
+                    return Ok(ReadBytes::from_usize(len));
+                }
             }
         }
         let mut extent_tree = ExtentMappingCursor::new(root, block_size, context)?;
@@ -1595,6 +1599,24 @@ impl EpochReadView<'_, '_> {
             out.get_mut(..readable_len).ok_or(Error::DeviceRange)?,
         )?;
         Ok(ReadBytes::from_usize(readable_len))
+    }
+
+    /// Reads the complete window from the checked initialized root mapping without a cache stamp.
+    /// # Errors
+    /// Returns a checked byte-offset failure or the exact lower read error.
+    fn read_initialized_root_window(
+        &mut self,
+        block_size: BlockSize,
+        origin: BlockAddress,
+        displacement: u64,
+        target: &mut [u8],
+    ) -> Result<()> {
+        let position = block_size
+            .offset_of(origin)?
+            .get()
+            .checked_add(displacement)
+            .ok_or(Error::ArithmeticOverflow)?;
+        self.device.read_exact_at(ByteOffset::new(position), target)
     }
 
     /// Reads plaintext bytes from an inode extent stream without applying `i_size` limits.
