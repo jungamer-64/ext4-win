@@ -44,11 +44,11 @@ enum Operation {
     Unknown,
 }
 
-/// Groups retained IR lines by function and block. Instruction text borrows the trimmed
-/// source line; the parser, not the call-site probe, filters standalone comments.
+/// Fully parses each function before selecting which completed functions to keep.
+/// Instruction text borrows the trimmed source; standalone comments never reach the selector.
 /// # Errors
 /// Rejects unsupported or unterminated definitions, duplicate block labels and line overflow.
-fn parse(text: &str) -> io::Result<Vec<Function<'_>>> {
+fn parse(text: &str, retain: impl Fn(&Function<'_>) -> bool) -> io::Result<Vec<Function<'_>>> {
     let mut functions = Vec::new();
     let mut current: Option<Function<'_>> = None;
     let mut block = String::from("entry");
@@ -72,7 +72,9 @@ fn parse(text: &str) -> io::Result<Vec<Function<'_>>> {
                 blocks: BTreeMap::new(),
             });
         } else if line == "}" {
-            if let Some(function) = current.take() {
+            if let Some(function) = current.take()
+                && retain(&function)
+            {
                 functions.push(function);
             }
         } else if let Some(function) = &mut current {
@@ -138,6 +140,17 @@ fn operand(text: &str, callee: &'static str) -> Option<String> {
         .filter(|word| *word == "null" || word.starts_with('%'))
         .map(str::to_owned)
 }
+/// An irrelevant function cannot contribute a capture or a completion site. Keep all
+/// instructions for either exact probe, and conservatively keep any retained invoke.
+fn retain_for_completion(function: &Function<'_>) -> bool {
+    function.blocks.values().flatten().any(|instruction| {
+        let text = instruction.text;
+        (text.contains(CAPTURE_CALLEE) && calls(text, CAPTURE_CALLEE))
+            || (text.contains(COMPLETE_CALLEE) && calls(text, COMPLETE_CALLEE))
+            || (text.contains("invoke") && text.split_whitespace().any(|word| word == "invoke"))
+    })
+}
+
 /// Converts the supported context instructions into explicit semantic operations.
 fn operation(text: &str) -> Operation {
     if calls(text, CAPTURE_CALLEE) {
@@ -197,7 +210,8 @@ pub(crate) fn check(text: &str, budget: usize) -> io::Result<Value> {
     let mut sites = BTreeSet::new();
     let mut covered = BTreeSet::new();
     let mut evidence = Vec::new();
-    for function in parse(text)? {
+    // Complete structural parsing of the whole artifact before traversing any capture.
+    for function in parse(text, retain_for_completion)? {
         for (label, sequence) in &function.blocks {
             for (position, instruction) in sequence.iter().enumerate() {
                 if calls(instruction.text, COMPLETE_CALLEE) {
@@ -341,6 +355,154 @@ pub(crate) fn check(text: &str, budget: usize) -> io::Result<Value> {
 mod tests {
     use super::*;
 
+    const MIXED_FUNCTIONS: &str = r#"declare ptr @IoGetTopLevelIrp()
+declare void @IoSetTopLevelIrp(ptr)
+declare void @wdk_sys_IoCompleteRequest(ptr, i8)
+declare void @wdk_sys_IoCompleteRequest_wrapper(ptr, i8)
+declare void @may_raise()
+declare i32 @__gxx_personality_v0(...)
+
+define i32 @noise_before(i32 %seed) {
+entry:
+ %value = add i32 %seed, 1
+ br label %exit
+exit:
+ ret i32 %value
+}
+
+define void @zeta(ptr %irp) {
+entry:
+ %previous = tail call ptr @IoGetTopLevelIrp()
+ %predicate = icmp eq ptr %previous, null
+ br i1 %predicate, label %install, label %submit
+install:
+ tail call void @IoSetTopLevelIrp(ptr %irp)
+ br label %submit
+submit:
+ tail call void @wdk_sys_IoCompleteRequest(ptr %irp, i8 0)
+ tail call void @IoSetTopLevelIrp(ptr %previous)
+ ret void
+}
+
+define void @noise_middle(ptr %irp) {
+entry:
+ call void @wdk_sys_IoCompleteRequest_wrapper(ptr %irp, i8 0)
+ ret void
+}
+
+define void @unrelated_invoke() personality ptr @__gxx_personality_v0 {
+entry:
+ invoke void @may_raise() to label %normal unwind label %handler
+normal:
+ ret void
+handler:
+ %exception = landingpad { ptr, i32 } cleanup
+ resume { ptr, i32 } %exception
+}
+
+define void @alpha(ptr %irp) {
+entry:
+ %previous = tail call ptr @IoGetTopLevelIrp()
+ %predicate = icmp ne ptr %previous, null
+ br i1 %predicate, label %submit, label %install
+install:
+ tail call void @IoSetTopLevelIrp(ptr %irp)
+ br label %submit
+submit:
+ tail call void @wdk_sys_IoCompleteRequest(ptr %irp, i8 0)
+ tail call void @IoSetTopLevelIrp(ptr %previous)
+ ret void
+}
+
+define i32 @noise_after(i32 %seed) {
+entry:
+ %value = xor i32 %seed, 1
+ ret i32 %value
+}
+"#;
+
+    /// Closed unrelated functions no longer occupy the retained table; an invoke is kept.
+    #[test]
+    fn completion_parser_retains_probe_and_invoke_functions() -> io::Result<()> {
+        let all = parse(MIXED_FUNCTIONS, |_| true)?;
+        let retained = parse(MIXED_FUNCTIONS, retain_for_completion)?;
+        let shape = |functions: &[Function<'_>]| {
+            (
+                functions.len(),
+                functions
+                    .iter()
+                    .map(|function| function.blocks.len())
+                    .sum::<usize>(),
+                functions
+                    .iter()
+                    .flat_map(|function| function.blocks.values())
+                    .map(Vec::len)
+                    .sum::<usize>(),
+            )
+        };
+        assert_eq!(shape(&all), (6, 13, 27));
+        assert_eq!(shape(&retained), (3, 9, 20));
+        assert_eq!(
+            retained
+                .iter()
+                .map(|function| function.name.as_str())
+                .collect::<Vec<_>>(),
+            ["zeta", "unrelated_invoke", "alpha"]
+        );
+        Ok(())
+    }
+
+    /// Evidence keeps source lines and encounter order across unrelated functions.
+    #[test]
+    fn completion_report_keeps_multifunction_evidence_order() -> io::Result<()> {
+        let report = check(MIXED_FUNCTIONS, 64)?;
+        assert_eq!(
+            report,
+            json!({
+                "completion_sites": 2,
+                "paths": 4,
+                "evidence": [
+                    {"function": "zeta", "capture_line": 18, "completion_line": 25, "restore_line": 26, "initial_context": "null"},
+                    {"function": "zeta", "capture_line": 18, "completion_line": 25, "restore_line": 26, "initial_context": "existing"},
+                    {"function": "alpha", "capture_line": 48, "completion_line": 55, "restore_line": 56, "initial_context": "null"},
+                    {"function": "alpha", "capture_line": 48, "completion_line": 55, "restore_line": 56, "initial_context": "existing"}
+                ],
+                "scope": "Generated IR direct completion context capture/install/restore; aliases, indirect calls and live behavior are unverified."
+            })
+        );
+        Ok(())
+    }
+
+    /// A well-formed function that only completes still contributes an uncovered site.
+    #[test]
+    fn completion_parser_keeps_completion_only_function() -> io::Result<()> {
+        let source = [
+            MIXED_FUNCTIONS,
+            r#"
+define void @completion_only(ptr %irp) {
+entry:
+ tail call void @wdk_sys_IoCompleteRequest(ptr %irp, i8 0)
+ ret void
+}
+"#,
+        ]
+        .concat();
+        let retained = parse(&source, retain_for_completion)?;
+        assert_eq!(
+            retained.last().map(|function| function.name.as_str()),
+            Some("completion_only")
+        );
+        let error = check(&source, 64)
+            .err()
+            .ok_or_else(|| invalid("expected one uncovered site"))?;
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "missing or unprotected native completion sites"
+        );
+        Ok(())
+    }
+
     /// Retained instructions are the original trimmed slices and keep their source locations.
     #[test]
     fn parsed_instructions_borrow_the_snapshot() -> io::Result<()> {
@@ -359,7 +521,7 @@ mod tests {
             "}",
         ]
         .join("\r\n");
-        let functions = parse(&ir)?;
+        let functions = parse(&ir, |_| true)?;
         let [first, second] = functions.as_slice() else {
             return Err(invalid("expected two functions"));
         };
