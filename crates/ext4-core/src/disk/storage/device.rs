@@ -219,6 +219,32 @@ impl<'transcript> OperationDevice<'transcript> {
         cache.resident_range(block, 0..width)
     }
 
+    /// Borrows an inode's exact span only inside one already registered filesystem block.
+    /// The inode range, not the complete backing block, must be inside the device.
+    pub(crate) fn resident_inode_record(
+        &self,
+        offset: ByteOffset,
+        block_size: BlockSize,
+        record_size: usize,
+    ) -> Option<&[u8]> {
+        let cache = self
+            .cache
+            .as_ref()
+            .filter(|cache| cache.registration_enabled() && cache.block_size() == block_size)?;
+        if self.transcript.target != StorageTarget::Filesystem
+            || !self.exact_reads_are_passthrough()
+            || record_size == 0
+        {
+            return None;
+        }
+        validate_device_range(self.transcript.len(), offset, record_size).ok()?;
+        let width = u64::from(block_size.bytes());
+        let block = BlockAddress::new(offset.get().checked_div(width)?);
+        let start = usize::try_from(offset.get().checked_rem(width)?).ok()?;
+        let end = start.checked_add(record_size)?;
+        cache.resident_range(block, start..end)
+    }
+
     /// Copies a subrange of an already resident full metadata block, without reading or populating
     /// the transcript. A miss leaves the caller's normal whole-block path unchanged.
     /// # Errors
@@ -966,6 +992,73 @@ mod tests {
                 None
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resident_inode_borrow_checks_the_exact_record_inside_one_registered_block() -> Result<()> {
+        use crate::disk::block_cache::{CacheReuse, CacheStorage};
+
+        let size = BlockSize::from_superblock_log(0)?;
+        let other = BlockSize::from_superblock_log(1)?;
+        let block = BlockAddress::new(1);
+        let offset = ByteOffset::new(1280);
+        let stamp = CacheReadStamp::new(1, 2, 3);
+        let mut storage = CacheStorage::try_new(size, 8192)?;
+        let mut transcript =
+            StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(1536));
+        let bytes = [0x53; 1024];
+        storage.insert(block, &bytes);
+        {
+            let cache = BlockCacheAccess::new(CacheReuse::Register(&mut storage), stamp, size);
+            let mut device =
+                OperationDevice::with_overlay(&mut transcript, &EmptyOverlay, Some(cache));
+            // The record ends at the device boundary, although its whole cached block would not fit.
+            assert_eq!(device.resident_metadata_block(block, size), None);
+            let record = device
+                .resident_inode_record(offset, size, 256)
+                .ok_or(Error::DeviceIo)?;
+            let registered = device
+                .cache
+                .as_ref()
+                .and_then(|cache| cache.resident_range(block, 256..512))
+                .ok_or(Error::DeviceIo)?;
+            assert_eq!(record.as_ptr(), registered.as_ptr());
+            assert_eq!(record, [0x53; 256].as_slice());
+            assert_eq!(device.resident_inode_record(offset, other, 256), None);
+            assert_eq!(device.resident_inode_record(offset, size, 257), None);
+            assert_eq!(device.resident_inode_record(offset, size, 0), None);
+            let mut owned = [0; 256];
+            device.read_metadata_exact_at(offset, &mut owned)?;
+            assert_eq!(owned, [0x53; 256]);
+        }
+        for reuse in [
+            CacheReuse::Lookup(&mut storage),
+            CacheReuse::Detached,
+            CacheReuse::Disabled,
+        ] {
+            let cache = BlockCacheAccess::new(reuse, stamp, size);
+            let device = OperationDevice::with_overlay(&mut transcript, &EmptyOverlay, Some(cache));
+            assert_eq!(device.resident_inode_record(offset, size, 256), None);
+        }
+        {
+            let cache = BlockCacheAccess::new(CacheReuse::Register(&mut storage), stamp, size);
+            let device =
+                OperationDevice::with_overlay(&mut transcript, &DescriptorOverlay, Some(cache));
+            assert_eq!(device.resident_inode_record(offset, size, 256), None);
+        }
+        assert!(matches!(transcript.read, TranscriptRead::Idle));
+        assert!(transcript.completed_reads.is_empty());
+
+        let mut full =
+            StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(4096));
+        let cache = BlockCacheAccess::new(CacheReuse::Register(&mut storage), stamp, size);
+        let device = OperationDevice::with_overlay(&mut full, &EmptyOverlay, Some(cache));
+        assert_eq!(
+            device.resident_inode_record(ByteOffset::new(1984), size, 128),
+            None
+        );
+        assert!(matches!(full.read, TranscriptRead::Idle));
         Ok(())
     }
 

@@ -422,6 +422,93 @@ fn unrelated_inode_publication_preserves_the_pending_payload_read() -> Result<()
 }
 
 #[test]
+fn typed_adjacent_inode_reads_match_with_registered_and_disabled_caches() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.remount()?;
+    let a = NodeId::File(fixture.a);
+    let b = NodeId::File(fixture.b);
+    let first = fixture_inode_offset(&fixture.disk, a)?;
+    let next = fixture_inode_offset(&fixture.disk, b)?;
+    assert_eq!(first.checked_add(256), Some(next));
+    assert_eq!(first.checked_div(4096), next.checked_div(4096));
+    let effects = fixture.disk.storage_effects;
+    let mut expected = None;
+
+    for registered in [true, false] {
+        fixture.cache = if registered {
+            MetadataCache::try_new(&fixture.epoch)?
+        } else {
+            MetadataCache::default()
+        };
+        let (cold, adjacent) = fixture.read(|pass| {
+            let cold = pass.load_node_metadata(a)?;
+            let adjacent = pass.load_node_metadata(b)?;
+            let repeated = pass.load_node_metadata(a)?;
+            let (owned, xattrs) = pass.load_node_metadata_and_xattrs(a)?;
+            assert_eq!(cold, repeated);
+            assert_eq!(owned, cold);
+            assert!(xattrs.is_empty());
+            Ok((cold, adjacent))
+        })?;
+        assert_eq!(cold.node(), a);
+        assert_eq!(adjacent.node(), b);
+        assert_eq!(cold.size(), FileSize::from_bytes(1));
+        assert_eq!(adjacent.size(), FileSize::from_bytes(1));
+        if let Some(expected) = expected {
+            assert_eq!(expected, (cold, adjacent));
+        } else {
+            expected = Some((cold, adjacent));
+        }
+    }
+    assert_eq!(fixture.disk.storage_effects, effects);
+    Ok(())
+}
+
+#[test]
+fn typed_warm_inode_reads_keep_checksum_before_live_metadata_validation() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.remount()?;
+    let a = NodeId::File(fixture.a);
+    let b = NodeId::File(fixture.b);
+    let first = fixture_inode_offset(&fixture.disk, a)?;
+    let second = fixture_inode_offset(&fixture.disk, b)?;
+    assert_eq!(first.checked_div(4096), second.checked_div(4096));
+    let flags = fixture_u32(
+        &fixture.disk.filesystem,
+        second.checked_add(32).ok_or(Error::ArithmeticOverflow)?,
+    )?;
+    let links = second.checked_add(26).ok_or(Error::ArithmeticOverflow)?;
+    let end = links.checked_add(2).ok_or(Error::ArithmeticOverflow)?;
+    // The private RAM fixture models a neighboring inode that is no longer live, first
+    // with stale checksum fields and then with the ordinary independently recomputed CRC.
+    *fixture
+        .disk
+        .filesystem
+        .get_mut(links..end)
+        .and_then(|word| word.first_chunk_mut::<2>())
+        .ok_or(Error::InvalidInode)? = 0_u16.to_le_bytes();
+    let effects = fixture.disk.storage_effects;
+
+    for refresh in [false, true] {
+        if refresh {
+            fixture.disk.encode_inode(b, flags, None)?;
+        }
+        fixture.cache = MetadataCache::try_new(&fixture.epoch)?;
+        let result = fixture.read(|pass| {
+            pass.load_node_metadata(a)?;
+            pass.load_node_metadata(b)
+        });
+        if refresh {
+            assert_eq!(result, Err(Error::InvalidInode));
+        } else {
+            assert_eq!(result, Err(Error::ChecksumMismatch));
+        }
+    }
+    assert_eq!(fixture.disk.storage_effects, effects);
+    Ok(())
+}
+
+#[test]
 fn cache_replacement_keeps_new_inode_observations_current() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let a = fixture.a;

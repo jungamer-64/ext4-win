@@ -1857,17 +1857,38 @@ impl EpochReadView<'_, '_> {
         inode_id: InodeId,
         table: Option<BlockAddress>,
     ) -> Result<RawInodeRecord<Vec<u8>>> {
+        let inode_offset = self.observed_inode_record_offset(inode_id, table)?;
+        self.read_raw_inode_record_at(inode_id, inode_offset)
+    }
+
+    /// Records the dependency before mapping the inode through its checked table geometry.
+    /// # Errors
+    /// Returns observation, inode range, descriptor read or offset arithmetic failures.
+    fn observed_inode_record_offset(
+        &mut self,
+        inode_id: InodeId,
+        table: Option<BlockAddress>,
+    ) -> Result<ByteOffset> {
         self.observe_inode(inode_id)?;
         if inode_id.as_u32() > self.superblock.inode_count().as_u32() {
             return Err(Error::InvalidInode);
         }
 
-        let inode_offset = match table {
+        match table {
             Some(table) => InodeBitmapPosition::from_inode(&self.superblock, inode_id)?
-                .offset_in_table(&self.superblock, table)?,
-            None => inode_offset_on_device(&mut self.device, &self.superblock, inode_id)?,
-        };
+                .offset_in_table(&self.superblock, table),
+            None => inode_offset_on_device(&mut self.device, &self.superblock, inode_id),
+        }
+    }
 
+    /// Reads and verifies a private inode record at its already validated offset.
+    /// # Errors
+    /// Returns allocation, exact metadata read or checksum failures.
+    fn read_raw_inode_record_at(
+        &mut self,
+        inode_id: InodeId,
+        inode_offset: ByteOffset,
+    ) -> Result<RawInodeRecord<Vec<u8>>> {
         let mut bytes =
             memory::repeated_vec(0_u8, usize::from(self.superblock.inode_size().as_u16()))?;
         self.device
@@ -1887,7 +1908,43 @@ impl EpochReadView<'_, '_> {
     ///
     /// Returns an error when the live inode record cannot be read or parsed as a supported inode.
     pub(super) fn read_inode_record(&mut self, inode_id: InodeId) -> Result<Inode> {
-        self.read_raw_inode_record(inode_id)?.parse()
+        let inode_offset = self.observed_inode_record_offset(inode_id, None)?;
+        if self.tracks_read_observations()
+            && let Some(inode) = self.parse_resident_inode_record(inode_id, inode_offset)
+        {
+            return Ok(inode);
+        }
+        self.read_raw_inode_record_at(inode_id, inode_offset)?
+            .parse()
+    }
+
+    /// Parses an ordinary fixed-field inode while its verified image remains borrowed.
+    /// Raw, attribute and inline-data records keep their owned path. On validation failure,
+    /// the owned read repeats validation after the usual allocation, preserving error order.
+    fn parse_resident_inode_record(
+        &self,
+        inode_id: InodeId,
+        inode_offset: ByteOffset,
+    ) -> Option<Inode> {
+        let bytes = self.device.resident_inode_record(
+            inode_offset,
+            self.superblock.block_size(),
+            usize::from(self.superblock.inode_size().as_u16()),
+        )?;
+        let record = RawInodeRecord {
+            id: inode_id,
+            offset: inode_offset,
+            bytes,
+            encoding: self.superblock.inode_data_encoding(),
+        };
+        // Only an admission hint; the complete checksum check still precedes decoding.
+        // Inline decoding can allocate before rejecting the rest of the inode.
+        let flags = record.flags().ok()?;
+        if flags.has_inline_data() || flags.is_attribute_value() {
+            return None;
+        }
+        record.verify_checksum(&self.superblock).ok()?;
+        record.parse().ok()
     }
 
     /// Reads a live inode record for mutation or metadata interpretation.
