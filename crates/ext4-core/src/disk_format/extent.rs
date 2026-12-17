@@ -1093,51 +1093,91 @@ fn load_external_extent_nodes(
     if depth == 0 {
         return Ok(());
     }
+    // A completely parsed depth-one singleton has only one pending record and no
+    // descendants to enqueue: the existing child parser requires a depth-zero leaf.
+    if depth == 1 && header_entries(raw)? == 1 {
+        let mut bytes = Vec::new();
+        return visit_index_children(raw, depth, NodeRoute::ROOT, |child| {
+            load_pending_extent_node(
+                child,
+                block_size,
+                reader,
+                context,
+                extents,
+                metadata_blocks,
+                &mut bytes,
+            )
+            .map(|_| ())
+        });
+    }
     let mut pending = Vec::new();
-    push_index_children(raw, depth, NodeRoute::ROOT, &mut pending)?;
+    visit_index_children(raw, depth, NodeRoute::ROOT, |child| pending.try_push(child))?;
     let mut bytes = Vec::new();
     while let Some(child) = pending.pop() {
-        if metadata_blocks.contains(&child.block) {
-            return Err(Error::InvalidExtentTree);
-        }
-        metadata_blocks.try_push(child.block)?;
-        // Each exact read replaces the whole block; only decoded entries survive it.
-        if bytes.is_empty() {
-            bytes = memory::repeated_vec(
-                0_u8,
-                usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
-            )?;
-        }
-        reader.read_extent_bytes(block_size.offset_of(child.block)?, &mut bytes)?;
-        verify_external_extent_block_checksum(context, bytes.as_slice())?;
-        let child_depth = parse_node(
-            bytes.as_slice(),
-            Some(child.expected_depth),
-            child.route,
-            |extent| extents.try_push(extent),
+        let child_depth = load_pending_extent_node(
+            child,
+            block_size,
+            reader,
+            context,
+            extents,
+            metadata_blocks,
+            &mut bytes,
         )?;
         if child_depth > 0 {
-            push_index_children(bytes.as_slice(), child_depth, child.route, &mut pending)?;
+            visit_index_children(bytes.as_slice(), child_depth, child.route, |next| {
+                pending.try_push(next)
+            })?;
         }
     }
     Ok(())
 }
 
-/// Pushes a validated index node's children in reverse so stack traversal preserves disk order.
+/// Loads one pending child into the shared exact-width scratch buffer and collects its leaves.
 /// # Errors
-///
-/// Rejects invalid depth, missing or zero child pointers and invalid child intervals.
-/// Growing the pending-node stack can fail.
-fn push_index_children(
+/// Rejects a repeated block and propagates scratch allocation, storage, checksum and node errors.
+fn load_pending_extent_node(
+    child: PendingExtentNode,
+    block_size: BlockSize,
+    reader: &mut impl ExtentNodeReader,
+    context: ExtentTreeContext,
+    extents: &mut Vec<Extent>,
+    metadata_blocks: &mut Vec<BlockAddress>,
+    bytes: &mut Vec<u8>,
+) -> Result<u16> {
+    if metadata_blocks.contains(&child.block) {
+        return Err(Error::InvalidExtentTree);
+    }
+    metadata_blocks.try_push(child.block)?;
+    // Each exact read replaces the whole block; only decoded entries survive it.
+    if bytes.is_empty() {
+        *bytes = memory::repeated_vec(
+            0_u8,
+            usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
+        )?;
+    }
+    reader.read_extent_bytes(block_size.offset_of(child.block)?, bytes)?;
+    verify_external_extent_block_checksum(context, bytes.as_slice())?;
+    parse_node(
+        bytes.as_slice(),
+        Some(child.expected_depth),
+        child.route,
+        |extent| extents.try_push(extent),
+    )
+}
+
+/// Visits validated index children in reverse so a pending stack preserves disk order.
+/// # Errors
+/// Rejects invalid depth, missing or zero children and bad routes, or propagates a visitor error.
+fn visit_index_children(
     raw: &[u8],
     depth: u16,
     route: NodeRoute,
-    pending: &mut Vec<PendingExtentNode>,
+    mut visit: impl FnMut(PendingExtentNode) -> Result<()>,
 ) -> Result<()> {
     let entries = header_entries(raw)?;
     let expected_depth = depth.checked_sub(1).ok_or(Error::InvalidExtentTree)?;
     for entry_index in (0..entries).rev() {
-        pending.try_push(PendingExtentNode {
+        visit(PendingExtentNode {
             block: index_child(raw, entry_index)?,
             expected_depth,
             route: route.child(raw, entry_index)?,
@@ -2075,6 +2115,8 @@ mod tests {
 
     /// Read the freshly serialized external blocks by their physical addresses.
     struct SerializedExtentReader<'a> {
+        /// Filesystem block geometry used by each exact request.
+        block_size: BlockSize,
         /// Independently owned source images for exact reads.
         images: &'a [SerializedExtentBlock],
         /// Last destination address and source image, never a borrow of the scratch buffer.
@@ -2086,7 +2128,7 @@ mod tests {
             let image = self
                 .images
                 .iter()
-                .find(|image| image.block().get().checked_mul(1024) == Some(offset.get()))
+                .find(|image| self.block_size.offset_of(image.block()).ok() == Some(offset))
                 .ok_or(Error::DeviceIo)?;
             if let Some((address, previous)) = self.previous {
                 assert_eq!(out.as_ptr().addr(), address);
@@ -2137,6 +2179,16 @@ mod tests {
             put_le_u32(&mut expected_leaf, super::disk_offset(tail), checksum)?;
             assert_eq!(image.block(), BlockAddress::new(111));
             assert_eq!(image.bytes(), expected_leaf);
+
+            let mut reader = SerializedExtentReader {
+                block_size,
+                images: serialized.external_blocks(),
+                previous: None,
+            };
+            let root = InodeExtentRoot::from_bytes(*serialized.inode_root());
+            let loaded = ExtentTree::load_inode_tree(&root, block_size, &mut reader, context)?;
+            assert_eq!(loaded.extents(), tree.extents());
+            assert_eq!(loaded.metadata_blocks, [BlockAddress::new(111)]);
         }
         Ok(())
     }
@@ -2179,6 +2231,7 @@ mod tests {
         );
         let root = InodeExtentRoot::from_bytes(*serialized.inode_root());
         let mut reader = SerializedExtentReader {
+            block_size,
             images: serialized.external_blocks(),
             previous: None,
         };
@@ -2328,6 +2381,32 @@ mod tests {
             ExtentTreeContext::none(),
         );
         (walked, loaded)
+    }
+
+    #[test]
+    fn load_two_external_leaves_in_root_order() -> crate::Result<()> {
+        let block_size = BlockSize::from_superblock_log(0)?;
+        let (root, nodes) = routed_tree()?;
+        let (walked, loaded) = load_both(root, block_size, nodes);
+        assert_eq!(walked, Ok(()));
+        let tree = loaded?;
+        assert_eq!(
+            tree.metadata_blocks,
+            [BlockAddress::new(10), BlockAddress::new(11)]
+        );
+        let [left, right] = tree.extents() else {
+            return Err(Error::InvalidExtentTree);
+        };
+        assert_eq!(
+            (left.logical_start().as_u32(), left.physical_start().get()),
+            (0, 100)
+        );
+        assert_eq!(
+            (right.logical_start().as_u32(), right.physical_start().get()),
+            (50, 200)
+        );
+        assert_eq!((left.len().as_u64(), right.len().as_u64()), (5, 5));
+        Ok(())
     }
 
     #[test]
