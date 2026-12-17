@@ -24,7 +24,9 @@ use crate::disk_format::inode::FileOffset;
 #[cfg(test)]
 use crate::disk_format::inode::Inode;
 use crate::disk_format::inode::{InodeId, InodeStorage};
-use crate::disk_format::superblock::{BlockGroupId, ClusterAddress, Superblock};
+use crate::disk_format::superblock::{
+    BlockGroupDescriptorChecksum, BlockGroupId, ClusterAddress, Superblock,
+};
 use crate::disk_format::xattr as xattr_storage;
 use crate::error::{Error, Result};
 use crate::memory;
@@ -68,7 +70,7 @@ use crate::volume::orphan::ValidatedOrphanInventory;
 pub(in crate::volume) struct AllocationIndexBuild {
     /// Descriptor, bitmap, and inode ownership are transferred between these phases.
     phase: IndexPhase,
-    /// Only a plain mount may take inode-table windows or inspect bare xattr completions directly.
+    /// Only a plain mount may take inode-table windows or inspect retained bitmap and xattr bytes.
     plain_mount: bool,
     /// Physical ranges gathered once; sorting and conflict checking precede publication.
     ranges: Vec<AllocationRange>,
@@ -146,20 +148,69 @@ enum MountInodeBitmap {
 }
 
 impl MountInodeBitmap {
-    /// The census and table windows stop at inodes_per_group. After a complete verified
-    /// read, copy just that domain only if it saves at least half the retained capacity.
-    fn from_verified_block(superblock: &Superblock, block: Vec<u8>) -> Self {
+    /// Retains the verified inode domain from a plain mount's bare transcript when it fits
+    /// the same compaction rule. All other cases still use the original owned bitmap read.
+    /// # Errors
+    /// Preserves descriptor admission, full-width I/O, checksum and fallback allocation failures.
+    fn read_initialized(
+        reader: &mut OperationDevice<'_>,
+        superblock: &Superblock,
+        descriptor: &BlockGroupDescriptor,
+        plain_mount: bool,
+    ) -> Result<Self> {
         let bytes = superblock.inodes_per_group().as_u32().div_ceil(u8::BITS);
-        if let Ok(len) = usize::try_from(bytes)
-            && len <= block.len() / 2
-            && let Some(prefix) = block.get(..len)
-            && let Ok(compact) = memory::copied_slice(prefix)
-            && compact.capacity() <= block.capacity() / 2
+        if plain_mount
+            && superblock.descriptor_checksum() == BlockGroupDescriptorChecksum::MetadataCrc32c
+            && bytes <= superblock.block_size().bytes() / 2
         {
-            return Self::Image(compact);
+            let compact = descriptor.inspect_bitmap(
+                reader,
+                superblock,
+                AllocationBitmapKind::Inode,
+                |block| {
+                    // The full copy would have at least the completed block's width as capacity.
+                    Ok(Self::compact_verified_prefix(
+                        superblock,
+                        block,
+                        block.len(),
+                    ))
+                },
+            );
+            match compact {
+                Ok(Some(prefix)) => return Ok(Self::Image(prefix)),
+                Err(error @ (Error::OperationSuspended | Error::OutOfMemory)) => return Err(error),
+                // Unsuccessful optional compaction or failed validation uses the original
+                // copy and admission order. An already completed read is still retained.
+                Ok(None) | Err(_) => {}
+            }
         }
-        // Compaction is optional; the original block is already valid on allocation failure.
-        Self::Image(block)
+
+        let block =
+            descriptor.read_mount_bitmap(reader, superblock, AllocationBitmapKind::Inode)?;
+        Ok(Self::from_verified_block(superblock, block))
+    }
+
+    /// The census and table windows consume only the complete inode bit domain, not padding.
+    /// Compact only if that domain fits in half the original length and half the capacity.
+    fn compact_verified_prefix(
+        superblock: &Superblock,
+        block: &[u8],
+        full_capacity: usize,
+    ) -> Option<Vec<u8>> {
+        let bytes = superblock.inodes_per_group().as_u32().div_ceil(u8::BITS);
+        let len = usize::try_from(bytes).ok()?;
+        if len > block.len() / 2 {
+            return None;
+        }
+        let compact = memory::copied_slice(block.get(..len)?).ok()?;
+        (compact.capacity() <= full_capacity / 2).then_some(compact)
+    }
+
+    /// Keeps the original validated image if optional compaction cannot halve its capacity.
+    fn from_verified_block(superblock: &Superblock, block: Vec<u8>) -> Self {
+        Self::Image(
+            Self::compact_verified_prefix(superblock, &block, block.capacity()).unwrap_or(block),
+        )
     }
 }
 
@@ -524,12 +575,12 @@ impl AllocationIndexBuild {
                         BitmapRead::Inode(block_bitmap) => {
                             let inode_bitmap = match descriptor.inode_bitmap_initialization() {
                                 AllocationBitmapInitialization::Initialized => {
-                                    let block = descriptor.read_mount_bitmap(
+                                    MountInodeBitmap::read_initialized(
                                         reader,
                                         superblock,
-                                        AllocationBitmapKind::Inode,
-                                    )?;
-                                    MountInodeBitmap::from_verified_block(superblock, block)
+                                        descriptor,
+                                        self.plain_mount,
+                                    )?
                                 }
                                 AllocationBitmapInitialization::Uninitialized
                                     if group.as_u32() != 0 =>
@@ -2481,6 +2532,12 @@ mod tests {
             .and_then(|_| image.read_exact(&mut primary))
             .map_err(|_| Error::DeviceIo)?;
         let superblock = Superblock::parse_read_only(&primary)?;
+        assert_eq!(
+            superblock.descriptor_checksum(),
+            BlockGroupDescriptorChecksum::MetadataCrc32c
+        );
+        assert_eq!(superblock.inodes_per_group().as_u32(), 2048);
+        let mut full_read_prefix = [0_u8; 256];
         let mut transcript = StorageTranscript::new(StorageTarget::Filesystem, length);
         let mut build = AllocationIndexBuild::new_for_plain_mount();
         let orphans = ValidatedOrphanInventory::empty();
@@ -2558,6 +2615,7 @@ mod tests {
                     return Err(Error::InvalidSuperblock);
                 };
                 assert_eq!(inodes.len(), 256);
+                assert_eq!(inodes.as_slice(), full_read_prefix.as_slice());
                 assert!(inodes.capacity() <= 512);
                 verified = Some((layout0, layout1, bitmap.as_ptr()));
             }
@@ -2585,6 +2643,12 @@ mod tests {
                 .seek(SeekFrom::Start(start))
                 .and_then(|_| image.read_exact(buffer))
                 .map_err(|_| Error::DeviceIo)?;
+            if start == 68 * 1024 {
+                memory::copy_exact(
+                    &mut full_read_prefix,
+                    buffer.get(..256).ok_or(Error::DeviceRange)?,
+                )?;
+            }
             let count = request.byte_count();
             transcript.complete(StorageCompletion::success(
                 CompletedStorageTransfer::from_request(request),
