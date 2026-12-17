@@ -651,6 +651,8 @@ fn registered_linear_directory_pages_match_disabled_cache() -> Result<()> {
         Ext4Name::new(b"cache-alpha")?,
         Ext4Name::new(&[b'q'; 255])?,
         Ext4Name::new("cache-候補".as_bytes())?,
+        Ext4Name::new(b"cache-next-table")?,
+        Ext4Name::new(b"cache-follow-in-table")?,
     ];
     let ids = fixture.mutate(|pass| {
         let directory = pass.directory(root)?;
@@ -670,6 +672,19 @@ fn registered_linear_directory_pages_match_disabled_cache() -> Result<()> {
         0
     );
     assert_eq!(fixture.epoch.geometry().block_size().bytes(), 4096);
+    // The last two ordinary targets share a table block beyond the earlier siblings.
+    let first = fixture_inode_offset(
+        &fixture.disk,
+        NodeId::File(*ids.first().ok_or(Error::InvalidInode)?),
+    )?;
+    let [next, adjacent] = ids.get(3..).ok_or(Error::InvalidInode)? else {
+        return Err(Error::InvalidInode);
+    };
+    let next = fixture_inode_offset(&fixture.disk, NodeId::File(*next))?;
+    let adjacent = fixture_inode_offset(&fixture.disk, NodeId::File(*adjacent))?;
+    assert_ne!(first / 4096, next / 4096);
+    assert_eq!(next / 4096, adjacent / 4096);
+    assert_eq!(next.checked_add(256), Some(adjacent));
 
     let effects = fixture.disk.storage_effects;
     let (registered, end) = resumed_linear_pages(&mut fixture, root)?;
@@ -1091,6 +1106,12 @@ fn directory_entry_metadata_and_xattrs_match_separate_reads_after_remount() -> R
                 0
             );
         }
+
+        let (pages, _) = resumed_linear_pages(&mut fixture, root)?;
+        assert!(pages.iter().any(|record| {
+            record.entry().name() == &name
+                && record.entry().target() == DirectoryEntryTarget::Node(node)
+        }));
 
         let (metadata, xattrs) = fixture.read(|pass| {
             let ChildLookup::Found(entry) = pass.lookup_child(root, &name)? else {

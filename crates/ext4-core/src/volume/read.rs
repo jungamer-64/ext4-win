@@ -1491,7 +1491,14 @@ impl EpochReadView<'_, '_> {
         inode: InodeId,
     ) -> Result<DirectoryEntryTarget> {
         self.superblock.require_namespace_inode(inode)?;
-        let record = self.read_raw_inode_record(inode)?;
+        let inode_offset = self.observed_inode_record_offset(inode, None)?;
+        if self.tracks_read_observations()
+            && self.superblock.metadata_checksum() == MetadataChecksum::Crc32c
+            && let Some(target) = self.resident_directory_target(inode, inode_offset)
+        {
+            return Ok(target);
+        }
+        let record = self.read_raw_inode_record_at(inode, inode_offset)?;
         if let Some(special) = SpecialInode::parse(inode, &record.bytes, record.encoding)? {
             Ok(DirectoryEntryTarget::Special(special))
         } else {
@@ -1499,6 +1506,40 @@ impl EpochReadView<'_, '_> {
                 LoadedNode::from_inode(record.parse()?).id(),
             ))
         }
+    }
+
+    /// Checks an ordinary directory target in the already registered inode-table image.
+    /// Any other layout or validation outcome takes the original owned read and classifier.
+    fn resident_directory_target(
+        &self,
+        inode: InodeId,
+        inode_offset: ByteOffset,
+    ) -> Option<DirectoryEntryTarget> {
+        let record = self.verified_resident_fixed_inode_record(inode, inode_offset)?;
+        if !matches!(
+            SpecialInode::parse(inode, record.bytes, record.encoding),
+            Ok(None)
+        ) || record.xattr_block().ok()?.is_some()
+            || record
+                .inline_xattr_region()
+                .ok()?
+                .iter()
+                .any(|byte| *byte != 0)
+        {
+            return None;
+        }
+        let target = record.parse().ok()?;
+        let protection = target.protection();
+        if !matches!(target.kind(), InodeKind::File | InodeKind::Directory)
+            || !matches!(target.storage(), InodeStorage::Extents(_))
+            || protection.is_encrypted()
+            || protection.is_verity()
+        {
+            return None;
+        }
+        Some(DirectoryEntryTarget::Node(
+            LoadedNode::from_inode(target).id(),
+        ))
     }
 
     /// Reads plaintext file data, decrypting fscrypt contents when needed.
@@ -1986,7 +2027,8 @@ impl EpochReadView<'_, '_> {
     pub(super) fn read_inode_record(&mut self, inode_id: InodeId) -> Result<Inode> {
         let inode_offset = self.observed_inode_record_offset(inode_id, None)?;
         if self.tracks_read_observations()
-            && let Some(inode) = self.parse_resident_inode_record(inode_id, inode_offset)
+            && let Some(record) = self.verified_resident_fixed_inode_record(inode_id, inode_offset)
+            && let Ok(inode) = record.parse()
         {
             return Ok(inode);
         }
@@ -1994,14 +2036,14 @@ impl EpochReadView<'_, '_> {
             .parse()
     }
 
-    /// Parses an ordinary fixed-field inode while its verified image remains borrowed.
-    /// Raw, attribute and inline-data records keep their owned path. On validation failure,
-    /// the owned read repeats validation after the usual allocation, preserving error order.
-    fn parse_resident_inode_record(
+    /// Borrows a fixed-field record using the same inode-table geometry and checksum admission
+    /// as the owned path. Inline data and attribute-value inodes are not eligible.
+    /// A caller that cannot use the verified borrow repeats validation on the owned read.
+    fn verified_resident_fixed_inode_record(
         &self,
         inode_id: InodeId,
         inode_offset: ByteOffset,
-    ) -> Option<Inode> {
+    ) -> Option<RawInodeRecord<&[u8]>> {
         let bytes = self.device.resident_inode_record(
             inode_offset,
             self.superblock.block_size(),
@@ -2020,7 +2062,7 @@ impl EpochReadView<'_, '_> {
             return None;
         }
         record.verify_checksum(&self.superblock).ok()?;
-        record.parse().ok()
+        Some(record)
     }
 
     /// Reads a live inode record for mutation or metadata interpretation.
