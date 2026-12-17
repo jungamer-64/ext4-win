@@ -1314,24 +1314,38 @@ fn source_snapshot(repository_root: &Path) -> TaskResult<SourceSnapshot> {
         return Err(io::Error::other(format!("git ls-files failed with {}", output.status)).into());
     }
 
-    let relative_paths = output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|bytes| !bytes.is_empty())
-        .map(|bytes| String::from_utf8(bytes.to_vec()))
-        .collect::<Result<BTreeSet<_>, _>>()?;
+    let relative_paths = source_snapshot_paths(&output.stdout)?;
 
     let mut hasher = Sha256::new();
     for relative_path in relative_paths {
-        let absolute_path = repository_root.join(Path::new(&relative_path));
+        let absolute_path = repository_root.join(Path::new(relative_path));
         let contents = if absolute_path.is_file() {
             Some(hash_source_contents(fs::File::open(&absolute_path)?)?)
         } else {
             None
         };
-        hash_source_record(&mut hasher, &relative_path, contents);
+        hash_source_record(&mut hasher, relative_path, contents);
     }
     Ok(SourceSnapshot(hasher.finalize().into()))
+}
+
+/// Orders and deduplicates nonempty NUL-delimited paths borrowed from Git's stdout.
+/// # Errors
+/// Returns the owned UTF-8 decoding error for the first invalid path in Git's order.
+fn source_snapshot_paths(stdout: &[u8]) -> TaskResult<BTreeSet<&str>> {
+    stdout
+        .split(|byte| *byte == 0)
+        .filter(|bytes| !bytes.is_empty())
+        .map(|bytes| -> TaskResult<_> {
+            core::str::from_utf8(bytes).map_err(|borrowed_error| {
+                // Invalid paths keep the original error type, including the offending bytes.
+                match String::from_utf8(bytes.to_vec()) {
+                    Err(owned_error) => owned_error.into(),
+                    Ok(_) => borrowed_error.into(),
+                }
+            })
+        })
+        .collect()
 }
 
 /// Hashes the observed bytes of one opened source to EOF and counts those same bytes.
@@ -1667,6 +1681,10 @@ mod tests {
             fs::write(directory.join("Cargo.toml"), b"")?;
             fs::write(directory.join(".gitignore"), b"/crates/ignored.rs\n")?;
             fs::write(directory.join("crates/ignored.rs"), b"ignored bytes")?;
+            fs::write(directory.join("crates/Z case.rs"), b"space and case")?;
+            fs::create_dir(directory.join("tools"))?;
+            let unicode_path = "tools/\u{96ea} source.rs";
+            fs::write(directory.join(unicode_path), b"unicode path")?;
             let large: Vec<_> = (0_u32..6200)
                 .flat_map(u32::to_le_bytes)
                 .take(24_613)
@@ -1683,8 +1701,10 @@ mod tests {
             let mut buffered = Sha256::new();
             for (path, bytes) in [
                 ("Cargo.toml", Some(b"".as_slice())),
+                ("crates/Z case.rs", Some(b"space and case")),
                 ("crates/large.rs", Some(large.as_slice())),
                 ("crates/missing.rs", None),
+                (unicode_path, Some(b"unicode path")),
             ] {
                 buffered.update(path.len().to_le_bytes());
                 buffered.update(path.as_bytes());
@@ -1704,7 +1724,8 @@ mod tests {
                 );
             }
             fs::create_dir(&missing)?;
-            if source_snapshot(&directory)? != expected {
+            let with_directory = source_snapshot(&directory)?;
+            if with_directory != expected {
                 return Err(io::Error::other(
                     "a tracked directory must remain an absent-content record",
                 )
@@ -1714,6 +1735,42 @@ mod tests {
         })();
         let cleanup = remove_task_directory(&repository_root, &directory, "source-stream-test");
         combine_verification_and_cleanup(verification, cleanup)
+    }
+
+    /// Sorting and deduplication preserve spelling without making an owned path copy.
+    #[test]
+    fn source_snapshot_paths_borrow_sorted_unique_git_records() -> TaskResult<()> {
+        let stdout = concat!(
+            "\0tools/\u{96ea} source.rs\0crates/z case.rs\0\0",
+            "crates/Z case.rs\0tools/\u{96ea} source.rs\0crates/z case.rs"
+        );
+        let paths = source_snapshot_paths(stdout.as_bytes())?;
+        assert!(paths.iter().copied().eq([
+            "crates/Z case.rs",
+            "crates/z case.rs",
+            "tools/\u{96ea} source.rs",
+        ]));
+        for path in paths {
+            assert!(stdout.split('\0').any(|field| core::ptr::eq(field, path)));
+        }
+        Ok(())
+    }
+
+    /// An invalid path retains the original Git-order error and offending bytes.
+    #[test]
+    fn source_snapshot_paths_keep_first_owned_utf8_error() -> TaskResult<()> {
+        let first = b"crates/a\xff.rs";
+        let expected = String::from_utf8(first.to_vec())
+            .err()
+            .ok_or_else(|| io::Error::other("source fixture unexpectedly valid"))?;
+        let actual = source_snapshot_paths(b"tools/a.rs\0crates/a\xff.rs\0tools/\xe2\0")
+            .err()
+            .ok_or_else(|| io::Error::other("invalid Git source path accepted"))?
+            .downcast::<alloc::string::FromUtf8Error>()?;
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+        assert_eq!(actual.utf8_error(), expected.utf8_error());
+        assert_eq!(actual.to_string(), expected.to_string());
+        Ok(())
     }
 
     /// Alternates interruptions and short reads and can fail instead of returning EOF.
