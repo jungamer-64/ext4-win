@@ -1,0 +1,377 @@
+//! Opt-in retained-file lifecycle on one ordinary internally journaled image.
+
+use super::{
+    CoreMutationReceiver, FileStorageAdapter, LinuxEnvironment, TaskResult,
+    complete_core_clean_close, complete_prepared_mutation, complete_published_checkpoint,
+    core_task_error, create_task_directory, drive_internal_core_read, finish_core_commit,
+    journal_fixture_directory, mount_internal_core, parse_journal_fixture_manifest,
+    prepare_core_mutation, prepare_core_mutation_with_receiver, read_core_epoch,
+    remove_task_directory, run_checked,
+};
+use ext4_core::{
+    ChildLookup, CommittedEpoch, CommittedReadPass, DeviceWriteAccess, DirectoryNodeId,
+    EpochReadPass, Ext4Name, FileNodeId, FileOffset, MountAccess, MountedProfile,
+    MutationCoordinatorState, MutationResolvePass, NodeId, PublishedMutation, ReadBytes,
+    RetainedFile, RetainedLinkIdentity,
+};
+use std::{fs::File, io, path::Path};
+
+use super::{
+    debugfs::{
+        debugfs_free_space, debugfs_path_exists, debugfs_require_file, require_free_space_delta,
+        verify_internal_e2fsck_clean,
+    },
+    mutation::mutation_file_metadata,
+};
+
+const TASK: &str = "retained-internal-interop";
+const NAME: &[u8] = b"retained.bin";
+const PATH: &str = "/retained.bin";
+const OLD: &[u8; 15] = b"old stream data";
+const NEW: &[u8; 15] = b"new stream data";
+const OVERWRITTEN: &[u8; 15] = b"retained writes";
+
+/// Generates and verifies one real internal-JBD2 retained-file lifecycle without mounting a device.
+/// # Errors
+/// Fails on a missing Linux/tool prerequisite, any production transition failure, or an independent
+/// namespace, data, allocation or e2fsck mismatch. An unsupported lane cannot pass.
+pub(crate) fn verify_retained_internal_interop(repository_root: &Path) -> TaskResult<()> {
+    if !cfg!(target_os = "linux") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "retained internal interoperability requires Linux with manifest-pinned e2fsprogs",
+        )
+        .into());
+    }
+    let directory = journal_fixture_directory(repository_root);
+    let manifest = parse_journal_fixture_manifest(&directory.join("provenance.manifest"))?;
+    let linux = LinuxEnvironment::require(&manifest.e2fsprogs_version)?;
+    let temporary_root = create_task_directory(repository_root, TASK)?;
+    let image = temporary_root.join("filesystem.img");
+    let restart = temporary_root.join("restart.img");
+    let result = verify_image(linux, &temporary_root, &image)
+        .and_then(|()| verify_retained_restart(linux, &restart));
+    if result.is_err() {
+        eprintln!(
+            "retained internal interoperability images retained: {}",
+            temporary_root.display()
+        );
+    }
+    result?;
+    remove_task_directory(repository_root, &temporary_root, TASK)?;
+    println!(
+        "internal JBD2 retained unlink, independent I/O, reclamation and restart replay: PASS"
+    );
+    Ok(())
+}
+
+/// Formats a new regular file only, with checksums and a real orphan file but no quotas or bigalloc.
+/// # Errors
+/// Propagates regular-file creation, tool path translation and formatter failure.
+fn format_image(linux: LinuxEnvironment, image: &Path) -> TaskResult<()> {
+    const IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+    File::create_new(image)?.set_len(IMAGE_BYTES)?;
+    let path = linux.tool_path(image)?;
+    let mut command = linux.command("mke2fs");
+    command.args([
+        "-q", "-F", "-t", "ext4", "-b", "4096", "-O",
+        "has_journal,orphan_file,metadata_csum,metadata_csum_seed,64bit,^bigalloc,^quota,^inline_data",
+        "-E", "lazy_itable_init=0,lazy_journal_init=0", "-J", "size=4", &path,
+    ]);
+    run_checked(command, "internal retained-file fixture format")
+}
+
+/// Verifies the old allocation survives same-name recreation and is reclaimed only when returned.
+/// # Errors
+/// Returns a production or independent-observation failure at the first mismatch.
+fn verify_image(linux: LinuxEnvironment, scratch: &Path, image: &Path) -> TaskResult<()> {
+    format_image(linux, image)?;
+    verify_internal_e2fsck_clean(linux, image, "fresh retained-file fixture")?;
+    let name = Ext4Name::new(NAME).map_err(core_task_error)?;
+    let mut mounted = RetainedImageMount::open(image)?;
+    let original = mounted.write_new_file(&name, OLD)?;
+    let origin =
+        mounted.read(|pass| pass.open_retained_link_identity(DirectoryNodeId::ROOT, &name))?;
+    let free_with_one_file = mounted.epoch.geometry().free_cluster_count();
+    let owner = mounted.retain(&name, &origin)?;
+    let after_unlink = mounted.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &name))?;
+    if !matches!(after_unlink, ChildLookup::NotFound)
+        || mounted.epoch.geometry().free_cluster_count() != free_with_one_file
+    {
+        return Err(io::Error::other(
+            "retained unlink did not hide exactly one name and keep its data allocation",
+        )
+        .into());
+    }
+    mounted.require_retained_payload(&owner, OLD)?;
+
+    let replacement = mounted.write_new_file(&name, NEW)?;
+    if replacement == original {
+        return Err(io::Error::other("same-name recreation reused a still-retained inode").into());
+    }
+    mounted.change(|pass| pass.overwrite_retained_file(&owner, FileOffset::ZERO, OVERWRITTEN))?;
+    mounted.require_retained_payload(&owner, OVERWRITTEN)?;
+    mounted.read(|pass| require_named_payload(pass, &name, replacement, NEW))?;
+
+    let reclaim = owner
+        .into_reclaim(&mounted.coordinator)
+        .map_err(|(error, _owner)| core_task_error(error))?;
+    mounted.change(|pass| pass.reclaim_retained_file(&reclaim))?;
+    if mounted.epoch.geometry().free_cluster_count() != free_with_one_file {
+        return Err(io::Error::other(
+            "reclamation did not return the retained file's one data block",
+        )
+        .into());
+    }
+    mounted.close()?;
+    drive_internal_core_read(image, |pass| {
+        require_named_payload(pass, &name, replacement, NEW)
+    })?;
+    debugfs_require_file(linux, scratch, image, PATH, NEW, 1, "same-name replacement")?;
+    verify_internal_e2fsck_clean(linux, image, "reclaimed internal retained file")
+}
+
+/// Stops after commit durability and visibility, but before checkpoint home writes.
+/// # Errors
+/// Propagates an inability to publish, replay, reclaim or independently verify the fresh image.
+fn verify_retained_restart(linux: LinuxEnvironment, image: &Path) -> TaskResult<()> {
+    format_image(linux, image)?;
+    verify_internal_e2fsck_clean(linux, image, "fresh retained restart fixture")?;
+    let independent_before = debugfs_free_space(linux, image)?;
+    let name = Ext4Name::new(NAME).map_err(core_task_error)?;
+    let mut mounted = RetainedImageMount::open(image)?;
+    let free_before_create = mounted.epoch.geometry().free_cluster_count();
+    let _original = mounted.write_new_file(&name, OLD)?;
+    let origin =
+        mounted.read(|pass| pass.open_retained_link_identity(DirectoryNodeId::ROOT, &name))?;
+    let (published, owner) = mounted.publish_retention(&name, &origin)?;
+    let (epoch, not_started) = published.into_parts();
+    mounted.epoch = epoch;
+    if !matches!(
+        mounted.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &name))?,
+        ChildLookup::NotFound
+    ) {
+        return Err(
+            io::Error::other("durable journal overlay did not hide the retained name").into(),
+        );
+    }
+    mounted.require_retained_payload(&owner, OLD)?;
+
+    // The commit is durable; abandon the host owner and drop the unstarted home checkpoint.
+    // Reopening this ordinary image now has to replay JBD2 and reclaim the tracked inode.
+    drop((owner, not_started, mounted));
+    let mut reopened = RetainedImageMount::open(image)?;
+    if reopened.epoch.geometry().free_cluster_count() != free_before_create
+        || !matches!(
+            reopened.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &name))?,
+            ChildLookup::NotFound
+        )
+    {
+        return Err(io::Error::other(
+            "restart did not replay removal and reclaim the retained allocation",
+        )
+        .into());
+    }
+    reopened.close()?;
+    if debugfs_path_exists(linux, image, PATH)? {
+        return Err(io::Error::other("independent restart check still sees the old name").into());
+    }
+    require_free_space_delta(
+        independent_before,
+        debugfs_free_space(linux, image)?,
+        0,
+        0,
+        "retained restart",
+    )?;
+    verify_internal_e2fsck_clean(linux, image, "retained same-device replay and reclaim")
+}
+
+/// Compares the final named allocation and payload using a fresh core observation.
+/// # Errors
+/// Rejects a missing, different or unreadable replacement or payload mismatch.
+fn require_named_payload(
+    pass: &mut EpochReadPass<'_, '_, '_>,
+    name: &Ext4Name,
+    expected: FileNodeId,
+    data: &[u8; 15],
+) -> ext4_core::Result<()> {
+    let lookup = pass.lookup_child(DirectoryNodeId::ROOT, name)?;
+    if !matches!(lookup, ChildLookup::Found(child) if *child.node() == NodeId::File(expected)) {
+        return Err(ext4_core::Error::DirectoryEntryNotFound);
+    }
+    let mut bytes = [0; 15];
+    let count = pass.read_file(expected, FileOffset::ZERO, &mut bytes)?;
+    if count != ReadBytes::from_usize(bytes.len()) || &bytes != data {
+        return Err(ext4_core::Error::DeviceIo);
+    }
+    Ok(())
+}
+
+/// One mounted regular image whose coordinator owns the exact retained stream until reclaim.
+struct RetainedImageMount {
+    /// Internal journal and home writes share this exact regular file.
+    storage: FileStorageAdapter,
+    /// Trusted mounted read/write policy and geometry.
+    profile: MountedProfile,
+    /// Latest checkpointed committed snapshot.
+    epoch: CommittedEpoch,
+    /// Same session across unlink, old I/O, filename reuse and retirement.
+    coordinator: MutationCoordinatorState,
+}
+
+impl RetainedImageMount {
+    /// Starts the ordinary internal-journal runtime without an external adapter.
+    /// # Errors
+    /// Propagates mount and regular-file adapter failures.
+    fn open(image: &Path) -> TaskResult<Self> {
+        let mut storage = FileStorageAdapter::open_internal(image)?;
+        let completed = mount_internal_core(
+            &mut storage,
+            MountAccess::ReadWrite,
+            DeviceWriteAccess::Writable,
+        )?;
+        let (profile, epoch, coordinator, _mmp) = (*completed).into_parts();
+        Ok(Self {
+            storage,
+            profile,
+            epoch,
+            coordinator,
+        })
+    }
+
+    /// Reads the latest committed view while leaving the session and owner alive.
+    /// # Errors
+    /// Propagates core storage and observation failures.
+    fn read<F, R>(&mut self, read: F) -> TaskResult<R>
+    where
+        F: for<'storage, 'epoch> FnMut(
+            &mut EpochReadPass<'_, 'storage, 'epoch>,
+        ) -> ext4_core::Result<R>,
+    {
+        read_core_epoch(
+            &mut self.storage,
+            &self.profile,
+            &self.epoch,
+            &self.coordinator,
+            read,
+        )
+        .map(|(output, _lower_reads)| output)
+    }
+
+    /// Commits and checkpoints a change that never has a retained-owner result.
+    /// # Errors
+    /// Propagates admission, staging, commit and checkpoint failures.
+    fn change<F, R>(&mut self, mutate: F) -> TaskResult<R>
+    where
+        F: for<'storage, 'epoch, 'crypto> FnMut(
+            &mut MutationResolvePass<'storage, 'epoch, 'crypto>,
+        ) -> ext4_core::Result<R>,
+    {
+        let ticket = self.coordinator.admit_mutation().map_err(core_task_error)?;
+        let (prepared, output) = prepare_core_mutation(
+            &mut self.storage,
+            &self.profile,
+            &self.epoch,
+            &mut self.coordinator,
+            ticket,
+            mutate,
+        )?;
+        if let Some(prepared) = prepared {
+            self.epoch = complete_prepared_mutation(
+                &mut self.storage,
+                &mut self.coordinator,
+                ticket,
+                prepared,
+            )?;
+        }
+        Ok(output)
+    }
+
+    /// Creates a plain regular file and fills one ordinarily allocated block.
+    /// # Errors
+    /// Propagates namespace, data or durability failures without retrying writes.
+    fn write_new_file(&mut self, name: &Ext4Name, data: &[u8]) -> TaskResult<FileNodeId> {
+        self.change(|pass| {
+            let root = pass.directory(DirectoryNodeId::ROOT)?;
+            let file = pass.create_file(root, name, mutation_file_metadata()?)?;
+            pass.write_file_range(file, FileOffset::ZERO, data)?;
+            Ok(file.id())
+        })
+    }
+
+    /// Publishes the retained unlink and finishes its home checkpoint for live I/O.
+    /// # Errors
+    /// Returns a failed publish or home checkpoint without retrying persistent effects.
+    fn retain(
+        &mut self,
+        name: &Ext4Name,
+        origin: &RetainedLinkIdentity,
+    ) -> TaskResult<RetainedFile> {
+        let (published, owner) = self.publish_retention(name, origin)?;
+        self.epoch =
+            complete_published_checkpoint(&mut self.storage, &mut self.coordinator, published)?;
+        Ok(owner)
+    }
+
+    /// Takes the retained owner and independent journal checkpoint at durable visibility.
+    /// # Errors
+    /// Returns actual admission, persistent effects, visibility or absent owner failures.
+    fn publish_retention(
+        &mut self,
+        name: &Ext4Name,
+        origin: &RetainedLinkIdentity,
+    ) -> TaskResult<(PublishedMutation, RetainedFile)> {
+        let ticket = self.coordinator.admit_mutation().map_err(core_task_error)?;
+        let (prepared, ()) = prepare_core_mutation_with_receiver(
+            &mut self.storage,
+            &self.profile,
+            &self.epoch,
+            &mut self.coordinator,
+            ticket,
+            CoreMutationReceiver::Retaining,
+            |pass| {
+                let root = pass.directory(DirectoryNodeId::ROOT)?;
+                pass.retain_final_file_link(root, name, origin)
+            },
+        )?;
+        let prepared = prepared
+            .ok_or_else(|| io::Error::other("retained unlink prepared no journal transaction"))?;
+        let durable = finish_core_commit(&mut self.storage, prepared)?;
+        let visibility = self
+            .coordinator
+            .acquire_visibility(ticket)
+            .ok_or_else(|| core_task_error(ext4_core::Error::ClusterReferenceConflict))?;
+        let (published, owner) = durable
+            .publish_retaining(visibility, &mut self.coordinator)
+            .map_err(|(error, _durable)| core_task_error(error))?;
+        let owner =
+            owner.ok_or_else(|| io::Error::other("durable retained unlink delivered no owner"))?;
+        Ok((published, owner))
+    }
+
+    /// Reads using retained authority, independently of the current namespace.
+    /// # Errors
+    /// Propagates retained or adapter failures, unexpected EOF and wrong file bytes.
+    fn require_retained_payload(
+        &mut self,
+        owner: &RetainedFile,
+        expected: &[u8; 15],
+    ) -> TaskResult<()> {
+        let (count, bytes) = self.read(|pass| {
+            let mut bytes = [0; 15];
+            let count = pass.read_retained_file(owner, FileOffset::ZERO, &mut bytes)?;
+            Ok((count, bytes))
+        })?;
+        if count != ReadBytes::from_usize(bytes.len()) || &bytes != expected {
+            return Err(io::Error::other("retained file returned unexpected data or EOF").into());
+        }
+        Ok(())
+    }
+
+    /// Clears the mounted state only after the authenticated orphan tracker is drained.
+    /// # Errors
+    /// Returns the real tracker, close-protocol or flush failure.
+    fn close(mut self) -> TaskResult<()> {
+        complete_core_clean_close(&mut self.storage, &self.profile, &self.coordinator)
+    }
+}

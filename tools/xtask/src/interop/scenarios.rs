@@ -27,6 +27,7 @@ mod journal_replay;
 mod live_recovery;
 mod mutation;
 mod quota;
+mod retained;
 
 pub(crate) use htree::verify_htree_interop;
 pub(crate) use journal_fixtures::verify_journal_fixture_provenance;
@@ -39,6 +40,7 @@ pub(crate) use live_recovery::{
     LIVE_RECOVERY_PATH, LIVE_RECOVERY_PAYLOAD, stage_live_journal_recovery,
 };
 use mutation::verify_internal_mutation_profiles;
+pub(crate) use retained::verify_retained_internal_interop;
 
 /// Generates JBD2 records with e2fsprogs, replays them through the production core state machine,
 /// clean-closes the image, and asks e2fsck to independently validate the result.

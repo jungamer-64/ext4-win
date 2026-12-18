@@ -349,7 +349,14 @@ fn vacant_slot(volume: &mut EpochReadView<'_, '_>, inode: InodeId) -> Result<Ret
         .orphan_file()
         .filter(|tracker| tracker.present)
         .ok_or(Error::UnsupportedWriteFeature)?;
-    if !matches!(superblock.journal_mode(), JournalMode::External(_))
+    let writable_journal = match superblock.journal_mode() {
+        JournalMode::None => false,
+        JournalMode::External(_) => true,
+        JournalMode::Internal(_) => {
+            superblock.block_size().bytes() == 4096 && superblock.permits_orphan_cleanup()
+        }
+    };
+    if !writable_journal
         || superblock.metadata_checksum() != MetadataChecksum::Crc32c
         || superblock.blocks_per_cluster().as_u32() != 1
         || superblock.has_internal_quotas()
@@ -397,8 +404,9 @@ impl MutationResolvePass<'_, '_, '_> {
     /// Removes the sole name of a plain empty or initialized one-block regular file while retaining it.
     /// The supplied current name must still denote the previously opened allocation.
     /// Only publishing the resulting durable mutation yields a RetainedFile.
-    /// This limited portable lane requires a checksummed orphan file, a writable
-    /// external journal, and no quota, BIGALLOC, file protection, xattrs or special attributes.
+    /// This limited portable lane requires a checksummed orphan file and a writable external
+    /// journal or supported 4 KiB internal journal. It excludes quotas, BIGALLOC, file protection,
+    /// xattrs and special attributes. Internal admission also requires capacity for orphan recovery.
     /// # Errors
     /// Rejects an unsupported profile, foreign mount, changed incarnation or name, non-final link,
     /// full or invalid tracker, or failure staging the inode, directory or one journal block.

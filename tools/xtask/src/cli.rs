@@ -10,7 +10,7 @@ use crate::{
     },
     interop::{
         verify_htree_interop, verify_journal_fixture_provenance, verify_journal_interop,
-        verify_ro_interop,
+        verify_retained_internal_interop, verify_ro_interop,
     },
     live::{
         VerifierPlan, benchmark_mount, benchmark_multi_file, check_live_driver_host,
@@ -40,6 +40,8 @@ enum Task {
     FuzzCampaign,
     /// Generates Linux JBD2 transactions and verifies core recovery in both directions.
     JournalInterop,
+    /// Opt-in validation of a retained regular file on an internal JBD2 fixture.
+    RetainedInternalInterop,
     /// Exercises bounded HTree reads and local updates against fresh ext4 images.
     HtreeInterop,
     /// Compares read-only recovery with native Linux kernel mounts.
@@ -96,6 +98,8 @@ impl Task {
             Some(Self::FuzzCampaign)
         } else if argument == "verify-journal-interop" {
             Some(Self::JournalInterop)
+        } else if argument == "verify-retained-internal-interop" {
+            Some(Self::RetainedInternalInterop)
         } else if argument == "verify-ro-interop" {
             Some(Self::RoInterop)
         } else if argument == "verify-htree-interop" {
@@ -214,6 +218,7 @@ fn execute() -> TaskResult<()> {
         | Task::FuzzReplay
         | Task::FuzzCampaign
         | Task::JournalInterop
+        | Task::RetainedInternalInterop
         | Task::HtreeInterop
         | Task::RoInterop
         | Task::JournalFixtureProvenance
@@ -231,6 +236,7 @@ fn execute() -> TaskResult<()> {
                 Task::FuzzReplay => verify_fuzz_replay(&repository_root),
                 Task::FuzzCampaign => fuzz_campaign(&repository_root),
                 Task::JournalInterop => verify_journal_interop(&repository_root),
+                Task::RetainedInternalInterop => verify_retained_internal_interop(&repository_root),
                 Task::HtreeInterop => verify_htree_interop(&repository_root),
                 Task::RoInterop => verify_ro_interop(&repository_root),
                 Task::JournalFixtureProvenance => {
@@ -263,7 +269,7 @@ fn execute() -> TaskResult<()> {
 fn usage_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: cargo xtask <verify-portable|verify-windows-host|verify-driver|verify-fuzz-replay|fuzz|verify-journal-interop|verify-ro-interop|verify-htree-interop|verify-journal-fixture-provenance|verify-production-driver|check-hosted-driver-host|prepare-hosted-driver-load SESSION_ID|verify-hosted-driver-load SESSION_ID|cleanup-driver-load-session SESSION_ID|quiesce-driver-mounts SESSION_ID|prepare-driver-unload SESSION_ID|resolve-driver-store-image OEM_INF|check-live-driver-host|prepare-live-vhdx SESSION_ID|verify-live-vhdx SESSION_ID|verify-live-vhdx-boot-verifier SESSION_ID|benchmark-multi-file|benchmark-mount FIXTURE_DIR|cleanup-live-vhdx-session SESSION_ID>",
+        "usage: cargo xtask <verify-portable|verify-windows-host|verify-driver|verify-fuzz-replay|fuzz|verify-journal-interop|verify-retained-internal-interop|verify-ro-interop|verify-htree-interop|verify-journal-fixture-provenance|verify-production-driver|check-hosted-driver-host|prepare-hosted-driver-load SESSION_ID|verify-hosted-driver-load SESSION_ID|cleanup-driver-load-session SESSION_ID|quiesce-driver-mounts SESSION_ID|prepare-driver-unload SESSION_ID|resolve-driver-store-image OEM_INF|check-live-driver-host|prepare-live-vhdx SESSION_ID|verify-live-vhdx SESSION_ID|verify-live-vhdx-boot-verifier SESSION_ID|benchmark-multi-file|benchmark-mount FIXTURE_DIR|cleanup-live-vhdx-session SESSION_ID>",
     )
 }
 
@@ -299,6 +305,10 @@ mod tests {
         assert_eq!(
             Task::parse(OsStr::new("verify-journal-interop")),
             Some(Task::JournalInterop)
+        );
+        assert_eq!(
+            Task::parse(OsStr::new("verify-retained-internal-interop")),
+            Some(Task::RetainedInternalInterop)
         );
         assert_eq!(
             Task::parse(OsStr::new("verify-htree-interop")),

@@ -19,7 +19,7 @@ pub(crate) use scenarios::{
 };
 pub(crate) use scenarios::{
     verify_htree_interop, verify_journal_fixture_provenance, verify_journal_interop,
-    verify_ro_interop,
+    verify_retained_internal_interop, verify_ro_interop,
 };
 
 /// Native Linux tools or the same tools reached through one installed WSL distribution.
@@ -1440,6 +1440,44 @@ fn prepare_core_mutation<S, F, R>(
     epoch: &ext4_core::CommittedEpoch,
     coordinator: &mut ext4_core::MutationCoordinatorState,
     ticket: u64,
+    mutate: F,
+) -> TaskResult<(Option<ext4_core::CommitReadyMutation>, R)>
+where
+    S: HostStorage,
+    F: for<'storage, 'epoch, 'crypto> FnMut(
+        &mut ext4_core::MutationResolvePass<'storage, 'epoch, 'crypto>,
+    ) -> ext4_core::Result<R>,
+{
+    prepare_core_mutation_with_receiver(
+        storage,
+        profile,
+        epoch,
+        coordinator,
+        ticket,
+        CoreMutationReceiver::Ordinary,
+        mutate,
+    )
+}
+
+/// Selects the output authority of a host verifier before any lower mutation I/O.
+#[derive(Clone, Copy, Debug)]
+enum CoreMutationReceiver {
+    /// Ordinary verifiers have no place to keep a retained stream owner.
+    Ordinary,
+    /// This scenario will take ownership after durable visibility.
+    Retaining,
+}
+
+/// Resolves and preallocates a mutation for the selected publication receiver.
+/// # Errors
+/// Propagates preparation/admission errors; a retained owner cannot enter the ordinary lane.
+fn prepare_core_mutation_with_receiver<S, F, R>(
+    storage: &mut S,
+    profile: &ext4_core::MountedProfile,
+    epoch: &ext4_core::CommittedEpoch,
+    coordinator: &mut ext4_core::MutationCoordinatorState,
+    ticket: u64,
+    receiver: CoreMutationReceiver,
     mut mutate: F,
 ) -> TaskResult<(Option<ext4_core::CommitReadyMutation>, R)>
 where
@@ -1503,18 +1541,20 @@ where
     let reserved = resolved
         .reserve(coordinator.grant_intent(ticket), coordinator)
         .map_err(core_task_error)?;
-    let prepared = reserved
-        .prepare_ordinary_commit(
-            coordinator
-                .acquire_commit(ticket)
-                .map_err(core_task_error)?
-                .ok_or(ext4_core::Error::ClusterReferenceConflict)
-                .map_err(core_task_error)?,
-            coordinator,
-            epoch,
-            &mut cache,
-        )
+    let claim = coordinator
+        .acquire_commit(ticket)
+        .map_err(core_task_error)?
+        .ok_or(ext4_core::Error::ClusterReferenceConflict)
         .map_err(core_task_error)?;
+    let prepared = match receiver {
+        CoreMutationReceiver::Ordinary => {
+            reserved.prepare_ordinary_commit(claim, coordinator, epoch, &mut cache)
+        }
+        CoreMutationReceiver::Retaining => {
+            reserved.prepare_commit(claim, coordinator, epoch, &mut cache)
+        }
+    }
+    .map_err(core_task_error)?;
     Ok((Some(prepared), output))
 }
 
@@ -1564,15 +1604,7 @@ fn complete_prepared_mutation<S: HostStorage>(
     ticket: u64,
     prepared: ext4_core::CommitReadyMutation,
 ) -> TaskResult<ext4_core::CommittedEpoch> {
-    let ordered = complete_storage_sequence(storage, prepared.start())?;
-    let payload_sequence = complete_file_transfer(storage, ordered.submit())?;
-    let payloads = complete_storage_sequence(storage, payload_sequence)?;
-    let commit_record = complete_file_transfer(storage, payloads.submit())?;
-    let commit_durability = complete_file_transfer(storage, commit_record.submit())?;
-    let (request, pending) = commit_durability.submit();
-    let durable = pending
-        .complete(complete_file_request(storage, request)?)
-        .map_err(core_task_error)?;
+    let durable = finish_core_commit(storage, prepared)?;
     let published = durable
         .publish(
             coordinator
@@ -1582,6 +1614,36 @@ fn complete_prepared_mutation<S: HostStorage>(
             coordinator,
         )
         .map_err(|(error, _durable)| core_task_error(error))?;
+    complete_published_checkpoint(storage, coordinator, published)
+}
+
+/// Completes commit durability using the adapter selected by the mounted filesystem.
+/// # Errors
+/// Propagates a failed lower I/O or commit-barrier completion.
+fn finish_core_commit<S: HostStorage>(
+    storage: &mut S,
+    prepared: ext4_core::CommitReadyMutation,
+) -> TaskResult<ext4_core::DurableMutation> {
+    let ordered = complete_storage_sequence(storage, prepared.start())?;
+    let payload_sequence = complete_file_transfer(storage, ordered.submit())?;
+    let payloads = complete_storage_sequence(storage, payload_sequence)?;
+    let commit_record = complete_file_transfer(storage, payloads.submit())?;
+    let commit_durability = complete_file_transfer(storage, commit_record.submit())?;
+    let (request, pending) = commit_durability.submit();
+    let durable = pending
+        .complete(complete_file_request(storage, request)?)
+        .map_err(core_task_error)?;
+    Ok(durable)
+}
+
+/// Checkpoints an already visible epoch and returns its clean successor.
+/// # Errors
+/// Propagates checkpoint admission, storage and clean-publication failures.
+fn complete_published_checkpoint<S: HostStorage>(
+    storage: &mut S,
+    coordinator: &mut ext4_core::MutationCoordinatorState,
+    published: ext4_core::PublishedMutation,
+) -> TaskResult<ext4_core::CommittedEpoch> {
     let (epoch, checkpoint) = published.into_parts();
     let sequence = checkpoint
         .start(
@@ -1698,7 +1760,7 @@ where
 fn drive_core_read_observed<F, R, S>(
     storage: &mut S,
     completed: ext4_core::CompletedMount,
-    mut read: F,
+    read: F,
 ) -> TaskResult<(R, usize)>
 where
     S: HostStorage,
@@ -1707,8 +1769,29 @@ where
     ) -> ext4_core::Result<R>,
 {
     let (profile, epoch, coordinator, _mmp) = completed.into_parts();
-    let mut cache = ext4_core::MetadataCache::try_new(&epoch).unwrap_or_default();
-    let mut operation = ext4_core::EpochReadOperation::new(&profile);
+    let output = read_core_epoch(storage, &profile, &epoch, &coordinator, read)?;
+    complete_core_clean_close(storage, &profile, &coordinator)?;
+    Ok(output)
+}
+
+/// Resolves reads in an explicitly retained mounted epoch without closing the image.
+/// # Errors
+/// Fails on context, I/O, terminal read errors or any non-read request.
+fn read_core_epoch<F, R, S>(
+    storage: &mut S,
+    profile: &ext4_core::MountedProfile,
+    epoch: &ext4_core::CommittedEpoch,
+    coordinator: &ext4_core::MutationCoordinatorState,
+    mut read: F,
+) -> TaskResult<(R, usize)>
+where
+    S: HostStorage,
+    F: for<'storage, 'epoch> FnMut(
+        &mut ext4_core::EpochReadPass<'_, 'storage, 'epoch>,
+    ) -> ext4_core::Result<R>,
+{
+    let mut cache = ext4_core::MetadataCache::try_new(epoch).unwrap_or_default();
+    let mut operation = ext4_core::EpochReadOperation::new(profile);
     let mut event = ext4_core::StorageEvent::Admitted;
     let mut lower_reads = 0_usize;
     let output = loop {
@@ -1716,7 +1799,7 @@ where
         match operation.run(
             event,
             coordinator
-                .read_context(cache.access(&epoch))
+                .read_context(cache.access(epoch))
                 .map_err(core_task_error)?,
             &mut crypto,
             |pass| read(pass),
@@ -1741,7 +1824,6 @@ where
             }
         }
     };
-    complete_core_clean_close(storage, &profile, &coordinator)?;
     Ok((output, lower_reads))
 }
 

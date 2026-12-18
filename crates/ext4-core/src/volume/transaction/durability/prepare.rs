@@ -2,6 +2,8 @@
 //! storage requests and cache exclusions before the first write.
 
 use super::*;
+use crate::disk_format::superblock::JournalMode;
+use crate::volume::orphan::orphan_metadata_budget;
 
 impl ReservedMutation {
     /// Releases the preparation snapshots after the caller has made its own publication metadata.
@@ -95,6 +97,16 @@ impl ReservedMutation {
         // Publication owns the slot increments; snapshot preparation no longer needs the inputs.
         drop(self.resolved.observed);
         let journal = coordinator.journal_for_commit(current_epoch)?;
+        let current_superblock = current_epoch.superblock;
+        if retained_file.is_some()
+            && matches!(current_superblock.journal_mode(), JournalMode::Internal(_))
+        {
+            // Do not create an orphan the same journal could not reclaim after a restart.
+            journal.require_metadata_capacity(
+                orphan_metadata_budget(current_superblock),
+                current_superblock.block_size(),
+            )?;
+        }
 
         let current_clusters = current_epoch
             .clusters
