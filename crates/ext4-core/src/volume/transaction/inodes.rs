@@ -120,6 +120,36 @@ impl StagedInodes {
         edit: InodeEdit,
         successor: StagedInodeRecord,
     ) -> Result<()> {
+        if !matches!(
+            successor,
+            StagedInodeRecord::Live(_) | StagedInodeRecord::Deleted(_)
+        ) {
+            return Err(Error::InvalidInode);
+        }
+        self.finish_checked_edit(edit, successor)
+    }
+
+    /// Finishes a final-link retain transition, never a linked recovery truncation.
+    /// # Errors
+    /// Rejects a linked recovery inode or an incompatible edit identity.
+    pub(super) fn finish_retained_edit(
+        &mut self,
+        edit: InodeEdit,
+        record: crate::volume::inode_record::RecoverableOrphanInode,
+    ) -> Result<()> {
+        if !matches!(
+            record,
+            crate::volume::inode_record::RecoverableOrphanInode::Unlinked(_)
+        ) {
+            return Err(Error::InvalidInode);
+        }
+        self.finish_checked_edit(edit, StagedInodeRecord::Recovering(record))
+    }
+
+    /// Completes an edit whose caller has established the allowed successor category.
+    /// # Errors
+    /// Rejects a token that does not name the successor and an active staged record.
+    fn finish_checked_edit(&mut self, edit: InodeEdit, successor: StagedInodeRecord) -> Result<()> {
         let slot = self
             .records
             .get_mut(edit.position)
@@ -127,10 +157,6 @@ impl StagedInodes {
         if edit.id != successor.id()
             || slot.record.id() != edit.id
             || !matches!(slot.admission, InodeEditAdmission::Editing)
-            || !matches!(
-                successor,
-                StagedInodeRecord::Live(_) | StagedInodeRecord::Deleted(_)
-            )
         {
             return Err(Error::InvalidInode);
         }

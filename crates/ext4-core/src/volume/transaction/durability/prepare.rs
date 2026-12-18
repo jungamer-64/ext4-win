@@ -9,7 +9,7 @@ impl ReservedMutation {
     /// This does not publish the mutation or change its reservation. Subsequent calls to
     /// [Self::node_metadata_updates] return an empty slice.
     pub fn discard_node_metadata_updates(&mut self) {
-        self.resolved.node_metadata_updates = Vec::new();
+        self.resolved.outputs.discard_node_updates();
     }
 
     /// Allocates the complete write plan, both epoch publications, and checkpoint before I/O.
@@ -56,7 +56,7 @@ impl ReservedMutation {
             return Err(Error::ClusterReferenceConflict);
         }
         // These snapshots were available on the reservation, not to commit preparation.
-        drop(self.resolved.node_metadata_updates);
+        let retained_file = self.resolved.outputs.into_retained();
         let version_publication =
             coordinator.prepare_version_publication(&self.resolved.observed)?;
         // Publication owns the slot increments; snapshot preparation no longer needs the inputs.
@@ -142,6 +142,7 @@ impl ReservedMutation {
             durable_epoch,
             checkpoint,
             version_publication,
+            retained_file,
         })
     }
 }

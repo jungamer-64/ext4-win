@@ -25,6 +25,8 @@ pub struct CommitReadyMutation {
     checkpoint: CheckpointOperation,
     /// Complete next resource-version table.
     version_publication: ResourceVersionPublication,
+    /// Orphan ownership is not yet valid for stream I/O.
+    retained_file: Option<Box<RetainedPublication>>,
 }
 
 /// Commit whose record and required flush are durable but not yet visible to readers.
@@ -42,6 +44,8 @@ struct PreparedMutationPublication {
     checkpoint: CheckpointOperation,
     /// Resource versions moved into the coordinator during visibility publication.
     version_publication: ResourceVersionPublication,
+    /// Orphan ownership waits for this exact durable mutation's visibility.
+    retained_file: Option<Box<RetainedPublication>>,
 }
 
 /// Visibility publication result containing the new epoch and detached checkpoint operation.
@@ -51,9 +55,19 @@ pub struct PublishedMutation {
     epoch: CommittedEpoch,
     /// Checkpoint work that does not retain the visibility grant.
     checkpoint: CheckpointOperation,
+    /// Durable and visible final-link retention, when requested.
+    retained_file: Option<Box<RetainedPublication>>,
 }
 
 impl PublishedMutation {
+    /// Takes the sole owner of this mutation's durable retained stream, if any.
+    #[must_use]
+    pub fn take_retained_file(&mut self) -> Option<RetainedFile> {
+        self.retained_file
+            .take()
+            .map(|publication| publication.file)
+    }
+
     /// Consumes publication into the new epoch and independent checkpoint operation.
     #[must_use]
     pub fn into_parts(self) -> (CommittedEpoch, CheckpointOperation) {
@@ -463,6 +477,7 @@ impl CommitReadyMutation {
 
             durable_epoch: self.durable_epoch,
             checkpoint: self.checkpoint,
+            retained_file: self.retained_file,
             version_publication: self.version_publication,
         };
         StorageRequestSequence::new(
@@ -516,6 +531,7 @@ impl DurableMutation {
         Ok(PublishedMutation {
             epoch: prepared.durable_epoch,
             checkpoint: prepared.checkpoint,
+            retained_file: prepared.retained_file,
         })
     }
 }

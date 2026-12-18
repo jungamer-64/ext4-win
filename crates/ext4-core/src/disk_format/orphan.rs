@@ -62,13 +62,58 @@ impl OrphanBlockContext {
         slot: usize,
         inode: InodeId,
     ) -> Result<()> {
+        self.replace_slot(bytes, block, slot, inode.as_u32(), 0)
+    }
+
+    /// Populates a vacant slot in one authenticated tracker block.
+    /// # Errors
+    /// Rejects an occupied or out-of-range slot, malformed layout or checksum failure.
+    pub(crate) fn insert(
+        self,
+        bytes: &mut [u8],
+        block: BlockAddress,
+        slot: usize,
+        inode: InodeId,
+    ) -> Result<()> {
+        self.replace_slot(bytes, block, slot, 0, inode.as_u32())
+    }
+
+    /// Requires the exact inode number in the authenticated tracker image.
+    /// # Errors
+    /// Rejects a changed or out-of-range slot, malformed layout or checksum failure.
+    pub(crate) fn require_inode(
+        self,
+        bytes: &[u8],
+        block: BlockAddress,
+        slot: usize,
+        inode: InodeId,
+    ) -> Result<()> {
         let entries = self.entries(bytes, block)?;
         let offset = slot.checked_mul(4).ok_or(Error::ArithmeticOverflow)?;
         if le_u32(entries, DiskOffset::new(offset))? != inode.as_u32() {
             return Err(Error::InvalidOrphanTracking);
         }
+        Ok(())
+    }
+
+    /// Changes one slot and its checksum after proving the exact predecessor.
+    /// # Errors
+    /// Rejects an invalid predecessor, range, block framing or checksum.
+    fn replace_slot(
+        self,
+        bytes: &mut [u8],
+        block: BlockAddress,
+        slot: usize,
+        expected: u32,
+        next: u32,
+    ) -> Result<()> {
+        let entries = self.entries(bytes, block)?;
+        let offset = slot.checked_mul(4).ok_or(Error::ArithmeticOverflow)?;
+        if le_u32(entries, DiskOffset::new(offset))? != expected {
+            return Err(Error::InvalidOrphanTracking);
+        }
         let tail = entries.len();
-        put_le_u32(bytes, DiskOffset::new(offset), 0)?;
+        put_le_u32(bytes, DiskOffset::new(offset), next)?;
         let checksum = match self.seed {
             Some(seed) => ext4_crc32c(
                 ext4_crc32c(seed, &block.get().to_le_bytes()),

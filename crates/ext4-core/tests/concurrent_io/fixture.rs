@@ -569,6 +569,18 @@ impl Disk {
         ticket: u64,
         prepared: CommitReadyMutation,
     ) -> Result<CommittedEpoch> {
+        let published = self.publish_mutation(coordinator, ticket, prepared)?;
+        let (epoch, checkpoint) = published.into_parts();
+        self.checkpoint_mutation(coordinator, cache, epoch, checkpoint)
+    }
+
+    /// Completes journal durability and grants visibility without starting the home checkpoint.
+    pub(super) fn publish_mutation(
+        &mut self,
+        coordinator: &mut MutationCoordinatorState,
+        ticket: u64,
+        prepared: CommitReadyMutation,
+    ) -> Result<PublishedMutation> {
         let ordered = self.sequence(prepared.start())?;
         let payload_sequence = self.transfer(ordered.submit())?;
         let payload = self.sequence(payload_sequence)?;
@@ -576,15 +588,24 @@ impl Disk {
         let durability = self.transfer(commit_record.submit())?;
         let (request, pending) = durability.submit();
         let durable = pending.complete(self.complete(request)?)?;
-        let (epoch, checkpoint) = durable
+        durable
             .publish(
                 coordinator
                     .acquire_visibility(ticket)
                     .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
                 coordinator,
             )
-            .map_err(|(error, _durable)| error)?
-            .into_parts();
+            .map_err(|(error, _durable)| error)
+    }
+
+    /// Checkpoints an already visible mutation and advances the RAM cache at both boundaries.
+    pub(super) fn checkpoint_mutation(
+        &mut self,
+        coordinator: &mut MutationCoordinatorState,
+        cache: &mut MetadataCache,
+        epoch: CommittedEpoch,
+        checkpoint: CheckpointOperation,
+    ) -> Result<CommittedEpoch> {
         cache.publish(&epoch);
         let home = self.sequence(
             checkpoint

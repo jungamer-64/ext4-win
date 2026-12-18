@@ -143,7 +143,7 @@ impl MetadataMutation<'_, '_> {
             completion_durability: self.completion_durability,
             observed,
             key_version,
-            node_metadata_updates,
+            outputs: MutationOutputs::resolved(node_metadata_updates, self.retained_file),
             data_writes,
             journal_blocks,
             cluster_deltas: core::mem::take(&mut self.cluster_deltas),

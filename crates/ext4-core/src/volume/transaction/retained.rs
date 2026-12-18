@@ -1,0 +1,474 @@
+//! Capabilities for the first journaled, single-block retained-file lane.
+
+use super::*;
+use crate::disk_format::extent::{ExtentTreeContext, exact_initialized_single_root_origin};
+use crate::disk_format::inode::{
+    Ext4LinkCount, FileDataPersistence, FileOffset, FileSize, InodeData, InodeGeneration,
+    InodeStorage,
+};
+use crate::disk_format::orphan::OrphanBlockContext;
+use crate::disk_format::superblock::{JournalMode, MetadataChecksum};
+use crate::volume::inode_record::{RawInodeRecord, RecoverableOrphanInode, StagedInodeRecord};
+use crate::volume::orphan::{MAX_ORPHAN_BLOCKS, orphan_block_entries};
+use crate::volume::session::{MountIdentity, PublishedEpochId};
+
+/// Exclusive host ownership of an allocated regular file whose final name was removed.
+/// The journal has already made the unlinked inode and its tracker visible together.
+/// The host may lend the owner for data I/O, then give it up for reclaim after rundown.
+/// Dropping this value does not reclaim storage; mount recovery can finish a durable orphan.
+#[derive(Debug)]
+pub struct RetainedFile {
+    /// Exact mount; a restart retires the host's old I/O authority.
+    mount: MountIdentity,
+    /// Allocated inode and persisted allocation generation.
+    inode: InodeId,
+    /// The exact incarnation originally admitted with the last link.
+    generation: InodeGeneration,
+    /// Authenticated tracker location made durable as part of final unlink.
+    slot: RetainedSlot,
+}
+
+/// Reclaim-only ownership after the host has removed access from every stream user.
+/// It is bound to one current epoch and cannot resume reads or writes.
+#[derive(Debug)]
+pub struct RetainedFileReclaim {
+    /// Retains inode and slot identity, not a callable I/O surface.
+    file: RetainedFile,
+    /// A successful reclaim advances this epoch, making this authority stale.
+    epoch: PublishedEpochId,
+}
+
+#[derive(Debug)]
+struct RetainedSlot {
+    /// Physical block in the private orphan-file extent.
+    block: BlockAddress,
+    /// Zero-based slot holding the retained inode number.
+    index: usize,
+    /// Checksum context bound to this special tracker inode, not the retained inode.
+    context: OrphanBlockContext,
+}
+
+struct RetainedSlotImage {
+    /// The location that this exact authenticated image represents.
+    slot: RetainedSlot,
+    /// One complete effective metadata block replacement.
+    bytes: Vec<u8>,
+}
+
+/// Adds stream ownership only to the exceptional mutation's preallocated output.
+#[derive(Debug)]
+pub(super) struct RetainedPublication {
+    /// Not lent out until the same journal transaction is durable and visible.
+    pub(super) file: RetainedFile,
+    /// Existing pre-commit node projections, dropped before commit I/O.
+    node_updates: Vec<NodeMetadataUpdate>,
+}
+
+/// Ordinary resolutions retain their existing inline vector footprint.
+#[derive(Debug)]
+pub(super) enum MutationOutputs {
+    /// Existing node projections with no retained stream.
+    Ordinary(Vec<NodeMetadataUpdate>),
+    /// Node projections alongside the owner for this final-link transition.
+    Retained(Box<RetainedPublication>),
+}
+
+impl MutationOutputs {
+    /// Attaches projections to the already allocated owner, or retains the ordinary vector.
+    pub(super) fn resolved(
+        updates: Vec<NodeMetadataUpdate>,
+        retained: Option<Box<RetainedPublication>>,
+    ) -> Self {
+        match retained {
+            Some(mut publication) => {
+                publication.node_updates = updates;
+                Self::Retained(publication)
+            }
+            None => Self::Ordinary(updates),
+        }
+    }
+
+    /// Borrows the existing projections before durable I/O.
+    pub(super) fn node_updates(&self) -> &[NodeMetadataUpdate] {
+        match self {
+            Self::Ordinary(updates) => updates,
+            Self::Retained(publication) => &publication.node_updates,
+        }
+    }
+
+    /// Releases the transient projections immediately, without consuming retained ownership.
+    pub(super) fn discard_node_updates(&mut self) {
+        match self {
+            Self::Ordinary(updates) => drop(core::mem::take(updates)),
+            Self::Retained(publication) => drop(core::mem::take(&mut publication.node_updates)),
+        }
+    }
+
+    /// Releases pre-commit projections and transfers the optional owner to durability.
+    pub(super) fn into_retained(mut self) -> Option<Box<RetainedPublication>> {
+        self.discard_node_updates();
+        match self {
+            Self::Ordinary(_) => None,
+            Self::Retained(publication) => Some(publication),
+        }
+    }
+}
+
+struct RetainedPayload {
+    /// No live namespace link is constructed for this record.
+    record: RecoverableOrphanInode,
+    /// The sole initialized data block with no external mapping metadata.
+    block: BlockAddress,
+    /// The ordinary overwrite lane does not alter EOF or allocate.
+    size: FileSize,
+}
+
+impl RetainedFile {
+    /// Surrenders stream I/O after the host has drained every borrower.
+    /// Prepare and commit reclamation against this exact current epoch.
+    #[must_use]
+    pub fn into_reclaim(self, current: &CommittedEpoch) -> RetainedFileReclaim {
+        RetainedFileReclaim {
+            file: self,
+            epoch: current.publication_id(),
+        }
+    }
+
+    /// Reads the retained payload up to EOF without resolving a namespace name or file ID.
+    /// # Errors
+    /// Rejects obsolete mount or allocation authority, an invalid mapped range, or storage failure.
+    pub(in crate::volume) fn read(
+        &self,
+        volume: &mut EpochReadView<'_, '_>,
+        offset: FileOffset,
+        out: &mut [u8],
+    ) -> Result<crate::ReadBytes> {
+        let payload = self.load(volume)?;
+        let count = payload
+            .size
+            .bytes()
+            .saturating_sub(offset.bytes())
+            .min(u64::try_from(out.len()).map_err(|_| Error::DeviceRange)?);
+        let count = usize::try_from(count).map_err(|_| Error::DeviceRange)?;
+        if count != 0 {
+            let base = volume.superblock.block_size().offset_of(payload.block)?;
+            volume.device.read_exact_at(
+                ByteOffset::new(
+                    base.get()
+                        .checked_add(offset.bytes())
+                        .ok_or(Error::DeviceRange)?,
+                ),
+                out.get_mut(..count).ok_or(Error::DeviceRange)?,
+            )?;
+        }
+        Ok(crate::ReadBytes::from_usize(count))
+    }
+
+    /// Revalidates mount, allocated incarnation, zero-link role and the actual persisted slot.
+    /// # Errors
+    /// Rejects a changed authority, missing slot or inode, or storage outside the admitted profile.
+    fn load(&self, volume: &mut EpochReadView<'_, '_>) -> Result<RetainedPayload> {
+        let epoch = volume.published_epoch().ok_or(Error::StaleReadContext)?;
+        if epoch.mount != self.mount {
+            return Err(Error::StaleReadContext);
+        }
+        let raw = volume
+            .read_allocated_inode_record(self.inode)?
+            .ok_or(Error::InvalidInode)?;
+        if raw.generation()? != self.generation {
+            return Err(Error::InvalidInode);
+        }
+        let bytes = self.slot.read_image(volume)?;
+        self.slot
+            .context
+            .require_inode(&bytes, self.slot.block, self.slot.index, self.inode)?;
+        let (block, size) = plain_payload(&raw, volume.superblock)?;
+        let record = RecoverableOrphanInode::parse(raw)?;
+        if !matches!(record, RecoverableOrphanInode::Unlinked(_)) {
+            return Err(Error::InvalidInode);
+        }
+        Ok(RetainedPayload {
+            record,
+            block,
+            size,
+        })
+    }
+}
+
+impl RetainedSlot {
+    /// Loads the exact effective tracker block, including a durable journal overlay.
+    /// # Errors
+    /// Propagates a coordinate, allocation or lower read failure.
+    fn read_image(&self, volume: &mut EpochReadView<'_, '_>) -> Result<Vec<u8>> {
+        let width = volume.superblock.block_size();
+        volume.device.read_copied_mount_window(
+            width.offset_of(self.block)?,
+            usize::try_from(width.bytes()).map_err(|_| Error::DeviceRange)?,
+        )
+    }
+}
+
+/// Proves that one initialized block accounts for all of this file's payload and allocation.
+/// # Errors
+/// Rejects unsupported mode, flags, attributes, allocation charge, extent mapping or EOF.
+fn plain_payload(
+    raw: &RawInodeRecord<Vec<u8>>,
+    superblock: Superblock,
+) -> Result<(BlockAddress, FileSize)> {
+    let data = InodeData::parse(raw.id(), raw.bytes(), raw.encoding)?;
+    let width = u64::from(superblock.block_size().bytes());
+    if data.kind() != InodeKind::File
+        || !raw.flags()?.is_plain_extent_record()
+        || raw.mode()? & 0o7000 != 0
+        || raw.xattr_block()?.is_some()
+        || raw.inline_xattr_region()?.iter().any(|byte| *byte != 0)
+        || data.size().bytes() == 0
+        || data.size().bytes() > width
+        || data.allocation_size().bytes() != width
+    {
+        return Err(Error::UnsupportedInodeMutation);
+    }
+    let InodeStorage::Extents(root) = data.storage() else {
+        return Err(Error::UnsupportedInodeMutation);
+    };
+    let block =
+        exact_initialized_single_root_origin(root, 1).ok_or(Error::UnsupportedInodeMutation)?;
+    Ok((block, data.size()))
+}
+
+/// Authenticates the entire admitted tracker run and reserves the first vacant slot postimage.
+/// # Errors
+/// Rejects an unsupported session, malformed or full tracker, existing entry or failed image read.
+fn vacant_slot(volume: &mut EpochReadView<'_, '_>, inode: InodeId) -> Result<RetainedSlotImage> {
+    let superblock = volume.superblock;
+    let tracker = superblock
+        .orphan_file()
+        .filter(|tracker| tracker.present)
+        .ok_or(Error::UnsupportedWriteFeature)?;
+    if !matches!(superblock.journal_mode(), JournalMode::External(_))
+        || superblock.metadata_checksum() != MetadataChecksum::Crc32c
+        || superblock.blocks_per_cluster().as_u32() != 1
+        || superblock.has_internal_quotas()
+    {
+        return Err(Error::UnsupportedWriteFeature);
+    }
+    let tracker_inode = volume
+        .read_allocated_inode_record(tracker.inode)?
+        .ok_or(Error::InvalidOrphanTracking)?
+        .parse()?;
+    let width = superblock.block_size();
+    let bytes_per_block = u64::from(width.bytes());
+    let size = tracker_inode.size().bytes();
+    if tracker_inode.kind() != InodeKind::File
+        || tracker_inode.links_count() != Ext4LinkCount::ONE
+        || size == 0
+        || !size.is_multiple_of(bytes_per_block)
+    {
+        return Err(Error::InvalidOrphanTracking);
+    }
+    let blocks = size
+        .checked_div(bytes_per_block)
+        .ok_or(Error::InvalidOrphanTracking)?;
+    if blocks > MAX_ORPHAN_BLOCKS {
+        return Err(Error::OrphanRecoveryLimitExceeded);
+    }
+    let root = tracker_inode.extent_root()?;
+    let base =
+        exact_initialized_single_root_origin(root, blocks).ok_or(Error::UnsupportedWriteFeature)?;
+    let context = OrphanBlockContext::new(superblock, tracker.inode, tracker_inode.generation());
+    let mut result = None;
+    for index in 0..blocks {
+        let block = BlockAddress::new(base.get().checked_add(index).ok_or(Error::DeviceRange)?);
+        let bytes = volume.device.read_copied_mount_window(
+            width.offset_of(block)?,
+            usize::try_from(width.bytes()).map_err(|_| Error::DeviceRange)?,
+        )?;
+        let entries = orphan_block_entries(context, &bytes, block)?;
+        let mut empty = None;
+        for (index, entry) in entries.iter().enumerate() {
+            let value = u32::from_le_bytes(*entry);
+            if value == inode.as_u32() {
+                return Err(Error::InvalidOrphanTracking);
+            }
+            if value == 0 && empty.is_none() {
+                empty = Some(index);
+            }
+        }
+        if let Some(index) = empty
+            && result.is_none()
+        {
+            result = Some(RetainedSlotImage {
+                slot: RetainedSlot {
+                    block,
+                    index,
+                    context,
+                },
+                bytes,
+            });
+        }
+    }
+    result.ok_or(Error::NoSpace)
+}
+
+impl MutationResolvePass<'_, '_, '_> {
+    /// Removes the sole name but retains a plain initialized one-block regular file.
+    /// Only publishing the resulting durable mutation yields a RetainedFile.
+    /// This limited portable lane requires a checksummed orphan file, a writable
+    /// external journal, and no quota, BIGALLOC, file protection, xattrs or special attributes.
+    /// # Errors
+    /// Rejects an unsupported volume or inode, a replaced name, a non-final link, a full or
+    /// invalid tracker, or failure staging the inode, directory or one journal block.
+    pub fn retain_final_file_link(
+        &mut self,
+        parent: TransactionDirectory,
+        name: &Ext4Name,
+        expected: FileNodeId,
+    ) -> Result<()> {
+        self.edit(|pass| {
+            let inode = expected.inode();
+            if pass.mutation.retained_file.is_some()
+                || pass.mutation.inode_updates.find(inode).is_some()
+            {
+                return Err(Error::InvalidInode);
+            }
+            let (edit, record) = pass.mutation.edit_live_inode(inode)?;
+            let linked = record.parse()?;
+            let _namespace = linked.namespace_mutation()?;
+            if linked.links_count() != Ext4LinkCount::ONE {
+                return Err(Error::UnsupportedInodeMutation);
+            }
+            let _payload = plain_payload(record.raw(), pass.mutation.volume.superblock)?;
+            let mut image = vacant_slot(&mut pass.mutation.volume, inode)?;
+            let generation = record.raw().generation()?;
+            let mount = pass
+                .mutation
+                .volume
+                .published_epoch()
+                .ok_or(Error::StaleReadContext)?
+                .mount;
+            let removed = pass.remove_directory_entry(parent.inode(), name)?;
+            if removed.inode() != inode {
+                return Err(Error::InvalidInode);
+            }
+            image.slot.context.insert(
+                &mut image.bytes,
+                image.slot.block,
+                image.slot.index,
+                inode,
+            )?;
+            pass.mutation
+                .stage_retained_tracker_write(&image.slot, image.bytes)?;
+            let record = record.into_retained_orphan(pass.now)?;
+            pass.mutation
+                .inode_updates
+                .finish_retained_edit(edit, record)?;
+            pass.mutation.retained_file = Some(
+                Box::try_new(RetainedPublication {
+                    file: RetainedFile {
+                        mount,
+                        inode,
+                        generation,
+                        slot: image.slot,
+                    },
+                    node_updates: Vec::new(),
+                })
+                .map_err(|_| Error::OutOfMemory)?,
+            );
+            Ok(())
+        })
+    }
+
+    /// Overwrites an existing retained file range without changing EOF or allocating.
+    /// # Errors
+    /// Rejects a foreign or returned authority, a range outside EOF, or inode, tracker,
+    /// storage, allocation or staging failure.
+    pub fn overwrite_retained_file(
+        &mut self,
+        file: &RetainedFile,
+        offset: FileOffset,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.edit(|pass| {
+            let mut payload = file.load(&mut pass.mutation.volume)?;
+            if pass.mutation.inode_updates.find(file.inode).is_some() {
+                return Err(Error::InvalidInode);
+            }
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            if offset.checked_add_len(bytes.len())?.bytes() > payload.size.bytes() {
+                return Err(Error::InvalidWriteRange);
+            }
+            let base = pass
+                .mutation
+                .volume
+                .superblock
+                .block_size()
+                .offset_of(payload.block)?;
+            let at = ByteOffset::new(
+                base.get()
+                    .checked_add(offset.bytes())
+                    .ok_or(Error::DeviceRange)?,
+            );
+            pass.mutation
+                .stage_borrowed_file_write(FileDataPersistence::Journaled, at, bytes)?;
+            payload.record.touch_retained_contents(pass.now)?;
+            pass.mutation
+                .inode_updates
+                .insert(StagedInodeRecord::Recovering(payload.record))
+        })
+    }
+
+    /// Releases a retained file after its owner surrendered all stream I/O.
+    /// The exact slot removal, allocation release and terminal inode are one journal transaction.
+    /// After an uncertain commit, do not retry by name; restart and recover the persistent tracker.
+    /// # Errors
+    /// Rejects a stale or wrong-mount release, unexpected slot or inode, or inability to stage
+    /// all three terminal postimages together.
+    pub fn reclaim_retained_file(&mut self, reclaim: &RetainedFileReclaim) -> Result<()> {
+        self.edit(|pass| {
+            let file = &reclaim.file;
+            if pass.mutation.volume.published_epoch() != Some(reclaim.epoch)
+                || pass.mutation.inode_updates.find(file.inode).is_some()
+            {
+                return Err(Error::StaleReadContext);
+            }
+            let mut payload = file.load(&mut pass.mutation.volume)?;
+            let mut bytes = file.slot.read_image(&mut pass.mutation.volume)?;
+            file.slot
+                .context
+                .remove(&mut bytes, file.slot.block, file.slot.index, file.inode)?;
+            pass.mutation
+                .stage_retained_tracker_write(&file.slot, bytes)?;
+            pass.mutation.release_cluster_reference(payload.block)?;
+            pass.mutation.reclaim_inode(payload.record.raw())?;
+            let empty = MutableExtentTree::from_extents(Vec::new())?.serialize(
+                pass.mutation.volume.superblock.block_size(),
+                ExtentTreeContext::none(),
+            )?;
+            payload
+                .record
+                .raw_mut()
+                .set_extent_root_bytes(empty.inode_root())?;
+            pass.mutation.inode_updates.insert(payload.record.finish()?)
+        })
+    }
+}
+
+impl MetadataMutation<'_, '_> {
+    /// Sends a complete tracker image through the same journal resource and publication as the inode.
+    /// No tracker slot is independently committed and the first lane stages at most one per block.
+    /// # Errors
+    /// Rejects a duplicate staged coordinate or an encoding or journal image staging failure.
+    fn stage_retained_tracker_write(&mut self, slot: &RetainedSlot, bytes: Vec<u8>) -> Result<()> {
+        if self
+            .file_writes
+            .iter()
+            .any(|write| write.block == slot.block)
+        {
+            return Err(Error::InvalidOrphanTracking);
+        }
+        let offset = self.volume.superblock.block_size().offset_of(slot.block)?;
+        self.stage_file_write(FileDataPersistence::Journaled, RangeWrite { offset, bytes })
+    }
+}

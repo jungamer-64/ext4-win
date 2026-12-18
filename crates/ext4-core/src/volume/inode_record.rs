@@ -755,6 +755,22 @@ impl LiveInodeRecord {
         Ok(boundary)
     }
 
+    /// Drops only the final namespace link; the transaction must publish the tracker alongside it.
+    /// # Errors
+    /// Rejects a non-final or non-file record or failure recording the unlink change time.
+    pub(super) fn into_retained_orphan(
+        mut self,
+        now: Ext4Timestamp,
+    ) -> Result<RecoverableOrphanInode> {
+        let inode = self.parse()?;
+        if inode.kind() != InodeKind::File || inode.links_count() != Ext4LinkCount::ONE {
+            return Err(Error::UnsupportedInodeMutation);
+        }
+        self.raw.touch_metadata(now)?;
+        self.raw.set_deleted_links_count()?;
+        Ok(RecoverableOrphanInode::Unlinked(self.raw))
+    }
+
     /// Serializes deletion state after final unlink.
     /// # Errors
     ///
@@ -1522,6 +1538,16 @@ impl RecoverableOrphanInode {
             Self::Unlinked(raw) => raw,
             Self::Truncating(live) => &mut live.raw,
         }
+    }
+
+    /// Records a permitted retained overwrite without changing the orphan marker or link count.
+    /// # Errors
+    /// Rejects a linked recovery inode or a timestamp encoding failure.
+    pub(super) fn touch_retained_contents(&mut self, now: Ext4Timestamp) -> Result<()> {
+        let Self::Unlinked(raw) = self else {
+            return Err(Error::InvalidInode);
+        };
+        raw.touch_contents(now)
     }
 
     /// Reads current storage facts without creating live access for an unlinked inode.

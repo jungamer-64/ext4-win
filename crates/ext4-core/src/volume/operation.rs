@@ -161,6 +161,18 @@ impl core::fmt::Debug for EpochReadPass<'_, '_, '_> {
 }
 
 impl EpochReadPass<'_, '_, '_> {
+    /// Reads from an owner-confirmed retained file without opening a namespace identity.
+    /// # Errors
+    /// Rejects a foreign or obsolete owner or propagates tracker, inode, or storage failures.
+    pub fn read_retained_file(
+        &mut self,
+        file: &crate::RetainedFile,
+        offset: FileOffset,
+        out: &mut [u8],
+    ) -> Result<ReadBytes> {
+        file.read(self.view, offset, out)
+    }
+
     /// Observes the inode's project fields where the filesystem has declared project IDs.
     ///
     /// # Errors

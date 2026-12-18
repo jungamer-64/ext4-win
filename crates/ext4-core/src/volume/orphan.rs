@@ -23,7 +23,7 @@ use crate::disk_format::orphan::OrphanBlockContext;
 use crate::disk_format::superblock::JournalMode;
 
 /// Supported orphan-file size, measured in filesystem blocks independently of allocator capacity.
-const MAX_ORPHAN_BLOCKS: u64 = 512;
+pub(super) const MAX_ORPHAN_BLOCKS: u64 = 512;
 
 /// Conservative payload credits for group allocation metadata, extent pruning, inode tables,
 /// the primary superblock and terminal orphan/xattr/inode-bitmap updates.
@@ -827,7 +827,7 @@ fn inspect_clean_orphan_blocks(
 /// Authenticates the complete tracker block before exposing its individual slots.
 /// # Errors
 /// Returns invalid block framing, magic or checksum.
-fn orphan_block_entries(
+pub(super) fn orphan_block_entries(
     context: OrphanBlockContext,
     bytes: &[u8],
     block: BlockAddress,

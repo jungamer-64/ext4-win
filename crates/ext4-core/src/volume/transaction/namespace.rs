@@ -1117,7 +1117,7 @@ impl MutationResolvePass<'_, '_, '_> {
     ///
     /// Returns an error when `parent` is not mutable, `name` is absent, or the linear/HTree
     /// directory image cannot be rewritten.
-    fn remove_directory_entry(
+    pub(super) fn remove_directory_entry(
         &mut self,
         parent: InodeId,
         name: &Ext4Name,

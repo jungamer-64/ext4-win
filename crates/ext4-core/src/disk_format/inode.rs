@@ -1359,6 +1359,11 @@ pub(crate) enum FileDataPersistence {
 pub struct InodeFlags(u32);
 
 impl InodeFlags {
+    /// The first retained-stream profile admits only the extent-tree bit, with no inode policies.
+    pub(crate) const fn is_plain_extent_record(self) -> bool {
+        self.0 == EXT4_EXTENTS_FL
+    }
+
     /// Whether the directory passes its project to newly created children.
     pub(crate) const fn inherits_project(self) -> bool {
         self.0 & EXT4_PROJINHERIT_FL != 0

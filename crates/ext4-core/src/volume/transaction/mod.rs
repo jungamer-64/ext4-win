@@ -44,7 +44,7 @@ use crate::volume::session::{
     ObservedResourceVersionSet, ResourceVersion, ResourceVersionPublication,
 };
 use crate::volume::view::EpochReadView;
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 
 use crate::volume::inode_record::ExtentInodeRecord;
 
@@ -55,7 +55,10 @@ pub(super) use fast_commit::resolve_delta_postconditions;
 mod contiguous;
 mod file_data;
 mod resolution;
+mod retained;
 pub use file_data::ZeroRangeAllocation;
+use retained::{MutationOutputs, RetainedPublication};
+pub use retained::{RetainedFile, RetainedFileReclaim};
 mod fscrypt;
 mod inline_data;
 mod inodes;
@@ -430,6 +433,8 @@ struct MetadataMutation<'storage, 'epoch> {
     group_deltas: Vec<GroupDelta>,
     /// File data with an explicit ordered or journaled persistence protocol.
     file_writes: Vec<StagedFileWrite>,
+    /// Issued only after durable visibility of the matching namespace and tracker edit.
+    retained_file: Option<Box<RetainedPublication>>,
     /// Staged cluster-reference changes to apply after journal commit.
     cluster_deltas: Vec<ClusterReferenceDelta>,
     /// Inode-owned ranges whose final retirement requires journaled zero images.
@@ -477,8 +482,8 @@ pub struct ResolvedMutation {
     /// Read dependency, revalidated at reservation and commit without serializing disjoint files.
     /// The commit lane excludes key publication after preparation begins.
     key_version: Option<ResourceVersion>,
-    /// Complete final metadata for every live inode serialized by this mutation.
-    node_metadata_updates: Vec<NodeMetadataUpdate>,
+    /// Pre-commit node projections and optional ownership held until durable visibility.
+    outputs: MutationOutputs,
     /// Ordered data images that must be durable before journal metadata is written.
     data_writes: Vec<RangeWrite>,
     /// Complete metadata and journaled data images supplied to JBD2 serialization.
@@ -545,7 +550,7 @@ impl ReservedMutation {
     /// can be reused by another mutation.
     #[must_use]
     pub fn node_metadata_updates(&self) -> &[NodeMetadataUpdate] {
-        &self.resolved.node_metadata_updates
+        self.resolved.outputs.node_updates()
     }
 }
 
@@ -1082,6 +1087,7 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             xattr_updates: StagedBlocks::default(),
             group_deltas: Vec::new(),
             file_writes: Vec::new(),
+            retained_file: None,
             cluster_deltas: Vec::new(),
             zero_retirement_ranges: Vec::new(),
             completion_durability: MutationCompletionDurability::JournalCommit,
