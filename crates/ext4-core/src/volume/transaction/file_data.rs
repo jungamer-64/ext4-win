@@ -44,6 +44,42 @@ pub enum ZeroRangeAllocation {
     Release,
 }
 
+/// An ordinary linked payload edit retains its staged slot and writable record together.
+/// This is not the namespace authority used for changing links or retiring allocations.
+#[must_use = "publish the stream record before resolving the payload mutation"]
+struct LinkedFilePayloadEdit {
+    /// Unique successor admission of the staged linked inode.
+    edit: inodes::InodeEdit,
+    /// Private working record selected for this byte-range write.
+    record: LiveInodeRecord,
+}
+
+impl LinkedFilePayloadEdit {
+    /// Binds the payload edit to an authenticated regular-file record from the current pass.
+    /// # Errors
+    /// Propagates inode staging or parsing failures and rejects any other inode kind.
+    fn begin(
+        mutation: &mut MetadataMutation<'_, '_>,
+        file: TransactionFile,
+    ) -> Result<(Self, Inode)> {
+        let (edit, record) = mutation.edit_live_inode(file.inode())?;
+        let inode = record.parse()?;
+        if inode.kind() != InodeKind::File {
+            return Err(Error::WrongInodeKind);
+        }
+        Ok((Self { edit, record }, inode))
+    }
+
+    /// Seals the edited payload record into the same staged slot for the journal.
+    /// # Errors
+    /// Rejects an invalid or mismatched staged edit token.
+    fn finish(self, mutation: &mut MetadataMutation<'_, '_>) -> Result<()> {
+        mutation
+            .inode_updates
+            .finish_edit(self.edit, self.record.into())
+    }
+}
+
 /// Allocation authority is absent from an EOF-bounded initialized overwrite.
 enum FileWritePlan {
     /// Every payload byte has a validated initialized physical destination.
@@ -471,11 +507,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 .superblock
                 .inode_data_encoding()
                 .encode_file_size(new_size)?;
-            let (edit, mut raw_inode) = pass.mutation.edit_live_inode(file.inode())?;
-            let mut inode = raw_inode.parse()?;
-            if inode.kind() != InodeKind::File {
-                return Err(Error::WrongInodeKind);
-            }
+            let (mut stream, mut inode) = LinkedFilePayloadEdit::begin(&mut pass.mutation, file)?;
             pass.require_file_data_mutation(&inode)?;
             let extends_file = new_size > inode.size();
             let encoded_new_size = if extends_file {
@@ -503,7 +535,7 @@ impl MutationResolvePass<'_, '_, '_> {
                     usize::try_from(end_offset.bytes()).map_err(|_| Error::DeviceRange)?,
                 );
                 let capacity = 60_usize
-                    .checked_add(raw_inode.writable_inline_xattr_region()?.len())
+                    .checked_add(stream.record.writable_inline_xattr_region()?.len())
                     .ok_or(Error::ArithmeticOverflow)?;
                 let reparse = if total <= capacity {
                     let composed;
@@ -539,24 +571,25 @@ impl MutationResolvePass<'_, '_, '_> {
                         composed = payload;
                         composed.as_slice()
                     };
-                    if pass.mutation.store_inline_file(&mut raw_inode, payload)? {
-                        pass.mutation.retire_file_privileges(&mut raw_inode)?;
-                        raw_inode.touch_contents(pass.now)?;
-                        pass.mutation
-                            .inode_updates
-                            .finish_edit(edit, raw_inode.into())?;
+                    if pass
+                        .mutation
+                        .store_inline_file(&mut stream.record, payload)?
+                    {
+                        pass.mutation.retire_file_privileges(&mut stream.record)?;
+                        stream.record.touch_contents(pass.now)?;
+                        stream.finish(&mut pass.mutation)?;
                         return Ok(());
                     }
                     true
                 } else {
                     pass.mutation
-                        .require_extent_storage_from_unchanged_parse(&mut raw_inode, inode)?;
+                        .require_extent_storage_from_unchanged_parse(&mut stream.record, inode)?;
                     false
                 };
                 if reparse {
-                    pass.mutation.require_extent_storage(&mut raw_inode)?;
+                    pass.mutation.require_extent_storage(&mut stream.record)?;
                 }
-                inode = raw_inode.parse()?;
+                inode = stream.record.parse()?;
             }
             let plan = pass.prepare_file_write(&inode, offset, bytes.len())?;
             match plan {
@@ -592,17 +625,15 @@ impl MutationResolvePass<'_, '_, '_> {
                             ),
                         )?;
                     }
-                    pass.mutation.stage_extent_tree(&mut raw_inode, tree)?;
+                    pass.mutation.stage_extent_tree(&mut stream.record, tree)?;
                 }
             }
             if let Some(encoded_new_size) = encoded_new_size {
-                raw_inode.set_encoded_size(encoded_new_size)?;
+                stream.record.set_encoded_size(encoded_new_size)?;
             }
-            pass.mutation.retire_file_privileges(&mut raw_inode)?;
-            raw_inode.touch_contents(pass.now)?;
-            pass.mutation
-                .inode_updates
-                .finish_edit(edit, raw_inode.into())?;
+            pass.mutation.retire_file_privileges(&mut stream.record)?;
+            stream.record.touch_contents(pass.now)?;
+            stream.finish(&mut pass.mutation)?;
             Ok(())
         })
     }

@@ -454,15 +454,12 @@ impl EpochReadView<'_, '_> {
         Ext4Access::inherit(security, AclKind::Default.read(xattrs.public())?)
     }
 
-    /// Loads a regular file by previously validated file identity.
+    /// Admits a linked stream from the regular-file route, without constructing a namespace node.
     /// # Errors
-    ///
-    /// Returns an error when the identity's inode cannot be loaded or is no longer a regular file.
+    /// Propagates namespace-domain and inode authentication failures; rejects another inode kind.
     pub(super) fn load_file(&mut self, id: FileNodeId) -> Result<FileNode> {
-        match self.load_validated_node(NodeId::File(id))? {
-            LoadedNode::File(file) => Ok(file),
-            LoadedNode::Directory(_) | LoadedNode::Symlink(_) => Err(Error::WrongInodeKind),
-        }
+        self.superblock.require_namespace_inode(id.inode())?;
+        FileNode::from_linked_inode(id, self.read_inode_record(id.inode())?)
     }
 
     /// Loads a directory by previously validated directory identity.
