@@ -762,7 +762,6 @@ mod tests {
     fn fixture_epoch(length: DeviceLength) -> Result<CommittedEpoch> {
         let primary = TRIM_FIXTURE
             .get(1024..2048)
-            .and_then(|bytes| bytes.try_into().ok())
             .ok_or(Error::InvalidSuperblock)?;
         let superblock = Superblock::parse_read_write(primary)?;
         let mut source = StorageTranscript::new(StorageTarget::Filesystem, length);

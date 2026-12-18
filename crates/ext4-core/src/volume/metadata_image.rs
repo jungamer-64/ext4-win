@@ -150,6 +150,11 @@ mod tests {
     use crate::volume::session::{CommittedEpoch, MountIdentity};
     use crate::{FscryptKeySet, MountAccess, ReadOnlyRecovery, StorageTarget};
 
+    /// Exercises borrowed directory cache entries through new and overlapping metadata images.
+    /// # Errors
+    /// Propagates fixture admission, allocation, cache and metadata image failures.
+    /// # Panics
+    /// Panics if staging loses the existing buffer ownership or changes bytes outside a merge.
     #[test]
     fn owned_directory_images_retain_new_resident_bytes_and_merge_existing_ranges() -> Result<()> {
         let fixture = include_bytes!(concat!(

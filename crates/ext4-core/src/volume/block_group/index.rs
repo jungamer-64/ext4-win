@@ -1966,7 +1966,7 @@ mod tests {
                 Some((index, reserved))
             })
         };
-        for (start, blocks) in [(90, 1), (100, 64), (164, 1), (170, 2)] {
+        for (start, blocks) in [(90_u64, 1_usize), (100, 64), (164, 1), (170, 2)] {
             let before = ranges.len();
             assert_eq!(
                 advance(&mut transcript, &mut scan, &mut ranges),
@@ -1975,8 +1975,10 @@ mod tests {
             assert_eq!(ranges.len(), before);
             let mut request = transcript.take_pending_request()?;
             assert_eq!(request.target(), StorageTarget::Filesystem);
-            assert_eq!(request.offset(), Some(ByteOffset::new(start * 1024)));
-            assert_eq!(request.byte_count(), blocks * 1024);
+            let expected_offset = start.checked_mul(1024).ok_or(Error::ArithmeticOverflow)?;
+            let expected_count = blocks.checked_mul(1024).ok_or(Error::ArithmeticOverflow)?;
+            assert_eq!(request.offset(), Some(ByteOffset::new(expected_offset)));
+            assert_eq!(request.byte_count(), expected_count);
             let StorageRequest::Read { buffer, .. } = &mut request else {
                 return Err(Error::DeviceIo);
             };

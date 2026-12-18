@@ -675,6 +675,11 @@ mod tests {
         Ok(())
     }
 
+    /// Fills an already staged quota page that has no next page on the available list.
+    /// # Errors
+    /// Propagates quota fixture encoding, parsing, allocation and record update failures.
+    /// # Panics
+    /// Panics if the final record changes the owning allocation or leaves a full head available.
     #[test]
     fn final_unlinked_quota_insert_keeps_its_page_and_clears_the_head() -> Result<()> {
         let mut info = [0_u8; 32];
