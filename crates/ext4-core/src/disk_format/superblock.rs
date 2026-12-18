@@ -20,6 +20,8 @@ const SUPERBLOCK_OFFSET: u64 = 1024;
 const SUPERBLOCK_SIZE: usize = 1024;
 /// Free inode count is always a single little-endian word.
 const FREE_INODES_OFFSET: usize = 16;
+/// Location of the fallback orphan chain head (`s_last_orphan`).
+const LAST_ORPHAN_OFFSET: usize = 0xe8;
 /// Byte offset of `s_r_blocks_count_lo` inside the superblock.
 const RESERVED_BLOCKS_COUNT_LO_OFFSET: usize = 8;
 /// Byte offset of `s_r_blocks_count_hi` inside the superblock.
@@ -1991,7 +1993,7 @@ fn parse_orphan_state(
     } else {
         None
     };
-    let last_orphan = orphan_id(le_u32(raw, disk_offset(0xe8))?)?;
+    let last_orphan = orphan_id(le_u32(raw, disk_offset(LAST_ORPHAN_OFFSET))?)?;
     Ok((orphan_file, last_orphan))
 }
 
@@ -3055,6 +3057,43 @@ impl Superblock {
     }
 }
 
+/// An authenticated recovery member and the next head stored in that member's inode.
+/// This update travels only with a finishing orphan batch, not ordinary mutation state.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LegacyOrphanHeadAdvance {
+    /// Current chain head observed by the owning recovery batch.
+    expected: InodeId,
+    /// The successor from that same validated inode, or an empty chain.
+    next: Option<InodeId>,
+}
+
+impl LegacyOrphanHeadAdvance {
+    /// Captures the head and successor from one validated recovery member.
+    pub(crate) const fn new(expected: InodeId, next: Option<InodeId>) -> Self {
+        Self { expected, next }
+    }
+
+    /// Advances the chain in the caller's coalesced primary image; no other field changes except
+    /// the checksum. The returned primary is derived from those exact bytes.
+    /// # Errors
+    /// Rejects changed mounted or serialized head state, an invalid successor, or a primary
+    /// image that cannot be encoded, checksummed and reparsed under the recovery policy.
+    pub(crate) fn stage(self, base: Superblock, raw: &mut [u8]) -> Result<Superblock> {
+        let offset = disk_offset(LAST_ORPHAN_OFFSET);
+        if base.last_orphan() != Some(self.expected)
+            || le_u32(raw, offset)? != self.expected.as_u32()
+            || self.next.is_some_and(|next| {
+                next == self.expected || next.as_u32() > base.inode_count().as_u32()
+            })
+        {
+            return Err(Error::InvalidOrphanTracking);
+        }
+        put_le_u32(raw, offset, self.next.map_or(0, InodeId::as_u32))?;
+        Superblock::refresh_checksum(raw)?;
+        Superblock::parse_orphan_cleanup(raw)
+    }
+}
+
 /// Metadata to merge at the current publication and serialize into the same journal transaction.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SuperblockUpdate {
@@ -3181,6 +3220,36 @@ mod tests {
         } else {
             Err(Error::InvalidSuperblock)
         }
+    }
+
+    #[test]
+    fn legacy_orphan_advance_reparses_the_same_primary() -> Result<()> {
+        let mut raw = primary(false, true, false)?;
+        let head = InodeId::try_from(12)?;
+        let successor = InodeId::try_from(13)?;
+        put_le_u32(&mut raw, disk_offset(LAST_ORPHAN_OFFSET), head.as_u32())?;
+        Superblock::refresh_checksum(&mut raw)?;
+        let initial = raw;
+        let base = Superblock::parse_orphan_cleanup(&raw)?;
+        let next = LegacyOrphanHeadAdvance::new(head, Some(successor)).stage(base, &mut raw)?;
+        assert_eq!(next.last_orphan(), Some(successor));
+        assert_eq!(
+            raw.get(..LAST_ORPHAN_OFFSET),
+            initial.get(..LAST_ORPHAN_OFFSET)
+        );
+        const AFTER_HEAD: usize = LAST_ORPHAN_OFFSET + core::mem::size_of::<u32>();
+        let unrelated = AFTER_HEAD..SUPERBLOCK_CHECKSUM_OFFSET;
+        assert_eq!(raw.get(unrelated.clone()), initial.get(unrelated));
+
+        let mut advanced = raw;
+        assert!(matches!(
+            LegacyOrphanHeadAdvance::new(head, Some(successor)).stage(base, &mut advanced),
+            Err(Error::InvalidOrphanTracking)
+        ));
+        assert_eq!(advanced, raw);
+        let end = LegacyOrphanHeadAdvance::new(successor, None).stage(next, &mut raw)?;
+        assert_eq!(end.last_orphan(), None);
+        Ok(())
     }
 
     #[test]

@@ -1,11 +1,11 @@
 //! Bounded orphan metadata mutation using the ordinary allocation and JBD2 serializers.
 
 use crate::disk::block::BlockAddress;
-use crate::disk::endian::{DiskOffset, le_u32, put_le_u32};
+use crate::disk::endian::{DiskOffset, le_u32};
 use crate::disk_format::inode::record::INODE_DTIME_OFFSET;
 use crate::disk_format::inode::{Ext4Owner, InodeId, InodeStorage};
 use crate::disk_format::journal::{CleanJournal, Journal, JournalBlock, PreparedCleanJournal};
-use crate::disk_format::superblock::Superblock;
+use crate::disk_format::superblock::{LegacyOrphanHeadAdvance, Superblock};
 use crate::error::{Error, Result};
 use crate::memory::FallibleVec;
 use crate::volume::block_group::{ClusterBitmapPosition, ClusterReferenceIndex, round_up_div};
@@ -317,12 +317,10 @@ fn clear_orphan_tracking(
                 .bytes_mut()
                 .get_mut(offset..end)
                 .ok_or(Error::InvalidSuperblock)?;
-            if le_u32(raw, DiskOffset::new(0xe8))? != target.tracking.inode.as_u32() {
-                return Err(Error::InvalidOrphanTracking);
-            }
-            put_le_u32(raw, DiskOffset::new(0xe8), next.map_or(0, InodeId::as_u32))?;
-            Superblock::refresh_checksum(raw)?;
-            *superblock = Superblock::parse_orphan_cleanup(raw)?;
+            // Keep the primary in its existing position among the checkpoint
+            // images, including when recovery writes home without a journal.
+            *superblock = LegacyOrphanHeadAdvance::new(target.tracking.inode, next)
+                .stage(*superblock, raw)?;
         }
     }
     Ok(())
