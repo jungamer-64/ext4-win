@@ -1,7 +1,9 @@
 //! Capabilities for the first journaled, single-block retained-file lane.
 
 use super::*;
-use crate::disk_format::extent::{ExtentTreeContext, exact_initialized_single_root_origin};
+use crate::disk_format::extent::{
+    ExtentTreeContext, exact_empty_inode_root, exact_initialized_single_root_origin,
+};
 use crate::disk_format::inode::{
     Ext4LinkCount, FileDataPersistence, FileOffset, FileSize, InodeData, InodeGeneration,
     InodeStorage,
@@ -192,10 +194,21 @@ impl MutationOutputs {
 struct RetainedPayload {
     /// No live namespace link is constructed for this record.
     record: RecoverableOrphanInode,
-    /// The sole initialized data block with no external mapping metadata.
-    block: BlockAddress,
-    /// The ordinary overwrite lane does not alter EOF or allocate.
-    size: FileSize,
+    /// All admitted data and mapping allocation of this file.
+    data: RetainedData,
+}
+
+/// Only a verified empty leaf or exactly one initialized block can be retained here.
+enum RetainedData {
+    /// Zero EOF and no data or mapping allocation.
+    Empty,
+    /// The only initialized data block, with no external mapping metadata.
+    Initialized {
+        /// Physical block from the authenticated inode root.
+        block: BlockAddress,
+        /// Stable EOF; the retained overwrite lane never extends it.
+        size: FileSize,
+    },
 }
 
 impl RetainedFile {
@@ -230,14 +243,16 @@ impl RetainedFile {
         out: &mut [u8],
     ) -> Result<crate::ReadBytes> {
         let payload = self.load(volume)?;
-        let count = payload
-            .size
+        let RetainedData::Initialized { block, size } = payload.data else {
+            return Ok(crate::ReadBytes::from_usize(0));
+        };
+        let count = size
             .bytes()
             .saturating_sub(offset.bytes())
             .min(u64::try_from(out.len()).map_err(|_| Error::DeviceRange)?);
         let count = usize::try_from(count).map_err(|_| Error::DeviceRange)?;
         if count != 0 {
-            let base = volume.superblock.block_size().offset_of(payload.block)?;
+            let base = volume.superblock.block_size().offset_of(block)?;
             volume.device.read_exact_at(
                 ByteOffset::new(
                     base.get()
@@ -268,16 +283,12 @@ impl RetainedFile {
         self.slot
             .context
             .require_inode(&bytes, self.slot.block, self.slot.index, self.inode)?;
-        let (block, size) = plain_payload(&raw, volume.superblock)?;
+        let data = plain_payload(&raw, volume.superblock)?;
         let record = RecoverableOrphanInode::parse(raw)?;
         if !matches!(record, RecoverableOrphanInode::Unlinked(_)) {
             return Err(Error::InvalidInode);
         }
-        Ok(RetainedPayload {
-            record,
-            block,
-            size,
-        })
+        Ok(RetainedPayload { record, data })
     }
 }
 
@@ -294,13 +305,10 @@ impl RetainedSlot {
     }
 }
 
-/// Proves that one initialized block accounts for all of this file's payload and allocation.
+/// Proves an empty leaf or one initialized block accounts for the entire file and its allocation.
 /// # Errors
 /// Rejects unsupported mode, flags, attributes, allocation charge, extent mapping or EOF.
-fn plain_payload(
-    raw: &RawInodeRecord<Vec<u8>>,
-    superblock: Superblock,
-) -> Result<(BlockAddress, FileSize)> {
+fn plain_payload(raw: &RawInodeRecord<Vec<u8>>, superblock: Superblock) -> Result<RetainedData> {
     let data = InodeData::parse(raw.id(), raw.bytes(), raw.encoding)?;
     let width = u64::from(superblock.block_size().bytes());
     if data.kind() != InodeKind::File
@@ -308,18 +316,28 @@ fn plain_payload(
         || raw.mode()? & 0o7000 != 0
         || raw.xattr_block()?.is_some()
         || raw.inline_xattr_region()?.iter().any(|byte| *byte != 0)
-        || data.size().bytes() == 0
         || data.size().bytes() > width
-        || data.allocation_size().bytes() != width
     {
         return Err(Error::UnsupportedInodeMutation);
     }
     let InodeStorage::Extents(root) = data.storage() else {
         return Err(Error::UnsupportedInodeMutation);
     };
+    if data.size().bytes() == 0 {
+        if data.allocation_size().bytes() == 0 && exact_empty_inode_root(root) {
+            return Ok(RetainedData::Empty);
+        }
+        return Err(Error::UnsupportedInodeMutation);
+    }
+    if data.allocation_size().bytes() != width {
+        return Err(Error::UnsupportedInodeMutation);
+    }
     let block =
         exact_initialized_single_root_origin(root, 1).ok_or(Error::UnsupportedInodeMutation)?;
-    Ok((block, data.size()))
+    Ok(RetainedData::Initialized {
+        block,
+        size: data.size(),
+    })
 }
 
 /// Authenticates the entire admitted tracker run and reserves the first vacant slot postimage.
@@ -376,7 +394,7 @@ fn vacant_slot(volume: &mut EpochReadView<'_, '_>, inode: InodeId) -> Result<Ret
 }
 
 impl MutationResolvePass<'_, '_, '_> {
-    /// Removes the sole name but retains a plain initialized one-block regular file.
+    /// Removes the sole name of a plain empty or initialized one-block regular file while retaining it.
     /// The supplied current name must still denote the previously opened allocation.
     /// Only publishing the resulting durable mutation yields a RetainedFile.
     /// This limited portable lane requires a checksummed orphan file, a writable
@@ -468,7 +486,10 @@ impl MutationResolvePass<'_, '_, '_> {
             if bytes.is_empty() {
                 return Ok(());
             }
-            if offset.checked_add_len(bytes.len())?.bytes() > payload.size.bytes() {
+            let RetainedData::Initialized { block, size } = payload.data else {
+                return Err(Error::InvalidWriteRange);
+            };
+            if offset.checked_add_len(bytes.len())?.bytes() > size.bytes() {
                 return Err(Error::InvalidWriteRange);
             }
             let base = pass
@@ -476,7 +497,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 .volume
                 .superblock
                 .block_size()
-                .offset_of(payload.block)?;
+                .offset_of(block)?;
             let at = ByteOffset::new(
                 base.get()
                     .checked_add(offset.bytes())
@@ -512,7 +533,9 @@ impl MutationResolvePass<'_, '_, '_> {
                 .remove(&mut bytes, file.slot.block, file.slot.index, file.inode)?;
             pass.mutation
                 .stage_retained_tracker_write(&file.slot, bytes)?;
-            pass.mutation.release_cluster_reference(payload.block)?;
+            if let RetainedData::Initialized { block, .. } = payload.data {
+                pass.mutation.release_cluster_reference(block)?;
+            }
             pass.mutation.reclaim_inode(payload.record.raw())?;
             let empty = MutableExtentTree::from_extents(Vec::new())?.serialize(
                 pass.mutation.volume.superblock.block_size(),

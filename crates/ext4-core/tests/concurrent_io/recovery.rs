@@ -1319,6 +1319,108 @@ fn resolve_retained_retirement_at(
 }
 
 #[test]
+fn empty_retained_file_preserves_eof_and_only_reclaims_its_inode() -> Result<()> {
+    for replay in [false, true] {
+        let mut fixture = Fixture::new()?;
+        let [tracker, _] = prepare_writable_retention_fixture(&mut fixture)?;
+        let root = DirectoryNodeId::ROOT;
+        let name = Ext4Name::new(b"empty-retained")?;
+        let file = fixture.mutate(|pass| {
+            let parent = pass.directory(root)?;
+            let file = pass.create_file(
+                parent,
+                &name,
+                NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+            )?;
+            Ok(file.id())
+        })?;
+        let free = fixture.epoch.geometry().free_cluster_count();
+        let origin = fixture.read(|pass| {
+            let before = pass.load_node_metadata(NodeId::File(file))?;
+            assert_eq!(before.size().bytes(), 0);
+            assert_eq!(before.allocation_size().bytes(), 0);
+            pass.open_retained_link_identity(root, &name)
+        })?;
+        let (owner, checkpoint) = publish_test_retention(&mut fixture, root, &name, &origin)?;
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, tracker)?, 0);
+        assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+        fixture.read(|pass| {
+            assert!(matches!(
+                pass.lookup_child(root, &name)?,
+                ChildLookup::NotFound
+            ));
+            assert!(pass.load_file(file).is_err());
+            let mut out = [0x73; 3];
+            for offset in [FileOffset::ZERO, FileOffset::from_bytes(1)] {
+                assert_eq!(
+                    pass.read_retained_file(&owner, offset, &mut out)?,
+                    ReadBytes::from_usize(0)
+                );
+                assert_eq!(out, [0x73; 3]);
+            }
+            Ok(())
+        })?;
+        if replay {
+            fixture.remount()?;
+            fixture.read(|pass| {
+                assert_eq!(
+                    pass.read_retained_file(&owner, FileOffset::ZERO, &mut [0; 1]),
+                    Err(Error::StaleReadContext),
+                );
+                Ok(())
+            })?;
+        } else {
+            fixture.epoch = fixture.disk.checkpoint_mutation(
+                &mut fixture.coordinator,
+                &mut fixture.cache,
+                fixture.epoch,
+                checkpoint,
+            )?;
+            assert_eq!(
+                fixture_u32(&fixture.disk.filesystem, tracker)?,
+                NodeId::File(file).inode().as_u32()
+            );
+            let before = fixture.disk.storage_effects;
+            fixture.mutate(|pass| {
+                pass.overwrite_retained_file(&owner, FileOffset::from_bytes(17), b"")
+            })?;
+            assert_eq!(
+                fixture.mutate(|pass| pass.overwrite_retained_file(&owner, FileOffset::ZERO, b"x")),
+                Err(Error::InvalidWriteRange),
+            );
+            assert_eq!(fixture.disk.storage_effects, before);
+            let reclaim = owner
+                .into_reclaim(&fixture.coordinator)
+                .map_err(|(error, _owner)| error)?;
+            fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim))?;
+        }
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, tracker)?, 0);
+        assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+        fixture.read(|pass| {
+            assert!(matches!(
+                pass.lookup_child(root, &name)?,
+                ChildLookup::NotFound
+            ));
+            assert!(pass.load_file(file).is_err());
+            Ok(())
+        })?;
+        let replacement = fixture.mutate(|pass| {
+            let root = pass.directory(root)?;
+            Ok(pass
+                .create_file(
+                    root,
+                    &name,
+                    NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+                )?
+                .id())
+        })?;
+        assert_eq!(replacement, file);
+        observe_orphan_tracker_close(&mut fixture, |_| Ok(()))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn retained_reclaim_records_its_later_retirement_time() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let inode = NodeId::File(fixture.b);
