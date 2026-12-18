@@ -1,7 +1,7 @@
 //! Directory-change registration, encoding, publication, and cleanup.
 
 use super::*;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use ext4_shared::Shared;
 
 /// One validated directory-notification registration owned by a FILE_OBJECT.
@@ -106,49 +106,113 @@ impl DirectoryWatchOwner {
     }
 }
 
+/// One owned row; allocation and reference acquisition happen before index mutation.
+struct DirectoryWatchRow {
+    /// Exact pin retained until synchronous native cleanup returns.
+    owner: DirectoryWatchOwner,
+    /// Uniquely owned remainder, detached before dropping a row.
+    next: Option<Box<Self>>,
+}
+
+impl DirectoryWatchRow {
+    /// Prepares an unlinked registration row while the complete index remains published.
+    /// # Errors
+    /// Preserves the old index on reference exhaustion or allocation failure.
+    fn prepare(owner: &DirectoryWatchOwner) -> DriverResult<Box<Self>> {
+        memory::boxed_try_with(|| {
+            Ok(Self {
+                owner: owner.try_acquire()?,
+                next: None,
+            })
+        })
+    }
+}
+
 /// Conservative rundown index. FsRtl remains the authority for individual pending IRPs.
 /// An owner may stay indexed after the native watch completes on its own.
 struct DirectoryWatchOwners {
-    /// At most one owning reference per registered native key.
-    entries: DriverVec<DirectoryWatchOwner>,
+    /// At most one owning row per registered native key.
+    first: Option<Box<DirectoryWatchRow>>,
 }
 
 impl DirectoryWatchOwners {
     /// Starts with no native owners and no allocated rows.
     const fn new() -> Self {
-        Self {
-            entries: DriverVec::new(),
+        Self { first: None }
+    }
+
+    /// Finds an already retained exact key without allocation.
+    fn contains(&self, owner: &DirectoryWatchOwner) -> bool {
+        self.iter().any(|entry| entry.key() == owner.key())
+    }
+
+    /// Borrows the owners only for the duration of the local index operation.
+    fn iter(&self) -> impl Iterator<Item = &DirectoryWatchOwner> {
+        core::iter::successors(self.first.as_deref(), |row| row.next.as_deref())
+            .map(|row| &row.owner)
+    }
+
+    /// Appends one already prepared row; an exact duplicate is returned for release outside the index.
+    fn remember(&mut self, row: Box<DirectoryWatchRow>) -> Option<Box<DirectoryWatchRow>> {
+        let mut tail = &mut self.first;
+        while let Some(entry) = tail {
+            if entry.owner.key() == row.owner.key() {
+                return Some(row);
+            }
+            tail = &mut entry.next;
+        }
+        *tail = Some(row);
+        None
+    }
+
+    /// Removes an open's exact native key without releasing its pin.
+    fn forget(&mut self, owner: &DirectoryWatchOwner) -> Option<Box<DirectoryWatchRow>> {
+        self.extract(|entry| entry.key() == owner.key())
+    }
+
+    /// Moves one existing owner out before native completion.
+    fn take_from_directory(
+        &mut self,
+        directory: DirectoryNodeId,
+    ) -> Option<Box<DirectoryWatchRow>> {
+        self.extract(|entry| entry.directory() == directory)
+    }
+
+    /// Preserves the former vector's swap-removal order without allocating or dropping any row.
+    fn extract(
+        &mut self,
+        matches: impl Fn(&DirectoryWatchOwner) -> bool,
+    ) -> Option<Box<DirectoryWatchRow>> {
+        let mut link = &mut self.first;
+        loop {
+            if matches(&link.as_ref()?.owner) {
+                let mut extracted = link.take()?;
+                *link = extracted.next.take();
+                if let Some(mut tail) = Self::take_last(link) {
+                    tail.next = link.take();
+                    *link = Some(tail);
+                }
+                return Some(extracted);
+            }
+            link = &mut link.as_mut()?.next;
         }
     }
 
-    /// Retains this exact owner before the IRP can leave the reactor.
-    /// # Errors
-    /// Returns allocation or reference exhaustion without transferring the IRP.
-    fn remember(&mut self, owner: &DirectoryWatchOwner) -> DriverResult<()> {
-        if !self.entries.iter().any(|entry| entry.key() == owner.key()) {
-            self.entries
-                .try_push_owned(owner.try_acquire()?)
-                .map_err(|failure| failure.into_parts().0)?;
+    /// Detaches a last row while preserving every earlier link.
+    fn take_last(mut link: &mut Option<Box<DirectoryWatchRow>>) -> Option<Box<DirectoryWatchRow>> {
+        while link.as_ref()?.next.is_some() {
+            link = &mut link.as_mut()?.next;
         }
-        Ok(())
+        link.take()
     }
+}
 
-    /// Removes one open's authorization to appear in later directory-wide withdrawal.
-    fn forget(&mut self, owner: &DirectoryWatchOwner) -> Option<DirectoryWatchOwner> {
-        let index = self
-            .entries
-            .iter()
-            .position(|entry| entry.key() == owner.key())?;
-        self.entries.swap_remove(index)
-    }
-
-    /// Moves one existing owner out, so native completion never borrows this index.
-    fn take_from_directory(&mut self, directory: DirectoryNodeId) -> Option<DirectoryWatchOwner> {
-        let index = self
-            .entries
-            .iter()
-            .position(|entry| entry.directory() == directory)?;
-        self.entries.swap_remove(index)
+impl Drop for DirectoryWatchOwners {
+    fn drop(&mut self) {
+        // Detach the next row before releasing this one; rundown does not recurse.
+        while let Some(mut row) = self.first.take() {
+            self.first = row.next.take();
+        }
     }
 }
 
@@ -345,7 +409,7 @@ enum WatchRundown {
 /// Opaque FsRtl notification list owned by one mounted VCB.
 pub(crate) struct DirectoryChangeNotifier {
     /// Sole actor's owners, released before synchronous native completion.
-    watch_owners: RefCell<DirectoryWatchOwners>,
+    watch_owners: Cell<DirectoryWatchOwners>,
     /// Native list and synchronization object, initialized only after the VCB has a stable Box
     /// allocation. FsRtl synchronizes access to the opaque list internally.
     #[cfg(not(test))]
@@ -370,7 +434,7 @@ impl DirectoryChangeNotifier {
         #[cfg(not(test))]
         {
             Self {
-                watch_owners: RefCell::new(DirectoryWatchOwners::new()),
+                watch_owners: Cell::new(DirectoryWatchOwners::new()),
                 native: UnsafeCell::new(NativeDirectoryChangeNotifier {
                     sync: core::ptr::null_mut(),
                     list_head: LIST_ENTRY {
@@ -384,7 +448,7 @@ impl DirectoryChangeNotifier {
         #[cfg(test)]
         {
             Self {
-                watch_owners: RefCell::new(DirectoryWatchOwners::new()),
+                watch_owners: Cell::new(DirectoryWatchOwners::new()),
             }
         }
     }
@@ -464,7 +528,24 @@ impl DirectoryChangeNotifier {
         &self,
         registration: &DirectoryNotificationRegistration,
     ) -> DriverResult<()> {
-        self.watch_owners.borrow_mut().remember(&registration.owner)
+        if self.edit_watch_owners(|owners| owners.contains(&registration.owner)) {
+            return Ok(());
+        }
+        let prepared = DirectoryWatchRow::prepare(&registration.owner)?;
+        let duplicate = self.edit_watch_owners(|owners| owners.remember(prepared));
+        drop(duplicate);
+        Ok(())
+    }
+
+    /// Restores the actor's local index before returning any removed or unused row.
+    /// The callback only inspects or relinks prepared rows. It never allocates, frees a row,
+    /// invokes native code or lends a mutable reference outside this operation.
+    fn edit_watch_owners<R>(&self, edit: impl FnOnce(&mut DirectoryWatchOwners) -> R) -> R {
+        let mut owners = self.watch_owners.replace(DirectoryWatchOwners::new());
+        let result = edit(&mut owners);
+        let empty = self.watch_owners.replace(owners);
+        drop(empty);
+        result
     }
 
     /// Gives one queued directory-change IRP to FsRtl for pending completion.
@@ -587,20 +668,17 @@ impl DirectoryChangeNotifier {
     /// The ledger already published the namespace state; this does not own or repeat deletion.
     pub(super) fn directory_delete_pending(&self, directory: DirectoryNodeId) {
         loop {
-            let owner = self
-                .watch_owners
-                .borrow_mut()
-                .take_from_directory(directory);
-            let Some(owner) = owner else { return };
-            self.finish_native_watch(&owner, WatchRundown::DeletePending);
+            let row = self.edit_watch_owners(|owners| owners.take_from_directory(directory));
+            let Some(row) = row else { return };
+            self.finish_native_watch(&row.owner, WatchRundown::DeletePending);
         }
     }
 
     /// Ends one open's rundown obligation, if still held by this notifier.
     pub(crate) fn cleanup(&self, owner: &DirectoryWatchOwner) {
-        let retained = self.watch_owners.borrow_mut().forget(owner);
-        if let Some(retained) = retained {
-            self.finish_native_watch(&retained, WatchRundown::HandleCleanup);
+        let retained = self.edit_watch_owners(|owners| owners.forget(owner));
+        if let Some(row) = retained {
+            self.finish_native_watch(&row.owner, WatchRundown::HandleCleanup);
         }
     }
 
@@ -642,17 +720,28 @@ impl DirectoryChangeNotifier {
         core::hint::black_box((owner, rundown));
     }
 
-    /// Completes all pending directory watches when filesystem admission terminates. The notifier remains
-    /// initialized so later per-handle cleanup is idempotent and final teardown can join it.
+    /// Completes all watches when the volume stops admitting work, retaining the native state.
+    /// The actor-owned index is empty before native completion and each detached key stays pinned.
+    pub(super) fn cleanup_all(&self) {
+        let owners = self.watch_owners.replace(DirectoryWatchOwners::new());
+        self.withdraw_native_list();
+        drop(owners);
+    }
+
+    /// Detaches all owners through exclusive VCB teardown without runtime borrows.
+    fn take_watch_owners_exclusively(&mut self) -> DirectoryWatchOwners {
+        core::mem::replace(self.watch_owners.get_mut(), DirectoryWatchOwners::new())
+    }
+
+    /// Withdraws the native list only after its caller has detached and retained the owner index.
     #[cfg_attr(
         not(test),
         expect(
             unsafe_code,
-            reason = "the pinned VCB retains FsRtl synchronization while the sole actor withdraws its watches"
+            reason = "the pinned VCB retains the native synchronization through withdrawal with no index borrow"
         )
     )]
-    pub(super) fn cleanup_all(&self) {
-        let _owners = self.watch_owners.replace(DirectoryWatchOwners::new());
+    fn withdraw_native_list(&self) {
         #[cfg(not(test))]
         {
             if !self.initialized {
@@ -672,6 +761,8 @@ impl DirectoryChangeNotifier {
                 wdk_sys::file_system::notify_cleanup_all(sync, list_head);
             }
         }
+        #[cfg(test)]
+        core::hint::black_box(self);
     }
 }
 
@@ -684,12 +775,10 @@ impl Drop for DirectoryChangeNotifier {
         )
     )]
     fn drop(&mut self) {
+        let owners = self.take_watch_owners_exclusively();
+        self.withdraw_native_list();
         #[cfg(not(test))]
-        {
-            if !self.initialized {
-                return;
-            }
-            self.cleanup_all();
+        if self.initialized {
             let native = self.native.get();
             let sync_slot = unsafe {
                 // SAFETY: The initialized sync pointer is stored in this
@@ -703,6 +792,7 @@ impl Drop for DirectoryChangeNotifier {
             }
             self.initialized = false;
         }
+        drop(owners);
     }
 }
 
@@ -1117,20 +1207,29 @@ mod tests {
         notifier.retain_registration(&first_registration)?;
         notifier.retain_registration(&first_registration)?;
         notifier.retain_registration(&second_registration)?;
-        assert_eq!(notifier.watch_owners.borrow().entries.len(), 2);
+        assert_eq!(
+            notifier.edit_watch_owners(|owners| owners.iter().count()),
+            2
+        );
 
         notifier.cleanup(&second);
-        assert_eq!(notifier.watch_owners.borrow().entries.len(), 1);
+        assert_eq!(
+            notifier.edit_watch_owners(|owners| owners.iter().count()),
+            1
+        );
         notifier.directory_delete_pending(DirectoryNodeId::ROOT);
         notifier.directory_delete_pending(DirectoryNodeId::ROOT);
-        assert!(notifier.watch_owners.borrow().entries.is_empty());
+        assert!(notifier.edit_watch_owners(|owners| owners.first.is_none()));
 
         // After a mutable deletion is canceled, an independent open can reuse its key.
         notifier.retain_registration(&first_registration)?;
-        assert_eq!(notifier.watch_owners.borrow().entries.len(), 1);
+        assert_eq!(
+            notifier.edit_watch_owners(|owners| owners.iter().count()),
+            1
+        );
         notifier.cleanup_all();
         notifier.cleanup(&first);
-        assert!(notifier.watch_owners.borrow().entries.is_empty());
+        assert!(notifier.edit_watch_owners(|owners| owners.first.is_none()));
         Ok(())
     }
 
@@ -1139,13 +1238,46 @@ mod tests {
         let mut owners = DirectoryWatchOwners::new();
         let registered = DirectoryWatchOwner::try_new(DirectoryNodeId::ROOT)?;
         let key = registered.key();
-        owners.remember(&registered)?;
+        assert!(
+            owners
+                .remember(DirectoryWatchRow::prepare(&registered)?)
+                .is_none()
+        );
         let pending = owners
             .take_from_directory(DirectoryNodeId::ROOT)
             .ok_or(DriverError::InternalInvariantViolation)?;
         drop(registered);
-        assert_eq!(pending.key(), key);
+        assert_eq!(pending.owner.key(), key);
         assert!(owners.take_from_directory(DirectoryNodeId::ROOT).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn notification_exclusive_rundown_keeps_exact_swap_order_and_drop_ownership() -> DriverResult<()>
+    {
+        let mut notifier = DirectoryChangeNotifier::uninitialized();
+        let first = DirectoryWatchOwner::try_new(DirectoryNodeId::ROOT)?;
+        let second = DirectoryWatchOwner::try_new(DirectoryNodeId::ROOT)?;
+        let third = DirectoryWatchOwner::try_new(DirectoryNodeId::ROOT)?;
+        let fourth = DirectoryWatchOwner::try_new(DirectoryNodeId::ROOT)?;
+        for owner in [&first, &second, &third, &fourth] {
+            notifier.retain_registration(&DirectoryNotificationRegistration::new(
+                owner.try_acquire()?,
+                wdk_sys::FILE_NOTIFY_CHANGE_FILE_NAME,
+                false,
+            ))?;
+        }
+        notifier.cleanup(&second);
+        let remaining = notifier.take_watch_owners_exclusively();
+        assert!(notifier.edit_watch_owners(|owners| owners.first.is_none()));
+        let expected = [first.key(), fourth.key(), third.key()];
+        drop((first, second, third, fourth));
+        drop(notifier);
+        let mut actual = remaining.iter().map(DirectoryWatchOwner::key);
+        for key in expected {
+            assert_eq!(actual.next(), Some(key));
+        }
+        assert_eq!(actual.next(), None);
         Ok(())
     }
 
