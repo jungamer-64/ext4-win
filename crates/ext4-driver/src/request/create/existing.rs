@@ -10,7 +10,7 @@ use crate::{
         CreateTargetRequirement, PendingIrpLease, RegularFileWriteAccess,
     },
     kernel::status::{DriverError, DriverResult},
-    metadata::WindowsNodeMetadata,
+    metadata::{WindowsFileId, WindowsNodeMetadata},
     request::{ea::CreateEa, paging_file},
     state::{
         CommittedNodeStreamMetadata, ExistingStreamResidency, FileControlBlock,
@@ -302,6 +302,8 @@ pub(crate) struct PendingExistingCreateOpen {
     attachment: PreparedNodeAttachment,
     /// Exact inode and namespace identity selected before the native call.
     target: ResolvedNode,
+    /// Same authenticated allocation observed before the FCB share claim.
+    allocation: WindowsFileId,
     /// Complete authorized handle policy fixed before the native call.
     policy: CreateHandlePolicy,
     /// Existing-open or journaled-reset contract fixed before native work.
@@ -414,6 +416,7 @@ impl PendingExistingCreateOpen {
             paging_target: None,
             paging: None,
             attachment,
+            allocation: stream.snapshot().file_id(),
             target: ResolvedNode {
                 node,
                 node_mode,
@@ -556,11 +559,26 @@ fn select_existing_open_gate(
     finish_existing_create(pending_existing, None, operations, mutation)
 }
 
+/// Compares two authenticated observations of the same selected allocation.
+/// A rename or inode metadata change leaves the incarnation unchanged.
+/// # Errors
+/// Requests a clean create restart if the inode number now denotes another allocation.
+fn revalidate_existing_allocation(
+    expected: WindowsFileId,
+    current: WindowsFileId,
+) -> DriverResult<()> {
+    if expected == current {
+        Ok(())
+    } else {
+        Err(DriverError::PlanRevalidationRequired)
+    }
+}
+
 /// Resumes an existing-node create after its native write-open gate completed.
 /// # Errors
 ///
-/// Returns security, namespace, reparse, or exact-gate validation failures. A stale namespace or
-/// reparse projection returns the private retry status so operation ownership can restart cleanly.
+/// Returns security, namespace, reparse, or exact-gate validation failures. A stale namespace,
+/// allocation or reparse projection returns the private retry status before attachment or reset.
 pub(super) fn resume_existing_open<'a, P: CreatePass>(
     mut request: PendingIrpLease<'a>,
     operations: &MountedVolumeAccess<'_>,
@@ -607,7 +625,8 @@ pub(super) fn resume_existing_open<'a, P: CreatePass>(
         metadata,
         device,
     };
-    let (owner, _) = owner.authorize_existing(pending.target.node, mutation)?;
+    let (owner, current) = owner.authorize_existing(pending.target.node, mutation)?;
+    revalidate_existing_allocation(pending.allocation, current.file_id())?;
     let current_policy =
         CreateHandlePolicy::from_authorized(parameters, owner.granted_access(), device)?;
     if current_policy != pending.policy {
@@ -1220,6 +1239,24 @@ mod tests {
                 Err(DriverError::NotADirectory)
             );
         }
+    }
+
+    #[test]
+    fn existing_create_revalidates_the_preflight_allocation_incarnation() {
+        let observed = || -> DriverResult<[DriverResult<()>; 2]> {
+            let inode = ext4_core::InodeId::try_from(17_u32)?;
+            let open = WindowsFileId::from_inode(inode, ext4_core::InodeGeneration::from_u32(9));
+            let same_allocation = WindowsFileId::from_u64(open.as_u64())?;
+            let reused = WindowsFileId::from_inode(inode, ext4_core::InodeGeneration::from_u32(10));
+            Ok([
+                revalidate_existing_allocation(open, same_allocation),
+                revalidate_existing_allocation(open, reused),
+            ])
+        };
+        assert_eq!(
+            observed(),
+            Ok([Ok(()), Err(DriverError::PlanRevalidationRequired)])
+        );
     }
 
     #[test]
