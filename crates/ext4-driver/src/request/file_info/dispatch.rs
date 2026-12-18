@@ -69,7 +69,7 @@ pub(crate) fn notify_change_directory(
 ) -> crate::irp::reactor::OperationTransition {
     let registration = owned.request().with_active(|active| {
         let owner = active.current_stack()?.file_object()?.address();
-        DirectoryNotificationRequest::decode(active).and_then(|mut request| {
+        DirectoryNotificationRequest::decode(active).and_then(|request| {
             let volume = request.opened_directory().volume();
             if !access.owns_volume(volume) {
                 return Err(DriverError::InvalidDeviceRequest);
@@ -132,16 +132,12 @@ impl<'owner> DirectoryNotificationRequest<'owner> {
         &self.opened_directory
     }
 
-    /// Collects the CCB name and context, captured filter and subtree flag for registration.
+    /// Retains this open's pinned watch owner and captures the filter for native registration.
     /// # Errors
-    ///
-    /// Propagates failure to prepare the opened directory's notification name. This step neither
-    /// validates the captured filter again nor submits a native registration.
-    fn registration(&mut self) -> DriverResult<DirectoryNotificationRegistration> {
-        let full_directory_name = self.opened_directory.notification_directory_name()?;
+    /// Returns a per-open delete-pending status or owner acquisition failure before handoff.
+    fn registration(&self) -> DriverResult<DirectoryNotificationRegistration> {
         Ok(DirectoryNotificationRegistration::new(
-            full_directory_name,
-            self.opened_directory.notification_context(),
+            self.opened_directory.acquire_directory_watch()?,
             self.completion_filter.bits(),
             self.watch_scope.watches_subtree(),
         ))

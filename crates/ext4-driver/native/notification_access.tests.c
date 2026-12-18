@@ -47,7 +47,7 @@ static unsigned context;
 static SECURITY_SUBJECT_CONTEXT original_subject = {77};
 static SECURITY_DESCRIPTOR traversal = {1};
 static PRIVILEGE_SET privilege;
-static unsigned subject_locks, traverse_calls, privilege_frees;
+static unsigned subject_locks, traverse_calls, privilege_frees, delete_pending_calls;
 static int mapping;
 
 static VOID SeLockSubjectContext(PSECURITY_SUBJECT_CONTEXT subject)
@@ -74,6 +74,11 @@ static VOID wdk_sys_notify_change_directory(PNOTIFY_SYNC supplied_sync, PLIST_EN
     PIRP irp, PCHECK_FOR_TRAVERSE_ACCESS callback, PSECURITY_SUBJECT_CONTEXT subject)
 {
     assert(supplied_sync == &sync && supplied_list == &list && supplied_context == &context);
+    if (irp == NULL) {
+        assert(directory == NULL && !subtree && !ignore && filter == 0 && callback == NULL && subject == NULL);
+        delete_pending_calls++;
+        return;
+    }
     assert(directory == &name && subtree && !ignore && filter == 0x13 && irp == &watched_irp);
     if (subject == NULL) { assert(callback == NULL); }
     else { assert(callback != NULL); assert(callback(supplied_context, &traversal, subject) == traversal.allowed); }
@@ -93,5 +98,7 @@ int main(void)
     assert(traverse_calls == 2 && privilege_frees == 2 && subject_locks == 0);
     assert(!ext4win_notify_traverse(&context, NULL, &original_subject));
     assert(!ext4win_notify_traverse(&context, &traversal, NULL));
+    ext4win_notify_delete_pending(&sync, &list, &context);
+    assert(delete_pending_calls == 1);
     return 0;
 }

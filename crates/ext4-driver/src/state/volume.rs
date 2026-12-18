@@ -1900,6 +1900,14 @@ impl MountedVolumeAccess<'_> {
             .set_delete_pending(fcb, pending);
     }
 
+    /// Withdraws existing watches after accepting a directory SetInformation disposition.
+    /// No FCB ledger resource is held when the native completion can reenter the driver.
+    pub(crate) fn directory_disposition_accepted(&self, directory: DirectoryNodeId) {
+        self.volume
+            .directory_change_notifier
+            .directory_delete_pending(directory);
+    }
+
     /// Reports one committed namespace mutation through the mounted VCB notifier.
     pub(crate) fn report_directory_change(&self, change: DirectoryChange) {
         self.volume.report_directory_change(change);

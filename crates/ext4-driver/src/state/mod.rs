@@ -75,7 +75,6 @@ use control_device::DeviceExtensionHeader;
 pub(crate) use control_device::*;
 #[cfg(test)]
 use control_device::{ControlDeviceLifecycle, ControlDevicePhase, RetirementAdmission};
-use directory_notification::DirectoryNotificationDirectoryName;
 pub(crate) use directory_notification::*;
 #[cfg(test)]
 use file_control_block::NativeFileByteRange;

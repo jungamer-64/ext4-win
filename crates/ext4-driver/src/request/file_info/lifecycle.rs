@@ -502,14 +502,16 @@ fn cleanup_opened_volume(
     reason = "the active opened handle retains its mounted VCB through the cleanup transition"
 )]
 fn cleanup_directory_notification(opened_file: &OpenedObject<'_>) {
+    let Some(owner) = opened_file.directory_watch() else {
+        return;
+    };
     let volume = opened_file.volume();
     let vcb = unsafe {
         // SAFETY: The opened FILE_OBJECT keeps its FCB and mounted VCB alive
         // throughout cleanup, before the CCB context is released at close.
         volume.as_ref()
     };
-    vcb.directory_change_notifier()
-        .cleanup(opened_file.notification_context());
+    vcb.directory_change_notifier().cleanup(owner);
 }
 /// Detaches and releases heap-owned FCB and CCB pointers stored on a FILE_OBJECT.
 #[expect(
@@ -536,6 +538,9 @@ fn release_file_contexts(
         OpenedFileObject::Node(opened) => {
             let volume = opened.volume();
             let release_plan = opened.close_release_plan(close_kind);
+            if let CloseReleasePlan::CancelledOpen = release_plan {
+                cleanup_directory_notification(&opened);
+            }
             let file_object_address = file_object.address();
             let (fcb, handle) = opened.take_node_contexts();
             match release_plan {

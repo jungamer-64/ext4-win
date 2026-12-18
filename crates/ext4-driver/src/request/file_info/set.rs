@@ -824,7 +824,23 @@ fn apply_set_file_plan(
                 *pending_disposition = Some(pending);
                 SetFileResolution::PrepareDeletion { fcb, node }
             } else {
+                let directory = if let NodeId::Directory(directory) = node {
+                    request.with_active(|active| {
+                        let opened = OpenedObject::decode(active.current_stack()?.file_object()?)?;
+                        if opened.node() != node || opened.file_control_block_address() != fcb {
+                            return Err(DriverError::InternalInvariantViolation);
+                        }
+                        opened.mark_directory_watch_deleted();
+                        Ok(())
+                    })?;
+                    Some(directory)
+                } else {
+                    None
+                };
                 pending.publish(operations);
+                if let Some(directory) = directory {
+                    operations.directory_disposition_accepted(directory);
+                }
                 SetFileResolution::Complete(IrpCompletion::EMPTY)
             }
         }

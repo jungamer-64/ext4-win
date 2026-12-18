@@ -1322,10 +1322,6 @@ fn oplock_control_accepts_the_exact_directory_stream() {
 }
 
 #[test]
-#[expect(
-    unsafe_code,
-    reason = "the test reads the notification name descriptor through the raw pointer the live CCB publishes to FsRtl"
-)]
 fn opened_directory_reuses_a_stable_notification_name_descriptor() {
     let volume = NonNull::<VolumeControlBlock>::dangling();
     let fixture = test_file_control_block(volume, NodeId::Directory(DirectoryNodeId::ROOT));
@@ -1339,15 +1335,11 @@ fn opened_directory_reuses_a_stable_notification_name_descriptor() {
         core::ptr::addr_of_mut!(handle).cast(),
     );
     let result = with_active_file_object(&mut file, |file_object| {
-        let mut directory = OpenedDirectory::decode(file_object)?;
-        let first = directory.notification_directory_name()?;
-        let second = directory.notification_directory_name();
-        assert_eq!(second, Ok(first));
-        let descriptor = unsafe {
-            // SAFETY: The descriptor is owned by the live CCB and the test
-            // has not executed its cleanup or close transition.
-            first.as_ref()
-        };
+        let directory = OpenedDirectory::decode(file_object)?;
+        let first = directory.acquire_directory_watch()?;
+        let second = directory.acquire_directory_watch()?;
+        let descriptor = first.descriptor();
+        assert!(core::ptr::eq(descriptor, second.descriptor()));
         assert_eq!(descriptor.Length, descriptor.MaximumLength);
         assert!(!descriptor.Buffer.is_null());
         Ok(())

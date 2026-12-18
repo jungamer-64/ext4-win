@@ -399,7 +399,7 @@ unsafe extern "system" {
     ) -> wdk_sys::NTSTATUS;
 
     /// Transfers a live watch IRP to FsRtl with recursive completion marked until return.
-    /// The pinned sync/list and CCB context must outlive the registered watch.
+    /// The pinned sync/list and per-open watch owner must outlive the registered watch.
     pub(crate) fn ext4win_notify_register(
         sync: wdk_sys::PNOTIFY_SYNC,
         list: *mut wdk_sys::LIST_ENTRY,
@@ -409,6 +409,14 @@ unsafe extern "system" {
         subtree: u8,
         irp: wdk_sys::PIRP,
         subject: *mut wdk_sys::SECURITY_SUBJECT_CONTEXT,
+    );
+
+    /// Completes pending directory watches for the exact pinned watch key with delete-pending.
+    /// The caller retains the initialized sync/list and the key throughout the synchronous call.
+    pub(crate) fn ext4win_notify_delete_pending(
+        sync: wdk_sys::PNOTIFY_SYNC,
+        list: *mut wdk_sys::LIST_ENTRY,
+        context: wdk_sys::PVOID,
     );
 
     /// Checks one aligned descriptor against the callback's already-locked captured subject.

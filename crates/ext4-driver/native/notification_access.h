@@ -34,3 +34,9 @@ VOID NTAPI ext4win_notify_register(PNOTIFY_SYNC sync, PLIST_ENTRY list, PVOID co
     wdk_sys_notify_change_directory(sync, list, context, directory, subtree, FALSE, filter, irp,
         subject == NULL ? NULL : ext4win_notify_traverse, subject);
 }
+
+/* With no IRP, FsRtl completes pending watches for this exact opaque key. */
+VOID NTAPI ext4win_notify_delete_pending(PNOTIFY_SYNC sync, PLIST_ENTRY list, PVOID context)
+{
+    wdk_sys_notify_change_directory(sync, list, context, NULL, FALSE, FALSE, 0, NULL, NULL, NULL);
+}

@@ -1,14 +1,14 @@
 //! Directory-change registration, encoding, publication, and cleanup.
 
 use super::*;
+use core::cell::{Cell, RefCell};
+use ext4_shared::Shared;
 
 /// One validated directory-notification registration owned by a FILE_OBJECT.
 #[derive(Debug)]
 pub(crate) struct DirectoryNotificationRegistration {
-    /// Stable CCB-owned `UNICODE_STRING` retained by FsRtl until cleanup.
-    full_directory_name: NonNull<UNICODE_STRING>,
-    /// Stable unique CCB address that identifies the owning FILE_OBJECT to FsRtl.
-    context: NonNull<c_void>,
+    /// Exact notification identity retained until delegation to the volume notifier.
+    owner: DirectoryWatchOwner,
     /// Recursive observation is owned by this individual registration.
     subtree: bool,
     /// Supported Windows completion-filter bits.
@@ -18,17 +18,137 @@ pub(crate) struct DirectoryNotificationRegistration {
 impl DirectoryNotificationRegistration {
     /// Builds one registration after the request boundary has rejected unsupported semantics.
     pub(crate) const fn new(
-        full_directory_name: NonNull<UNICODE_STRING>,
-        context: NonNull<c_void>,
+        owner: DirectoryWatchOwner,
         completion_filter: wdk_sys::ULONG,
         subtree: bool,
     ) -> Self {
         Self {
-            full_directory_name,
-            context,
+            owner,
             completion_filter,
             subtree,
         }
+    }
+}
+
+/// Per-open notify admission, separate from the namespace link's cancellable disposition.
+/// Closing the open ends this state; canceling deletion does not reset it.
+#[derive(Debug)]
+pub(super) struct DirectoryWatchAdmission {
+    /// This open has already marked its directory for deletion through SetInformation.
+    disposition_deleted: Cell<bool>,
+}
+
+impl DirectoryWatchAdmission {
+    /// Starts before this open has issued any delete disposition.
+    pub(super) const fn new() -> Self {
+        Self {
+            disposition_deleted: Cell::new(false),
+        }
+    }
+
+    /// Closes notify admission for this open only, without changing the namespace link.
+    pub(super) fn mark_disposition_deleted(&self) {
+        self.disposition_deleted.set(true);
+    }
+
+    /// Applies the sticky disposition mark and the open's existing create-time policy.
+    /// Independent opens still follow the namespace admission gate while a link is pending.
+    /// # Errors
+    /// Returns delete-pending if this open itself marked the directory for deletion.
+    pub(super) fn require(&self, create: CreateDeletion) -> DriverResult<()> {
+        if self.disposition_deleted.get() || create != CreateDeletion::Retain {
+            Err(DriverError::DeletePending)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Owning reference to one open's distinct FsRtl key and retained name descriptor.
+/// The key is the pinned descriptor's address; its contents encode the watched directory.
+#[derive(Debug)]
+pub(crate) struct DirectoryWatchOwner {
+    /// Shared pin keeps the same descriptor live in the handle, register call and notifier.
+    name: Shared<Pin<Box<DirectoryNotificationDirectoryName>>>,
+}
+
+impl DirectoryWatchOwner {
+    /// Allocates a distinct watch identity for an open, reusing the existing synthetic encoding.
+    /// # Errors
+    /// Returns a name or shared allocation failure before any native registration.
+    pub(super) fn try_new(directory: DirectoryNodeId) -> DriverResult<Self> {
+        let name = Shared::try_new(DirectoryNotificationDirectoryName::try_new(directory)?)?;
+        Ok(Self { name })
+    }
+
+    /// Acquires one more owner without copying its pinned name storage.
+    /// # Errors
+    /// Returns reference exhaustion before native handoff.
+    pub(super) fn try_acquire(&self) -> DriverResult<Self> {
+        Ok(Self {
+            name: self.name.try_acquire()?,
+        })
+    }
+
+    /// Directory selected by the opened handle, independent of its namespace spelling.
+    fn directory(&self) -> DirectoryNodeId {
+        self.name.get().as_ref().get_ref().directory
+    }
+
+    /// Borrows the exact descriptor while at least this owner retains the pin.
+    pub(super) fn descriptor(&self) -> &UNICODE_STRING {
+        self.name.get().descriptor()
+    }
+
+    /// FsRtl compares this unique key but does not dereference it as a CCB.
+    fn key(&self) -> NonNull<c_void> {
+        NonNull::from(self.descriptor()).cast()
+    }
+}
+
+/// Conservative rundown index. FsRtl remains the authority for individual pending IRPs.
+/// An owner may stay indexed after the native watch completes on its own.
+struct DirectoryWatchOwners {
+    /// At most one owning reference per registered native key.
+    entries: DriverVec<DirectoryWatchOwner>,
+}
+
+impl DirectoryWatchOwners {
+    /// Starts with no native owners and no allocated rows.
+    const fn new() -> Self {
+        Self {
+            entries: DriverVec::new(),
+        }
+    }
+
+    /// Retains this exact owner before the IRP can leave the reactor.
+    /// # Errors
+    /// Returns allocation or reference exhaustion without transferring the IRP.
+    fn remember(&mut self, owner: &DirectoryWatchOwner) -> DriverResult<()> {
+        if !self.entries.iter().any(|entry| entry.key() == owner.key()) {
+            self.entries
+                .try_push_owned(owner.try_acquire()?)
+                .map_err(|failure| failure.into_parts().0)?;
+        }
+        Ok(())
+    }
+
+    /// Removes one open's authorization to appear in later directory-wide withdrawal.
+    fn forget(&mut self, owner: &DirectoryWatchOwner) -> Option<DirectoryWatchOwner> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.key() == owner.key())?;
+        self.entries.swap_remove(index)
+    }
+
+    /// Moves one existing owner out, so native completion never borrows this index.
+    fn take_from_directory(&mut self, directory: DirectoryNodeId) -> Option<DirectoryWatchOwner> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.directory() == directory)?;
+        self.entries.swap_remove(index)
     }
 }
 
@@ -214,8 +334,18 @@ impl DirectoryChange {
     }
 }
 
+/// Why the actor extracted a watch owner from the native-registration index.
+enum WatchRundown {
+    /// The open's terminal cleanup consumes its native watch.
+    HandleCleanup,
+    /// A SetInformation accepted directory deletion before removing the name.
+    DeletePending,
+}
+
 /// Opaque FsRtl notification list owned by one mounted VCB.
 pub(crate) struct DirectoryChangeNotifier {
+    /// Sole actor's owners, released before synchronous native completion.
+    watch_owners: RefCell<DirectoryWatchOwners>,
     /// Native list and synchronization object, initialized only after the VCB has a stable Box
     /// allocation. FsRtl synchronizes access to the opaque list internally.
     #[cfg(not(test))]
@@ -240,6 +370,7 @@ impl DirectoryChangeNotifier {
         #[cfg(not(test))]
         {
             Self {
+                watch_owners: RefCell::new(DirectoryWatchOwners::new()),
                 native: UnsafeCell::new(NativeDirectoryChangeNotifier {
                     sync: core::ptr::null_mut(),
                     list_head: LIST_ENTRY {
@@ -252,7 +383,9 @@ impl DirectoryChangeNotifier {
         }
         #[cfg(test)]
         {
-            Self {}
+            Self {
+                watch_owners: RefCell::new(DirectoryWatchOwners::new()),
+            }
         }
     }
 
@@ -324,12 +457,22 @@ impl DirectoryChangeNotifier {
         Ok(())
     }
 
+    /// Keeps the exact native owner after registration may transfer the IRP.
+    /// # Errors
+    /// Returns allocation or reference exhaustion before the caller transfers the IRP.
+    pub(crate) fn retain_registration(
+        &self,
+        registration: &DirectoryNotificationRegistration,
+    ) -> DriverResult<()> {
+        self.watch_owners.borrow_mut().remember(&registration.owner)
+    }
+
     /// Gives one queued directory-change IRP to FsRtl for pending completion.
     #[cfg_attr(
         not(test),
         expect(
             unsafe_code,
-            reason = "registration transfers the raw IRP and CCB context to FsRtl together with the VCB's native list and synchronization pointer"
+            reason = "registration transfers the raw IRP and pinned per-open descriptor to FsRtl with the VCB's native synchronization state"
         )
     )]
     pub(crate) fn register(
@@ -354,12 +497,14 @@ impl DirectoryChangeNotifier {
             unsafe {
                 // SAFETY: The IRP was removed from the driver queue and its
                 // unique completion owner is intentionally transferring it to
-                // FsRtl. The registration context is a live CCB pointer.
+                // FsRtl. The retained watch owner keeps both key and descriptor pinned.
                 ffi::ext4win_notify_register(
                     sync,
                     list_head,
-                    registration.context.as_ptr(),
-                    registration.full_directory_name.as_ptr().cast(),
+                    registration.owner.key().as_ptr(),
+                    NonNull::from(registration.owner.descriptor())
+                        .as_ptr()
+                        .cast(),
                     registration.completion_filter,
                     u8::from(registration.subtree),
                     target.into_raw_irp(),
@@ -371,19 +516,11 @@ impl DirectoryChangeNotifier {
         #[cfg(test)]
         {
             let DirectoryNotificationRegistration {
-                full_directory_name,
-                context,
+                owner,
                 completion_filter,
                 subtree,
             } = registration;
-            core::hint::black_box((
-                target,
-                full_directory_name,
-                context,
-                completion_filter,
-                subtree,
-                subject,
-            ));
+            core::hint::black_box((target, owner, completion_filter, subtree, subject));
             STATUS_SUCCESS
         }
     }
@@ -446,42 +583,65 @@ impl DirectoryChangeNotifier {
         }
     }
 
-    /// Cancels and releases notification state owned by one cleaned-up FILE_OBJECT.
+    /// Completes the accepted directory deletion's existing watches with delete-pending.
+    /// The ledger already published the namespace state; this does not own or repeat deletion.
+    pub(super) fn directory_delete_pending(&self, directory: DirectoryNodeId) {
+        loop {
+            let owner = self
+                .watch_owners
+                .borrow_mut()
+                .take_from_directory(directory);
+            let Some(owner) = owner else { return };
+            self.finish_native_watch(&owner, WatchRundown::DeletePending);
+        }
+    }
+
+    /// Ends one open's rundown obligation, if still held by this notifier.
+    pub(crate) fn cleanup(&self, owner: &DirectoryWatchOwner) {
+        let retained = self.watch_owners.borrow_mut().forget(owner);
+        if let Some(retained) = retained {
+            self.finish_native_watch(&retained, WatchRundown::HandleCleanup);
+        }
+    }
+
+    /// Completes or clears the exact native key after extracting its owning index entry.
     #[cfg_attr(
         not(test),
         expect(
             unsafe_code,
-            reason = "cleanup passes the raw CCB context with the VCB's native list and synchronization pointer to FsRtl"
+            reason = "the extracted owner pins the key and the mounted actor retains the native notify list through synchronous completion"
         )
     )]
-    pub(crate) fn cleanup(&self, context: NonNull<c_void>) {
+    fn finish_native_watch(&self, owner: &DirectoryWatchOwner, rundown: WatchRundown) {
         #[cfg(not(test))]
-        {
-            if !self.initialized {
-                return;
-            }
+        if self.initialized {
             let native = self.native.get();
             let sync = unsafe {
-                // SAFETY: `initialized` guarantees FsRtl populated this
-                // mounted VCB's synchronization pointer.
+                // SAFETY: Initialization populated the mounted notifier's retained sync pointer.
                 (*native).sync
             };
-            let list_head = unsafe {
-                // SAFETY: The native storage stays pinned inside the mounted
-                // VCB and FsRtl synchronizes access to the list links.
+            let list = unsafe {
+                // SAFETY: The pinned notifier owns this list head for the actor's lifetime.
                 core::ptr::addr_of_mut!((*native).list_head)
             };
+            let key = owner.key().as_ptr();
+            if let WatchRundown::DeletePending = rundown {
+                unsafe {
+                    // SAFETY: Owner pins this exact FsRtl key and no index or ledger borrow
+                    // survives extraction. The documented NULL-IRP path completes the watches.
+                    ffi::ext4win_notify_delete_pending(sync, list, key);
+                }
+            }
             unsafe {
-                // SAFETY: The CCB pointer uniquely identifies the FILE_OBJECT
-                // being cleaned up and stays alive until its later close IRP.
-                wdk_sys::file_system::notify_cleanup(sync, list_head, context.as_ptr());
+                // SAFETY: The same owner and initialized list remain live. Clearing the old
+                // native state also allows other opens to register after disposition cancellation.
+                wdk_sys::file_system::notify_cleanup(sync, list, key);
             }
         }
         #[cfg(test)]
-        {
-            let _context = context;
-        }
+        core::hint::black_box((owner, rundown));
     }
+
     /// Completes all pending directory watches when filesystem admission terminates. The notifier remains
     /// initialized so later per-handle cleanup is idempotent and final teardown can join it.
     #[cfg_attr(
@@ -492,6 +652,7 @@ impl DirectoryChangeNotifier {
         )
     )]
     pub(super) fn cleanup_all(&self) {
+        let _owners = self.watch_owners.replace(DirectoryWatchOwners::new());
         #[cfg(not(test))]
         {
             if !self.initialized {
@@ -554,6 +715,8 @@ impl fmt::Debug for DirectoryChangeNotifier {
 /// Stable synthetic directory name used only for FsRtl's lexical watcher matching.
 #[derive(Debug)]
 pub(super) struct DirectoryNotificationDirectoryName {
+    /// Directory authenticated for this watch at open admission.
+    directory: DirectoryNodeId,
     /// UTF-16 `\\` followed by four private inode-identity code units.
     units: [u16; DIRECTORY_NOTIFICATION_DIRECTORY_UNITS],
     /// FsRtl retains this descriptor pointer until the CCB cleanup transition.
@@ -574,6 +737,7 @@ impl DirectoryNotificationDirectoryName {
             .map_err(|_| DriverError::InvalidBufferSize)?;
         let mut name = memory::boxed_try_with(|| {
             Ok(Self {
+                directory,
                 units,
                 string: UNICODE_STRING {
                     Length: byte_length,
@@ -601,8 +765,8 @@ impl DirectoryNotificationDirectoryName {
     }
 
     /// Returns the stable descriptor address retained by FsRtl.
-    pub(super) fn descriptor(&self) -> NonNull<UNICODE_STRING> {
-        NonNull::from(&self.string)
+    fn descriptor(&self) -> &UNICODE_STRING {
+        &self.string
     }
 }
 
@@ -912,6 +1076,77 @@ mod tests {
             &ext4_security::IdentityMap::empty(),
             wdk_sys::FILE_TRAVERSE,
         )?)
+    }
+
+    #[test]
+    fn notify_delete_mark_is_per_open_and_survives_disposition_cancellation() {
+        let deleting = DirectoryWatchAdmission::new();
+        let independent = DirectoryWatchAdmission::new();
+        assert_eq!(deleting.require(CreateDeletion::Retain), Ok(()));
+        assert_eq!(
+            deleting.require(CreateDeletion::DeleteOnClose),
+            Err(DriverError::DeletePending)
+        );
+
+        deleting.mark_disposition_deleted();
+        // This condition has no mutable link bit to clear on disposition cancellation.
+        assert_eq!(
+            deleting.require(CreateDeletion::Retain),
+            Err(DriverError::DeletePending)
+        );
+        assert_eq!(independent.require(CreateDeletion::Retain), Ok(()));
+    }
+
+    #[test]
+    fn notification_rundown_keeps_distinct_open_owners_and_allows_reregistration()
+    -> DriverResult<()> {
+        let notifier = DirectoryChangeNotifier::uninitialized();
+        let first = DirectoryWatchOwner::try_new(DirectoryNodeId::ROOT)?;
+        let second = DirectoryWatchOwner::try_new(DirectoryNodeId::ROOT)?;
+        assert_ne!(first.key(), second.key());
+        let first_registration = DirectoryNotificationRegistration::new(
+            first.try_acquire()?,
+            wdk_sys::FILE_NOTIFY_CHANGE_FILE_NAME,
+            false,
+        );
+        let second_registration = DirectoryNotificationRegistration::new(
+            second.try_acquire()?,
+            wdk_sys::FILE_NOTIFY_CHANGE_DIR_NAME,
+            true,
+        );
+        notifier.retain_registration(&first_registration)?;
+        notifier.retain_registration(&first_registration)?;
+        notifier.retain_registration(&second_registration)?;
+        assert_eq!(notifier.watch_owners.borrow().entries.len(), 2);
+
+        notifier.cleanup(&second);
+        assert_eq!(notifier.watch_owners.borrow().entries.len(), 1);
+        notifier.directory_delete_pending(DirectoryNodeId::ROOT);
+        notifier.directory_delete_pending(DirectoryNodeId::ROOT);
+        assert!(notifier.watch_owners.borrow().entries.is_empty());
+
+        // After a mutable deletion is canceled, an independent open can reuse its key.
+        notifier.retain_registration(&first_registration)?;
+        assert_eq!(notifier.watch_owners.borrow().entries.len(), 1);
+        notifier.cleanup_all();
+        notifier.cleanup(&first);
+        assert!(notifier.watch_owners.borrow().entries.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn withdrawn_notification_owner_retains_the_exact_descriptor() -> DriverResult<()> {
+        let mut owners = DirectoryWatchOwners::new();
+        let registered = DirectoryWatchOwner::try_new(DirectoryNodeId::ROOT)?;
+        let key = registered.key();
+        owners.remember(&registered)?;
+        let pending = owners
+            .take_from_directory(DirectoryNodeId::ROOT)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        drop(registered);
+        assert_eq!(pending.key(), key);
+        assert!(owners.take_from_directory(DirectoryNodeId::ROOT).is_none());
+        Ok(())
     }
 
     #[test]

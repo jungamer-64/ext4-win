@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::irp::FinalizationRequest;
-use core::cell::Ref;
+use core::cell::{OnceCell, Ref};
 
 /// Core-owned live-directory continuation stored directly in the CCB.
 pub(crate) type DirectoryCursor = DirectoryScanCursor;
@@ -845,15 +845,6 @@ impl HandleDeletion {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
-/// FsRtl directory-name descriptor lifecycle for one opened handle.
-enum DirectoryNotificationName {
-    /// No directory notification IRP has required a stable name yet.
-    Unregistered,
-    /// FsRtl may retain this descriptor until the FILE_OBJECT cleanup transition.
-    Registered(Pin<Box<DirectoryNotificationDirectoryName>>),
-}
-
 /// One-way record that cleanup owns this handle's pending share removal.
 #[derive(Debug)]
 struct HandleReleaseMark {
@@ -905,8 +896,10 @@ pub(super) struct OpenedHandleState {
     data_transfer_mode: DataTransferMode,
     /// Normalized-name disclosure authority retained from create.
     normalized_name_access: NormalizedNameAccess,
-    /// Stable FsRtl directory-name descriptor, retained even if the opened node changes kind.
-    directory_notification_name: UnsafeCell<DirectoryNotificationName>,
+    /// Notify-only admission for this exact open; never a second namespace deletion state.
+    directory_watch_admission: DirectoryWatchAdmission,
+    /// Stable per-open watch identity, created only if directory notification is requested.
+    directory_watch: OnceCell<DirectoryWatchOwner>,
     /// FILE_OBJECT-local continuation for ordinary EA enumeration.
     ea_cursor: UnsafeCell<EaCursor>,
     /// FILE_OBJECT-local user quota scan position, independent of directory and EA cursors.
@@ -934,7 +927,8 @@ impl OpenedHandleState {
             namespace_replacement,
             data_transfer_mode,
             normalized_name_access,
-            directory_notification_name: UnsafeCell::new(DirectoryNotificationName::Unregistered),
+            directory_watch_admission: DirectoryWatchAdmission::new(),
+            directory_watch: OnceCell::new(),
             ea_cursor: UnsafeCell::new(EaCursor::START),
             quota_cursor: QuotaCursor::new(),
             timestamps: HandleTimestampState::new(),
@@ -998,33 +992,25 @@ impl OpenedHandleState {
         self.data_transfer_mode
     }
 
-    /// Reuses the descriptor retained by FsRtl or pins a synthetic name on the first request.
+    /// Reuses this open's native watch key or installs its first pinned owner.
+    /// The reactor serializes registration and cleanup for this open.
     /// # Errors
-    ///
-    /// A failed name preparation leaves the CCB unregistered. Reusing an installed descriptor
-    /// does not allocate or re-encode the directory identity.
-    #[expect(
-        unsafe_code,
-        reason = "the notification name lives in a CCB cell whose address FsRtl retains, so it is written in place outside Rust borrowing under the device lane"
-    )]
-    fn ensure_directory_notification_name(
+    /// Returns delete-pending for this open, or allocation/reference exhaustion without handoff.
+    fn acquire_directory_watch(
         &self,
         directory: DirectoryNodeId,
-    ) -> DriverResult<NonNull<UNICODE_STRING>> {
-        let notification_name = unsafe {
-            // SAFETY: The device operation lane serializes notification registration. Cleanup
-            // passes only the stable CCB address to FsRtl and does not access this cell.
-            &mut *self.directory_notification_name.get()
-        };
-        match notification_name {
-            DirectoryNotificationName::Registered(name) => Ok(name.descriptor()),
-            DirectoryNotificationName::Unregistered => {
-                let name = DirectoryNotificationDirectoryName::try_new(directory)?;
-                let descriptor = name.descriptor();
-                *notification_name = DirectoryNotificationName::Registered(name);
-                Ok(descriptor)
-            }
+    ) -> DriverResult<DirectoryWatchOwner> {
+        self.directory_watch_admission
+            .require(self.create_deletion())?;
+        if self.directory_watch.get().is_none() {
+            self.directory_watch
+                .set(DirectoryWatchOwner::try_new(directory)?)
+                .map_err(|_| DriverError::InternalInvariantViolation)?;
         }
+        self.directory_watch
+            .get()
+            .ok_or(DriverError::InternalInvariantViolation)?
+            .try_acquire()
     }
 }
 
@@ -1157,17 +1143,6 @@ impl OpenedHandle {
     /// Returns retained `FILE_WRITE_ATTRIBUTES` authority.
     const fn file_attributes_write_access(&self) -> FileAttributesWriteAccess {
         self.state.file_attributes_write_access()
-    }
-
-    /// Returns the stable CCB-owned descriptor needed by FsRtl directory notifications.
-    /// # Errors
-    ///
-    /// Returns an error when the descriptor allocation fails on its first registration.
-    fn ensure_directory_notification_name(
-        &self,
-        directory: DirectoryNodeId,
-    ) -> DriverResult<NonNull<UNICODE_STRING>> {
-        self.state.ensure_directory_notification_name(directory)
     }
 
     /// Returns the kind-specific handle state.
@@ -1695,20 +1670,17 @@ impl<'owner> OpenedObject<'owner> {
         }
     }
 
-    /// Returns the unique CCB address used as the FsRtl notification owner context.
-    pub(crate) const fn notification_context(&self) -> NonNull<c_void> {
-        self.handle.cast()
+    /// Latches notify rejection on the open that issued an accepted directory disposition.
+    pub(crate) fn mark_directory_watch_deleted(&self) {
+        self.handle()
+            .state
+            .directory_watch_admission
+            .mark_disposition_deleted();
     }
 
-    /// Returns the stable CCB-owned directory name retained by FsRtl after registration.
-    /// # Errors
-    ///
-    /// Returns an error when the descriptor allocation fails on its first registration.
-    fn ensure_directory_notification_name(
-        &self,
-        directory: DirectoryNodeId,
-    ) -> DriverResult<NonNull<UNICODE_STRING>> {
-        self.handle().ensure_directory_notification_name(directory)
+    /// Borrows the exact native watch owner for handle cleanup.
+    pub(crate) fn directory_watch(&self) -> Option<&DirectoryWatchOwner> {
+        self.handle().state.directory_watch.get()
     }
 
     /// Returns the decoded per-handle state.
@@ -2185,22 +2157,16 @@ impl<'owner> OpenedDirectory<'owner> {
         self.id
     }
 
-    /// Returns the stable CCB-owned name descriptor retained by FsRtl notification records.
+    /// Acquires the same pinned owner for every watch on this directory open.
     /// # Errors
-    ///
-    /// Returns an error when the descriptor allocation fails on its first registration.
-    pub(crate) fn notification_directory_name(&mut self) -> DriverResult<NonNull<UNICODE_STRING>> {
-        self.opened.ensure_directory_notification_name(self.id)
+    /// Returns delete-pending for this open, or allocation/reference exhaustion before handoff.
+    pub(crate) fn acquire_directory_watch(&self) -> DriverResult<DirectoryWatchOwner> {
+        self.opened.handle().state.acquire_directory_watch(self.id)
     }
 
     /// Returns the mounted VCB pointer owning this opened directory.
     pub(crate) fn volume(&self) -> NonNull<VolumeControlBlock> {
         self.opened.volume()
-    }
-
-    /// Returns the unique CCB address used as the FsRtl notification owner context.
-    pub(crate) const fn notification_context(&self) -> NonNull<c_void> {
-        self.opened.notification_context()
     }
 
     /// Returns shared search state whose transitions are serialized by the FILE_OBJECT lane.

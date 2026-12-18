@@ -1667,7 +1667,10 @@ impl OwnedIrp {
         let subject = match notifier
             .ensure_registration_ready()
             .and_then(|()| context.into_notification_subject())
-        {
+            .and_then(|subject| {
+                notifier.retain_registration(&registration)?;
+                Ok(subject)
+            }) {
             Ok(subject) => subject,
             Err(error) => {
                 let completion = IrpCompletion::from_error(error);
