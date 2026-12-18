@@ -223,6 +223,34 @@ impl<'transcript> OperationDevice<'transcript> {
         cache.resident_range(block, 0..width)
     }
 
+    /// Borrows a complete filesystem metadata read already retained with this disabled pass's
+    /// stamp. A missing or ineligible read leaves the original stamped request and copy in place.
+    pub(crate) fn retained_uncached_metadata_block(
+        &self,
+        block: BlockAddress,
+        block_size: BlockSize,
+    ) -> Option<&[u8]> {
+        let cache = self
+            .cache
+            .as_ref()
+            .filter(|cache| !cache.enabled() && cache.block_size() == block_size)?;
+        if self.transcript.target != StorageTarget::Filesystem
+            || !self.exact_reads_are_passthrough()
+        {
+            return None;
+        }
+        let offset = block_size.offset_of(block).ok()?;
+        let width = usize::try_from(block_size.bytes()).ok()?;
+        validate_device_range(self.transcript.len(), offset, width).ok()?;
+        // Look at the same first exact retained match the copying metadata read would use.
+        let read = self
+            .transcript
+            .completed_reads
+            .iter()
+            .find(|read| read.offset == offset && read.bytes.len() == width)?;
+        (read.stamp == Some(cache.stamp())).then_some(read.bytes.as_slice())
+    }
+
     /// Borrows an inode's exact span only inside one already registered filesystem block.
     /// The inode range, not the complete backing block, must be inside the device.
     pub(crate) fn resident_inode_record(
@@ -1124,6 +1152,85 @@ mod tests {
         let device = OperationDevice::with_overlay(&mut short, &EmptyOverlay, Some(cache));
         assert_eq!(device.resident_metadata_block(block, size), None);
         assert!(matches!(short.read, TranscriptRead::Idle));
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_metadata_borrows_only_the_original_complete_read() -> Result<()> {
+        use crate::disk::block_cache::{CacheReuse, CacheStorage};
+
+        let size = BlockSize::from_superblock_log(0)?;
+        let block = BlockAddress::new(1);
+        let offset = size.offset_of(block)?;
+        let stamp = CacheReadStamp::new(1, 2, 3);
+        let mut transcript =
+            StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(4096));
+        let disabled = |stamp| BlockCacheAccess::new(CacheReuse::Disabled, stamp, size);
+        let mut copied = [0; 1024];
+        {
+            let mut device = OperationDevice::with_overlay(
+                &mut transcript,
+                &EmptyOverlay,
+                Some(disabled(stamp)),
+            );
+            assert_eq!(device.retained_uncached_metadata_block(block, size), None);
+            assert_eq!(
+                device.read_metadata_exact_at(offset, &mut copied),
+                Err(Error::OperationSuspended)
+            );
+        }
+        let mut request = transcript.take_pending_request()?;
+        assert_eq!(request.offset(), Some(offset));
+        assert_eq!(request.byte_count(), 1024);
+        let StorageRequest::Read { buffer, .. } = &mut request else {
+            return Err(Error::DeviceIo);
+        };
+        let original = buffer.as_ptr();
+        buffer.fill(0x42);
+        transcript.complete(StorageCompletion::success(
+            CompletedStorageTransfer::from_request(request),
+            1024,
+        ))?;
+        {
+            let mut device = OperationDevice::with_overlay(
+                &mut transcript,
+                &EmptyOverlay,
+                Some(disabled(stamp)),
+            );
+            let retained = device
+                .retained_uncached_metadata_block(block, size)
+                .ok_or(Error::DeviceIo)?;
+            assert_eq!(retained.as_ptr(), original);
+            assert_eq!(retained, [0x42; 1024].as_slice());
+            device.read_metadata_exact_at(offset, &mut copied)?;
+            assert_ne!(copied.as_ptr(), original);
+            assert_eq!(copied, [0x42; 1024]);
+        }
+        let newer = CacheReadStamp::new(1, 2, 4);
+        let mut device =
+            OperationDevice::with_overlay(&mut transcript, &EmptyOverlay, Some(disabled(newer)));
+        assert_eq!(device.retained_uncached_metadata_block(block, size), None);
+        device.read_metadata_exact_at(offset, &mut copied)?;
+        assert_eq!(copied, [0x42; 1024]);
+
+        let mut device = OperationDevice::with_overlay(
+            &mut transcript,
+            &DescriptorOverlay,
+            Some(disabled(stamp)),
+        );
+        assert_eq!(device.retained_uncached_metadata_block(block, size), None);
+        device.read_metadata_exact_at(offset, &mut copied)?;
+        assert_eq!(copied.get(32..64), Some([0x6b; 32].as_slice()));
+
+        let mut storage = CacheStorage::try_new(size, 8192)?;
+        let enabled = BlockCacheAccess::new(CacheReuse::Register(&mut storage), stamp, size);
+        let device = OperationDevice::with_overlay(&mut transcript, &EmptyOverlay, Some(enabled));
+        assert_eq!(device.retained_uncached_metadata_block(block, size), None);
+        assert_eq!(transcript.completed_reads.len(), 1);
+        let read = transcript.completed_reads.first().ok_or(Error::DeviceIo)?;
+        assert_eq!(read.bytes.as_ptr(), original);
+        assert_eq!(read.stamp, Some(stamp));
+        assert_eq!(read.bytes, [0x42; 1024]);
         Ok(())
     }
 

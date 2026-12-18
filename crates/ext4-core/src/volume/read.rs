@@ -890,13 +890,18 @@ impl EpochReadView<'_, '_> {
         start: u32,
     ) -> Result<Vec<DirectoryRecord>> {
         let physical = self.directory_logical_block_address(inode, tree, logical)?;
+        let block_size = self.superblock.block_size();
         if self.tracks_read_observations()
             && !inode.protection().is_encrypted()
             && !inode.protection().is_verity()
             && !inode.flags().has_casefold()
             && let Some(bytes) = self
                 .device
-                .resident_metadata_block(physical, self.superblock.block_size())
+                .resident_metadata_block(physical, block_size)
+                .or_else(|| {
+                    self.device
+                        .retained_uncached_metadata_block(physical, block_size)
+                })
             && let Ok(records) = DirectoryBlock::records_from_image(
                 bytes,
                 self.directory_checksum(inode),
@@ -906,7 +911,7 @@ impl EpochReadView<'_, '_> {
         {
             return Ok(records);
         }
-        // A failed resident probe still uses the copying path's original error order.
+        // An unavailable or unparseable borrow leaves the original owned read unchanged.
         self.read_mapped_directory_block(inode, physical)?
             .records_from(start)
     }
