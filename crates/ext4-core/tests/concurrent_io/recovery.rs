@@ -852,6 +852,77 @@ fn no_load_reads_an_empty_orphan_extent_in_physical_order() -> Result<()> {
     Ok(())
 }
 
+/// Runs the close protocol against the RAM disk while observing every lower request.
+fn observe_orphan_tracker_close(
+    fixture: &mut Fixture,
+    mut observe: impl FnMut(&StorageRequest) -> Result<()>,
+) -> Result<()> {
+    let mut step = Box::try_new(CleanCloseOperation::new(&fixture.profile))
+        .map_err(|_| Error::OutOfMemory)?
+        .start(&fixture.coordinator, Ext4Timestamp::from_seconds(19));
+    loop {
+        step = match step {
+            CleanCloseTransition::SubmitLower { request, suspended } => {
+                observe(&request)?;
+                suspended.advance(fixture.disk.complete(request)?)
+            }
+            CleanCloseTransition::Complete(result) => return result.map(|_| ()),
+        };
+    }
+}
+
+#[test]
+fn clean_close_leaves_the_active_marker_when_the_tracker_is_occupied() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    prepare_tracker_extent(&mut fixture)?;
+    let (offsets, seed) = install_fixture_orphan_tracker(&mut fixture.disk, fixture.a)?;
+    for offset in offsets {
+        fixture_put_tracker_block(
+            &mut fixture.disk,
+            offset,
+            fixture_tracker_block(offset, seed, 0)?,
+        )?;
+    }
+    fixture.remount()?;
+    let active_features = fixture_u32(&fixture.disk.filesystem, 1124)?;
+    assert_ne!(active_features & 0x0001_0000, 0);
+    let [first, second] = offsets;
+    let occupied = fixture_tracker_block(second, seed, NodeId::File(fixture.b).inode().as_u32())?;
+    // Model a valid committed, unfinished truncation in the last block of this active session.
+    // The fixture supplies the postimage; no runtime insertion is implemented by close.
+    fixture_put_tracker_block(&mut fixture.disk, second, occupied)?;
+    let effects = fixture.disk.storage_effects;
+    let mut track_reads = offsets.into_iter();
+    assert_eq!(
+        observe_orphan_tracker_close(&mut fixture, |request| {
+            let StorageRequest::Read { offset, .. } = request else {
+                return Err(Error::DeviceIo);
+            };
+            let offset = usize::try_from(offset.get()).map_err(|_| Error::DeviceRange)?;
+            if offset == first || offset == second {
+                assert_eq!(track_reads.next(), Some(offset));
+            }
+            Ok(())
+        }),
+        Err(Error::InvalidOrphanTracking),
+    );
+    assert_eq!(track_reads.next(), None);
+    assert_eq!(fixture.disk.storage_effects, effects);
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, 1124)?,
+        active_features
+    );
+    assert_eq!(
+        fixture
+            .disk
+            .filesystem
+            .get(second..)
+            .and_then(|bytes| bytes.get(..4096)),
+        Some(occupied.as_slice()),
+    );
+    Ok(())
+}
+
 #[test]
 fn orphan_file_cleanup_preserves_a_linked_extent_without_a_tail() -> Result<()> {
     let mut fixture = Fixture::new()?;
@@ -904,6 +975,23 @@ fn orphan_file_cleanup_preserves_a_linked_extent_without_a_tail() -> Result<()> 
             Ok(())
         })?;
     }
+    let mut track_reads = offsets.into_iter();
+    observe_orphan_tracker_close(&mut fixture, |request| {
+        if let StorageRequest::Read { offset, .. } = request {
+            let offset = usize::try_from(offset.get()).map_err(|_| Error::DeviceRange)?;
+            if offsets.contains(&offset) {
+                assert_eq!(track_reads.next(), Some(offset));
+            }
+        } else {
+            assert_eq!(track_reads.len(), 0);
+        }
+        Ok(())
+    })?;
+    assert_eq!(track_reads.next(), None);
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, 1124)? & 0x0001_0000,
+        0
+    );
     Ok(())
 }
 

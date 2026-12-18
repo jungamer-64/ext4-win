@@ -2,9 +2,11 @@
 
 use alloc::boxed::Box;
 
+use super::orphan::ValidatedOrphanInventory;
 use super::session::{MountIdentity, MountedProfile, MutationCoordinatorState};
 use super::session_marker::prepare_session_checkpoint;
 use super::transaction::{StorageRequestSequence, StorageRequestSequenceStep};
+use super::view::EpochReadView;
 use crate::disk::block::BlockSize;
 use crate::disk::storage::{OperationDevice, StorageTarget, StorageTranscript};
 use crate::disk_format::inode::Ext4Timestamp;
@@ -96,7 +98,8 @@ impl CleanCloseOperation {
     }
 
     /// Starts finalization using the latest drained journal cursor and current wall clock.
-    /// A failure after submission can leave a committed close for subsequent mount recovery;
+    /// A pending orphan-file entry prevents clearing the session marker.
+    /// A failure after a write can leave a committed close for subsequent mount recovery;
     /// the host must retain exclusion and must not retry an uncertain close.
     #[must_use]
     pub fn start(
@@ -159,6 +162,11 @@ impl CleanCloseOperation {
                             WriteSessionState::Closed,
                             preparation.unix_seconds,
                         )?;
+                        require_empty_close_tracker(
+                            OperationDevice::new(&mut self.filesystem),
+                            &raw,
+                        )?;
+                        let mut device = OperationDevice::new(&mut self.filesystem);
                         let flushes = [StorageTarget::Filesystem, StorageTarget::ExternalJournal];
                         let flush_before =
                             if self.journal_target == Some(StorageTarget::ExternalJournal) {
@@ -214,4 +222,22 @@ impl CleanCloseOperation {
             }
         }
     }
+}
+
+/// Checks the drained home tracker against the exact closed primary that will be submitted.
+/// No runtime ownership is acquired. The closed primary clears the orphan-present marker,
+/// so even a valid occupied slot must prevent the first close flush or write.
+/// # Errors
+/// Returns a nonempty-tracker error or a primary, allocation, authentication or read failure.
+#[inline(never)]
+fn require_empty_close_tracker(device: OperationDevice<'_>, raw: &[u8]) -> Result<()> {
+    let closed = Superblock::parse_read_write(raw)?;
+    if closed.orphan_file().is_some() {
+        let keys = crate::FscryptKeySet::empty();
+        let mut view = EpochReadView::recovery(device, closed, &keys, None);
+        if !ValidatedOrphanInventory::observe_file(&mut view)? {
+            return Err(Error::InvalidOrphanTracking);
+        }
+    }
+    Ok(())
 }
