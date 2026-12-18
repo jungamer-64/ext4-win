@@ -1280,6 +1280,100 @@ fn require_retained_tail(
     })
 }
 
+/// Resolves one retained retirement while preserving a caller's stable event clock across reads.
+fn resolve_retained_retirement_at(
+    fixture: &mut Fixture,
+    reclaim: &RetainedFileReclaim,
+    ticket: u64,
+    clock: Ext4Timestamp,
+) -> Result<ResolvedMutation> {
+    let mut operation = MutationResolveOperation::new(&fixture.profile);
+    let mut event = StorageEvent::Admitted;
+    let mut cache = MetadataCache::default();
+    loop {
+        let mut ready = operation.accept(event)?;
+        let result = {
+            let mut pass = ready.begin_pass(
+                fixture
+                    .coordinator
+                    .mutation_context(cache.access(&fixture.epoch))?,
+                clock,
+                fixture.crypto.as_mut(),
+            )?;
+            pass.reclaim_retained_file(reclaim)
+                .and_then(|()| pass.resolve(ticket, &fixture.coordinator))
+        };
+        match ready.finish(result) {
+            MutationResolveTransition::SubmitLower { request, suspended } => {
+                event = StorageEvent::StorageCompleted(fixture.disk.complete(request)?);
+                operation = suspended;
+            }
+            MutationResolveTransition::Complete(result) => {
+                let MutationResolution::Changed(change) = result? else {
+                    return Err(Error::DeviceIo);
+                };
+                return Ok(change);
+            }
+        }
+    }
+}
+
+#[test]
+fn retained_reclaim_records_its_later_retirement_time() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let inode = NodeId::File(fixture.b);
+    let (owner, checkpoint, [tracker, _]) = publish_test_retained_file(&mut fixture)?;
+    fixture.epoch = fixture.disk.checkpoint_mutation(
+        &mut fixture.coordinator,
+        &mut fixture.cache,
+        fixture.epoch,
+        checkpoint,
+    )?;
+    let inode_offset = fixture_inode_offset(&fixture.disk, inode)?;
+    let ctime = inode_offset.checked_add(12).ok_or(Error::DeviceRange)?;
+    let deletion = inode_offset.checked_add(20).ok_or(Error::DeviceRange)?;
+    let original_ctime = fixture_u32(&fixture.disk.filesystem, ctime)?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, deletion)?, 0);
+    let reclaim = owner
+        .into_reclaim(&fixture.coordinator)
+        .map_err(|(error, _owner)| error)?;
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let event_seconds = 9_331_200;
+    assert_ne!(original_ctime, event_seconds);
+    let clock = Ext4Timestamp::new(i64::from(event_seconds), 0)?;
+    let resolved = resolve_retained_retirement_at(&mut fixture, &reclaim, ticket, clock)?;
+    let prepared = resolved
+        .reserve(
+            fixture.coordinator.grant_intent(ticket),
+            &fixture.coordinator,
+        )?
+        .prepare_commit(
+            fixture
+                .coordinator
+                .acquire_commit(ticket)?
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache,
+        )?;
+    fixture.epoch = fixture.disk.commit(
+        &mut fixture.coordinator,
+        &mut fixture.cache,
+        ticket,
+        prepared,
+    )?;
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, ctime)?,
+        original_ctime
+    );
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, deletion)?,
+        event_seconds
+    );
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, tracker)?, 0);
+    observe_orphan_tracker_close(&mut fixture, |_| Ok(()))
+}
+
 #[test]
 fn reclaim_authority_survives_another_owner_in_the_same_tracker_block() -> Result<()> {
     let mut fixture = Fixture::new()?;
@@ -1632,7 +1726,15 @@ fn restart_before_retained_checkpoint_replays_then_reclaims_the_orphan() -> Resu
     let free = fixture.epoch.geometry().free_cluster_count();
     // The tracker is still absent at home: the next mount must replay the real committed journal.
     assert_eq!(fixture_u32(&fixture.disk.filesystem, tracker)?, 0);
+    let at = fixture_inode_offset(&fixture.disk, NodeId::File(inode))?;
+    let ctime = at.checked_add(12).ok_or(Error::DeviceRange)?;
+    let deletion = at.checked_add(20).ok_or(Error::DeviceRange)?;
+    let last_ctime = fixture_u32(&fixture.disk.filesystem, ctime)?;
     fixture.remount()?;
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, deletion)?,
+        last_ctime.max(1)
+    );
     assert_eq!(
         fixture.epoch.geometry().free_cluster_count().as_u64(),
         free.as_u64()

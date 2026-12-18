@@ -524,7 +524,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 .set_extent_root_bytes(empty.inode_root())?;
             pass.mutation
                 .inode_updates
-                .insert(payload.record.finish()?)?;
+                .insert(payload.record.finish_retained_reclaim(pass.now)?)?;
             pass.mutation.retained_file = Some(
                 Box::try_new(RetainedPublication::Reclaim {
                     inode: file.inode,

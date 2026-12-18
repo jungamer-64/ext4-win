@@ -1566,28 +1566,48 @@ impl RecoverableOrphanInode {
                 live.raw.set_deletion_time(0)?;
                 Ok(StagedInodeRecord::Live(live))
             }
-            Self::Unlinked(mut raw) => {
-                // Recovery has no wall-clock authority. Preserve the unlink event's recorded
-                // change time as the nonzero freed-inode marker, never a chain successor.
-                let deletion_time = le_u32(&raw.bytes, DiskOffset::new(INODE_CTIME_OFFSET))?.max(1);
-                raw.set_deletion_time(deletion_time)?;
-                let size = match InodeData::parse(raw.id, &raw.bytes, raw.encoding)?.kind() {
-                    InodeKind::Directory => raw
-                        .encoding
-                        .encode_directory_size(DirectorySize::from_bytes(0))?,
-                    InodeKind::File | InodeKind::Symlink => {
-                        raw.encoding.encode_file_size(FileSize::from_bytes(0))?
-                    }
-                };
-                raw.set_encoded_size(size)?;
-                raw.set_encoded_allocation_size(
-                    raw.encoding
-                        .encode_allocation_size(FileAllocationSize::from_bytes(0))?,
-                )?;
-                raw.set_xattr_block(None)?;
-                Ok(StagedInodeRecord::Deleted(DeletedInodeRecord { raw }))
+            Self::Unlinked(raw) => {
+                // Mount recovery has no retirement clock. Retain the last recorded ctime
+                // as the nonzero freed-inode marker, never the orphan-chain successor.
+                let recorded = le_u32(&raw.bytes, DiskOffset::new(INODE_CTIME_OFFSET))?.max(1);
+                Self::finish_unlinked(raw, recorded)
             }
         }
+    }
+
+    /// Finishes live retained reclaim using its stable retirement event, not an earlier ctime.
+    /// # Errors
+    /// Rejects a linked orphan or a failed terminal timestamp or inode encoding.
+    pub(super) fn finish_retained_reclaim(self, now: Ext4Timestamp) -> Result<StagedInodeRecord> {
+        let Self::Unlinked(raw) = self else {
+            return Err(Error::InvalidInode);
+        };
+        Self::finish_unlinked(raw, now.base_seconds_bits()?.max(1))
+    }
+
+    /// Serializes the same terminal zero-link image for live and recovered reclamation.
+    /// # Errors
+    /// Returns an error if the inode size, allocation charge, or attribute fields cannot be encoded.
+    fn finish_unlinked(
+        mut raw: RawInodeRecord<Vec<u8>>,
+        deletion_time: u32,
+    ) -> Result<StagedInodeRecord> {
+        raw.set_deletion_time(deletion_time)?;
+        let size = match InodeData::parse(raw.id, &raw.bytes, raw.encoding)?.kind() {
+            InodeKind::Directory => raw
+                .encoding
+                .encode_directory_size(DirectorySize::from_bytes(0))?,
+            InodeKind::File | InodeKind::Symlink => {
+                raw.encoding.encode_file_size(FileSize::from_bytes(0))?
+            }
+        };
+        raw.set_encoded_size(size)?;
+        raw.set_encoded_allocation_size(
+            raw.encoding
+                .encode_allocation_size(FileAllocationSize::from_bytes(0))?,
+        )?;
+        raw.set_xattr_block(None)?;
+        Ok(StagedInodeRecord::Deleted(DeletedInodeRecord { raw }))
     }
 }
 
