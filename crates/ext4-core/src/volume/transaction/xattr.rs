@@ -8,7 +8,7 @@ use crate::disk_format::inode::{
 };
 use crate::disk_format::superblock::XattrMutationSupport;
 use crate::disk_format::xattr as xattr_storage;
-use crate::disk_format::xattr::{InodeXattrSet, XattrName, XattrSet, XattrValue};
+use crate::disk_format::xattr::{InodeXattrSet, XattrName, XattrNamespace, XattrSet, XattrValue};
 use crate::error::{Error, Result};
 use crate::memory;
 use crate::memory::FallibleVec;
@@ -37,7 +37,10 @@ enum XattrBodyWrite {
     /// Publish an inline payload change with its encoded attribute body.
     Payload(InlinePayloadUpdate),
     /// Permit a checked local User plan to fill an already staged private working inode.
-    StagedUser,
+    StagedUser {
+        /// The already checked predecessor has no backing, and the new set still fits its body.
+        checked_unbacked: bool,
+    },
 }
 
 /// Existing inode-body value references and external block checked before replacing storage.
@@ -146,14 +149,16 @@ impl MutationResolvePass<'_, '_, '_> {
         value: XattrValue,
     ) -> Result<()> {
         self.edit(|pass| {
-            pass.mutation.update_xattrs(node, pass.now, |set| {
-                if AclKind::of(&name).is_some() && AclKind::is_absent_value(&value) {
-                    set.remove(&name)?;
-                } else {
-                    set.insert(name, value)?;
-                }
-                Ok(XattrEdit::Store)
-            })
+            let user_store = name.namespace() == XattrNamespace::User;
+            pass.mutation
+                .update_xattrs(node, pass.now, user_store, |set| {
+                    if AclKind::of(&name).is_some() && AclKind::is_absent_value(&value) {
+                        set.remove(&name)?;
+                    } else {
+                        set.insert(name, value)?;
+                    }
+                    Ok(XattrEdit::Store)
+                })
         })
     }
 
@@ -170,7 +175,7 @@ impl MutationResolvePass<'_, '_, '_> {
     ) -> Result<Option<XattrValue>> {
         self.edit(|pass| {
             let mut removed = None;
-            pass.mutation.update_xattrs(node, pass.now, |set| {
+            pass.mutation.update_xattrs(node, pass.now, false, |set| {
                 removed = set.remove(name)?;
                 Ok(if removed.is_some() {
                     XattrEdit::Store
@@ -295,14 +300,39 @@ impl MetadataMutation<'_, '_> {
         &mut self,
         raw_inode: &LiveInodeRecord,
     ) -> Result<InodeXattrSet> {
+        self.xattr_set_and_unbacked_user_capacity(raw_inode, false)
+            .map(|(set, _)| set)
+    }
+
+    /// Optionally retains the checked capacity of a body containing only local User attributes.
+    /// # Errors
+    /// Propagates inline parsing, backing resolution and merging failures from the full set read.
+    fn xattr_set_and_unbacked_user_capacity(
+        &mut self,
+        raw_inode: &LiveInodeRecord,
+        prove_user_body: bool,
+    ) -> Result<(InodeXattrSet, Option<usize>)> {
         match self.volume.superblock.xattr_mutation() {
-            XattrMutationSupport::Disabled => return Ok(InodeXattrSet::empty()),
+            XattrMutationSupport::Disabled => return Ok((InodeXattrSet::empty(), None)),
             XattrMutationSupport::Enabled => {}
         }
-        let inline = xattr_storage::parse_inline_xattrs(raw_inode.inline_xattr_region()?)?
-            .resolve(|reference| self.read_attribute_value(reference))?;
+        let body = raw_inode.inline_xattr_region()?;
+        let parsed = xattr_storage::parse_inline_xattrs(body)?;
+        let no_body_backing = prove_user_body
+            && body.len().is_multiple_of(4)
+            && u16::try_from(body.len()).is_ok()
+            && parsed.inline_data().is_none()
+            && parsed.attribute_references().next().is_none();
+        let inline = parsed.resolve(|reference| self.read_attribute_value(reference))?;
         let Some(block) = raw_inode.xattr_block()? else {
-            return Ok(inline);
+            let capacity = (no_body_backing
+                && inline.encryption_context().is_none()
+                && inline
+                    .public()
+                    .entries()
+                    .all(|(name, _)| name.namespace() == XattrNamespace::User))
+            .then_some(body.len());
+            return Ok((inline, capacity));
         };
         if self.volume.superblock.attribute_value_storage()
             == xattr_storage::AttributeValueStorage::LocalOnly
@@ -313,7 +343,7 @@ impl MetadataMutation<'_, '_> {
             if parsed.attribute_references().next().is_none() {
                 // No value-inode reads are needed while this staged slice is borrowed.
                 let external = parsed.resolve(|_| Err(Error::InvalidXattr))?;
-                return xattr_storage::merge_xattr_sets(inline, external);
+                return Ok((xattr_storage::merge_xattr_sets(inline, external)?, None));
             }
         }
         let bytes = self.xattr_block_bytes(block)?;
@@ -321,7 +351,7 @@ impl MetadataMutation<'_, '_> {
             xattr_storage::parse_external_xattr_block(&bytes, block, &self.volume.superblock)?
                 .resolve(|reference| self.read_attribute_value(reference))?;
         drop(bytes);
-        xattr_storage::merge_xattr_sets(inline, external)
+        Ok((xattr_storage::merge_xattr_sets(inline, external)?, None))
     }
 
     /// Applies a mutation to an inode's complete xattr set.
@@ -333,6 +363,7 @@ impl MetadataMutation<'_, '_> {
         &mut self,
         node: TransactionNode,
         now: Ext4Timestamp,
+        user_store: bool,
         update: impl FnOnce(&mut XattrSet) -> Result<XattrEdit>,
     ) -> Result<()> {
         self.require_xattr_mutation()?;
@@ -343,8 +374,21 @@ impl MetadataMutation<'_, '_> {
         let (edit, mut raw_inode) = self.edit_live_inode(node.inode())?;
         let inode = raw_inode.parse()?;
         let _metadata = inode.metadata_mutation()?;
+        let staged_plain_file = staged_live
+            && inode.kind() == InodeKind::File
+            && !inode.protection().is_encrypted()
+            && !inode.protection().is_verity()
+            && matches!(inode.storage(), InodeStorage::Extents(_))
+            && raw_inode.raw().bytes().len()
+                == usize::from(self.volume.superblock.inode_size().as_u16());
+        let prove_user_body = user_store
+            && staged_plain_file
+            && !self.volume.superblock.supports_inline_data()
+            && self.volume.superblock.attribute_value_storage()
+                == xattr_storage::AttributeValueStorage::LocalOnly;
 
-        let mut set = self.xattr_set_for_raw_inode(&raw_inode)?;
+        let (mut set, old_user_capacity) =
+            self.xattr_set_and_unbacked_user_capacity(&raw_inode, prove_user_body)?;
         let change = update(set.public_mut())?;
         if let Some(acl) = AclKind::Access.read(set.public())? {
             if inode.kind() == InodeKind::Symlink {
@@ -365,16 +409,19 @@ impl MetadataMutation<'_, '_> {
             drop(set);
             self.refresh_xattr_allocation_size(&mut raw_inode)?;
         } else {
-            let write = if staged_live
-                && matches!(change, XattrEdit::Store)
-                && inode.kind() == InodeKind::File
-                && !inode.protection().is_encrypted()
-                && !inode.protection().is_verity()
-                && matches!(inode.storage(), InodeStorage::Extents(_))
-                && raw_inode.raw().bytes().len()
-                    == usize::from(self.volume.superblock.inode_size().as_u16())
-            {
-                XattrBodyWrite::StagedUser
+            let write = if staged_plain_file && matches!(change, XattrEdit::Store) {
+                // The edit changes only the owned set; permission edits write only the mode word.
+                // Keep the old predecessor parse when the new User set may leave the inode body.
+                let checked_unbacked = old_user_capacity.is_some_and(|capacity| {
+                    !set.public().is_empty()
+                        && xattr_storage::inline_data_capacity(
+                            &set,
+                            capacity,
+                            xattr_storage::AttributeValueStorage::LocalOnly,
+                        )
+                        .is_ok()
+                });
+                XattrBodyWrite::StagedUser { checked_unbacked }
             } else {
                 XattrBodyWrite::Buffered
             };
@@ -448,7 +495,19 @@ impl MetadataMutation<'_, '_> {
         mut set: InodeXattrSet,
         write: XattrBodyWrite,
     ) -> Result<()> {
-        let previous = Self::previous_xattr_storage(raw_inode)?;
+        let previous = if matches!(
+            write,
+            XattrBodyWrite::StagedUser {
+                checked_unbacked: true
+            }
+        ) {
+            PreviousXattrStorage {
+                block: None,
+                inline: Vec::new(),
+            }
+        } else {
+            Self::previous_xattr_storage(raw_inode)?
+        };
         if set.is_empty() {
             let PreviousXattrStorage {
                 block: old_block,
@@ -534,7 +593,7 @@ impl MetadataMutation<'_, '_> {
         }
         match bound.placement() {
             xattr_storage::XattrValuePlacement::InInode => {
-                if matches!(write, XattrBodyWrite::StagedUser) && no_old_backing {
+                if matches!(write, XattrBodyWrite::StagedUser { .. }) && no_old_backing {
                     // Only the working copy is writable; the slot still owns its predecessor.
                     let record = &mut *raw_inode;
                     if bound.try_write_user_inline(move || record.writable_inline_xattr_region())? {
