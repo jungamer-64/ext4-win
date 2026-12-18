@@ -61,8 +61,11 @@ pub(crate) fn mdl(
     access: &MountedVolumeAccess<'_>,
 ) -> Result<Box<dyn CompletionOperation>, AdmitOperationError> {
     let check = match owned.request().with_active(|active| {
+        let file = active.current_stack()?.file_object()?;
+        let opened = OpenedRegularFile::decode(file)?;
+        access.require_linked_regular_stream(opened.file_control_block())?;
         access
-            .acquire_oplock_stream_lease(active.current_stack()?.file_object()?)
+            .acquire_oplock_stream_lease(file)
             .map(OplockCheck::ordinary)
     }) {
         Ok(check) => check,
@@ -98,12 +101,13 @@ impl MdlOperation {
         owned.request().with_active(|active| {
             let current = active.current_stack()?;
             let file_object = current.file_object()?;
-            let lease = access.acquire_file_object_cache_lease(file_object)?;
             access.ensure_mounted()?;
             if active.data_io_kind() != DataIoKind::Handle {
                 return Err(DriverError::InvalidParameter);
             }
             let opened = OpenedRegularFile::decode(file_object)?;
+            access.require_linked_regular_stream(opened.file_control_block())?;
+            let lease = access.acquire_file_object_cache_lease(file_object)?;
             if matches!(opened.data_transfer_mode(), DataTransferMode::Direct(_)) {
                 return Err(DriverError::InvalidParameter);
             }

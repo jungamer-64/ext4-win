@@ -270,9 +270,13 @@ impl ReadRequestOperation {
         allocation_scratch: &mut AllocationQueryScratch,
     ) -> DriverResult<IrpCompletion> {
         match request {
-            PreparedReadRequest::Data(authority) => {
-                crate::request::file_info::read(owned.request(), read, authority, direct_scratch)
-            }
+            PreparedReadRequest::Data(authority) => crate::request::file_info::read(
+                owned.request(),
+                read,
+                authority,
+                direct_scratch,
+                access,
+            ),
             PreparedReadRequest::Stat(mapping) => {
                 crate::request::file_info::query_stat(owned.request(), read, &mapping.get().map)
             }

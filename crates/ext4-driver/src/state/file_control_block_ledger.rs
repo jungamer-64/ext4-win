@@ -8,7 +8,7 @@ mod registry;
 mod resource;
 /// Reserved retained owner and final stream-to-actor transfer.
 mod retained;
-pub(crate) use retained::ReservedRetainedRecipient;
+pub(crate) use retained::{FileReadBacking, ReservedRetainedRecipient};
 /// Section exclusion and durable stream projection.
 mod sections;
 pub(crate) use sections::{
@@ -497,7 +497,13 @@ impl PagingStreamLease {
         let tables = owner.lock.acquire();
         let table = &tables.table;
         match table.current_node(self.retained.fcb)? {
-            NodeId::File(file) => Ok(file),
+            NodeId::File(file) => {
+                if table.retained.contains_live_stream(self.retained.fcb) {
+                    Err(DriverError::NotSupported)
+                } else {
+                    Ok(file)
+                }
+            }
             NodeId::Directory(_) | NodeId::Symlink(_) => {
                 Err(DriverError::from(ext4_core::Error::WrongInodeKind))
             }

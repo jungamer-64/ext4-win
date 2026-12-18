@@ -81,12 +81,12 @@ use file_control_block::NativeFileByteRange;
 pub(crate) use file_control_block::*;
 pub(crate) use file_control_block_ledger::{
     CompletedStreamCacheDrain, CompletedVolumeLockStreamDrain, ExistingNodeOpenPolicy,
-    ExistingStreamResidency, FileObjectCacheLease, FrozenStream, NewFileControlBlockAdmission,
-    OpenNamespaceLink, OplockMutationLease, OplockStreamLease, PagingFileSetupLease,
-    PagingStreamLease, PreparedStreamCacheDrain, PreparedStreamDeletion, PreparedStreamPublication,
-    PreparedStreamRelocation, PreparedStreamSizeChange, PreparedStreamSizeChanges,
-    PreparedStreamWriteOpen, StreamCacheLease, StreamDeletionLease, StreamFreezeLease,
-    StreamPublicationPreparation, StreamRelocationLease, StreamSizeChangeLease,
+    ExistingStreamResidency, FileObjectCacheLease, FileReadBacking, FrozenStream,
+    NewFileControlBlockAdmission, OpenNamespaceLink, OplockMutationLease, OplockStreamLease,
+    PagingFileSetupLease, PagingStreamLease, PreparedStreamCacheDrain, PreparedStreamDeletion,
+    PreparedStreamPublication, PreparedStreamRelocation, PreparedStreamSizeChange,
+    PreparedStreamSizeChanges, PreparedStreamWriteOpen, StreamCacheLease, StreamDeletionLease,
+    StreamFreezeLease, StreamPublicationPreparation, StreamRelocationLease, StreamSizeChangeLease,
     StreamSizeChangePlan, StreamWriteOpenLease, VolumeLockStreamDrainLease,
 };
 use file_control_block_ledger::{FileControlBlockLedger, FileControlBlockShareCheck};

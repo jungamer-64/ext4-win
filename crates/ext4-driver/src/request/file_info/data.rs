@@ -3,7 +3,10 @@
 use super::*;
 use crate::{
     irp::{DataCachePolicy, PassiveWork},
-    state::{DataTransferMode, FileObjectCacheLease, KernelDevice, NoIntermediateTransfer},
+    state::{
+        DataTransferMode, FileObjectCacheLease, FileReadBacking, KernelDevice,
+        NoIntermediateTransfer,
+    },
 };
 
 /// Maximum requestor data bytes copied through driver-owned memory at one time.
@@ -33,6 +36,18 @@ fn ordinary_read_length(start: FileOffset, requested: usize, eof: u64) -> Driver
         return Err(DriverError::EndOfFile);
     }
     Ok(paging_write_length(start, requested, eof))
+}
+
+/// Interprets a nonempty handle read after the core clips the transfer to EOF.
+/// # Errors
+///
+/// Returns EOF on a zero-byte result. A zero-length request and paging completion use
+/// their independent success paths.
+pub(crate) fn require_handle_read_progress(transferred: usize) -> DriverResult<()> {
+    if transferred == 0 {
+        return Err(DriverError::EndOfFile);
+    }
+    Ok(())
 }
 
 /// Paging transfer padding has no authority to extend the file's logical EOF.
@@ -139,6 +154,13 @@ pub(crate) fn prepare_read_cache_plan(
         }
         let file_object = active.current_stack()?.file_object()?;
         let opened = OpenedRegularFile::decode(file_object)?;
+        if access.regular_stream_is_retained(opened.file_control_block())? {
+            access.require_retained_direct_read(
+                opened.file_control_block(),
+                opened.data_transfer_mode(),
+            )?;
+            return Ok(ReadCachePlan::Direct);
+        }
         let range = ResolvedFileRange::new(
             resolve_read_start(&opened, DataIoKind::Handle, stack.starting_point())?,
             stack.length().as_usize(),
@@ -226,6 +248,7 @@ pub(crate) fn prepare_write_cache_plan(
         }
         let file_object = active.current_stack()?.file_object()?;
         let opened = OpenedRegularFile::decode(file_object)?;
+        access.require_linked_regular_stream(opened.file_control_block())?;
         let selected = select_write_start(
             opened.write_access(),
             DataIoKind::Handle,
@@ -467,11 +490,38 @@ impl DataTransferWindows {
 /// errors. A nonempty handle read that transfers no bytes returns `EndOfFile`.
 pub(crate) fn read(
     request: PendingIrpLease<'_>,
-    read: &mut impl CommittedReadPass,
+    read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
     authority: &RegularFileDataAuthority,
     scratch: &mut DirectReadScratch,
+    access: &MountedVolumeAccess<'_>,
 ) -> DriverResult<IrpCompletion> {
-    read_regular_file_by_transfer_mode(request, read, authority, scratch)
+    read_regular_file_direct(request, read, authority, scratch, access)
+}
+
+/// Refuses a retained write before staging data, timestamp preservation or archive metadata.
+/// # Errors
+///
+/// Returns unsupported for retained streams or a precise mismatched FILE_OBJECT/lease refusal.
+/// The current core retained profile cannot persist the required Windows archive attribute.
+pub(crate) fn require_linked_write(
+    mut request: PendingIrpLease<'_>,
+    authority: &RegularFileDataAuthority,
+    access: &MountedVolumeAccess<'_>,
+) -> DriverResult<()> {
+    request.with_active(|active| {
+        let file = active.current_stack()?.file_object()?;
+        match (authority, active.data_io_kind()) {
+            (RegularFileDataAuthority::Handle, DataIoKind::Handle) => {
+                let opened = OpenedRegularFile::decode(file)?;
+                access.require_linked_regular_stream(opened.file_control_block())?;
+            }
+            (RegularFileDataAuthority::Paging(paging), DataIoKind::Paging) => {
+                let _linked = paging.file(file)?;
+            }
+            _ => return Err(DriverError::InternalInvariantViolation),
+        }
+        Ok(())
+    })
 }
 
 /// Stages writes from the captured input mapping. When bytes remain after any paging
@@ -832,24 +882,6 @@ fn regular_file_end(
     Ok(end)
 }
 
-/// Executes the actor-owned read path after top-level cache dispatch declined the request.
-///
-/// Paging I/O and coherent direct handles reach this path; cached normal reads are completed at
-/// the Cache Manager boundary before queue admission.
-/// # Errors
-///
-/// The direct reader validates the retained request, file identity and range. Each
-/// storage read and output copy can fail; a handle read also checks byte locks and
-/// can fail updating the file position.
-fn read_regular_file_by_transfer_mode(
-    request: PendingIrpLease<'_>,
-    read: &mut impl CommittedReadPass,
-    authority: &RegularFileDataAuthority,
-    scratch: &mut DirectReadScratch,
-) -> DriverResult<IrpCompletion> {
-    read_regular_file_direct(request, read, authority, scratch)
-}
-
 /// Executes the actor-owned journal mutation after top-level cache dispatch declined the write.
 ///
 /// Paging writes, direct handles, append/extension, and write-through requests reach this path
@@ -875,14 +907,15 @@ fn write_regular_file_by_transfer_mode(
 /// nonempty handle reads report `EndOfFile` for a zero-byte result.
 fn read_regular_file_direct(
     mut request: PendingIrpLease<'_>,
-    read: &mut impl CommittedReadPass,
+    read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
     authority: &RegularFileDataAuthority,
     scratch: &mut DirectReadScratch,
+    access: &MountedVolumeAccess<'_>,
 ) -> DriverResult<IrpCompletion> {
     let stack = request.prepared_read()?.stack();
     let cache_policy = request.prepared_read()?.cache_policy();
     let output_address = request.prepared_read()?.output_address();
-    let Some((file_id, range)) = request.with_active(|active| {
+    let Some((backing, range)) = request.with_active(|active| {
         let kind = active.data_io_kind();
         let file_object = active.current_stack()?.file_object()?;
         match authority {
@@ -901,6 +934,10 @@ fn read_regular_file_direct(
                     active.device(),
                 )?;
                 data_transfer_mode.validate_range(range.start().bytes(), range.length())?;
+                let backing = access.regular_read_backing(
+                    opened_file.file_control_block(),
+                    opened_file.data_transfer_mode(),
+                )?;
                 if stack.length().is_empty() {
                     opened_file.update_current_file_position(kind, range.start(), 0)?;
                     return Ok(None);
@@ -917,7 +954,7 @@ fn read_regular_file_direct(
                 )? {
                     return Err(DriverError::FileLockConflict);
                 }
-                Ok(Some((opened_file.id(), range)))
+                Ok(Some((backing, range)))
             }
             RegularFileDataAuthority::Paging(paging) => {
                 if kind != DataIoKind::Paging {
@@ -934,7 +971,7 @@ fn read_regular_file_direct(
                     return Ok(None);
                 }
                 let _output = output_address.ok_or(DriverError::InternalInvariantViolation)?;
-                Ok(Some((file, range)))
+                Ok(Some((FileReadBacking::Linked(file), range)))
             }
         }
     })?
@@ -951,7 +988,7 @@ fn read_regular_file_direct(
             .get_mut(..window.length())
             .ok_or(DriverError::InternalInvariantViolation)?;
         let chunk_offset = range.start().checked_add_len(window.offset())?;
-        let chunk_read = read.read_file(file_id, chunk_offset, chunk)?.as_usize();
+        let chunk_read = backing.read_window(read, chunk_offset, chunk)?.as_usize();
         let source = chunk
             .get(..chunk_read)
             .ok_or(DriverError::InternalInvariantViolation)?;
@@ -964,9 +1001,7 @@ fn read_regular_file_direct(
         }
     }
     if let RegularFileDataAuthority::Handle = authority {
-        if bytes_read == 0 {
-            return Err(DriverError::EndOfFile);
-        }
+        require_handle_read_progress(bytes_read)?;
         request.with_active(|active| {
             if active.data_io_kind() != DataIoKind::Handle {
                 return Err(DriverError::InternalInvariantViolation);

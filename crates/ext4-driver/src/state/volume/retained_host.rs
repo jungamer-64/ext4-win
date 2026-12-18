@@ -35,7 +35,10 @@ use ext4_core::{
 fn read<R>(
     access: &mut MountedVolumeAccess<'_>,
     disk: &mut Device,
-    mut query: impl FnMut(&mut EpochReadPass<'_, '_, '_>) -> ext4_core::Result<R>,
+    mut query: impl FnMut(
+        &mut EpochReadPass<'_, '_, '_>,
+        &MountedVolumeAccess<'_>,
+    ) -> ext4_core::Result<R>,
 ) -> DriverResult<R> {
     let mut operation = EpochReadOperation::new(access.mounted_profile());
     let mut event = StorageEvent::Admitted;
@@ -46,7 +49,7 @@ fn read<R>(
                 event,
                 actor.committed_read(cache)?,
                 &mut crypto,
-                &mut query,
+                |pass| query(pass, actor),
             ))
         })? {
             ReadTransition::SubmitLower { request, suspended } => {
@@ -254,6 +257,17 @@ struct HostOpenedFcb<'mount> {
     snapshot: CommittedNodeStreamMetadata,
 }
 
+impl HostOpenedFcb<'_> {
+    #[expect(
+        unsafe_code,
+        reason = "this fixture's initial open reference retains the ledger-owned FCB until close"
+    )]
+    fn stream(&self) -> &FileControlBlock {
+        // SAFETY: This initial FCB reference cannot be removed before this value is dropped.
+        unsafe { self.fcb.as_ref() }
+    }
+}
+
 impl Drop for HostOpenedFcb<'_> {
     fn drop(&mut self) {
         self.ledger.close(self.fcb);
@@ -266,7 +280,7 @@ fn open_recipient<'mount>(
     file: FileNodeId,
 ) -> DriverResult<HostOpenedFcb<'mount>> {
     let node = NodeId::File(file);
-    let (metadata, xattrs) = read(access, disk, |pass| {
+    let (metadata, xattrs) = read(access, disk, |pass, _actor| {
         Ok((pass.load_node_metadata(node)?, pass.read_xattrs(node)?))
     })?;
     let epoch = access.acquire_epoch()?.epoch().sequence();
@@ -321,6 +335,99 @@ fn require_close_blocked(access: &MountedVolumeAccess<'_>) -> DriverResult<()> {
     Ok(())
 }
 
+/// Reads via the exact same driver backing and window methods as the actor's direct IRP lane.
+fn direct_actor_window(
+    access: &mut MountedVolumeAccess<'_>,
+    disk: &mut Device,
+    opened: &HostOpenedFcb<'_>,
+    offset: FileOffset,
+    retained: bool,
+) -> DriverResult<(usize, [u8; 512], usize)> {
+    let mode = DataTransferMode::Direct(NoIntermediateTransfer::from_device(
+        access.storage_route().filesystem_control_device(),
+    )?);
+    let stream = opened.stream();
+    let mut suspensions = 0_usize;
+    let (count, output) = read(access, disk, |pass, actor| {
+        let mut output = [0; 512];
+        let backing = actor
+            .regular_read_backing(stream, mode)
+            .map_err(|_| Error::DeviceIo)?;
+        assert_eq!(backing.is_retained(), retained);
+        if retained {
+            assert_eq!(
+                actor.regular_read_backing(stream, mode).err(),
+                Some(DriverError::DeviceBusy)
+            );
+            assert_eq!(
+                actor
+                    .regular_read_backing(stream, DataTransferMode::Cached)
+                    .err(),
+                Some(DriverError::NotSupported),
+            );
+        }
+        match backing.read_window(pass, offset, &mut output) {
+            Ok(count) => Ok((count.as_usize(), output)),
+            Err(Error::OperationSuspended) => {
+                suspensions = suspensions
+                    .checked_add(1)
+                    .ok_or(Error::ArithmeticOverflow)?;
+                Err(Error::OperationSuspended)
+            }
+            Err(error) => Err(error),
+        }
+    })?;
+    Ok((count, output, suspensions))
+}
+
+/// Exercises short reads, EOF and same-name recreation while the original FCB remains live.
+fn read_live_after_unlink(
+    access: &mut MountedVolumeAccess<'_>,
+    disk: &mut Device,
+    name: &Ext4Name,
+    opened: &HostOpenedFcb<'_>,
+    original: FileNodeId,
+) -> DriverResult<FileNodeId> {
+    let (short, bytes, suspensions) =
+        direct_actor_window(access, disk, opened, FileOffset::ZERO, true)?;
+    assert_eq!(short, 10);
+    assert!(
+        suspensions > 0,
+        "the real lower read must return the loan before resuming"
+    );
+    assert_eq!(
+        bytes.as_slice().get(..short),
+        Some(b"old stream".as_slice())
+    );
+    let beyond = direct_actor_window(access, disk, opened, FileOffset::from_bytes(512), true)?.0;
+    assert_eq!(
+        crate::request::file_info::require_handle_read_progress(beyond),
+        Err(DriverError::EndOfFile)
+    );
+    assert_eq!(
+        access.require_linked_regular_stream(opened.stream()),
+        Err(DriverError::NotSupported)
+    );
+    let replacement = create(access, disk, name, b"new stream")?;
+    assert_ne!(original, replacement);
+    let new_open = open_recipient(access, disk, replacement)?;
+    let (new_count, new_bytes, _) =
+        direct_actor_window(access, disk, &new_open, FileOffset::ZERO, false)?;
+    let (old_count, old_bytes, _) =
+        direct_actor_window(access, disk, opened, FileOffset::ZERO, true)?;
+    assert_eq!(new_count, 10);
+    assert_eq!(old_count, 10);
+    assert_eq!(
+        new_bytes.as_slice().get(..new_count),
+        Some(b"new stream".as_slice())
+    );
+    assert_eq!(
+        old_bytes.as_slice().get(..old_count),
+        Some(b"old stream".as_slice())
+    );
+    Ok(replacement)
+}
+
 /// Leaves the original FCB's protection armed until its real deferred-release transition.
 fn exact_actor_handoff(
     access: &mut MountedVolumeAccess<'_>,
@@ -330,11 +437,11 @@ fn exact_actor_handoff(
     original: FileNodeId,
     other_file: FileNodeId,
     volume_object: KernelFileObject,
-) -> DriverResult<RetainedFile> {
-    let original_origin = read(access, disk, |pass| {
+) -> DriverResult<(RetainedFile, FileNodeId)> {
+    let original_origin = read(access, disk, |pass, _actor| {
         pass.open_retained_link_identity(DirectoryNodeId::ROOT, name)
     })?;
-    let other_origin = read(access, disk, |pass| {
+    let other_origin = read(access, disk, |pass, _actor| {
         pass.open_retained_link_identity(DirectoryNodeId::ROOT, other_name)
     })?;
     let opened = open_recipient(access, disk, original)?;
@@ -359,7 +466,7 @@ fn exact_actor_handoff(
     drop(activity);
     assert!(access.publication_is_idle());
 
-    let other_origin = read(access, disk, |pass| {
+    let other_origin = read(access, disk, |pass, _actor| {
         pass.open_retained_link_identity(DirectoryNodeId::ROOT, other_name)
     })?;
     let (close_ticket, close_activity) = access.admit_mutation()?;
@@ -386,7 +493,7 @@ fn exact_actor_handoff(
         prepare_retention(access, disk, ticket, name, &original_origin, None)?;
     drop(other_slot);
     drop(unrelated);
-    let duplicate = read(access, disk, |pass| {
+    let duplicate = read(access, disk, |pass, _actor| {
         pass.open_retained_link_identity(DirectoryNodeId::ROOT, name)
     })?;
     assert_eq!(
@@ -395,7 +502,7 @@ fn exact_actor_handoff(
     );
     assert!(ledger.take_ready_retained().is_none());
     let deferred = ledger.retain_regular_stream(opened.fcb, NodeId::File(original))?;
-    let other_origin = read(access, disk, |pass| {
+    let other_origin = read(access, disk, |pass, _actor| {
         pass.open_retained_link_identity(DirectoryNodeId::ROOT, other_name)
     })?;
     let durable = commit(disk, prepared)?;
@@ -408,7 +515,7 @@ fn exact_actor_handoff(
     let pending = publish(access, ticket, durable, slots, streams)?;
     assert_eq!(access.acquire_epoch()?.epoch().sequence(), pending.epoch());
     assert!(matches!(
-        read(access, disk, |pass| pass
+        read(access, disk, |pass, _actor| pass
             .lookup_child(DirectoryNodeId::ROOT, name))?,
         ChildLookup::NotFound
     ));
@@ -426,6 +533,8 @@ fn exact_actor_handoff(
         Some(DriverError::FileClosed),
     );
 
+    checkpoint(access, disk, pending)?;
+    let replacement = read_live_after_unlink(access, disk, name, &opened, original)?;
     let stale = opened.snapshot;
     drop(opened);
     assert!(!ledger.is_empty());
@@ -434,7 +543,6 @@ fn exact_actor_handoff(
     assert!(!ledger.is_empty());
     assert!(access.prepare_cache_writeback()?.is_empty());
     require_close_blocked(access)?;
-    checkpoint(access, disk, pending)?;
     assert_eq!(
         access.prepare_volume_close(close_target).err(),
         Some(DriverError::DeviceBusy)
@@ -453,7 +561,7 @@ fn exact_actor_handoff(
         Some(DriverError::DeviceBusy)
     );
     require_close_blocked(access)?;
-    Ok(retained)
+    Ok((retained, replacement))
 }
 
 #[test]
@@ -486,7 +594,7 @@ fn retained_owner_moves_through_mounted_actor() -> DriverResult<()> {
             .epoch()
             .geometry()
             .free_cluster_count();
-        let owner = exact_actor_handoff(
+        let (owner, replacement) = exact_actor_handoff(
             access,
             &mut disk,
             &name,
@@ -495,19 +603,17 @@ fn retained_owner_moves_through_mounted_actor() -> DriverResult<()> {
             other_file,
             volume_object,
         )?;
-        let bytes = read(access, &mut disk, |pass| {
+        let bytes = read(access, &mut disk, |pass, _actor| {
             let mut output = [0; 10];
             let n = pass.read_retained_file(&owner, FileOffset::ZERO, &mut output)?;
             Ok((n.as_usize(), output))
         })?;
         assert_eq!(bytes, (10, *b"old stream"));
 
-        let replacement = create(access, &mut disk, &name, b"new stream")?;
-        assert_ne!(original, replacement);
         ordinary(access, &mut disk, |pass| {
             pass.overwrite_retained_file(&owner, FileOffset::ZERO, b"old edited")
         })?;
-        let bytes = read(access, &mut disk, |pass| {
+        let bytes = read(access, &mut disk, |pass, _actor| {
             let ChildLookup::Found(child) = pass.lookup_child(DirectoryNodeId::ROOT, &name)? else {
                 return Err(Error::DirectoryEntryNotFound);
             };

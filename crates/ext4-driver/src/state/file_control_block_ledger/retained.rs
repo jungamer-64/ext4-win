@@ -9,7 +9,10 @@ use crate::{
     memory::DriverVec,
 };
 use core::ptr::NonNull;
-use ext4_core::{FileNodeId, InodeId, NodeId, RetainedFile, RetainedLinkIdentity};
+use ext4_core::{
+    CommittedReadPass, EpochReadPass, FileNodeId, FileOffset, InodeId, NodeId, ReadBytes,
+    RetainedFile, RetainedLinkIdentity,
+};
 
 /// Allocation is completed before commit. Ready entries no longer name an FCB address.
 enum Row {
@@ -19,6 +22,11 @@ enum Row {
     Live {
         fcb: NonNull<FileControlBlock>,
         owner: RetainedFile,
+    },
+    /// A synchronous actor pass owns the file while its exact deferred pin is still live.
+    OnLoan {
+        fcb: NonNull<FileControlBlock>,
+        file: FileNodeId,
     },
     /// Lease counts drained; the detached FCB destructor has not acknowledged return.
     Draining(RetainedFile),
@@ -54,7 +62,9 @@ impl RetainedOwnerRows {
             Row::Live { owner, .. } | Row::Draining(owner) | Row::Ready(owner) => {
                 NodeId::File(owner.file()).inode() == inode
             }
-            Row::Dispatched(file) => NodeId::File(*file).inode() == inode,
+            Row::OnLoan { file, .. } | Row::Dispatched(file) => {
+                NodeId::File(*file).inode() == inode
+            }
             Row::Reserved(_) => false,
         })
     }
@@ -65,7 +75,11 @@ impl RetainedOwnerRows {
     /// Rejects another reservation for this stream or inability to grow the sparse slots.
     fn reserve(&mut self, fcb: NonNull<FileControlBlock>) -> DriverResult<usize> {
         if self.slots.iter().any(|row| match row {
-            Some(Row::Reserved(recipient) | Row::Live { fcb: recipient, .. }) => *recipient == fcb,
+            Some(
+                Row::Reserved(recipient)
+                | Row::Live { fcb: recipient, .. }
+                | Row::OnLoan { fcb: recipient, .. },
+            ) => *recipient == fcb,
             _ => false,
         }) {
             return Err(DriverError::DeviceBusy);
@@ -99,6 +113,57 @@ impl RetainedOwnerRows {
     fn cancel(&mut self, index: usize, fcb: NonNull<FileControlBlock>) {
         *self.reserved_at(index, fcb) = None;
         self.release_empty_storage();
+    }
+
+    /// Finds the live exact recipient or its still-fenced actor loan.
+    fn live_slot(&self, fcb: NonNull<FileControlBlock>) -> Option<(usize, &Row)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .find_map(|(index, slot)| match slot.as_ref()? {
+                row @ (Row::Live { fcb: recipient, .. } | Row::OnLoan { fcb: recipient, .. })
+                    if *recipient == fcb =>
+                {
+                    Some((index, row))
+                }
+                _ => None,
+            })
+    }
+
+    /// Identifies a current retained stream using the exact pinned FCB.
+    pub(super) fn contains_live_stream(&self, fcb: NonNull<FileControlBlock>) -> bool {
+        self.live_slot(fcb).is_some()
+    }
+
+    /// Moves the unique owner into the synchronous actor pass, not a borrow into the slot array.
+    fn loan_owner(
+        &mut self,
+        slot: usize,
+        fcb: NonNull<FileControlBlock>,
+        file: FileNodeId,
+    ) -> RetainedFile {
+        let Some(row) = self.slots.as_mut_slice().get_mut(slot) else {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
+        };
+        match row.replace(Row::OnLoan { fcb, file }) {
+            Some(Row::Live {
+                fcb: recipient,
+                owner,
+            }) if recipient == fcb && owner.file() == file => owner,
+            _ => KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck(),
+        }
+    }
+
+    /// Restores a live owner before its temporary actor pin can release a final FCB reference.
+    fn restore_loan(&mut self, slot: usize, fcb: NonNull<FileControlBlock>, owner: RetainedFile) {
+        let Some(row) = self.slots.as_mut_slice().get_mut(slot) else {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
+        };
+        if !matches!(row.as_ref(), Some(Row::OnLoan { fcb: recipient, file }) if *recipient == fcb && *file == owner.file())
+        {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
+        }
+        *row = Some(Row::Live { fcb, owner });
     }
 
     /// Detaches the exact pinned allocation without admitting reclamation during native teardown.
@@ -218,7 +283,138 @@ impl Drop for ReservedRetainedRecipient {
     }
 }
 
+/// Borrow-independent selection for one synchronous committed file-data read pass.
+pub(crate) enum FileReadBacking<'pass> {
+    /// Ordinary inode admitted by the existing linked-file path.
+    Linked(FileNodeId),
+    /// The unique unlinked owner, returned to its exact ledger slot before suspension.
+    Retained(RetainedReadLoan<'pass>),
+}
+
+impl FileReadBacking<'_> {
+    /// Reports whether the selected owner needs retained direct-mode policy.
+    pub(crate) const fn is_retained(&self) -> bool {
+        matches!(self, Self::Retained(_))
+    }
+
+    /// Reads the exact selected stream, without a linked-name or inode fallback on refusal.
+    /// # Errors
+    ///
+    /// Propagates committed read, ownership and storage-completion failures.
+    pub(crate) fn read_window(
+        &self,
+        pass: &mut EpochReadPass<'_, '_, '_>,
+        offset: FileOffset,
+        out: &mut [u8],
+    ) -> ext4_core::Result<ReadBytes> {
+        match self {
+            Self::Linked(file) => pass.read_file(*file, offset, out),
+            Self::Retained(loan) => {
+                let owner = loan.owner.as_ref().unwrap_or_else(|| {
+                    KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
+                });
+                pass.read_retained_file(owner, offset, out)
+            }
+        }
+    }
+}
+
+/// One pass's unique owner and exact deferred pin; it must not enter a retained IRP continuation.
+pub(crate) struct RetainedReadLoan<'pass> {
+    /// Synchronous actor borrow prevents the owner from entering a retained continuation.
+    ledger: &'pass FileControlBlockLedger,
+    stream: StreamCacheLease,
+    slot: usize,
+    owner: Option<RetainedFile>,
+}
+
+impl Drop for RetainedReadLoan<'_> {
+    fn drop(&mut self) {
+        let owner = self.owner.take().unwrap_or_else(|| {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
+        });
+        self.ledger.lock.acquire().table.retained.restore_loan(
+            self.slot,
+            self.stream.retained.fcb,
+            owner,
+        );
+    }
+}
+
 impl FileControlBlockLedger {
+    /// Classifies one exact existing FCB, never a fallible lookup by name or reusable inode.
+    /// # Errors
+    ///
+    /// Rejects a foreign, unbound, or wrong-kind stream rather than choosing another FCB.
+    pub(in crate::state) fn regular_stream_is_retained(
+        &self,
+        stream: &FileControlBlock,
+    ) -> DriverResult<bool> {
+        let fcb = NonNull::from(stream);
+        let tables = self.lock.acquire();
+        let table = &tables.table;
+        if stream.owner() != NonNull::from(self) || table.current_node(fcb)? != stream.node() {
+            return Err(DriverError::FileClosed);
+        }
+        if !matches!(stream.node(), NodeId::File(_)) {
+            return Err(ext4_core::Error::WrongInodeKind.into());
+        }
+        let retained = table.retained.contains_live_stream(fcb);
+        if !retained && table.retained.owns_unlinked_inode(stream.node().inode()) {
+            return Err(DriverError::FileClosed);
+        }
+        Ok(retained)
+    }
+
+    /// Selects a read backing under the exact FCB resource, then releases the lock before reading.
+    /// # Errors
+    ///
+    /// Rejects foreign or retired membership, a conflicting live loan, unsupported retained mode,
+    /// or failure to retain the exact stream through the pass.
+    pub(in crate::state) fn loan_read_backing(
+        &self,
+        stream: &FileControlBlock,
+        retained_permitted: bool,
+    ) -> DriverResult<FileReadBacking<'_>> {
+        let fcb = NonNull::from(stream);
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
+        if stream.owner() != NonNull::from(self) {
+            return Err(DriverError::InvalidDeviceRequest);
+        }
+        let NodeId::File(file) = table.current_node(fcb)? else {
+            return Err(ext4_core::Error::WrongInodeKind.into());
+        };
+        let Some((slot, row)) = table.retained.live_slot(fcb) else {
+            if table
+                .retained
+                .owns_unlinked_inode(NodeId::File(file).inode())
+            {
+                return Err(DriverError::FileClosed);
+            }
+            return Ok(FileReadBacking::Linked(file));
+        };
+        if !retained_permitted {
+            return Err(DriverError::NotSupported);
+        }
+        if !matches!(row, Row::Live { .. }) {
+            return Err(DriverError::DeviceBusy);
+        }
+        table.open_state_mut(fcb).acquire_deferred_lease()?;
+        let owner = table.retained.loan_owner(slot, fcb, file);
+        Ok(FileReadBacking::Retained(RetainedReadLoan {
+            ledger: self,
+            stream: StreamCacheLease {
+                retained: DeferredStreamLease {
+                    owner: NonNull::from(self),
+                    fcb,
+                },
+            },
+            slot,
+            owner: Some(owner),
+        }))
+    }
+
     /// Reserves a current exact regular allocation and its owner storage under one resource.
     /// # Errors
     ///

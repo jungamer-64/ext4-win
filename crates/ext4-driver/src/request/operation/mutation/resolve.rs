@@ -168,6 +168,13 @@ impl MutationRequestOperation {
                 ))
             });
         }
+        if let PreparedMutationRequest::DataWrite(authority) = request {
+            crate::request::file_info::require_linked_write(
+                owned.request(),
+                authority,
+                operations,
+            )?;
+        }
         let preservation = match request {
             PreparedMutationRequest::DataWrite(
                 crate::request::file_info::RegularFileDataAuthority::Handle,
