@@ -743,13 +743,24 @@ fn install_fixture_orphan_tracker(fs: &mut Disk, tracker: FileNodeId) -> Result<
         u32::MAX,
         fs.filesystem.get(1128..1144).ok_or(Error::DeviceRange)?,
     );
-    let (root_offset, root_seed) = fixture_single_extent(fs, NodeId::Directory(root), seed, 1)?;
     let (tracker_offset, tracker_seed) = fixture_single_extent(fs, NodeId::File(tracker), seed, 2)?;
     let offsets = [
         tracker_offset,
         tracker_offset.checked_add(4096).ok_or(Error::DeviceRange)?,
     ];
 
+    designate_fixture_orphan_tracker(fs, tracker, root, seed)?;
+    Ok((offsets, tracker_seed))
+}
+
+/// Makes an ordinary already allocated file private without editing its mapping or generation.
+fn designate_fixture_orphan_tracker(
+    fs: &mut Disk,
+    tracker: FileNodeId,
+    root: DirectoryNodeId,
+    seed: u32,
+) -> Result<()> {
+    let (root_offset, root_seed) = fixture_single_extent(fs, NodeId::Directory(root), seed, 1)?;
     // Keep the already allocated tracker inode private without altering its extent or link count.
     let (entries, tail) = fs
         .filesystem
@@ -787,6 +798,80 @@ fn install_fixture_orphan_tracker(fs: &mut Disk, tracker: FileNodeId) -> Result<
         NodeId::File(tracker).inode().as_u32(),
     )?;
     fs.enable_ro_compatible_feature(0)?;
+    Ok(())
+}
+
+/// Moves one tracker block by ordinary allocation relocation, reversing physical order.
+fn prepare_fragmented_retention_tracker(fixture: &mut Fixture) -> Result<([usize; 2], u32)> {
+    prepare_tracker_extent(fixture)?;
+    let tracker = fixture.a;
+    let node = NodeId::File(tracker);
+    let second = fixture
+        .read(|pass| pass.node_data_allocation(node, FileOffset::from_bytes(4096)))?
+        .and_then(|run| run.physical())
+        .ok_or(Error::InvalidExtentTree)?;
+    let mut bits = [0_u8; 128];
+    fixture.read(|pass| pass.read_cluster_bitmap(ClusterAddress::new(0), &mut bits))?;
+    let geometry = fixture.epoch.geometry();
+    let start = geometry.allocation_start()?.get();
+    let mut destination = None;
+    for cluster in 0..geometry.cluster_count().as_u64().min(1024) {
+        let at = cluster
+            .checked_mul(4096)
+            .and_then(|n| start.checked_add(n))
+            .ok_or(Error::DeviceRange)?;
+        let byte = usize::try_from(cluster / 8).map_err(|_| Error::DeviceRange)?;
+        if at > second.get()
+            && bits.get(byte).ok_or(Error::DeviceRange)? & (1 << (cluster % 8)) == 0
+        {
+            destination = Some(ClusterAddress::new(cluster));
+            break;
+        }
+    }
+    let destination = destination.ok_or(Error::NoSpace)?;
+    fixture.mutate(|pass| {
+        let tracker = pass.file(tracker)?;
+        pass.move_file_clusters(
+            tracker,
+            FileOffset::ZERO,
+            destination,
+            ClusterCount::new(1)?,
+        )
+    })?;
+    let first = fixture
+        .read(|pass| pass.node_data_allocation(node, FileOffset::ZERO))?
+        .and_then(|run| run.physical())
+        .ok_or(Error::InvalidExtentTree)?;
+    assert!(first.get() > second.get());
+    let offsets = [
+        usize::try_from(first.get()).map_err(|_| Error::DeviceRange)?,
+        usize::try_from(second.get()).map_err(|_| Error::DeviceRange)?,
+    ];
+    let seed = fixture_crc32c(
+        u32::MAX,
+        fixture
+            .disk
+            .filesystem
+            .get(1128..1144)
+            .ok_or(Error::DeviceRange)?,
+    );
+    let at = fixture_inode_offset(&fixture.disk, node)?;
+    let generation = fixture_u32(
+        &fixture.disk.filesystem,
+        at.checked_add(100).ok_or(Error::DeviceRange)?,
+    )?;
+    let tracker_seed = fixture_crc32c(
+        fixture_crc32c(seed, &node.inode().as_u32().to_le_bytes()),
+        &generation.to_le_bytes(),
+    );
+    designate_fixture_orphan_tracker(&mut fixture.disk, tracker, DirectoryNodeId::ROOT, seed)?;
+    for offset in offsets {
+        fixture_put_tracker_block(
+            &mut fixture.disk,
+            offset,
+            fixture_tracker_block(offset, tracker_seed, 0)?,
+        )?;
+    }
     Ok((offsets, tracker_seed))
 }
 
@@ -1356,6 +1441,50 @@ fn reclaim_refuses_a_resolved_write_that_publishes_for_its_own_inode() -> Result
         free.checked_add(1).ok_or(Error::InvalidClusterGeometry)?,
     );
     observe_orphan_tracker_close(&mut fixture, |_| Ok(()))
+}
+
+#[test]
+fn retained_unlink_uses_logical_slot_order_in_a_fragmented_tracker() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let inode = fixture.b;
+    fixture.mutate(|pass| {
+        let file = pass.file(inode)?;
+        pass.write_file_range(file, FileOffset::ZERO, &[b'b'; 4096])
+    })?;
+    let ([first, second], seed) = prepare_fragmented_retention_tracker(&mut fixture)?;
+    fixture.remount()?;
+    // Mount has authenticated both reverse-ordered blocks before the runtime operation.
+    let root = DirectoryNodeId::ROOT;
+    let name = Ext4Name::new(b"concurrent-b")?;
+    let origin = fixture.read(|pass| pass.open_retained_link_identity(root, &name))?;
+    let (owner, checkpoint) = publish_test_retention(&mut fixture, root, &name, &origin)?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, first)?, 0);
+    require_retained_tail(&mut fixture, &owner, 0, *b"bbb")?;
+    fixture.epoch = fixture.disk.checkpoint_mutation(
+        &mut fixture.coordinator,
+        &mut fixture.cache,
+        fixture.epoch,
+        checkpoint,
+    )?;
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, first)?,
+        NodeId::File(inode).inode().as_u32()
+    );
+    assert_eq!(
+        fixture
+            .disk
+            .filesystem
+            .get(second..)
+            .and_then(|bytes| bytes.get(..4096)),
+        Some(fixture_tracker_block(second, seed, 0)?.as_slice()),
+    );
+    let reclaim = owner
+        .into_reclaim(&fixture.coordinator)
+        .map_err(|(error, _owner)| error)?;
+    fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim))?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, first)?, 0);
+    observe_orphan_tracker_close(&mut fixture, |_| Ok(()))?;
+    fixture.remount()
 }
 
 #[test]

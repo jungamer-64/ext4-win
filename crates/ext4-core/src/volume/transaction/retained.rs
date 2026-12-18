@@ -9,7 +9,7 @@ use crate::disk_format::inode::{
 use crate::disk_format::orphan::OrphanBlockContext;
 use crate::disk_format::superblock::{JournalMode, MetadataChecksum};
 use crate::volume::inode_record::{RawInodeRecord, RecoverableOrphanInode, StagedInodeRecord};
-use crate::volume::orphan::{MAX_ORPHAN_BLOCKS, orphan_block_entries};
+use crate::volume::orphan::{OrphanFileLayout, orphan_block_entries};
 use crate::volume::session::MountIdentity;
 
 /// The regular-file incarnation observed by a named lookup in this mount.
@@ -338,33 +338,11 @@ fn vacant_slot(volume: &mut EpochReadView<'_, '_>, inode: InodeId) -> Result<Ret
     {
         return Err(Error::UnsupportedWriteFeature);
     }
-    let tracker_inode = volume
-        .read_allocated_inode_record(tracker.inode)?
-        .ok_or(Error::InvalidOrphanTracking)?
-        .parse()?;
+    let layout = OrphanFileLayout::load(volume, tracker.inode)?;
+    let context = layout.context();
     let width = superblock.block_size();
-    let bytes_per_block = u64::from(width.bytes());
-    let size = tracker_inode.size().bytes();
-    if tracker_inode.kind() != InodeKind::File
-        || tracker_inode.links_count() != Ext4LinkCount::ONE
-        || size == 0
-        || !size.is_multiple_of(bytes_per_block)
-    {
-        return Err(Error::InvalidOrphanTracking);
-    }
-    let blocks = size
-        .checked_div(bytes_per_block)
-        .ok_or(Error::InvalidOrphanTracking)?;
-    if blocks > MAX_ORPHAN_BLOCKS {
-        return Err(Error::OrphanRecoveryLimitExceeded);
-    }
-    let root = tracker_inode.extent_root()?;
-    let base =
-        exact_initialized_single_root_origin(root, blocks).ok_or(Error::UnsupportedWriteFeature)?;
-    let context = OrphanBlockContext::new(superblock, tracker.inode, tracker_inode.generation());
     let mut result = None;
-    for index in 0..blocks {
-        let block = BlockAddress::new(base.get().checked_add(index).ok_or(Error::DeviceRange)?);
+    layout.visit_blocks(volume, |volume, block| {
         let bytes = volume.device.read_copied_mount_window(
             width.offset_of(block)?,
             usize::try_from(width.bytes()).map_err(|_| Error::DeviceRange)?,
@@ -392,7 +370,8 @@ fn vacant_slot(volume: &mut EpochReadView<'_, '_>, inode: InodeId) -> Result<Ret
                 bytes,
             });
         }
-    }
+        Ok(())
+    })?;
     result.ok_or(Error::NoSpace)
 }
 

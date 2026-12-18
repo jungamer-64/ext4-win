@@ -6,7 +6,7 @@ use crate::disk::storage::OperationDevice;
 use crate::disk_format::extent::{ExtentTreeContext, exact_initialized_single_root_origin};
 use crate::disk_format::inode::record::INODE_DTIME_OFFSET;
 use crate::disk_format::inode::{
-    Ext4LinkCount, FileAllocationSize, InodeGeneration, InodeId, InodeKind, InodeStorage,
+    Ext4LinkCount, FileAllocationSize, Inode, InodeGeneration, InodeId, InodeKind, InodeStorage,
 };
 use crate::disk_format::superblock::{ClusterAddress, MetadataChecksum, RecoveryState, Superblock};
 use crate::disk_format::xattr as xattr_storage;
@@ -23,7 +23,7 @@ use crate::disk_format::orphan::OrphanBlockContext;
 use crate::disk_format::superblock::JournalMode;
 
 /// Supported orphan-file size, measured in filesystem blocks independently of allocator capacity.
-pub(super) const MAX_ORPHAN_BLOCKS: u64 = 512;
+const MAX_ORPHAN_BLOCKS: u64 = 512;
 
 /// Conservative payload credits for group allocation metadata, extent pruning, inode tables,
 /// the primary superblock and terminal orphan/xattr/inode-bitmap updates.
@@ -649,17 +649,24 @@ impl InodeAllocation {
     }
 }
 
-/// Traverses authenticated orphan-file blocks without interpreting tracked inode allocation.
-/// # Errors
-/// Returns malformed file layout, checksum, allocation or lower-read failure.
-fn visit_orphan_file(
-    volume: &mut EpochReadView<'_, '_>,
-    mut visit: impl FnMut(&mut EpochReadView<'_, '_>, TrackedOrphan) -> Result<()>,
-) -> Result<()> {
-    if let Some(file) = volume.superblock.orphan_file() {
-        validate_recovery_identity(volume.superblock, file.inode, None)?;
+/// Geometry and checksum identity of the validated private tracker inode.
+pub(super) struct OrphanFileLayout {
+    /// Owns the authenticated inode; the block walk still checks extent initialization.
+    inode: Inode,
+    /// Exact nonzero logical block count admitted at the filesystem's block width.
+    blocks: u64,
+    /// The checksum identity is anchored to the private tracker inode.
+    context: OrphanBlockContext,
+}
+
+impl OrphanFileLayout {
+    /// Authenticates the allocated private tracker and validates the admissible logical size.
+    /// # Errors
+    /// Returns invalid or unsupported tracker geometry, allocation or inode-read failure.
+    pub(super) fn load(volume: &mut EpochReadView<'_, '_>, id: InodeId) -> Result<Self> {
+        validate_recovery_identity(volume.superblock, id, None)?;
         let raw = volume
-            .read_allocated_inode_record(file.inode)?
+            .read_allocated_inode_record(id)?
             .ok_or(Error::InvalidOrphanTracking)?;
         let inode = raw.parse()?;
         let block_size = volume.superblock.block_size();
@@ -683,31 +690,53 @@ fn visit_orphan_file(
         if blocks > MAX_ORPHAN_BLOCKS {
             return Err(Error::OrphanRecoveryLimitExceeded);
         }
-        let context = OrphanBlockContext::new(volume.superblock, file.inode, inode.generation());
-        let tree_context = volume.extent_tree_context(&inode);
-        let root = inode.extent_root()?;
-        let mut active_overlay_proven = false;
-        if !file.present
-            && volume.superblock.recovery_state() == RecoveryState::Clean
-            && volume.superblock.last_orphan().is_none()
-            && let Some(origin) = exact_initialized_single_root_origin(root, blocks)
-            && let Some(last) = blocks
+        let context = OrphanBlockContext::new(volume.superblock, id, inode.generation());
+        Ok(Self {
+            inode,
+            blocks,
+            context,
+        })
+    }
+
+    /// Checksum authority shared by slot discovery, recovery, and exact journal postimages.
+    pub(super) const fn context(&self) -> OrphanBlockContext {
+        self.context
+    }
+
+    /// Visits complete tracker data in logical order, preserving the direct initialized-run path.
+    /// # Errors
+    /// Returns tracker mapping, allocation, or visitor errors.
+    pub(super) fn visit_blocks(
+        &self,
+        volume: &mut EpochReadView<'_, '_>,
+        mut visit: impl FnMut(&mut EpochReadView<'_, '_>, BlockAddress) -> Result<()>,
+    ) -> Result<()> {
+        let root = self.inode.extent_root()?;
+        if let Some(origin) = exact_initialized_single_root_origin(root, self.blocks)
+            && let Some(last) = self
+                .blocks
                 .checked_sub(1)
                 .and_then(|offset| origin.get().checked_add(offset))
         {
-            // The full root validated. This sole data allocation starts at zero and
-            // covers exactly the tracker, so the old walk would yield this same range.
-            if volume.device.exact_reads_are_passthrough() {
-                return inspect_clean_orphan_blocks(
-                    &mut volume.device,
-                    block_size,
-                    context,
-                    (origin.get()..=last).map(BlockAddress::new),
-                );
+            for block in origin.get()..=last {
+                visit(volume, BlockAddress::new(block))?;
             }
-            // No lower read can occur in the old walk of this proved inode root.
-            active_overlay_proven = true;
+            return Ok(());
         }
+        for block in self.mapped_blocks(volume)? {
+            visit(volume, block)?;
+        }
+        Ok(())
+    }
+
+    /// Resolves all initialized tracker data with the ordinary metadata-aware extent walk.
+    /// # Errors
+    /// Rejects incomplete, sparse, unwritten or over-budget tracker mappings.
+    fn mapped_blocks(&self, volume: &mut EpochReadView<'_, '_>) -> Result<Vec<BlockAddress>> {
+        let root = self.inode.extent_root()?;
+        let tree_context = volume.extent_tree_context(&self.inode);
+        let block_size = volume.superblock.block_size();
+        let blocks = self.blocks;
         let mut logical = 0_u64;
         let mut allocation_items = 0_u64;
         let mut physical_blocks = Vec::new();
@@ -759,6 +788,46 @@ fn visit_orphan_file(
         {
             return Err(Error::InvalidOrphanTracking);
         }
+        Ok(physical_blocks)
+    }
+}
+
+/// Traverses authenticated orphan-file blocks without interpreting tracked inode allocation.
+/// # Errors
+/// Returns malformed file layout, checksum, allocation or lower-read failure.
+fn visit_orphan_file(
+    volume: &mut EpochReadView<'_, '_>,
+    mut visit: impl FnMut(&mut EpochReadView<'_, '_>, TrackedOrphan) -> Result<()>,
+) -> Result<()> {
+    if let Some(file) = volume.superblock.orphan_file() {
+        let layout = OrphanFileLayout::load(volume, file.inode)?;
+        let block_size = volume.superblock.block_size();
+        let blocks = layout.blocks;
+        let context = layout.context;
+        let root = layout.inode.extent_root()?;
+        let mut active_overlay_proven = false;
+        if !file.present
+            && volume.superblock.recovery_state() == RecoveryState::Clean
+            && volume.superblock.last_orphan().is_none()
+            && let Some(origin) = exact_initialized_single_root_origin(root, blocks)
+            && let Some(last) = blocks
+                .checked_sub(1)
+                .and_then(|offset| origin.get().checked_add(offset))
+        {
+            // The full root validated. This sole data allocation starts at zero and
+            // covers exactly the tracker, so the old walk would yield this same range.
+            if volume.device.exact_reads_are_passthrough() {
+                return inspect_clean_orphan_blocks(
+                    &mut volume.device,
+                    block_size,
+                    context,
+                    (origin.get()..=last).map(BlockAddress::new),
+                );
+            }
+            // No lower read can occur in the old walk of this proved inode root.
+            active_overlay_proven = true;
+        }
+        let physical_blocks = layout.mapped_blocks(volume)?;
         if !file.present && !active_overlay_proven && volume.device.exact_reads_are_passthrough() {
             return inspect_clean_orphan_blocks(
                 &mut volume.device,
