@@ -27,10 +27,43 @@ impl ReservedMutation {
         current_epoch: &CommittedEpoch,
         cache: &mut crate::MetadataCache,
     ) -> Result<CommitReadyMutation> {
+        self.prepare_for_output(commit, coordinator, current_epoch, cache, true)
+    }
+
+    /// Prepares a mutation for a caller that cannot receive a retained stream owner.
+    /// # Errors
+    /// Rejects a retained-owner result before journal preparation, cache fencing or lower writes.
+    /// An accepted grant is released on refusal. Other preparation failures match prepare_commit.
+    pub fn prepare_ordinary_commit(
+        self,
+        commit: crate::CommitLease,
+        coordinator: &mut MutationCoordinatorState,
+        current_epoch: &CommittedEpoch,
+        cache: &mut crate::MetadataCache,
+    ) -> Result<CommitReadyMutation> {
+        self.prepare_for_output(commit, coordinator, current_epoch, cache, false)
+    }
+
+    /// Checks output authority inside the same grant consumption as fallible commit preparation.
+    /// # Errors
+    /// Releases an accepted claim if either output admission or normal preparation fails.
+    fn prepare_for_output(
+        self,
+        commit: crate::CommitLease,
+        coordinator: &mut MutationCoordinatorState,
+        current_epoch: &CommittedEpoch,
+        cache: &mut crate::MetadataCache,
+        allow_retained_owner: bool,
+    ) -> Result<CommitReadyMutation> {
         coordinator.prepare_publication(
             commit,
             self.resolved.observed.ticket(),
             |coordinator, claim| {
+                if !allow_retained_owner
+                    && matches!(self.resolved.outputs, MutationOutputs::Retained(_))
+                {
+                    return Err(Error::UnsupportedWriteFeature);
+                }
                 let result = self.prepare_under_claim(coordinator, current_epoch, cache, claim);
                 if result.is_err() {
                     cache.abandon_mutation();

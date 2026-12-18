@@ -1504,7 +1504,7 @@ where
         .reserve(coordinator.grant_intent(ticket), coordinator)
         .map_err(core_task_error)?;
     let prepared = reserved
-        .prepare_commit(
+        .prepare_ordinary_commit(
             coordinator
                 .acquire_commit(ticket)
                 .map_err(core_task_error)?

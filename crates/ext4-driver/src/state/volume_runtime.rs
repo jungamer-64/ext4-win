@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use ext4_core::{
     CheckpointOperation, CheckpointPublication, CommittedEpoch, CompletedMount, DurableMutation,
     EpochSequence, FscryptKeyIdentifier, FscryptKeyPresence, MountedProfile,
-    MutationCoordinatorState, PublishedMutation, VisibilityLease,
+    MutationCoordinatorState, VisibilityLease,
 };
 use wdk_sys::NTSTATUS;
 
@@ -517,7 +517,7 @@ impl VolumeRuntime {
         reserved: ext4_core::ReservedMutation,
         commit: ext4_core::CommitLease,
     ) -> Result<ext4_core::CommitReadyMutation, ext4_core::Error> {
-        reserved.prepare_commit(
+        reserved.prepare_ordinary_commit(
             commit,
             &mut self.coordinator,
             self.epochs.current(),
@@ -739,11 +739,10 @@ impl VolumeRuntime {
         checkpoint_slot: EpochPublicationSlot,
     ) -> DriverResult<PendingCheckpoint> {
         self.require_media_ownership()?;
-        let published: PublishedMutation =
-            match mutation.publish(visibility, self.coordinator_mut()) {
-                Ok(published) => published,
-                Err((error, _mutation)) => return Err(self.reject_publication(error).into()),
-            };
+        let published = match mutation.publish(visibility, self.coordinator_mut()) {
+            Ok(published) => published,
+            Err((error, _mutation)) => return Err(self.reject_publication(error).into()),
+        };
         let (epoch, checkpoint) = published.into_parts();
         let sequence = epoch.sequence();
         self.metadata_cache.publish(&epoch);

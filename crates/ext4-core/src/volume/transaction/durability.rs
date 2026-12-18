@@ -48,6 +48,14 @@ struct PreparedMutationPublication {
     retained_file: Option<Box<RetainedPublication>>,
 }
 
+/// Internal output of the visibility transition before delivery to its receiver.
+struct DurablePublicationOutput {
+    /// Epoch and independent checkpoint shared by both receivers.
+    published: PublishedMutation,
+    /// Rare preallocated owner passed through without growing the ordinary result type.
+    owner: Option<Box<RetainedPublication>>,
+}
+
 /// Visibility publication result containing the new epoch and detached checkpoint operation.
 #[derive(Debug)]
 pub struct PublishedMutation {
@@ -55,19 +63,9 @@ pub struct PublishedMutation {
     epoch: CommittedEpoch,
     /// Checkpoint work that does not retain the visibility grant.
     checkpoint: CheckpointOperation,
-    /// Durable and visible final-link retention, when requested.
-    retained_file: Option<Box<RetainedPublication>>,
 }
 
 impl PublishedMutation {
-    /// Takes the sole owner of this mutation's durable retained stream, if any.
-    #[must_use]
-    pub fn take_retained_file(&mut self) -> Option<RetainedFile> {
-        self.retained_file
-            .take()
-            .and_then(|publication| (*publication).into_owner())
-    }
-
     /// Consumes publication into the new epoch and independent checkpoint operation.
     #[must_use]
     pub fn into_parts(self) -> (CommittedEpoch, CheckpointOperation) {
@@ -495,24 +493,62 @@ impl CommitReadyMutation {
 }
 
 impl DurableMutation {
-    /// Publishes a durable commit using moves and fixed-table replacement only.
-    ///
-    /// Rejection consumes the supplied visibility lease and retains the durable mutation.
-    /// Publication can be retried only if its matching acquisition still has unissued visibility
-    /// authority; otherwise the mount owner must recover. No storage I/O is repeated, and this
-    /// transition performs no allocation.
+    /// Publishes the epoch and detached checkpoint for an ordinary receiver.
     /// # Errors
-    /// Revoked authority, an invalid visibility lease or an unexpected successor returns
-    /// the error and the still-owned durable mutation.
+    /// Refuses a retained owner without publishing. Revoked authority, an invalid visibility
+    /// lease or an unexpected successor also return the still-owned durable mutation.
+    /// Refusal does not restore visibility admission or undo durable journal writes.
     #[expect(
         clippy::result_large_err,
-        reason = "rejection must return owned durable state without allocating after commit"
+        reason = "rejection returns owned durable state without allocating after commit"
     )]
     pub fn publish(
         self,
         visibility: super::super::VisibilityLease,
         coordinator: &mut MutationCoordinatorState,
     ) -> core::result::Result<PublishedMutation, (Error, Self)> {
+        if self.0.retained_file.is_some() {
+            return Err((Error::UnsupportedWriteFeature, self));
+        }
+        self.publish_output(visibility, coordinator)
+            .map(|output| output.published)
+    }
+
+    /// Publishes using a receiver capable of accepting the sole retained file, when present.
+    /// The owner is moved out exactly once and only after the matching epoch becomes visible.
+    /// A mutation that does not retain a new file returns no owner, including a reclaim.
+    /// # Errors
+    /// Revoked authority, an invalid visibility lease or an unexpected successor leave the
+    /// still-owned durable mutation available for the caller's recovery policy.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the receiver must not allocate to recover rejected durable state"
+    )]
+    pub fn publish_retaining(
+        self,
+        visibility: super::super::VisibilityLease,
+        coordinator: &mut MutationCoordinatorState,
+    ) -> core::result::Result<(PublishedMutation, Option<RetainedFile>), (Error, Self)> {
+        self.publish_output(visibility, coordinator).map(|output| {
+            let retained = output
+                .owner
+                .and_then(|publication| (*publication).into_owner());
+            (output.published, retained)
+        })
+    }
+
+    /// Installs the same version table and epoch regardless of the caller's output receiver.
+    /// # Errors
+    /// Preserves durable state on ownership, visibility grant or successor rejection.
+    #[expect(
+        clippy::result_large_err,
+        reason = "visibility refusal returns the already-preallocated mutation unchanged"
+    )]
+    fn publish_output(
+        self,
+        visibility: super::super::VisibilityLease,
+        coordinator: &mut MutationCoordinatorState,
+    ) -> core::result::Result<DurablePublicationOutput, (Error, Self)> {
         let prepared = self.0;
         if let Err((error, version_publication)) = coordinator.publish_durable(
             visibility,
@@ -528,10 +564,12 @@ impl DurableMutation {
                 }),
             ));
         }
-        Ok(PublishedMutation {
-            epoch: prepared.durable_epoch,
-            checkpoint: prepared.checkpoint,
-            retained_file: prepared.retained_file,
+        Ok(DurablePublicationOutput {
+            published: PublishedMutation {
+                epoch: prepared.durable_epoch,
+                checkpoint: prepared.checkpoint,
+            },
+            owner: prepared.retained_file,
         })
     }
 }

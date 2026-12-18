@@ -1145,18 +1145,54 @@ fn publish_test_retention(
             &fixture.epoch,
             &mut fixture.cache,
         )?;
-    let mut published =
+    let (published, retained) =
         fixture
             .disk
-            .publish_mutation(&mut fixture.coordinator, ticket, prepared)?;
-    let retained = published
-        .take_retained_file()
-        .ok_or(Error::InvalidOrphanTracking)?;
-    assert!(published.take_retained_file().is_none());
+            .publish_retained_mutation(&mut fixture.coordinator, ticket, prepared)?;
     let (epoch, checkpoint) = published.into_parts();
+    let retained = retained.ok_or(Error::InvalidOrphanTracking)?;
     fixture.cache.publish(&epoch);
     fixture.epoch = epoch;
     Ok((retained, checkpoint))
+}
+
+#[test]
+fn ordinary_receiver_refuses_retention_before_writes_and_releases_commit_grant() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let _tracker = prepare_writable_retention_fixture(&mut fixture)?;
+    let parent = DirectoryNodeId::ROOT;
+    let inode = fixture.b;
+    let name = Ext4Name::new(b"concurrent-b")?;
+    let origin = fixture.read(|pass| pass.open_retained_link_identity(parent, &name))?;
+    let effects = fixture.disk.storage_effects;
+    let sequence = fixture.epoch.sequence();
+    assert_eq!(
+        fixture.mutate(|pass| {
+            let directory = pass.directory(parent)?;
+            pass.retain_final_file_link(directory, &name, &origin)
+        }),
+        Err(Error::UnsupportedWriteFeature)
+    );
+    assert_eq!(fixture.disk.storage_effects, effects);
+    assert_eq!(fixture.epoch.sequence(), sequence);
+    assert!(fixture.coordinator.publication_is_idle());
+    fixture.mutate(|pass| {
+        let file = pass.file(inode)?;
+        pass.write_file_range(file, FileOffset::ZERO, b"new")
+    })?;
+    fixture.read(|pass| {
+        assert!(matches!(
+            pass.lookup_child(parent, &name)?,
+            ChildLookup::Found(child) if *child.node() == NodeId::File(inode)
+        ));
+        let mut data = [0; 3];
+        assert_eq!(
+            pass.read_file(inode, FileOffset::ZERO, &mut data)?,
+            ReadBytes::from_usize(3)
+        );
+        assert_eq!(&data, b"new");
+        Ok(())
+    })
 }
 
 #[test]

@@ -569,33 +569,45 @@ impl Disk {
         ticket: u64,
         prepared: CommitReadyMutation,
     ) -> Result<CommittedEpoch> {
-        let published = self.publish_mutation(coordinator, ticket, prepared)?;
+        let durable = self.finish_mutation_commit(prepared)?;
+        let published = durable
+            .publish(
+                coordinator
+                    .acquire_visibility(ticket)
+                    .ok_or(Error::ClusterReferenceConflict)?,
+                coordinator,
+            )
+            .map_err(|(error, _durable)| error)?;
         let (epoch, checkpoint) = published.into_parts();
         self.checkpoint_mutation(coordinator, cache, epoch, checkpoint)
     }
 
     /// Completes journal durability and grants visibility without starting the home checkpoint.
-    pub(super) fn publish_mutation(
+    pub(super) fn publish_retained_mutation(
         &mut self,
         coordinator: &mut MutationCoordinatorState,
         ticket: u64,
         prepared: CommitReadyMutation,
-    ) -> Result<PublishedMutation> {
+    ) -> Result<(PublishedMutation, Option<RetainedFile>)> {
+        self.finish_mutation_commit(prepared)?
+            .publish_retaining(
+                coordinator
+                    .acquire_visibility(ticket)
+                    .ok_or(Error::ClusterReferenceConflict)?,
+                coordinator,
+            )
+            .map_err(|(error, _durable)| error)
+    }
+
+    /// Completes the commit record and durability barrier, without granting visibility.
+    fn finish_mutation_commit(&mut self, prepared: CommitReadyMutation) -> Result<DurableMutation> {
         let ordered = self.sequence(prepared.start())?;
         let payload_sequence = self.transfer(ordered.submit())?;
         let payload = self.sequence(payload_sequence)?;
         let commit_record = self.transfer(payload.submit())?;
         let durability = self.transfer(commit_record.submit())?;
         let (request, pending) = durability.submit();
-        let durable = pending.complete(self.complete(request)?)?;
-        durable
-            .publish(
-                coordinator
-                    .acquire_visibility(ticket)
-                    .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
-                coordinator,
-            )
-            .map_err(|(error, _durable)| error)
+        pending.complete(self.complete(request)?)
     }
 
     /// Checkpoints an already visible mutation and advances the RAM cache at both boundaries.
@@ -821,7 +833,7 @@ impl Fixture {
         let mut cache = MetadataCache::try_new(&epoch)?;
         let ready = resolved
             .reserve(coordinator.grant_intent(ticket), &coordinator)?
-            .prepare_commit(
+            .prepare_ordinary_commit(
                 coordinator
                     .acquire_commit(ticket)?
                     .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
@@ -866,7 +878,7 @@ impl Fixture {
         };
         let ready = resolved
             .reserve(self.coordinator.grant_intent(ticket), &self.coordinator)?
-            .prepare_commit(
+            .prepare_ordinary_commit(
                 self.coordinator
                     .acquire_commit(ticket)?
                     .ok_or(ext4_core::Error::ClusterReferenceConflict)?,
