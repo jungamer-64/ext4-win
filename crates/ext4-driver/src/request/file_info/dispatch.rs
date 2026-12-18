@@ -75,6 +75,10 @@ pub(crate) fn notify_change_directory(
                 return Err(DriverError::InvalidDeviceRequest);
             }
             access.authorize_handle(owner)?;
+            // A file-ID open has no selected link, but this directory's sole
+            // namespace link still governs new watches. Leave the IRP with
+            // the reactor if removal has already been accepted.
+            access.ensure_directory_openable(request.opened_directory().id())?;
             let registration = request.registration()?;
             let vcb = unsafe {
                 // SAFETY: OpenedDirectory was decoded from this active pending IRP.

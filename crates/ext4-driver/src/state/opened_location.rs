@@ -806,6 +806,34 @@ mod tests {
     }
 
     #[test]
+    fn directory_watcher_admission_follows_delete_and_cancel_across_open_kinds() -> DriverResult<()>
+    {
+        let mut links = OpenedLocations::new();
+        let name = b"watched-directory";
+        let named = links.acquire(location(name)?)?;
+        let reference =
+            OpenedLocation::FileReference(crate::metadata::WindowsFileId::from_u64(16)?);
+        let by_id = links.acquire(reference)?;
+
+        // The directory check selects its sole namespace link even if the
+        // current watch was opened by ID and has no selected name.
+        assert_eq!(links.ensure_openable(None), Ok(()));
+        let disposition = PendingFileDeletion::try_from_disposition(&named.location())?;
+        links.set_pending(disposition);
+        assert!(!by_id.delete_pending());
+        assert_eq!(links.ensure_openable(None), Err(DriverError::DeletePending));
+        named.clear_pending();
+        assert_eq!(links.ensure_openable(None), Ok(()));
+
+        // Create-time deletion is not cancelled by ordinary disposition.
+        let delete_on_close = PendingFileDeletion::try_from_delete_on_close(&named.location())?;
+        links.set_pending(delete_on_close);
+        named.clear_pending();
+        assert_eq!(links.ensure_openable(None), Err(DriverError::DeletePending));
+        Ok(())
+    }
+
+    #[test]
     fn mandatory_deletion_retains_its_target_through_defer_and_pre_effect_abort() -> DriverResult<()>
     {
         let mut links = OpenedLocations::new();

@@ -1807,7 +1807,7 @@ impl MountedVolumeAccess<'_> {
         self.runtime.authorize_durability()
     }
 
-    /// Checks the unique directory link before namespace traversal.
+    /// Checks the unique directory link before traversal or registering a change watch.
     /// # Errors
     /// Returns delete-pending for a directory whose removal has been accepted.
     pub(crate) fn ensure_directory_openable(&self, directory: DirectoryNodeId) -> DriverResult<()> {
