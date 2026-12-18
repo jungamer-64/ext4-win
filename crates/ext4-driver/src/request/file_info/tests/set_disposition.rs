@@ -116,6 +116,60 @@ fn on_close_disposition_requires_create_delete_on_close() {
 }
 
 #[test]
+#[expect(
+    unsafe_code,
+    reason = "two live host FILE_OBJECT records supply stable opaque identities; the comparison never reads their storage"
+)]
+fn disposition_origin_distinguishes_separate_opens_of_one_stream() {
+    let mut first = wdk_sys::FILE_OBJECT::default();
+    let mut second = wdk_sys::FILE_OBJECT::default();
+    let first = unsafe {
+        // SAFETY: The host record remains live through all identity comparisons.
+        crate::state::KernelFileObject::from_raw(&raw mut first)
+    };
+    let second = unsafe {
+        // SAFETY: The other host record remains live through all identity comparisons.
+        crate::state::KernelFileObject::from_raw(&raw mut second)
+    };
+    assert!(first.is_some() && second.is_some());
+    let (Some(first), Some(second)) = (first, second) else {
+        return;
+    };
+    let initial = super::DispositionOpen {
+        object: first,
+        fcb: NonNull::dangling(),
+        node: NodeId::Directory(DirectoryNodeId::ROOT),
+    };
+    // Duplicating a handle does not change its FILE_OBJECT; reopening the stream does.
+    assert_eq!(initial.require_same(initial), Ok(()));
+    assert_eq!(
+        initial.require_same(super::DispositionOpen {
+            object: second,
+            ..initial
+        }),
+        Err(DriverError::InternalInvariantViolation)
+    );
+}
+
+#[test]
+fn disposition_named_target_does_not_follow_the_stream_to_another_link() {
+    let check = || -> DriverResult<[bool; 3]> {
+        let named = |name: &[u8]| {
+            Ext4Name::new(name).map(|name| OpenedLocation::DirectoryEntry {
+                parent: DirectoryNodeId::ROOT,
+                name,
+            })
+        };
+        let original = named(b"original")?;
+        let alternate = named(b"alternate")?;
+        let pending = PendingFileDeletion::try_from_disposition(&original)?;
+        Ok([&original, &alternate, &OpenedLocation::Root]
+            .map(|location| super::disposition_location_matches(pending.target_ref(), location)))
+    };
+    assert_eq!(check(), Ok([true, false, false]));
+}
+
+#[test]
 fn readonly_deletion_override_requires_file_attributes_write_access() {
     let ordinary = wdk_sys::FILE_ATTRIBUTE_NORMAL;
     let readonly = wdk_sys::FILE_ATTRIBUTE_READONLY;

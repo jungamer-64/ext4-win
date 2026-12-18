@@ -115,18 +115,7 @@ enum OrdinarySetFilePlan {
         size: FileAllocationSize,
     },
     /// Validate and publish one identity-bound delete-pending target.
-    Disposition {
-        /// Stable inode stream retaining the selected link's deletion state.
-        fcb: NonNull<FileControlBlock>,
-        /// Target ext4 inode identity.
-        node: NodeId,
-        /// Prepared exact parent/name identity.
-        pending: PendingFileDeletion,
-        /// Whether validation publishes a new state or reaffirms create-time delete-on-close.
-        publication: DeletePendingPublication,
-        /// Whether the extended request bypasses the read-only Windows attribute.
-        readonly: DeleteReadonlyPolicy,
-    },
+    Disposition(PendingDispositionDeletion),
     /// Commit one fully owned hard-link creation.
     Link {
         /// Caller-independent hard-link domain values.
@@ -229,13 +218,53 @@ pub(crate) enum SetFilePublication {
     },
 }
 
-/// Fully allocated regular-file disposition retained while Cc/MM runs outside the actor.
+/// Originating open, retained by the live set-information request across resolve retries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DispositionOpen {
+    /// Exact FILE_OBJECT; other opens can share its FCB and ext4 inode.
+    object: crate::state::KernelFileObject,
+    /// Stream shared by opens of the same inode.
+    fcb: NonNull<FileControlBlock>,
+    /// Typed inode selected at request decode.
+    node: NodeId,
+}
+
+impl DispositionOpen {
+    /// Captures identity without retaining another FILE_OBJECT or performing a new lookup.
+    fn capture(opened: &OpenedObject<'_>) -> Self {
+        Self {
+            object: opened.file_object(),
+            fcb: opened.file_control_block_address(),
+            node: opened.node(),
+        }
+    }
+
+    /// Requires the initiating object, not just the shared stream.
+    /// # Errors
+    /// Returns an invariant error if the active request has different open authority.
+    fn require_same(self, current: Self) -> DriverResult<()> {
+        if self == current {
+            Ok(())
+        } else {
+            Err(DriverError::InternalInvariantViolation)
+        }
+    }
+}
+
+/// Whether the already prepared location still names the link selected by this open.
+fn disposition_location_matches(target: &FileDeleteTarget, location: &OpenedLocation) -> bool {
+    matches!(
+        location,
+        OpenedLocation::DirectoryEntry { parent, name }
+            if *parent == target.parent() && name == target.name()
+    )
+}
+
+/// Fully allocated disposition retained while the regular-file Cc/MM preflight runs.
 #[derive(Debug)]
 pub(crate) struct PendingDispositionDeletion {
-    /// Stable inode stream retaining the selected link through deletion publication.
-    fcb: NonNull<FileControlBlock>,
-    /// Target ext4 inode identity.
-    node: NodeId,
+    /// Request-originated open and stable inode stream.
+    open: DispositionOpen,
     /// Prepared exact parent/name identity allocated before Cc/MM.
     pending: PendingFileDeletion,
     /// Whether publication creates ordinary state or reaffirms create-time delete-on-close.
@@ -247,15 +276,17 @@ pub(crate) struct PendingDispositionDeletion {
 impl PendingDispositionDeletion {
     /// Returns the exact native stream gate target.
     pub(crate) const fn stream_target(&self) -> (NonNull<FileControlBlock>, NodeId) {
-        (self.fcb, self.node)
+        (self.open.fcb, self.open.node)
     }
 
-    /// Verifies that the still-live request retains the same FILE_OBJECT/FCB/node identity.
+    /// Validates the originating open before observing its immediate or resumed disposition.
     /// # Errors
-    ///
-    /// Returns an invariant error if a suspended operation no longer describes the captured
-    /// disposition authority.
-    fn validate_request(&self, request: &mut PendingIrpLease<'_>) -> DriverResult<()> {
+    /// Rejects a different request, changed named link, or expired delete authority.
+    fn with_origin<R>(
+        &self,
+        request: &mut PendingIrpLease<'_>,
+        operation: impl FnOnce(&OpenedObject<'_>) -> R,
+    ) -> DriverResult<R> {
         request.with_active(|active| {
             let current = active.current_stack()?;
             let file_object = current.file_object()?;
@@ -267,10 +298,12 @@ impl PendingDispositionDeletion {
                 return Err(DriverError::InternalInvariantViolation);
             }
             let opened = OpenedObject::decode(file_object)?;
-            if opened.file_control_block_address() != self.fcb || opened.node() != self.node {
-                return Err(DriverError::InternalInvariantViolation);
+            self.open.require_same(DispositionOpen::capture(&opened))?;
+            opened.require_delete_access()?;
+            if !disposition_location_matches(self.pending.target_ref(), &opened.location()) {
+                return Err(DriverError::CannotDelete);
             }
-            opened.require_delete_access()
+            Ok(operation(&opened))
         })
     }
 
@@ -278,7 +311,7 @@ impl PendingDispositionDeletion {
     fn publish(self, operations: &mut MountedVolumeAccess<'_>) {
         match self.publication {
             DeletePendingPublication::Publish => {
-                operations.set_file_delete_pending(self.fcb, self.pending);
+                operations.set_file_delete_pending(self.open.fcb, self.pending);
             }
             DeletePendingPublication::AlreadyPublishedByCreate => drop(self.pending),
         }
@@ -577,7 +610,7 @@ pub(super) fn set_file_information(
         descendant_oplocks,
     } = continuation;
     if let Some(pending) = pending_disposition.as_ref() {
-        pending.validate_request(&mut request)?;
+        pending.with_origin(&mut request, |_| ())?;
         let (fcb, node) = pending.stream_target();
         if !prepared_deletion.is_some_and(|prepared| prepared.authorizes(fcb, node)) {
             return Err(DriverError::InternalInvariantViolation);
@@ -805,38 +838,26 @@ fn apply_set_file_plan(
             mutation.set_file_allocation(file, change.allocation)?;
             SetFileResolution::Mutation(SetFilePublication::ReserveAllocation)
         }
-        OrdinarySetFilePlan::Disposition {
-            fcb,
-            node,
-            pending,
-            publication,
-            readonly,
-        } => {
-            validate_pending_deletion(mutation, node, pending.target_ref(), readonly)?;
-            let pending = PendingDispositionDeletion {
-                fcb,
+        OrdinarySetFilePlan::Disposition(pending) => {
+            let (fcb, node) = pending.stream_target();
+            validate_pending_deletion(
+                mutation,
                 node,
-                pending,
-                publication,
-                readonly,
-            };
+                pending.pending.target_ref(),
+                pending.readonly,
+            )?;
             if matches!(node, NodeId::File(_)) {
                 *pending_disposition = Some(pending);
                 SetFileResolution::PrepareDeletion { fcb, node }
             } else {
-                let directory = if let NodeId::Directory(directory) = node {
-                    request.with_active(|active| {
-                        let opened = OpenedObject::decode(active.current_stack()?.file_object()?)?;
-                        if opened.node() != node || opened.file_control_block_address() != fcb {
-                            return Err(DriverError::InternalInvariantViolation);
-                        }
+                let directory = pending.with_origin(request, |opened| {
+                    if let NodeId::Directory(directory) = node {
                         opened.mark_directory_watch_deleted();
-                        Ok(())
-                    })?;
-                    Some(directory)
-                } else {
-                    None
-                };
+                        Some(directory)
+                    } else {
+                        None
+                    }
+                })?;
                 pending.publish(operations);
                 if let Some(directory) = directory {
                     operations.directory_disposition_accepted(directory);
@@ -1403,13 +1424,14 @@ fn disposition_plan(
                     DeletePendingPublication::AlreadyPublishedByCreate,
                 ),
             };
-            Ok(OrdinarySetFilePlan::Disposition {
-                fcb: opened.file_control_block_address(),
-                node: opened.node(),
-                pending,
-                publication,
-                readonly,
-            })
+            Ok(OrdinarySetFilePlan::Disposition(
+                PendingDispositionDeletion {
+                    open: DispositionOpen::capture(opened),
+                    pending,
+                    publication,
+                    readonly,
+                },
+            ))
         }
     }
 }
