@@ -8,7 +8,7 @@ use crate::kernel::{
 use crate::memory::{self, DriverVec};
 use alloc::boxed::Box;
 use core::{pin::Pin, ptr::NonNull};
-use ext4_core::{InodeId, NodeId};
+use ext4_core::{InodeGeneration, InodeId, NodeId};
 
 /// Keeps reservations for up to sixteen owners warm in the half-full indexes.
 const WARM_INDEX_SLOTS: usize = 32;
@@ -164,6 +164,24 @@ impl FcbRegistry {
             .owner(Self::inode_key(node.inode()))
             .filter(|index| self.get(*index).is_some_and(|owner| owner.node() == node))
     }
+    /// Locates a current FCB for the exact allocation observed by the existing-open pass.
+    /// If this typed node has no current binding, the caller can attempt a first open.
+    /// A different generation of the same node refuses reuse without changing the inode index.
+    /// # Errors
+    /// Returns file-closed when the resident stream is a different incarnation.
+    pub(super) fn existing_open_candidate(
+        &self,
+        node: NodeId,
+        generation: InodeGeneration,
+    ) -> Option<DriverResult<NonNull<FileControlBlock>>> {
+        let owner = self.get(self.node_index(node)?)?;
+        Some(if owner.allocation_generation() == generation {
+            Ok(NonNull::from(owner.as_ref().get_ref()))
+        } else {
+            Err(DriverError::FileClosed)
+        })
+    }
+
     /// Validates pointer membership through its address index.
     pub(super) fn pointer_index(&self, pointer: NonNull<FileControlBlock>) -> Option<usize> {
         self.pointers.owner(Self::pointer_key(pointer))
@@ -324,6 +342,7 @@ mod index_tests {
             &volume_stream,
             StagedNodeStreamMetadata {
                 node,
+                generation: ext4_core::InodeGeneration::from_u32(0),
                 sizes: StreamSizes::EMPTY,
             },
             OperationalTrace::host_test(),
@@ -379,33 +398,51 @@ mod index_tests {
         )?;
         let ledger = FileControlBlockLedger::try_new()?;
         let node = NodeId::Directory(DirectoryNodeId::ROOT);
-        let allocate = || {
+        let old = InodeGeneration::from_u32(0);
+        let next = InodeGeneration::from_u32(5);
+        let newest = InodeGeneration::from_u32(6);
+        let allocate = |generation| {
             ledger.staged_file_control_block(
                 NonNull::dangling(),
                 &volume_stream,
                 StagedNodeStreamMetadata {
                     node,
+                    generation,
                     sizes: StreamSizes::EMPTY,
                 },
                 OperationalTrace::host_test(),
             )
         };
         let mut table = FcbRegistry::new();
-        let first = allocate()?;
+        let first = allocate(old)?;
         let first_pointer = NonNull::from(first.as_ref().get_ref());
         table
             .try_push_owned(first)
             .map_err(|failure| failure.into_parts().0)?;
         assert_eq!(table.current_node(first_pointer), Ok(node));
+        // This registry-only fixture models generations, not deletion of filesystem root.
+        assert_eq!(
+            table.existing_open_candidate(node, old),
+            Some(Ok(first_pointer))
+        );
+        assert_eq!(
+            table.existing_open_candidate(node, next),
+            Some(Err(DriverError::FileClosed))
+        );
+        assert_eq!(
+            table.existing_open_candidate(node, old),
+            Some(Ok(first_pointer))
+        );
         table.retire_inode(node.inode());
         assert_eq!(table.node_index(node), None);
         assert_eq!(table.pointer_index(first_pointer), Some(0));
+        assert_eq!(table.existing_open_candidate(node, next), None);
         assert_eq!(
             table.current_node(first_pointer),
             Err(DriverError::FileClosed)
         );
 
-        let second = allocate()?;
+        let second = allocate(next)?;
         let second_pointer = NonNull::from(second.as_ref().get_ref());
         table
             .try_push_owned(second)
@@ -419,9 +456,17 @@ mod index_tests {
             Err(DriverError::FileClosed)
         );
         assert_eq!(table.current_node(second_pointer), Ok(node));
+        assert_eq!(
+            table.existing_open_candidate(node, next),
+            Some(Ok(second_pointer))
+        );
+        assert_eq!(
+            table.existing_open_candidate(node, old),
+            Some(Err(DriverError::FileClosed))
+        );
         table.retire_inode(node.inode());
 
-        let third = allocate()?;
+        let third = allocate(newest)?;
         let third_pointer = NonNull::from(third.as_ref().get_ref());
         table
             .try_push_owned(third)
@@ -467,6 +512,7 @@ mod index_tests {
                 &volume_stream,
                 StagedNodeStreamMetadata {
                     node,
+                    generation: ext4_core::InodeGeneration::from_u32(0),
                     sizes: StreamSizes::EMPTY,
                 },
                 OperationalTrace::host_test(),

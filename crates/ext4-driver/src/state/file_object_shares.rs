@@ -263,6 +263,7 @@ mod tests {
             &volume_stream,
             StagedNodeStreamMetadata {
                 node: NodeId::Directory(DirectoryNodeId::ROOT),
+                generation: ext4_core::InodeGeneration::from_u32(0),
                 sizes: StreamSizes::EMPTY,
             },
             OperationalTrace::host_test(),
@@ -326,6 +327,7 @@ mod tests {
             &volume_stream,
             StagedNodeStreamMetadata {
                 node,
+                generation: ext4_core::InodeGeneration::from_u32(0),
                 sizes: StreamSizes::EMPTY,
             },
             OperationalTrace::host_test(),
@@ -384,6 +386,7 @@ mod tests {
             &stream,
             StagedNodeStreamMetadata {
                 node: NodeId::Directory(DirectoryNodeId::ROOT),
+                generation: ext4_core::InodeGeneration::from_u32(0),
                 sizes: StreamSizes::EMPTY,
             },
             OperationalTrace::host_test(),

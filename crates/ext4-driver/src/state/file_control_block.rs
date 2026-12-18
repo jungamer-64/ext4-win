@@ -10,6 +10,8 @@ pub(crate) struct FileControlBlock {
     owner: NonNull<FileControlBlockLedger>,
     /// Ext4 node opened by this FCB.
     pub(super) node: NodeId,
+    /// Authenticated allocation incarnation; never changes while this FCB remains resident.
+    generation: ext4_core::InodeGeneration,
     /// Windows advanced-header stream identity shared by every FILE_OBJECT for this inode.
     ///
     /// This field precedes the lock package so native callbacks are withdrawn before their bound
@@ -27,7 +29,7 @@ pub(crate) struct FileControlBlock {
     unsafe_code,
     reason = "FsRtl and the owner ledger share the FCB through raw pointers; its native lock package and resource-guarded state serialize every interior field"
 )]
-// SAFETY: `volume`, `owner`, and `node` are immutable after construction. FsRtl synchronizes its
+// SAFETY: The volume, ledger owner, and allocation identity are immutable. FsRtl synchronizes its
 // opaque byte-range lock package, while `open_state` is accessed only under the owner ledger's
 // exclusive executive resource. Selected-link leases never leave the serialized volume reactor;
 // native callbacks touch only the stream and disjoint handle timestamp atomics, not link contents.
@@ -47,6 +49,11 @@ impl fmt::Debug for FileControlBlock {
 }
 
 impl FileControlBlock {
+    /// Immutable allocation generation of this exact resident inode stream.
+    pub(super) const fn allocation_generation(&self) -> ext4_core::InodeGeneration {
+        self.generation
+    }
+
     /// Publishes the Windows reservation obligation after its matching allocation commit.
     #[expect(
         unsafe_code,
@@ -116,6 +123,7 @@ impl FileControlBlock {
             volume,
             owner,
             node,
+            generation: stream.generation,
             stream_context: NodeStream::try_new_staged_node(sizes, trace)?,
             byte_range_locks: FileByteRangeLocks::new(),
             open_state: UnsafeCell::new(FileControlBlockOpenState::new()),
@@ -137,6 +145,7 @@ impl FileControlBlock {
             volume,
             owner,
             node: stream.node(),
+            generation: stream.snapshot().allocation_generation(),
             stream_context: NodeStream::try_new_committed_node(
                 stream.sizes(),
                 stream.snapshot(),
@@ -446,6 +455,8 @@ impl CommittedNodeStreamMetadata {
 pub(crate) struct StagedNodeStreamMetadata {
     /// Inode identity allocated by the transaction.
     pub(super) node: NodeId,
+    /// Allocation generation produced by the same staging operation.
+    pub(super) generation: ext4_core::InodeGeneration,
     /// Native sizes used for cache and mapped-section admission before commit.
     pub(super) sizes: StreamSizes,
 }
@@ -461,6 +472,7 @@ impl StagedNodeStreamMetadata {
     ) -> DriverResult<Self> {
         Ok(Self {
             node: snapshot.node(),
+            generation: snapshot.allocation_generation(),
             sizes: StreamSizes::try_from_ext4(
                 snapshot.size(),
                 snapshot.allocation_size(),

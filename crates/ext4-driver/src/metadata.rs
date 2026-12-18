@@ -119,6 +119,11 @@ impl WindowsNodeMetadata {
         self.inode.node()
     }
 
+    /// Allocation generation from the same coherent inode observation, independent of its name.
+    pub(crate) const fn allocation_generation(self) -> InodeGeneration {
+        self.inode.generation()
+    }
+
     /// Windows reference to the observed inode allocation.
     pub(crate) const fn file_id(self) -> WindowsFileId {
         WindowsFileId::of(self.inode)

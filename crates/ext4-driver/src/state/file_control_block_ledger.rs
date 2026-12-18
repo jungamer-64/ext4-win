@@ -938,9 +938,9 @@ impl FileControlBlockLedger {
     /// Opens or creates one ledger entry and records the FILE_OBJECT share claim atomically.
     /// # Errors
     ///
-    /// A resident FCB can reject paging-file use or reference growth. Otherwise constructing,
-    /// binding or inserting the first FCB can fail. Both paths enforce the existing-node
-    /// oplock policy, sharing checks and handle-count limit.
+    /// A resident FCB can reject a different allocation, paging-file use or reference growth.
+    /// Constructing, binding or inserting a first FCB can also fail. Both paths enforce the
+    /// existing-node oplock policy, sharing checks and handle-count limit.
     #[expect(
         unsafe_code,
         reason = "opening borrows the VCB's pinned stream field through a raw pointer that the owning VCB keeps live"
@@ -959,9 +959,15 @@ impl FileControlBlockLedger {
             share_check,
         } = request;
         let node = stream.node();
-        if let Some(result) =
-            self.try_open_present(node, file_object, desired_access, share_access, share_check)
-        {
+        let generation = stream.snapshot().allocation_generation();
+        if let Some(result) = self.try_open_present(
+            node,
+            generation,
+            file_object,
+            desired_access,
+            share_access,
+            share_check,
+        ) {
             return result;
         }
 
@@ -976,46 +982,53 @@ impl FileControlBlockLedger {
         let result = {
             let mut tables = self.lock.acquire();
             let table = &mut tables.table;
-            if let Some(fcb) = find_file_control_block_in_table(table, node) {
-                discarded = Some(candidate);
-                record_reused_file_control_block_open(
-                    table,
-                    fcb,
-                    file_object,
-                    desired_access,
-                    share_access,
-                    share_check,
-                )
-                .map(|open_count| ExistingFileControlBlockAdmission {
-                    fcb,
-                    residency: ExistingStreamResidency::Resident,
-                    open_count,
-                })
-            } else {
-                let fcb = NonNull::from(candidate.as_ref().get_ref());
-                match table.try_push_owned(candidate) {
-                    Ok(()) => match record_file_control_block_share(
+            match table.existing_open_candidate(node, generation) {
+                Some(Err(error)) => {
+                    discarded = Some(candidate);
+                    Err(error)
+                }
+                Some(Ok(fcb)) => {
+                    discarded = Some(candidate);
+                    record_reused_file_control_block_open(
                         table,
                         fcb,
                         file_object,
                         desired_access,
                         share_access,
                         share_check,
-                    ) {
-                        Ok(open_count) => Ok(ExistingFileControlBlockAdmission {
+                    )
+                    .map(|open_count| ExistingFileControlBlockAdmission {
+                        fcb,
+                        residency: ExistingStreamResidency::Resident,
+                        open_count,
+                    })
+                }
+                None => {
+                    let fcb = NonNull::from(candidate.as_ref().get_ref());
+                    match table.try_push_owned(candidate) {
+                        Ok(()) => match record_file_control_block_share(
+                            table,
                             fcb,
-                            residency: ExistingStreamResidency::FirstOpen,
-                            open_count,
-                        }),
+                            file_object,
+                            desired_access,
+                            share_access,
+                            share_check,
+                        ) {
+                            Ok(open_count) => Ok(ExistingFileControlBlockAdmission {
+                                fcb,
+                                residency: ExistingStreamResidency::FirstOpen,
+                                open_count,
+                            }),
+                            Err(error) => {
+                                removed = release_file_object_lease_in_table(table, fcb, false);
+                                Err(error)
+                            }
+                        },
                         Err(error) => {
-                            removed = release_file_object_lease_in_table(table, fcb, false);
+                            let (error, candidate) = error.into_parts();
+                            discarded = Some(candidate);
                             Err(error)
                         }
-                    },
-                    Err(error) => {
-                        let (error, candidate) = error.into_parts();
-                        discarded = Some(candidate);
-                        Err(error)
                     }
                 }
             }
@@ -1063,10 +1076,11 @@ impl FileControlBlockLedger {
         Ok(candidate)
     }
 
-    /// Attempts to reuse an existing entry without allocating a candidate FCB.
+    /// Reuses only the authenticated resident generation or returns its mismatch without allocating.
     fn try_open_present(
         &self,
         node: NodeId,
+        generation: ext4_core::InodeGeneration,
         file_object: KernelFileObject,
         desired_access: GrantedAccess,
         share_access: ShareAccess,
@@ -1074,7 +1088,10 @@ impl FileControlBlockLedger {
     ) -> Option<DriverResult<ExistingFileControlBlockAdmission>> {
         let mut tables = self.lock.acquire();
         let table = &mut tables.table;
-        let fcb = find_file_control_block_in_table(table, node)?;
+        let fcb = match table.existing_open_candidate(node, generation)? {
+            Ok(fcb) => fcb,
+            Err(error) => return Some(Err(error)),
+        };
         Some(
             record_reused_file_control_block_open(
                 table,

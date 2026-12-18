@@ -857,6 +857,7 @@ fn test_file_control_block(
             NonNull::<FileControlBlockLedger>::dangling(),
             super::StagedNodeStreamMetadata {
                 node,
+                generation: ext4_core::InodeGeneration::from_u32(0),
                 sizes: crate::kernel::stream::StreamSizes::EMPTY,
             },
             crate::kernel::operational_trace::OperationalTrace::host_test(),
@@ -1824,6 +1825,7 @@ fn volume_lock_cache_drain_retains_every_stream_until_worker_completion() -> Res
     let mut ledger = FileControlBlockLedger::try_new()?;
     let stream = super::StagedNodeStreamMetadata {
         node: NodeId::Directory(DirectoryNodeId::ROOT),
+        generation: ext4_core::InodeGeneration::from_u32(0),
         sizes: crate::kernel::stream::StreamSizes::EMPTY,
     };
     let fcb = ledger.staged_file_control_block(
@@ -1874,6 +1876,7 @@ fn paging_stream_admission_uses_shared_fcb_identity_without_a_ccb() -> Result<()
     let volume = NonNull::<VolumeControlBlock>::dangling();
     let stream = super::StagedNodeStreamMetadata {
         node: NodeId::Directory(DirectoryNodeId::ROOT),
+        generation: ext4_core::InodeGeneration::from_u32(0),
         sizes: crate::kernel::stream::StreamSizes::EMPTY,
     };
     let fcb = ledger.staged_file_control_block(
@@ -1917,6 +1920,7 @@ fn private_cache_teardown_requires_the_retained_file_object() -> Result<(), Driv
         &volume_stream,
         super::StagedNodeStreamMetadata {
             node: NodeId::Directory(DirectoryNodeId::ROOT),
+            generation: ext4_core::InodeGeneration::from_u32(0),
             sizes: crate::kernel::stream::StreamSizes::EMPTY,
         },
         crate::kernel::operational_trace::OperationalTrace::host_test(),
@@ -1961,6 +1965,7 @@ fn oplock_stream_lease_retains_fcb_until_continuation_releases() -> Result<(), D
     let volume = NonNull::<VolumeControlBlock>::dangling();
     let stream = super::StagedNodeStreamMetadata {
         node: NodeId::Directory(DirectoryNodeId::ROOT),
+        generation: ext4_core::InodeGeneration::from_u32(0),
         sizes: crate::kernel::stream::StreamSizes::EMPTY,
     };
     let fcb = ledger.staged_file_control_block(
@@ -2004,6 +2009,7 @@ fn oplock_mutation_pair_blocks_grants_until_mutation_release() -> Result<(), Dri
     let volume = NonNull::<VolumeControlBlock>::dangling();
     let stream = super::StagedNodeStreamMetadata {
         node: NodeId::Directory(DirectoryNodeId::ROOT),
+        generation: ext4_core::InodeGeneration::from_u32(0),
         sizes: crate::kernel::stream::StreamSizes::EMPTY,
     };
     let fcb = ledger.staged_file_control_block(
@@ -2069,6 +2075,7 @@ fn parent_oplock_mutation_spans_zero_fcb_residency() -> Result<(), DriverError> 
     assert!(!ledger.is_empty());
     let stream = super::StagedNodeStreamMetadata {
         node: NodeId::Directory(DirectoryNodeId::ROOT),
+        generation: ext4_core::InodeGeneration::from_u32(0),
         sizes: crate::kernel::stream::StreamSizes::EMPTY,
     };
     let fcb = ledger.staged_file_control_block(
