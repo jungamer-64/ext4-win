@@ -570,6 +570,7 @@ impl MutationRequestOperation {
             size_changes,
             deletion,
             reset_node,
+            reserved.retained_origin(),
             || requester_size_exclusion(&mut owned),
         ) {
             Ok(crate::state::StreamPublicationPreparation::Ready(streams)) => streams,
@@ -672,7 +673,7 @@ impl MutationRequestOperation {
             publication.accept_oplock_reservation(reservation);
         }
         let ready: Result<CommitReadyMutation, Error> =
-            access.prepare_mutation_commit(reserved, commit);
+            access.prepare_mutation_commit(reserved, commit, &streams);
         let ready = match ready {
             Ok(ready) => ready,
             Err(error) => {

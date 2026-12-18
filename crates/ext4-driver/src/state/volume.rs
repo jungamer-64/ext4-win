@@ -1142,7 +1142,16 @@ impl MountedVolumeAccess<'_> {
         {
             return VolumeRetirement::Retained;
         }
-        let namespace_empty = self.volume.file_control_blocks.is_empty();
+        let ledger = &self.volume.file_control_blocks;
+        if self.volume_control.state.permits_retirement() && self.runtime.session_work_drained() {
+            // A terminated session cannot reuse any retained authority. Only quiescent rows
+            // are relinquished; the durable orphan tracker owns replay on the next mount.
+            while let Some(owner) = ledger.take_ready_retained() {
+                let _recovery_owner = owner;
+            }
+            ledger.relinquish_retained_dispatches();
+        }
+        let namespace_empty = ledger.is_empty();
         let control = &mut self.volume_control;
         if control.state.permits_retirement() {
             // Terminal observations distinguish retained FILE_OBJECTs from cache/worker streams.
@@ -1245,6 +1254,9 @@ impl MountedVolumeAccess<'_> {
         self.authorize_storage()?;
         if !matches!(target, VolumeCloseTarget::Shutdown) {
             self.volume.file_control_blocks.authorize_dismount()?;
+            if self.volume.file_control_blocks.has_retained_owners() {
+                return Err(DriverError::DeviceBusy);
+            }
         }
         let state = self.volume_control.state.prepare_close(target)?;
         self.storage_access().begin_close_writeback()?;
@@ -1255,9 +1267,9 @@ impl MountedVolumeAccess<'_> {
         })
     }
 
-    /// Rechecks paging-file setup published by work that was admitted before preparation.
+    /// Rechecks paging-file setup and retained owners from work admitted before preparation.
     /// # Errors
-    /// Returns paging-file exclusion, snapshot allocation or retained-stream capacity failure.
+    /// Returns outstanding close obligations or a cache snapshot capacity failure.
     pub(crate) fn prepare_close_writeback(
         &self,
         preparation: &PreparedVolumeClose,
@@ -1265,6 +1277,9 @@ impl MountedVolumeAccess<'_> {
         self.require_close_preparation(preparation);
         if !matches!(preparation.target, VolumeCloseTarget::Shutdown) {
             self.volume.file_control_blocks.authorize_dismount()?;
+            if self.volume.file_control_blocks.has_retained_owners() {
+                return Err(DriverError::DeviceBusy);
+            }
         }
         self.prepare_cache_writeback()
     }
@@ -1601,11 +1616,24 @@ impl MountedVolumeAccess<'_> {
         sizes: Option<PreparedStreamSizeChanges>,
         deletion: Option<PreparedStreamDeletion>,
         reset: Option<NodeId>,
+        retained_origin: Option<ext4_core::RetainedLinkIdentity>,
         requester: impl FnOnce() -> DriverResult<Option<NodeId>>,
     ) -> DriverResult<StreamPublicationPreparation> {
-        self.volume
-            .file_control_blocks
-            .prepare_stream_publication(updates, sizes, deletion, reset, requester)
+        // Close may still admit ordinary cleanup/paging work during writeback. A new
+        // durable orphan obligation, unlike that work, cannot enter after close starts.
+        if retained_origin.is_some()
+            && !matches!(self.volume_control.state, MountedVolumeState::Mounted)
+        {
+            return Err(DriverError::DeviceBusy);
+        }
+        self.volume.file_control_blocks.prepare_stream_publication(
+            updates,
+            sizes,
+            deletion,
+            reset,
+            retained_origin,
+            requester,
+        )
     }
 
     /// Retains one exact cleanup FCB for native stream-deletion preparation.
@@ -1924,6 +1952,13 @@ impl MountedVolumeAccess<'_> {
         close: alloc::boxed::Box<ext4_core::CleanCloseOperation>,
         now: ext4_core::Ext4Timestamp,
     ) -> ext4_core::CleanCloseTransition {
+        if self.volume.file_control_blocks.has_retained_owners() {
+            // Reservations can have been admitted before the close barrier. Do not write a
+            // clean marker until the actor has consumed every retained orphan obligation.
+            return ext4_core::CleanCloseTransition::Complete(Err(
+                ext4_core::Error::ClusterReferenceConflict,
+            ));
+        }
         close.start(self.runtime.coordinator(), now)
     }
 
@@ -2144,8 +2179,10 @@ impl MountedVolumeAccess<'_> {
         &mut self,
         reserved: ReservedMutation,
         commit: CommitLease,
+        streams: &PreparedStreamPublication,
     ) -> Result<CommitReadyMutation, ext4_core::Error> {
-        self.runtime.prepare_mutation_commit(reserved, commit)
+        self.runtime
+            .prepare_mutation_commit(reserved, commit, streams.retained_origin())
     }
 
     /// Reserves separate storage for durable visibility and the later checkpoint epoch before
@@ -2328,11 +2365,35 @@ impl MountedVolumeAccess<'_> {
         visibility: VisibilityLease,
         durable_slot: EpochPublicationSlot,
         checkpoint_slot: EpochPublicationSlot,
-        streams: &PreparedStreamPublication,
+        streams: &mut PreparedStreamPublication,
     ) -> DriverResult<DurablePublicationOutcome> {
-        let checkpoint =
+        let checkpoint = if let Some(recipient) = streams.take_retained_recipient() {
+            let exact = match mutation.bind_retained_receiver(recipient.origin()) {
+                Ok(exact) => exact,
+                Err((error, _durable)) => {
+                    self.runtime.record_durability_unknown();
+                    return Err(error.into());
+                }
+            };
+            match self.runtime.publish_retained_epoch(
+                exact,
+                visibility,
+                durable_slot,
+                checkpoint_slot,
+            ) {
+                Ok((checkpoint, owner)) => {
+                    recipient.install(owner);
+                    checkpoint
+                }
+                Err((error, _durable_owner)) => {
+                    self.runtime.record_durability_unknown();
+                    return Err(error);
+                }
+            }
+        } else {
             self.runtime
-                .publish_durable(mutation, visibility, durable_slot, checkpoint_slot)?;
+                .publish_durable(mutation, visibility, durable_slot, checkpoint_slot)?
+        };
         let epoch = checkpoint.epoch();
         let stream_projection = self
             .volume

@@ -511,39 +511,31 @@ impl VolumeRuntime {
         &self.coordinator
     }
 
-    /// Reserves coordinator index capacity under the granted commit lane.
+    /// Prepares the actual output receiver under the coordinator's accepted commit grant.
     /// # Errors
-    /// Returns core version, serialization, or allocation failures before lower writes.
+    /// Returns a mismatched output or core version, serialization, or allocation failure before writes.
     pub(crate) fn prepare_mutation_commit(
         &mut self,
         reserved: ext4_core::ReservedMutation,
         commit: ext4_core::CommitLease,
+        retained: Option<&ext4_core::RetainedLinkIdentity>,
     ) -> Result<ext4_core::CommitReadyMutation, ext4_core::Error> {
-        reserved.prepare_ordinary_commit(
-            commit,
-            &mut self.coordinator,
-            self.epochs.current(),
-            &mut self.metadata_cache,
-        )
-    }
-
-    /// Prepares the exact retained host receiver without admitting any native disposition.
-    /// # Errors
-    /// Returns pre-effect core refusal for a missing or different output allocation.
-    #[cfg(test)]
-    pub(super) fn prepare_retained_host_commit(
-        &mut self,
-        reserved: ext4_core::ReservedMutation,
-        commit: ext4_core::CommitLease,
-        origin: &ext4_core::RetainedLinkIdentity,
-    ) -> ext4_core::Result<ext4_core::CommitReadyMutation> {
-        reserved.prepare_retained_commit(
-            commit,
-            &mut self.coordinator,
-            self.epochs.current(),
-            &mut self.metadata_cache,
-            origin,
-        )
+        if let Some(origin) = retained {
+            reserved.prepare_retained_commit(
+                commit,
+                &mut self.coordinator,
+                self.epochs.current(),
+                &mut self.metadata_cache,
+                origin,
+            )
+        } else {
+            reserved.prepare_ordinary_commit(
+                commit,
+                &mut self.coordinator,
+                self.epochs.current(),
+                &mut self.metadata_cache,
+            )
+        }
     }
 
     /// Allocates one stable FIFO mutation ticket before resolve begins.
@@ -787,21 +779,20 @@ impl VolumeRuntime {
         }
     }
 
-    /// Drives exact retained output through the same actor epoch installation as ordinary I/O.
+    /// Installs the retained result's epoch through the same actor transition as ordinary I/O.
     /// # Errors
     ///
-    /// Returns the unconsumed durable authority if media or coordinator visibility is refused.
-    /// Only the host harness invokes this receiver until native data and rundown are integrated.
-    #[cfg(test)]
+    /// Returns the exact durable owner if media or coordinator visibility is refused.
     #[expect(
         clippy::result_large_err,
-        reason = "the host must not drop durable ownership to allocate a refusal result"
+        reason = "visibility refusal returns existing durable ownership before the actor fences the mount"
     )]
-    pub(super) fn publish_retained_host_epoch(
+    pub(super) fn publish_retained_epoch(
         &mut self,
         mutation: ext4_core::DurableRetainedMutation,
         visibility: VisibilityLease,
-        slots: EpochPublicationSlots,
+        durable: EpochPublicationSlot,
+        checkpoint: EpochPublicationSlot,
     ) -> Result<
         (PendingCheckpoint, ext4_core::RetainedFile),
         (DriverError, ext4_core::DurableRetainedMutation),
@@ -815,7 +806,6 @@ impl VolumeRuntime {
                 return Err((self.reject_publication(error).into(), mutation));
             }
         };
-        let (durable, checkpoint) = slots.into_parts();
         Ok((
             self.install_durable_epoch(published, durable, checkpoint),
             file,

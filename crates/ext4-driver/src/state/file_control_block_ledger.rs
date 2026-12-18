@@ -6,6 +6,9 @@ use super::*;
 mod registry;
 /// Executive resource that serializes ledger access.
 mod resource;
+/// Reserved retained owner and final stream-to-actor transfer.
+mod retained;
+pub(crate) use retained::ReservedRetainedRecipient;
 /// Section exclusion and durable stream projection.
 mod sections;
 pub(crate) use sections::{
@@ -17,6 +20,7 @@ pub(crate) use sections::{
 
 use registry::FcbRegistry;
 use resource::FileControlBlockLedgerLock;
+use retained::RetainedDrain;
 
 /// Admission condition for the retained-stream snapshot.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -59,6 +63,14 @@ struct DeferredStreamLease {
     owner: NonNull<FileControlBlockLedger>,
     /// Exact FCB retained by the ledger-owned deferred lease count.
     fcb: NonNull<FileControlBlock>,
+}
+
+/// Native destruction must precede publication of an optional retained drain acknowledgment.
+struct DetachedReclaimableStream {
+    /// Owns the detached FCB until its native destructor has returned.
+    block: Pin<Box<FileControlBlock>>,
+    /// Optional retained row that must not become ready during native destruction.
+    drain: Option<RetainedDrain>,
 }
 
 /// Node-kind constraint established before a deferred stream lease can inspect native sections.
@@ -671,7 +683,10 @@ impl fmt::Debug for FileControlBlockLedger {
 impl Drop for FileControlBlockLedger {
     fn drop(&mut self) {
         let tables = self.tables_mut();
-        if !tables.table.is_empty() || !tables.oplock_mutations.is_empty() {
+        if !tables.table.is_empty()
+            || !tables.table.retained.is_empty()
+            || !tables.oplock_mutations.is_empty()
+        {
             KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
         }
     }
@@ -930,7 +945,7 @@ impl FileControlBlockLedger {
                 }
             }
         };
-        drop(removed);
+        self.finish_detached_stream(removed);
         drop(discarded);
         result
     }
@@ -1033,7 +1048,7 @@ impl FileControlBlockLedger {
                 }
             }
         };
-        drop(removed);
+        self.finish_detached_stream(removed);
         drop(discarded);
         result
     }
@@ -1269,7 +1284,7 @@ impl FileControlBlockLedger {
                 .remove_share_access(file_object, HandleRelease::Retained);
             release_file_object_lease_in_table(table, fcb, native_resident)
         };
-        drop(removed);
+        self.finish_detached_stream(removed);
     }
 
     /// Releases one FILE_OBJECT's final FCB reference at close.
@@ -1291,7 +1306,7 @@ impl FileControlBlockLedger {
             let table = &mut tables.table;
             release_file_object_lease_in_table(table, fcb, native_resident)
         };
-        drop(removed);
+        self.finish_detached_stream(removed);
     }
 
     /// Preallocates and retains every stream whose cache must drain before volume lock.
@@ -1880,12 +1895,23 @@ impl FileControlBlockLedger {
                 .open_state_mut(fcb)
                 .release_deferred_lease(native_resident);
             if reclaimable {
-                table.swap_remove(index)
+                table.detach_reclaimable(index)
             } else {
                 None
             }
         };
-        drop(removed);
+        self.finish_detached_stream(removed);
+    }
+
+    /// Completes ordinary native teardown without holding the ledger resource or reclaiming disk.
+    fn finish_detached_stream(&self, detached: Option<DetachedReclaimableStream>) {
+        let Some(DetachedReclaimableStream { block, drain }) = detached else {
+            return;
+        };
+        drop(block);
+        if let Some(drain) = drain {
+            self.lock.acquire().table.retained.finish_drain(drain);
+        }
     }
 
     /// Removes one node-keyed mutation reservation retained independently from FCB residency.
@@ -1920,12 +1946,12 @@ impl FileControlBlockLedger {
         table.open_state(fcb).shares.active_handle_count()
     }
 
-    /// Returns whether every namespace FILE_OBJECT has released its FCB reference.
+    /// Requires stream, oplock and retained owner obligations all to have drained.
     pub(super) fn is_empty(&self) -> bool {
         let tables = self.lock.acquire();
-        let table_empty = tables.table.is_empty();
-        let mutations_empty = tables.oplock_mutations.is_empty();
-        table_empty && mutations_empty
+        tables.table.is_empty()
+            && tables.oplock_mutations.is_empty()
+            && tables.table.retained.is_empty()
     }
 
     /// Checks a selected namespace link; omitted locations are only used for directories.
@@ -2081,7 +2107,7 @@ fn release_file_object_lease_in_table(
     table: &mut FcbRegistry,
     fcb: NonNull<FileControlBlock>,
     native_resident: bool,
-) -> Option<Pin<Box<FileControlBlock>>> {
+) -> Option<DetachedReclaimableStream> {
     let Some(index) = table.pointer_index(fcb) else {
         KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
     };
@@ -2091,7 +2117,7 @@ fn release_file_object_lease_in_table(
     if !reclaimable {
         return None;
     }
-    match table.swap_remove(index) {
+    match table.detach_reclaimable(index) {
         Some(removed) => Some(removed),
         None => KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck(),
     }

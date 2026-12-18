@@ -2,8 +2,8 @@
 
 use super::{
     DeferredStreamLease, FileControlBlock, FileControlBlockLedger, NodeStreamMetadata,
-    StreamCacheLease, StreamMetadataUpdates, StreamProjectionFailure, StreamProjectionOutcome,
-    find_file_control_block_in_table,
+    ReservedRetainedRecipient, StreamCacheLease, StreamMetadataUpdates, StreamProjectionFailure,
+    StreamProjectionOutcome, find_file_control_block_in_table,
 };
 use crate::kernel::{
     fatal::KernelWideInconsistency,
@@ -257,6 +257,24 @@ pub(crate) struct PreparedStreamPublication {
     size_changes: Option<PreparedStreamSizeChanges>,
     /// Stronger exclusion for a cleanup deletion that superseded its size gates.
     _deletion: Option<PreparedStreamDeletion>,
+    /// Exact pre-effect owner recipient, kept until durable visibility.
+    retained: Option<ReservedRetainedRecipient>,
+}
+
+impl PreparedStreamPublication {
+    /// Restricts the eventual commit to its preallocated exact owner receiver.
+    pub(in crate::state) fn retained_origin(&self) -> Option<&ext4_core::RetainedLinkIdentity> {
+        self.retained
+            .as_ref()
+            .map(ReservedRetainedRecipient::origin)
+    }
+
+    /// Moves the unique reservation to the actor publication consumer.
+    pub(in crate::state) fn take_retained_recipient(
+        &mut self,
+    ) -> Option<ReservedRetainedRecipient> {
+        self.retained.take()
+    }
 }
 
 /// Native preparation can suspend before constructing a commit-ready publication.
@@ -603,6 +621,7 @@ impl FileControlBlockLedger {
         mut sizes: Option<PreparedStreamSizeChanges>,
         deletion: Option<PreparedStreamDeletion>,
         reset: Option<NodeId>,
+        retained_origin: Option<ext4_core::RetainedLinkIdentity>,
         requester: impl FnOnce() -> DriverResult<Option<NodeId>>,
     ) -> DriverResult<StreamPublicationPreparation> {
         if deletion
@@ -629,11 +648,15 @@ impl FileControlBlockLedger {
             }
             sizes = plan.into_prepared()?;
         }
+        let retained = retained_origin
+            .map(|origin| self.reserve_retained_recipient(origin))
+            .transpose()?;
         Ok(StreamPublicationPreparation::Ready(
             PreparedStreamPublication {
                 updates,
                 size_changes: sizes,
                 _deletion: deletion,
+                retained,
             },
         ))
     }
@@ -767,6 +790,7 @@ impl FileControlBlockLedger {
             let table = &mut tables.table;
             for inode in updates.retired.iter() {
                 table.retire_inode(*inode);
+                table.retained.publish_retirement(*inode);
             }
         }
         let mut published_streams = 0usize;

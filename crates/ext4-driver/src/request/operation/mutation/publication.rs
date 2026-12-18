@@ -266,14 +266,14 @@ impl PreparedPublication for MutationRequestOperation {
                     publication: driver_publication,
                     durable_slot,
                     checkpoint_slot,
-                    streams,
+                    mut streams,
                 } = context;
                 let publication = match access.publish_durable(
                     durable,
                     visibility,
                     durable_slot,
                     checkpoint_slot,
-                    &streams,
+                    &mut streams,
                 ) {
                     Ok(publication) => publication,
                     Err(error) => {

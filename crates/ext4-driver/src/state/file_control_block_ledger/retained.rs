@@ -1,0 +1,275 @@
+//! Durable unlink ownership remains inside the mounted ledger until the exact stream drains.
+
+use super::{DeferredStreamLease, FileControlBlock, FileControlBlockLedger, StreamCacheLease};
+use crate::{
+    kernel::{
+        fatal::KernelWideInconsistency,
+        status::{DriverError, DriverResult},
+    },
+    memory::DriverVec,
+};
+use core::ptr::NonNull;
+use ext4_core::{FileNodeId, InodeId, NodeId, RetainedFile, RetainedLinkIdentity};
+
+/// Allocation is completed before commit. Ready entries no longer name an FCB address.
+enum Row {
+    /// A pinned current recipient is eligible for the exact planned output.
+    Reserved(NonNull<FileControlBlock>),
+    /// Successfully published owner, while the native stream still has lifetime obligations.
+    Live {
+        fcb: NonNull<FileControlBlock>,
+        owner: RetainedFile,
+    },
+    /// Lease counts drained; the detached FCB destructor has not acknowledged return.
+    Draining(RetainedFile),
+    /// Native and explicit lifetime obligations drained. Only the actor may take the owner.
+    Ready(RetainedFile),
+    /// The actor owns the operation; ordinary admission remains fenced until durable retirement.
+    Dispatched(FileNodeId),
+}
+
+/// Slot indices remain stable until their reservation is consumed or canceled.
+pub(super) struct RetainedOwnerRows {
+    /// Empty slots are reused; the all-empty representation returns to no allocation.
+    slots: DriverVec<Option<Row>>,
+}
+
+/// Exact noncopy acknowledgment carried alongside one detached terminal FCB.
+pub(super) struct RetainedDrain(usize);
+
+impl RetainedOwnerRows {
+    pub(super) const fn new() -> Self {
+        Self {
+            slots: DriverVec::new(),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// An unlinked allocation cannot be reinserted through a stale ordinary open snapshot.
+    pub(super) fn owns_unlinked_inode(&self, inode: InodeId) -> bool {
+        self.slots.iter().flatten().any(|slot| match slot {
+            Row::Live { owner, .. } | Row::Draining(owner) | Row::Ready(owner) => {
+                NodeId::File(owner.file()).inode() == inode
+            }
+            Row::Dispatched(file) => NodeId::File(*file).inode() == inode,
+            Row::Reserved(_) => false,
+        })
+    }
+
+    /// Reserves a stable slot before the caller can write the journal.
+    /// # Errors
+    ///
+    /// Rejects another reservation for this stream or inability to grow the sparse slots.
+    fn reserve(&mut self, fcb: NonNull<FileControlBlock>) -> DriverResult<usize> {
+        if self.slots.iter().any(|row| match row {
+            Some(Row::Reserved(recipient) | Row::Live { fcb: recipient, .. }) => *recipient == fcb,
+            _ => false,
+        }) {
+            return Err(DriverError::DeviceBusy);
+        }
+        if let Some((index, slot)) = self
+            .slots
+            .as_mut_slice()
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| slot.is_none())
+        {
+            *slot = Some(Row::Reserved(fcb));
+            return Ok(index);
+        }
+        let index = self.slots.len();
+        self.slots
+            .try_push_owned(Some(Row::Reserved(fcb)))
+            .map_err(|error| error.into_parts().0)?;
+        Ok(index)
+    }
+
+    fn reserved_at(&mut self, index: usize, fcb: NonNull<FileControlBlock>) -> &mut Option<Row> {
+        match self.slots.as_mut_slice().get_mut(index) {
+            Some(slot) if matches!(slot.as_ref(), Some(Row::Reserved(recipient)) if *recipient == fcb) => {
+                slot
+            }
+            _ => KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck(),
+        }
+    }
+
+    fn cancel(&mut self, index: usize, fcb: NonNull<FileControlBlock>) {
+        *self.reserved_at(index, fcb) = None;
+        self.release_empty_storage();
+    }
+
+    /// Detaches the exact pinned allocation without admitting reclamation during native teardown.
+    pub(super) fn begin_drain(&mut self, fcb: NonNull<FileControlBlock>) -> Option<RetainedDrain> {
+        let (index, slot) = self.slots.as_mut_slice().iter_mut().enumerate().find(
+            |(_, slot)| matches!(slot, Some(Row::Live { fcb: recipient, .. }) if *recipient == fcb),
+        )?;
+        let Some(Row::Live { owner, .. }) = slot.take() else {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
+        };
+        *slot = Some(Row::Draining(owner));
+        Some(RetainedDrain(index))
+    }
+
+    /// Publishes readiness only after the ordinary native stream destructor returns.
+    pub(super) fn finish_drain(&mut self, drain: RetainedDrain) {
+        let Some(slot) = self.slots.as_mut_slice().get_mut(drain.0) else {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
+        };
+        let Some(Row::Draining(owner)) = slot.take() else {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
+        };
+        *slot = Some(Row::Ready(owner));
+    }
+
+    fn take_ready(&mut self) -> Option<RetainedFile> {
+        let slot = self
+            .slots
+            .as_mut_slice()
+            .iter_mut()
+            .find(|slot| matches!(slot, Some(Row::Ready(_))))?;
+        let Some(Row::Ready(owner)) = slot.take() else {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
+        };
+        *slot = Some(Row::Dispatched(owner.file()));
+        Some(owner)
+    }
+
+    /// Releases an actor dispatch fence only after the core's inode retirement is visible.
+    pub(super) fn publish_retirement(&mut self, inode: InodeId) {
+        if let Some(slot) = self.slots.as_mut_slice().iter_mut().find(|slot| {
+            matches!(slot, Some(Row::Dispatched(file)) if NodeId::File(*file).inode() == inode)
+        }) {
+            *slot = None;
+            self.release_empty_storage();
+        }
+    }
+
+    /// Relinquishes dispatched slots on a terminated, drained mount. Replay owns the orphans.
+    fn relinquish_dispatches(&mut self) {
+        for slot in self.slots.as_mut_slice() {
+            if matches!(slot, Some(Row::Dispatched(_))) {
+                *slot = None;
+            }
+        }
+        self.release_empty_storage();
+    }
+
+    fn release_empty_storage(&mut self) {
+        if self.slots.iter().all(Option::is_none) {
+            self.slots = DriverVec::new();
+        }
+    }
+}
+
+/// A single initiating mutation's pre-effect recipient and exact FCB lifetime pin.
+#[derive(Debug)]
+pub(crate) struct ReservedRetainedRecipient {
+    /// Retains the ledger and native recipient until this temporary reservation ends.
+    stream: StreamCacheLease,
+    /// Ext4 authority selected by the sealed reservation.
+    origin: RetainedLinkIdentity,
+    /// Removing the slot from this value transfers the sole reservation to a published owner.
+    slot: Option<usize>,
+}
+
+impl ReservedRetainedRecipient {
+    /// Receives only the exact allocation that reserved this result.
+    pub(in crate::state) const fn origin(&self) -> &RetainedLinkIdentity {
+        &self.origin
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "the reservation's deferred stream lease retains the exact ledger for this short borrow"
+    )]
+    fn ledger(&self) -> &FileControlBlockLedger {
+        // SAFETY: The reservation owns the deferred pin until after its own Drop returns.
+        unsafe { self.stream.retained.owner.as_ref() }
+    }
+
+    /// Fills the preallocated row after epoch visibility, then releases the temporary pin.
+    pub(in crate::state) fn install(mut self, owner: RetainedFile) {
+        let index = self.slot.take().unwrap_or_else(|| {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
+        });
+        let fcb = self.stream.retained.fcb;
+        let mut tables = self.ledger().lock.acquire();
+        let table = &mut tables.table;
+        *table.retained.reserved_at(index, fcb) = Some(Row::Live { fcb, owner });
+        // Preserve the exact stream identity for already-admitted paging/deferred leases.
+        // Ordinary open and candidate insertion consult the row's unlinked admission fence.
+    }
+}
+
+impl Drop for ReservedRetainedRecipient {
+    fn drop(&mut self) {
+        if let Some(index) = self.slot.take() {
+            let fcb = self.stream.retained.fcb;
+            self.ledger()
+                .lock
+                .acquire()
+                .table
+                .retained
+                .cancel(index, fcb);
+        }
+    }
+}
+
+impl FileControlBlockLedger {
+    /// Reserves a current exact regular allocation and its owner storage under one resource.
+    /// # Errors
+    ///
+    /// Returns missing/stale allocation, duplicate reservation or exhausted resources. No
+    /// DELETE access or selected namespace link can be inferred from this storage reservation.
+    pub(in crate::state) fn reserve_retained_recipient(
+        &self,
+        origin: RetainedLinkIdentity,
+    ) -> DriverResult<ReservedRetainedRecipient> {
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
+        let file = origin.file();
+        let node = NodeId::File(file);
+        if table.retained.owns_unlinked_inode(node.inode()) {
+            return Err(DriverError::FileClosed);
+        }
+        let fcb =
+            super::find_file_control_block_in_table(table, node).ok_or(DriverError::FileClosed)?;
+        if !origin.matches_allocation(file, table.resident(fcb).allocation_generation()) {
+            return Err(DriverError::FileClosed);
+        }
+        let slot = table.retained.reserve(fcb)?;
+        if let Err(error) = table.open_state_mut(fcb).acquire_deferred_lease() {
+            table.retained.cancel(slot, fcb);
+            return Err(error);
+        }
+        Ok(ReservedRetainedRecipient {
+            stream: StreamCacheLease {
+                retained: DeferredStreamLease {
+                    owner: NonNull::from(self),
+                    fcb,
+                },
+            },
+            origin,
+            slot: Some(slot),
+        })
+    }
+
+    /// Reports unconsumed ownership independent of the ordinary resident-stream table.
+    pub(in crate::state) fn has_retained_owners(&self) -> bool {
+        !self.lock.acquire().table.retained.is_empty()
+    }
+
+    /// Transfers a quiescent owner to the actor exactly once, without retaining an FCB.
+    /// The dispatched row remains an exclusion until durable retirement or session recovery.
+    pub(in crate::state) fn take_ready_retained(&self) -> Option<RetainedFile> {
+        self.lock.acquire().table.retained.take_ready()
+    }
+
+    /// Ends the fences of dispatched owners after the mount actor irreversibly terminates.
+    pub(in crate::state) fn relinquish_retained_dispatches(&self) {
+        self.lock.acquire().table.retained.relinquish_dispatches();
+    }
+}

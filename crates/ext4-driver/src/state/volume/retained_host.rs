@@ -22,67 +22,14 @@
 use super::*;
 use crate::state::volume_runtime::host_mount_fixture::{Device, binding};
 use alloc::boxed::Box;
-use core::mem::MaybeUninit;
 use ext4_core::{
-    ChildLookup, CommittedReadPass, DirectoryNodeId, EpochReadOperation, EpochReadPass, Error,
-    Ext4Gid, Ext4Name, Ext4Owner, Ext4Permissions, Ext4Timestamp, Ext4Uid, FileNodeId, FileOffset,
-    MutationResolution, MutationResolveOperation, MutationResolveTransition, NewFileMetadata,
-    NodeId, ReadTransition, RetainedFile, RetainedLinkIdentity, StorageEvent, StorageRequest,
-    StorageRequestSequence, StorageRequestSequenceStep,
+    ChildLookup, CleanCloseOperation, CleanCloseTransition, CommittedReadPass, DirectoryNodeId,
+    EpochReadOperation, EpochReadPass, Error, Ext4Gid, Ext4Name, Ext4Owner, Ext4Permissions,
+    Ext4Timestamp, Ext4Uid, FileNodeId, FileOffset, MutationResolution, MutationResolveOperation,
+    MutationResolveTransition, NewFileMetadata, NodeId, ReadTransition, RetainedFile,
+    RetainedLinkIdentity, StorageEvent, StorageRequest, StorageRequestSequence,
+    StorageRequestSequenceStep,
 };
-
-/// Preallocated actor escrow for one exact regular stream, pinned only through handoff.
-struct HostRetainedReceiver {
-    origin: RetainedLinkIdentity,
-    vacant: Box<MaybeUninit<RetainedFile>>,
-    pin: StreamCacheLease,
-}
-
-impl HostRetainedReceiver {
-    fn reserve(
-        access: &MountedVolumeAccess<'_>,
-        fcb: NonNull<FileControlBlock>,
-        file: FileNodeId,
-        origin: RetainedLinkIdentity,
-    ) -> DriverResult<Self> {
-        let pin = access
-            .volume
-            .file_control_blocks
-            .retain_regular_stream(fcb, NodeId::File(file))?;
-        if !origin.matches_allocation(file, pin.stream().allocation_generation()) {
-            return Err(DriverError::FileClosed);
-        }
-        let vacant = Box::try_new_uninit().map_err(|_| DriverError::InsufficientResources)?;
-        Ok(Self {
-            origin,
-            vacant,
-            pin,
-        })
-    }
-
-    fn publish(
-        self,
-        access: &mut MountedVolumeAccess<'_>,
-        durable: DurableMutation,
-        ticket: u64,
-        slots: EpochPublicationSlots,
-    ) -> DriverResult<(PendingCheckpoint, Box<RetainedFile>)> {
-        let exact = durable
-            .bind_retained_receiver(&self.origin)
-            .map_err(|(error, _durable)| error)?;
-        let visibility = access
-            .try_grant_visibility(ticket)?
-            .ok_or(DriverError::InternalInvariantViolation)?;
-        let (checkpoint, owner) = access
-            .runtime
-            .publish_retained_host_epoch(exact, visibility, slots)
-            .map_err(|(error, _durable)| error)?;
-        let Self { vacant, pin, .. } = self;
-        let owned = Box::write(vacant, owner);
-        drop(pin);
-        Ok((checkpoint, owned))
-    }
-}
 
 /// Runs one committed actor pass with real lower completion boundaries.
 fn read<R>(
@@ -216,6 +163,49 @@ fn checkpoint(
     access.publish_checkpoint(pending.complete(disk.complete(request)?)?, publication)
 }
 
+/// Runs the production receiver selection without any native cache-size worker.
+fn streams_for(
+    access: &MountedVolumeAccess<'_>,
+    reserved: &ReservedMutation,
+    retained: Option<RetainedLinkIdentity>,
+) -> DriverResult<PreparedStreamPublication> {
+    let updates = StreamMetadataUpdates::try_new(
+        reserved.node_metadata_updates(),
+        access.volume_geometry().cluster_size(),
+    )?;
+    match access.prepare_stream_publication(updates, None, None, None, retained, || Ok(None))? {
+        StreamPublicationPreparation::Ready(streams) => Ok(streams),
+        StreamPublicationPreparation::SizeChange { .. } => {
+            Err(DriverError::InternalInvariantViolation)
+        }
+    }
+}
+
+/// Drives the actual runtime and native projection ordering for ordinary and retained commits.
+fn publish(
+    access: &mut MountedVolumeAccess<'_>,
+    ticket: u64,
+    durable: DurableMutation,
+    slots: EpochPublicationSlots,
+    mut streams: PreparedStreamPublication,
+) -> DriverResult<PendingCheckpoint> {
+    let (durable_slot, checkpoint_slot) = slots.into_parts();
+    let visibility = access
+        .try_grant_visibility(ticket)?
+        .ok_or(DriverError::InternalInvariantViolation)?;
+    let (pending, projection) = access
+        .publish_durable(
+            durable,
+            visibility,
+            durable_slot,
+            checkpoint_slot,
+            &mut streams,
+        )?
+        .into_parts();
+    assert_eq!(projection, StreamProjectionOutcome::Complete);
+    Ok(pending)
+}
+
 fn ordinary<R>(
     access: &mut MountedVolumeAccess<'_>,
     disk: &mut Device,
@@ -226,18 +216,15 @@ fn ordinary<R>(
     let slots = access.reserve_epoch_publication()?;
     let intent = access.grant_intent(ticket);
     let reserved = access.reserve_mutation(resolved, intent)?;
+    let streams = streams_for(access, &reserved, reserved.retained_origin())?;
     let claim = access
         .acquire_commit(ticket)?
         .ok_or(DriverError::InternalInvariantViolation)?;
-    let durable = commit(disk, access.prepare_mutation_commit(reserved, claim)?)?;
-    let (durable_slot, checkpoint_slot) = slots.into_parts();
-    let visibility = access
-        .try_grant_visibility(ticket)?
-        .ok_or(DriverError::InternalInvariantViolation)?;
-    let pending =
-        access
-            .runtime
-            .publish_durable(durable, visibility, durable_slot, checkpoint_slot)?;
+    let durable = commit(
+        disk,
+        access.prepare_mutation_commit(reserved, claim, &streams)?,
+    )?;
+    let pending = publish(access, ticket, durable, slots, streams)?;
     checkpoint(access, disk, pending)?;
     Ok(output)
 }
@@ -264,6 +251,7 @@ fn create(
 struct HostOpenedFcb<'mount> {
     ledger: &'mount FileControlBlockLedger,
     fcb: NonNull<FileControlBlock>,
+    snapshot: CommittedNodeStreamMetadata,
 }
 
 impl Drop for HostOpenedFcb<'_> {
@@ -290,38 +278,59 @@ fn open_recipient<'mount>(
     let stream = super::super::file_control_block::CommittedNodeStreamMetadata::new(stream, epoch);
     let ledger = &access.volume.file_control_blocks;
     let fcb = ledger.host_committed_recipient(access.volume, stream)?;
-    Ok(HostOpenedFcb { ledger, fcb })
+    Ok(HostOpenedFcb {
+        ledger,
+        fcb,
+        snapshot: stream,
+    })
 }
 
+/// Resolves an exact unlink; no lower write occurs until the returned commit phase starts.
 fn prepare_retention(
     access: &mut MountedVolumeAccess<'_>,
     disk: &mut Device,
     ticket: u64,
     name: &Ext4Name,
     origin: &RetainedLinkIdentity,
-    receiver: &RetainedLinkIdentity,
-) -> DriverResult<CommitReadyMutation> {
+    different_receiver: Option<RetainedLinkIdentity>,
+) -> DriverResult<(CommitReadyMutation, PreparedStreamPublication)> {
     let (resolved, ()) = resolve(access, disk, ticket, |pass| {
         let root = pass.directory(DirectoryNodeId::ROOT)?;
         pass.retain_final_file_link(root, name, origin)
     })?;
     let intent = access.grant_intent(ticket);
     let reserved = access.reserve_mutation(resolved, intent)?;
+    let selected = different_receiver.or_else(|| reserved.retained_origin());
+    let streams = streams_for(access, &reserved, selected)?;
     let claim = access
         .acquire_commit(ticket)?
         .ok_or(DriverError::InternalInvariantViolation)?;
-    Ok(access
-        .runtime
-        .prepare_retained_host_commit(reserved, claim, receiver)?)
+    Ok((
+        access.prepare_mutation_commit(reserved, claim, &streams)?,
+        streams,
+    ))
 }
 
+fn require_close_blocked(access: &MountedVolumeAccess<'_>) -> DriverResult<()> {
+    let close = Box::try_new(CleanCloseOperation::new(access.mounted_profile()))
+        .map_err(|_| DriverError::InsufficientResources)?;
+    assert!(matches!(
+        access.start_clean_close(close, Ext4Timestamp::from_seconds(900)),
+        CleanCloseTransition::Complete(Err(Error::ClusterReferenceConflict))
+    ));
+    Ok(())
+}
+
+/// Leaves the original FCB's protection armed until its real deferred-release transition.
 fn exact_actor_handoff(
     access: &mut MountedVolumeAccess<'_>,
     disk: &mut Device,
     name: &Ext4Name,
     other_name: &Ext4Name,
     original: FileNodeId,
-) -> DriverResult<Box<RetainedFile>> {
+    other_file: FileNodeId,
+    volume_object: KernelFileObject,
+) -> DriverResult<RetainedFile> {
     let original_origin = read(access, disk, |pass| {
         pass.open_retained_link_identity(DirectoryNodeId::ROOT, name)
     })?;
@@ -329,33 +338,66 @@ fn exact_actor_handoff(
         pass.open_retained_link_identity(DirectoryNodeId::ROOT, other_name)
     })?;
     let opened = open_recipient(access, disk, original)?;
-    let fcb = opened.fcb;
-    let bad_stream = HostRetainedReceiver::reserve(access, fcb, original, other_origin);
-    assert_eq!(bad_stream.err(), Some(DriverError::FileClosed));
-    let receiver = HostRetainedReceiver::reserve(access, fcb, original, original_origin)?;
-    let other_origin = read(access, disk, |pass| {
-        pass.open_retained_link_identity(DirectoryNodeId::ROOT, other_name)
-    })?;
+    let unrelated = open_recipient(access, disk, other_file)?;
+    let ledger = opened.ledger;
     let former = access.acquire_epoch()?;
     let (ticket, activity) = access.admit_mutation()?;
     assert_eq!(
-        prepare_retention(access, disk, ticket, name, &receiver.origin, &other_origin).err(),
+        prepare_retention(
+            access,
+            disk,
+            ticket,
+            name,
+            &original_origin,
+            Some(other_origin)
+        )
+        .err(),
         Some(Error::StaleReadContext.into()),
     );
     assert!(access.is_current_epoch(&former));
+    assert!(!ledger.has_retained_owners());
     drop(activity);
     assert!(access.publication_is_idle());
 
+    let other_origin = read(access, disk, |pass| {
+        pass.open_retained_link_identity(DirectoryNodeId::ROOT, other_name)
+    })?;
+    let (close_ticket, close_activity) = access.admit_mutation()?;
+    let close_target = VolumeCloseTarget::Dismount(volume_object);
+    let close = access.prepare_volume_close(close_target)?;
+    // An already-admitted mutation may stage while writeback is reversible, but it
+    // cannot reserve a new retained recipient or begin lower effects.
+    assert_eq!(
+        prepare_retention(access, disk, close_ticket, name, &original_origin, None).err(),
+        Some(DriverError::DeviceBusy),
+    );
+    assert!(access.is_current_epoch(&former));
+    assert!(!ledger.has_retained_owners());
+    drop(close_activity);
+    assert!(access.session_work_drained());
+    drop(access.prepare_close_writeback(&close)?);
+    assert!(access.abort_or_seal_close(close).is_none());
+    assert_eq!(access.volume_control.state, MountedVolumeState::Mounted);
+
     let (ticket, _activity) = access.admit_mutation()?;
     let slots = access.reserve_epoch_publication()?;
-    let prepared = prepare_retention(
-        access,
-        disk,
-        ticket,
-        name,
-        &receiver.origin,
-        &receiver.origin,
-    )?;
+    let other_slot = ledger.reserve_retained_recipient(other_origin)?;
+    let (prepared, streams) =
+        prepare_retention(access, disk, ticket, name, &original_origin, None)?;
+    drop(other_slot);
+    drop(unrelated);
+    let duplicate = read(access, disk, |pass| {
+        pass.open_retained_link_identity(DirectoryNodeId::ROOT, name)
+    })?;
+    assert_eq!(
+        ledger.reserve_retained_recipient(duplicate).err(),
+        Some(DriverError::DeviceBusy)
+    );
+    assert!(ledger.take_ready_retained().is_none());
+    let deferred = ledger.retain_regular_stream(opened.fcb, NodeId::File(original))?;
+    let other_origin = read(access, disk, |pass| {
+        pass.open_retained_link_identity(DirectoryNodeId::ROOT, other_name)
+    })?;
     let durable = commit(disk, prepared)?;
     let (error, durable) = durable
         .bind_retained_receiver(&other_origin)
@@ -363,28 +405,63 @@ fn exact_actor_handoff(
         .ok_or(DriverError::InternalInvariantViolation)?;
     assert_eq!(error, Error::StaleReadContext);
     assert!(access.is_current_epoch(&former));
-    let (pending, retained) = receiver.publish(access, durable, ticket, slots)?;
+    let pending = publish(access, ticket, durable, slots, streams)?;
     assert_eq!(access.acquire_epoch()?.epoch().sequence(), pending.epoch());
     assert!(matches!(
         read(access, disk, |pass| pass
             .lookup_child(DirectoryNodeId::ROOT, name))?,
         ChildLookup::NotFound
     ));
+    // The retained FCB still owns Close/deferred lifetime, but can no longer admit new opens.
+    assert_eq!(
+        ledger.reserve_retained_recipient(original_origin).err(),
+        Some(DriverError::FileClosed),
+    );
+    assert!(ledger.take_ready_retained().is_none());
+    require_close_blocked(access)?;
+    assert_eq!(
+        ledger
+            .host_committed_recipient(access.volume, opened.snapshot)
+            .err(),
+        Some(DriverError::FileClosed),
+    );
 
-    // Close the initial stream reference but independently retain a deferred lease. The escrow is
-    // actor-owned; once that lease drains, the FCB may die before the owner is surrendered.
-    let ledger = &access.volume.file_control_blocks;
-    let deferred = ledger.retain_regular_stream(fcb, NodeId::File(original))?;
+    let stale = opened.snapshot;
     drop(opened);
     assert!(!ledger.is_empty());
+    assert!(ledger.take_ready_retained().is_none());
     drop(deferred);
-    assert!(ledger.is_empty());
+    assert!(!ledger.is_empty());
+    assert!(access.prepare_cache_writeback()?.is_empty());
+    require_close_blocked(access)?;
     checkpoint(access, disk, pending)?;
+    assert_eq!(
+        access.prepare_volume_close(close_target).err(),
+        Some(DriverError::DeviceBusy)
+    );
+    let retained = ledger
+        .take_ready_retained()
+        .ok_or(DriverError::InternalInvariantViolation)?;
+    assert!(ledger.take_ready_retained().is_none());
+    assert!(ledger.has_retained_owners());
+    assert_eq!(
+        ledger.host_committed_recipient(access.volume, stale).err(),
+        Some(DriverError::FileClosed),
+    );
+    assert_eq!(
+        access.prepare_volume_close(close_target).err(),
+        Some(DriverError::DeviceBusy)
+    );
+    require_close_blocked(access)?;
     Ok(retained)
 }
 
 #[test]
 #[ignore = "requires a fresh standard 4 KiB internal ext4 image from e2fsprogs 1.47.2"]
+#[expect(
+    unsafe_code,
+    reason = "the close intent's host FILE_OBJECT outlives every access to the mounted actor"
+)]
 fn retained_owner_moves_through_mounted_actor() -> DriverResult<()> {
     // Format a new disposable 64 MiB regular file with the verify-retained-internal-interop
     // profile. EXT4WIN_RETAINED_HOST_IMAGE is read-only; all lower writes target the RAM copy.
@@ -394,18 +471,30 @@ fn retained_owner_moves_through_mounted_actor() -> DriverResult<()> {
         Flags: wdk_sys::DO_DIRECT_IO,
         ..Default::default()
     };
+    let mut volume_file = wdk_sys::FILE_OBJECT::default();
+    // SAFETY: The stack-local test FILE_OBJECT outlives the mounted binding and close intent.
+    let volume_object = unsafe { KernelFileObject::from_raw(&raw mut volume_file) }
+        .ok_or(DriverError::InvalidParameter)?;
     let mut mounted = binding(&mut disk, &mut native)?;
     let name = Ext4Name::new(b"driver-retained")?;
     let other = Ext4Name::new(b"driver-other")?;
     mounted.with_access(|access| {
         let original = create(access, &mut disk, &name, b"old stream")?;
-        let _other = create(access, &mut disk, &other, b"other file")?;
+        let other_file = create(access, &mut disk, &other, b"other file")?;
         let before = access
             .acquire_epoch()?
             .epoch()
             .geometry()
             .free_cluster_count();
-        let owner = exact_actor_handoff(access, &mut disk, &name, &other, original)?;
+        let owner = exact_actor_handoff(
+            access,
+            &mut disk,
+            &name,
+            &other,
+            original,
+            other_file,
+            volume_object,
+        )?;
         let bytes = read(access, &mut disk, |pass| {
             let mut output = [0; 10];
             let n = pass.read_retained_file(&owner, FileOffset::ZERO, &mut output)?;
@@ -436,12 +525,13 @@ fn retained_owner_moves_through_mounted_actor() -> DriverResult<()> {
         })?;
         assert_eq!(bytes, (*b"old edited", *b"new stream"));
 
-        let reclaim = (*owner)
+        let reclaim = owner
             .into_reclaim(access.runtime.coordinator())
             .map_err(|(error, _owner)| error)?;
         ordinary(access, &mut disk, |pass| {
             pass.reclaim_retained_file(&reclaim)
         })?;
+        assert!(!access.volume.file_control_blocks.has_retained_owners());
         assert_eq!(
             access
                 .acquire_epoch()?

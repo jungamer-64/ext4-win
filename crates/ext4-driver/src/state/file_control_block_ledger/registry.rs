@@ -1,6 +1,6 @@
 //! Pinned stream ownership and its non-owning lookup indexes.
 
-use super::FileControlBlock;
+use super::{DetachedReclaimableStream, FileControlBlock, retained::RetainedOwnerRows};
 use crate::kernel::{
     fatal::KernelWideInconsistency,
     status::{DriverError, DriverResult},
@@ -16,6 +16,8 @@ const WARM_INDEX_SLOTS: usize = 32;
 /// Owning pinned storage and its two projections mutate under the ledger resource.
 /// Reserving all three allocations precedes insertion; deletion repairs swapped positions.
 pub(in crate::state) struct FcbRegistry {
+    /// Stable reserved/live/ready ownership outside ordinary resident stream iteration.
+    pub(super) retained: RetainedOwnerRows,
     /// The sole ownership authority; moving boxes cannot move an FCB.
     owned: DriverVec<Pin<Box<FileControlBlock>>>,
     /// Current inode allocations projected to owning positions; retired streams have no binding.
@@ -137,6 +139,7 @@ impl FcbRegistry {
     /// Creates all projections without allocating.
     pub(super) const fn new() -> Self {
         Self {
+            retained: RetainedOwnerRows::new(),
             owned: DriverVec::new(),
             nodes: FcbIndex::new(),
             pointers: FcbIndex::new(),
@@ -174,6 +177,9 @@ impl FcbRegistry {
         node: NodeId,
         generation: InodeGeneration,
     ) -> Option<DriverResult<NonNull<FileControlBlock>>> {
+        if self.retained.owns_unlinked_inode(node.inode()) {
+            return Some(Err(DriverError::FileClosed));
+        }
         let owner = self.get(self.node_index(node)?)?;
         Some(if owner.allocation_generation() == generation {
             Ok(NonNull::from(owner.as_ref().get_ref()))
@@ -226,7 +232,14 @@ impl FcbRegistry {
         &mut self,
         value: Pin<Box<FileControlBlock>>,
     ) -> Result<(), memory::PushError<Pin<Box<FileControlBlock>>>> {
-        let node = Self::inode_key(value.node().inode());
+        let inode = value.node().inode();
+        if self.retained.owns_unlinked_inode(inode) {
+            return Err(memory::PushError::Reserve {
+                error: DriverError::FileClosed,
+                value,
+            });
+        }
+        let node = Self::inode_key(inode);
         if self.nodes.owner(node).is_some() {
             return Err(memory::PushError::Reserve {
                 error: DriverError::InternalInvariantViolation,
@@ -260,6 +273,14 @@ impl FcbRegistry {
         self.pointers.set(pointer, position);
         Ok(())
     }
+    /// Separates the owner without making it ready until the native destructor returns.
+    pub(super) fn detach_reclaimable(&mut self, index: usize) -> Option<DetachedReclaimableStream> {
+        let block = self.swap_remove(index)?;
+        let fcb = NonNull::from(block.as_ref().get_ref());
+        let drain = self.retained.begin_drain(fcb);
+        Some(DetachedReclaimableStream { block, drain })
+    }
+
     /// Erases projections and repairs the owner moved into the vacated position.
     pub(super) fn swap_remove(&mut self, index: usize) -> Option<Pin<Box<FileControlBlock>>> {
         let owner = self.get(index)?;

@@ -544,6 +544,20 @@ pub struct ReservedMutation {
 }
 
 impl ReservedMutation {
+    /// Borrow-independent allocation identity needed to reserve an exact host recipient.
+    ///
+    /// This exposes no retained I/O, new cleanup authority, or guarantee of durability.
+    #[must_use]
+    pub fn retained_origin(&self) -> Option<RetainedLinkIdentity> {
+        match &self.resolved.outputs {
+            MutationOutputs::Retained(output) => match output.as_ref() {
+                RetainedPublication::Owner { file, .. } => Some(file.origin()),
+                RetainedPublication::Reclaim { .. } => None,
+            },
+            MutationOutputs::Ordinary(_) => None,
+        }
+    }
+
     /// Final metadata or retirement for each inode changed by this version-revalidated mutation.
     ///
     /// These values are preparation inputs only; publication is permitted only after commit

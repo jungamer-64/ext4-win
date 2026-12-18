@@ -29,6 +29,12 @@ pub struct RetainedLinkIdentity {
 }
 
 impl RetainedLinkIdentity {
+    /// Regular-file allocation identified by this authenticated mount-scoped receipt.
+    #[must_use]
+    pub const fn file(&self) -> FileNodeId {
+        self.file
+    }
+
     /// Tests whether this receipt names the supplied regular allocation incarnation.
     ///
     /// This compares typed node and persisted generation only. The core still checks mount
@@ -221,6 +227,17 @@ enum RetainedData {
 }
 
 impl RetainedFile {
+    /// Identity of the held allocation, not an authorization to reopen its retired name.
+    #[must_use]
+    pub const fn file(&self) -> FileNodeId {
+        FileNodeId::new(self.inode)
+    }
+
+    /// Copies only the allocation identity, never the unique tracker owner.
+    pub(super) const fn origin(&self) -> RetainedLinkIdentity {
+        RetainedLinkIdentity::new(self.mount, self.file(), self.generation)
+    }
+
     /// Tests all persisted allocation and mount identities before moving the unique owner.
     pub(super) fn matches_origin(&self, origin: &RetainedLinkIdentity) -> bool {
         self.mount == origin.mount
