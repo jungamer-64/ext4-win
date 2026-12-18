@@ -10,7 +10,7 @@ use crate::disk_format::orphan::OrphanBlockContext;
 use crate::disk_format::superblock::{JournalMode, MetadataChecksum};
 use crate::volume::inode_record::{RawInodeRecord, RecoverableOrphanInode, StagedInodeRecord};
 use crate::volume::orphan::{MAX_ORPHAN_BLOCKS, orphan_block_entries};
-use crate::volume::session::{MountIdentity, PublishedEpochId};
+use crate::volume::session::MountIdentity;
 
 /// Exclusive host ownership of an allocated regular file whose final name was removed.
 /// The journal has already made the unlinked inode and its tracker visible together.
@@ -29,13 +29,13 @@ pub struct RetainedFile {
 }
 
 /// Reclaim-only ownership after the host has removed access from every stream user.
-/// It is bound to one current epoch and cannot resume reads or writes.
+/// Bound to the surrendered inode's mount-local version; it cannot resume reads or writes.
 #[derive(Debug)]
 pub struct RetainedFileReclaim {
     /// Retains inode and slot identity, not a callable I/O surface.
     file: RetainedFile,
-    /// A successful reclaim advances this epoch, making this authority stale.
-    epoch: PublishedEpochId,
+    /// Legitimate changes to this inode, including reclaim, advance this checked version.
+    version: ResourceVersion,
 }
 
 #[derive(Debug)]
@@ -55,13 +55,49 @@ struct RetainedSlotImage {
     bytes: Vec<u8>,
 }
 
-/// Adds stream ownership only to the exceptional mutation's preallocated output.
+/// Rare retain/reclaim payload kept out of the ordinary mutation footprint.
 #[derive(Debug)]
-pub(super) struct RetainedPublication {
-    /// Not lent out until the same journal transaction is durable and visible.
-    pub(super) file: RetainedFile,
-    /// Existing pre-commit node projections, dropped before commit I/O.
-    node_updates: Vec<NodeMetadataUpdate>,
+pub(super) enum RetainedPublication {
+    /// Not lent out until the matching journal transaction is durable and visible.
+    Owner {
+        /// Stream ownership for the exact unlinked inode.
+        file: RetainedFile,
+        /// Existing pre-commit node projections, dropped before commit I/O.
+        node_updates: Vec<NodeMetadataUpdate>,
+    },
+    /// Checked before the resolve pass can contribute any commit authority.
+    Reclaim {
+        /// The resource whose monotonic version binds this retirement.
+        inode: InodeId,
+        /// Last accepted version captured by consuming the live owner.
+        version: ResourceVersion,
+    },
+}
+
+impl RetainedPublication {
+    /// Requires the same inode version before sealing a reclaim plan.
+    /// Subsequent reservation and commit checks observe the same inode resource.
+    /// # Errors
+    /// Rejects a changed inode resource, including one retired by an earlier transaction.
+    pub(super) fn require_reclaim_predecessor(
+        &self,
+        coordinator: &MutationCoordinatorState,
+    ) -> Result<()> {
+        if let Self::Reclaim { inode, version } = self
+            && coordinator.resource_version(MutationResource::inode(*inode)) != *version
+        {
+            return Err(Error::StaleReadContext);
+        }
+        Ok(())
+    }
+
+    /// A reclaim transaction cannot emit another usable stream owner.
+    pub(super) fn into_owner(self) -> Option<RetainedFile> {
+        match self {
+            Self::Owner { file, .. } => Some(file),
+            Self::Reclaim { .. } => None,
+        }
+    }
 }
 
 /// Ordinary resolutions retain their existing inline vector footprint.
@@ -80,10 +116,13 @@ impl MutationOutputs {
         retained: Option<Box<RetainedPublication>>,
     ) -> Self {
         match retained {
-            Some(mut publication) => {
-                publication.node_updates = updates;
-                Self::Retained(publication)
-            }
+            Some(mut publication) => match publication.as_mut() {
+                RetainedPublication::Owner { node_updates, .. } => {
+                    *node_updates = updates;
+                    Self::Retained(publication)
+                }
+                RetainedPublication::Reclaim { .. } => Self::Ordinary(updates),
+            },
             None => Self::Ordinary(updates),
         }
     }
@@ -92,7 +131,10 @@ impl MutationOutputs {
     pub(super) fn node_updates(&self) -> &[NodeMetadataUpdate] {
         match self {
             Self::Ordinary(updates) => updates,
-            Self::Retained(publication) => &publication.node_updates,
+            Self::Retained(publication) => match publication.as_ref() {
+                RetainedPublication::Owner { node_updates, .. } => node_updates,
+                RetainedPublication::Reclaim { .. } => &[],
+            },
         }
     }
 
@@ -100,7 +142,11 @@ impl MutationOutputs {
     pub(super) fn discard_node_updates(&mut self) {
         match self {
             Self::Ordinary(updates) => drop(core::mem::take(updates)),
-            Self::Retained(publication) => drop(core::mem::take(&mut publication.node_updates)),
+            Self::Retained(publication) => {
+                if let RetainedPublication::Owner { node_updates, .. } = publication.as_mut() {
+                    drop(core::mem::take(node_updates));
+                }
+            }
         }
     }
 
@@ -124,14 +170,25 @@ struct RetainedPayload {
 }
 
 impl RetainedFile {
-    /// Surrenders stream I/O after the host has drained every borrower.
-    /// Prepare and commit reclamation against this exact current epoch.
-    #[must_use]
-    pub fn into_reclaim(self, current: &CommittedEpoch) -> RetainedFileReclaim {
-        RetainedFileReclaim {
-            file: self,
-            epoch: current.publication_id(),
+    /// Surrenders stream I/O once the host has drained borrowers and their outstanding work.
+    /// Later unrelated publications need not invalidate this exact inode authority.
+    /// # Errors
+    /// Returns the original owner and the error for a foreign or fenced mount coordinator.
+    pub fn into_reclaim(
+        self,
+        coordinator: &MutationCoordinatorState,
+    ) -> core::result::Result<RetainedFileReclaim, (Error, Self)> {
+        if self.mount != coordinator.mount() {
+            return Err((Error::StaleReadContext, self));
         }
+        if let Err(error) = coordinator.require_session_authority() {
+            return Err((error, self));
+        }
+        let version = coordinator.resource_version(MutationResource::inode(self.inode));
+        Ok(RetainedFileReclaim {
+            file: self,
+            version,
+        })
     }
 
     /// Reads the retained payload up to EOF without resolving a namespace name or file ID.
@@ -363,7 +420,7 @@ impl MutationResolvePass<'_, '_, '_> {
                 .inode_updates
                 .finish_retained_edit(edit, record)?;
             pass.mutation.retained_file = Some(
-                Box::try_new(RetainedPublication {
+                Box::try_new(RetainedPublication::Owner {
                     file: RetainedFile {
                         mount,
                         inode,
@@ -428,7 +485,7 @@ impl MutationResolvePass<'_, '_, '_> {
     pub fn reclaim_retained_file(&mut self, reclaim: &RetainedFileReclaim) -> Result<()> {
         self.edit(|pass| {
             let file = &reclaim.file;
-            if pass.mutation.volume.published_epoch() != Some(reclaim.epoch)
+            if pass.mutation.retained_file.is_some()
                 || pass.mutation.inode_updates.find(file.inode).is_some()
             {
                 return Err(Error::StaleReadContext);
@@ -450,7 +507,17 @@ impl MutationResolvePass<'_, '_, '_> {
                 .record
                 .raw_mut()
                 .set_extent_root_bytes(empty.inode_root())?;
-            pass.mutation.inode_updates.insert(payload.record.finish()?)
+            pass.mutation
+                .inode_updates
+                .insert(payload.record.finish()?)?;
+            pass.mutation.retained_file = Some(
+                Box::try_new(RetainedPublication::Reclaim {
+                    inode: file.inode,
+                    version: reclaim.version,
+                })
+                .map_err(|_| Error::OutOfMemory)?,
+            );
+            Ok(())
         })
     }
 }

@@ -1014,8 +1014,18 @@ fn publish_test_retained_file(
         )?;
     }
     fixture.remount()?;
-    let ticket = fixture.coordinator.admit_mutation()?;
     let name = Ext4Name::new(b"concurrent-b")?;
+    let (retained, checkpoint) = publish_test_retention(fixture, &name, inode)?;
+    Ok((retained, checkpoint, offsets))
+}
+
+/// Takes the retained owner from the matching durable namespace mutation.
+fn publish_test_retention(
+    fixture: &mut Fixture,
+    name: &Ext4Name,
+    inode: FileNodeId,
+) -> Result<(RetainedFile, CheckpointOperation)> {
+    let ticket = fixture.coordinator.admit_mutation()?;
     let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
         &fixture.epoch,
@@ -1024,7 +1034,7 @@ fn publish_test_retained_file(
         fixture.crypto.as_mut(),
         |pass| {
             let root = pass.directory(DirectoryNodeId::ROOT)?;
-            pass.retain_final_file_link(root, &name, inode)
+            pass.retain_final_file_link(root, name, inode)
         },
     )?;
     let prepared = resolved
@@ -1052,7 +1062,7 @@ fn publish_test_retained_file(
     let (epoch, checkpoint) = published.into_parts();
     fixture.cache.publish(&epoch);
     fixture.epoch = epoch;
-    Ok((retained, checkpoint, offsets))
+    Ok((retained, checkpoint))
 }
 
 #[test]
@@ -1134,14 +1144,16 @@ fn retained_final_link_allows_owned_overwrite_before_reclaim() -> Result<()> {
         Err(Error::InvalidOrphanTracking),
     );
     assert_eq!(fixture.disk.storage_effects, before);
-    let reclaim = retained.into_reclaim(&fixture.epoch);
+    let reclaim = retained
+        .into_reclaim(&fixture.coordinator)
+        .map_err(|(error, _owner)| error)?;
     fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim))?;
     assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
     assert_eq!(fixture_u32(&fixture.disk.filesystem, tracker)?, 0);
-    assert_eq!(
+    assert!(matches!(
         fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim)),
-        Err(Error::StaleReadContext),
-    );
+        Err(Error::StaleReadContext | Error::InvalidInode),
+    ));
     observe_orphan_tracker_close(&mut fixture, |_| Ok(()))?;
     fixture.remount()?;
     fixture.read(|pass| {
@@ -1154,6 +1166,183 @@ fn retained_final_link_allows_owned_overwrite_before_reclaim() -> Result<()> {
         assert!(pass.load_file(inode).is_err());
         Ok(())
     })
+}
+
+/// Reads a short exact payload while the caller still owns the retained stream.
+fn require_retained_tail(
+    fixture: &mut Fixture,
+    file: &RetainedFile,
+    offset: u64,
+    expected: [u8; 3],
+) -> Result<()> {
+    fixture.read(|pass| {
+        let mut out = [0; 3];
+        assert_eq!(
+            pass.read_retained_file(file, FileOffset::from_bytes(offset), &mut out)?,
+            ReadBytes::from_usize(out.len()),
+        );
+        assert_eq!(out, expected);
+        Ok(())
+    })
+}
+
+#[test]
+fn reclaim_authority_survives_another_owner_in_the_same_tracker_block() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let first_id = fixture.b;
+    let (first, checkpoint, [tracker, _]) = publish_test_retained_file(&mut fixture)?;
+    fixture.epoch = fixture.disk.checkpoint_mutation(
+        &mut fixture.coordinator,
+        &mut fixture.cache,
+        fixture.epoch,
+        checkpoint,
+    )?;
+    let second_name = Ext4Name::new(b"concurrent-c")?;
+    let second_id = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let metadata = NewFileMetadata::new(
+            Ext4Owner::new(Ext4Uid::from_u32(1000), Ext4Gid::from_u32(1000)),
+            Ext4Permissions::new(0o644)?,
+        );
+        let new = pass.create_file(root, &second_name, metadata)?;
+        pass.write_file_range(new, FileOffset::ZERO, &[b'c'; 4096])?;
+        Ok(new.id())
+    })?;
+    let allocated = fixture.epoch.geometry().free_cluster_count().as_u64();
+    let before = fixture.disk.storage_effects;
+    assert_eq!(
+        fixture.mutate(|pass| pass.overwrite_retained_file(
+            &first,
+            FileOffset::from_bytes(4095),
+            b"bb"
+        )),
+        Err(Error::InvalidWriteRange),
+    );
+    assert_eq!(fixture.disk.storage_effects, before);
+    fixture.mutate(|pass| {
+        pass.overwrite_retained_file(&first, FileOffset::from_bytes(4093), b"one")
+    })?;
+    require_retained_tail(&mut fixture, &first, 4093, *b"one")?;
+    let reclaim_first = first
+        .into_reclaim(&fixture.coordinator)
+        .map_err(|(error, _owner)| error)?;
+
+    // This is a real later publication on the same tracker block, not just a key/clock epoch.
+    let (second, checkpoint) = publish_test_retention(&mut fixture, &second_name, second_id)?;
+    fixture.epoch = fixture.disk.checkpoint_mutation(
+        &mut fixture.coordinator,
+        &mut fixture.cache,
+        fixture.epoch,
+        checkpoint,
+    )?;
+    assert_ne!(first_id, second_id);
+    let following_slot = tracker.checked_add(4).ok_or(Error::DeviceRange)?;
+    let first_word = NodeId::File(first_id).inode().as_u32();
+    let second_word = NodeId::File(second_id).inode().as_u32();
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, tracker)?, first_word);
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, following_slot)?,
+        second_word
+    );
+    require_retained_tail(&mut fixture, &second, 0, *b"ccc")?;
+
+    fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim_first))?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, tracker)?, 0);
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, following_slot)?,
+        second_word
+    );
+    assert_eq!(
+        fixture.epoch.geometry().free_cluster_count().as_u64(),
+        allocated
+            .checked_add(1)
+            .ok_or(Error::InvalidClusterGeometry)?,
+    );
+    fixture.mutate(|pass| pass.overwrite_retained_file(&second, FileOffset::ZERO, b"two"))?;
+    require_retained_tail(&mut fixture, &second, 0, *b"two")?;
+    let before = fixture.disk.storage_effects;
+    assert!(matches!(
+        fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim_first)),
+        Err(Error::StaleReadContext | Error::InvalidInode),
+    ));
+    assert_eq!(fixture.disk.storage_effects, before);
+    let reclaim_second = second
+        .into_reclaim(&fixture.coordinator)
+        .map_err(|(error, _owner)| error)?;
+    fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim_second))?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, tracker)?, 0);
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, following_slot)?, 0);
+    assert_eq!(
+        fixture.epoch.geometry().free_cluster_count().as_u64(),
+        allocated
+            .checked_add(2)
+            .ok_or(Error::InvalidClusterGeometry)?,
+    );
+    observe_orphan_tracker_close(&mut fixture, |_| Ok(()))
+}
+
+#[test]
+fn reclaim_refuses_a_resolved_write_that_publishes_for_its_own_inode() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let inode = fixture.b;
+    let (owner, checkpoint, [tracker, _]) = publish_test_retained_file(&mut fixture)?;
+    fixture.epoch = fixture.disk.checkpoint_mutation(
+        &mut fixture.coordinator,
+        &mut fixture.cache,
+        fixture.epoch,
+        checkpoint,
+    )?;
+    let free = fixture.epoch.geometry().free_cluster_count().as_u64();
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let (resolved, ()) = fixture.disk.resolve_change(
+        &fixture.profile,
+        &fixture.epoch,
+        &fixture.coordinator,
+        ticket,
+        fixture.crypto.as_mut(),
+        |pass| pass.overwrite_retained_file(&owner, FileOffset::ZERO, b"late"),
+    )?;
+    // Model an already resolved ordinary write which the caller failed to drain before surrender.
+    let stale = owner
+        .into_reclaim(&fixture.coordinator)
+        .map_err(|(error, _owner)| error)?;
+    let prepared = resolved
+        .reserve(
+            fixture.coordinator.grant_intent(ticket),
+            &fixture.coordinator,
+        )?
+        .prepare_commit(
+            fixture
+                .coordinator
+                .acquire_commit(ticket)?
+                .ok_or(Error::ClusterReferenceConflict)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache,
+        )?;
+    fixture.epoch = fixture.disk.commit(
+        &mut fixture.coordinator,
+        &mut fixture.cache,
+        ticket,
+        prepared,
+    )?;
+    let before = fixture.disk.storage_effects;
+    assert_eq!(
+        fixture.mutate(|pass| pass.reclaim_retained_file(&stale)),
+        Err(Error::StaleReadContext),
+    );
+    assert_eq!(fixture.disk.storage_effects, before);
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, tracker)?,
+        NodeId::File(inode).inode().as_u32()
+    );
+    fixture.remount()?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, tracker)?, 0);
+    assert_eq!(
+        fixture.epoch.geometry().free_cluster_count().as_u64(),
+        free.checked_add(1).ok_or(Error::InvalidClusterGeometry)?,
+    );
+    observe_orphan_tracker_close(&mut fixture, |_| Ok(()))
 }
 
 #[test]

@@ -65,7 +65,7 @@ impl PublishedMutation {
     pub fn take_retained_file(&mut self) -> Option<RetainedFile> {
         self.retained_file
             .take()
-            .map(|publication| publication.file)
+            .and_then(|publication| (*publication).into_owner())
     }
 
     /// Consumes publication into the new epoch and independent checkpoint operation.

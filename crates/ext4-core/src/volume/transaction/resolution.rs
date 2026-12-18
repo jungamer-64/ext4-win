@@ -45,6 +45,9 @@ impl MetadataMutation<'_, '_> {
         if self.volume.published_epoch() != Some(coordinator.published_epoch()) {
             return Err(Error::ClusterReferenceConflict);
         }
+        if let Some(publication) = &self.retained_file {
+            publication.require_reclaim_predecessor(coordinator)?;
+        }
         self.stage_quota_usage(now)?;
         let mut journal_blocks = self
             .metadata_images(super::images::ImagePurpose::Mutation(now))?
