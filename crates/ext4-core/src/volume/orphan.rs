@@ -6,7 +6,7 @@ use crate::disk::storage::OperationDevice;
 use crate::disk_format::extent::{ExtentTreeContext, exact_initialized_single_root_origin};
 use crate::disk_format::inode::record::INODE_DTIME_OFFSET;
 use crate::disk_format::inode::{
-    Ext4LinkCount, FileAllocationSize, InodeId, InodeKind, InodeStorage,
+    Ext4LinkCount, FileAllocationSize, InodeGeneration, InodeId, InodeKind, InodeStorage,
 };
 use crate::disk_format::superblock::{ClusterAddress, MetadataChecksum, RecoveryState, Superblock};
 use crate::disk_format::xattr as xattr_storage;
@@ -203,12 +203,14 @@ impl ValidatedOrphanInventory {
         if raw.flags()?.zero_on_deallocation() {
             require_zero_retirement_profile(volume.superblock)?;
         }
+        let generation = raw.generation()?;
         let recovery = RecoverableOrphanInode::parse(raw)?;
         let allocation = InodeAllocation::load(volume, &recovery)?;
         self.entries.try_insert(
             insertion,
             OrphanRecoveryTarget {
                 tracking: entry,
+                generation,
                 allocation,
             },
         )
@@ -334,8 +336,22 @@ pub(super) fn extent_context(superblock: Superblock, inode: &InodeData) -> Exten
 pub(super) struct OrphanRecoveryTarget {
     /// Validated persistent entry to retain until terminal cleanup.
     pub(super) tracking: TrackedOrphan,
+    /// Persisted incarnation admitted from the allocated record, including generation zero.
+    generation: InodeGeneration,
     /// Derived per-inode charge; changes are sealed with the corresponding journal batch.
     pub(super) allocation: InodeAllocation,
+}
+
+impl OrphanRecoveryTarget {
+    /// Rechecks the allocated record before this target's charge or reclamation can be staged.
+    /// # Errors
+    /// Rejects a different allocation identity or a truncated generation field.
+    pub(super) fn require_incarnation(&self, raw: &RawInodeRecord<Vec<u8>>) -> Result<()> {
+        if raw.id() != self.tracking.inode || raw.generation()? != self.generation {
+            return Err(Error::InvalidOrphanTracking);
+        }
+        Ok(())
+    }
 }
 
 /// Next private queue state prepared before lower writes, installed only in a pending batch.
@@ -935,12 +951,14 @@ mod tests {
         let ordinary = allocation.releasing(superblock, &released)?;
         assert_eq!(remaining, ordinary.size(superblock)?);
         let storage = allocation.clusters.as_ptr();
+        let generation = InodeGeneration::from_u32(8);
         let mut queue = ValidatedOrphanInventory {
             entries: alloc::vec![OrphanRecoveryTarget {
                 tracking: TrackedOrphan {
                     inode,
                     source: OrphanSource::Chain { next: None },
                 },
+                generation,
                 allocation,
             }],
             head: Some(inode),
@@ -956,10 +974,10 @@ mod tests {
             4
         );
         queue.prepare_advance(inode, progress)?;
-        let retained = &queue
-            .current()
-            .ok_or(Error::InvalidOrphanTracking)?
-            .allocation;
+        let current = queue.current().ok_or(Error::InvalidOrphanTracking)?;
+        assert_eq!(current.tracking.inode, inode);
+        assert_eq!(current.generation, generation);
+        let retained = &current.allocation;
         assert_eq!(retained.clusters.as_ptr(), storage);
         assert_eq!(retained.clusters.len(), 2);
         assert_eq!(retained.size(superblock)?, remaining);

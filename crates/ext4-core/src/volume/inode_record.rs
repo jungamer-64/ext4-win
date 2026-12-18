@@ -22,8 +22,8 @@ use crate::disk_format::inode::record::{
 use crate::disk_format::inode::{
     DirectorySize, DirectoryStorageKind, EncodedInodeBlockCount, EncodedInodeSize, Ext4LinkCount,
     Ext4Owner, Ext4Permissions, Ext4Times, Ext4Timestamp, FileAllocationSize, FileSize, Inode,
-    InodeBlockCountUnit, InodeDataEncoding, InodeFlags, InodeId, InodeKind, InodeMode,
-    InodeStorage, LinkCountAfterDecrement, NewDirectoryMetadata, NewFileMetadata,
+    InodeBlockCountUnit, InodeDataEncoding, InodeFlags, InodeGeneration, InodeId, InodeKind,
+    InodeMode, InodeStorage, LinkCountAfterDecrement, NewDirectoryMetadata, NewFileMetadata,
     NewSymlinkMetadata, SymlinkTarget,
 };
 use crate::disk_format::superblock::{InodeTimestampEncoding, Superblock};
@@ -1579,6 +1579,16 @@ impl<Bytes: AsRef<[u8]>> RawInodeRecord<Bytes> {
     /// Returns a checksum mismatch or a malformed record error; no bytes are modified.
     pub(super) fn verify_checksum(&self, superblock: &Superblock) -> Result<()> {
         crate::disk_format::inode::record::verify_checksum(self.bytes.as_ref(), self.id, superblock)
+    }
+
+    /// Reads the persisted allocation generation independently of namespace eligibility.
+    /// # Errors
+    /// Rejects a truncated generation field.
+    pub(super) fn generation(&self) -> Result<InodeGeneration> {
+        Ok(InodeGeneration::from_u32(le_u32(
+            self.bytes.as_ref(),
+            DiskOffset::new(INODE_GENERATION_OFFSET),
+        )?))
     }
 
     /// Returns the raw inode mode field without imposing a supported kind.

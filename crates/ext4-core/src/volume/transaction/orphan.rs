@@ -84,6 +84,7 @@ pub(in crate::volume) fn prepare_orphan_batch(
         .volume
         .read_allocated_inode_record(target.tracking.inode)?
         .ok_or(Error::InvalidOrphanTracking)?;
+    target.require_incarnation(&raw)?;
     if let OrphanSource::Chain { next } = target.tracking.source
         && (le_u32(raw.bytes(), DiskOffset::new(INODE_DTIME_OFFSET))?
             != next.map_or(0, InodeId::as_u32)
