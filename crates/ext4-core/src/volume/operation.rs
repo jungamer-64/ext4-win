@@ -161,6 +161,36 @@ impl core::fmt::Debug for EpochReadPass<'_, '_, '_> {
 }
 
 impl EpochReadPass<'_, '_, '_> {
+    /// Captures a committed named regular file's mount and allocation incarnation for later retain.
+    /// The subsequent retain may use a different current name of the same allocation.
+    /// # Errors
+    /// Rejects a missing or non-file child and propagates lookup, inode or stale-view failure.
+    pub fn open_retained_link_identity(
+        &mut self,
+        parent: DirectoryNodeId,
+        name: &Ext4Name,
+    ) -> Result<crate::RetainedLinkIdentity> {
+        let child = match self.lookup_child(parent, name)? {
+            ChildLookup::Found(child) => child,
+            ChildLookup::NotFound => return Err(Error::DirectoryEntryNotFound),
+            ChildLookup::Special(_) => return Err(Error::WrongInodeKind),
+        };
+        let NodeId::File(id) = *child.node() else {
+            return Err(Error::WrongInodeKind);
+        };
+        let file = self.view.load_file(id)?;
+        let mount = self
+            .view
+            .published_epoch()
+            .ok_or(Error::StaleReadContext)?
+            .mount;
+        Ok(crate::RetainedLinkIdentity::new(
+            mount,
+            id,
+            file.inode().generation(),
+        ))
+    }
+
     /// Reads from an owner-confirmed retained file without opening a namespace identity.
     /// # Errors
     /// Rejects a foreign or obsolete owner or propagates tracker, inode, or storage failures.

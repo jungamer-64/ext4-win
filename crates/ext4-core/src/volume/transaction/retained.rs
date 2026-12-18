@@ -12,6 +12,35 @@ use crate::volume::inode_record::{RawInodeRecord, RecoverableOrphanInode, Staged
 use crate::volume::orphan::{MAX_ORPHAN_BLOCKS, orphan_block_entries};
 use crate::volume::session::MountIdentity;
 
+/// The regular-file incarnation observed by a named lookup in this mount.
+/// The receipt follows the allocation across rename, not a saved pathname. A later retain
+/// must resolve the supplied current link to this exact number and persisted generation.
+/// This receipt supplies no native open, DELETE access, or share authorization.
+#[derive(Debug)]
+pub struct RetainedLinkIdentity {
+    /// The mount in which the original named lookup was committed.
+    mount: MountIdentity,
+    /// Regular-file identity observed through that name.
+    file: FileNodeId,
+    /// Persisted allocation generation captured before a later namespace change.
+    generation: InodeGeneration,
+}
+
+impl RetainedLinkIdentity {
+    /// Captures the named lookup's authenticated regular inode in its current mount.
+    pub(in crate::volume) const fn new(
+        mount: MountIdentity,
+        file: FileNodeId,
+        generation: InodeGeneration,
+    ) -> Self {
+        Self {
+            mount,
+            file,
+            generation,
+        }
+    }
+}
+
 /// Exclusive host ownership of an allocated regular file whose final name was removed.
 /// The journal has already made the unlinked inode and its tracker visible together.
 /// The host may lend the owner for data I/O, then give it up for reclaim after rundown.
@@ -369,20 +398,30 @@ fn vacant_slot(volume: &mut EpochReadView<'_, '_>, inode: InodeId) -> Result<Ret
 
 impl MutationResolvePass<'_, '_, '_> {
     /// Removes the sole name but retains a plain initialized one-block regular file.
+    /// The supplied current name must still denote the previously opened allocation.
     /// Only publishing the resulting durable mutation yields a RetainedFile.
     /// This limited portable lane requires a checksummed orphan file, a writable
     /// external journal, and no quota, BIGALLOC, file protection, xattrs or special attributes.
     /// # Errors
-    /// Rejects an unsupported volume or inode, a replaced name, a non-final link, a full or
-    /// invalid tracker, or failure staging the inode, directory or one journal block.
+    /// Rejects an unsupported profile, foreign mount, changed incarnation or name, non-final link,
+    /// full or invalid tracker, or failure staging the inode, directory or one journal block.
     pub fn retain_final_file_link(
         &mut self,
         parent: TransactionDirectory,
         name: &Ext4Name,
-        expected: FileNodeId,
+        expected: &RetainedLinkIdentity,
     ) -> Result<()> {
         self.edit(|pass| {
-            let inode = expected.inode();
+            let mount = pass
+                .mutation
+                .volume
+                .published_epoch()
+                .ok_or(Error::StaleReadContext)?
+                .mount;
+            if mount != expected.mount {
+                return Err(Error::StaleReadContext);
+            }
+            let inode = expected.file.inode();
             if pass.mutation.retained_file.is_some()
                 || pass.mutation.inode_updates.find(inode).is_some()
             {
@@ -390,22 +429,19 @@ impl MutationResolvePass<'_, '_, '_> {
             }
             let (edit, record) = pass.mutation.edit_live_inode(inode)?;
             let linked = record.parse()?;
+            let generation = linked.generation();
+            if generation != expected.generation {
+                return Err(Error::StaleReadContext);
+            }
             let _namespace = linked.namespace_mutation()?;
             if linked.links_count() != Ext4LinkCount::ONE {
                 return Err(Error::UnsupportedInodeMutation);
             }
             let _payload = plain_payload(record.raw(), pass.mutation.volume.superblock)?;
             let mut image = vacant_slot(&mut pass.mutation.volume, inode)?;
-            let generation = record.raw().generation()?;
-            let mount = pass
-                .mutation
-                .volume
-                .published_epoch()
-                .ok_or(Error::StaleReadContext)?
-                .mount;
             let removed = pass.remove_directory_entry(parent.inode(), name)?;
             if removed.inode() != inode {
-                return Err(Error::InvalidInode);
+                return Err(Error::StaleReadContext);
             }
             image.slot.context.insert(
                 &mut image.bytes,

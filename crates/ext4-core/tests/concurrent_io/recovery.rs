@@ -999,6 +999,16 @@ fn orphan_file_cleanup_preserves_a_linked_extent_without_a_tail() -> Result<()> 
 fn publish_test_retained_file(
     fixture: &mut Fixture,
 ) -> Result<(RetainedFile, CheckpointOperation, [usize; 2])> {
+    let offsets = prepare_writable_retention_fixture(fixture)?;
+    let parent = DirectoryNodeId::ROOT;
+    let name = Ext4Name::new(b"concurrent-b")?;
+    let origin = fixture.read(|pass| pass.open_retained_link_identity(parent, &name))?;
+    let (retained, checkpoint) = publish_test_retention(fixture, parent, &name, &origin)?;
+    Ok((retained, checkpoint, offsets))
+}
+
+/// Provides a valid two-block tracker and a plain one-block named regular file.
+fn prepare_writable_retention_fixture(fixture: &mut Fixture) -> Result<[usize; 2]> {
     prepare_tracker_extent(fixture)?;
     let inode = fixture.b;
     fixture.mutate(|pass| {
@@ -1014,16 +1024,15 @@ fn publish_test_retained_file(
         )?;
     }
     fixture.remount()?;
-    let name = Ext4Name::new(b"concurrent-b")?;
-    let (retained, checkpoint) = publish_test_retention(fixture, &name, inode)?;
-    Ok((retained, checkpoint, offsets))
+    Ok(offsets)
 }
 
 /// Takes the retained owner from the matching durable namespace mutation.
 fn publish_test_retention(
     fixture: &mut Fixture,
+    parent: DirectoryNodeId,
     name: &Ext4Name,
-    inode: FileNodeId,
+    origin: &RetainedLinkIdentity,
 ) -> Result<(RetainedFile, CheckpointOperation)> {
     let ticket = fixture.coordinator.admit_mutation()?;
     let (resolved, ()) = fixture.disk.resolve_change(
@@ -1033,8 +1042,8 @@ fn publish_test_retention(
         ticket,
         fixture.crypto.as_mut(),
         |pass| {
-            let root = pass.directory(DirectoryNodeId::ROOT)?;
-            pass.retain_final_file_link(root, name, inode)
+            let directory = pass.directory(parent)?;
+            pass.retain_final_file_link(directory, name, origin)
         },
     )?;
     let prepared = resolved
@@ -1228,7 +1237,11 @@ fn reclaim_authority_survives_another_owner_in_the_same_tracker_block() -> Resul
         .map_err(|(error, _owner)| error)?;
 
     // This is a real later publication on the same tracker block, not just a key/clock epoch.
-    let (second, checkpoint) = publish_test_retention(&mut fixture, &second_name, second_id)?;
+    let root = DirectoryNodeId::ROOT;
+    let second_origin =
+        fixture.read(|pass| pass.open_retained_link_identity(root, &second_name))?;
+    let (second, checkpoint) =
+        publish_test_retention(&mut fixture, root, &second_name, &second_origin)?;
     fixture.epoch = fixture.disk.checkpoint_mutation(
         &mut fixture.coordinator,
         &mut fixture.cache,
@@ -1342,6 +1355,143 @@ fn reclaim_refuses_a_resolved_write_that_publishes_for_its_own_inode() -> Result
         fixture.epoch.geometry().free_cluster_count().as_u64(),
         free.checked_add(1).ok_or(Error::InvalidClusterGeometry)?,
     );
+    observe_orphan_tracker_close(&mut fixture, |_| Ok(()))
+}
+
+#[test]
+fn original_retain_identity_survives_payload_write_and_cross_directory_rename() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let [tracker, _] = prepare_writable_retention_fixture(&mut fixture)?;
+    let root = DirectoryNodeId::ROOT;
+    let original_name = Ext4Name::new(b"concurrent-b")?;
+    let current_name = Ext4Name::new(b"renamed-b")?;
+    let id = fixture.b;
+    let origin = fixture.read(|pass| pass.open_retained_link_identity(root, &original_name))?;
+    let new_parent = fixture.mutate(|pass| {
+        let root = pass.directory(root)?;
+        let folder = pass.create_directory(
+            root,
+            &Ext4Name::new(b"retained-move")?,
+            NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+        )?;
+        let file = pass.file(id)?;
+        pass.write_file_range(file, FileOffset::ZERO, b"new")?;
+        pass.rename_child(
+            root,
+            &original_name,
+            folder,
+            &current_name,
+            NamespaceDestination::Vacant,
+        )?;
+        Ok(folder.id())
+    })?;
+    let before = fixture.disk.storage_effects;
+    assert_eq!(
+        fixture.mutate(|pass| {
+            let old_parent = pass.directory(root)?;
+            pass.retain_final_file_link(old_parent, &original_name, &origin)
+        }),
+        Err(Error::DirectoryEntryNotFound),
+    );
+    assert_eq!(fixture.disk.storage_effects, before);
+
+    let (owner, checkpoint) =
+        publish_test_retention(&mut fixture, new_parent, &current_name, &origin)?;
+    require_retained_tail(&mut fixture, &owner, 0, *b"new")?;
+    fixture.read(|pass| {
+        assert!(matches!(
+            pass.lookup_child(new_parent, &current_name)?,
+            ChildLookup::NotFound
+        ));
+        Ok(())
+    })?;
+    fixture.epoch = fixture.disk.checkpoint_mutation(
+        &mut fixture.coordinator,
+        &mut fixture.cache,
+        fixture.epoch,
+        checkpoint,
+    )?;
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, tracker)?,
+        NodeId::File(id).inode().as_u32()
+    );
+    let reclaim = owner
+        .into_reclaim(&fixture.coordinator)
+        .map_err(|(error, _owner)| error)?;
+    fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim))?;
+    observe_orphan_tracker_close(&mut fixture, |_| Ok(()))
+}
+
+#[test]
+fn original_retain_identity_cannot_take_same_name_after_ordinary_inode_reuse() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let [tracker, _] = prepare_writable_retention_fixture(&mut fixture)?;
+    let root = DirectoryNodeId::ROOT;
+    let name = Ext4Name::new(b"concurrent-b")?;
+    let original_id = fixture.b;
+    let (old_origin, old_generation) = fixture.read(|pass| {
+        let origin = pass.open_retained_link_identity(root, &name)?;
+        let generation = pass
+            .load_node_metadata(NodeId::File(original_id))?
+            .generation();
+        Ok((origin, generation))
+    })?;
+    fixture.mutate(|pass| {
+        let parent = pass.directory(root)?;
+        pass.unlink_file(parent, &name)
+    })?;
+    let replacement = fixture.mutate(|pass| {
+        let parent = pass.directory(root)?;
+        let file = pass.create_file(
+            parent,
+            &name,
+            NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+        )?;
+        pass.write_file_range(file, FileOffset::ZERO, &[b'r'; 4096])?;
+        Ok(file.id())
+    })?;
+    assert_eq!(original_id, replacement);
+    let (current_origin, current_generation) = fixture.read(|pass| {
+        let origin = pass.open_retained_link_identity(root, &name)?;
+        let generation = pass
+            .load_node_metadata(NodeId::File(replacement))?
+            .generation();
+        Ok((origin, generation))
+    })?;
+    assert_ne!(old_generation, current_generation);
+
+    let before = fixture.disk.storage_effects;
+    assert_eq!(
+        fixture.mutate(|pass| {
+            let parent = pass.directory(root)?;
+            pass.retain_final_file_link(parent, &name, &old_origin)
+        }),
+        Err(Error::StaleReadContext),
+    );
+    assert_eq!(fixture.disk.storage_effects, before);
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, tracker)?, 0);
+    fixture.read(|pass| {
+        let mut out = [0; 3];
+        assert_eq!(
+            pass.read_file(replacement, FileOffset::ZERO, &mut out)?,
+            ReadBytes::from_usize(3)
+        );
+        assert_eq!(out, *b"rrr");
+        Ok(())
+    })?;
+
+    let (owner, checkpoint) = publish_test_retention(&mut fixture, root, &name, &current_origin)?;
+    require_retained_tail(&mut fixture, &owner, 0, *b"rrr")?;
+    fixture.epoch = fixture.disk.checkpoint_mutation(
+        &mut fixture.coordinator,
+        &mut fixture.cache,
+        fixture.epoch,
+        checkpoint,
+    )?;
+    let reclaim = owner
+        .into_reclaim(&fixture.coordinator)
+        .map_err(|(error, _owner)| error)?;
+    fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim))?;
     observe_orphan_tracker_close(&mut fixture, |_| Ok(()))
 }
 
