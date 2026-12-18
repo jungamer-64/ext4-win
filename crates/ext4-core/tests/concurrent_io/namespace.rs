@@ -672,17 +672,17 @@ fn registered_linear_directory_pages_match_disabled_cache() -> Result<()> {
         0
     );
     assert_eq!(fixture.epoch.geometry().block_size().bytes(), 4096);
-    // The last two ordinary targets share a table block beyond the earlier siblings.
-    let first = fixture_inode_offset(
-        &fixture.disk,
-        NodeId::File(*ids.first().ok_or(Error::InvalidInode)?),
-    )?;
-    let [next, adjacent] = ids.get(3..).ok_or(Error::InvalidInode)? else {
+    let [first_id, _, _, next_id, adjacent_id] = ids.as_slice() else {
         return Err(Error::InvalidInode);
     };
-    let next = fixture_inode_offset(&fixture.disk, NodeId::File(*next))?;
-    let adjacent = fixture_inode_offset(&fixture.disk, NodeId::File(*adjacent))?;
-    assert_ne!(first / 4096, next / 4096);
+    let [first_name, _, _, late_name, _] = &names;
+    let expected = [(first_name, *first_id), (late_name, *next_id)];
+    let first = fixture_inode_offset(&fixture.disk, NodeId::File(*first_id))?;
+    let next = fixture_inode_offset(&fixture.disk, NodeId::File(*next_id))?;
+    let adjacent = fixture_inode_offset(&fixture.disk, NodeId::File(*adjacent_id))?;
+    // The later two targets occupy the next inode-table block, not the parent's.
+    assert_eq!(inode / 4096, first / 4096);
+    assert_ne!(inode / 4096, next / 4096);
     assert_eq!(next / 4096, adjacent / 4096);
     assert_eq!(next.checked_add(256), Some(adjacent));
 
@@ -702,6 +702,7 @@ fn registered_linear_directory_pages_match_disabled_cache() -> Result<()> {
         Some(sought)
     );
     assert_eq!(reader.cursor(), sought.next_cursor());
+    assert_linear_lookups(&mut fixture, root, expected)?;
 
     fixture.cache = MetadataCache::default();
     let (disabled, disabled_end) = resumed_linear_pages(&mut fixture, root)?;
@@ -715,6 +716,7 @@ fn registered_linear_directory_pages_match_disabled_cache() -> Result<()> {
     assert_eq!(reader.cursor(), sought.next_cursor());
     assert_eq!(registered, disabled);
     assert_eq!(end, disabled_end);
+    assert_linear_lookups(&mut fixture, root, expected)?;
     assert_eq!(fitting_linear_root_block(&fixture.disk)?, block);
     assert_eq!(fixture.disk.storage_effects, effects);
 
@@ -730,6 +732,32 @@ fn registered_linear_directory_pages_match_disabled_cache() -> Result<()> {
         }
     }
     assert!(expected.next().is_none());
+    Ok(())
+}
+
+/// Verifies ordinary file results regardless of cache state, including a true miss.
+/// # Errors
+/// Returns an underlying lookup error or a missing expected file.
+/// # Panics
+/// Panics when the parent, stored spelling, typed file identity or miss result differs.
+fn assert_linear_lookups(
+    fixture: &mut Fixture,
+    root: DirectoryNodeId,
+    targets: [(&Ext4Name, FileNodeId); 2],
+) -> Result<()> {
+    for (name, node) in targets {
+        let ChildLookup::Found(found) = fixture.read(|pass| pass.lookup_child(root, name))? else {
+            return Err(Error::DirectoryEntryNotFound);
+        };
+        assert_eq!(found.parent(), root);
+        assert_eq!(found.name(), name);
+        assert_eq!(found.node(), &NodeId::File(node));
+    }
+    let missing = Ext4Name::new(b"cache-missing-normal")?;
+    assert_eq!(
+        fixture.read(|pass| pass.lookup_child(root, &missing))?,
+        ChildLookup::NotFound
+    );
     Ok(())
 }
 

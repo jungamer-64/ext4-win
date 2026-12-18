@@ -916,7 +916,7 @@ impl EpochReadView<'_, '_> {
             .records_from(start)
     }
 
-    /// Finds an ordinary bytewise name, borrowing a proved resident block before the owned read.
+    /// Finds an ordinary bytewise name using a proved borrowed block before the owned read.
     /// # Errors
     /// Returns the mapping, owned-read, directory validation or selected-name allocation error.
     fn find_linear_bytewise_name_in_block(
@@ -927,10 +927,15 @@ impl EpochReadView<'_, '_> {
         name: &Ext4Name,
     ) -> Result<Option<RawDirectoryEntry>> {
         let physical = self.directory_logical_block_address(inode, tree, logical)?;
+        let block_size = self.superblock.block_size();
         if self.tracks_read_observations()
             && let Some(bytes) = self
                 .device
-                .resident_metadata_block(physical, self.superblock.block_size())
+                .resident_metadata_block(physical, block_size)
+                .or_else(|| {
+                    self.device
+                        .retained_uncached_metadata_block(physical, block_size)
+                })
             && let Some(selected) = DirectoryBlock::find_name_in_resident_image(
                 bytes,
                 self.directory_checksum(inode),
