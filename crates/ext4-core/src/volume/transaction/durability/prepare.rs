@@ -5,6 +5,16 @@ use super::*;
 use crate::disk_format::superblock::JournalMode;
 use crate::volume::orphan::orphan_metadata_budget;
 
+/// Authority to admit the resolved output before any cache fencing or lower writes.
+enum OutputAdmission<'a> {
+    /// Portable caller handles either result.
+    Any,
+    /// Existing caller can only publish a mutation that emits no retained file.
+    Ordinary,
+    /// The receiver was reserved for exactly this named allocation in its original mount.
+    Retained(&'a RetainedLinkIdentity),
+}
+
 impl ReservedMutation {
     /// Releases the preparation snapshots after the caller has made its own publication metadata.
     ///
@@ -29,7 +39,13 @@ impl ReservedMutation {
         current_epoch: &CommittedEpoch,
         cache: &mut crate::MetadataCache,
     ) -> Result<CommitReadyMutation> {
-        self.prepare_for_output(commit, coordinator, current_epoch, cache, true)
+        self.prepare_for_output(
+            commit,
+            coordinator,
+            current_epoch,
+            cache,
+            OutputAdmission::Any,
+        )
     }
 
     /// Prepares a mutation for a caller that cannot receive a retained stream owner.
@@ -43,7 +59,35 @@ impl ReservedMutation {
         current_epoch: &CommittedEpoch,
         cache: &mut crate::MetadataCache,
     ) -> Result<CommitReadyMutation> {
-        self.prepare_for_output(commit, coordinator, current_epoch, cache, false)
+        self.prepare_for_output(
+            commit,
+            coordinator,
+            current_epoch,
+            cache,
+            OutputAdmission::Ordinary,
+        )
+    }
+
+    /// Prepares a commit that must emit the owner for a reserved exact receiver.
+    /// # Errors
+    ///
+    /// Rejects a missing or different retained allocation before cache fencing or lower effects.
+    /// Refusal releases the accepted grant; normal preparation errors are preserved.
+    pub fn prepare_retained_commit(
+        self,
+        commit: crate::CommitLease,
+        coordinator: &mut MutationCoordinatorState,
+        current_epoch: &CommittedEpoch,
+        cache: &mut crate::MetadataCache,
+        origin: &RetainedLinkIdentity,
+    ) -> Result<CommitReadyMutation> {
+        self.prepare_for_output(
+            commit,
+            coordinator,
+            current_epoch,
+            cache,
+            OutputAdmission::Retained(origin),
+        )
     }
 
     /// Checks output authority inside the same grant consumption as fallible commit preparation.
@@ -55,16 +99,26 @@ impl ReservedMutation {
         coordinator: &mut MutationCoordinatorState,
         current_epoch: &CommittedEpoch,
         cache: &mut crate::MetadataCache,
-        allow_retained_owner: bool,
+        admission: OutputAdmission<'_>,
     ) -> Result<CommitReadyMutation> {
         coordinator.prepare_publication(
             commit,
             self.resolved.observed.ticket(),
             |coordinator, claim| {
-                if !allow_retained_owner
-                    && matches!(self.resolved.outputs, MutationOutputs::Retained(_))
-                {
-                    return Err(Error::UnsupportedWriteFeature);
+                match (admission, &self.resolved.outputs) {
+                    (OutputAdmission::Any, _)
+                    | (OutputAdmission::Ordinary, MutationOutputs::Ordinary(_)) => {}
+                    (OutputAdmission::Ordinary, MutationOutputs::Retained(_))
+                    | (OutputAdmission::Retained(_), MutationOutputs::Ordinary(_)) => {
+                        return Err(Error::UnsupportedWriteFeature);
+                    }
+                    (OutputAdmission::Retained(origin), MutationOutputs::Retained(output)) => {
+                        match output.as_ref() {
+                            RetainedPublication::Owner { file, .. }
+                                if file.matches_origin(origin) => {}
+                            _ => return Err(Error::StaleReadContext),
+                        }
+                    }
                 }
                 let result = self.prepare_under_claim(coordinator, current_epoch, cache, claim);
                 if result.is_err() {

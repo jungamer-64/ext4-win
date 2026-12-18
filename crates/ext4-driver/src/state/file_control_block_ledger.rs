@@ -499,7 +499,7 @@ impl StreamCacheLease {
         unsafe_code,
         reason = "the worker reaches the native stream through the raw FCB pointer that the retained table entry keeps live"
     )]
-    fn stream(&self) -> &FileControlBlock {
+    pub(super) fn stream(&self) -> &FileControlBlock {
         unsafe {
             // SAFETY: `retained` keeps this exact table entry alive through the worker call.
             self.retained.fcb.as_ref()
@@ -1076,6 +1076,30 @@ impl FileControlBlockLedger {
         Ok(candidate)
     }
 
+    /// Inserts one committed FCB and its initial lifetime reference for the RAM actor fixture.
+    ///
+    /// Starts below native FILE_OBJECT sharing: the host has no I/O Manager. The owning table,
+    /// stream generation, Close, and deferred lease transitions are the production objects.
+    /// # Errors
+    /// Returns committed stream construction, duplicate insertion, or allocation failure.
+    #[cfg(test)]
+    pub(super) fn host_committed_recipient(
+        &self,
+        volume: &VolumeControlBlock,
+        stream: CommittedNodeStreamMetadata,
+    ) -> DriverResult<NonNull<FileControlBlock>> {
+        let candidate = self.committed_file_control_block(
+            NonNull::from(volume),
+            &volume.stream_context,
+            stream,
+            volume.trace,
+        )?;
+        let fcb = NonNull::from(candidate.as_ref().get_ref());
+        let installed = self.lock.acquire().table.try_push_owned(candidate);
+        installed.map_err(|error| error.into_parts().0)?;
+        Ok(fcb)
+    }
+
     /// Reuses only the authenticated resident generation or returns its mismatch without allocating.
     fn try_open_present(
         &self,
@@ -1510,7 +1534,7 @@ impl FileControlBlockLedger {
     /// Establishes shared allocation retention for a regular stream under ledger exclusion.
     /// # Errors
     /// Returns malformed identity or finite deferred-lease exhaustion.
-    fn retain_regular_stream(
+    pub(super) fn retain_regular_stream(
         &self,
         fcb: NonNull<FileControlBlock>,
         node: NodeId,

@@ -29,6 +29,15 @@ pub struct RetainedLinkIdentity {
 }
 
 impl RetainedLinkIdentity {
+    /// Tests whether this receipt names the supplied regular allocation incarnation.
+    ///
+    /// This compares typed node and persisted generation only. The core still checks mount
+    /// authority when staging a retain or binding the resulting owner to this receipt.
+    #[must_use]
+    pub fn matches_allocation(&self, file: FileNodeId, generation: InodeGeneration) -> bool {
+        self.file == file && self.generation == generation
+    }
+
     /// Captures the named lookup's authenticated regular inode in its current mount.
     pub(in crate::volume) const fn new(
         mount: MountIdentity,
@@ -212,6 +221,13 @@ enum RetainedData {
 }
 
 impl RetainedFile {
+    /// Tests all persisted allocation and mount identities before moving the unique owner.
+    pub(super) fn matches_origin(&self, origin: &RetainedLinkIdentity) -> bool {
+        self.mount == origin.mount
+            && self.inode == origin.file.inode()
+            && self.generation == origin.generation
+    }
+
     /// Surrenders stream I/O once the host has drained borrowers and their outstanding work.
     /// Later unrelated publications need not invalidate this exact inode authority.
     /// # Errors

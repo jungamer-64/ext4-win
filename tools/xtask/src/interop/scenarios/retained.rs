@@ -328,7 +328,7 @@ impl RetainedImageMount {
             &self.epoch,
             &mut self.coordinator,
             ticket,
-            CoreMutationReceiver::Retaining,
+            CoreMutationReceiver::Retaining(origin),
             |pass| {
                 let root = pass.directory(DirectoryNodeId::ROOT)?;
                 pass.retain_final_file_link(root, name, origin)
@@ -336,17 +336,16 @@ impl RetainedImageMount {
         )?;
         let prepared = prepared
             .ok_or_else(|| io::Error::other("retained unlink prepared no journal transaction"))?;
-        let durable = finish_core_commit(&mut self.storage, prepared)?;
+        let durable = finish_core_commit(&mut self.storage, prepared)?
+            .bind_retained_receiver(origin)
+            .map_err(|(error, _durable)| core_task_error(error))?;
         let visibility = self
             .coordinator
             .acquire_visibility(ticket)
             .ok_or_else(|| core_task_error(ext4_core::Error::ClusterReferenceConflict))?;
-        let (published, owner) = durable
-            .publish_retaining(visibility, &mut self.coordinator)
-            .map_err(|(error, _durable)| core_task_error(error))?;
-        let owner =
-            owner.ok_or_else(|| io::Error::other("durable retained unlink delivered no owner"))?;
-        Ok((published, owner))
+        Ok(durable
+            .publish(visibility, &mut self.coordinator)
+            .map_err(|(error, _durable)| core_task_error(error))?)
     }
 
     /// Reads using retained authority, independently of the current namespace.

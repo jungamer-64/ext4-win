@@ -73,11 +73,12 @@ pub use session::{
 };
 pub use transaction::{
     CheckpointOperation, CheckpointPublication, CleanJournalDurability, CleanJournalRecordPhase,
-    CommitDurability, CommitReadyMutation, CommitRecordPhase, DurableMutation, HomeBlockDurability,
-    JournalPayloadDurability, MutationCompletionDurability, MutationResolution,
-    MutationResolvePass, NamespaceDestination, OrderedDataDurability,
-    PendingCleanJournalDurability, PendingCommitDurability, PublishedMutation, ReservedMutation,
-    ResolvedMutation, RetainedFile, RetainedFileReclaim, RetainedLinkIdentity,
-    StorageRequestSequence, StorageRequestSequenceStep, TransactionDirectory, TransactionFile,
-    TransactionHardLinkSource, TransactionNode, TransactionSymlink, ZeroRangeAllocation,
+    CommitDurability, CommitReadyMutation, CommitRecordPhase, DurableMutation,
+    DurableRetainedMutation, HomeBlockDurability, JournalPayloadDurability,
+    MutationCompletionDurability, MutationResolution, MutationResolvePass, NamespaceDestination,
+    OrderedDataDurability, PendingCleanJournalDurability, PendingCommitDurability,
+    PublishedMutation, ReservedMutation, ResolvedMutation, RetainedFile, RetainedFileReclaim,
+    RetainedLinkIdentity, StorageRequestSequence, StorageRequestSequenceStep, TransactionDirectory,
+    TransactionFile, TransactionHardLinkSource, TransactionNode, TransactionSymlink,
+    ZeroRangeAllocation,
 };

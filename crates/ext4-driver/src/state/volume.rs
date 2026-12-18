@@ -2613,3 +2613,6 @@ mod query_removal_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod retained_host;

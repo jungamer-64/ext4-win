@@ -1461,11 +1461,11 @@ where
 
 /// Selects the output authority of a host verifier before any lower mutation I/O.
 #[derive(Clone, Copy, Debug)]
-enum CoreMutationReceiver {
+enum CoreMutationReceiver<'a> {
     /// Ordinary verifiers have no place to keep a retained stream owner.
     Ordinary,
     /// This scenario will take ownership after durable visibility.
-    Retaining,
+    Retaining(&'a ext4_core::RetainedLinkIdentity),
 }
 
 /// Resolves and preallocates a mutation for the selected publication receiver.
@@ -1477,7 +1477,7 @@ fn prepare_core_mutation_with_receiver<S, F, R>(
     epoch: &ext4_core::CommittedEpoch,
     coordinator: &mut ext4_core::MutationCoordinatorState,
     ticket: u64,
-    receiver: CoreMutationReceiver,
+    receiver: CoreMutationReceiver<'_>,
     mut mutate: F,
 ) -> TaskResult<(Option<ext4_core::CommitReadyMutation>, R)>
 where
@@ -1550,8 +1550,8 @@ where
         CoreMutationReceiver::Ordinary => {
             reserved.prepare_ordinary_commit(claim, coordinator, epoch, &mut cache)
         }
-        CoreMutationReceiver::Retaining => {
-            reserved.prepare_commit(claim, coordinator, epoch, &mut cache)
+        CoreMutationReceiver::Retaining(origin) => {
+            reserved.prepare_retained_commit(claim, coordinator, epoch, &mut cache, origin)
         }
     }
     .map_err(core_task_error)?;

@@ -4,6 +4,8 @@ use ext4_shared::{Shared, SharedSlot};
 
 mod mmp;
 use mmp::MediaOwnership;
+#[cfg(test)]
+pub(in crate::state) use mmp::tests as host_mount_fixture;
 
 use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -11,7 +13,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use ext4_core::{
     CheckpointOperation, CheckpointPublication, CommittedEpoch, CompletedMount, DurableMutation,
     EpochSequence, FscryptKeyIdentifier, FscryptKeyPresence, MountedProfile,
-    MutationCoordinatorState, VisibilityLease,
+    MutationCoordinatorState, PublishedMutation, VisibilityLease,
 };
 use wdk_sys::NTSTATUS;
 
@@ -525,6 +527,25 @@ impl VolumeRuntime {
         )
     }
 
+    /// Prepares the exact retained host receiver without admitting any native disposition.
+    /// # Errors
+    /// Returns pre-effect core refusal for a missing or different output allocation.
+    #[cfg(test)]
+    pub(super) fn prepare_retained_host_commit(
+        &mut self,
+        reserved: ext4_core::ReservedMutation,
+        commit: ext4_core::CommitLease,
+        origin: &ext4_core::RetainedLinkIdentity,
+    ) -> ext4_core::Result<ext4_core::CommitReadyMutation> {
+        reserved.prepare_retained_commit(
+            commit,
+            &mut self.coordinator,
+            self.epochs.current(),
+            &mut self.metadata_cache,
+            origin,
+        )
+    }
+
     /// Allocates one stable FIFO mutation ticket before resolve begins.
     /// # Errors
     ///
@@ -743,15 +764,62 @@ impl VolumeRuntime {
             Ok(published) => published,
             Err((error, _mutation)) => return Err(self.reject_publication(error).into()),
         };
+        Ok(self.install_durable_epoch(published, durable_slot, checkpoint_slot))
+    }
+
+    /// Installs the core-published overlay and returns its separately reserved home work.
+    ///
+    /// Neither native stream projection nor request completion may precede this actor swap.
+    fn install_durable_epoch(
+        &mut self,
+        published: PublishedMutation,
+        durable_slot: EpochPublicationSlot,
+        checkpoint_slot: EpochPublicationSlot,
+    ) -> PendingCheckpoint {
         let (epoch, checkpoint) = published.into_parts();
         let sequence = epoch.sequence();
         self.metadata_cache.publish(&epoch);
         self.epochs.publish(durable_slot, epoch);
-        Ok(PendingCheckpoint {
+        PendingCheckpoint {
             epoch: sequence,
             operation: checkpoint,
             publication: checkpoint_slot,
-        })
+        }
+    }
+
+    /// Drives exact retained output through the same actor epoch installation as ordinary I/O.
+    /// # Errors
+    ///
+    /// Returns the unconsumed durable authority if media or coordinator visibility is refused.
+    /// Only the host harness invokes this receiver until native data and rundown are integrated.
+    #[cfg(test)]
+    #[expect(
+        clippy::result_large_err,
+        reason = "the host must not drop durable ownership to allocate a refusal result"
+    )]
+    pub(super) fn publish_retained_host_epoch(
+        &mut self,
+        mutation: ext4_core::DurableRetainedMutation,
+        visibility: VisibilityLease,
+        slots: EpochPublicationSlots,
+    ) -> Result<
+        (PendingCheckpoint, ext4_core::RetainedFile),
+        (DriverError, ext4_core::DurableRetainedMutation),
+    > {
+        if let Err(error) = self.require_media_ownership() {
+            return Err((error, mutation));
+        }
+        let (published, file) = match mutation.publish(visibility, self.coordinator_mut()) {
+            Ok(output) => output,
+            Err((error, mutation)) => {
+                return Err((self.reject_publication(error).into(), mutation));
+            }
+        };
+        let (durable, checkpoint) = slots.into_parts();
+        Ok((
+            self.install_durable_epoch(published, durable, checkpoint),
+            file,
+        ))
     }
 
     /// Installs a completed overlay-free checkpoint and releases journal space.

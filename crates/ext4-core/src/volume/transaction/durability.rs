@@ -36,16 +36,32 @@ pub struct DurableMutation(PreparedMutationPublication);
 /// Preallocated successor whose publication authority still depends on commit durability.
 #[derive(Debug)]
 struct PreparedMutationPublication {
+    /// Epoch authority independent of the output receiver.
+    epoch: PreparedEpochPublication,
+    /// Orphan ownership waits for this exact durable mutation's visibility.
+    retained_file: Option<Box<RetainedPublication>>,
+}
+
+/// Durable successor and detached checkpoint shared by independent output receivers.
+#[derive(Debug)]
+struct PreparedEpochPublication {
     /// Scheduler ticket whose commit and visibility grants protect this publication.
     claim: CommitAcquisition,
     /// Overlay epoch ready for an allocation-free swap.
     durable_epoch: CommittedEpoch,
     /// Independent checkpoint work and overlay-free epoch.
     checkpoint: CheckpointOperation,
-    /// Resource versions moved into the coordinator during visibility publication.
+    /// Preallocated increments for the exact changed resource-version slots.
     version_publication: ResourceVersionPublication,
-    /// Orphan ownership waits for this exact durable mutation's visibility.
-    retained_file: Option<Box<RetainedPublication>>,
+}
+
+/// Durable exact-owner output not yet visible to committed readers.
+#[derive(Debug)]
+pub struct DurableRetainedMutation {
+    /// Independently prepared epoch and checkpoint authority.
+    epoch: PreparedEpochPublication,
+    /// Matched unique owner, not available for I/O until this epoch is visible.
+    file: RetainedFile,
 }
 
 /// Internal output of the visibility transition before delivery to its receiver.
@@ -471,12 +487,13 @@ impl CommitReadyMutation {
     #[must_use]
     pub fn start(self) -> StorageRequestSequence<OrderedDataDurability> {
         let durable = PreparedMutationPublication {
-            claim: self.claim,
-
-            durable_epoch: self.durable_epoch,
-            checkpoint: self.checkpoint,
+            epoch: PreparedEpochPublication {
+                claim: self.claim,
+                durable_epoch: self.durable_epoch,
+                checkpoint: self.checkpoint,
+                version_publication: self.version_publication,
+            },
             retained_file: self.retained_file,
-            version_publication: self.version_publication,
         };
         StorageRequestSequence::new(
             self.ordered_data_writes,
@@ -537,6 +554,46 @@ impl DurableMutation {
         })
     }
 
+    /// Binds an exact retained receiver without making the durable transaction visible.
+    /// # Errors
+    ///
+    /// Missing or mismatched ownership returns the unchanged durable state without consuming
+    /// a visibility grant. The journal is already durable and cannot be rolled back.
+    #[expect(
+        clippy::result_large_err,
+        reason = "a receiver mismatch must return the existing durable authority without allocation"
+    )]
+    pub fn bind_retained_receiver(
+        self,
+        origin: &RetainedLinkIdentity,
+    ) -> core::result::Result<DurableRetainedMutation, (Error, Self)> {
+        let PreparedMutationPublication {
+            epoch,
+            retained_file,
+        } = self.0;
+        let Some(publication) = retained_file else {
+            return Err((
+                Error::UnsupportedWriteFeature,
+                Self(PreparedMutationPublication {
+                    epoch,
+                    retained_file: None,
+                }),
+            ));
+        };
+        match *publication {
+            RetainedPublication::Owner { file, .. } if file.matches_origin(origin) => {
+                Ok(DurableRetainedMutation { epoch, file })
+            }
+            _ => Err((
+                Error::StaleReadContext,
+                Self(PreparedMutationPublication {
+                    epoch,
+                    retained_file: Some(publication),
+                }),
+            )),
+        }
+    }
+
     /// Installs the same version table and epoch regardless of the caller's output receiver.
     /// # Errors
     /// Preserves durable state on ownership, visibility grant or successor rejection.
@@ -549,27 +606,78 @@ impl DurableMutation {
         visibility: super::super::VisibilityLease,
         coordinator: &mut MutationCoordinatorState,
     ) -> core::result::Result<DurablePublicationOutput, (Error, Self)> {
-        let prepared = self.0;
+        let PreparedMutationPublication {
+            epoch,
+            retained_file,
+        } = self.0;
+        match epoch.publish(visibility, coordinator) {
+            Ok(published) => Ok(DurablePublicationOutput {
+                published,
+                owner: retained_file,
+            }),
+            Err((error, epoch)) => Err((
+                error,
+                Self(PreparedMutationPublication {
+                    epoch,
+                    retained_file,
+                }),
+            )),
+        }
+    }
+}
+
+impl DurableRetainedMutation {
+    /// Publishes the matched epoch and returns its unique owner with no optional outcome.
+    /// # Errors
+    ///
+    /// Revoked ownership or refused visibility returns the still-owned exact durable mutation.
+    #[expect(
+        clippy::result_large_err,
+        reason = "rejected visibility must preserve exact durable state without allocating"
+    )]
+    pub fn publish(
+        self,
+        visibility: super::super::VisibilityLease,
+        coordinator: &mut MutationCoordinatorState,
+    ) -> core::result::Result<(PublishedMutation, RetainedFile), (Error, Self)> {
+        let Self { epoch, file } = self;
+        match epoch.publish(visibility, coordinator) {
+            Ok(published) => Ok((published, file)),
+            Err((error, epoch)) => Err((error, Self { epoch, file })),
+        }
+    }
+}
+
+impl PreparedEpochPublication {
+    /// Applies the preallocated version table and durable overlay together.
+    /// # Errors
+    /// Returns the exact prepared epoch and checkpoint on refused coordinator authority.
+    #[expect(
+        clippy::result_large_err,
+        reason = "an unaccepted epoch must be returned without a later allocation"
+    )]
+    fn publish(
+        self,
+        visibility: super::super::VisibilityLease,
+        coordinator: &mut MutationCoordinatorState,
+    ) -> core::result::Result<PublishedMutation, (Error, Self)> {
         if let Err((error, version_publication)) = coordinator.publish_durable(
             visibility,
-            prepared.claim,
-            &prepared.durable_epoch,
-            prepared.version_publication,
+            self.claim,
+            &self.durable_epoch,
+            self.version_publication,
         ) {
             return Err((
                 error,
-                Self(PreparedMutationPublication {
+                Self {
                     version_publication,
-                    ..prepared
-                }),
+                    ..self
+                },
             ));
         }
-        Ok(DurablePublicationOutput {
-            published: PublishedMutation {
-                epoch: prepared.durable_epoch,
-                checkpoint: prepared.checkpoint,
-            },
-            owner: prepared.retained_file,
+        Ok(PublishedMutation {
+            epoch: self.durable_epoch,
+            checkpoint: self.checkpoint,
         })
     }
 }

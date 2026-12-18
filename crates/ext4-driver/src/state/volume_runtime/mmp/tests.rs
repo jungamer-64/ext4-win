@@ -23,7 +23,7 @@ use ext4_core::{
 };
 
 /// Simulated devices retain effects across core mount and actor ownership continuations.
-struct Device {
+pub(in crate::state) struct Device {
     /// Filesystem image includes the independent MMP record.
     filesystem: Vec<u8>,
     /// External journal kept separately from the home-block authority.
@@ -32,6 +32,24 @@ struct Device {
     millis: u64,
 }
 impl Device {
+    /// Copies a separately formatted internal-journal image into the host RAM adapter.
+    /// # Errors
+    /// Returns unavailable image data; the supplied file is never modified.
+    pub(in crate::state) fn internal_retained_fixture() -> Result<Self> {
+        let path = std::env::var_os("EXT4WIN_RETAINED_HOST_IMAGE").ok_or(Error::DeviceIo)?;
+        if !std::fs::metadata(&path)
+            .map_err(|_| Error::DeviceIo)?
+            .is_file()
+        {
+            return Err(Error::DeviceIo);
+        }
+        Ok(Self {
+            filesystem: std::fs::read(path).map_err(|_| Error::DeviceIo)?,
+            journal: Vec::new(),
+            millis: 0,
+        })
+    }
+
     /// Loads independently generated input images without installing or invoking the driver.
     /// # Errors
     /// Returns fixture I/O failure.
@@ -49,7 +67,10 @@ impl Device {
     /// Completes one exact owned transfer; no storage operation is retried.
     /// # Errors
     /// Returns a malformed simulated range.
-    fn complete(&mut self, mut request: StorageRequest) -> Result<StorageCompletion> {
+    pub(in crate::state) fn complete(
+        &mut self,
+        mut request: StorageRequest,
+    ) -> Result<StorageCompletion> {
         let image = match request.target() {
             StorageTarget::Filesystem => &mut self.filesystem,
             StorageTarget::ExternalJournal => &mut self.journal,
@@ -169,7 +190,7 @@ impl Device {
     /// Completes actual filesystem finalization before release admission.
     /// # Errors
     /// Preserves read/write/flush failure.
-    fn close(
+    pub(in crate::state) fn close(
         &mut self,
         profile: &MountedProfile,
         coordinator: &ext4_core::MutationCoordinatorState,
@@ -433,7 +454,7 @@ fn revocation_is_independent_of_reliability_and_rejects_late_completions() {
     unsafe_code,
     reason = "the caller retains the native device until the binding is dropped"
 )]
-fn binding(
+pub(in crate::state) fn binding(
     disk: &mut Device,
     native: &mut wdk_sys::DEVICE_OBJECT,
 ) -> crate::kernel::status::DriverResult<crate::state::MountedVolumeBinding> {

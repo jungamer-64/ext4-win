@@ -285,4 +285,4 @@ impl MediaOwnership {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::state) mod tests;

@@ -76,9 +76,10 @@ pub(super) use orphan::{OrphanBatchCompletion, prepare_orphan_batch};
 mod durability;
 pub use durability::{
     CheckpointOperation, CheckpointPublication, CleanJournalDurability, CleanJournalRecordPhase,
-    CommitDurability, CommitReadyMutation, CommitRecordPhase, DurableMutation, HomeBlockDurability,
-    JournalPayloadDurability, OrderedDataDurability, PendingCleanJournalDurability,
-    PendingCommitDurability, PublishedMutation, StorageRequestSequence, StorageRequestSequenceStep,
+    CommitDurability, CommitReadyMutation, CommitRecordPhase, DurableMutation,
+    DurableRetainedMutation, HomeBlockDurability, JournalPayloadDurability, OrderedDataDurability,
+    PendingCleanJournalDurability, PendingCommitDurability, PublishedMutation,
+    StorageRequestSequence, StorageRequestSequenceStep,
 };
 mod images;
 use staging::{
