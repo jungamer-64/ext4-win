@@ -1452,6 +1452,128 @@ fn directory_entry_changes_preserve_access_and_initialize_child_times() -> Resul
 }
 
 #[test]
+fn directory_rename_preserves_mtime_for_linear_dotdot() -> Result<()> {
+    check_directory_rename_times(Fixture::new()?, false)
+}
+
+#[test]
+fn directory_rename_preserves_mtime_for_inline_dotdot() -> Result<()> {
+    check_directory_rename_times(inline_fixture()?, true)
+}
+
+fn check_directory_rename_times(mut fixture: Fixture, inline: bool) -> Result<()> {
+    let before = Ext4Times::new(
+        Ext4Timestamp::new(1, 30)?,
+        Ext4Timestamp::new(1, 20)?,
+        Ext4Timestamp::new(1, 10)?,
+        Some(Ext4Timestamp::new(1, 5)?),
+    );
+    let now = Ext4Timestamp::from_seconds(2);
+    let after = Ext4Times::new(before.accessed(), before.modified(), now, before.created());
+    let source_name = Ext4Name::new(b"child")?;
+    let renamed = Ext4Name::new(b"renamed")?;
+    let dotdot = Ext4Name::new(b"..")?;
+    let (source, target, child) = fixture.mutate(|pass| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let meta = NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?);
+        let source = pass.create_directory(root, &Ext4Name::new(b"source")?, meta)?;
+        let target = pass.create_directory(root, &Ext4Name::new(b"target")?, meta)?;
+        let child = pass.create_directory(source, &source_name, meta)?;
+        let node = pass.node(NodeId::Directory(child.id()))?;
+        pass.set_times(node, before)?;
+        Ok((source.id(), target.id(), child.id()))
+    })?;
+    assert_eq!(
+        fixture.read(|pass| Ok(pass.load_directory(child)?.times()))?,
+        before
+    );
+    fixture.mutate(|pass| {
+        let source = pass.directory(source)?;
+        pass.rename_child(
+            source,
+            &source_name,
+            source,
+            &renamed,
+            NamespaceDestination::Vacant,
+        )
+    })?;
+    assert_eq!(
+        fixture.read(|pass| Ok(pass.load_directory(child)?.times()))?,
+        after
+    );
+    fixture.mutate(|pass| {
+        for id in [source, target, child] {
+            let node = pass.node(NodeId::Directory(id))?;
+            pass.set_times(node, before)?;
+        }
+        Ok(())
+    })?;
+    let three = Ext4LinkCount::new(3)?;
+    for (id, count) in [(source, three), (target, Ext4LinkCount::TWO)] {
+        let (times, links) = fixture.read(|pass| {
+            let node = pass.load_directory(id)?;
+            Ok((node.times(), node.links_count()))
+        })?;
+        assert_eq!((times, links), (before, count));
+    }
+    assert_eq!(
+        fixture.read(|pass| Ok(pass.load_directory(child)?.allocation_size().bytes() == 0))?,
+        inline
+    );
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(child, &dotdot))?,
+        ChildLookup::Found(entry) if *entry.node() == NodeId::Directory(source)
+    ));
+    fixture.mutate(|pass| {
+        let source = pass.directory(source)?;
+        let target = pass.directory(target)?;
+        pass.rename_child(
+            source,
+            &renamed,
+            target,
+            &renamed,
+            NamespaceDestination::Vacant,
+        )
+    })?;
+    let parent_after = Ext4Times::new(before.accessed(), now, now, before.created());
+    for remount in [false, true] {
+        if remount {
+            fixture.remount()?;
+        }
+        let (times, count, is_inline) = fixture.read(|pass| {
+            let node = pass.load_directory(child)?;
+            Ok((
+                node.times(),
+                node.links_count(),
+                node.allocation_size().bytes() == 0,
+            ))
+        })?;
+        assert_eq!(times, after);
+        assert_eq!((count, is_inline), (Ext4LinkCount::TWO, inline));
+        for (id, count) in [(source, Ext4LinkCount::TWO), (target, three)] {
+            let (times, links) = fixture.read(|pass| {
+                let node = pass.load_directory(id)?;
+                Ok((node.times(), node.links_count()))
+            })?;
+            assert_eq!((times, links), (parent_after, count));
+        }
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(source, &renamed))?,
+            ChildLookup::NotFound
+        ));
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(target, &renamed))?,
+            ChildLookup::Found(entry) if *entry.node() == NodeId::Directory(child)
+        ));
+        assert!(matches!(
+            fixture.read(|pass| pass.lookup_child(child, &dotdot))?,
+            ChildLookup::Found(entry) if *entry.node() == NodeId::Directory(target)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn append_only_inode_retains_its_names_and_link_count() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let file = fixture.a;

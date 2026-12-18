@@ -1301,6 +1301,7 @@ impl MutationResolvePass<'_, '_, '_> {
     }
 
     /// Updates one moved directory's parent relation in its current storage representation.
+    /// The caller records the move's change time; rewriting `..` preserves modification time.
     /// # Errors
     /// Returns policy, malformed special records, allocation or journal staging failure.
     fn reparent_directory(&mut self, directory: InodeId, parent: InodeId) -> Result<InodeId> {
@@ -1319,7 +1320,6 @@ impl MutationResolvePass<'_, '_, '_> {
                         Ok(previous)
                     })?
             {
-                raw.touch_contents(self.now)?;
                 self.mutation.inode_updates.finish_edit(edit, raw.into())?;
                 return Ok(previous);
             }
@@ -1349,7 +1349,6 @@ impl MutationResolvePass<'_, '_, '_> {
             }
         };
         self.mutation.directory_updates.stage(physical, bytes)?;
-        raw.touch_contents(self.now)?;
         self.mutation.inode_updates.finish_edit(edit, raw.into())?;
         Ok(previous)
     }
