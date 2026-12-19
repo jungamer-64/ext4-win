@@ -3207,7 +3207,12 @@ mod tests {
                     .ok_or(Error::DeviceRange)?;
                 assert!(first.iter().all(|byte| *byte == 1));
                 assert!(last.iter().all(|byte| *byte == 2));
-                if first_data_unit == 0 {
+                if len == 2048 {
+                    // Both whole blocks of the contiguous run share one lower transfer, so no
+                    // pass decrypts block 0 before suspending on block 1.
+                    assert_eq!(requests, vec![7, 40]);
+                    assert_eq!(crypto.units, vec![0, 1]);
+                } else if first_data_unit == 0 {
                     assert_eq!(requests, vec![7, 40, 41]);
                     assert_eq!(crypto.units, vec![0, 0, 1]);
                 } else {

@@ -1782,6 +1782,9 @@ impl EpochReadView<'_, '_> {
 
     /// Decrypts initialized full blocks directly into the target. A span with a partial block
     /// reserves one scratch block first. Holes and unwritten extents yield zeroes.
+    ///
+    /// Whole blocks are mapped as runs, so one contiguous initialized run within a read window
+    /// costs one lower transfer and is then decrypted block by block in place.
     /// # Errors
     ///
     /// Propagates scratch allocation, coordinate, extent mapping, device read and decryption
@@ -1800,6 +1803,11 @@ impl EpochReadView<'_, '_> {
         let block_size = u64::from(self.superblock.block_size().bytes());
         let block_bytes = usize::try_from(self.superblock.block_size().bytes())
             .map_err(|_| Error::ArithmeticOverflow)?;
+        let window_blocks = u64::try_from(MAX_READ_WINDOW_BYTES)
+            .map_err(|_| Error::ArithmeticOverflow)?
+            .checked_div(block_size)
+            .and_then(NonZeroU64::new)
+            .unwrap_or(NonZeroU64::MIN);
         // Whole blocks are read and decrypted directly into the caller's buffer. Reserve scratch
         // before issuing any reads only when the span can contain a partial block.
         let mut scratch =
@@ -1820,31 +1828,32 @@ impl EpochReadView<'_, '_> {
             let in_block = position
                 .checked_rem(block_size)
                 .ok_or(Error::InvalidSuperblock)?;
-            let block_remaining = block_size
-                .checked_sub(in_block)
-                .ok_or(Error::ArithmeticOverflow)?;
             let total_remaining = u64::try_from(
                 out.len()
                     .checked_sub(completed)
                     .ok_or(Error::ArithmeticOverflow)?,
             )
             .map_err(|_| Error::ArithmeticOverflow)?;
-            let chunk = usize::try_from(core::cmp::min(block_remaining, total_remaining))
-                .map_err(|_| Error::ArithmeticOverflow)?;
-            let end = completed
-                .checked_add(chunk)
-                .ok_or(Error::ArithmeticOverflow)?;
+            let whole_blocks = NonZeroU64::new(
+                total_remaining
+                    .checked_div(block_size)
+                    .ok_or(Error::InvalidSuperblock)?,
+            )
+            .filter(|_| in_block == 0);
 
-            match extent_tree.map(LogicalBlock::try_from(logical_block)?, &mut self.device)? {
-                BlockMapping::Physical(physical_block) => {
-                    let target = out.get_mut(completed..end).ok_or(Error::DeviceRange)?;
-                    if in_block == 0 && chunk == block_bytes {
-                        self.device.read_exact_at(
-                            self.superblock.block_size().offset_of(physical_block)?,
-                            target,
-                        )?;
-                        contents_key.decrypt_block(logical_block, target, crypto)?;
-                    } else {
+            let Some(whole_blocks) = whole_blocks else {
+                // A partial edge block is decrypted in scratch and only its range is copied.
+                let block_remaining = block_size
+                    .checked_sub(in_block)
+                    .ok_or(Error::ArithmeticOverflow)?;
+                let chunk = usize::try_from(core::cmp::min(block_remaining, total_remaining))
+                    .map_err(|_| Error::ArithmeticOverflow)?;
+                let end = completed
+                    .checked_add(chunk)
+                    .ok_or(Error::ArithmeticOverflow)?;
+                let target = out.get_mut(completed..end).ok_or(Error::DeviceRange)?;
+                match extent_tree.map(LogicalBlock::try_from(logical_block)?, &mut self.device)? {
+                    BlockMapping::Physical(physical_block) => {
                         let block = scratch.as_deref_mut().ok_or(Error::DeviceRange)?;
                         self.device.read_exact_at(
                             self.superblock.block_size().offset_of(physical_block)?,
@@ -1860,11 +1869,53 @@ impl EpochReadView<'_, '_> {
                             block.get(start..block_end).ok_or(Error::DeviceRange)?,
                         )?;
                     }
+                    BlockMapping::Uninitialized | BlockMapping::Hole => target.fill(0),
                 }
-                BlockMapping::Uninitialized | BlockMapping::Hole => {
-                    out.get_mut(completed..end)
-                        .ok_or(Error::DeviceRange)?
-                        .fill(0);
+                completed = end;
+                continue;
+            };
+
+            let run = extent_tree.map_run(
+                LogicalBlock::try_from(logical_block)?,
+                whole_blocks.min(window_blocks),
+                &mut self.device,
+            )?;
+            let run_bytes = usize::try_from(
+                run.blocks()
+                    .get()
+                    .checked_mul(block_size)
+                    .ok_or(Error::ArithmeticOverflow)?,
+            )
+            .map_err(|_| Error::ArithmeticOverflow)?;
+            let end = completed
+                .checked_add(run_bytes)
+                .ok_or(Error::ArithmeticOverflow)?;
+            let target = out.get_mut(completed..end).ok_or(Error::DeviceRange)?;
+            match run {
+                ExtentBlockRun::Initialized { physical_start, .. } => {
+                    self.device.read_exact_at(
+                        self.superblock.block_size().offset_of(physical_start)?,
+                        target,
+                    )?;
+                    let mut unit = logical_block;
+                    let mut block_start = 0_usize;
+                    while block_start < run_bytes {
+                        let block_end = block_start
+                            .checked_add(block_bytes)
+                            .ok_or(Error::ArithmeticOverflow)?;
+                        contents_key.decrypt_block(
+                            unit,
+                            target
+                                .get_mut(block_start..block_end)
+                                .ok_or(Error::DeviceRange)?,
+                            crypto,
+                        )?;
+                        unit = unit.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+                        block_start = block_end;
+                    }
+                }
+                ExtentBlockRun::Uninitialized { .. } | ExtentBlockRun::Hole { .. } => {
+                    target.fill(0);
                 }
             }
             completed = end;
