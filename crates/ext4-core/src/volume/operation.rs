@@ -38,6 +38,15 @@ pub enum ReadTransition<T> {
     Complete(Result<T>),
 }
 
+/// Coherent fields and public attributes decoded from one live inode record.
+#[derive(Debug)]
+pub struct NodeObservation {
+    /// Includes allocation identity and the mode against which to validate the ACL.
+    metadata: super::NodeMetadataSnapshot,
+    /// Resolved before releasing the record, including external values.
+    xattrs: XattrSet,
+}
+
 /// Read surface shared by committed read passes and mutation resolve passes.
 ///
 /// These are the two concrete restart-local contexts that may inspect committed state. Neither
@@ -53,6 +62,11 @@ pub trait CommittedReadPass {
         parent: DirectoryNodeId,
         name: &Ext4Name,
     ) -> Result<crate::RetainedLinkIdentity>;
+
+    /// Keeps inode fields and attributes paired for consumers that also need the access ACL.
+    /// # Errors
+    /// Rejects non-namespace inodes, mismatched node kinds and malformed or unreadable attributes.
+    fn observe_node(&mut self, node: NodeId) -> Result<NodeObservation>;
 
     /// Loads validated inode ownership, mode and the complete access ACL.
     /// # Errors
@@ -287,40 +301,6 @@ impl EpochReadPass<'_, '_, '_> {
         self.view.node_data_allocation(node, offset)
     }
 
-    /// Reads metadata and public extended attributes from one admitted inode image.
-    /// # Errors
-    /// Returns a namespace, inode-kind, storage, or attribute validation failure.
-    pub fn load_node_metadata_and_xattrs(
-        &mut self,
-        node: NodeId,
-    ) -> Result<(super::NodeMetadataSnapshot, XattrSet)> {
-        self.view.superblock.require_namespace_inode(node.inode())?;
-        let (record, inode) = self
-            .view
-            .read_raw_inode_record(node.inode())?
-            .into_parsed_live()?;
-        self.stream_metadata(node, &record, inode)
-    }
-
-    /// Loads attributes from the exact zero-link allocation, without admitting it by file ID.
-    /// # Errors
-    /// Returns a stale owner, invalid orphan record, malformed xattrs or storage failure.
-    pub fn load_retained_metadata_and_xattrs(
-        &mut self,
-        file: &crate::RetainedFile,
-    ) -> Result<(super::NodeMetadataSnapshot, XattrSet)> {
-        let record = file.load(self.view)?;
-        self.stream_metadata(NodeId::File(file.file()), &record, record.parse()?)
-    }
-
-    /// Checks ACL agreement for the same retained allocation used for payload I/O.
-    /// # Errors
-    /// Returns a stale owner, storage failure or invalid access metadata.
-    pub fn load_retained_access(&mut self, file: &crate::RetainedFile) -> Result<Ext4Access> {
-        let record = file.load(self.view)?;
-        self.view.stream_access(&record, record.parse()?)
-    }
-
     /// Observes sparse allocation without reopening a removed name.
     /// # Errors
     /// Returns a stale owner, invalid extent, unaligned offset or storage failure.
@@ -333,29 +313,7 @@ impl EpochReadPass<'_, '_, '_> {
         self.view.stream_data_allocation(&inode, offset)
     }
 
-    /// Decodes the public attributes from the record that supplied the inode fields.
-    /// # Errors
-    /// Returns a kind mismatch, malformed xattrs or failed external value read.
-    fn stream_metadata(
-        &mut self,
-        node: NodeId,
-        record: &super::inode_record::LiveInodeRecord,
-        inode: crate::disk_format::inode::Inode,
-    ) -> Result<(super::NodeMetadataSnapshot, XattrSet)> {
-        let metadata = super::NodeMetadataSnapshot::from_inode(
-            &inode,
-            self.view
-                .superblock
-                .has_internal_quotas()
-                .then_some(self.view.superblock.block_size()),
-        );
-        drop(inode);
-        if metadata.node() != node {
-            return Err(Error::WrongInodeKind);
-        }
-        let xattrs = self.view.read_inode_xattrs_from_live(record)?.into_public();
-        Ok((metadata, xattrs))
-    }
+
 }
 
 /// Committed reads borrow the same data path. Mutation resolution also records

@@ -72,7 +72,7 @@ pub use volume::{
     MountTransition, MountedProfile, MutationCompletionDurability, MutationCoordinatorState,
     MutationLease, MutationResolution, MutationResolveContext, MutationResolveOperation,
     MutationResolvePass, MutationResolveReady, MutationResolveTransition, MutationResource,
-    NamespaceDestination, NodeDataPolicy, NodeId, NodeMetadataSnapshot, NodeMetadataUpdate,
+    NamespaceDestination, NodeDataPolicy, NodeId, NodeMetadataSnapshot, NodeMetadataUpdate, NodeObservation,
     ObservedResourceVersionSet, OrderedDataDurability, PendingCleanJournalDurability,
     PendingCommitDurability, PendingTrim, PreparedKeyChange, PreparedTrim, ProbedMount,
     PublishedMutation, ReadOnlyRecovery, ReadTransition, RecoveryMemoryLimit, ReservedKeyChange,

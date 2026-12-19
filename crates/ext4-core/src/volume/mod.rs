@@ -62,7 +62,7 @@ pub use node::{
     SymlinkNode, SymlinkNodeId,
 };
 pub use operation::{
-    CommittedReadPass, EpochReadOperation, EpochReadPass, MutationResolveOperation,
+    CommittedReadPass, EpochReadOperation, EpochReadPass, MutationResolveOperation, NodeObservation,
     MutationResolveReady, MutationResolveTransition, ReadTransition,
 };
 pub use session::{
