@@ -721,16 +721,6 @@ pub(crate) struct ParsedXattrs<'a> {
     entries: Vec<ParsedAttribute<'a>>,
 }
 impl<'a> ParsedXattrs<'a> {
-    /// Compares the only parsed entry without resolving external values or allocating a name.
-    pub(crate) fn is_only_local_attribute(&self, name: &XattrName, value: &XattrValue) -> bool {
-        matches!(
-            self.entries.as_slice(),
-            [ParsedAttribute { slot: ParsedDiskXattrSlot::Public(entry), value: ParsedValue::Local(bytes) }]
-                if entry.namespace == name.namespace() && entry.local == name.local()
-                    && *bytes == value.bytes()
-        )
-    }
-
     /// Owner allocation charged for each value reference, even when its storage is shared.
     /// Value lengths round independently to complete mounted allocation clusters; the value
     /// inode's extent metadata belongs to that inode and does not increase this owner charge.

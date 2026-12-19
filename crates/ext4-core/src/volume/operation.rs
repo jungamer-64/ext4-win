@@ -44,6 +44,16 @@ pub enum ReadTransition<T> {
 /// implementation can survive suspension: all storage and continuation ownership remains in its
 /// enclosing operation.
 pub trait CommittedReadPass {
+    /// Captures a committed named regular file's mount and allocation incarnation for later retain.
+    /// The subsequent retain may use a different current name of the same allocation.
+    /// # Errors
+    /// Rejects a missing or non-file child and propagates lookup, inode or stale-view failure.
+    fn open_retained_link_identity(
+        &mut self,
+        parent: DirectoryNodeId,
+        name: &Ext4Name,
+    ) -> Result<crate::RetainedLinkIdentity>;
+
     /// Loads validated inode ownership, mode and the complete access ACL.
     /// # Errors
     /// Returns storage, ACL decoding or inode/ACL disagreement failures.
@@ -161,36 +171,6 @@ impl core::fmt::Debug for EpochReadPass<'_, '_, '_> {
 }
 
 impl EpochReadPass<'_, '_, '_> {
-    /// Captures a committed named regular file's mount and allocation incarnation for later retain.
-    /// The subsequent retain may use a different current name of the same allocation.
-    /// # Errors
-    /// Rejects a missing or non-file child and propagates lookup, inode or stale-view failure.
-    pub fn open_retained_link_identity(
-        &mut self,
-        parent: DirectoryNodeId,
-        name: &Ext4Name,
-    ) -> Result<crate::RetainedLinkIdentity> {
-        let child = match self.lookup_child(parent, name)? {
-            ChildLookup::Found(child) => child,
-            ChildLookup::NotFound => return Err(Error::DirectoryEntryNotFound),
-            ChildLookup::Special(_) => return Err(Error::WrongInodeKind),
-        };
-        let NodeId::File(id) = *child.node() else {
-            return Err(Error::WrongInodeKind);
-        };
-        let file = self.view.load_file(id)?;
-        let mount = self
-            .view
-            .published_epoch()
-            .ok_or(Error::StaleReadContext)?
-            .mount;
-        Ok(crate::RetainedLinkIdentity::new(
-            mount,
-            id,
-            file.inode().generation(),
-        ))
-    }
-
     /// Reads from an owner-confirmed retained file without opening a namespace identity.
     /// # Errors
     /// Rejects a foreign or obsolete owner or propagates tracker, inode, or storage failures.
@@ -200,7 +180,7 @@ impl EpochReadPass<'_, '_, '_> {
         offset: FileOffset,
         out: &mut [u8],
     ) -> Result<ReadBytes> {
-        file.read(self.view, offset, out)
+        file.read(self.view, offset, out, self.crypto)
     }
 
     /// Observes the inode's project fields where the filesystem has declared project IDs.
@@ -372,6 +352,33 @@ impl<'storage, 'epoch> ReadSource<'storage, 'epoch> for EpochReadPass<'_, 'stora
 }
 
 impl<'storage, 'epoch, Pass: ReadSource<'storage, 'epoch>> CommittedReadPass for Pass {
+    fn open_retained_link_identity(
+        &mut self,
+        parent: DirectoryNodeId,
+        name: &Ext4Name,
+    ) -> Result<crate::RetainedLinkIdentity> {
+        let child = match self.lookup_child(parent, name)? {
+            ChildLookup::Found(child) => child,
+            ChildLookup::NotFound => return Err(Error::DirectoryEntryNotFound),
+            ChildLookup::Special(_) => return Err(Error::WrongInodeKind),
+        };
+        let NodeId::File(id) = *child.node() else {
+            return Err(Error::WrongInodeKind);
+        };
+        let file = self.load_file(id)?;
+        let mount = self
+            .parts()
+            .0
+            .published_epoch()
+            .ok_or(Error::StaleReadContext)?
+            .mount;
+        Ok(crate::RetainedLinkIdentity::new(
+            mount,
+            id,
+            file.inode().generation(),
+        ))
+    }
+
     fn load_access(&mut self, node: NodeId) -> Result<Ext4Access> {
         self.parts().0.load_access(node)
     }

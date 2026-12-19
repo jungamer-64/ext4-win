@@ -12,7 +12,7 @@ use ext4_core::{
     ChildLookup, CommittedEpoch, CommittedReadPass, DeviceWriteAccess, DirectoryNodeId,
     EpochReadPass, Ext4Name, FileNodeId, FileOffset, MountAccess, MountedProfile,
     MutationCoordinatorState, MutationResolvePass, NodeId, PublishedMutation, ReadBytes,
-    RetainedFile, RetainedInlineAttribute, RetainedLinkIdentity, RetainedTimeUpdate,
+    RetainedFile, RetainedLinkIdentity, RetainedTimeUpdate, RetainedWriteAttribute,
     RetainedWriteTimes, XattrName, XattrNamespace, XattrValue,
 };
 use std::{
@@ -120,7 +120,7 @@ fn verify_image(linux: LinuxEnvironment, scratch: &Path, image: &Path) -> TaskRe
         return Err(io::Error::other("same-name recreation reused a still-retained inode").into());
     }
     mounted.change(|pass| {
-        pass.overwrite_retained_file(
+        pass.write_retained_file(
             &owner,
             FileOffset::ZERO,
             OVERWRITTEN,
@@ -226,7 +226,7 @@ fn verify_archive_replay(linux: LinuxEnvironment, scratch: &Path) -> TaskResult<
     let owner = mounted.retain(&name, &origin, true)?;
     let no_bytes_epoch = mounted.epoch.sequence();
     mounted.change(|pass| {
-        pass.overwrite_retained_file(&owner, FileOffset::ZERO, b"", RetainedWriteTimes::AUTOMATIC)
+        pass.write_retained_file(&owner, FileOffset::ZERO, b"", RetainedWriteTimes::AUTOMATIC)
     })?;
     if mounted.epoch.sequence() != no_bytes_epoch {
         return Err(io::Error::other("empty retained write published an inode change").into());
@@ -477,7 +477,7 @@ impl RetainedImageMount {
                 let root = pass.directory(DirectoryNodeId::ROOT)?;
                 let attribute = archive
                     .then(|| {
-                        RetainedInlineAttribute::new(
+                        RetainedWriteAttribute::new(
                             XattrName::new(XattrNamespace::User, ARCHIVE_LOCAL)?,
                             XattrValue::new(ARCHIVE_BYTES)?,
                         )
@@ -512,7 +512,7 @@ impl RetainedImageMount {
             &mut self.coordinator,
             ticket,
             |pass| {
-                pass.overwrite_retained_file(
+                pass.write_retained_file(
                     owner,
                     FileOffset::ZERO,
                     OVERWRITTEN,

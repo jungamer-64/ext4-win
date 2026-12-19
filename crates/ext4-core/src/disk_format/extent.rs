@@ -1279,13 +1279,6 @@ fn parse_node(
     Ok(depth)
 }
 
-/// Proves the complete inode root is an empty, validated depth-zero leaf.
-pub(crate) fn exact_empty_inode_root(root: &InodeExtentRoot) -> bool {
-    let bytes = root.bytes();
-    header_entries(bytes).ok() == Some(0)
-        && parse_node(bytes, Some(0), NodeRoute::ROOT, |_| Ok(())).is_ok()
-}
-
 /// Proves the only allocation is one initialized inode-leaf run covering exactly logical zero
 /// through the requested block count. Inconclusive roots keep the ordinary allocation walk.
 pub(crate) fn exact_initialized_single_root_origin(

@@ -619,7 +619,7 @@ pub(crate) fn stage_retained_overwrite(
         crate::state::AutomaticTimeUpdate::Suppressed => ext4_core::RetainedTimeUpdate::Preserve,
         crate::state::AutomaticTimeUpdate::Enabled => ext4_core::RetainedTimeUpdate::Automatic,
     };
-    Ok(mutation.overwrite_retained_file(
+    Ok(mutation.write_retained_file(
         owner,
         offset,
         snapshot,

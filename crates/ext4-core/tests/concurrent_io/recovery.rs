@@ -1246,7 +1246,7 @@ fn retained_final_link_allows_owned_overwrite_before_reclaim() -> Result<()> {
             .ok_or(Error::InvalidClusterGeometry)?,
     );
     fixture.mutate(|pass| {
-        pass.overwrite_retained_file(
+        pass.write_retained_file(
             &retained,
             FileOffset::from_bytes(3),
             b"old",
@@ -1360,7 +1360,7 @@ fn resolve_retained_retirement_at(
 }
 
 #[test]
-fn empty_retained_file_preserves_eof_and_only_reclaims_its_inode() -> Result<()> {
+fn retained_sparse_extension_round_trips_and_reclaims_all_blocks() -> Result<()> {
     for replay in [false, true] {
         let mut fixture = Fixture::new()?;
         let [tracker, _] = prepare_writable_retention_fixture(&mut fixture)?;
@@ -1423,23 +1423,29 @@ fn empty_retained_file_preserves_eof_and_only_reclaims_its_inode() -> Result<()>
             );
             let before = fixture.disk.storage_effects;
             fixture.mutate(|pass| {
-                pass.overwrite_retained_file(
+                pass.write_retained_file(
                     &owner,
                     FileOffset::from_bytes(17),
                     b"",
                     ext4_core::RetainedWriteTimes::AUTOMATIC,
                 )
             })?;
-            assert_eq!(
-                fixture.mutate(|pass| pass.overwrite_retained_file(
-                    &owner,
-                    FileOffset::ZERO,
-                    b"x",
-                    ext4_core::RetainedWriteTimes::AUTOMATIC
-                )),
-                Err(Error::InvalidWriteRange),
-            );
             assert_eq!(fixture.disk.storage_effects, before);
+            fixture.mutate(|pass| {
+                pass.write_retained_file(
+                    &owner,
+                    FileOffset::from_bytes(4094),
+                    b"abcdef",
+                    ext4_core::RetainedWriteTimes::AUTOMATIC,
+                )
+            })?;
+            fixture.read(|pass| {
+                let mut bytes = [1_u8; 10];
+                let _read =
+                    pass.read_retained_file(&owner, FileOffset::from_bytes(4092), &mut bytes)?;
+                assert_eq!(&bytes, b"\0\0abcdef\x01\x01");
+                Ok(())
+            })?;
             let reclaim = owner
                 .into_reclaim(&fixture.coordinator)
                 .map_err(|(error, _owner)| error)?;
@@ -1552,17 +1558,17 @@ fn reclaim_authority_survives_another_owner_in_the_same_tracker_block() -> Resul
     let allocated = fixture.epoch.geometry().free_cluster_count().as_u64();
     let before = fixture.disk.storage_effects;
     assert_eq!(
-        fixture.mutate(|pass| pass.overwrite_retained_file(
+        fixture.mutate(|pass| pass.write_retained_file(
             &first,
-            FileOffset::from_bytes(4095),
+            FileOffset::from_bytes(u64::MAX),
             b"bb",
             ext4_core::RetainedWriteTimes::AUTOMATIC
         )),
-        Err(Error::InvalidWriteRange),
+        Err(Error::ArithmeticOverflow),
     );
     assert_eq!(fixture.disk.storage_effects, before);
     fixture.mutate(|pass| {
-        pass.overwrite_retained_file(
+        pass.write_retained_file(
             &first,
             FileOffset::from_bytes(4093),
             b"one",
@@ -1610,7 +1616,7 @@ fn reclaim_authority_survives_another_owner_in_the_same_tracker_block() -> Resul
             .ok_or(Error::InvalidClusterGeometry)?,
     );
     fixture.mutate(|pass| {
-        pass.overwrite_retained_file(
+        pass.write_retained_file(
             &second,
             FileOffset::ZERO,
             b"two",
@@ -1659,7 +1665,7 @@ fn reclaim_refuses_a_resolved_write_that_publishes_for_its_own_inode() -> Result
         ticket,
         fixture.crypto.as_mut(),
         |pass| {
-            pass.overwrite_retained_file(
+            pass.write_retained_file(
                 &owner,
                 FileOffset::ZERO,
                 b"late",

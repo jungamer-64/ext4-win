@@ -368,10 +368,10 @@ pub struct FileNode {
 }
 
 impl FileNode {
-    /// Admits one authenticated linked regular inode directly to the file stream path.
+    /// Admits one authenticated regular inode directly to the file stream path.
     /// # Errors
     /// Returns invalid inode when the selected identity does not denote this exact regular file.
-    pub(super) fn from_linked_inode(id: FileNodeId, inode: Inode) -> Result<Self> {
+    pub(super) fn from_file_inode(id: FileNodeId, inode: Inode) -> Result<Self> {
         if inode.id() != id.inode() || inode.kind() != InodeKind::File {
             return Err(Error::InvalidInode);
         }

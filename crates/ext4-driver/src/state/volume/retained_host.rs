@@ -305,19 +305,19 @@ fn open_recipient<'mount>(
 }
 
 /// Models the existing portable retained owner with no Windows metadata authorization.
-fn plain_retention_attribute() -> ext4_core::Result<Option<ext4_core::RetainedInlineAttribute>> {
+fn plain_retention_attribute() -> ext4_core::Result<Option<ext4_core::RetainedWriteAttribute>> {
     Ok(None)
 }
 
 /// Declares the exact Windows archive metadata using the same persisted encoder as linked writes.
-fn archive_retention_attribute() -> ext4_core::Result<Option<ext4_core::RetainedInlineAttribute>> {
+fn archive_retention_attribute() -> ext4_core::Result<Option<ext4_core::RetainedWriteAttribute>> {
     let mask = crate::metadata::WindowsAttributes::new(crate::metadata::WindowsAttributes::ARCHIVE)
         .map_err(core_from_driver)?;
     let overlay = crate::metadata::WindowsOverlay::new(mask);
     let name =
         crate::metadata::WindowsOverlay::attributes_xattr_name().map_err(core_from_driver)?;
     let value = overlay.to_xattr_value().map_err(core_from_driver)?;
-    Ok(Some(ext4_core::RetainedInlineAttribute::new(name, value)?))
+    Ok(Some(ext4_core::RetainedWriteAttribute::new(name, value)?))
 }
 
 fn core_from_driver(error: DriverError) -> Error {
@@ -337,7 +337,7 @@ fn prepare_retention(
     name: &Ext4Name,
     origin: &RetainedLinkIdentity,
     different_receiver: Option<RetainedLinkIdentity>,
-    attribute: fn() -> ext4_core::Result<Option<ext4_core::RetainedInlineAttribute>>,
+    attribute: fn() -> ext4_core::Result<Option<ext4_core::RetainedWriteAttribute>>,
 ) -> DriverResult<(CommitReadyMutation, PreparedStreamPublication)> {
     let (resolved, ()) = resolve(access, disk, ticket, |pass, _actor| {
         let root = pass.directory(DirectoryNodeId::ROOT)?;
@@ -835,11 +835,11 @@ fn retained_direct_overwrite_uses_the_windows_archive_profile() -> DriverResult<
                     access,
                     &mut disk,
                     &opened,
-                    FileOffset::from_bytes(512),
+                    FileOffset::from_bytes(u64::MAX - 511),
                     &first,
                     HandleTimestampPolicy::AUTOMATIC
                 ),
-                Err(Error::InvalidWriteRange.into()),
+                Err(Error::ArithmeticOverflow.into()),
             );
             assert!(access.is_current_epoch(&before));
             assert_eq!(

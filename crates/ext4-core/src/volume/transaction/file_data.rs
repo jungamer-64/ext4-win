@@ -44,8 +44,6 @@ pub enum ZeroRangeAllocation {
     Release,
 }
 
-/// An ordinary linked payload edit retains its staged slot and writable record together.
-/// This is not the namespace authority used for changing links or retiring allocations.
 enum FileWritePlan {
     /// Every payload byte has a validated initialized physical destination.
     Overwrite(InitializedOverwrite),
@@ -464,143 +462,155 @@ impl MutationResolvePass<'_, '_, '_> {
             if bytes.is_empty() {
                 return Ok(());
             }
-            let end_offset = offset.checked_add_len(bytes.len())?;
-            let new_size = FileSize::from_bytes(end_offset.bytes());
-            let encoded_size = pass
-                .mutation
-                .volume
-                .superblock
-                .inode_data_encoding()
-                .encode_file_size(new_size)?;
-            let (mut stream, mut inode) = LinkedFilePayloadEdit::begin(&mut pass.mutation, file)?;
-            pass.require_file_data_mutation(&inode)?;
-            let extends_file = new_size > inode.size();
-            let encoded_new_size = if extends_file {
-                // The payload gate just checked this staged inode and observed the
-                // same mount keys. Local values can touch at most one xattr block.
-                // Keep the full lookup for value inodes, which can revisit other
-                // metadata blocks, and always require the distinct size capability.
-                if inode.protection().is_encrypted()
-                    && pass.mutation.volume.superblock.attribute_value_storage()
-                        == xattr_storage::AttributeValueStorage::LocalOnly
-                {
-                    inode.file_size_mutation()?;
-                } else {
-                    pass.require_file_size_mutation(&inode)?;
-                }
-                Some(encoded_size)
-            } else {
-                None
-            };
-
-            if let InodeStorage::InlineData(data) = inode.storage() {
-                let previous = data.file()?;
-                let total = core::cmp::max(
-                    previous.len(),
-                    usize::try_from(end_offset.bytes()).map_err(|_| Error::DeviceRange)?,
-                );
-                let capacity = 60_usize
-                    .checked_add(stream.record.writable_inline_xattr_region()?.len())
-                    .ok_or(Error::ArithmeticOverflow)?;
-                let reparse = if total <= capacity {
-                    let composed;
-                    let payload = if offset == FileOffset::ZERO && bytes.len() == total {
-                        // This write supplies the complete successor, including any extension.
-                        if !extends_file {
-                            // A layout miss can still convert from the unchanged raw inode.
-                            drop(inode);
-                        }
-                        bytes
-                    } else {
-                        // Keep the decoded prefix; conversion still reads the unchanged raw inode.
-                        let mut payload = inode.into_inline_file_bytes()?;
-                        let additional =
-                            total.checked_sub(payload.len()).ok_or(Error::DeviceRange)?;
-                        if additional != 0 {
-                            payload
-                                .try_reserve_exact(additional)
-                                .map_err(|_| Error::OutOfMemory)?;
-                            for _ in 0..additional {
-                                payload.try_push(0)?;
-                            }
-                        }
-                        let start =
-                            usize::try_from(offset.bytes()).map_err(|_| Error::DeviceRange)?;
-                        let end = start
-                            .checked_add(bytes.len())
-                            .ok_or(Error::ArithmeticOverflow)?;
-                        memory::copy_exact(
-                            payload.get_mut(start..end).ok_or(Error::DeviceRange)?,
-                            bytes,
-                        )?;
-                        composed = payload;
-                        composed.as_slice()
-                    };
-                    if pass
-                        .mutation
-                        .store_inline_file(&mut stream.record, payload)?
-                    {
-                        pass.mutation.retire_file_privileges(&mut stream.record)?;
-                        stream.record.touch_contents(pass.now)?;
-                        stream.finish(&mut pass.mutation)?;
-                        return Ok(());
-                    }
-                    true
-                } else {
-                    pass.mutation
-                        .require_extent_storage_from_unchanged_parse(&mut stream.record, inode)?;
-                    false
-                };
-                if reparse {
-                    pass.mutation.require_extent_storage(&mut stream.record)?;
-                }
-                inode = stream.record.parse()?;
-            }
-            let plan = pass.prepare_file_write(&inode, offset, bytes.len())?;
-            match plan {
-                FileWritePlan::Overwrite(plan) => {
-                    pass.stage_initialized_overwrite(&inode, plan, bytes)?
-                }
-                FileWritePlan::AllocationChange(mut tree) => {
-                    if offset.bytes() > inode.size().bytes() {
-                        pass.stage_initialized_zeroes(
-                            &inode,
-                            &tree,
-                            FileOffset::from_bytes(inode.size().bytes()),
-                            offset,
-                        )?;
-                    }
-                    if inode.protection().is_encrypted() {
-                        pass.stage_encrypted_inode_stream_write(
-                            &inode,
-                            &mut tree,
-                            offset.bytes(),
-                            bytes,
-                            OrderedHoleWrite::FillInitializer,
-                        )?;
-                    } else {
-                        pass.stage_inode_stream_write(
-                            inode.data_persistence(),
-                            &mut tree,
-                            offset.bytes(),
-                            bytes,
-                            initializers.map_or(
-                                OrderedHoleWrite::FillInitializer,
-                                OrderedHoleWrite::FreshTail,
-                            ),
-                        )?;
-                    }
-                    pass.mutation.stage_extent_tree(&mut stream.record, tree)?;
-                }
-            }
-            if let Some(encoded_new_size) = encoded_new_size {
-                stream.record.set_encoded_size(encoded_new_size)?;
-            }
-            pass.mutation.retire_file_privileges(&mut stream.record)?;
-            stream.record.touch_contents(pass.now)?;
-            stream.finish(&mut pass.mutation)?;
-            Ok(())
+            let (edit, mut record) = pass.mutation.edit_live_inode(file.inode())?;
+            pass.stage_file_payload(&mut record, offset, bytes, initializers)?;
+            record.touch_contents(pass.now)?;
+            pass.mutation.inode_updates.finish_edit(edit, record.into())
         })
+    }
+
+    /// The caller owns the record transition and timestamp policy. Both stream bindings
+    /// retire privileges before their respective inode images can be staged.
+    /// # Errors
+    /// Propagates policy, range, payload, extent and privilege-update failures.
+    pub(super) fn stage_file_payload(
+        &mut self,
+        record: &mut LiveInodeRecord,
+        offset: FileOffset,
+        bytes: &[u8],
+        initializers: Option<super::contiguous::FreshOrderedTail>,
+    ) -> Result<()> {
+        let end_offset = offset.checked_add_len(bytes.len())?;
+        let new_size = FileSize::from_bytes(end_offset.bytes());
+        let encoded_size = self
+            .mutation
+            .volume
+            .superblock
+            .inode_data_encoding()
+            .encode_file_size(new_size)?;
+        let mut inode = record.parse()?;
+        if inode.kind() != InodeKind::File {
+            return Err(Error::WrongInodeKind);
+        }
+        self.require_file_data_mutation(&inode)?;
+        let extends_file = new_size > inode.size();
+        let encoded_new_size = if extends_file {
+            // The payload gate just checked this staged inode and observed the
+            // same mount keys. Local values can touch at most one xattr block.
+            // Keep the full lookup for value inodes, which can revisit other
+            // metadata blocks, and always require the distinct size capability.
+            if inode.protection().is_encrypted()
+                && self.mutation.volume.superblock.attribute_value_storage()
+                    == xattr_storage::AttributeValueStorage::LocalOnly
+            {
+                inode.file_size_mutation()?;
+            } else {
+                self.require_file_size_mutation(&inode)?;
+            }
+            Some(encoded_size)
+        } else {
+            None
+        };
+
+        if let InodeStorage::InlineData(data) = inode.storage() {
+            let previous = data.file()?;
+            let total = core::cmp::max(
+                previous.len(),
+                usize::try_from(end_offset.bytes()).map_err(|_| Error::DeviceRange)?,
+            );
+            let capacity = 60_usize
+                .checked_add(record.writable_inline_xattr_region()?.len())
+                .ok_or(Error::ArithmeticOverflow)?;
+            let reparse = if total <= capacity {
+                let composed;
+                let payload = if offset == FileOffset::ZERO && bytes.len() == total {
+                    // This write supplies the complete successor, including any extension.
+                    if !extends_file {
+                        // A layout miss can still convert from the unchanged raw inode.
+                        drop(inode);
+                    }
+                    bytes
+                } else {
+                    // Keep the decoded prefix; conversion still reads the unchanged raw inode.
+                    let mut payload = inode.into_inline_file_bytes()?;
+                    let additional = total.checked_sub(payload.len()).ok_or(Error::DeviceRange)?;
+                    if additional != 0 {
+                        payload
+                            .try_reserve_exact(additional)
+                            .map_err(|_| Error::OutOfMemory)?;
+                        for _ in 0..additional {
+                            payload.try_push(0)?;
+                        }
+                    }
+                    let start = usize::try_from(offset.bytes()).map_err(|_| Error::DeviceRange)?;
+                    let end = start
+                        .checked_add(bytes.len())
+                        .ok_or(Error::ArithmeticOverflow)?;
+                    memory::copy_exact(
+                        payload.get_mut(start..end).ok_or(Error::DeviceRange)?,
+                        bytes,
+                    )?;
+                    composed = payload;
+                    composed.as_slice()
+                };
+                if self.mutation.store_inline_file(record, payload)? {
+                    self.mutation.retire_file_privileges(record)?;
+
+                    return Ok(());
+                }
+                true
+            } else {
+                self.mutation
+                    .require_extent_storage_from_unchanged_parse(record, inode)?;
+                false
+            };
+            if reparse {
+                self.mutation.require_extent_storage(record)?;
+            }
+            inode = record.parse()?;
+        }
+        let plan = self.prepare_file_write(&inode, offset, bytes.len())?;
+        match plan {
+            FileWritePlan::Overwrite(plan) => {
+                self.stage_initialized_overwrite(&inode, plan, bytes)?
+            }
+            FileWritePlan::AllocationChange(mut tree) => {
+                if offset.bytes() > inode.size().bytes() {
+                    self.stage_initialized_zeroes(
+                        &inode,
+                        &tree,
+                        FileOffset::from_bytes(inode.size().bytes()),
+                        offset,
+                    )?;
+                }
+                if inode.protection().is_encrypted() {
+                    self.stage_encrypted_inode_stream_write(
+                        &inode,
+                        &mut tree,
+                        offset.bytes(),
+                        bytes,
+                        OrderedHoleWrite::FillInitializer,
+                    )?;
+                } else {
+                    self.stage_inode_stream_write(
+                        inode.data_persistence(),
+                        &mut tree,
+                        offset.bytes(),
+                        bytes,
+                        initializers.map_or(
+                            OrderedHoleWrite::FillInitializer,
+                            OrderedHoleWrite::FreshTail,
+                        ),
+                    )?;
+                }
+                self.mutation.stage_extent_tree(record, tree)?;
+            }
+        }
+        if let Some(encoded_new_size) = encoded_new_size {
+            record.set_encoded_size(encoded_new_size)?;
+        }
+        self.mutation.retire_file_privileges(record)?;
+        Ok(())
     }
 
     /// Reserves zero-readable unwritten extents through an allocation bound without changing EOF.

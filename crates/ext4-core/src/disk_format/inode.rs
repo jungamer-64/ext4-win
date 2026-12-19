@@ -1071,9 +1071,11 @@ impl TryFrom<u32> for InodeId {
     }
 }
 
-/// Live namespace link count, including ext4's uncounted-directory state.
+/// Namespace count of a linked inode or an owner-confirmed retained file.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Ext4LinkCount {
+    /// An allocated stream whose final directory entry was removed.
+    Unlinked,
     /// Exact nonzero namespace reference count.
     Known(NonZeroU16),
     /// An indexed directory whose references are not counted under DIR_NLINK.
@@ -1104,6 +1106,7 @@ impl Ext4LinkCount {
     #[must_use]
     pub const fn on_disk_count(self) -> u16 {
         match self {
+            Self::Unlinked => 0,
             Self::Known(count) => count.get(),
             Self::UncountedDirectory => 1,
         }
@@ -1114,7 +1117,10 @@ impl Ext4LinkCount {
     /// # Errors
     /// Returns an error when the ext4 link-count field is saturated.
     pub fn incremented(self) -> Result<Self> {
-        let count = self.known_count().ok_or(Error::InvalidInode)?;
+        let count = self
+            .known_count()
+            .filter(|count| *count != 0)
+            .ok_or(Error::InvalidInode)?;
         if count >= 65_000 {
             return Err(Error::TooManyLinks);
         }
@@ -1140,6 +1146,7 @@ impl Ext4LinkCount {
     #[must_use]
     pub const fn known_count(self) -> Option<u16> {
         match self {
+            Self::Unlinked => Some(0),
             Self::Known(count) => Some(count.get()),
             Self::UncountedDirectory => None,
         }
@@ -1359,11 +1366,6 @@ pub(crate) enum FileDataPersistence {
 pub struct InodeFlags(u32);
 
 impl InodeFlags {
-    /// The first retained-stream profile admits only the extent-tree bit, with no inode policies.
-    pub(crate) const fn is_plain_extent_record(self) -> bool {
-        self.0 == EXT4_EXTENTS_FL
-    }
-
     /// Whether the directory passes its project to newly created children.
     pub(crate) const fn inherits_project(self) -> bool {
         self.0 & EXT4_PROJINHERIT_FL != 0
@@ -2034,14 +2036,43 @@ impl Inode {
     /// counts are not live namespace entries. A directory count of one is accepted only as
     /// the uncounted marker for an indexed directory under that encoding.
     pub(crate) fn parse(id: InodeId, raw: &[u8], encoding: InodeDataEncoding) -> Result<Self> {
+        let count = le_u16(raw, disk_offset(INODE_LINKS_COUNT_OFFSET))?;
+        Self::parse_allocated(id, raw, encoding, Ext4LinkCount::new(count)?)
+    }
+
+    /// Only the owner path may interpret an orphan as a stream.
+    /// # Errors
+    /// Rejects linked, non-regular or malformed allocations.
+    pub(crate) fn parse_retained(
+        id: InodeId,
+        raw: &[u8],
+        encoding: InodeDataEncoding,
+    ) -> Result<Self> {
+        if le_u16(raw, disk_offset(INODE_LINKS_COUNT_OFFSET))? != 0 {
+            return Err(Error::InvalidInode);
+        }
+        let inode = Self::parse_allocated(id, raw, encoding, Ext4LinkCount::Unlinked)?;
+        if inode.kind() != InodeKind::File {
+            return Err(Error::InvalidInode);
+        }
+        Ok(inode)
+    }
+
+    /// # Errors
+    /// Rejects invalid payload, ownership, timestamps and directory link encoding.
+    fn parse_allocated(
+        id: InodeId,
+        raw: &[u8],
+        encoding: InodeDataEncoding,
+        count: Ext4LinkCount,
+    ) -> Result<Self> {
         let data = InodeData::parse(id, raw, encoding)?;
         if data.flags.is_attribute_value() {
             return Err(Error::InvalidInode);
         }
         let owner = Ext4Owner::from_disk(raw)?;
         let times = parse_times(raw)?;
-        let count = le_u16(raw, disk_offset(INODE_LINKS_COUNT_OFFSET))?;
-        let links_count = if data.kind() == InodeKind::Directory && count == 1 {
+        let links_count = if data.kind() == InodeKind::Directory && count == Ext4LinkCount::ONE {
             if encoding.directory_links != DirectoryLinkEncoding::Uncounted
                 || !data.flags.has_indexed_directory()
             {
@@ -2049,7 +2080,7 @@ impl Inode {
             }
             Ext4LinkCount::UncountedDirectory
         } else {
-            Ext4LinkCount::new(count)?
+            count
         };
         Ok(Self {
             data,
@@ -2178,12 +2209,17 @@ impl Inode {
     /// # Errors
     /// An immutable or append-only inode cannot grant a name or link-count change.
     pub fn namespace_mutation(&self) -> Result<NamespaceMutationCapability> {
+        if self.links_count == Ext4LinkCount::Unlinked {
+            return Err(Error::InvalidInode);
+        }
         self.data.flags.namespace_mutation()
     }
 
     /// Persistence protocol for this inode's physical data writes.
     pub(crate) fn data_persistence(&self) -> FileDataPersistence {
-        if self.data.flags.as_u32() & EXT4_JOURNAL_DATA_FL != 0 {
+        if self.links_count == Ext4LinkCount::Unlinked
+            || self.data.flags.as_u32() & EXT4_JOURNAL_DATA_FL != 0
+        {
             FileDataPersistence::Journaled
         } else {
             FileDataPersistence::Ordered

@@ -82,6 +82,8 @@ pub(super) struct AllocatedInodeRecord {
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Allocated inode record with a nonzero link count and supported inode kind.
 pub(super) struct LiveInodeRecord {
+    /// A stream edit cannot cross the zero-link boundary by reparsing modified bytes.
+    binding: StreamBinding,
     /// Raw inode image owned by this typestate.
     raw: RawInodeRecord<Vec<u8>>,
 }
@@ -175,7 +177,7 @@ impl RawInodeRecord<Vec<u8>> {
     /// # Errors
     ///
     /// Returns an error when copying the raw inode bytes cannot allocate.
-    fn try_clone_record(&self) -> Result<Self> {
+    pub(super) fn try_clone_record(&self) -> Result<Self> {
         Ok(Self {
             id: self.id,
             offset: self.offset,
@@ -239,7 +241,10 @@ impl RawInodeRecord<Vec<u8>> {
     /// Returns an error when the raw inode image cannot be parsed as a supported live inode.
     pub(super) fn into_live(self) -> Result<LiveInodeRecord> {
         let _inode = self.parse()?;
-        Ok(LiveInodeRecord { raw: self })
+        Ok(LiveInodeRecord {
+            raw: self,
+            binding: StreamBinding::Named,
+        })
     }
 
     /// Moves the record into the live state and keeps the validated inode for the caller.
@@ -247,7 +252,13 @@ impl RawInodeRecord<Vec<u8>> {
     /// Returns an error when the raw image is not a supported live inode.
     pub(super) fn into_parsed_live(self) -> Result<(LiveInodeRecord, Inode)> {
         let inode = self.parse()?;
-        Ok((LiveInodeRecord { raw: self }, inode))
+        Ok((
+            LiveInodeRecord {
+                raw: self,
+                binding: StreamBinding::Named,
+            },
+            inode,
+        ))
     }
 }
 
@@ -454,7 +465,36 @@ impl AllocatedInodeRecord {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StreamBinding {
+    Named,
+    Retained,
+}
+
 impl LiveInodeRecord {
+    /// Admits the working copy of an independently authenticated retained allocation.
+    /// # Errors
+    /// Rejects linked and non-file records before entering shared payload code.
+    pub(super) fn retained(raw: RawInodeRecord<Vec<u8>>) -> Result<Self> {
+        let record = Self {
+            raw,
+            binding: StreamBinding::Retained,
+        };
+        record.parse()?;
+        Ok(record)
+    }
+
+    /// Verifies the edit preserved its orphan role before journal staging.
+    /// # Errors
+    /// Rejects a linked record or damaged payload after the edit.
+    pub(super) fn into_unlinked(self) -> Result<RecoverableOrphanInode> {
+        if self.binding != StreamBinding::Retained {
+            return Err(Error::InvalidInode);
+        }
+        self.parse()?;
+        Ok(RecoverableOrphanInode::Unlinked(self.raw))
+    }
+
     /// Observes the default project for inodes whose declared extra fields stop before i_projid.
     ///
     /// # Errors
@@ -504,7 +544,12 @@ impl LiveInodeRecord {
     ///
     /// Returns an error when the staged live bytes fail inode parsing or supported-kind validation.
     pub(super) fn parse(&self) -> Result<Inode> {
-        self.raw.parse()
+        match self.binding {
+            StreamBinding::Named => self.raw.parse(),
+            StreamBinding::Retained => {
+                Inode::parse_retained(self.raw.id, &self.raw.bytes, self.raw.encoding)
+            }
+        }
     }
 
     /// Selects inline storage for an empty extent-backed allocation before publication.
@@ -783,8 +828,17 @@ impl LiveInodeRecord {
         now: Ext4Timestamp,
         block_size: BlockSize,
     ) -> Result<DeletedInodeRecord> {
-        self.raw.touch_metadata(now)?;
-        self.finish_deletion(now.base_seconds_bits()?, block_size)
+        match self.binding {
+            StreamBinding::Named => {
+                self.raw.touch_metadata(now)?;
+                self.finish_deletion(now.base_seconds_bits()?, block_size)
+            }
+            // The retained stream's last status change happened at unlink or a later
+            // handle write. Final rundown supplies only the on-disk retirement time.
+            StreamBinding::Retained => {
+                self.finish_deletion(now.base_seconds_bits()?.max(1), block_size)
+            }
+        }
     }
 
     /// Final namespace absence supplies retirement authority; recovery has no new event clock.
@@ -946,6 +1000,7 @@ impl StagedInodeRecord {
         Ok(match self {
             Self::Live(record) => Self::Live(LiveInodeRecord {
                 raw: record.raw.try_clone_record()?,
+                binding: record.binding,
             }),
             Self::Attribute(record) => Self::Attribute(record.try_clone()?),
             Self::Deleted(record) => Self::Deleted(DeletedInodeRecord {
@@ -985,6 +1040,7 @@ impl StagedInodeRecord {
     pub(super) fn clone_live(&self) -> Result<LiveInodeRecord> {
         Ok(LiveInodeRecord {
             raw: self.live()?.raw.try_clone_record()?,
+            binding: self.live()?.binding,
         })
     }
 
@@ -1593,19 +1649,6 @@ impl RecoverableOrphanInode {
         }
     }
 
-    /// Finishes live retained reclaim using its stable retirement event, not an earlier ctime.
-    /// # Errors
-    /// Rejects a linked orphan or a failed terminal timestamp or inode encoding.
-    pub(super) fn finish_retained_reclaim(self, now: Ext4Timestamp) -> Result<StagedInodeRecord> {
-        let Self::Unlinked(raw) = self else {
-            return Err(Error::InvalidInode);
-        };
-        Self::finish_unlinked(raw, now.base_seconds_bits()?.max(1))
-    }
-
-    /// Serializes the same terminal zero-link image for live and recovered reclamation.
-    /// # Errors
-    /// Returns an error if the inode size, allocation charge, or attribute fields cannot be encoded.
     fn finish_unlinked(
         mut raw: RawInodeRecord<Vec<u8>>,
         deletion_time: u32,

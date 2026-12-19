@@ -15,7 +15,11 @@ impl MetadataMutation<'_, '_> {
     /// # Errors
     /// Returns deleted or malformed inode, storage, allocation, or invalid-context failure.
     pub(super) fn fscrypt_context_for_inode(&mut self, inode: &Inode) -> Result<FscryptContextV2> {
-        let raw = self.raw_inode_for_policy(inode.id())?;
+        let raw = if inode.links_count() == crate::Ext4LinkCount::Unlinked {
+            self.volume.read_stream_record(inode)?
+        } else {
+            self.raw_inode_for_policy(inode.id())?
+        };
         let xattrs = self.xattr_set_for_raw_inode(&raw)?;
         let value = xattrs
             .encryption_context()

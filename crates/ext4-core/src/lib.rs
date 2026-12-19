@@ -77,7 +77,7 @@ pub use volume::{
     PendingCommitDurability, PendingTrim, PreparedKeyChange, PreparedTrim, ProbedMount,
     PublishedMutation, ReadOnlyRecovery, ReadTransition, RecoveryMemoryLimit, ReservedKeyChange,
     ReservedMutation, ResolvedKeyChange, ResolvedMutation, ResourceVersion, RetainedFile,
-    RetainedFileReclaim, RetainedInlineAttribute, RetainedLinkIdentity, RetainedTimeUpdate,
+    RetainedFileReclaim, RetainedLinkIdentity, RetainedTimeUpdate, RetainedWriteAttribute,
     RetainedWriteTimes, ScannedDirectoryEntry, StorageEvent, StorageRequestSequence,
     StorageRequestSequenceStep, SymlinkNode, SymlinkNodeId, TRIM_BATCH_BYTES, TRIM_BATCH_RANGES,
     TransactionDirectory, TransactionFile, TransactionHardLinkSource, TransactionNode,

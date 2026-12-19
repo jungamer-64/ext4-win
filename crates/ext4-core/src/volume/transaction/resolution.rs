@@ -6,6 +6,8 @@ use crate::volume::inode_record::StagedInodeRecord;
 
 /// Publication role selected without decoding a staged inode's raw bytes.
 enum MetadataUpdateKind {
+    /// Active FCB snapshot without reopening a removed link.
+    Retained,
     /// The staged namespace inode publishes its live metadata and attributes.
     Live,
     /// The retired allocation invalidates a previous inode identity.
@@ -21,6 +23,9 @@ fn metadata_update_kind(
         StagedInodeRecord::Live(_) if !superblock.is_quota_inode(inode.id()) => {
             Some(MetadataUpdateKind::Live)
         }
+        StagedInodeRecord::Recovering(
+            crate::volume::inode_record::RecoverableOrphanInode::Unlinked(_),
+        ) => Some(MetadataUpdateKind::Retained),
         StagedInodeRecord::Deleted(_) => Some(MetadataUpdateKind::Retired),
         StagedInodeRecord::Live(_)
         | StagedInodeRecord::ChainLink(_)
@@ -103,6 +108,13 @@ impl MetadataMutation<'_, '_> {
             }
             let inode_id = inode.id();
             match metadata_update_kind(inode, &self.volume.superblock) {
+                Some(MetadataUpdateKind::Retained) => {
+                    let StagedInodeRecord::Recovering(record) = inode else {
+                        return Err(Error::InvalidInode);
+                    };
+                    let stream = LiveInodeRecord::retained(record.raw().try_clone_record()?)?;
+                    node_metadata_updates.try_push(self.node_metadata_update(&stream)?)?;
+                }
                 Some(MetadataUpdateKind::Live) => {
                     let record = self.raw_inode_for_policy(inode_id)?;
                     node_metadata_updates.try_push(self.node_metadata_update(&record)?)?;

@@ -459,7 +459,7 @@ impl EpochReadView<'_, '_> {
     /// Propagates namespace-domain and inode authentication failures; rejects another inode kind.
     pub(super) fn load_file(&mut self, id: FileNodeId) -> Result<FileNode> {
         self.superblock.require_namespace_inode(id.inode())?;
-        FileNode::from_linked_inode(id, self.read_inode_record(id.inode())?)
+        FileNode::from_file_inode(id, self.read_inode_record(id.inode())?)
     }
 
     /// Loads a directory by previously validated directory identity.
@@ -515,11 +515,28 @@ impl EpochReadView<'_, '_> {
         self.fscrypt_keys.unlock(context)
     }
 
+    /// Follows only a previously decoded stream binding. A zero-link record must
+    /// still denote the selected allocation and cannot be opened by inode number.
+    /// # Errors
+    /// Rejects stale, unallocated or malformed stream records.
+    pub(super) fn read_stream_record(&mut self, inode: &Inode) -> Result<LiveInodeRecord> {
+        if inode.links_count() != crate::Ext4LinkCount::Unlinked {
+            return self.read_live_inode_record(inode.id());
+        }
+        let raw = self
+            .read_allocated_inode_record(inode.id())?
+            .ok_or(Error::InvalidInode)?;
+        if raw.generation()? != inode.generation() {
+            return Err(Error::StaleReadContext);
+        }
+        LiveInodeRecord::retained(raw)
+    }
+
     /// Selects the committed inode's context before binding its mount key.
     /// # Errors
     /// Returns malformed inode/xattr/context, storage, allocation or missing-key failure.
     fn fscrypt_key_for_inode(&mut self, inode: &Inode) -> Result<FscryptInodeKey<'_>> {
-        let raw = self.read_live_inode_record(inode.id())?;
+        let raw = self.read_stream_record(inode)?;
         let context = self.read_fscrypt_context(&raw)?;
         self.fscrypt_key(context)
     }
