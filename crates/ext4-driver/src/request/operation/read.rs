@@ -277,13 +277,17 @@ impl ReadRequestOperation {
                 direct_scratch,
                 access,
             ),
-            PreparedReadRequest::Stat(mapping) => {
-                crate::request::file_info::query_stat(owned.request(), read, &mapping.get().map)
-            }
+            PreparedReadRequest::Stat(mapping) => crate::request::file_info::query_stat(
+                owned.request(),
+                read,
+                access,
+                &mapping.get().map,
+            ),
             PreparedReadRequest::Other(ReadRequestKind::QueryInformation) => {
                 crate::request::file_info::query(
                     owned.request(),
                     read,
+                    access,
                     crate::state::VolumeSerialNumber::from_uuid(access.volume_identity().uuid()),
                     || {
                         access
@@ -294,7 +298,7 @@ impl ReadRequestOperation {
                 )
             }
             PreparedReadRequest::Other(ReadRequestKind::QueryEa) => {
-                crate::request::ea::query(owned.request(), read)
+                crate::request::ea::query(owned.request(), read, access)
             }
             PreparedReadRequest::Quota(mapping) => {
                 let mut request = owned.request();
@@ -313,7 +317,7 @@ impl ReadRequestOperation {
                 )
             }
             PreparedReadRequest::Security(mapping) => {
-                crate::request::security::query(owned.request(), read, &mapping.get().map)
+                crate::request::security::query(owned.request(), read, access, &mapping.get().map)
             }
             PreparedReadRequest::Other(ReadRequestKind::FileAllocation) => {
                 let mut request = owned.request();

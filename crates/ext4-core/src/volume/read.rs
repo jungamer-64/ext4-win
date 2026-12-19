@@ -424,10 +424,21 @@ impl EpochReadView<'_, '_> {
         ) {
             return Err(Error::WrongInodeKind);
         }
+        self.stream_access(&raw, inode)
+    }
+
+    /// Consumes the decoded inode before resolving potentially external ACL values.
+    /// # Errors
+    /// Returns xattr I/O, invalid ACL or disagreement with the inode mode.
+    pub(super) fn stream_access(
+        &mut self,
+        raw: &LiveInodeRecord,
+        inode: Inode,
+    ) -> Result<Ext4Access> {
+        let kind = inode.kind();
         let security = inode.security();
-        // The live record alone supplies xattrs; retire any decoded inline payload first.
         drop(inode);
-        let xattrs = self.read_inode_xattrs_from_live(&raw)?;
+        let xattrs = self.read_inode_xattrs_from_live(raw)?;
         let acl = AclKind::Access.read(xattrs.public())?;
         if kind == InodeKind::Symlink && acl.is_some() {
             return Err(Error::InvalidAcl);
@@ -706,6 +717,17 @@ impl EpochReadView<'_, '_> {
             LoadedNode::Directory(directory) => directory.inode(),
             LoadedNode::Symlink(symlink) => symlink.inode(),
         };
+        self.stream_data_allocation(inode, offset)
+    }
+
+    /// Uses the payload of an already selected namespace or orphan record.
+    /// # Errors
+    /// Rejects unaligned offsets, malformed extent mappings and storage failures.
+    pub(super) fn stream_data_allocation(
+        &mut self,
+        inode: &Inode,
+        offset: FileOffset,
+    ) -> Result<Option<super::node::DataAllocationRun>> {
         let root = match inode.storage() {
             crate::disk_format::inode::InodeStorage::FastSymlink(_)
             | crate::disk_format::inode::InodeStorage::InlineData(_) => return Ok(None),

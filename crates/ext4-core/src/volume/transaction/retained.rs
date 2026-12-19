@@ -322,7 +322,10 @@ impl RetainedFile {
     /// Revalidates mount, allocated incarnation, zero-link role and the actual persisted slot.
     /// # Errors
     /// Rejects a changed authority, missing slot or inode, or storage outside the admitted profile.
-    fn load(&self, volume: &mut EpochReadView<'_, '_>) -> Result<LiveInodeRecord> {
+    pub(in crate::volume) fn load(
+        &self,
+        volume: &mut EpochReadView<'_, '_>,
+    ) -> Result<LiveInodeRecord> {
         let epoch = volume.published_epoch().ok_or(Error::StaleReadContext)?;
         if epoch.mount != self.mount {
             return Err(Error::StaleReadContext);

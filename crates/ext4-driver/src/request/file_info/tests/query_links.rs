@@ -43,6 +43,20 @@ fn standard_link_information_rejects_short_output() {
 }
 
 #[test]
+fn unlinked_handle_reports_no_remaining_names() {
+    let links = super::WindowsHardLinks {
+        entries: DriverVec::new(),
+    };
+    let result = super::stage_hard_link_information(8, &links);
+    assert!(result.is_ok());
+    if let Ok((bytes, packing)) = result {
+        assert_eq!(bytes.as_slice(), &[8, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(packing.information(), 8);
+        assert!(packing.all_entries_returned);
+    }
+}
+
+#[test]
 fn hard_link_information_packs_complete_aligned_entries() {
     let links = windows_hard_links(&[
         (7, &[u16::from(b'a')]),

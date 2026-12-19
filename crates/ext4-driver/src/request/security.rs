@@ -61,11 +61,12 @@ impl<'a> CreateSecurityDescriptor<'a> {
 /// buffer returns an overflow completion with the required length without copying a prefix.
 pub(crate) fn query(
     request: PendingIrpLease<'_>,
-    read: &mut impl CommittedReadPass,
+    read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
+    volume: &crate::state::MountedVolumeAccess<'_>,
     map: &IdentityMap,
 ) -> DriverResult<IrpCompletion> {
-    let request = QuerySecurityRequest::decode(request)?;
-    let access = read.load_access(request.node)?;
+    let request = QuerySecurityRequest::decode(request, volume)?;
+    let access = request.node.access(read)?;
     let descriptor = Descriptor::encode(
         &access,
         map,
@@ -138,11 +139,14 @@ impl<'a> QuerySecurityRequest<'a> {
     ///
     /// Returns a stack, file-object or open-context error. A queued request without the captured
     /// query-security payload is an invariant violation.
-    fn decode(mut request: PendingIrpLease<'a>) -> Result<Self, DriverError> {
+    fn decode(
+        mut request: PendingIrpLease<'a>,
+        volume: &'a crate::state::MountedVolumeAccess<'_>,
+    ) -> Result<Self, DriverError> {
         let node = request.with_active(|active| {
             let file_object = active.current_stack()?.file_object()?;
             let opened_file = OpenedObject::decode(file_object)?;
-            Ok::<_, DriverError>(opened_file.node())
+            super::OpenedInode::select(&opened_file, volume)
         })?;
         let (selection, output) = request.query_security_parts()?;
         Ok(Self {

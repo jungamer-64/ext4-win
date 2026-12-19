@@ -835,6 +835,42 @@ fn retained_direct_overwrite_uses_the_windows_archive_profile() -> DriverResult<
                 direct_actor_window(access, &mut disk, &opened, FileOffset::ZERO, true)?.1,
                 second
             );
+            read(access, &mut disk, |pass, actor| {
+                let RegularFileBacking::Retained(loan) = actor
+                    .regular_file_backing(opened.stream())
+                    .map_err(core_from_driver)?
+                else {
+                    return Err(Error::StaleReadContext);
+                };
+                let (metadata, attrs) = pass.load_retained_metadata_and_xattrs(loan.owner())?;
+                assert_eq!(metadata.node(), NodeId::File(original));
+                assert_eq!(metadata.links_count(), ext4_core::Ext4LinkCount::Unlinked);
+                assert_eq!(metadata.size().bytes(), 512);
+                assert_eq!(
+                    pass.load_retained_access(loan.owner())?.security(),
+                    metadata.security()
+                );
+                assert!(
+                    pass.retained_data_allocation(loan.owner(), FileOffset::ZERO)?
+                        .is_some_and(|run| run.physical().is_some())
+                );
+                assert_eq!(
+                    attrs.get(&unrelated).ok_or(Error::DeviceIo)?.bytes(),
+                    b"ordinary unrelated user attribute"
+                );
+                let archive = crate::metadata::WindowsOverlay::attributes_xattr_name()
+                    .map_err(core_from_driver)?;
+                assert_eq!(
+                    crate::metadata::WindowsOverlay::parse(
+                        attrs.get(&archive).ok_or(Error::DeviceIo)?
+                    )
+                    .map_err(core_from_driver)?
+                    .attributes()
+                    .bits(),
+                    crate::metadata::WindowsAttributes::ARCHIVE
+                );
+                Ok(())
+            })?;
             let deferred = opened
                 .ledger
                 .retain_regular_stream(opened.fcb, NodeId::File(original))?;

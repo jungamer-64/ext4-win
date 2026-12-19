@@ -37,10 +37,11 @@ pub(crate) fn set_purge_failure_mode(active: &mut ActiveIrp<'_>) -> DriverResult
 pub(crate) fn query(
     request: PendingIrpLease<'_>,
     read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
+    access: &MountedVolumeAccess<'_>,
     serial: crate::state::VolumeSerialNumber,
     device_information: impl FnOnce() -> wdk_sys::FILE_FS_DEVICE_INFORMATION,
 ) -> DriverResult<IrpCompletion> {
-    query_file_information(request, read, serial, device_information)
+    query_file_information(request, read, access, serial, device_information)
 }
 
 /// Resolves a set-information request for completion, further checks or staged publication.

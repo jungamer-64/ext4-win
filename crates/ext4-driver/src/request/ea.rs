@@ -22,17 +22,6 @@ const FILE_GET_EA_NAME_OFFSET: usize = 5;
 /// EA records are DWORD-aligned when another record follows.
 const EA_RECORD_ALIGNMENT: usize = 4;
 
-/// Returns the Windows EA byte charge, excluding alignment between query output records.
-/// # Errors
-///
-/// Returns the persisted EA decoding failure or a size that cannot fit `FILE_EA_INFORMATION`.
-pub(crate) fn information_size(
-    read: &mut impl CommittedReadPass,
-    node: ext4_core::NodeId,
-) -> DriverResult<u32> {
-    information_size_from_xattrs(&read.read_xattrs(node)?)
-}
-
 /// Windows charges one list header and packed attributes without `NextEntryOffset` or padding.
 /// Only records in the persisted Windows EA set contribute to this charge.
 /// # Errors
@@ -80,11 +69,15 @@ fn wire_range(offset: usize, length: usize) -> DriverResult<WireRange> {
 /// stored list, packing the reply and copying the result can also fail.
 pub(crate) fn query(
     mut request_irp: PendingIrpLease<'_>,
-    read: &mut impl CommittedReadPass,
+    read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
+    volume: &crate::state::MountedVolumeAccess<'_>,
 ) -> DriverResult<IrpCompletion> {
     let (node, current_cursor) = request_irp.with_active(|active| {
         let opened = OpenedObject::decode(active.current_stack()?.file_object()?)?;
-        Ok::<_, DriverError>((opened.node(), opened.ea_cursor()))
+        Ok::<_, DriverError>((
+            super::OpenedInode::select(&opened, volume)?,
+            opened.ea_cursor(),
+        ))
     })?;
     let prepared = request_irp.prepared_query_ea()?;
     let stack = prepared.stack();
@@ -415,9 +408,9 @@ enum EaEnumerationOrigin {
 /// `BufferTooSmall`; a short multi-entry prefix instead completes with buffer overflow.
 fn query_ea(
     mut request: QueryEaRequest<'_>,
-    read: &mut impl CommittedReadPass,
+    read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
 ) -> DriverResult<IrpCompletion> {
-    let xattrs = read.read_xattrs(request.node)?;
+    let (_, xattrs) = request.node.metadata(read)?;
     let entries = stored_eas(&xattrs)?;
     let (entries, start, cursor) = match request.selection {
         WindowsEaSelection::Names(names) => (collect_named_query_entries(entries, names)?, 0, None),

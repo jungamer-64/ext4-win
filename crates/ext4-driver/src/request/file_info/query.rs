@@ -1,6 +1,7 @@
 //! File-information query planning and Windows record projection.
 
 use super::*;
+use crate::request::OpenedInode;
 
 /// Owned query-file work selected before the first suspension point.
 enum QueryFilePlan<'pass> {
@@ -9,7 +10,7 @@ enum QueryFilePlan<'pass> {
         /// Caller output capacity.
         length: IrpBufferLength,
         /// Target inode.
-        node: crate::request::OpenedInode<'pass>,
+        node: OpenedInode<'pass>,
         /// Selected namespace link.
         location: OpenedLocation,
         /// Selected-link deletion and inode pending-link count captured before metadata I/O.
@@ -24,7 +25,7 @@ enum QueryFilePlan<'pass> {
         /// Caller output capacity.
         length: IrpBufferLength,
         /// Target identity, including opens made by file id.
-        node: crate::request::OpenedInode<'pass>,
+        node: OpenedInode<'pass>,
         /// Exact selected hard link, when create supplied one.
         location: OpenedLocation,
         /// Selects the stored per-link alias rather than a volume-relative long name.
@@ -46,7 +47,7 @@ enum QueryFilePlan<'pass> {
         /// Information layout selected by the stack.
         information_class: QueryFileInformationClass,
         /// Target ext4 node.
-        node: crate::request::OpenedInode<'pass>,
+        node: OpenedInode<'pass>,
         /// Selected-link deletion and inode pending-link count captured before metadata I/O.
         deletion: LinkDeletionInformation,
         /// Coherent Windows size authority, not a projection from ext4 query metadata.
@@ -64,7 +65,7 @@ enum QueryFilePlan<'pass> {
         /// Caller output capacity.
         length: IrpBufferLength,
         /// Non-directory target identity.
-        target: crate::request::OpenedInode<'pass>,
+        target: OpenedInode<'pass>,
     },
 }
 
@@ -97,6 +98,7 @@ mod query_all_tests;
 pub(super) fn query_file_information(
     mut request: PendingIrpLease<'_>,
     read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
+    volume: &MountedVolumeAccess<'_>,
     serial: crate::state::VolumeSerialNumber,
     device_information: impl FnOnce() -> wdk_sys::FILE_FS_DEVICE_INFORMATION,
 ) -> DriverResult<IrpCompletion> {
@@ -114,7 +116,7 @@ pub(super) fn query_file_information(
                 }
                 return Ok(QueryFilePlan::All {
                     length,
-                    node: opened_file.node(),
+                    node: OpenedInode::select(&opened_file, volume)?,
                     location: opened_file.location().try_to_owned_location()?,
                     deletion: opened_file.link_deletion_information(),
                     stream_sizes: opened_file.file_control_block().stream_sizes()?,
@@ -143,14 +145,13 @@ pub(super) fn query_file_information(
                 }
                 return Ok::<_, DriverError>(QueryFilePlan::Name {
                     length,
-                    node: opened_file.node(),
+                    node: OpenedInode::select(&opened_file, volume)?,
                     location: opened_file.location().try_to_owned_location()?,
                     alternate: information_class == QueryFileInformationClass::AlternateName,
                 });
             }
             QueryFileInformationClass::HardLink => {
-                let target = HardLinkNodeId::try_from(opened_file.node())
-                    .map_err(|_| DriverError::FileIsDirectory)?;
+                let target = OpenedInode::select(&opened_file, volume)?;
                 return Ok(QueryFilePlan::HardLinks { length, target });
             }
             QueryFileInformationClass::CaseSensitive => {
@@ -179,7 +180,7 @@ pub(super) fn query_file_information(
         Ok(QueryFilePlan::Metadata {
             length,
             information_class,
-            node: opened_file.node(),
+            node: OpenedInode::select(&opened_file, volume)?,
             deletion: opened_file.link_deletion_information(),
             stream_sizes: opened_file.file_control_block().stream_sizes()?,
         })
@@ -225,6 +226,9 @@ pub(super) fn query_file_information(
             alternate,
         } => {
             if alternate {
+                let OpenedInode::Linked(node) = node else {
+                    return Err(DriverError::ObjectNameNotFound);
+                };
                 let OpenedLocation::DirectoryEntry { parent, name } = location else {
                     return Err(DriverError::ObjectNameNotFound);
                 };
@@ -240,7 +244,7 @@ pub(super) fn query_file_information(
                     pack_alternate_name(active.buffered_output(length)?, units)
                 });
             }
-            let name = volume_relative_name(read, node, &location)?;
+            let name = volume_relative_name(read, &node, &location)?;
             return request.with_active(|active| {
                 let buffer = active.buffered_output(length)?;
                 pack_name_information(buffer, name.as_slice())?.completion()
@@ -255,12 +259,12 @@ pub(super) fn query_file_information(
             position,
         } => {
             let (metadata, ea_size) = {
-                let (inode, xattrs) = read.load_node_metadata_and_xattrs(node)?;
+                let (inode, xattrs) = node.metadata(read)?;
                 let metadata = WindowsNodeMetadata::from_ext4(inode, &xattrs)?.into();
                 let ea_size = crate::request::ea::information_size_from_xattrs(&xattrs)?;
                 (metadata, ea_size)
             };
-            let name = volume_relative_name(read, node, &location)?;
+            let name = volume_relative_name(read, &node, &location)?;
             let snapshot = AllFileInformation {
                 metadata,
                 deletion,
@@ -281,7 +285,7 @@ pub(super) fn query_file_information(
         }
     };
     if information_class == QueryFileInformationClass::KnownFolder {
-        let folder = crate::metadata::KnownFolder::load(read, node)?;
+        let folder = crate::metadata::KnownFolder::load(read, node.id())?;
         return request.with_active(|active| {
             fixed_record_writer(active.buffered_output(length)?, 4)?
                 .write_u32(WireOffset::new(0), folder.raw())?;
@@ -289,18 +293,18 @@ pub(super) fn query_file_information(
         });
     }
     if information_class == QueryFileInformationClass::Ea {
-        let size = crate::request::ea::information_size(read, node)?;
+        let size = crate::request::ea::information_size_from_xattrs(&node.metadata(read)?.1)?;
         return request.with_active(|active| {
             let buffer = active.buffered_output(length)?;
             pack_ea_information(buffer, size)
         });
     }
     let metadata = {
-        let (inode, xattrs) = read.load_node_metadata_and_xattrs(node)?;
+        let (inode, xattrs) = node.metadata(read)?;
         WindowsNodeMetadata::from_ext4(inode, &xattrs)?.into()
     };
     if information_class == QueryFileInformationClass::Compression {
-        let bytes = compression_size(read, node, metadata, stream_sizes.file_size())?;
+        let bytes = compression_size(read, &node, metadata, stream_sizes.file_size())?;
         return request
             .with_active(|active| pack_compression(active.buffered_output(length)?, bytes));
     }
@@ -402,13 +406,19 @@ fn pack_ea_information(output: &mut [u8], ea_size: u32) -> DriverResult<IrpCompl
 fn query_hard_link_information(
     mut request: PendingIrpLease<'_>,
     length: IrpBufferLength,
-    target: HardLinkNodeId,
+    target: OpenedInode<'_>,
     read: &mut impl CommittedReadPass,
 ) -> DriverResult<IrpCompletion> {
-    let links = {
-        // The projected names own their UTF-16 storage; free the ext4 names before packing.
-        let ext4_links = read.read_hard_links(target)?;
-        WindowsHardLinks::try_from_ext4(&ext4_links, read)?
+    let links = match target {
+        OpenedInode::Retained(_) => WindowsHardLinks {
+            entries: DriverVec::new(),
+        },
+        OpenedInode::Linked(id) => {
+            let target = HardLinkNodeId::try_from(id).map_err(|_| DriverError::FileIsDirectory)?;
+            // The projected names own their UTF-16 storage; free the ext4 names before packing.
+            let ext4_links = read.read_hard_links(target)?;
+            WindowsHardLinks::try_from_ext4(&ext4_links, read)?
+        }
     };
     let (packed, result) = stage_hard_link_information(length.as_usize(), &links)?;
     drop(links);
@@ -570,9 +580,6 @@ fn stage_hard_link_information(
     links: &WindowsHardLinks,
 ) -> DriverResult<(DriverVec<u8>, HardLinkInformationPacking)> {
     let entries = links.entries();
-    if entries.is_empty() {
-        return Err(DriverError::InternalInvariantViolation);
-    }
     if capacity < HARD_LINKS_HEADER_SIZE {
         return Err(DriverError::InfoLengthMismatch);
     }
@@ -939,7 +946,7 @@ fn pack_id_information(
 /// Reports invalid extent progress, allocation charge overflow or a failed mapping read.
 fn compression_size(
     read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
-    node: NodeId,
+    node: &OpenedInode<'_>,
     metadata: FileMetadata,
     eof: i64,
 ) -> DriverResult<i64> {
@@ -951,7 +958,10 @@ fn compression_size(
     }
     let mut offset = FileOffset::ZERO;
     let mut charge = 0_u64;
-    while let Some(run) = read.node_data_allocation(node, offset)? {
+    while let Some(run) = match node {
+        OpenedInode::Linked(node) => read.node_data_allocation(*node, offset)?,
+        OpenedInode::Retained(loan) => read.retained_data_allocation(loan.owner(), offset)?,
+    } {
         let length = run
             .end()
             .bytes()
@@ -983,7 +993,8 @@ fn pack_compression(output: &mut [u8], bytes: i64) -> DriverResult<IrpCompletion
 /// Propagates token, descriptor, mapping, metadata and output capacity failures.
 pub(crate) fn query_stat(
     mut request: PendingIrpLease<'_>,
-    read: &mut impl CommittedReadPass,
+    read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
+    volume: &MountedVolumeAccess<'_>,
     mapping: &ext4_security::IdentityMap,
 ) -> DriverResult<IrpCompletion> {
     let (length, lx, node, parent, deletion, sizes) = request.with_active(|active| {
@@ -998,7 +1009,7 @@ pub(crate) fn query_stat(
         Ok((
             query.length(),
             lx,
-            opened.node(),
+            OpenedInode::select(&opened, volume)?,
             match &*opened.location() {
                 OpenedLocation::DirectoryEntry { parent, .. } if !opened.delete_pending() => {
                     Some(*parent)
@@ -1009,9 +1020,13 @@ pub(crate) fn query_stat(
             opened.file_control_block().stream_sizes()?,
         ))
     })?;
-    let metadata = metadata_from_node(read, node)?;
-    let descriptor =
-        crate::request::security::CreateSecurityDescriptor::for_node(read, node, mapping)?;
+    let (inode, xattrs) = node.metadata(read)?;
+    let metadata = WindowsNodeMetadata::from_ext4(inode, &xattrs)?.into();
+    let descriptor = crate::request::security::CreateSecurityDescriptor::from_access(
+        node.access(read)?,
+        mapping,
+    )?;
+    let node = node.id();
     let parent = parent
         .map(|id| {
             crate::request::security::CreateSecurityDescriptor::for_node(
@@ -1328,12 +1343,22 @@ fn pack_attribute_tag_information(
 /// reachable Windows name cannot supply a path.
 fn volume_relative_name(
     read: &mut impl CommittedReadPass,
-    node: NodeId,
+    source: &OpenedInode<'_>,
     location: &OpenedLocation,
 ) -> DriverResult<DriverVec<u16>> {
+    let node = source.id();
     match location {
         OpenedLocation::Root => DriverVec::try_copied_from_slice(&[UTF16_BACKSLASH]),
         OpenedLocation::DirectoryEntry { parent, name } => {
+            if matches!(source, OpenedInode::Retained(_)) {
+                // The saved component belongs to this open. A recreated name may identify
+                // an unrelated allocation and must never supply its spelling or alias.
+                let mut components = DriverVec::new();
+                components
+                    .try_push_owned(WindowsName::from_ext4(name)?)
+                    .map_err(|error| error.into_parts().0)?;
+                return directory_relative_name(read, *parent, components);
+            }
             // Admit the parent before name projection without retaining its parsed storage.
             let parent_id = read.load_directory(*parent)?.id();
             let visible_name = WindowsName::from_ext4(name)?;

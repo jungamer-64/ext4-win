@@ -295,27 +295,65 @@ impl EpochReadPass<'_, '_, '_> {
         node: NodeId,
     ) -> Result<(super::NodeMetadataSnapshot, XattrSet)> {
         self.view.superblock.require_namespace_inode(node.inode())?;
-        let (record, metadata) = {
-            let (record, inode) = self
-                .view
-                .read_raw_inode_record(node.inode())?
-                .into_parsed_live()?;
-            let metadata = super::NodeMetadataSnapshot::from_inode(
-                &inode,
-                self.view
-                    .superblock
-                    .has_internal_quotas()
-                    .then_some(self.view.superblock.block_size()),
-            );
-            (record, metadata)
-        };
+        let (record, inode) = self
+            .view
+            .read_raw_inode_record(node.inode())?
+            .into_parsed_live()?;
+        self.stream_metadata(node, &record, inode)
+    }
+
+    /// Loads attributes from the exact zero-link allocation, without admitting it by file ID.
+    /// # Errors
+    /// Returns a stale owner, invalid orphan record, malformed xattrs or storage failure.
+    pub fn load_retained_metadata_and_xattrs(
+        &mut self,
+        file: &crate::RetainedFile,
+    ) -> Result<(super::NodeMetadataSnapshot, XattrSet)> {
+        let record = file.load(self.view)?;
+        self.stream_metadata(NodeId::File(file.file()), &record, record.parse()?)
+    }
+
+    /// Checks ACL agreement for the same retained allocation used for payload I/O.
+    /// # Errors
+    /// Returns a stale owner, storage failure or invalid access metadata.
+    pub fn load_retained_access(&mut self, file: &crate::RetainedFile) -> Result<Ext4Access> {
+        let record = file.load(self.view)?;
+        self.view.stream_access(&record, record.parse()?)
+    }
+
+    /// Observes sparse allocation without reopening a removed name.
+    /// # Errors
+    /// Returns a stale owner, invalid extent, unaligned offset or storage failure.
+    pub fn retained_data_allocation(
+        &mut self,
+        file: &crate::RetainedFile,
+        offset: FileOffset,
+    ) -> Result<Option<super::node::DataAllocationRun>> {
+        let inode = file.load(self.view)?.parse()?;
+        self.view.stream_data_allocation(&inode, offset)
+    }
+
+    /// Decodes the public attributes from the record that supplied the inode fields.
+    /// # Errors
+    /// Returns a kind mismatch, malformed xattrs or failed external value read.
+    fn stream_metadata(
+        &mut self,
+        node: NodeId,
+        record: &super::inode_record::LiveInodeRecord,
+        inode: crate::disk_format::inode::Inode,
+    ) -> Result<(super::NodeMetadataSnapshot, XattrSet)> {
+        let metadata = super::NodeMetadataSnapshot::from_inode(
+            &inode,
+            self.view
+                .superblock
+                .has_internal_quotas()
+                .then_some(self.view.superblock.block_size()),
+        );
+        drop(inode);
         if metadata.node() != node {
             return Err(Error::WrongInodeKind);
         }
-        let xattrs = self
-            .view
-            .read_inode_xattrs_from_live(&record)?
-            .into_public();
+        let xattrs = self.view.read_inode_xattrs_from_live(record)?.into_public();
         Ok((metadata, xattrs))
     }
 }
