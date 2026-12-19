@@ -555,10 +555,7 @@ impl MutableExtentTree {
     /// # Errors
     /// Returns invalid-extent-tree for a physical-coordinate overflow.
     pub(crate) fn allocated_block(&self, logical: LogicalBlock) -> Result<Option<BlockAddress>> {
-        let Some(extent) = self.extents.iter().find(|extent| {
-            logical.as_u64() >= extent.logical_start.as_u64()
-                && logical.as_u64() < extent.end_logical()
-        }) else {
+        let Some((_, extent)) = covering_extent(&self.extents, logical) else {
             return Ok(None);
         };
         extent.physical_at(logical).map(Some)
@@ -672,16 +669,8 @@ impl MutableExtentTree {
     /// # Errors
     /// Returns an invalid mapping, coordinate overflow, or allocation/normalization failure.
     pub(crate) fn initialize_block(&mut self, logical: LogicalBlock) -> Result<BlockAddress> {
-        let (index, extent) = self
-            .extents
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, extent)| {
-                extent.initialization == ExtentInitialization::Uninitialized
-                    && logical.as_u64() >= extent.logical_start.as_u64()
-                    && logical.as_u64() < extent.end_logical()
-            })
+        let (index, extent) = covering_extent(&self.extents, logical)
+            .filter(|(_, extent)| extent.initialization == ExtentInitialization::Uninitialized)
             .ok_or(Error::InvalidExtentTree)?;
         let physical = extent.physical_at(logical)?;
         let prefix = logical
@@ -1397,16 +1386,20 @@ fn entry_offset(entry_index: usize) -> Result<usize> {
         .ok_or(Error::ArithmeticOverflow)
 }
 
+/// Normalized runs are disjoint, so only the last start at or before the block can cover it.
+fn covering_extent(extents: &[Extent], logical: LogicalBlock) -> Option<(usize, Extent)> {
+    let index = extents
+        .partition_point(|extent| extent.logical_start <= logical)
+        .checked_sub(1)?;
+    let extent = *extents.get(index)?;
+    (logical.as_u64() < extent.end_logical()).then_some((index, extent))
+}
+
 /// Maps a logical block through a normalized extent list.
 pub(crate) fn map_extents(extents: &[Extent], logical_block: LogicalBlock) -> BlockMapping {
-    for extent in extents {
-        match extent.map_logical(logical_block) {
-            BlockMapping::Physical(block) => return BlockMapping::Physical(block),
-            BlockMapping::Uninitialized => return BlockMapping::Uninitialized,
-            BlockMapping::Hole => {}
-        }
-    }
-    BlockMapping::Hole
+    covering_extent(extents, logical_block).map_or(BlockMapping::Hole, |(_, extent)| {
+        extent.map_logical(logical_block)
+    })
 }
 
 /// Restores logical order, merges adjacent compatible extents, and rejects overlaps.
@@ -2080,6 +2073,31 @@ mod tests {
 
         assert_eq!(extents.as_ptr(), allocation);
         assert_eq!(extents, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn random_extent_lookups_match_linear_mapping() -> crate::Result<()> {
+        let mut runs = Vec::new();
+        let len = ExtentLength::new(2)?;
+        for i in 0_u32..257 {
+            let start = LogicalBlock::from_u32(i * 4 + 1);
+            let block = BlockAddress::new(1000 + u64::from(i) * 3);
+            runs.try_push(if i % 2 == 0 {
+                Extent::initialized(start, len, block)
+            } else {
+                Extent::uninitialized(start, len, block)
+            })?;
+        }
+        for n in 0_u32..1031 {
+            let logical = LogicalBlock::from_u32((n * 317) % 1031);
+            let expected = runs
+                .iter()
+                .map(|run| run.map_logical(logical))
+                .find(|mapping| *mapping != super::BlockMapping::Hole)
+                .unwrap_or(super::BlockMapping::Hole);
+            assert_eq!(super::map_extents(&runs, logical), expected);
+        }
         Ok(())
     }
 
