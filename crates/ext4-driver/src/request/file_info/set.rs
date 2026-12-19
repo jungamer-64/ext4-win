@@ -1618,7 +1618,7 @@ enum ReplacedInode {
     /// The destination already names the source inode.
     Source,
     /// The destination names another inode, which loses this link.
-    Other(HardLinkNodeId),
+    Other(HardLinkNodeId, OpenTargetPolicy),
 }
 
 /// Prepared namespace destination with the exact ext4 name selected for replacement.
@@ -2094,15 +2094,26 @@ fn validate_rename_source(
     }
 }
 
-/// Windows replacement policy, independent of the exact ext4 destination selected later.
+/// Replacement authority applies to one destination after lookup and access checks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RenameTargetPolicy {
-    /// Reject another Windows-visible destination.
+enum NamespaceTargetPolicy {
+    /// An occupied destination is a collision.
     Reject,
-    /// Replace a writable non-directory destination.
-    Replace,
-    /// Replace a non-directory destination after authorizing any read-only override.
-    ReplaceReadonly,
+    /// Both flags remain independent until the target's attributes and users are known.
+    Replace {
+        /// Treatment of other opens on an existing destination.
+        open: OpenTargetPolicy,
+        /// Explicit override still requires target attribute access.
+        readonly: DeleteReadonlyRequest,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OpenTargetPolicy {
+    /// Ordinary replacement cannot displace a live handle.
+    RequireClosed,
+    /// POSIX replacement preserves the exact old stream and detaches its name.
+    PreserveStream,
 }
 
 /// Determines whether an occupied rename destination needs a target attribute access check.
@@ -3041,15 +3052,6 @@ impl NamespaceTargetPath {
     fn target_name(&self) -> &WindowsName {
         self.path.target_name()
     }
-}
-
-/// Existing-target behavior decoded from a hard-link information class.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum HardLinkTargetCollision {
-    /// The Windows-visible destination must be vacant.
-    Reject,
-    /// One non-directory destination entry may be replaced.
-    Replace,
 }
 
 /// FILE_LINK_INFORMATION union arm selected by the information class.
