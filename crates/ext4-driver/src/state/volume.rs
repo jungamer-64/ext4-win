@@ -1963,6 +1963,23 @@ impl MountedVolumeAccess<'_> {
         self.volume.file_control_blocks.handle_release_generation()
     }
 
+    /// Pins the displaced stream before creating an orphan obligation.
+    /// # Errors
+    /// Rejects a closing volume, stale identity, conflicting share or unavailable stream pin.
+    pub(crate) fn prepare_file_replacement(
+        &self,
+        origin: &ext4_core::RetainedLinkIdentity,
+        location: &OpenedLocation,
+    ) -> DriverResult<Option<PreparedFileReplacement>> {
+        self.authorize_durability()?;
+        if self.volume_control.state != MountedVolumeState::Mounted {
+            return Err(DriverError::DeviceBusy);
+        }
+        self.volume
+            .file_control_blocks
+            .prepare_file_replacement(origin, location)
+    }
+
     /// Prepares an opened destination link's spelling change during hard-link replacement.
     /// # Errors
     /// Returns reference exhaustion before any namespace write.

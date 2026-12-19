@@ -11,34 +11,46 @@ use alloc::{vec, vec::Vec};
 #[test]
 fn rename_replacement_preserves_directory_and_readonly_contracts() {
     assert_eq!(
-        super::rename_target_requires_attribute_access(
+        super::replacement_requires_attribute_access(
             FileMetadataKind::Directory,
             0,
-            super::RenameTargetPolicy::ReplaceReadonly
+            NamespaceTargetPolicy::Replace {
+                open: OpenTargetPolicy::RequireClosed,
+                readonly: DeleteReadonlyRequest::Ignore
+            }
         ),
         Err(DriverError::AccessDenied)
     );
     assert_eq!(
-        super::rename_target_requires_attribute_access(
+        super::replacement_requires_attribute_access(
             FileMetadataKind::File,
             wdk_sys::FILE_ATTRIBUTE_READONLY,
-            super::RenameTargetPolicy::Replace
+            NamespaceTargetPolicy::Replace {
+                open: OpenTargetPolicy::RequireClosed,
+                readonly: DeleteReadonlyRequest::Enforce
+            }
         ),
         Err(DriverError::AccessDenied)
     );
     assert_eq!(
-        super::rename_target_requires_attribute_access(
+        super::replacement_requires_attribute_access(
             FileMetadataKind::File,
             wdk_sys::FILE_ATTRIBUTE_READONLY,
-            super::RenameTargetPolicy::ReplaceReadonly
+            NamespaceTargetPolicy::Replace {
+                open: OpenTargetPolicy::RequireClosed,
+                readonly: DeleteReadonlyRequest::Ignore
+            }
         ),
         Ok(true)
     );
     assert_eq!(
-        super::rename_target_requires_attribute_access(
+        super::replacement_requires_attribute_access(
             FileMetadataKind::File,
             0,
-            super::RenameTargetPolicy::Replace
+            NamespaceTargetPolicy::Replace {
+                open: OpenTargetPolicy::RequireClosed,
+                readonly: DeleteReadonlyRequest::Enforce
+            }
         ),
         Ok(false)
     );
@@ -71,88 +83,45 @@ fn namespace_information_input(units: &[u16]) -> Option<alloc::vec::Vec<u8>> {
 }
 
 #[test]
-fn rename_ex_flags_decode_collision_and_reject_unsupported_semantics() {
-    let mut input = [0_u8; super::FILE_NAMESPACE_NAME_OFFSET + 2];
-    assert!(put_le_u32(
-        &mut input,
-        super::FILE_NAMESPACE_FLAGS_OFFSET,
-        wdk_sys::FILE_RENAME_IGNORE_READONLY_ATTRIBUTE,
-    ));
-    assert_eq!(
-        super::RenameInformationFormat::Flags.target_collision(&input),
-        Ok(super::RenameTargetPolicy::Reject)
-    );
-
-    assert!(put_le_u32(
-        &mut input,
-        super::FILE_NAMESPACE_FLAGS_OFFSET,
-        wdk_sys::FILE_RENAME_REPLACE_IF_EXISTS,
-    ));
-    assert_eq!(
-        super::RenameInformationFormat::Flags.target_collision(&input),
-        Ok(super::RenameTargetPolicy::Replace)
-    );
-
-    assert!(put_le_u32(
-        &mut input,
-        super::FILE_NAMESPACE_FLAGS_OFFSET,
-        wdk_sys::FILE_RENAME_REPLACE_IF_EXISTS | wdk_sys::FILE_RENAME_IGNORE_READONLY_ATTRIBUTE
-    ));
-    assert_eq!(
-        super::RenameInformationFormat::Flags.target_collision(&input),
-        Ok(super::RenameTargetPolicy::ReplaceReadonly)
-    );
-
-    assert!(put_le_u32(
-        &mut input,
-        super::FILE_NAMESPACE_FLAGS_OFFSET,
-        wdk_sys::FILE_RENAME_POSIX_SEMANTICS,
-    ));
-    assert_eq!(
-        super::RenameInformationFormat::Flags.target_collision(&input),
-        Err(DriverError::NotSupported)
-    );
-}
-
-#[test]
-fn hard_link_flags_decode_collision_and_reject_unimplemented_semantics() {
-    let mut input = [0_u8; super::FILE_NAMESPACE_NAME_OFFSET + 2];
-    assert_eq!(
-        super::HardLinkInformationFormat::ReplaceIfExistsByte.target_collision(&input),
-        Ok(super::HardLinkTargetCollision::Reject)
-    );
-    let Some(replace) = input.get_mut(super::FILE_NAMESPACE_REPLACE_IF_EXISTS_OFFSET) else {
-        return;
-    };
-    *replace = 1;
-    assert_eq!(
-        super::HardLinkInformationFormat::ReplaceIfExistsByte.target_collision(&input),
-        Ok(super::HardLinkTargetCollision::Replace)
-    );
-
-    assert!(put_le_u32(
-        &mut input,
-        super::FILE_NAMESPACE_FLAGS_OFFSET,
-        wdk_sys::FILE_LINK_REPLACE_IF_EXISTS,
-    ));
-    assert_eq!(
-        super::HardLinkInformationFormat::Flags.target_collision(&input),
-        Ok(super::HardLinkTargetCollision::Replace)
-    );
-    for unsupported in [
-        wdk_sys::FILE_LINK_POSIX_SEMANTICS,
-        wdk_sys::FILE_LINK_IGNORE_READONLY_ATTRIBUTE,
+fn extended_namespace_flags_preserve_open_targets_only_for_posix_replacement() {
+    let decode =
+        |flags: u32| NamespaceInformationFormat::Flags.target_collision(&flags.to_le_bytes());
+    for (replace, posix, ignore) in [
+        (
+            wdk_sys::FILE_LINK_REPLACE_IF_EXISTS,
+            wdk_sys::FILE_LINK_POSIX_SEMANTICS,
+            wdk_sys::FILE_LINK_IGNORE_READONLY_ATTRIBUTE,
+        ),
+        (
+            wdk_sys::FILE_RENAME_REPLACE_IF_EXISTS,
+            wdk_sys::FILE_RENAME_POSIX_SEMANTICS,
+            wdk_sys::FILE_RENAME_IGNORE_READONLY_ATTRIBUTE,
+        ),
     ] {
-        assert!(put_le_u32(
-            &mut input,
-            super::FILE_NAMESPACE_FLAGS_OFFSET,
-            unsupported,
-        ));
-        assert_eq!(
-            super::HardLinkInformationFormat::Flags.target_collision(&input),
-            Err(DriverError::NotSupported)
-        );
+        assert_eq!(decode(posix | ignore), Ok(NamespaceTargetPolicy::Reject));
+        for (mode, open) in [
+            (0, OpenTargetPolicy::RequireClosed),
+            (posix, OpenTargetPolicy::PreserveStream),
+        ] {
+            for (flag, readonly) in [
+                (0, DeleteReadonlyRequest::Enforce),
+                (ignore, DeleteReadonlyRequest::Ignore),
+            ] {
+                assert_eq!(
+                    decode(replace | mode | flag),
+                    Ok(NamespaceTargetPolicy::Replace { open, readonly })
+                );
+            }
+        }
     }
+    assert_eq!(decode(0x8000_0000), Err(DriverError::NotSupported));
+    assert_eq!(
+        NamespaceInformationFormat::ReplaceIfExistsByte.target_collision(&[1, 255, 255, 255]),
+        Ok(NamespaceTargetPolicy::Replace {
+            open: OpenTargetPolicy::RequireClosed,
+            readonly: DeleteReadonlyRequest::Enforce
+        })
+    );
 }
 
 #[test]
@@ -630,8 +599,11 @@ fn rename_replace_flag_decode_boundary_selects_replace_collision() {
         assert!(parsed.is_ok());
         if let Ok(parsed) = parsed {
             assert_eq!(
-                super::RenameInformationFormat::ReplaceIfExistsByte.target_collision(&input),
-                Ok(super::RenameTargetPolicy::Replace)
+                NamespaceInformationFormat::ReplaceIfExistsByte.target_collision(&input),
+                Ok(NamespaceTargetPolicy::Replace {
+                    open: OpenTargetPolicy::RequireClosed,
+                    readonly: DeleteReadonlyRequest::Enforce
+                })
             );
             assert_eq!(parsed.parent(), ext4_core::DirectoryNodeId::ROOT);
         }

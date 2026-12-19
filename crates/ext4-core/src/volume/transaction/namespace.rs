@@ -300,6 +300,20 @@ impl MutationResolvePass<'_, '_, '_> {
             drop(raw_source);
             let mut add_link = true;
             match destination {
+                NamespaceDestination::Retain {
+                    existing_name,
+                    origin,
+                    write_attribute,
+                } => {
+                    pass.retain_replacement(
+                        target_parent,
+                        existing_name,
+                        target_name,
+                        source_inode_id,
+                        origin,
+                        write_attribute,
+                    )?;
+                }
                 NamespaceDestination::Vacant => {
                     pass.ensure_child_absent(target_parent.inode(), target_name)?;
                 }
@@ -698,6 +712,28 @@ impl MutationResolvePass<'_, '_, '_> {
             let source = pass.find_child_entry(source_parent, source_name)?;
             let moving = source_parent != target_parent;
             let replacement = match destination {
+                NamespaceDestination::Retain {
+                    existing_name,
+                    origin,
+                    write_attribute,
+                } => {
+                    if pass.mutation.inode_for_policy(source.inode())?.kind()
+                        == InodeKind::Directory
+                    {
+                        return Err(Error::WrongInodeKind);
+                    }
+                    pass.retain_replacement(
+                        TransactionDirectory {
+                            id: DirectoryNodeId::new(target_parent),
+                        },
+                        existing_name,
+                        target_name,
+                        source.inode(),
+                        origin,
+                        write_attribute,
+                    )?;
+                    None
+                }
                 NamespaceDestination::Vacant => None,
                 NamespaceDestination::Replace { existing_name } => {
                     let existing =
@@ -808,6 +844,26 @@ impl MutationResolvePass<'_, '_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// A retained destination participates in the same directory transaction as insertion.
+    /// # Errors
+    /// Rejects a spelling collision, a same-inode coalescence, a stale allocation or an
+    /// orphan that cannot be journaled with the replacement.
+    fn retain_replacement(
+        &mut self,
+        parent: TransactionDirectory,
+        existing_name: &Ext4Name,
+        requested: &Ext4Name,
+        source: InodeId,
+        origin: RetainedLinkIdentity,
+        write_attribute: Option<RetainedWriteAttribute>,
+    ) -> Result<()> {
+        let target = self.find_replacement(parent.inode(), existing_name, requested)?;
+        if source == target.inode() || target.inode() != origin.file().inode() {
+            return Err(Error::StaleReadContext);
+        }
+        self.retain_final_file_link(parent, existing_name, &origin, write_attribute)
     }
 
     /// A caller can select a different spelling under its own case rules. If ext4

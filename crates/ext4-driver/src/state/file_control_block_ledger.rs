@@ -178,6 +178,25 @@ impl Drop for OplockMutationLease {
     }
 }
 
+/// Pins a replacement victim until the namespace change and any orphan owner are visible.
+#[derive(Debug)]
+pub(crate) struct PreparedFileReplacement {
+    /// Keeps a cleaned stream alive while MM, cache or deferred users still reference it.
+    stream: StreamCacheLease,
+    /// File-ID opens and opens through other hard links need no location update.
+    link: Option<super::opened_location::PreparedLinkRemoval>,
+}
+
+impl PreparedFileReplacement {
+    /// Consumes only the removed link after durable replacement.
+    pub(crate) fn publish(self) {
+        if let Some(link) = self.link {
+            link.publish();
+        }
+        drop(self.stream);
+    }
+}
+
 /// One shared stream cache retained while a PASSIVE_LEVEL worker calls Cc/MM outside the actor.
 #[derive(Debug)]
 pub(crate) struct StreamCacheLease {
@@ -839,6 +858,43 @@ impl FileControlBlockLedger {
         let table = &mut tables.table;
         let state = table.open_state_mut(fcb);
         state.locations.acquire(location)
+    }
+
+    /// Pins an existing stream and its selected spelling under the same ledger lock.
+    /// # Errors
+    /// Rejects stale allocations, incompatible or provisional opens and exhausted leases.
+    pub(super) fn prepare_file_replacement(
+        &self,
+        origin: &ext4_core::RetainedLinkIdentity,
+        location: &OpenedLocation,
+    ) -> DriverResult<Option<PreparedFileReplacement>> {
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
+        let file = origin.file();
+        let Some(fcb) = find_file_control_block_in_table(table, NodeId::File(file)) else {
+            return Ok(None);
+        };
+        let stream = table.resident(fcb);
+        if !origin.matches_allocation(file, stream.allocation_generation())
+            || stream.is_paging_file()
+        {
+            return Err(DriverError::CannotDelete);
+        }
+        let state = table.open_state_mut(fcb);
+        if !state.retained_cohort_ready() {
+            return Err(DriverError::ShareAccessConflict);
+        }
+        let link = state.locations.prepare_removal(location)?;
+        state.acquire_deferred_lease()?;
+        Ok(Some(PreparedFileReplacement {
+            stream: StreamCacheLease {
+                retained: DeferredStreamLease {
+                    owner: NonNull::from(self),
+                    fcb,
+                },
+            },
+            link,
+        }))
     }
 
     /// Prepares a current destination link's spelling change without changing its identity.

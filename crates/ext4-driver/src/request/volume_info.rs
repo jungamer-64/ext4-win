@@ -858,7 +858,7 @@ fn pack_attribute_information(
                 0
             }
             | match access {
-                ext4_core::MediaAccess::ReadWrite => 0,
+                ext4_core::MediaAccess::ReadWrite => wdk_sys::FILE_SUPPORTS_POSIX_UNLINK_RENAME,
                 ext4_core::MediaAccess::ReadOnly => wdk_sys::FILE_READ_ONLY_VOLUME,
             },
     )?;
@@ -1562,7 +1562,9 @@ mod tests {
         let attributes = LittleEndianInput::new(&buffer).read_u32(WireOffset::new(
             core::mem::offset_of!(wdk_sys::FILE_FS_ATTRIBUTE_INFORMATION, FileSystemAttributes),
         ));
-        assert!(matches!(attributes, Ok(flags) if flags & wdk_sys::FILE_READ_ONLY_VOLUME != 0));
+        assert!(
+            matches!(attributes, Ok(flags) if flags & wdk_sys::FILE_READ_ONLY_VOLUME != 0 && flags & wdk_sys::FILE_SUPPORTS_POSIX_UNLINK_RENAME == 0)
+        );
     }
 
     #[test]
@@ -1580,6 +1582,7 @@ mod tests {
         assert!(attributes.is_ok());
         if let Ok(attributes) = attributes {
             assert_ne!(attributes & wdk_sys::FILE_SUPPORTS_HARD_LINKS, 0);
+            assert_ne!(attributes & wdk_sys::FILE_SUPPORTS_POSIX_UNLINK_RENAME, 0);
             assert_ne!(attributes & wdk_sys::FILE_SUPPORTS_OPEN_BY_FILE_ID, 0);
         }
         assert_eq!(

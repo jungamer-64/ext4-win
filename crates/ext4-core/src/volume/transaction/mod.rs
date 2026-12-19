@@ -346,7 +346,7 @@ impl TransactionHardLinkSource {
 }
 
 /// Prevalidated namespace state at a requested destination.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub enum NamespaceDestination<'name> {
     /// No directory entry occupies the requested destination.
     Vacant,
@@ -354,6 +354,15 @@ pub enum NamespaceDestination<'name> {
     Replace {
         /// Existing on-disk name, which can differ from the requested name only by case.
         existing_name: &'name Ext4Name,
+    },
+    /// Replace a different file's final link while transferring its stream to the caller.
+    Retain {
+        /// Installed spelling validated against the requested destination.
+        existing_name: &'name Ext4Name,
+        /// Exact old allocation admitted by the recipient.
+        origin: RetainedLinkIdentity,
+        /// Metadata update reserved for later writes through surviving opens.
+        write_attribute: Option<RetainedWriteAttribute>,
     },
 }
 

@@ -378,6 +378,28 @@ impl OpenedLocations {
             paging_cleanup: RefCell::new(None),
         })
     }
+    /// Pins just the displaced spelling so other links retain their handles and rights.
+    /// # Errors
+    /// Rejects a pending deletion or reference exhaustion before replacement.
+    pub(super) fn prepare_removal(
+        &self,
+        location: &OpenedLocation,
+    ) -> DriverResult<Option<PreparedLinkRemoval>> {
+        let Some(table) = &self.table else {
+            return Ok(None);
+        };
+        let Some(index) = borrow(table.get()).find(location) else {
+            return Ok(None);
+        };
+        if borrow(table.get()).link(index).deletion.is_pending() {
+            return Err(DriverError::DeletePending);
+        }
+        Ok(Some(PreparedLinkRemoval(LinkLease::retain(
+            table.try_acquire()?,
+            index,
+        )?)))
+    }
+
     /// Prepares a path-based rename only when the source already has a tracked link.
     /// Returns `None` for an untracked source; this does not create a new link record.
     ///
@@ -798,6 +820,18 @@ impl Drop for OpenedLocationLease {
         }
     }
 }
+/// Publication is infallible while the actor owns the destination's mutation reservation.
+#[derive(Debug)]
+pub(super) struct PreparedLinkRemoval(LinkLease);
+
+impl PreparedLinkRemoval {
+    /// Existing handles keep their link identity but cannot target a recreated name.
+    pub(super) fn publish(self) {
+        let mut table = borrow_mut(self.0.table.get());
+        table.link_mut(self.0.index()).deletion = LinkDeletion::DeletedRetained;
+    }
+}
+
 /// Allocation-free publication of a committed movement or link coalescence.
 #[derive(Debug)]
 pub(crate) struct PreparedLinkRename {
@@ -866,6 +900,28 @@ mod tests {
     /// Propagates name validation and link-name allocation failures.
     fn location(name: &[u8]) -> DriverResult<OpenedLocation> {
         OpenedLocation::try_directory_entry(DirectoryNodeId::ROOT, &Ext4Name::new(name)?)
+    }
+
+    #[test]
+    fn replacement_detaches_only_the_committed_link() -> DriverResult<()> {
+        let mut links = OpenedLocations::new();
+        let victim = links.acquire(location(b"victim")?)?;
+        let other = links.acquire(location(b"other")?)?;
+        drop(links.prepare_removal(&location(b"victim")?)?);
+        assert!(victim.controls_original_link());
+        let removal = links
+            .prepare_removal(&location(b"victim")?)?
+            .ok_or(DriverError::InvalidParameter)?;
+        assert!(!victim.delete_pending());
+        removal.publish();
+        assert!(victim.delete_pending());
+        assert!(!victim.controls_original_link());
+        assert!(other.controls_original_link());
+        let fresh = links.acquire(location(b"victim")?)?;
+        assert!(fresh.controls_original_link());
+        assert!(!fresh.delete_pending());
+        assert!(victim.delete_pending());
+        Ok(())
     }
 
     #[test]

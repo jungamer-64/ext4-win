@@ -206,17 +206,21 @@ pub(crate) enum SetFilePublication {
     Timestamps(HandleTimestampPolicy),
     /// Ordered namespace notifications for a committed hard-link mutation.
     HardLink {
+        /// Old stream and name, pinned until the namespace update publishes.
+        displaced: Option<crate::state::PreparedFileReplacement>,
         /// Existing destination identity retained through a case-preserving replacement.
         location: Option<PreparedLinkRename>,
         /// Ordered namespace notifications allocated before commit.
-        notifications: HardLinkDirectoryChanges,
+        notifications: alloc::boxed::Box<HardLinkDirectoryChanges>,
     },
     /// Shared-link location and notification moves for a committed rename.
     Rename {
+        /// Old stream and name, pinned until the namespace update publishes.
+        displaced: Option<crate::state::PreparedFileReplacement>,
         /// Exact shared-link update prepared before the first write.
         location: PreparedLinkRename,
         /// Fully allocated notification sequence.
-        notifications: RenameDirectoryNameChanges,
+        notifications: alloc::boxed::Box<RenameDirectoryNameChanges>,
     },
 }
 
@@ -337,7 +341,11 @@ impl SetFilePublication {
             Self::HardLink {
                 location,
                 notifications,
+                displaced,
             } => {
+                if let Some(old) = displaced {
+                    old.publish();
+                }
                 if let Some(location) = location {
                     location.publish();
                 }
@@ -346,7 +354,11 @@ impl SetFilePublication {
             Self::Rename {
                 location,
                 notifications,
+                displaced,
             } => {
+                if let Some(old) = displaced {
+                    old.publish();
+                }
                 location.publish();
                 notifications.report(operations);
             }
@@ -557,7 +569,7 @@ fn decode_set_file_plan(
                     active,
                     stack,
                     &opened_file,
-                    HardLinkInformationFormat::ReplaceIfExistsByte,
+                    NamespaceInformationFormat::ReplaceIfExistsByte,
                     parent,
                 )?,
             },
@@ -566,7 +578,7 @@ fn decode_set_file_plan(
                     active,
                     stack,
                     &opened_file,
-                    HardLinkInformationFormat::Flags,
+                    NamespaceInformationFormat::Flags,
                     parent,
                 )?,
             },
@@ -576,7 +588,7 @@ fn decode_set_file_plan(
                         active,
                         stack,
                         &opened_file,
-                        RenameInformationFormat::ReplaceIfExistsByte,
+                        NamespaceInformationFormat::ReplaceIfExistsByte,
                         parent,
                     )?,
                     file_object: opened_file.file_object(),
@@ -588,7 +600,7 @@ fn decode_set_file_plan(
                         active,
                         stack,
                         &opened_file,
-                        RenameInformationFormat::Flags,
+                        NamespaceInformationFormat::Flags,
                         parent,
                     )?,
                     file_object: opened_file.file_object(),
@@ -682,6 +694,7 @@ pub(super) fn set_file_information(
             }
             Ok(SetFileResolution::Mutation(prepared.apply(
                 mutation,
+                operations,
                 &mut request,
                 file_object,
             )?))
@@ -888,11 +901,7 @@ fn apply_set_file_plan(
             {
                 SetFileResolution::AwaitHandleRelease(releases)
             } else {
-                let (location, changes) = prepared.apply(mutation)?;
-                SetFileResolution::Mutation(SetFilePublication::HardLink {
-                    location,
-                    notifications: changes,
-                })
+                SetFileResolution::Mutation(prepared.apply(mutation, operations)?)
             }
         }
     };
@@ -1559,7 +1568,7 @@ struct HardLinkMutation {
     /// Destination path with its explicit resolution base.
     target: NamespaceTargetPath,
     /// Existing-target behavior decoded from the link information class.
-    target_collision: HardLinkTargetCollision,
+    target_collision: NamespaceTargetPolicy,
     /// Whether the source open established destination deletion authority.
     namespace_replacement: NamespaceReplacementAccess,
 }
@@ -1574,7 +1583,7 @@ impl HardLinkMutation {
         active: &ActiveIrp<'_>,
         stack: SetFileStack,
         opened_file: &OpenedObject<'_>,
-        format: HardLinkInformationFormat,
+        format: NamespaceInformationFormat,
         parent: NamespaceParent<'_>,
     ) -> DriverResult<Self> {
         require_live_source_link(opened_file)?;
@@ -1648,7 +1657,7 @@ impl PreparedNamespaceDestination {
     const fn superseded(&self) -> Option<HardLinkNodeId> {
         match self {
             Self::Replace {
-                replaced: ReplacedInode::Other(node),
+                replaced: ReplacedInode::Other(node, _),
                 ..
             } => Some(*node),
             Self::Vacant
@@ -1659,15 +1668,82 @@ impl PreparedNamespaceDestination {
         }
     }
 
-    /// Requires the superseded inode to have no handle left after its oplock break, deferring the
-    /// decision while cleanup is releasing one of its handles.
+    /// Wait for a releasing handle even when the eventual replacement can retain a stream.
     /// # Errors
-    /// Returns access-denied while an open handle still references the superseded inode.
+    /// Ordinary replacements and non-file targets require a closed victim.
     fn replacement_gate(&self, operations: &MountedVolumeAccess<'_>) -> DriverResult<HandleGate> {
+        if let Self::Replace {
+            replaced:
+                ReplacedInode::Other(HardLinkNodeId::File(file), OpenTargetPolicy::PreserveStream),
+            ..
+        } = self
+        {
+            return Ok(
+                match operations.node_handle_occupancy(NodeId::File(*file)) {
+                    NodeHandleOccupancy::Releasing(releases) => HandleGate::Await(releases),
+                    NodeHandleOccupancy::Open | NodeHandleOccupancy::Vacant => HandleGate::Proceed,
+                },
+            );
+        }
         match self.superseded() {
             Some(node) => HandleGate::for_node(operations, NodeId::from(node)),
             None => Ok(HandleGate::Proceed),
         }
+    }
+
+    /// Binds the installed spelling to an exact stream after namespace oplock checks.
+    /// Only a final link needs an orphan. Other links keep the inode in normal operation.
+    /// # Errors
+    /// Rejects stale links, incompatible opens and failed victim or short-name preparation.
+    fn bind<'a>(
+        &'a self,
+        mutation: &mut DriverMutationPass<'_, '_, '_>,
+        operations: &MountedVolumeAccess<'_>,
+        parent: DirectoryNodeId,
+    ) -> DriverResult<(
+        NamespaceDestination<'a>,
+        Option<crate::state::PreparedFileReplacement>,
+    )> {
+        let Self::Replace {
+            existing_name,
+            replaced,
+        } = self
+        else {
+            return Ok((NamespaceDestination::Vacant, None));
+        };
+        let ordinary = NamespaceDestination::Replace { existing_name };
+        let ReplacedInode::Other(HardLinkNodeId::File(file), policy) = replaced else {
+            return Ok((ordinary, None));
+        };
+        let node = NodeId::File(*file);
+        let metadata = crate::metadata::staged_node_metadata(mutation, node)?;
+        let mut publication = None;
+        if *policy == OpenTargetPolicy::PreserveStream {
+            let origin = mutation.open_retained_link_identity(parent, existing_name)?;
+            if !origin.matches_allocation(*file, metadata.allocation_generation()) {
+                return Err(DriverError::CannotDelete);
+            }
+            let location = OpenedLocation::try_directory_entry(parent, existing_name)?;
+            publication = operations.prepare_file_replacement(&origin, &location)?;
+            if publication.is_some() && metadata.links_count() == Ext4LinkCount::ONE {
+                let archive =
+                    WindowsOverlay::retained_archive_attribute(metadata.windows_attributes())?;
+                return Ok((
+                    NamespaceDestination::Retain {
+                        existing_name,
+                        origin,
+                        write_attribute: Some(archive),
+                    },
+                    publication,
+                ));
+            }
+        }
+        if metadata.links_count() != Ext4LinkCount::ONE
+            && crate::short_name::has_stored_linkset(&mutation.staged_xattrs(node)?)
+        {
+            crate::short_name::forget(mutation, parent, existing_name, node)?;
+        }
+        Ok((ordinary, publication))
     }
 
     /// Adds the superseded-inode requirement, if any, to a parent-only plan.
@@ -1687,7 +1763,7 @@ impl PreparedNamespaceDestination {
             } => HardLinkCountEffect::Preserve,
             Self::Vacant
             | Self::Replace {
-                replaced: ReplacedInode::Other(_),
+                replaced: ReplacedInode::Other(_, _),
                 ..
             } => HardLinkCountEffect::Increase,
         }
@@ -1843,7 +1919,8 @@ impl PreparedHardLinkMutation {
     fn apply(
         self,
         mutation: &mut DriverMutationPass<'_, '_, '_>,
-    ) -> DriverResult<(Option<PreparedLinkRename>, HardLinkDirectoryChanges)> {
+        operations: &MountedVolumeAccess<'_>,
+    ) -> DriverResult<SetFilePublication> {
         let alias =
             crate::short_name::prepare(mutation, self.target_parent, &self.target_name, None)?;
         let source = mutation.hard_link_source(self.source)?;
@@ -1852,21 +1929,10 @@ impl PreparedHardLinkMutation {
             let node = mutation.node(self.source_node)?;
             overlay.store(mutation, node)?;
         }
-        match &self.destination {
-            PreparedNamespaceDestination::Vacant => mutation.create_hard_link(
-                source,
-                target_parent,
-                &self.target_name,
-                NamespaceDestination::Vacant,
-            )?,
-            PreparedNamespaceDestination::Replace { existing_name, .. } => mutation
-                .create_hard_link(
-                    source,
-                    target_parent,
-                    &self.target_name,
-                    NamespaceDestination::Replace { existing_name },
-                )?,
-        }
+        let (destination, displaced) =
+            self.destination
+                .bind(mutation, operations, self.target_parent)?;
+        mutation.create_hard_link(source, target_parent, &self.target_name, destination)?;
         crate::short_name::store(
             mutation,
             self.target_parent,
@@ -1874,7 +1940,11 @@ impl PreparedHardLinkMutation {
             self.source_node,
             alias,
         )?;
-        Ok((self.location, self.changes))
+        Ok(SetFilePublication::HardLink {
+            location: self.location,
+            notifications: crate::memory::boxed_try_with(|| Ok(self.changes))?,
+            displaced,
+        })
     }
 }
 
@@ -1911,7 +1981,7 @@ fn prepare_hard_link_destination(
     target_parent: DirectoryNodeId,
     target_name: &Ext4Name,
     target_windows_name: &WindowsName,
-    target_collision: HardLinkTargetCollision,
+    target_collision: NamespaceTargetPolicy,
     namespace_replacement: NamespaceReplacementAccess,
     owned: &PendingIrpLease<'_>,
     mapping: &ext4_security::IdentityMap,
@@ -1940,7 +2010,7 @@ fn prepare_hard_link_destination(
             ));
         }
         ChildLookup::Found(_) | ChildLookup::Special(_)
-            if target_collision == HardLinkTargetCollision::Reject =>
+            if target_collision == NamespaceTargetPolicy::Reject =>
         {
             return Err(DriverError::ObjectNameCollision);
         }
@@ -1966,13 +2036,30 @@ fn prepare_hard_link_destination(
             target_parent,
             mapping,
         )?;
+        let NamespaceTargetPolicy::Replace { open, .. } = target_collision else {
+            return Err(DriverError::ObjectNameCollision);
+        };
         ReplacedInode::Other(
             HardLinkNodeId::try_from(target_node).map_err(|_| DriverError::CannotDelete)?,
+            open,
         )
     };
     let target_metadata = metadata_from_node(read, target_node)?;
-    if target_metadata.file_attributes & wdk_sys::FILE_ATTRIBUTE_READONLY != 0 {
-        return Err(DriverError::CannotDelete);
+    if replacement_requires_attribute_access(
+        target_metadata.kind,
+        target_metadata.file_attributes,
+        target_collision,
+    )
+    .map_err(|_| DriverError::CannotDelete)?
+    {
+        let descriptor = crate::request::security::CreateSecurityDescriptor::for_node(
+            read,
+            target_node,
+            mapping,
+        )?;
+        owned
+            .namespace_subject()?
+            .require_write_attributes(descriptor.as_native())?;
     }
 
     let changes = if &existing_name == target_name {
@@ -2119,10 +2206,10 @@ enum OpenTargetPolicy {
 /// Determines whether an occupied rename destination needs a target attribute access check.
 /// # Errors
 /// Rejects directory replacement and read-only replacement without the explicit override.
-fn rename_target_requires_attribute_access(
+fn replacement_requires_attribute_access(
     kind: FileMetadataKind,
     attributes: u32,
-    policy: RenameTargetPolicy,
+    policy: NamespaceTargetPolicy,
 ) -> DriverResult<bool> {
     if kind == FileMetadataKind::Directory {
         return Err(DriverError::AccessDenied);
@@ -2130,7 +2217,13 @@ fn rename_target_requires_attribute_access(
     if attributes & wdk_sys::FILE_ATTRIBUTE_READONLY == 0 {
         return Ok(false);
     }
-    if policy == RenameTargetPolicy::ReplaceReadonly {
+    if matches!(
+        policy,
+        NamespaceTargetPolicy::Replace {
+            readonly: DeleteReadonlyRequest::Ignore,
+            ..
+        }
+    ) {
         Ok(true)
     } else {
         Err(DriverError::AccessDenied)
@@ -2149,7 +2242,7 @@ struct RenameMutation {
     /// Destination path with its explicit resolution base.
     target: NamespaceTargetPath,
     /// Existing-target behavior decoded from the rename information class.
-    target_collision: RenameTargetPolicy,
+    target_collision: NamespaceTargetPolicy,
     /// Whether the source open established destination deletion authority.
     namespace_replacement: NamespaceReplacementAccess,
 }
@@ -2163,7 +2256,7 @@ impl RenameMutation {
         active: &ActiveIrp<'_>,
         stack: SetFileStack,
         opened_file: &OpenedObject<'_>,
-        format: RenameInformationFormat,
+        format: NamespaceInformationFormat,
         parent: NamespaceParent<'_>,
     ) -> DriverResult<Self> {
         opened_file.require_delete_access()?;
@@ -2316,15 +2409,15 @@ impl PreparedRenameMutation {
                     )
                 }
             }
-            ChildLookup::Special(_) if target_collision == RenameTargetPolicy::Reject => {
+            ChildLookup::Special(_) if target_collision == NamespaceTargetPolicy::Reject => {
                 return Err(DriverError::ObjectNameCollision);
             }
             // A FIFO, socket or device link cannot be removed, like a directory target.
             ChildLookup::Special(_) => return Err(DriverError::AccessDenied),
             ChildLookup::Found(child) => {
-                if target_collision == RenameTargetPolicy::Reject {
+                let NamespaceTargetPolicy::Replace { open, .. } = target_collision else {
                     return Err(DriverError::ObjectNameCollision);
-                }
+                };
                 require_namespace_replacement(
                     namespace_replacement,
                     read,
@@ -2334,7 +2427,7 @@ impl PreparedRenameMutation {
                     mapping,
                 )?;
                 let metadata = metadata_from_node(read, *child.node())?;
-                if rename_target_requires_attribute_access(
+                if replacement_requires_attribute_access(
                     metadata.kind,
                     metadata.file_attributes,
                     target_collision,
@@ -2367,7 +2460,7 @@ impl PreparedRenameMutation {
                 (
                     RenameNamespaceAction::Move(PreparedNamespaceDestination::Replace {
                         existing_name,
-                        replaced: ReplacedInode::Other(replaced),
+                        replaced: ReplacedInode::Other(replaced, open),
                     }),
                     Some(removed),
                 )
@@ -2459,6 +2552,7 @@ impl PreparedRenameMutation {
     fn apply(
         self,
         mutation: &mut DriverMutationPass<'_, '_, '_>,
+        operations: &MountedVolumeAccess<'_>,
         request: &mut PendingIrpLease<'_>,
         file_object: crate::state::KernelFileObject,
     ) -> DriverResult<SetFilePublication> {
@@ -2484,19 +2578,17 @@ impl PreparedRenameMutation {
         crate::short_name::forget(mutation, source_parent, &source_name, source_node)?;
         let source_parent = mutation.directory(source_parent)?;
         let target_parent = mutation.directory(target_parent)?;
+        let mut displaced = None;
         let location = match destination {
             RenameNamespaceAction::Move(destination) => {
+                let (bound, victim) = destination.bind(mutation, operations, target_parent_id)?;
+                displaced = victim;
                 mutation.rename_child(
                     source_parent,
                     &source_name,
                     target_parent,
                     &target_name,
-                    match &destination {
-                        PreparedNamespaceDestination::Vacant => NamespaceDestination::Vacant,
-                        PreparedNamespaceDestination::Replace { existing_name, .. } => {
-                            NamespaceDestination::Replace { existing_name }
-                        }
-                    },
+                    bound,
                 )?;
                 RenameLinkPublication::Move(location)
             }
@@ -2539,8 +2631,9 @@ impl PreparedRenameMutation {
             )?;
         }
         Ok(SetFilePublication::Rename {
+            displaced,
             location: request_location_publication(request, file_object, location)?,
-            notifications,
+            notifications: crate::memory::boxed_try_with(|| Ok(notifications))?,
         })
     }
 }
@@ -3054,85 +3147,63 @@ impl NamespaceTargetPath {
     }
 }
 
-/// FILE_LINK_INFORMATION union arm selected by the information class.
+/// Both information classes use the same discriminator and bits for these operations.
+const _: () = {
+    assert!(wdk_sys::FILE_LINK_REPLACE_IF_EXISTS == wdk_sys::FILE_RENAME_REPLACE_IF_EXISTS);
+    assert!(wdk_sys::FILE_LINK_POSIX_SEMANTICS == wdk_sys::FILE_RENAME_POSIX_SEMANTICS);
+    assert!(
+        wdk_sys::FILE_LINK_IGNORE_READONLY_ATTRIBUTE
+            == wdk_sys::FILE_RENAME_IGNORE_READONLY_ATTRIBUTE
+    );
+};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum HardLinkInformationFormat {
-    /// `FileLinkInformation` exposes a BOOLEAN ReplaceIfExists field.
+enum NamespaceInformationFormat {
+    /// The byte form treats padding as unspecified.
     ReplaceIfExistsByte,
-    /// `FileLinkInformationEx` exposes a ULONG Flags field.
+    /// Extended forms carry the complete ULONG.
     Flags,
 }
 
-impl HardLinkInformationFormat {
-    /// Decodes target-collision semantics from the selected hard-link input format.
+impl NamespaceInformationFormat {
     /// # Errors
-    ///
-    /// Returns not-supported when extended semantics cannot be represented faithfully.
-    fn target_collision(self, bytes: &[u8]) -> DriverResult<HardLinkTargetCollision> {
-        match self {
+    /// Rejects a short union or flags outside the supported replacement operations.
+    fn target_collision(self, bytes: &[u8]) -> DriverResult<NamespaceTargetPolicy> {
+        let flags = match self {
             Self::ReplaceIfExistsByte => match bytes
                 .get(FILE_NAMESPACE_REPLACE_IF_EXISTS_OFFSET)
                 .ok_or(DriverError::BufferTooSmall)?
             {
-                0 => Ok(HardLinkTargetCollision::Reject),
-                _ => Ok(HardLinkTargetCollision::Replace),
+                0 => 0,
+                _ => wdk_sys::FILE_LINK_REPLACE_IF_EXISTS,
             },
             Self::Flags => {
-                let flags = LittleEndianInput::new(bytes)
-                    .read_u32(wire_offset(FILE_NAMESPACE_FLAGS_OFFSET))?;
-                if flags & !wdk_sys::FILE_LINK_REPLACE_IF_EXISTS != 0 {
-                    return Err(DriverError::NotSupported);
-                }
-                if flags & wdk_sys::FILE_LINK_REPLACE_IF_EXISTS != 0 {
-                    Ok(HardLinkTargetCollision::Replace)
-                } else {
-                    Ok(HardLinkTargetCollision::Reject)
-                }
+                LittleEndianInput::new(bytes).read_u32(wire_offset(FILE_NAMESPACE_FLAGS_OFFSET))?
             }
+        };
+        if flags
+            & !(wdk_sys::FILE_LINK_REPLACE_IF_EXISTS
+                | wdk_sys::FILE_LINK_POSIX_SEMANTICS
+                | wdk_sys::FILE_LINK_IGNORE_READONLY_ATTRIBUTE)
+            != 0
+        {
+            return Err(DriverError::NotSupported);
         }
-    }
-}
-
-/// FILE_RENAME_INFORMATION union arm selected by the information class.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RenameInformationFormat {
-    /// `FileRenameInformation` exposes a BOOLEAN ReplaceIfExists field.
-    ReplaceIfExistsByte,
-    /// `FileRenameInformationEx` exposes a ULONG Flags field.
-    Flags,
-}
-
-impl RenameInformationFormat {
-    /// Decodes target-collision semantics from the selected rename input format.
-    /// # Errors
-    ///
-    /// Returns an error when unsupported rename-ex flags are set.
-    fn target_collision(self, bytes: &[u8]) -> DriverResult<RenameTargetPolicy> {
-        match self {
-            Self::ReplaceIfExistsByte => match bytes
-                .get(FILE_NAMESPACE_REPLACE_IF_EXISTS_OFFSET)
-                .ok_or(DriverError::BufferTooSmall)?
-            {
-                0 => Ok(RenameTargetPolicy::Reject),
-                _ => Ok(RenameTargetPolicy::Replace),
+        if flags & wdk_sys::FILE_LINK_REPLACE_IF_EXISTS == 0 {
+            return Ok(NamespaceTargetPolicy::Reject);
+        }
+        Ok(NamespaceTargetPolicy::Replace {
+            open: if flags & wdk_sys::FILE_LINK_POSIX_SEMANTICS != 0 {
+                OpenTargetPolicy::PreserveStream
+            } else {
+                OpenTargetPolicy::RequireClosed
             },
-            Self::Flags => {
-                let flags = LittleEndianInput::new(bytes)
-                    .read_u32(wire_offset(FILE_NAMESPACE_FLAGS_OFFSET))?;
-                if flags & !SUPPORTED_RENAME_EX_FLAGS != 0 {
-                    return Err(DriverError::NotSupported);
-                }
-                if flags & wdk_sys::FILE_RENAME_REPLACE_IF_EXISTS != 0 {
-                    if flags & wdk_sys::FILE_RENAME_IGNORE_READONLY_ATTRIBUTE != 0 {
-                        Ok(RenameTargetPolicy::ReplaceReadonly)
-                    } else {
-                        Ok(RenameTargetPolicy::Replace)
-                    }
-                } else {
-                    Ok(RenameTargetPolicy::Reject)
-                }
-            }
-        }
+            readonly: if flags & wdk_sys::FILE_LINK_IGNORE_READONLY_ATTRIBUTE != 0 {
+                DeleteReadonlyRequest::Ignore
+            } else {
+                DeleteReadonlyRequest::Enforce
+            },
+        })
     }
 }
 
@@ -3197,9 +3268,6 @@ const FILE_NAMESPACE_ROOT_DIRECTORY_OFFSET: usize = 8;
 const FILE_NAMESPACE_NAME_LENGTH_OFFSET: usize = 16;
 /// Offset of the namespace-information FileName field.
 const FILE_NAMESPACE_NAME_OFFSET: usize = 20;
-/// FILE_RENAME_INFORMATION_EX flags handled by this driver.
-const SUPPORTED_RENAME_EX_FLAGS: wdk_sys::ULONG =
-    wdk_sys::FILE_RENAME_IGNORE_READONLY_ATTRIBUTE | wdk_sys::FILE_RENAME_REPLACE_IF_EXISTS;
 /// UTF-16 backslash separator.
 pub(super) const UTF16_BACKSLASH: u16 = 0x005C;
 /// The same separator in the counted little-endian namespace input.

@@ -1119,6 +1119,17 @@ fn publish_test_retention(
     name: &Ext4Name,
     origin: &RetainedLinkIdentity,
 ) -> Result<(RetainedFile, CheckpointOperation)> {
+    publish_with_retention(fixture, |pass| {
+        let directory = pass.directory(parent)?;
+        pass.retain_final_file_link(directory, name, origin, None)
+    })
+}
+
+/// Publishes an edit with one final-link victim and transfers its recovery authority.
+fn publish_with_retention(
+    fixture: &mut Fixture,
+    change: impl FnMut(&mut MutationResolvePass<'_, '_, '_>) -> Result<()>,
+) -> Result<(RetainedFile, CheckpointOperation)> {
     let ticket = fixture.coordinator.admit_mutation()?;
     let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
@@ -1126,10 +1137,7 @@ fn publish_test_retention(
         &fixture.coordinator,
         ticket,
         fixture.crypto.as_mut(),
-        |pass| {
-            let directory = pass.directory(parent)?;
-            pass.retain_final_file_link(directory, name, origin, None)
-        },
+        change,
     )?;
     let prepared = resolved
         .reserve(
@@ -1154,6 +1162,67 @@ fn publish_test_retention(
     fixture.cache.publish(&epoch);
     fixture.epoch = epoch;
     Ok((retained, checkpoint))
+}
+
+#[test]
+fn replacing_an_open_file_transfers_only_its_name() -> Result<()> {
+    let parent = DirectoryNodeId::ROOT;
+    let source = Ext4Name::new(b"concurrent-a")?;
+    let target = Ext4Name::new(b"concurrent-b")?;
+    for keep_source in [false, true] {
+        let mut fixture = Fixture::new()?;
+        let a = fixture.a;
+        let (owner, checkpoint) = publish_with_retention(&mut fixture, |pass| {
+            let root = pass.directory(parent)?;
+            let destination = NamespaceDestination::Retain {
+                existing_name: &target,
+                origin: pass.open_retained_link_identity(parent, &target)?,
+                write_attribute: None,
+            };
+            if keep_source {
+                let file = pass.hard_link_source(ext4_core::HardLinkNodeId::File(a))?;
+                pass.create_hard_link(file, root, &target, destination)
+            } else {
+                pass.rename_child(root, &source, root, &target, destination)
+            }
+        })?;
+        fixture.epoch = fixture.disk.checkpoint_mutation(
+            &mut fixture.coordinator,
+            &mut fixture.cache,
+            fixture.epoch,
+            checkpoint,
+        )?;
+        fixture.mutate(|pass| {
+            pass.write_retained_file(
+                &owner,
+                FileOffset::from_bytes(1),
+                b"xx",
+                ext4_core::RetainedWriteTimes::AUTOMATIC,
+            )
+        })?;
+        require_retained_tail(&mut fixture, &owner, 0, *b"bxx")?;
+        let reclaim = owner
+            .into_reclaim(&fixture.coordinator)
+            .map_err(|(error, _)| error)?;
+        fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim))?;
+        fixture.remount()?;
+        fixture.read(|pass| {
+            assert_eq!(
+                matches!(pass.lookup_child(parent, &source)?, ChildLookup::NotFound),
+                !keep_source
+            );
+            assert!(matches!(pass.lookup_child(parent, &target)?,
+                ChildLookup::Found(child) if *child.node() == NodeId::File(a)));
+            let mut data = [0; 3];
+            assert_eq!(
+                pass.read_file(a, FileOffset::ZERO, &mut data)?,
+                ReadBytes::from_usize(1)
+            );
+            assert_eq!(data[0], b'a');
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
