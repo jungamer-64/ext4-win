@@ -581,7 +581,7 @@ impl MutationResolvePass<'_, '_, '_> {
     /// # Errors
     /// Rejects a stale or wrong-mount release, unexpected slot or inode, or inability to stage
     /// all three terminal postimages together.
-    pub fn reclaim_retained_file(&mut self, reclaim: &RetainedFileReclaim) -> Result<()> {
+    pub fn reclaim_retained_file(&mut self, reclaim: &RetainedFileReclaim) -> Result<Option<RetainedFileReclaim>> {
         self.edit(|pass| {
             let file = &reclaim.file;
             if pass.mutation.retained_file.is_some()

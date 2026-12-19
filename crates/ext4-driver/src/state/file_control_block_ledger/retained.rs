@@ -36,12 +36,18 @@ enum Row {
     Draining(RetainedFile),
     /// Native and explicit lifetime obligations drained. Only the actor may take the owner.
     Ready {
-        owner: RetainedFile,
+        owner: ReclaimWork,
         /// Queue link holds only a stable index, never recursive ownership.
         next: Option<usize>,
     },
     /// The actor owns the operation; ordinary admission remains fenced until durable retirement.
     Dispatched(FileNodeId),
+}
+
+/// Only the first dispatch converts an I/O owner into a reclaim-only capability.
+pub(in crate::state) enum ReclaimWork {
+    Drained(RetainedFile),
+    Continue(ext4_core::RetainedFileReclaim),
 }
 
 /// Slot indices remain stable until their reservation is consumed or canceled.
