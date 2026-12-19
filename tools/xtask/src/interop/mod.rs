@@ -1976,24 +1976,34 @@ impl ext4_core::CryptographicOperation for UnkeyedCryptographicOperation {
 ///
 /// # Errors
 ///
-/// Propagates the adapter's target lookup and I/O failures. An external-journal request is valid
-/// when the adapter has that second target.
+/// Required I/O propagates the host diagnostic. A failed covering read must first
+/// return its buffer to the resolver for isolation.
 fn complete_file_request<S: HostStorage>(
     storage: &mut S,
     request: ext4_core::StorageRequest,
 ) -> TaskResult<ext4_core::StorageCompletion> {
     let transfer = match request {
         ext4_core::StorageRequest::Read {
+            scope,
             target,
             offset,
             mut buffer,
         } => {
-            storage.read_exact(target, offset.get(), &mut buffer)?;
-            ext4_core::CompletedStorageTransfer::Read {
+            let result = storage.read_exact(target, offset.get(), &mut buffer);
+            let transfer = ext4_core::CompletedStorageTransfer::Read {
+                scope,
                 target,
                 offset,
                 buffer,
+            };
+            if result.is_err() && scope == ext4_core::StorageReadScope::WithGaps {
+                return Ok(ext4_core::StorageCompletion::failure(
+                    transfer,
+                    ext4_core::Error::DeviceIo,
+                ));
             }
+            result?;
+            transfer
         }
         ext4_core::StorageRequest::Write {
             target,

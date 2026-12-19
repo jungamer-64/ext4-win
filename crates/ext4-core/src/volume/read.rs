@@ -395,7 +395,7 @@ impl EpochReadView<'_, '_> {
     }
 }
 
-/// Maximum bytes passed to one backing-device data read.
+/// Maximum logical payload per read window. A covering read may include as many gap bytes.
 const MAX_READ_WINDOW_BYTES: usize = 65_536;
 
 /// Fully validated protection and mapping state for one fs-verity range read.
@@ -2005,18 +2005,7 @@ impl EpochReadView<'_, '_> {
                         BridgedRead::new(completed, chunk, device_offset),
                         window_end,
                     )?;
-                    if plan.is_single() {
-                        self.device.read_exact_at(
-                            ByteOffset::new(device_offset),
-                            out.get_mut(completed..end).ok_or(Error::DeviceRange)?,
-                        )?;
-                    } else {
-                        let (start, length) = plan.span()?;
-                        let mut span = memory::repeated_vec(0_u8, length)?;
-                        self.device.read_exact_at(start, &mut span)?;
-                        plan.scatter(&span, out)?;
-                    }
-                    plan.output_end()?
+                    plan.read_into(&mut self.device, out)?
                 }
                 ExtentBlockRun::Uninitialized { .. } | ExtentBlockRun::Hole { .. } => {
                     out.get_mut(completed..end)
@@ -2481,6 +2470,7 @@ mod tests {
             );
             let mut request = transcript.take_pending_request()?;
             let StorageRequest::Read {
+                scope: crate::StorageReadScope::Required,
                 target: StorageTarget::Filesystem,
                 offset,
                 buffer,
@@ -2714,6 +2704,7 @@ mod tests {
                     }
                     let mut request = transcript.take_pending_request()?;
                     let StorageRequest::Read {
+                        scope: crate::StorageReadScope::Required,
                         target: StorageTarget::Filesystem,
                         offset,
                         buffer,

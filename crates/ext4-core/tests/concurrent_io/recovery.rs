@@ -192,6 +192,7 @@ fn writable_mount_bounds_sparse_inode_table_reads() -> Result<()> {
     let mut largest_read = 0;
     let _mounted = disk.mount_observing(MountAccess::ReadWrite, |_, boundary, _| {
         if let MountBoundary::Lower(StorageRequest::Read {
+            scope: StorageReadScope::Required,
             target: StorageTarget::Filesystem,
             offset,
             buffer,
@@ -705,6 +706,7 @@ fn check_clean_orphan_tracker(
             },
             |_, boundary, _| {
                 if let MountBoundary::Lower(StorageRequest::Read {
+                    scope: StorageReadScope::Required,
                     target: StorageTarget::Filesystem,
                     offset,
                     buffer,
@@ -913,6 +915,7 @@ fn no_load_reads_an_empty_orphan_extent_in_physical_order() -> Result<()> {
                 },
                 |_, boundary, _| {
                     if let MountBoundary::Lower(StorageRequest::Read {
+                        scope: StorageReadScope::Required,
                         target: StorageTarget::Filesystem,
                         offset,
                         buffer,
@@ -2456,6 +2459,7 @@ fn legacy_orphan_recovery_accounts_for_external_block_and_value_inode() -> Resul
         .mount_observing(MountAccess::ReadWrite, |_, boundary, _| {
             match boundary {
                 MountBoundary::Lower(StorageRequest::Read {
+                    scope: StorageReadScope::Required,
                     target: StorageTarget::Filesystem,
                     offset: lower,
                     buffer,

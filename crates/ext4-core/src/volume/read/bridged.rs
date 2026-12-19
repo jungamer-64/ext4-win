@@ -8,6 +8,7 @@
 //! The bridged bytes never reach the caller; only run payload is copied into its output.
 
 use crate::disk::block::ByteOffset;
+use crate::disk::storage::OperationDevice;
 use crate::error::{Error, Result};
 use crate::memory;
 
@@ -90,11 +91,6 @@ impl BridgedRead {
         self.accepted()?.last().copied().ok_or(Error::DeviceRange)
     }
 
-    /// Whether the plan still describes exactly the chunk it was started with.
-    pub(super) const fn is_single(&self) -> bool {
-        self.count == 1
-    }
-
     /// Exclusive output position after the last accepted run.
     /// # Errors
     /// Returns an arithmetic or invariant error.
@@ -128,7 +124,15 @@ impl BridgedRead {
             .device_end()?
             .checked_sub(first.device)
             .ok_or(Error::ArithmeticOverflow)?;
-        if gap > MAX_BRIDGED_GAP_BYTES || span > MAX_BRIDGED_SPAN_BYTES {
+        // Alternating single-block allocations can still share a request. Charge all
+        // skipped bytes against actual payload, including both clipped edge blocks.
+        let payload = candidate
+            .output_end()?
+            .checked_sub(first.output)
+            .ok_or(Error::ArithmeticOverflow)?;
+        let payload = u64::try_from(payload).map_err(|_| Error::ArithmeticOverflow)?;
+        let skipped = span.checked_sub(payload).ok_or(Error::ArithmeticOverflow)?;
+        if gap > MAX_BRIDGED_GAP_BYTES || span > MAX_BRIDGED_SPAN_BYTES || skipped > payload {
             return Ok(false);
         }
         let slot = self.runs.get_mut(self.count).ok_or(Error::DeviceRange)?;
@@ -140,7 +144,7 @@ impl BridgedRead {
     /// Device offset and length of the covering transfer.
     /// # Errors
     /// Returns arithmetic or invariant failures.
-    pub(super) fn span(&self) -> Result<(ByteOffset, usize)> {
+    fn span(&self) -> Result<(ByteOffset, usize)> {
         let first = self
             .accepted()?
             .first()
@@ -157,10 +161,45 @@ impl BridgedRead {
         ))
     }
 
+    /// Only a transfer containing unrelated bytes may fall back to individual reads.
+    /// Every exact read retains normal error handling, including after isolation.
+    /// # Errors
+    /// Propagates range, allocation and storage errors, including suspension.
+    pub(super) fn read_into(
+        &self,
+        device: &mut OperationDevice<'_>,
+        out: &mut [u8],
+    ) -> Result<usize> {
+        let runs = self.accepted()?;
+        let first = runs.first().ok_or(Error::DeviceRange)?;
+        let end = self.output_end()?;
+        let (start, length) = self.span()?;
+        let payload = end
+            .checked_sub(first.output)
+            .ok_or(Error::ArithmeticOverflow)?;
+        if length == payload {
+            device.read_exact_at(
+                start,
+                out.get_mut(first.output..end).ok_or(Error::DeviceRange)?,
+            )?;
+        } else if let Some(bytes) = device.read_covering_span(start, length)? {
+            self.scatter(bytes, out)?;
+        } else {
+            for run in runs {
+                device.read_exact_at(
+                    ByteOffset::new(run.device),
+                    out.get_mut(run.output..run.output_end()?)
+                        .ok_or(Error::DeviceRange)?,
+                )?;
+            }
+        }
+        Ok(end)
+    }
+
     /// Copies each run's payload from the covering transfer into the caller's output.
     /// # Errors
     /// Rejects a span image or output that does not contain every accepted run.
-    pub(super) fn scatter(&self, span: &[u8], out: &mut [u8]) -> Result<()> {
+    fn scatter(&self, span: &[u8], out: &mut [u8]) -> Result<()> {
         let origin = self.accepted()?.first().ok_or(Error::DeviceRange)?.device;
         for run in self.accepted()? {
             let source = usize::try_from(
@@ -204,7 +243,6 @@ mod tests {
         let mut plan = BridgedRead::new(0, 3, 100);
         assert!(plan.try_extend(2, 105)?);
         assert!(plan.try_extend(4, 107)?);
-        assert!(!plan.is_single());
         assert_eq!(plan.output_end()?, 9);
         let (start, length) = plan.span()?;
         assert_eq!((start.get(), length), (100, 11));
@@ -234,8 +272,18 @@ mod tests {
             usize::try_from(MAX_BRIDGED_SPAN_BYTES).map_err(|_| Error::ArithmeticOverflow)?;
         assert!(!plan.try_extend(oversized, ORIGIN_END)?);
         assert!(!plan.try_extend(0, ORIGIN_END)?);
-        assert!(plan.is_single());
         assert_eq!(plan.span()?.1, 4096);
+        Ok(())
+    }
+
+    #[test]
+    fn cumulative_gaps_are_bounded_by_clipped_payload_bytes() -> Result<()> {
+        let mut plan = BridgedRead::new(4095, 1, 100);
+        assert!(plan.try_extend(1, 103)?);
+        assert_eq!(plan.span()?.1, 4);
+        assert!(!plan.try_extend(1, 106)?);
+        assert!(plan.try_extend(1, 105)?);
+        assert_eq!(plan.span()?.1, 6);
         Ok(())
     }
 

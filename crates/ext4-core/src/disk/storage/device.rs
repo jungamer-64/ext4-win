@@ -180,6 +180,24 @@ impl<'transcript> OperationDevice<'transcript> {
         Ok(Cow::Owned(bytes))
     }
 
+    /// Borrows a covering transfer for scattering payloads. Nonempty overlays must
+    /// resolve each required range independently so covered bytes need no backing I/O.
+    /// # Errors
+    /// Propagates invalid ranges and storage suspension. `None` calls for exact reads.
+    pub(crate) fn read_covering_span(
+        &mut self,
+        offset: ByteOffset,
+        length: usize,
+    ) -> Result<Option<&[u8]>> {
+        if !self.exact_reads_are_passthrough() {
+            return Ok(None);
+        }
+        Ok(self
+            .transcript
+            .read_bytes(offset, length, super::ReadSource::WithGaps)?
+            .map(|read| read.bytes.as_slice()))
+    }
+
     /// Applies committed overlays while preserving metadata provenance independently of caching.
     /// # Errors
     /// Returns storage range, allocation, completion, or overlay failures.
@@ -243,11 +261,11 @@ impl<'transcript> OperationDevice<'transcript> {
         let width = usize::try_from(block_size.bytes()).ok()?;
         validate_device_range(self.transcript.len(), offset, width).ok()?;
         // Look at the same first exact retained match the copying metadata read would use.
-        let read = self
-            .transcript
-            .completed_reads
-            .iter()
-            .find(|read| read.offset == offset && read.bytes.len() == width)?;
+        let read = self.transcript.completed_reads.iter().find(|read| {
+            read.offset == offset
+                && read.bytes.len() == width
+                && read.scope == super::StorageReadScope::Required
+        })?;
         (read.stamp == Some(cache.stamp())).then_some(read.bytes.as_slice())
     }
 
@@ -625,6 +643,93 @@ mod tests {
         let mut cached = [0; 1024];
         assert!(cache.read(block, 0..cached.len(), &mut cached));
         assert_eq!(cached, [0x19; 1024]);
+        Ok(())
+    }
+
+    #[test]
+    fn isolation_reuses_completed_payloads_without_copying_gap_images() -> Result<()> {
+        let mut transcript =
+            StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(8192));
+        let first = ByteOffset::new(0);
+        let second = ByteOffset::new(4096);
+        let mut device = OperationDevice::new(&mut transcript);
+        assert_eq!(
+            device.read_covering_span(first, 3072),
+            Err(Error::OperationSuspended)
+        );
+        let mut request = transcript.take_pending_request()?;
+        let StorageRequest::Read {
+            scope: crate::StorageReadScope::WithGaps,
+            buffer,
+            ..
+        } = &mut request
+        else {
+            return Err(Error::DeviceIo);
+        };
+        buffer.fill(0x42);
+        let lower = buffer.as_ptr();
+        transcript.complete(StorageCompletion::success(
+            CompletedStorageTransfer::from_request(request),
+            3072,
+        ))?;
+        let mut device = OperationDevice::new(&mut transcript);
+        assert_eq!(
+            device.read_covering_span(second, 3072),
+            Err(Error::OperationSuspended)
+        );
+        let request = transcript.take_pending_request()?;
+        transcript.complete(StorageCompletion::failure(
+            CompletedStorageTransfer::from_request(request),
+            Error::DeviceIo,
+        ))?;
+        let mut device = OperationDevice::new(&mut transcript);
+        let replay = device
+            .read_covering_span(first, 3072)?
+            .ok_or(Error::DeviceIo)?;
+        assert_eq!(replay.as_ptr(), lower);
+        assert_eq!(device.read_covering_span(second, 3072)?, None);
+        // A consumer requiring the entire image cannot inherit the gap bytes.
+        assert_eq!(
+            device.read_exact_at(first, &mut [0; 3072]),
+            Err(Error::OperationSuspended)
+        );
+        assert!(matches!(
+            transcript.take_pending_request()?,
+            StorageRequest::Read {
+                scope: crate::StorageReadScope::Required,
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn covering_reads_only_isolate_matching_storage_failures() -> Result<()> {
+        for reason in [
+            Error::OperationCancelled,
+            Error::MediaVerificationRequired,
+            Error::DeviceIo,
+        ] {
+            let mut transcript =
+                StorageTranscript::new(StorageTarget::Filesystem, DeviceLength::from_bytes(4096));
+            let mut device = OperationDevice::new(&mut transcript);
+            assert_eq!(
+                device.read_covering_span(ByteOffset::new(0), 3072),
+                Err(Error::OperationSuspended)
+            );
+            let mut returned =
+                CompletedStorageTransfer::from_request(transcript.take_pending_request()?);
+            if reason == Error::DeviceIo {
+                let CompletedStorageTransfer::Read { offset, .. } = &mut returned else {
+                    return Err(Error::DeviceRange);
+                };
+                *offset = ByteOffset::new(1024);
+            }
+            assert_eq!(
+                transcript.complete(StorageCompletion::failure(returned, reason)),
+                Err(reason)
+            );
+        }
         Ok(())
     }
 
@@ -1496,6 +1601,7 @@ mod tests {
             buffer: Vec::new(),
         };
         let wrong = CompletedStorageTransfer::Read {
+            scope: crate::StorageReadScope::Required,
             target: StorageTarget::Filesystem,
             offset: ByteOffset::new(4096),
             buffer: Vec::new(),

@@ -423,6 +423,7 @@ fn read_only_discard_still_reads_the_nonempty_log_start() -> Result<()> {
     assert!(matches!(operation.phase, RecoveryPhase::Scan(_)));
     assert_eq!(operation.policy, RecoveryPolicy::Discard);
     let Some(StorageRequest::Read {
+        scope: crate::StorageReadScope::Required,
         target,
         offset,
         buffer,

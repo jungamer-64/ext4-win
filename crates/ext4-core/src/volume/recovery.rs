@@ -273,6 +273,7 @@ mod tests {
         assert!(images.read(target, offset, &mut direct)?);
         assert_eq!(&direct, b"bXY");
         let request = crate::StorageRequest::Read {
+            scope: crate::StorageReadScope::Required,
             target,
             offset,
             buffer: memory::repeated_vec(0, direct.len())?,

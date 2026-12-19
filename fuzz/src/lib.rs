@@ -131,6 +131,7 @@ impl Devices {
         }
         match request {
             StorageRequest::Read {
+                scope,
                 target,
                 offset,
                 mut buffer,
@@ -141,6 +142,7 @@ impl Devices {
                     .and_then(|(start, end)| self.target(target)?.get(start..end))
                     .is_some_and(|source| copy_exact(&mut buffer, source));
                 let transfer = CompletedStorageTransfer::Read {
+                    scope,
                     target,
                     offset,
                     buffer,

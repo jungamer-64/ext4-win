@@ -12,8 +12,8 @@ use device::validate_device_range;
 mod transfer;
 pub(crate) use device::{OperationDevice, StorageReadOverlay};
 pub use transfer::{
-    CompletedStorageTransfer, PendingStorageTransfer, StorageCompletion, StorageReadScope, StorageRequest,
-    StorageRequestIdentity, StorageTarget,
+    CompletedStorageTransfer, PendingStorageTransfer, StorageCompletion, StorageReadScope,
+    StorageRequest, StorageRequestIdentity, StorageTarget,
 };
 
 /// One exact completed read retained by a restartable operation resolve pass.
@@ -23,8 +23,38 @@ struct CompletedRead {
     offset: ByteOffset,
     /// Returned bytes.
     bytes: Vec<u8>,
+    /// A covering image may only be replayed to a consumer that discards its gaps.
+    scope: StorageReadScope,
     /// Metadata registration provenance preserved from request creation.
     stamp: Option<CacheReadStamp>,
+}
+
+/// Only required reads can acquire metadata registration provenance.
+#[derive(Clone, Copy, Debug)]
+enum ReadSource {
+    /// Exact data or stamped metadata.
+    Required(Option<CacheReadStamp>),
+    /// Unstamped payloads with intervening bytes that must never be published.
+    WithGaps,
+}
+
+impl ReadSource {
+    /// Projects the failure policy without exposing the cache stamp to the lower driver.
+    fn scope(self) -> StorageReadScope {
+        match self {
+            Self::Required(_) => StorageReadScope::Required,
+            Self::WithGaps => StorageReadScope::WithGaps,
+        }
+    }
+}
+
+/// A failed cover changes how misses are handled, leaving successful observations intact.
+#[derive(Clone, Copy, Debug)]
+enum ReadMissPolicy {
+    /// Adjacent payloads can share a transfer across a bounded gap.
+    AllowGaps,
+    /// Isolate every required range for the remainder of this operation.
+    RequiredOnly,
 }
 
 /// An exact read is either private to the resolving pass or owned by lower I/O.
@@ -38,8 +68,8 @@ enum TranscriptRead {
         offset: ByteOffset,
         /// Owned buffer moved to the lower transfer.
         buffer: Vec<u8>,
-        /// Registration provenance selected when the read was prepared.
-        stamp: Option<CacheReadStamp>,
+        /// Failure policy and metadata provenance selected at the miss.
+        source: ReadSource,
     },
     /// The only lower request whose completion this transcript can integrate.
     Submitted {
@@ -63,6 +93,8 @@ pub(crate) struct StorageTranscript {
     length: DeviceLength,
     /// Completed exact reads available to later resolve passes.
     completed_reads: Vec<CompletedRead>,
+    /// Controls new I/O independently of retained images.
+    miss_policy: ReadMissPolicy,
     /// Sole outstanding read and its ownership phase.
     read: TranscriptRead,
 }
@@ -74,6 +106,7 @@ impl StorageTranscript {
             target,
             length,
             completed_reads: Vec::new(),
+            miss_policy: ReadMissPolicy::AllowGaps,
             read: TranscriptRead::Idle,
         }
     }
@@ -171,25 +204,48 @@ impl StorageTranscript {
         byte_count: usize,
         stamp: Option<CacheReadStamp>,
     ) -> Result<Option<&CompletedRead>> {
+        self.read_bytes(offset, byte_count, ReadSource::Required(stamp))
+    }
+
+    /// A declined covering read leaves no outstanding transfer. Its consumer must
+    /// issue required reads for the payloads, including on subsequent resolve passes.
+    /// # Errors
+    /// Rejects invalid ranges and propagates required allocation failures or suspension.
+    fn read_bytes(
+        &mut self,
+        offset: ByteOffset,
+        byte_count: usize,
+        source: ReadSource,
+    ) -> Result<Option<&CompletedRead>> {
         validate_device_range(self.length, offset, byte_count)?;
         if byte_count == 0 {
             return Ok(None);
         }
-        if let Some(read) = self
-            .completed_reads
-            .iter()
-            .find(|read| read.offset == offset && read.bytes.len() == byte_count)
-        {
+        if let Some(read) = self.completed_reads.iter().find(|read| {
+            read.offset == offset && read.bytes.len() == byte_count && read.scope == source.scope()
+        }) {
             return Ok(Some(read));
         }
         if !matches!(self.read, TranscriptRead::Idle) {
             return Err(Error::OperationSuspended);
         }
-        let buffer = memory::repeated_vec(0_u8, byte_count)?;
+        if matches!(
+            (self.miss_policy, source),
+            (ReadMissPolicy::RequiredOnly, ReadSource::WithGaps)
+        ) {
+            return Ok(None);
+        }
+        let buffer = match memory::repeated_vec(0_u8, byte_count) {
+            Err(Error::OutOfMemory) if matches!(source, ReadSource::WithGaps) => {
+                self.miss_policy = ReadMissPolicy::RequiredOnly;
+                return Ok(None);
+            }
+            result => result?,
+        };
         self.read = TranscriptRead::Prepared {
             offset,
             buffer,
-            stamp,
+            source,
         };
         Err(Error::OperationSuspended)
     }
@@ -203,20 +259,24 @@ impl StorageTranscript {
         let TranscriptRead::Prepared {
             offset,
             buffer,
-            stamp,
+            source,
         } = current
         else {
             self.read = current;
             return Err(Error::DeviceIo);
         };
         let request = StorageRequest::Read {
+            scope: source.scope(),
             target: self.target,
             offset,
             buffer,
         };
         self.read = TranscriptRead::Submitted {
             expected: StorageRequestIdentity::from_request(&request),
-            stamp,
+            stamp: match source {
+                ReadSource::Required(stamp) => stamp,
+                ReadSource::WithGaps => None,
+            },
         };
         Ok(request)
     }
@@ -225,20 +285,30 @@ impl StorageTranscript {
     /// # Errors
     ///
     /// Requires one submitted read and consumes its slot before validating the completion.
-    /// Propagates transfer failure or mismatch and failure to retain the completed buffer.
+    /// A covering I/O failure switches the operation to required reads. Propagates
+    /// other transfer failures, mismatches and failure to retain the completed buffer.
     pub(crate) fn complete(&mut self, completion: StorageCompletion) -> Result<()> {
         let TranscriptRead::Submitted { expected, stamp } = self.read else {
             return Err(Error::DeviceIo);
         };
         self.read = TranscriptRead::Idle;
-        let CompletedStorageTransfer::Read { offset, buffer, .. } =
-            expected.complete_transfer(completion)?
+        if expected.requires_isolation(&completion) {
+            self.miss_policy = ReadMissPolicy::RequiredOnly;
+            return Ok(());
+        }
+        let CompletedStorageTransfer::Read {
+            scope,
+            offset,
+            buffer,
+            ..
+        } = expected.complete_transfer(completion)?
         else {
             return Err(Error::DeviceIo);
         };
         self.completed_reads.try_push(CompletedRead {
             offset,
             bytes: buffer,
+            scope,
             stamp,
         })
     }

@@ -440,6 +440,7 @@ impl JournalRecoveryOperation {
                 let logical = area.block_at(decoder.next_block_index()?)?;
                 (
                     StorageRequest::Read {
+                        scope: crate::StorageReadScope::Required,
                         target: self.journal.data.location.storage_target(),
                         offset: self
                             .journal
@@ -452,6 +453,7 @@ impl JournalRecoveryOperation {
             }
             RecoveryPhase::InspectFastCommit { logical, .. } => (
                 StorageRequest::Read {
+                    scope: crate::StorageReadScope::Required,
                     target: self.journal.data.location.storage_target(),
                     offset: self
                         .journal
@@ -499,6 +501,7 @@ impl JournalRecoveryOperation {
                         let buffer = self.buffer.take().ok_or(Error::DeviceIo)?;
                         (
                             StorageRequest::Read {
+                                scope: crate::StorageReadScope::Required,
                                 target: self.journal.data.location.storage_target(),
                                 offset,
                                 buffer,
@@ -515,6 +518,7 @@ impl JournalRecoveryOperation {
                         let buffer = self.buffer.take().ok_or(Error::DeviceIo)?;
                         (
                             StorageRequest::Read {
+                                scope: crate::StorageReadScope::Required,
                                 target: self.journal.data.location.storage_target(),
                                 offset,
                                 buffer,

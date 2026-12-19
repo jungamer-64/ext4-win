@@ -635,6 +635,8 @@ enum TransferPhase {
     Read {
         /// Physical verification or filesystem read.
         origin: StorageOrigin,
+        /// A covering read cannot identify which payload or gap caused a medium error.
+        scope: ext4_core::StorageReadScope,
         /// Destination for the requested subrange.
         data: SectorData,
     },
@@ -675,13 +677,22 @@ impl TransferPhase {
             Ok((coverage, transfer))
         };
         match (origin, request) {
-            (origin, StorageRequest::Read { offset, buffer, .. }) => {
+            (
+                origin,
+                StorageRequest::Read {
+                    scope,
+                    offset,
+                    buffer,
+                    ..
+                },
+            ) => {
                 let (coverage, transfer) = match allocate(offset, buffer.len()) {
                     Ok(pair) => pair,
                     Err(error) => {
                         return Err((
                             error,
                             StorageRequest::Read {
+                                scope,
                                 target,
                                 offset,
                                 buffer,
@@ -695,7 +706,14 @@ impl TransferPhase {
                     buffer,
                     coverage,
                 };
-                Ok((Self::Read { origin, data }, transfer))
+                Ok((
+                    Self::Read {
+                        origin,
+                        scope,
+                        data,
+                    },
+                    transfer,
+                ))
             }
             (StorageOrigin::Volume(authority), StorageRequest::Write { offset, buffer, .. }) => {
                 let image = allocate(offset, buffer.len()).and_then(|(coverage, mut transfer)| {
@@ -781,6 +799,7 @@ impl TransferPhase {
             Self::Read {
                 origin: StorageOrigin::Volume(VolumeIo::Mounted),
                 data,
+                ..
             }
             | Self::Write {
                 authority: VolumeIo::Mounted,
@@ -808,7 +827,8 @@ impl TransferPhase {
     /// Returns the original logical allocation even when the physical pre-read failed.
     fn into_request(self) -> StorageRequest {
         match self {
-            Self::Read { data, .. } => StorageRequest::Read {
+            Self::Read { scope, data, .. } => StorageRequest::Read {
+                scope,
                 target: data.target,
                 offset: data.offset,
                 buffer: data.buffer,
@@ -1069,7 +1089,16 @@ impl<O> FailedStorageCommand<O> {
     pub fn into_failure(self) -> (O, StorageRequest, StorageFailureClass) {
         let effect_free_write_failure = self.transient() && self.information == 0
             || self.domain_error() == Error::MediaVerificationRequired;
+        // The resolver isolates a failed covering read with required reads. Only those
+        // failures can establish that file data is unreadable and fence the volume.
         let read_unreliable = self.command.is_read_phase()
+            && !matches!(
+                self.command.phase,
+                TransferPhase::Read {
+                    scope: ext4_core::StorageReadScope::WithGaps,
+                    ..
+                }
+            )
             && matches!(
                 self.status,
                 STATUS_CRC_ERROR
@@ -1673,6 +1702,7 @@ mod tests {
             (STATUS_CRC_ERROR, StorageFailureClass::ReadUnreliable),
         ] {
             let request = StorageRequest::Read {
+                scope: ext4_core::StorageReadScope::Required,
                 target: StorageTarget::Filesystem,
                 offset: ByteOffset::new(1024),
                 buffer: vec![0; 1024],
@@ -1783,6 +1813,7 @@ mod tests {
         );
 
         let request = StorageRequest::Read {
+            scope: ext4_core::StorageReadScope::Required,
             target: StorageTarget::Filesystem,
             offset: ByteOffset::new(0),
             buffer: vec![0; 512],
@@ -1819,6 +1850,7 @@ mod tests {
             return;
         };
         let request = StorageRequest::Read {
+            scope: ext4_core::StorageReadScope::Required,
             target: StorageTarget::Filesystem,
             offset: ByteOffset::new(1024),
             buffer: vec![0; 1024],
@@ -1895,6 +1927,7 @@ mod tests {
 
     fn aligned_read() -> StorageRequest {
         StorageRequest::Read {
+            scope: ext4_core::StorageReadScope::Required,
             target: StorageTarget::Filesystem,
             offset: ByteOffset::new(512),
             buffer: vec![0; 512],
@@ -2158,6 +2191,40 @@ mod tests {
     }
 
     #[test]
+    fn covering_medium_error_returns_to_the_resolver_before_fencing() -> Result<(), DriverError> {
+        use ext4_core::StorageReadScope;
+
+        let fixture = storage_fixture().ok_or(DriverError::InsufficientResources)?;
+        for (scope, expected) in [
+            (StorageReadScope::WithGaps, StorageFailureClass::Terminal),
+            (
+                StorageReadScope::Required,
+                StorageFailureClass::ReadUnreliable,
+            ),
+        ] {
+            let request = StorageRequest::Read {
+                scope,
+                target: StorageTarget::Filesystem,
+                offset: ByteOffset::new(512),
+                buffer: vec![0; 1536],
+            };
+            let failure = failed_transfer(&fixture, request, STATUS_CRC_ERROR, 0)?;
+            let StorageRetryDecision::Terminal(failed) =
+                failure.into_retry(StorageRetryPolicy::Classified)
+            else {
+                return Err(DriverError::InternalInvariantViolation);
+            };
+            assert_eq!(failed.domain_error(), Error::DeviceIo);
+            let (_, returned, class) = failed.into_failure();
+            assert_eq!(class, expected);
+            assert!(
+                matches!(returned, StorageRequest::Read { scope: returned_scope, .. } if returned_scope == scope)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn uncertain_writes_and_flushes_preserve_progress_without_retry() -> Result<(), DriverError> {
         let fixture = storage_fixture().ok_or(DriverError::InsufficientResources)?;
         for (request, status, completed) in [
@@ -2208,6 +2275,7 @@ mod tests {
             return;
         };
         let read = StorageRequest::Read {
+            scope: ext4_core::StorageReadScope::Required,
             target: StorageTarget::Filesystem,
             offset: ByteOffset::new(513),
             buffer: vec![0_u8; 2],

@@ -122,10 +122,12 @@ impl CompletedStorageTransfer {
     pub fn from_request(request: StorageRequest) -> Self {
         match request {
             StorageRequest::Read {
+                scope,
                 target,
                 offset,
                 buffer,
             } => Self::Read {
+                scope,
                 target,
                 offset,
                 buffer,
@@ -210,6 +212,7 @@ impl StorageCompletion {
                 target,
                 offset,
                 buffer,
+                ..
             } = &mut self.transfer
             && self.information == buffer.len()
         {
@@ -253,7 +256,7 @@ impl StorageRequestIdentity {
     pub fn from_request(request: &StorageRequest) -> Self {
         Self {
             kind: match request {
-                StorageRequest::Read { .. } => TransferKind::Read,
+                StorageRequest::Read { scope, .. } => TransferKind::Read(*scope),
                 StorageRequest::Write { .. } => TransferKind::Write,
                 StorageRequest::Flush { .. } => TransferKind::Flush,
             },
@@ -284,12 +287,35 @@ impl StorageRequestIdentity {
     ) -> Result<CompletedStorageTransfer> {
         let (transfer, information, result) = completion.into_parts();
         result?;
-        let (kind, target, offset, byte_count) = match &transfer {
+        if self.matches(&transfer) && information == self.byte_count {
+            Ok(transfer)
+        } else {
+            Err(Error::DeviceIo)
+        }
+    }
+
+    /// Only a failed, matching covering read can be replaced by individual payload reads.
+    /// Cancellation, media verification and malformed completions must reach the owner.
+    pub(super) fn requires_isolation(self, completion: &StorageCompletion) -> bool {
+        self.kind == TransferKind::Read(StorageReadScope::WithGaps)
+            && matches!(completion.result, Err(Error::DeviceIo | Error::OutOfMemory))
+            && self.matches(&completion.transfer)
+    }
+
+    /// The returned allocation identifies the request even when no bytes were transferred.
+    fn matches(self, transfer: &CompletedStorageTransfer) -> bool {
+        let (kind, target, offset, byte_count) = match transfer {
             CompletedStorageTransfer::Read {
+                scope,
                 target,
                 offset,
                 buffer,
-            } => (TransferKind::Read, *target, Some(*offset), buffer.len()),
+            } => (
+                TransferKind::Read(*scope),
+                *target,
+                Some(*offset),
+                buffer.len(),
+            ),
             CompletedStorageTransfer::Write {
                 target,
                 offset,
@@ -297,16 +323,10 @@ impl StorageRequestIdentity {
             } => (TransferKind::Write, *target, Some(*offset), buffer.len()),
             CompletedStorageTransfer::Flush { target } => (TransferKind::Flush, *target, None, 0),
         };
-        if kind == self.kind
+        kind == self.kind
             && target == self.target
             && offset == self.offset
             && byte_count == self.byte_count
-            && information == self.byte_count
-        {
-            Ok(transfer)
-        } else {
-            Err(Error::DeviceIo)
-        }
     }
 }
 
