@@ -91,7 +91,7 @@ impl FileControlBlock {
         reason = "the attached FILE_OBJECT pins its FCB and owning share ledger"
     )]
     pub(crate) fn publish_share_attachment(&self, share: RetainedShareClass) {
-        if share == RetainedShareClass::DirectNamed {
+        if share == RetainedShareClass::Stream {
             // SAFETY: The installed FILE_OBJECT retains this FCB and its owning ledger.
             unsafe { self.owner.as_ref() }.publish_retained_share_attachment(NonNull::from(self));
         }
@@ -694,7 +694,7 @@ impl FileControlBlockOpenState {
 
     /// Removes the exact attached entitlement or an unqualified/unpublished share.
     pub(super) fn retire_retained_share(&mut self, share: RetainedShareClass) {
-        if share == RetainedShareClass::DirectNamed {
+        if share == RetainedShareClass::Stream {
             self.ready_retained_shares =
                 self.ready_retained_shares
                     .checked_sub(1)

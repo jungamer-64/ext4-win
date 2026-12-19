@@ -818,6 +818,14 @@ mod tests {
     }
 
     impl CommittedReadPass for UnavailableNamespace {
+        fn open_retained_link_identity(
+            &mut self,
+            _: DirectoryNodeId,
+            _: &ext4_core::Ext4Name,
+        ) -> ext4_core::Result<ext4_core::RetainedLinkIdentity> {
+            Err(ext4_core::Error::DeviceIo)
+        }
+
         fn load_access(&mut self, _: NodeId) -> ext4_core::Result<ext4_core::Ext4Access> {
             Err(ext4_core::Error::DeviceIo)
         }

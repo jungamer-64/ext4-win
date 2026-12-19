@@ -1435,7 +1435,13 @@ fn retained_sparse_extension_round_trips_and_reclaims_all_blocks() -> Result<()>
                 pass.write_retained_file(
                     &owner,
                     FileOffset::from_bytes(4094),
-                    b"abcdef",
+                    b"ab",
+                    ext4_core::RetainedWriteTimes::AUTOMATIC,
+                )?;
+                pass.write_retained_file(
+                    &owner,
+                    FileOffset::from_bytes(4096),
+                    b"cdef",
                     ext4_core::RetainedWriteTimes::AUTOMATIC,
                 )
             })?;

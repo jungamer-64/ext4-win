@@ -149,11 +149,6 @@ impl RetainedOwnerRows {
             })
     }
 
-    /// Identifies a current retained stream using the exact pinned FCB.
-    pub(super) fn contains_live_stream(&self, fcb: NonNull<FileControlBlock>) -> bool {
-        self.live_slot(fcb).is_some()
-    }
-
     /// Moves the unique owner into the synchronous actor pass, not a borrow into the slot array.
     fn loan_owner(
         &mut self,

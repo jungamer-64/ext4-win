@@ -792,12 +792,12 @@ pub(crate) enum OpenedNodeMode {
     ReparsePoint,
 }
 
-/// Which attached FILE_OBJECT can survive the private early unlink's restricted I/O path.
+/// Whether the attached FILE_OBJECT routes data through the regular stream ledger.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RetainedShareClass {
     /// This open uses ordinary linked paths, or its profile was not proved retainable.
     LinkedOnly,
-    /// This original open has direct regular-file transfers and an exact named CCB.
+    /// Cached, direct and paging transfers all use this FCB.
     Stream,
 }
 
@@ -1110,24 +1110,12 @@ pub(super) enum OpenedHandleKind {
 
 impl OpenedHandle {
     /// Captures the eligibility of this create before the prepared CCB can become visible.
-    pub(crate) fn with_retained_share(
-        mut self,
-        file_mode: crate::irp::CreateFileMode,
-        access: GrantedAccess,
-    ) -> Self {
+    pub(crate) fn with_retained_share(mut self, file_mode: crate::irp::CreateFileMode) -> Self {
         if matches!(self.kind, OpenedHandleKind::File { .. })
             && file_mode == crate::irp::CreateFileMode::Ordinary
             && self.state.node_mode() == OpenedNodeMode::Direct
-            && matches!(
-                &*self.state.location(),
-                OpenedLocation::DirectoryEntry { .. }
-            )
-            && matches!(self.state.data_transfer_mode(), DataTransferMode::Direct(_))
-            && self.state.create_deletion() == CreateDeletion::Retain
-            && access.as_raw() & (wdk_sys::FILE_READ_DATA | wdk_sys::FILE_WRITE_DATA) != 0
-            && access.regular_file_write_access() != RegularFileWriteAccess::AppendOnly
         {
-            self.state.retained_share = RetainedShareClass::DirectNamed;
+            self.state.retained_share = RetainedShareClass::Stream;
         }
         self
     }
@@ -1511,10 +1499,7 @@ impl<'owner> OpenedObject<'owner> {
             return Err(DriverError::NotSupported);
         };
         let stream = self.file_control_block();
-        if self.retained_share() != RetainedShareClass::DirectNamed
-            || stream.is_paging_file()
-            || stream.may_have_native_stream_residency()?
-        {
+        if self.retained_share() != RetainedShareClass::Stream || stream.is_paging_file() {
             return Err(DriverError::NotSupported);
         }
         if !origin.matches_allocation(file, stream.allocation_generation()) {

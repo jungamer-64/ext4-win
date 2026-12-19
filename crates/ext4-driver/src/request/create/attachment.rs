@@ -341,7 +341,7 @@ impl PendingFileControlBlockClaim {
                 policy.granted_access(),
                 normalized,
             )
-            .map(|handle| handle.with_retained_share(policy.file_mode(), policy.granted_access()))
+            .map(|handle| handle.with_retained_share(policy.file_mode()))
         })
     }
 

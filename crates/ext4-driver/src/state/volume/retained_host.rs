@@ -374,27 +374,18 @@ fn direct_actor_window(
     offset: FileOffset,
     retained: bool,
 ) -> DriverResult<(usize, [u8; 512], usize)> {
-    let mode = DataTransferMode::Direct(NoIntermediateTransfer::from_device(
-        access.storage_route().filesystem_control_device(),
-    )?);
     let stream = opened.stream();
     let mut suspensions = 0_usize;
     let (count, output) = read(access, disk, |pass, actor| {
         let mut output = [0; 512];
         let backing = actor
-            .regular_file_backing(stream, mode)
+            .regular_file_backing(stream)
             .map_err(|_| Error::DeviceIo)?;
-        assert_eq!(backing.is_retained(), retained);
+        assert_eq!(matches!(backing, RegularFileBacking::Retained(_)), retained);
         if retained {
             assert_eq!(
-                actor.regular_file_backing(stream, mode).err(),
+                actor.regular_file_backing(stream).err(),
                 Some(DriverError::DeviceBusy)
-            );
-            assert_eq!(
-                actor
-                    .regular_file_backing(stream, DataTransferMode::Cached)
-                    .err(),
-                Some(DriverError::NotSupported),
             );
         }
         match backing.read_window(pass, offset, &mut output) {
@@ -434,10 +425,6 @@ fn read_live_after_unlink(
     assert_eq!(
         crate::request::file_info::require_handle_read_progress(beyond),
         Err(DriverError::EndOfFile)
-    );
-    assert_eq!(
-        access.require_linked_regular_stream(opened.stream()),
-        Err(DriverError::NotSupported)
     );
     let replacement = create(access, disk, name, b"new stream")?;
     assert_ne!(original, replacement);
@@ -743,7 +730,7 @@ fn host_direct_overwrite(
     mode.validate_range(offset.bytes(), data.len())?;
     ordinary(access, disk, |pass, actor| {
         let RegularFileBacking::Retained(loan) = actor
-            .regular_file_backing(opened.stream(), mode)
+            .regular_file_backing(opened.stream())
             .map_err(core_from_driver)?
         else {
             return Err(Error::StaleReadContext);
@@ -947,7 +934,7 @@ fn claim_retained_host_unlink(
         ledger.host_admit_share(fcb)?;
         opened
             .stream()
-            .publish_share_attachment(RetainedShareClass::DirectNamed);
+            .publish_share_attachment(RetainedShareClass::Stream);
     }
 
     // A third share has passed native admission but not published its CCB. It cannot disappear
@@ -958,7 +945,7 @@ fn claim_retained_host_unlink(
     ledger.host_rollback_share(fcb);
     assert!(ledger.retained_cohort_ready(fcb));
 
-    // A cached CCB accounts for an active share, never for qualified attached membership.
+    // A special-use CCB cannot participate in ordinary stream routing.
     ledger.host_admit_share(fcb)?;
     opened
         .stream()
@@ -972,15 +959,16 @@ fn claim_retained_host_unlink(
     );
     drop(cached);
 
-    // A different in-flight stream worker also prevents arming while its explicit pin remains.
+    // A deferred stream pin extends ownership beyond the issuing cleanup.
     let worker = ledger.retain_regular_stream(fcb, opened.stream().node())?;
-    assert_eq!(arm(access, disk), Err(DriverError::NotSupported));
+    arm(access, disk)?;
+    ledger.clear_delete_pending(opened.fcb, &a, issuer);
     drop(worker);
 
     ledger.host_admit_share(fcb)?;
     opened
         .stream()
-        .publish_share_attachment(RetainedShareClass::DirectNamed);
+        .publish_share_attachment(RetainedShareClass::Stream);
     arm(access, disk)?;
     assert_eq!(
         ledger.host_admit_share(fcb),
@@ -1008,7 +996,7 @@ fn claim_retained_host_unlink(
         Some(DriverError::DeletePending)
     );
     assert_eq!(
-        ledger.host_cleanup_link(opened.fcb, &c, unrelated, RetainedShareClass::DirectNamed),
+        ledger.host_cleanup_link(opened.fcb, &c, unrelated, RetainedShareClass::Stream),
         super::super::FileCleanupDisposition::Retained
     );
     assert_eq!(
@@ -1029,7 +1017,7 @@ fn claim_retained_host_unlink(
         opened.fcb,
         &a,
         last_issuing_object,
-        RetainedShareClass::DirectNamed,
+        RetainedShareClass::Stream,
     ) else {
         return Err(DriverError::CannotDelete);
     };
@@ -1171,7 +1159,7 @@ fn retained_cleanup_redeems_only_the_issuing_file_object() -> DriverResult<()> {
                     opened.fcb,
                     &survivor,
                     b,
-                    RetainedShareClass::DirectNamed
+                    RetainedShareClass::Stream
                 ),
                 super::super::FileCleanupDisposition::Retained
             );

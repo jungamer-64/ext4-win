@@ -62,8 +62,7 @@ pub(crate) fn mdl(
 ) -> Result<Box<dyn CompletionOperation>, AdmitOperationError> {
     let check = match owned.request().with_active(|active| {
         let file = active.current_stack()?.file_object()?;
-        let opened = OpenedRegularFile::decode(file)?;
-        access.require_linked_regular_stream(opened.file_control_block())?;
+        OpenedRegularFile::decode(file)?;
         access
             .acquire_oplock_stream_lease(file)
             .map(OplockCheck::ordinary)
@@ -106,7 +105,6 @@ impl MdlOperation {
                 return Err(DriverError::InvalidParameter);
             }
             let opened = OpenedRegularFile::decode(file_object)?;
-            access.require_linked_regular_stream(opened.file_control_block())?;
             let lease = access.acquire_file_object_cache_lease(file_object)?;
             if matches!(opened.data_transfer_mode(), DataTransferMode::Direct(_)) {
                 return Err(DriverError::InvalidParameter);

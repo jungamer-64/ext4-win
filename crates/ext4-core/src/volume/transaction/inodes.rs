@@ -112,6 +112,38 @@ impl StagedInodes {
         Ok((InodeEdit { position, id }, working))
     }
 
+    /// Each subsequent transfer window starts from the previous window's accepted image.
+    /// # Errors
+    /// Rejects a different allocation, non-orphan predecessor or overlapping edit.
+    pub(super) fn edit_retained(
+        &mut self,
+        owner: &super::RetainedFile,
+    ) -> Result<(InodeEdit, LiveInodeRecord)> {
+        let id = owner.file().inode();
+        let (position, slot) = self
+            .records
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| slot.record.id() == id)
+            .ok_or(Error::InvalidInode)?;
+        let StagedInodeRecord::Recovering(
+            crate::volume::inode_record::RecoverableOrphanInode::Unlinked(raw),
+        ) = &slot.record
+        else {
+            return Err(Error::InvalidInode);
+        };
+        if !matches!(slot.admission, InodeEditAdmission::Available)
+            || !owner
+                .origin()
+                .matches_allocation(owner.file(), raw.generation()?)
+        {
+            return Err(Error::InvalidInode);
+        }
+        let working = LiveInodeRecord::retained(raw.try_clone_record()?)?;
+        slot.admission = InodeEditAdmission::Editing;
+        Ok((InodeEdit { position, id }, working))
+    }
+
     /// Accepts the live successor or its terminal retirement.
     /// # Errors
     /// Rejects a successor of a different identity or a token without its active predecessor.

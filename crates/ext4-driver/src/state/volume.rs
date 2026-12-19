@@ -1518,10 +1518,10 @@ impl MountedVolumeAccess<'_> {
         self.storage_access().begin_key_removal()
     }
 
-    /// Rechecks the narrow private retained-cleanup profile, not a native rundown proof.
+    /// Rechecks stream identity and share admission before zero-link publication.
     /// # Errors
-    /// Refuses reversible close/freeze or unhealthy media, a foreign/replaced stream, paging-file
-    /// or allocation ownership, or observed cache/section residency. Starts no lower work.
+    /// Refuses reversible close/freeze or unhealthy media, a foreign/replaced stream, a paging file
+    /// or an incompatible share. Native residency delays reclamation.
     pub(crate) fn require_retained_cleanup(
         &self,
         stream: &FileControlBlock,
@@ -1548,8 +1548,6 @@ impl MountedVolumeAccess<'_> {
             .file_control_blocks
             .retained_cohort_ready(NonNull::from(stream))
             || stream.is_paging_file()
-            || stream.has_allocation_reservation()
-            || stream.may_have_native_stream_residency()?
         {
             return Err(DriverError::NotSupported);
         }

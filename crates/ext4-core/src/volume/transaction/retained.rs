@@ -537,15 +537,31 @@ impl MutationResolvePass<'_, '_, '_> {
         times: RetainedWriteTimes,
     ) -> Result<()> {
         self.edit(|pass| {
-            let mut record = file.load(&mut pass.mutation.volume)?;
-            if pass.mutation.inode_updates.find(file.inode).is_some() {
-                return Err(Error::InvalidInode);
+            if pass.mutation.inode_updates.find(file.inode).is_none() {
+                let record = file.load(&mut pass.mutation.volume)?;
+                if bytes.is_empty() {
+                    return Ok(());
+                }
+                pass.mutation
+                    .register_zero_on_deallocation_for_staging(&record)?;
+                pass.mutation
+                    .inode_updates
+                    .insert(StagedInodeRecord::Recovering(record.into_unlinked()?))?;
+            } else if pass
+                .mutation
+                .volume
+                .published_epoch()
+                .is_none_or(|epoch| epoch.mount != file.mount)
+            {
+                return Err(Error::StaleReadContext);
             }
+            let (edit, mut record) = pass.mutation.inode_updates.edit_retained(file)?;
             if bytes.is_empty() {
-                return Ok(());
+                return pass
+                    .mutation
+                    .inode_updates
+                    .finish_retained_edit(edit, record.into_unlinked()?);
             }
-            pass.mutation
-                .register_zero_on_deallocation_for_staging(&record)?;
             pass.stage_file_payload(&mut record, offset, bytes, None)?;
             if let Some(attribute) = &file.attribute {
                 attribute.apply(&mut pass.mutation, &mut record)?;
@@ -554,7 +570,7 @@ impl MutationResolvePass<'_, '_, '_> {
             orphan.touch_retained_contents(pass.now, times)?;
             pass.mutation
                 .inode_updates
-                .insert(StagedInodeRecord::Recovering(orphan))
+                .finish_retained_edit(edit, orphan)
         })
     }
 

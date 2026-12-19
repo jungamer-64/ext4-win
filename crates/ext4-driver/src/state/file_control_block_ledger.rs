@@ -481,6 +481,19 @@ impl Drop for DeferredStreamLease {
 }
 
 impl PagingStreamLease {
+    /// Selects the exact stream referenced by this paging request even after handle cleanup.
+    /// # Errors
+    /// Rejects a mismatched FILE_OBJECT or retired FCB.
+    #[expect(
+        unsafe_code,
+        reason = "the paging lease pins this exact ledger entry until the returned borrow ends"
+    )]
+    pub(crate) fn stream(&self, object: ActiveFileObject<'_>) -> DriverResult<&FileControlBlock> {
+        self.file(object)?;
+        // SAFETY: The deferred stream lease holds the validated FCB across the borrow.
+        Ok(unsafe { self.retained.fcb.as_ref() })
+    }
+
     /// Revalidates the retained allocation before addressing ext4 from a resumed paging request.
     /// # Errors
     ///
@@ -501,13 +514,7 @@ impl PagingStreamLease {
         let tables = owner.lock.acquire();
         let table = &tables.table;
         match table.current_node(self.retained.fcb)? {
-            NodeId::File(file) => {
-                if table.retained.contains_live_stream(self.retained.fcb) {
-                    Err(DriverError::NotSupported)
-                } else {
-                    Ok(file)
-                }
-            }
+            NodeId::File(file) => Ok(file),
             NodeId::Directory(_) | NodeId::Symlink(_) => {
                 Err(DriverError::from(ext4_core::Error::WrongInodeKind))
             }
@@ -1232,17 +1239,14 @@ impl FileControlBlockLedger {
 
     /// Arms the exact private link only if the cohort and its idle stream still qualify.
     /// # Errors
-    /// An immature/incompatible open, deferred worker or another armed unlink prevents arming.
+    /// An incomplete or incompatible open or another armed unlink prevents arming.
     pub(super) fn arm_retained_file_delete(
         &self,
         fcb: NonNull<FileControlBlock>,
         pending: PendingFileDeletion,
     ) -> DriverResult<()> {
         self.with_open_state_projection(fcb, |state| {
-            if !state.retained_cohort_ready()
-                || !state.has_active_handle()
-                || !state.volume_lock_ready()
-            {
+            if !state.retained_cohort_ready() || !state.has_active_handle() {
                 return Err(DriverError::NotSupported);
             }
             state.locations.arm_retained_file_delete(pending)
