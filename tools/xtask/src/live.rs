@@ -9,7 +9,7 @@ pub(crate) use owner::{
     read_remount_payload, verify_live_vhdx,
 };
 #[cfg(windows)]
-pub(crate) use owner::{benchmark_mount, benchmark_multi_file};
+pub(crate) use owner::{benchmark_build, benchmark_mount, benchmark_multi_file};
 #[cfg(not(windows))]
 use std::{ffi::OsStr, io, path::Path};
 /// Who establishes Driver Verifier coverage for each image load.
@@ -55,6 +55,12 @@ pub(crate) fn prepare_live_vhdx(root: &Path, _id: &OsStr) -> TaskResult<()> {
 /// Always returns Unsupported outside Windows.
 #[cfg(not(windows))]
 pub(crate) fn benchmark_multi_file(root: &Path) -> TaskResult<()> {
+    check_live_driver_host(root)
+}
+/// # Errors
+/// Requires native Windows build tools and a loaded ext4win image.
+#[cfg(not(windows))]
+pub(crate) fn benchmark_build(root: &Path, _id: &OsStr) -> TaskResult<()> {
     check_live_driver_host(root)
 }
 /// Rejects mount benchmarking outside a live Windows host.

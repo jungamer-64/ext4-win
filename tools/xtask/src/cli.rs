@@ -13,8 +13,8 @@ use crate::{
         verify_retained_internal_interop, verify_ro_interop,
     },
     live::{
-        VerifierPlan, benchmark_mount, benchmark_multi_file, check_live_driver_host,
-        cleanup_live_vhdx_session, prepare_live_vhdx, verify_live_vhdx,
+        VerifierPlan, benchmark_build, benchmark_mount, benchmark_multi_file,
+        check_live_driver_host, cleanup_live_vhdx_session, prepare_live_vhdx, verify_live_vhdx,
     },
     process::repository_root,
     production::verify_production_driver,
@@ -24,6 +24,8 @@ use std::{env, ffi::OsStr, io, process::ExitCode};
 /// One supported host workflow.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Task {
+    /// Builds the driver from its signed source snapshot on its own mounted volume.
+    BenchmarkBuild,
     /// Measures multi-file random I/O on an identity-bound disposable live session.
     BenchmarkMultiFile,
     /// Measures mount phases against reusable disposable ext4 fixtures.
@@ -82,7 +84,9 @@ impl Task {
         if argument == crate::live::READ_REMOUNT_PAYLOAD {
             return Some(Self::ReadRemountPayload);
         }
-        if argument == "benchmark-multi-file" {
+        if argument == "benchmark-build" {
+            Some(Self::BenchmarkBuild)
+        } else if argument == "benchmark-multi-file" {
             Some(Self::BenchmarkMultiFile)
         } else if argument == "benchmark-mount" {
             Some(Self::BenchmarkMount)
@@ -193,6 +197,10 @@ fn execute() -> TaskResult<()> {
             let session_id = task_argument.as_deref().ok_or_else(usage_error)?;
             cleanup_live_vhdx_session(&repository_root, session_id)
         }
+        Task::BenchmarkBuild => {
+            let session_id = task_argument.as_deref().ok_or_else(usage_error)?;
+            benchmark_build(&repository_root, session_id)
+        }
         Task::BenchmarkMount => {
             let path = task_argument.as_deref().ok_or_else(usage_error)?;
             benchmark_mount(&repository_root, std::path::Path::new(path))
@@ -249,6 +257,7 @@ fn execute() -> TaskResult<()> {
                 | Task::VerifyHostedDriverLoad
                 | Task::CleanupDriverLoadSession
                 | Task::CleanupLiveVhdxSession
+                | Task::BenchmarkBuild
                 | Task::BenchmarkMount
                 | Task::PrepareLiveVhdx
                 | Task::VerifyLiveVhdx(_)
@@ -269,7 +278,7 @@ fn execute() -> TaskResult<()> {
 fn usage_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: cargo xtask <verify-portable|verify-windows-host|verify-driver|verify-fuzz-replay|fuzz|verify-journal-interop|verify-retained-internal-interop|verify-ro-interop|verify-htree-interop|verify-journal-fixture-provenance|verify-production-driver|check-hosted-driver-host|prepare-hosted-driver-load SESSION_ID|verify-hosted-driver-load SESSION_ID|cleanup-driver-load-session SESSION_ID|quiesce-driver-mounts SESSION_ID|prepare-driver-unload SESSION_ID|resolve-driver-store-image OEM_INF|check-live-driver-host|prepare-live-vhdx SESSION_ID|verify-live-vhdx SESSION_ID|verify-live-vhdx-boot-verifier SESSION_ID|benchmark-multi-file|benchmark-mount FIXTURE_DIR|cleanup-live-vhdx-session SESSION_ID>",
+        "usage: cargo xtask <verify-portable|verify-windows-host|verify-driver|verify-fuzz-replay|fuzz|verify-journal-interop|verify-retained-internal-interop|verify-ro-interop|verify-htree-interop|verify-journal-fixture-provenance|verify-production-driver|check-hosted-driver-host|prepare-hosted-driver-load SESSION_ID|verify-hosted-driver-load SESSION_ID|cleanup-driver-load-session SESSION_ID|quiesce-driver-mounts SESSION_ID|prepare-driver-unload SESSION_ID|resolve-driver-store-image OEM_INF|check-live-driver-host|prepare-live-vhdx SESSION_ID|verify-live-vhdx SESSION_ID|verify-live-vhdx-boot-verifier SESSION_ID|benchmark-build SESSION_ID|benchmark-multi-file|benchmark-mount FIXTURE_DIR|cleanup-live-vhdx-session SESSION_ID>",
     )
 }
 
@@ -284,6 +293,10 @@ mod tests {
     /// Every documented workflow has one exact name and ambiguous names remain rejected.
     #[test]
     fn task_parser_accepts_only_documented_commands() {
+        assert_eq!(
+            Task::parse(OsStr::new("benchmark-build")),
+            Some(Task::BenchmarkBuild)
+        );
         assert_eq!(
             Task::parse(OsStr::new("benchmark-multi-file")),
             Some(Task::BenchmarkMultiFile)

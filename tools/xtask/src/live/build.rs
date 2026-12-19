@@ -1,0 +1,412 @@
+//! The workspace lives on the ext4 drive. Mount the same volume at Cargo's
+//! target triple so only host tools (build scripts and proc macros) need to
+//! execute from the runner filesystem. New ext4 files have mode 0644.
+use super::{
+    LiveState, LiveWorkload, VerifierObservation, VerifierPlan, activate_driver,
+    attach_wsl_partition, attachment, check_live_driver_host, cleanup_bound_driver,
+    cleanup_live_vhdx_session, configure_identity, dismount_filesystem, finish_wsl,
+    mount_namespace, observe_verifier, prepare_bound_session, remove_namespace,
+    require_clean_superblock, require_drive_letter, scope, wait_removed, wsl, wsl_words,
+};
+use crate::{
+    TaskResult,
+    cargo::RepositoryCargo,
+    driver_load,
+    process::{combine_verification_and_cleanup, run_checked_output, sha256_file},
+    production::{SourceSnapshot, build_verified_production_bundle},
+    session::{Operation, Phase, Session, SessionId},
+    storage, windows,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    ffi::OsStr,
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Instant,
+};
+
+/// Shared by the mount binding and Cargo's host/target split.
+pub(super) const TARGET: &str = "x86_64-pc-windows-msvc";
+/// Path relative to the root of the partition, also used for the offline readback.
+const IMAGE: &str = "debug/ext4win.dll";
+
+/// # Errors
+/// Only a clean, writable root owned by the fixture creator can host both trees.
+fn format_volume(session: &mut Session<LiveState>) -> TaskResult<()> {
+    let partition = attach_wsl_partition(session)?;
+    session.publish(Phase::Intent(Operation::Format))?;
+    wsl_words(&[
+        "--exec",
+        "mke2fs",
+        "-t",
+        "ext4",
+        "-F",
+        "-b",
+        "4096",
+        "-O",
+        "metadata_csum,64bit,dir_index",
+        "-E",
+        "root_owner=1000:100",
+        &partition,
+    ])?;
+    require_clean_superblock(&wsl_words(&[
+        "--exec", "debugfs", "-R", "stats -h", &partition,
+    ])?)?;
+    session.publish(Phase::Observed(Operation::Format))?;
+    finish_wsl(session, wsl)
+}
+
+/// # Errors
+/// Retains cleanup responsibility on a locked host build directory or metadata file.
+pub(super) fn remove_host_outputs(directory: &Path) -> io::Result<()> {
+    for result in [
+        fs::remove_dir_all(directory.join("debug")),
+        fs::remove_file(directory.join(".rustc_info.json")),
+    ] {
+        if let Err(error) = result
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// # Errors
+/// Returns preflight, session, measurement, readback or cleanup errors. Only
+/// completed sessions publish a timing report outside the disposable volume.
+pub(crate) fn benchmark_build(root: &Path, id: &OsStr) -> TaskResult<()> {
+    let session_id = SessionId::parse(id)?;
+    check_live_driver_host(root)?;
+    let bundle = build_verified_production_bundle(root)?;
+    prepare_bound_session(
+        root,
+        LiveWorkload::DriverBuild,
+        session_id.clone(),
+        &bundle,
+        format_volume,
+    )?;
+    let operation = (|| -> TaskResult<_> {
+        let mut session: Session<LiveState> =
+            Session::load(root, "live-vhdx-sessions", &session_id)?;
+        let report = measure(root, &mut session, bundle.source)?;
+        Ok((session.directory().join("build-timing.json"), report))
+    })();
+    let (path, report) =
+        combine_verification_and_cleanup(operation, cleanup_live_vhdx_session(root, id))?;
+    fs::File::create_new(path)?.write_all(&serde_json::to_vec_pretty(&report)?)?;
+    println!("ext4win build benchmark: {report}");
+    Ok(())
+}
+
+/// # Errors
+/// Rejects a changed disk, drive letter, directory mount, image or filesystem.
+fn measure(
+    root: &Path,
+    session: &mut Session<LiveState>,
+    source: SourceSnapshot,
+) -> TaskResult<Value> {
+    let verifier = VerifierPlan::Runtime;
+    let artifact = activate_driver(root, session, verifier)?;
+    let mount = mount_namespace(session)?;
+    let volume = session
+        .state()
+        .volume()
+        .ok_or_else(|| io::Error::other("missing build volume"))?
+        .to_owned();
+    let drive = require_drive_letter(&volume, Instant::now())?;
+    let check_mounts = || -> TaskResult<()> {
+        let mut target = mount.as_os_str().to_owned();
+        target.push("\\");
+        for path in [drive.as_path(), Path::new(&target)] {
+            if !windows_host::volume_at_mount(path)?.eq_ignore_ascii_case(&volume) {
+                return Err(
+                    io::Error::other("Cargo path no longer targets the session volume").into(),
+                );
+            }
+        }
+        Ok(())
+    };
+    check_mounts()?;
+    configure_identity(session)?;
+    session.publish(Phase::Intent(Operation::FilesystemIo))?;
+    let workspace = drive.join("src");
+    source.stage(root, &workspace)?;
+    let cargo = RepositoryCargo::admit(&workspace)?;
+    let version = run_checked_output(cargo.command(&["-Vv"]), "benchmark Cargo version")?;
+    let clean = time_build(&cargo, session.directory(), &workspace, Build::Clean)?;
+    let unchanged = time_build(&cargo, session.directory(), &workspace, Build::Unchanged)?;
+    check_mounts()?;
+    storage::validate(&scope(session)?)?;
+    let image = mount.join(IMAGE);
+    let digest = sha256_file(&image)?;
+    let report = json!({
+        "session_id": session.id().as_str(), "artifact_id": artifact,
+        "source_snapshot_sha256": source.hex_digest()?, "volume": volume,
+        "workspace": workspace, "target_mount": mount, "target": TARGET, "profile": "dev",
+        "cargo": core::str::from_utf8(&version.stdout)?, "clean": clean, "unchanged": unchanged,
+        "image": IMAGE, "image_bytes": fs::metadata(&image)?.len(), "image_sha256": digest,
+    });
+    session.publish(Phase::Observed(Operation::FilesystemIo))?;
+    observe_verifier(session, VerifierObservation::BeforeAttachedUnload, verifier)?;
+    let mut driver = driver_load::quiesce_session(root, session.id())?;
+    dismount_filesystem(session)?;
+    remove_namespace(session)?;
+    attachment(session, false)?;
+    wait_removed(session)?;
+    driver.prepare_unload()?;
+    cleanup_bound_driver(root, session)?;
+    verify_image(session, &digest)?;
+    Ok(report)
+}
+
+/// Hash inside Linux so the linked image does not pass through the bounded diagnostic pipe.
+/// # Errors
+/// Rejects unclean metadata or any difference from the image read through ext4win.
+fn verify_image(session: &mut Session<LiveState>, expected: &str) -> TaskResult<()> {
+    let partition = attach_wsl_partition(session)?;
+    session.publish(Phase::Intent(Operation::InspectFilesystem))?;
+    require_clean_superblock(&wsl_words(&[
+        "--exec", "debugfs", "-R", "stats -h", &partition,
+    ])?)?;
+    wsl_words(&["--exec", "e2fsck", "-f", "-n", &partition])?;
+    let digest = wsl_words(&[
+        "--exec",
+        "bash",
+        "-o",
+        "pipefail",
+        "-ec",
+        r#"debugfs -R "cat /$1" "$2" | sha256sum"#,
+        "build-readback",
+        IMAGE,
+        &partition,
+    ])?;
+    if !digest
+        .split_whitespace()
+        .next()
+        .is_some_and(|hash| hash.eq_ignore_ascii_case(expected))
+    {
+        return Err(io::Error::other("Linux readback differs from the linked driver").into());
+    }
+    session.publish(Phase::Observed(Operation::InspectFilesystem))?;
+    finish_wsl(session, wsl)
+}
+
+/// Expected Cargo reuse on the same source and target paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Build {
+    /// No prior target tree is permitted.
+    Clean,
+    /// Observe any unexpected recompilation without modifying an input.
+    Unchanged,
+}
+
+/// Cargo units include both target libraries and host tools.
+#[derive(Debug, Serialize)]
+struct Sample {
+    /// Wall time from process launch through exit, excluding evidence checks.
+    elapsed_ms: f64,
+    /// Actual work reported by the compiler, including dependencies.
+    rebuilt_units: usize,
+    /// Whether Cargo linked the driver during this invocation.
+    driver_rebuilt: bool,
+}
+
+/// # Errors
+/// Rejects pre-existing clean outputs, failed compilation or an unproven link.
+fn time_build(
+    cargo: &RepositoryCargo,
+    directory: &Path,
+    workspace: &Path,
+    phase: Build,
+) -> TaskResult<Sample> {
+    let target = directory.join(TARGET);
+    let image = target.join(IMAGE);
+    if phase == Build::Clean
+        && (target.join("debug").try_exists()? || directory.join("debug").try_exists()?)
+    {
+        return Err(io::Error::other("clean build requires empty host and target outputs").into());
+    }
+    let mut command = cargo.command(&[
+        "build",
+        "--frozen",
+        "--package",
+        "ext4win",
+        "--lib",
+        "--target",
+        TARGET,
+        "--message-format=json-render-diagnostics",
+        "--target-dir",
+    ]);
+    let target_dir = windows::tool_path(directory.as_os_str())?;
+    if Path::new(&target_dir).canonicalize()? != directory {
+        return Err(io::Error::other("MSVC target path changed the session directory").into());
+    }
+    command
+        .arg(target_dir)
+        .env_remove(artifact_identity::ENVIRONMENT)
+        .env("CARGO_NET_OFFLINE", "true")
+        .stderr(Stdio::inherit());
+    println!("ext4win {phase:?} build: {command:?}");
+    let start = Instant::now();
+    let output = run_checked_output(command, "ext4win development build")?;
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let sample = receipt(&output.stdout, workspace, &image, elapsed_ms)?;
+    if phase == Build::Clean && !sample.driver_rebuilt {
+        return Err(io::Error::other("Cargo reused the driver during a clean build").into());
+    }
+    println!("{phase:?}: {sample:?}");
+    Ok(sample)
+}
+
+/// Build scripts and the linked library can share a manifest.
+#[derive(Deserialize)]
+struct CargoTarget {
+    name: String,
+    kind: Vec<String>,
+}
+
+/// Only completed Cargo streams can establish which target was rebuilt.
+#[derive(Deserialize)]
+#[serde(tag = "reason", rename_all = "kebab-case")]
+enum Message {
+    CompilerArtifact {
+        manifest_path: PathBuf,
+        target: CargoTarget,
+        filenames: Vec<PathBuf>,
+        fresh: bool,
+    },
+    BuildFinished {
+        success: bool,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// # Errors
+/// Requires one driver cdylib from the staged manifest, its nonempty linked
+/// output under the target mount and successful completion of Cargo's stream.
+fn receipt(stdout: &[u8], workspace: &Path, image: &Path, elapsed_ms: f64) -> TaskResult<Sample> {
+    let manifest = workspace
+        .join("crates/ext4-driver/Cargo.toml")
+        .canonicalize()?;
+    let expected = image.canonicalize()?;
+    let mut driver = None;
+    let mut rebuilt_units = 0_usize;
+    let mut finished = false;
+    for line in core::str::from_utf8(stdout)?.lines() {
+        if finished {
+            return Err(io::Error::other("unexpected data after Cargo completion").into());
+        }
+        let row: Message = serde_json::from_str(line)?;
+        let Message::CompilerArtifact {
+            manifest_path,
+            target,
+            filenames,
+            fresh,
+        } = row
+        else {
+            if let Message::BuildFinished { success } = row {
+                if !success {
+                    return Err(io::Error::other("Cargo reported an unsuccessful build").into());
+                }
+                finished = true;
+            }
+            continue;
+        };
+        if !fresh {
+            rebuilt_units = rebuilt_units
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("Cargo unit count overflow"))?;
+        }
+        if target.name != "ext4win" || target.kind != ["cdylib"] {
+            continue;
+        }
+        if manifest_path.canonicalize()? != manifest
+            || !filenames.iter().any(|file| {
+                file.file_name() == image.file_name()
+                    && file.canonicalize().is_ok_and(|path| path == expected)
+            })
+            || driver.replace(!fresh).is_some()
+        {
+            return Err(io::Error::other("unexpected or duplicate ext4win build artifact").into());
+        }
+    }
+    let metadata = fs::metadata(image)?;
+    if !finished || !metadata.is_file() || metadata.len() == 0 {
+        return Err(io::Error::other("incomplete Cargo build or empty driver").into());
+    }
+    Ok(Sample {
+        elapsed_ms,
+        rebuilt_units,
+        driver_rebuilt: driver.ok_or_else(|| io::Error::other("Cargo omitted the driver"))?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::{create_task_directory, remove_task_directory};
+
+    /// Use a dependency-free cdylib so the portable Windows gate can exercise
+    /// real Cargo output placement and freshness without requiring a WDK.
+    /// # Errors
+    /// Reports an incorrect rebuild, a reused clean directory or an unbound receipt.
+    #[test]
+    fn build_evidence_tracks_the_staged_driver() -> TaskResult<()> {
+        let temp = std::env::temp_dir();
+        let dir = create_task_directory(&temp, "ext4win-build")?;
+        let result = (|| -> TaskResult<()> {
+            let workspace = dir.join("src");
+            let package = workspace.join("crates/ext4-driver");
+            fs::create_dir_all(package.join("src"))?;
+            fs::write(
+                workspace.join("Cargo.toml"),
+                "[workspace]\nmembers=['crates/ext4-driver']\nresolver='3'\n",
+            )?;
+            fs::write(
+                package.join("Cargo.toml"),
+                "[package]\nname='ext4win'\nversion='0.0.0'\nedition='2024'\n[lib]\ncrate-type=['cdylib']\n",
+            )?;
+            fs::write(package.join("src/lib.rs"), "")?;
+            let cargo = RepositoryCargo::admit(&workspace)?;
+            run_checked_output(
+                cargo.command(&["generate-lockfile", "--offline"]),
+                "fixture lockfile",
+            )?;
+            let target = dir.canonicalize()?;
+            let clean = time_build(&cargo, &target, &workspace, Build::Clean)?;
+            let unchanged = time_build(&cargo, &target, &workspace, Build::Unchanged)?;
+            if !clean.driver_rebuilt
+                || clean.rebuilt_units != 1
+                || unchanged.driver_rebuilt
+                || unchanged.rebuilt_units != 0
+                || time_build(&cargo, &target, &workspace, Build::Clean).is_ok()
+            {
+                return Err(io::Error::other("incorrect Cargo rebuild evidence").into());
+            }
+            let image = target.join(TARGET).join(IMAGE);
+            let other = dir.join("ext4win.dll");
+            fs::write(&other, b"unrelated output")?;
+            let unrelated = json!({
+                "reason":"compiler-artifact","target":{"name":"ext4win","kind":["cdylib"]},
+                "manifest_path":package.join("Cargo.toml"),"filenames":[other],"fresh":false,
+            });
+            let stream = format!(
+                "{unrelated}\n{}",
+                json!({"reason":"build-finished","success":true})
+            );
+            if receipt(stream.as_bytes(), &workspace, &image, 1.0).is_ok() {
+                return Err(io::Error::other("unrelated driver accepted").into());
+            }
+            Ok(())
+        })();
+        combine_verification_and_cleanup(
+            result,
+            remove_task_directory(&temp, &dir, "ext4win-build"),
+        )
+    }
+}

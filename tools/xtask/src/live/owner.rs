@@ -26,6 +26,9 @@ use std::{
 
 #[path = "benchmark.rs"]
 mod benchmark;
+#[path = "build.rs"]
+mod build;
+pub(crate) use build::benchmark_build;
 #[path = "mount_timing.rs"]
 mod mount_timing;
 #[path = "workloads.rs"]
@@ -38,6 +41,8 @@ enum LiveWorkload {
     Assurance,
     /// Independent random-I/O dataset and repeated native measurements.
     RandomIo,
+    /// Cargo's target triple directory is the partition's Windows mount point.
+    DriverBuild,
     /// Repeated native mount timing, using the captured fixture for the selected scenario.
     MountBenchmark(MountBenchmarkWorkload),
 }
@@ -616,7 +621,7 @@ fn create_storage(session: &mut Session<LiveState>, workload: LiveWorkload) -> T
     let bytes = match workload {
         LiveWorkload::Assurance
         | LiveWorkload::MountBenchmark(MountBenchmarkWorkload::Recovery) => 268_435_456_u64,
-        LiveWorkload::RandomIo => 2_147_483_648,
+        LiveWorkload::RandomIo | LiveWorkload::DriverBuild => 2_147_483_648,
         LiveWorkload::MountBenchmark(MountBenchmarkWorkload::Sparse) => 4_294_967_296,
     };
     windows::management(
@@ -754,9 +759,9 @@ fn remove_fixture_image(session: &Session<LiveState>) -> TaskResult<()> {
 fn format_storage(
     session: &mut Session<LiveState>,
     helper: &Path,
-    workload: LiveWorkload,
     seed: Option<&Path>,
 ) -> TaskResult<()> {
+    let workload = session.state().workload;
     let partition = attach_wsl_partition(session)?;
     session.publish(Phase::Intent(Operation::Format))?;
     if let Some(seed) = seed
@@ -1136,7 +1141,7 @@ fn finish_wsl(
 /// can expose the volume GUID sooner than the asynchronous letter assignment.
 /// # Errors
 /// Returns lookup failures, a different target or a missing automatic assignment.
-fn require_drive_letter(volume: &str, start: Instant) -> TaskResult<()> {
+fn require_drive_letter(volume: &str, start: Instant) -> TaskResult<PathBuf> {
     loop {
         for path in windows_host::volume_mount_paths(volume)? {
             if matches!(
@@ -1147,7 +1152,7 @@ fn require_drive_letter(volume: &str, start: Instant) -> TaskResult<()> {
                     return Err(io::Error::other("drive root targets a different volume").into());
                 }
                 println!("automatic drive letter for {volume}: {}", path.display());
-                return Ok(());
+                return Ok(path);
             }
         }
         if start.elapsed() >= Duration::from_secs(30) {
@@ -1157,6 +1162,14 @@ fn require_drive_letter(volume: &str, start: Instant) -> TaskResult<()> {
             .into());
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Recovery must derive the same mount path even if the driver is no longer loaded.
+fn namespace_path(session: &Session<LiveState>) -> PathBuf {
+    match session.state().workload {
+        LiveWorkload::DriverBuild => session.directory().join(build::TARGET),
+        _ => session.directory().join("mount"),
     }
 }
 
@@ -1184,7 +1197,7 @@ fn mount_namespace(session: &mut Session<LiveState>) -> TaskResult<PathBuf> {
     storage::validate(&scope(session)?)?;
     session.state_mut().observe_volume(volume.clone())?;
     session.publish(Phase::Intent(Operation::MountNamespace))?;
-    let mount = session.directory().join("mount");
+    let mount = namespace_path(session);
     fs::create_dir(&mount)?;
     let mut command = Command::new("mountvol.exe");
     command.arg(&mount).arg(volume);
@@ -1196,7 +1209,7 @@ fn mount_namespace(session: &mut Session<LiveState>) -> TaskResult<PathBuf> {
 /// # Errors
 /// Returns changed volume targets, namespace withdrawal or empty-directory removal failures.
 fn remove_namespace(session: &mut Session<LiveState>) -> TaskResult<()> {
-    let mount = session.directory().join("mount");
+    let mount = namespace_path(session);
     let metadata = match fs::symlink_metadata(&mount) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1965,7 +1978,7 @@ fn cleanup_bound_driver(root: &Path, session: &mut Session<LiveState>) -> TaskRe
 /// Returns identity changes, unresolved WSL/volume state or mandatory resource finalization failures.
 fn cleanup(root: &Path, session: &mut Session<LiveState>) -> TaskResult<()> {
     if session.phase() == Phase::Complete {
-        if vhdx(session).exists() || session.directory().join("mount").exists() {
+        if vhdx(session).exists() || namespace_path(session).exists() {
             return Err(io::Error::other("completed session has new storage or namespace state; no cleanup authority is retained").into());
         }
         return Ok(());
@@ -1997,6 +2010,9 @@ fn cleanup(root: &Path, session: &mut Session<LiveState>) -> TaskResult<()> {
         session.publish(Phase::Observed(Operation::RemoveVhdx))?;
     }
     release_runtime_verifier(session)?;
+    if matches!(session.state().workload, LiveWorkload::DriverBuild) {
+        build::remove_host_outputs(session.directory())?;
+    }
     session.publish(Phase::Complete)
 }
 
@@ -2041,7 +2057,9 @@ pub(crate) fn benchmark_mount(root: &Path, fixtures: &Path) -> TaskResult<()> {
         let workload = LiveWorkload::MountBenchmark(scenario);
         let seed = fixtures.join(image);
         let id = SessionId::create(root)?;
-        prepare_bound_session(root, workload, id.clone(), &helper, &bundle, Some(&seed))?;
+        prepare_bound_session(root, workload, id.clone(), &bundle, |session| {
+            format_storage(session, &helper, Some(&seed))
+        })?;
         let measurement = measure_mount_session(root, &id, scenario, &seed);
         let cleanup = cleanup_live_vhdx_session(root, OsStr::new(id.as_str()));
         combine_verification_and_cleanup(measurement, cleanup)?;
@@ -2149,7 +2167,9 @@ fn prepare_session(root: &Path, workload: LiveWorkload, id: SessionId) -> TaskRe
     check_live_driver_host(root)?;
     let helper = fixture::executable(root)?;
     let bundle = build_verified_production_bundle(root)?;
-    prepare_bound_session(root, workload, id, &helper, &bundle, None)
+    prepare_bound_session(root, workload, id, &bundle, |session| {
+        format_storage(session, &helper, None)
+    })
 }
 
 /// Prepares disposable storage and admits a bundle already verified for these sources.
@@ -2159,9 +2179,8 @@ fn prepare_bound_session(
     root: &Path,
     workload: LiveWorkload,
     id: SessionId,
-    helper: &Path,
     bundle: &VerifiedProductionBundle,
-    seed: Option<&Path>,
+    format: impl FnOnce(&mut Session<LiveState>) -> TaskResult<()>,
 ) -> TaskResult<()> {
     println!("live VHDX session: {}", id.as_str());
     let state = LiveState {
@@ -2175,7 +2194,7 @@ fn prepare_bound_session(
     let mut session = Session::create(root, "live-vhdx-sessions", id, state)?;
     let operation = (|| {
         create_storage(&mut session, workload)?;
-        format_storage(&mut session, helper, workload, seed)?;
+        format(&mut session)?;
         attachment(&mut session, true)?;
         let scope = scope(&session)?;
         storage::validate(&scope)?;

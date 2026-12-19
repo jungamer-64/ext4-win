@@ -15,18 +15,23 @@ use std::{
 /// # Errors
 /// Returns non-Unicode input rather than changing the selected resource identity.
 pub(crate) fn literal(value: &OsStr) -> io::Result<String> {
+    Ok(format!("'{}'", tool_path(value)?.replace('\'', "''")))
+}
+/// MSVC include search and PowerShell providers require ordinary drive or UNC spelling.
+/// # Errors
+/// Rejects paths that cannot be represented in a Unicode command.
+pub(crate) fn tool_path(value: &OsStr) -> io::Result<String> {
     let value = value.to_str().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "management paths must be valid Unicode",
+            "tool paths must be valid Unicode",
         )
     })?;
-    let value = if let Some(tail) = value.strip_prefix("\\\\?\\UNC\\") {
+    Ok(if let Some(tail) = value.strip_prefix("\\\\?\\UNC\\") {
         format!("\\\\{tail}")
     } else {
         value.strip_prefix("\\\\?\\").unwrap_or(value).to_owned()
-    };
-    Ok(format!("'{}'", value.replace('\'', "''")))
+    })
 }
 /// Normalizes PowerShell's scalar/array/empty projection before establishing typed observations.
 /// # Errors
