@@ -69,15 +69,20 @@ file to permit a fresh download.
 ## Driver build benchmark
 
 The [benchmark workflow](.github/workflows/benchmark.yml) runs the build job
-independently of required verification. It builds the signed driver's source
-snapshot first in the NTFS checkout and then from a verified copy on ext4
-on the same runner. Each filesystem gets fresh Cargo outputs. Windows mounts
-ext4 at Cargo's target triple directory for target dependencies, intermediate
-files and the linked driver. Build scripts and procedural macros execute
-from separate NTFS directories because Windows-created ext4 files lack
-execute permission.
+independently of required verification. It builds a verified copy of the
+signed driver's source snapshot on ext4. The NTFS checkout is measured on
+the same runner after driver unload and Linux readback to keep baseline
+build activity outside the driver lifetime. Each filesystem gets fresh
+Cargo outputs. Windows mounts ext4 at Cargo's target triple directory for
+target dependencies, intermediate files and the linked driver. Build scripts
+and procedural macros execute from separate NTFS directories because
+Windows-created ext4 files lack execute permission.
 
 Each run times a frozen Cargo development build and an unchanged rebuild.
+The measured driver library uses the Rust toolchain's COFF linker on both
+filesystems so its PDB writer is fixed by the toolchain. This selection
+is local to the benchmark. Both runs require the linked driver and its PDB
+in the same Cargo artifact record.
 Setup, signing, source staging and validation are outside the clock. The job
 leaves system caches in place and runs Driver Verifier on ext4win. The
 ext4/NTFS ratio compares elapsed time under these conditions. After unload,
@@ -97,6 +102,27 @@ identities, fixture digests, and QPC-based latency distributions. The clean
 case measures a fresh attachment without requiring eviction of Windows or
 storage-device caches. The recovery case restores the committed journal before
 each attachment.
+
+## Random-read measurement
+
+The ignored [random-read test](crates/ext4-core/tests/random_read.rs) mounts a
+clean image read-only through the production completion protocol and reads a
+root-directory file at fixed pseudo-random offsets. It reports lower request
+count, bytes, resolve passes and host wall time, and compares every read with
+`EXT4_RANDOM_READ_ORACLE` when that names a copy of the file. A fragmented file
+can be produced with e2fsprogs by writing filler files, deleting alternate
+ones, and then writing the measured file into the holes.
+
+```console
+EXT4_RANDOM_READ_IMAGE=/abs/frag.img EXT4_RANDOM_READ_FILE=big \
+EXT4_RANDOM_READ_ORACLE=/abs/big.bin EXT4_RANDOM_READ_BYTES=65536 \
+cargo test -p ext4-core --release --test random_read -- --ignored --nocapture
+```
+
+`EXT4_RANDOM_READ_COUNT` and `EXT4_RANDOM_READ_ALIGN` select the sample count
+and offset alignment. Lower requests are served from host memory, so the
+timing isolates core CPU cost; request and pass counts are the device-facing
+result.
 
 ## Developer diagnostics
 

@@ -24,8 +24,8 @@ mod volume;
 
 pub use disk::block::{BlockSize, ByteOffset, DeviceLength};
 pub use disk::storage::{
-    CompletedStorageTransfer, PendingStorageTransfer, StorageCompletion, StorageRequest,
-    StorageRequestIdentity, StorageTarget,
+    CompletedStorageTransfer, PendingStorageTransfer, StorageCompletion, StorageReadScope,
+    StorageRequest, StorageRequestIdentity, StorageTarget,
 };
 pub use disk_format::acl::{AclGroup, AclPermissions, AclUser, Ext4Access, PosixAcl};
 pub use disk_format::inode::{

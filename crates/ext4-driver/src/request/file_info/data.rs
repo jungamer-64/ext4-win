@@ -836,6 +836,7 @@ pub(crate) fn prepare_raw_volume_transfer(
     }
     let request = match kind {
         RawVolumeOperationKind::Read => StorageRequest::Read {
+            scope: ext4_core::StorageReadScope::Required,
             target: StorageTarget::Filesystem,
             offset,
             buffer,

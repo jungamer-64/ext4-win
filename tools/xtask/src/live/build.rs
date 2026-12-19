@@ -33,6 +33,9 @@ use std::{
 pub(super) const TARGET: &str = "x86_64-pc-windows-msvc";
 /// Path relative to the root of the partition, also used for the offline readback.
 const IMAGE: &str = "debug/ext4win.dll";
+/// Both samples use the toolchain's COFF linker to write the image and its
+/// debug database directly, independently of the host's MSVC PDB writer.
+const DRIVER_LINKER: &str = "rust-lld";
 /// Separate host and target outputs prevent reuse across filesystems.
 const NTFS_OUTPUTS: &str = "ntfs";
 
@@ -137,28 +140,11 @@ fn measure(
     check_mounts()?;
     configure_identity(session)?;
     session.publish(Phase::Intent(Operation::FilesystemIo))?;
-    // The original checkout keeps Cargo configuration discovery independent
-    // of any enclosing workspace. Revalidate it around both NTFS invocations.
-    source.require_unchanged(root)?;
-    let ntfs = measure_ntfs(root, session.directory())?;
-    source.require_unchanged(root)?;
-    check_mounts()?;
     let workspace = drive.join("src");
     source.stage(root, &workspace)?;
     let ext4 = measure_builds(&workspace, session.directory(), &volume)?;
     check_mounts()?;
     storage::validate(&scope(session)?)?;
-    if ntfs.cargo != ext4.cargo || ntfs.volume.eq_ignore_ascii_case(&volume) {
-        return Err(
-            io::Error::other("comparison requires one Cargo version and distinct volumes").into(),
-        );
-    }
-    let report = json!({
-        "session_id": session.id().as_str(), "artifact_id": artifact,
-        "source_snapshot_sha256": source.hex_digest()?,
-        "target": TARGET, "profile": "dev", "image": IMAGE,
-        "ntfs": ntfs, "ext4": ext4,
-    });
     session.publish(Phase::Observed(Operation::FilesystemIo))?;
     observe_verifier(session, VerifierObservation::BeforeAttachedUnload, verifier)?;
     let mut driver = driver_load::quiesce_session(root, session.id())?;
@@ -169,7 +155,23 @@ fn measure(
     driver.prepare_unload()?;
     cleanup_bound_driver(root, session)?;
     verify_image(session, &ext4.image_sha256)?;
-    Ok(report)
+
+    // Keep the baseline's compiler processes and outputs outside the mounted
+    // driver workload. The checkout must still match the signed source snapshot.
+    source.require_unchanged(root)?;
+    let ntfs = measure_ntfs(root, session.directory())?;
+    source.require_unchanged(root)?;
+    if ntfs.cargo != ext4.cargo || ntfs.volume.eq_ignore_ascii_case(&volume) {
+        return Err(
+            io::Error::other("comparison requires one Cargo version and distinct volumes").into(),
+        );
+    }
+    Ok(json!({
+        "session_id": session.id().as_str(), "artifact_id": artifact,
+        "source_snapshot_sha256": source.hex_digest()?,
+        "target": TARGET, "profile": "dev", "image": IMAGE, "driver_linker": DRIVER_LINKER,
+        "ext4": ext4, "ntfs": ntfs,
+    }))
 }
 
 /// # Errors
@@ -296,6 +298,8 @@ struct Sample {
     rebuilt_units: usize,
     /// Whether Cargo linked the driver during this invocation.
     driver_rebuilt: bool,
+    /// Debug database reported alongside the driver, checked outside the timer.
+    pdb_bytes: u64,
 }
 
 /// # Errors
@@ -313,8 +317,9 @@ fn time_build(
     {
         return Err(io::Error::other("clean build requires empty host and target outputs").into());
     }
+    // Cargo passes the trailing flags only to the measured driver library.
     let mut command = cargo.command(&[
-        "build",
+        "rustc",
         "--frozen",
         "--package",
         "ext4win",
@@ -330,6 +335,8 @@ fn time_build(
     }
     command
         .arg(target_dir)
+        .arg("--")
+        .arg(format!("-Clinker={DRIVER_LINKER}"))
         .env_remove(artifact_identity::ENVIRONMENT)
         .env("CARGO_NET_OFFLINE", "true")
         .stderr(Stdio::inherit());
@@ -370,13 +377,31 @@ enum Message {
 }
 
 /// # Errors
-/// Requires one driver cdylib from the staged manifest, its nonempty linked
-/// output under the target mount and successful completion of Cargo's stream.
+/// Requires the artifact at the expected path to belong to this Cargo unit.
+fn output_size(filenames: &[PathBuf], expected: &Path) -> TaskResult<u64> {
+    let resolved = expected.canonicalize()?;
+    let metadata = fs::metadata(&resolved)?;
+    if !metadata.is_file()
+        || metadata.len() == 0
+        || !filenames.iter().any(|file| {
+            file.file_name() == expected.file_name()
+                && file.canonicalize().is_ok_and(|path| path == resolved)
+        })
+    {
+        return Err(
+            io::Error::other(format!("missing build output {}", expected.display())).into(),
+        );
+    }
+    Ok(metadata.len())
+}
+
+/// # Errors
+/// Requires one development cdylib and its PDB from the same Cargo unit on
+/// the measured volume and successful completion of Cargo's stream.
 fn receipt(stdout: &[u8], workspace: &Path, image: &Path, elapsed_ms: f64) -> TaskResult<Sample> {
     let manifest = workspace
         .join("crates/ext4-driver/Cargo.toml")
         .canonicalize()?;
-    let expected = image.canonicalize()?;
     let mut driver = None;
     let mut rebuilt_units = 0_usize;
     let mut finished = false;
@@ -408,24 +433,23 @@ fn receipt(stdout: &[u8], workspace: &Path, image: &Path, elapsed_ms: f64) -> Ta
         if target.name != "ext4win" || target.kind != ["cdylib"] {
             continue;
         }
-        if manifest_path.canonicalize()? != manifest
-            || !filenames.iter().any(|file| {
-                file.file_name() == image.file_name()
-                    && file.canonicalize().is_ok_and(|path| path == expected)
-            })
-            || driver.replace(!fresh).is_some()
-        {
+        if manifest_path.canonicalize()? != manifest || driver.is_some() {
             return Err(io::Error::other("unexpected or duplicate ext4win build artifact").into());
         }
+        output_size(&filenames, image)?;
+        let pdb_bytes = output_size(&filenames, &image.with_extension("pdb"))?;
+        driver = Some((!fresh, pdb_bytes));
     }
-    let metadata = fs::metadata(image)?;
-    if !finished || !metadata.is_file() || metadata.len() == 0 {
-        return Err(io::Error::other("incomplete Cargo build or empty driver").into());
+    if !finished {
+        return Err(io::Error::other("incomplete Cargo build").into());
     }
+    let (driver_rebuilt, pdb_bytes) =
+        driver.ok_or_else(|| io::Error::other("Cargo omitted the driver"))?;
     Ok(Sample {
         elapsed_ms,
         rebuilt_units,
-        driver_rebuilt: driver.ok_or_else(|| io::Error::other("Cargo omitted the driver"))?,
+        driver_rebuilt,
+        pdb_bytes,
     })
 }
 
@@ -463,12 +487,13 @@ mod tests {
             let target = dir.canonicalize()?;
             let baseline = target.join(NTFS_OUTPUTS);
             fs::create_dir(&baseline)?;
-            for directory in [&baseline, &target] {
+            for directory in [&target, &baseline] {
                 let run = measure_builds(&workspace, directory, "fixture")?;
                 if !run.clean.driver_rebuilt
                     || run.clean.rebuilt_units != 1
                     || run.unchanged.driver_rebuilt
                     || run.unchanged.rebuilt_units != 0
+                    || run.clean.pdb_bytes != run.unchanged.pdb_bytes
                     || run.image_sha256 != sha256_file(&directory.join(TARGET).join(IMAGE))?
                     || time_build(&cargo, directory, &workspace, Build::Clean).is_ok()
                 {
@@ -478,16 +503,21 @@ mod tests {
             let image = target.join(TARGET).join(IMAGE);
             let other = dir.join("ext4win.dll");
             fs::write(&other, b"unrelated output")?;
-            let unrelated = json!({
-                "reason":"compiler-artifact","target":{"name":"ext4win","kind":["cdylib"]},
-                "manifest_path":package.join("Cargo.toml"),"filenames":[other],"fresh":false,
-            });
-            let stream = format!(
-                "{unrelated}\n{}",
-                json!({"reason":"build-finished","success":true})
-            );
-            if receipt(stream.as_bytes(), &workspace, &image, 1.0).is_ok() {
-                return Err(io::Error::other("unrelated driver accepted").into());
+            for filenames in [
+                vec![other, image.with_extension("pdb")],
+                vec![image.clone()],
+            ] {
+                let incomplete = json!({
+                    "reason":"compiler-artifact","target":{"name":"ext4win","kind":["cdylib"]},
+                    "manifest_path":package.join("Cargo.toml"),"filenames":filenames,"fresh":false,
+                });
+                let stream = format!(
+                    "{incomplete}\n{}",
+                    json!({"reason":"build-finished","success":true})
+                );
+                if receipt(stream.as_bytes(), &workspace, &image, 1.0).is_ok() {
+                    return Err(io::Error::other("incomplete driver outputs accepted").into());
+                }
             }
             remove_host_outputs(&target)?;
             if baseline.try_exists()? || !image.try_exists()? {

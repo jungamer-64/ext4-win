@@ -638,6 +638,7 @@ impl MmpOperation {
         let deadline = MmpDeadline { monotonic_millis };
         let request = (|| {
             Ok(StorageRequest::Read {
+                scope: crate::StorageReadScope::Required,
                 target: StorageTarget::Filesystem,
                 offset: self.parameters.offset()?,
                 buffer: memory::repeated_vec(

@@ -737,6 +737,7 @@ mod tests {
     /// Rejects every other request or an unrepresentable or out-of-fixture byte span.
     fn fixture_read(mut request: StorageRequest) -> Result<(StorageCompletion, TrimRead)> {
         let StorageRequest::Read {
+            scope: crate::StorageReadScope::Required,
             target: StorageTarget::Filesystem,
             offset,
             buffer,

@@ -58,21 +58,24 @@ jobs:
         run: |
           $report = Get-Content -Raw -LiteralPath "target/live-vhdx-sessions/$env:BUILD_SESSION/build-timing.json" | ConvertFrom-Json
           if ($report.session_id -cne $env:BUILD_SESSION -or
+              [string]::IsNullOrWhiteSpace($report.driver_linker) -or
               !$report.ntfs.clean.driver_rebuilt -or !$report.ext4.clean.driver_rebuilt) {
-            throw 'Missing NTFS or ext4 clean build evidence for this session'
+            throw 'Missing driver linker or clean build evidence for this session'
           }
           @(
             "### ext4win build on NTFS and ext4 · $env:GITHUB_SHA"
             ""
-            "Same Windows runner, NTFS first. Driver Verifier monitors ext4win. Host tools run on NTFS."
+            "Both builds link the driver with $($report.driver_linker) on the same Windows runner."
+            "ext4 runs first under Driver Verifier. NTFS follows driver unload and Linux readback. Host tools run on NTFS."
             ""
             "| Build | NTFS (ms) | ext4 (ms) | ext4 / NTFS | Rebuilt units (NTFS / ext4) | Driver rebuilt (NTFS / ext4) |"
             "| --- | ---: | ---: | ---: | ---: | --- |"
             foreach ($phase in 'clean', 'unchanged') {
               $ntfs = $report.ntfs.$phase
               $ext4 = $report.ext4.$phase
-              if ($ntfs.elapsed_ms -le 0 -or $ext4.elapsed_ms -le 0) {
-                throw "Missing or invalid $phase build time"
+              if ($ntfs.elapsed_ms -le 0 -or $ext4.elapsed_ms -le 0 -or
+                  $ntfs.pdb_bytes -le 0 -or $ext4.pdb_bytes -le 0) {
+                throw "Missing or invalid $phase build timing or PDB evidence"
               }
               "| {0} | {1:F2} | {2:F2} | {3:F2}× | {4} / {5} | {6} / {7} |" -f
                 $phase, $ntfs.elapsed_ms, $ext4.elapsed_ms, ($ext4.elapsed_ms / $ntfs.elapsed_ms),

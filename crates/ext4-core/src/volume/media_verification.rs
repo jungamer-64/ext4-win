@@ -169,6 +169,7 @@ mod tests {
                 return Err(Error::DeviceIo);
             };
             let StorageRequest::Read {
+                scope: crate::StorageReadScope::Required,
                 target,
                 offset,
                 buffer,

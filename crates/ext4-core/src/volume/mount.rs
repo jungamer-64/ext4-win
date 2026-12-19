@@ -860,6 +860,7 @@ impl MountOperation {
                     target,
                     offset,
                     buffer,
+                    ..
                 } => match recovery.covers_read(*target, *offset, buffer.len()) {
                     Ok(true) => Ok(()),
                     Ok(false) => return MountTransition::SubmitLower { request, suspended },

@@ -3120,13 +3120,28 @@ mod tests {
                         let end = start
                             .checked_add(buffer.len())
                             .ok_or(Error::ArithmeticOverflow)?;
-                        let bytes = images
-                            .iter()
-                            .find(|(block, _)| *block == physical)
-                            .and_then(|(_, bytes)| bytes.get(start..end))
-                            .ok_or(Error::DeviceIo)?;
-                        memory::copy_exact(buffer, bytes)?;
+                        // Missing media must arrive through the same failure boundary as
+                        // successful reads so the resolver can isolate speculative spans.
                         requests.try_push(physical)?;
+                        let mut assembled = Vec::new();
+                        let mut block = physical;
+                        while assembled.len() < end {
+                            let Some(image) =
+                                images.iter().find(|(candidate, _)| *candidate == block)
+                            else {
+                                break;
+                            };
+                            assembled.try_extend_from_slice(&image.1)?;
+                            block = block.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+                        }
+                        let Some(bytes) = assembled.get(start..end) else {
+                            transcript.complete(StorageCompletion::failure(
+                                CompletedStorageTransfer::from_request(request),
+                                Error::DeviceIo,
+                            ))?;
+                            continue;
+                        };
+                        memory::copy_exact(buffer, bytes)?;
                         let count = request.byte_count();
                         transcript.complete(StorageCompletion::success(
                             CompletedStorageTransfer::from_request(request),
@@ -3200,7 +3215,12 @@ mod tests {
                     .ok_or(Error::DeviceRange)?;
                 assert!(first.iter().all(|byte| *byte == 1));
                 assert!(last.iter().all(|byte| *byte == 2));
-                if first_data_unit == 0 {
+                if len == 2048 {
+                    // Both whole blocks of the contiguous run share one lower transfer, so no
+                    // pass decrypts block 0 before suspending on block 1.
+                    assert_eq!(requests, vec![7, 40]);
+                    assert_eq!(crypto.units, vec![0, 1]);
+                } else if first_data_unit == 0 {
                     assert_eq!(requests, vec![7, 40, 41]);
                     assert_eq!(crypto.units, vec![0, 0, 1]);
                 } else {
@@ -3208,6 +3228,84 @@ mod tests {
                     assert_eq!(crypto.units, vec![1]);
                 }
             }
+            Ok(())
+        }
+
+        /// Replaces the first leaf with two single-block extents and returns the lower routes and
+        /// output of a two-block plaintext read.
+        /// # Errors
+        /// Returns fixture encoding, traversal or unexpected lower-route failures.
+        fn read_split_run(
+            second_physical: u32,
+            unreadable: Option<u64>,
+        ) -> Result<(Vec<u8>, Vec<u64>)> {
+            let StreamFixture {
+                epoch,
+                root,
+                mut images,
+            } = stream_fixture()?;
+            let leaf = &mut images
+                .iter_mut()
+                .find(|(block, _)| *block == 7)
+                .ok_or(Error::DeviceIo)?
+                .1;
+            put_le_u16(leaf, DiskOffset::new(2), 2)?;
+            put_le_u16(leaf, DiskOffset::new(16), 1)?;
+            put_le_u32(leaf, DiskOffset::new(24), 1)?;
+            put_le_u16(leaf, DiskOffset::new(28), 1)?;
+            put_le_u32(leaf, DiskOffset::new(32), second_physical)?;
+            let mut physical = 41_u64;
+            while physical <= u64::from(second_physical) {
+                let fill = if physical == u64::from(second_physical) {
+                    2
+                } else {
+                    0xee
+                };
+                images.retain(|(block, _)| *block != physical);
+                images.try_push((physical, memory::repeated_vec(fill, 1024)?))?;
+                physical = physical.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+            }
+            images.retain(|(block, _)| Some(*block) != unreadable);
+            let mut out = memory::repeated_vec(0_u8, 2048)?;
+            let (_, requests) = drive_stream(&epoch, &images, |view| {
+                let mut cursor = ExtentMappingCursor::new(
+                    &root,
+                    epoch.superblock.block_size(),
+                    ExtentTreeContext::none(),
+                )?;
+                view.read_inode_stream_range(&mut cursor, 0, &mut out)
+            })?;
+            Ok((out, requests))
+        }
+
+        #[test]
+        fn close_forward_runs_share_one_transfer_without_exposing_gap_bytes() -> Result<()> {
+            let (out, requests) = read_split_run(42, None)?;
+            assert_eq!(requests, vec![7, 40]);
+            let (first, second) = out.split_at_checked(1024).ok_or(Error::DeviceRange)?;
+            assert!(first.iter().all(|byte| *byte == 1));
+            assert!(second.iter().all(|byte| *byte == 2));
+            Ok(())
+        }
+
+        #[test]
+        fn covering_failure_isolates_payload_and_propagates_required_errors() -> Result<()> {
+            let (out, requests) = read_split_run(42, Some(41))?;
+            assert_eq!(requests, vec![7, 40, 40, 42]);
+            let (first, second) = out.split_at_checked(1024).ok_or(Error::DeviceRange)?;
+            assert_eq!(first, &[1; 1024]);
+            assert_eq!(second, &[2; 1024]);
+            assert_eq!(read_split_run(42, Some(42)), Err(Error::DeviceIo));
+            Ok(())
+        }
+
+        #[test]
+        fn small_payloads_cannot_amplify_a_read_across_a_32_kib_gap() -> Result<()> {
+            let (out, requests) = read_split_run(73, None)?;
+            assert_eq!(requests, vec![7, 40, 73]);
+            let (first, second) = out.split_at_checked(1024).ok_or(Error::DeviceRange)?;
+            assert!(first.iter().all(|byte| *byte == 1));
+            assert!(second.iter().all(|byte| *byte == 2));
             Ok(())
         }
 

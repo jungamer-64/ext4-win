@@ -571,7 +571,7 @@ impl EpochReadOperation {
     /// A new page drops observations of consumed entries before revalidation. A
     /// resumed lower read still depends on every unfinished projection.
     /// # Errors
-    /// Cancellation, transfer failure or changed dependencies invalidate this continuation.
+    /// Cancellation, failed required reads or changed dependencies invalidate this continuation.
     pub(super) fn resume(
         &mut self,
         event: super::StorageEvent,
@@ -696,7 +696,7 @@ impl MutationResolveOperation {
     /// Integrates admission or one matching read completion.
     /// # Errors
     ///
-    /// Returns an error for a failed, short, duplicate, or mismatched completion.
+    /// Returns an error for a failed required read or a short, duplicate, or mismatched completion.
     pub fn accept(mut self, event: super::StorageEvent) -> Result<MutationResolveReady> {
         event.accept(&mut self.filesystem)?;
         Ok(MutationResolveReady(self))
