@@ -889,6 +889,25 @@ fn format_filesystem(
     // Loop-mount the scratch image so an interrupted population cannot keep the GPT partition busy.
     wsl_words(&["--exec", "mount", "-t", "ext4", "-o", "loop", target, mount])?;
     wsl_words(&["--exec", helper, "live-directory", mount])?;
+    if matches!(workload, LiveWorkload::Assurance) {
+        wsl_words(&[
+            "--exec",
+            "sh",
+            "-ec",
+            r#"cd "$1/live-ci"
+mkdir locked shared
+printf 'linked' > locked/denied
+chmod 0555 locked
+chmod 0666 locked/denied
+ln locked/denied allowed
+chmod 1777 shared
+touch shared/foreign shared/own
+chown 0:0 shared shared/foreign
+chown 1000:100 shared/own"#,
+            "unlink-fixture",
+            mount,
+        ])?;
+    }
     if matches!(
         workload,
         LiveWorkload::MountBenchmark(MountBenchmarkWorkload::Sparse)
@@ -1263,12 +1282,26 @@ fn exercise_io(
     if fs::read(&alpha)? != payload {
         return Err(io::Error::other("live readback differs from payload").into());
     }
-    println!("live filesystem I/O: verify explicit namespace-delete refusal");
-    match fs::rename(&alpha, &beta) {
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
-        Err(error) => return Err(error.into()),
-        Ok(()) => {
-            return Err(io::Error::other("inode rwx unexpectedly granted namespace DELETE").into());
+    println!("live filesystem I/O: verify link-scoped namespace permissions");
+    fs::rename(&alpha, &beta)?;
+    fs::rename(&beta, &alpha)?;
+    if matches!(session.state().workload, LiveWorkload::Assurance) {
+        for denied in ["locked/denied", "shared/foreign"] {
+            match fs::remove_file(root.join(denied)) {
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(error) => return Err(error.into()),
+                Ok(()) => {
+                    return Err(io::Error::other(format!("unauthorized unlink of {denied}")).into());
+                }
+            }
+        }
+        fs::remove_file(root.join("allowed"))?;
+        fs::remove_file(root.join("shared/own"))?;
+        if fs::read(root.join("locked/denied"))? != b"linked"
+            || root.join("allowed").try_exists()?
+            || root.join("shared/own").try_exists()?
+        {
+            return Err(io::Error::other("unlink affected the wrong directory entry").into());
         }
     }
     exercise_identity_update(session, &alpha)?;

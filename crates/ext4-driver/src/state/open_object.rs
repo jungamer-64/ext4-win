@@ -1027,7 +1027,18 @@ impl OpenedHandleState {
     ///
     /// Returns access denied when this retained handle was not opened with `DELETE`.
     fn require_delete_access(&self) -> DriverResult<()> {
-        self.deletion.require_delete_access()
+        self.deletion.require_delete_access()?;
+        if matches!(
+            self.deletion,
+            HandleDeletion::Retain {
+                delete_access: DeleteAccess::ParentLink,
+                ..
+            }
+        ) && !self.location.controls_original_link()
+        {
+            return Err(DriverError::CannotDelete);
+        }
+        Ok(())
     }
 
     /// Returns the namespace deletion lifecycle selected at create/open.

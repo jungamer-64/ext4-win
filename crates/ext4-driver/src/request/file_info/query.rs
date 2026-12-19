@@ -986,7 +986,7 @@ pub(crate) fn query_stat(
     read: &mut impl CommittedReadPass,
     mapping: &ext4_security::IdentityMap,
 ) -> DriverResult<IrpCompletion> {
-    let (length, lx, node, deletion, sizes) = request.with_active(|active| {
+    let (length, lx, node, parent, deletion, sizes) = request.with_active(|active| {
         let current = active.current_stack()?;
         let query = current.query_file()?;
         let opened = OpenedObject::decode(current.file_object()?)?;
@@ -999,6 +999,12 @@ pub(crate) fn query_stat(
             query.length(),
             lx,
             opened.node(),
+            match &*opened.location() {
+                OpenedLocation::DirectoryEntry { parent, .. } if !opened.delete_pending() => {
+                    Some(*parent)
+                }
+                _ => None,
+            },
             opened.link_deletion_information(),
             opened.file_control_block().stream_sizes()?,
         ))
@@ -1006,7 +1012,21 @@ pub(crate) fn query_stat(
     let metadata = metadata_from_node(read, node)?;
     let descriptor =
         crate::request::security::CreateSecurityDescriptor::for_node(read, node, mapping)?;
-    let rights = request.stat_access(descriptor.as_native())?;
+    let parent = parent
+        .map(|id| {
+            crate::request::security::CreateSecurityDescriptor::for_node(
+                read,
+                NodeId::Directory(id),
+                mapping,
+            )
+        })
+        .transpose()?;
+    let rights = request.stat_access(
+        descriptor.as_native(),
+        parent
+            .as_ref()
+            .map(crate::request::security::CreateSecurityDescriptor::as_native),
+    )?;
     let linux = if lx {
         let case_sensitive = if let NodeId::Directory(directory) = node {
             crate::metadata::DirectoryNameComparison::load(read, directory)?

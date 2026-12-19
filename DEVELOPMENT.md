@@ -128,7 +128,10 @@ owners cannot alias a different configured ID. UID 0 has no bypass.
 Creation requires mappings for both effective principals. New files use mode
 0644 and directories 0755. Existing handles retain their granted rights.
 [Windows access checks](crates/ext4-security/src/rights.rs) project POSIX
-ownership, mode and ACLs. POSIX rwx alone never grants `DELETE`. Backup and
+ownership, mode and ACLs. A named open can obtain `DELETE` from write and search
+permission on its parent. A sticky directory also requires ownership of the
+directory or the entry's inode. This grant does not transfer to another hard
+link or to an open by file ID. Backup and
 restore privileges apply only to backup-intent opens. Arbitrary DACL edits
 are unsupported.
 

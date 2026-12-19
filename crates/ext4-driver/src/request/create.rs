@@ -395,6 +395,7 @@ impl<'a> CreateCompletionOwner<'a> {
     fn authorize_existing<P: CreatePass>(
         mut self,
         node: NodeId,
+        location: &crate::state::OpenedLocation,
         read: &mut P,
     ) -> DriverResult<(AuthorizedOpen<'a>, WindowsNodeMetadata)> {
         let metadata = {
@@ -409,13 +410,32 @@ impl<'a> CreateCompletionOwner<'a> {
         let descriptor = CreateSecurityDescriptor::for_node(read, node, self.identity)?;
         let required = self.parameters.existing_operation_required_access();
         let requested = self.parameters.desired_access();
+        let parent = match location {
+            crate::state::OpenedLocation::DirectoryEntry { parent, .. }
+                if !P::READ_ONLY
+                    && (requested.as_raw() | required)
+                        & (wdk_sys::DELETE | wdk_sys::MAXIMUM_ALLOWED | wdk_sys::GENERIC_ALL)
+                        != 0 =>
+            {
+                Some(CreateSecurityDescriptor::for_node(
+                    read,
+                    NodeId::Directory(*parent),
+                    self.identity,
+                )?)
+            }
+            _ => None,
+        };
         let exclusive = self.parameters.require_writable_exclusive();
         let granted_access = self.with_access_state(|state| {
             if exclusive {
                 state.authorize_operation(descriptor.as_native(), wdk_sys::FILE_WRITE_DATA)?;
             }
-            state.authorize_operation(descriptor.as_native(), required)?;
-            state.authorize_requested(descriptor.as_native(), requested)
+            state.authorize_requested(
+                descriptor.as_native(),
+                requested,
+                parent.as_ref().map(CreateSecurityDescriptor::as_native),
+                required,
+            )
         })?;
         if P::READ_ONLY {
             granted_access.require_read_only()?;
@@ -456,7 +476,7 @@ impl<'a> CreateCompletionOwner<'a> {
                 }
             };
             state.authorize_operation(directory_descriptor.as_native(), required)?;
-            state.authorize_requested(directory_descriptor.as_native(), requested)
+            state.authorize_requested(directory_descriptor.as_native(), requested, None, 0)
         })?;
         Ok(AuthorizedOpen {
             owner: self,
@@ -518,8 +538,11 @@ fn open_or_create<P: CreatePass>(
                 return Err(DriverError::InvalidParameter);
             }
             operations.authorize_create()?;
-            let (owner, _) =
-                owner.authorize_existing(NodeId::Directory(DirectoryNodeId::ROOT), mutation)?;
+            let (owner, _) = owner.authorize_existing(
+                NodeId::Directory(DirectoryNodeId::ROOT),
+                &crate::state::OpenedLocation::Root,
+                mutation,
+            )?;
             return prepare_volume_open(owner, create_ea)
                 .map(PreparedOpen::Volume)
                 .map(CreateResolution::Attach);

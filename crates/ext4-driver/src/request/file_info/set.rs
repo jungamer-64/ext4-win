@@ -1792,6 +1792,7 @@ impl PreparedHardLinkMutation {
         let source_node = NodeId::from(source);
         let (target_parent, target_name) = resolve_namespace_target(read, &target)?;
         operations.ensure_directory_openable(target_parent)?;
+        require_namespace_insertion(namespace_replacement, read, owned, target_parent, mapping)?;
         let source_metadata = metadata_from_node(read, source_node)?;
         let (destination, changes) = prepare_hard_link_destination(
             operations,
@@ -2015,6 +2016,29 @@ fn prepare_hard_link_destination(
         },
         changes,
     ))
+}
+
+/// A root-relative destination can be resolved without an I/O Manager parent open.
+/// # Errors
+/// Returns failure loading the actual directory or checking its insertion rights.
+fn require_namespace_insertion(
+    access: NamespaceReplacementAccess,
+    read: &mut impl CommittedReadPass,
+    owned: &PendingIrpLease<'_>,
+    parent: DirectoryNodeId,
+    mapping: &ext4_security::IdentityMap,
+) -> DriverResult<()> {
+    if access == NamespaceReplacementAccess::Restore {
+        return Ok(());
+    }
+    let directory = crate::request::security::CreateSecurityDescriptor::for_node(
+        read,
+        NodeId::Directory(parent),
+        mapping,
+    )?;
+    owned
+        .namespace_subject()?
+        .require_insertion(directory.as_native())
 }
 
 /// Authorizes replacement against the exact target and parent resolved in this epoch.
@@ -2241,6 +2265,7 @@ impl PreparedRenameMutation {
         if source_parent == target_parent && source_name == target_name {
             return Ok(None);
         }
+        require_namespace_insertion(namespace_replacement, read, owned, target_parent, mapping)?;
         let parent = read.load_directory(target_parent)?;
         let target = crate::namespace::lookup_child(
             read,

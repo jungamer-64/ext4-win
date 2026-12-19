@@ -321,8 +321,10 @@ pub(crate) struct DesiredAccess {
 /// Access rights retained by a handle only after create authorization succeeds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct GrantedAccess {
-    /// Concrete, generic-mapped WDK access mask.
-    raw: wdk_sys::ACCESS_MASK,
+    /// Concrete rights other than the separately scoped DELETE grant.
+    other_rights: wdk_sys::ACCESS_MASK,
+    /// A parent grant is valid only for the link originally opened.
+    deletion: DeleteAccess,
     /// Volume-management privilege and positional write access captured at initial open.
     valid_data_length: ValidDataLengthAccess,
     /// Destination deletion authority fixed at the successful source open.
@@ -424,8 +426,10 @@ pub(crate) enum RegularFileWriteAccess {
 pub(crate) enum DeleteAccess {
     /// The handle was not opened with `DELETE` access.
     Denied,
-    /// The handle may change the node's deletion disposition.
+    /// The right was granted independently of the parent.
     Granted,
+    /// Only the originally authorized directory entry may be removed.
+    ParentLink,
 }
 
 /// `FILE_WRITE_ATTRIBUTES` authority retained for one opened handle.
@@ -445,7 +449,7 @@ impl DeleteAccess {
     pub(crate) const fn require(self) -> DriverResult<()> {
         match self {
             Self::Denied => Err(DriverError::AccessDenied),
-            Self::Granted => Ok(()),
+            Self::Granted | Self::ParentLink => Ok(()),
         }
     }
 }
@@ -476,7 +480,7 @@ impl GrantedAccess {
     /// # Errors
     /// Rejects any right outside the read/execute set before share or oplock admission.
     pub(crate) fn require_read_only(self) -> DriverResult<()> {
-        if map_file_generic_access(self.raw) & !READ_ONLY_RIGHTS != 0 {
+        if map_file_generic_access(self.as_raw()) & !READ_ONLY_RIGHTS != 0 {
             return Err(ext4_core::Error::ReadOnlyFilesystem.into());
         }
         Ok(())
@@ -489,7 +493,12 @@ impl GrantedAccess {
         namespace_replacement: NamespaceReplacementAccess,
     ) -> Self {
         Self {
-            raw,
+            other_rights: raw & !wdk_sys::DELETE,
+            deletion: if raw & wdk_sys::DELETE == 0 {
+                DeleteAccess::Denied
+            } else {
+                DeleteAccess::Granted
+            },
             valid_data_length,
             namespace_replacement,
         }
@@ -497,7 +506,11 @@ impl GrantedAccess {
 
     /// Returns the WDK mask used for share-access accounting.
     pub(crate) const fn as_raw(self) -> wdk_sys::ACCESS_MASK {
-        self.raw
+        self.other_rights
+            | match self.deletion {
+                DeleteAccess::Denied => 0,
+                DeleteAccess::Granted | DeleteAccess::ParentLink => wdk_sys::DELETE,
+            }
     }
 
     /// Returns the initial-open privilege captured for explicit VDL assignment.
@@ -516,7 +529,7 @@ impl GrantedAccess {
         required: wdk_sys::ACCESS_MASK,
     ) -> ExistingOperationAccess {
         ExistingOperationAccess {
-            raw: self.raw | required,
+            raw: self.as_raw() | required,
         }
     }
 
@@ -533,11 +546,7 @@ impl GrantedAccess {
 
     /// Projects authorized `DELETE` into retained per-handle authority.
     pub(crate) const fn delete_access(self) -> DeleteAccess {
-        if self.contains(wdk_sys::DELETE) {
-            DeleteAccess::Granted
-        } else {
-            DeleteAccess::Denied
-        }
+        self.deletion
     }
 
     /// Projects authorized `FILE_WRITE_ATTRIBUTES` into retained authority.
@@ -551,11 +560,24 @@ impl GrantedAccess {
 
     /// Returns whether all selected access bits are present.
     const fn contains(self, mask: wdk_sys::ACCESS_MASK) -> bool {
-        self.raw & mask == mask
+        self.as_raw() & mask == mask
     }
 }
 
 impl CreateAccessState<'_> {
+    /// The current access state owns the subject until terminal create completion.
+    #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "field projection into I/O Manager storage avoids borrowing the mutable privilege list during token checks"
+    )]
+    fn subject_context(&self) -> *mut wdk_sys::SECURITY_SUBJECT_CONTEXT {
+        unsafe {
+            // SAFETY: The lifetime of this state view is bounded by the active create IRP.
+            core::ptr::addr_of_mut!((*self.access_state.as_ptr()).SubjectSecurityContext)
+        }
+    }
+
     /// Maps the effective captured token's user and primary group before preparing a new inode.
     /// # Errors
     /// Preserves token-query failure in `SecurityCheckFailed`. Out-of-range lengths violate
@@ -574,42 +596,12 @@ impl CreateAccessState<'_> {
     ) -> DriverResult<ext4_core::Ext4Owner> {
         #[cfg(not(test))]
         {
-            let mut user = [0_u8; 68];
-            let mut group = [0_u8; 68];
-            let mut user_len = 0;
-            let mut group_len = 0;
-            let subject = unsafe {
-                // SAFETY: This create IRP retains ACCESS_STATE through the complete call.
-                core::ptr::addr_of_mut!((*self.access_state.as_ptr()).SubjectSecurityContext)
+            let subject = self.subject_context();
+            let (user, group) = unsafe {
+                // SAFETY: This create IRP retains its original unlocked subject throughout the query.
+                crate::security_descriptor::subject_sids(subject)?
             };
-            let status = unsafe {
-                // SAFETY: The ACCESS_STATE subject is retained by this IRP and output arrays are writable.
-                ffi::ext4win_creator_sids(
-                    subject,
-                    user.as_mut_ptr(),
-                    core::ptr::addr_of_mut!(user_len),
-                    group.as_mut_ptr(),
-                    core::ptr::addr_of_mut!(group_len),
-                )
-            };
-            if status < 0 {
-                return Err(DriverError::SecurityCheckFailed(status));
-            }
-            let user_len =
-                usize::try_from(user_len).map_err(|_| DriverError::InternalInvariantViolation)?;
-            let group_len =
-                usize::try_from(group_len).map_err(|_| DriverError::InternalInvariantViolation)?;
-            Ok(map.creator(
-                ext4_security::Sid::parse(
-                    user.get(..user_len)
-                        .ok_or(DriverError::InternalInvariantViolation)?,
-                )?,
-                ext4_security::Sid::parse(
-                    group
-                        .get(..group_len)
-                        .ok_or(DriverError::InternalInvariantViolation)?,
-                )?,
-            )?)
+            Ok(map.creator(user, group)?)
         }
         #[cfg(test)]
         {
@@ -646,6 +638,8 @@ impl CreateAccessState<'_> {
         &mut self,
         descriptor: SecurityDescriptorRef<'_>,
         requested: DesiredAccess,
+        parent: Option<SecurityDescriptorRef<'_>>,
+        operation: u32,
     ) -> DriverResult<GrantedAccess> {
         let kernel_mode = wdk_sys::KPROCESSOR_MODE::try_from(wdk_sys::_MODE::KernelMode)
             .map_err(|_| DriverError::InternalInvariantViolation)?;
@@ -677,6 +671,18 @@ impl CreateAccessState<'_> {
                 ),
             }
         };
+        // A grant on the selected parent applies only to this attempt. Supersede's
+        // operation-only DELETE never expands the returned handle.
+        let parent_delete = self.parent_delete_access(parent, descriptor, desired | operation)?;
+        self.authorize_operation(descriptor, operation & !parent_delete)?;
+        let selected = if desired & (wdk_sys::DELETE | wdk_sys::MAXIMUM_ALLOWED) != 0 {
+            parent_delete
+        } else {
+            0
+        };
+        let from_parent = selected != 0 && previously_granted & wdk_sys::DELETE == 0;
+        let previously_granted = previously_granted | selected;
+        let desired = desired & !selected;
         let (granted, namespace_replacement) = if desired == 0
             && (self.intent == CreateIntent::Ordinary
                 || previously_granted & NamespaceReplacementAccess::RESTORE_OPEN_RIGHTS == 0)
@@ -689,11 +695,52 @@ impl CreateAccessState<'_> {
             self.check(descriptor, desired, previously_granted)?
         };
         let mask = previously_granted | granted;
-        Ok(GrantedAccess::from_authorized(
+        let mut grant = GrantedAccess::from_authorized(
             mask,
             self.valid_data_length_access(mask),
             namespace_replacement,
-        ))
+        );
+        if from_parent && namespace_replacement != NamespaceReplacementAccess::Restore {
+            grant.deletion = DeleteAccess::ParentLink;
+        }
+        Ok(grant)
+    }
+
+    /// Grants a specific right for a named entry only, never FILE_DELETE_CHILD on the child.
+    /// # Errors
+    /// A monitor failure must not be interpreted as an ordinary maximum-rights omission.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the current create retains the unlocked subject while evaluating this resolved link"
+        )
+    )]
+    fn parent_delete_access(
+        &self,
+        parent: Option<SecurityDescriptorRef<'_>>,
+        child: SecurityDescriptorRef<'_>,
+        desired: u32,
+    ) -> DriverResult<u32> {
+        let Some(parent) =
+            parent.filter(|_| desired & (wdk_sys::DELETE | wdk_sys::MAXIMUM_ALLOWED) != 0)
+        else {
+            return Ok(0);
+        };
+        #[cfg(not(test))]
+        {
+            let allowed = unsafe {
+                // SAFETY: The active create owns its captured subject. Both policies were
+                // resolved together before taking any token lock.
+                parent.permits_directory_change(self.subject_context(), Some(child))?
+            };
+            Ok(if allowed { wdk_sys::DELETE } else { 0 })
+        }
+        #[cfg(test)]
+        {
+            core::hint::black_box((parent, child));
+            Err(DriverError::NotSupported)
+        }
     }
 
     /// Captures the original subject's privilege rather than a later actor thread's token.

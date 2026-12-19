@@ -76,7 +76,12 @@ impl<'a> AuthorizedChildCreation<'a> {
         let requested = owner.parameters.desired_access();
         let granted_access = owner.with_access_state(|state| {
             state.authorize_operation(parent_descriptor.as_native(), required)?;
-            state.authorize_requested(child_descriptor.as_native(), requested)
+            state.authorize_requested(
+                child_descriptor.as_native(),
+                requested,
+                Some(parent_descriptor.as_native()),
+                0,
+            )
         })?;
         Ok(Self {
             owner,

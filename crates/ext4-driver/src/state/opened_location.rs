@@ -690,6 +690,14 @@ impl OpenedLocationLease {
             &table.link(self.identity.index()).location
         })
     }
+    /// A redirect keeps existing data handles usable after coalescence. The surviving
+    /// entry was a distinct link and was never the subject of the original parent grant.
+    pub(super) fn controls_original_link(&self) -> bool {
+        let table = borrow(self.identity.table.get());
+        let index = self.identity.index();
+        table.root(index) == index && !table.link(index).deletion.is_deleted()
+    }
+
     /// Reads only this selected link; unrelated hard links retain ordinary admission.
     pub(crate) fn delete_pending(&self) -> bool {
         borrow(self.identity.table.get())
@@ -1165,6 +1173,9 @@ mod tests {
         let c_location = c.location().try_to_owned_location()?;
         b.prepare_merge(&c_location, location(b"c")?)?.publish();
         assert_eq!(*a.location(), location(b"c")?);
+        assert!(!a.controls_original_link());
+        assert!(!b.controls_original_link());
+        assert!(c.controls_original_link());
         let reopened = links.acquire(location(b"c")?)?;
         let reused_a = links.acquire(location(b"a")?)?;
         let pending = PendingFileDeletion::try_from_disposition(&a.location())?;

@@ -152,6 +152,7 @@ impl RequestorSubject {
     pub(crate) fn effective_access(
         &self,
         _descriptor: SecurityDescriptorRef<'_>,
+        _parent: Option<SecurityDescriptorRef<'_>>,
     ) -> DriverResult<u32> {
         #[cfg(test)]
         {
@@ -171,13 +172,17 @@ impl RequestorSubject {
                 .native
                 .as_ptr()
                 .cast::<wdk_sys::SECURITY_SUBJECT_CONTEXT>();
+            let link_rights = match _parent {
+                Some(parent) if self.permits_change(parent, Some(_descriptor))? => wdk_sys::DELETE,
+                _ => 0,
+            };
             unsafe {
                 // SAFETY: The native subject begins with this context, retained until this request drops.
                 ffi::SeLockSubjectContext(context);
             }
             let result = ext4_security::evaluate_access(
                 ext4_security::MAXIMUM_ALLOWED,
-                0,
+                link_rights,
                 |wanted, previous| {
                     let prepared = _descriptor.prepare(wanted)?;
                     let mut granted = 0;
@@ -228,6 +233,44 @@ impl RequestorSubject {
                 AccessDecision::Granted(mask) => mask,
                 AccessDecision::Denied(_) => 0,
             })
+        }
+    }
+
+    /// Requires the captured requestor to be able to add a name in the actual target directory.
+    /// # Errors
+    /// Denies insertion if write and search are not granted together. Native failures propagate.
+    pub(crate) fn require_insertion(&self, parent: SecurityDescriptorRef<'_>) -> DriverResult<()> {
+        #[cfg(not(test))]
+        {
+            if self.permits_change(parent, None)? {
+                Ok(())
+            } else {
+                Err(DriverError::AccessDenied)
+            }
+        }
+        #[cfg(test)]
+        {
+            core::hint::black_box(parent);
+            Err(DriverError::NotSupported)
+        }
+    }
+
+    /// Evaluates the retained subject, independent of the file object's original open grant.
+    /// # Errors
+    /// Propagates descriptor, SID and access monitor failures.
+    #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "the captured native allocation retains its subject prefix until RequestorSubject drops"
+    )]
+    fn permits_change(
+        &self,
+        parent: SecurityDescriptorRef<'_>,
+        child: Option<SecurityDescriptorRef<'_>>,
+    ) -> DriverResult<bool> {
+        unsafe {
+            // SAFETY: This synchronous actor turn owns the captured subject, with no native lock held.
+            parent.permits_directory_change(self.native.as_ptr().cast(), child)
         }
     }
 
@@ -282,17 +325,24 @@ impl RequestorSubject {
         target: SecurityDescriptorRef<'_>,
         parent: SecurityDescriptorRef<'_>,
     ) -> DriverResult<()> {
-        let target = target.prepare(wdk_sys::DELETE)?;
-        let parent = parent.prepare(wdk_sys::FILE_DELETE_CHILD)?;
+        let target_image = target.prepare(wdk_sys::DELETE)?;
+        let parent_image = parent.prepare(wdk_sys::FILE_DELETE_CHILD)?;
         let status = unsafe {
             // SAFETY: This owner retains the original tokens and both immutable descriptor
             // owners remain live through the synchronous native check.
             super::ffi::ext4win_subject_replace(
                 self.native.as_ptr(),
-                target.as_ptr(),
-                parent.as_ptr(),
+                target_image.as_ptr(),
+                parent_image.as_ptr(),
             )
         };
+        if matches!(
+            status,
+            wdk_sys::STATUS_ACCESS_DENIED | wdk_sys::STATUS_PRIVILEGE_NOT_HELD
+        ) && self.permits_change(parent, Some(target))?
+        {
+            return Ok(());
+        }
         if status < 0 {
             Err(DriverError::SecurityCheckFailed(status))
         } else {

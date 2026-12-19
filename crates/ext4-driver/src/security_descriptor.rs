@@ -72,6 +72,131 @@ impl<'a> SecurityDescriptorRef<'a> {
     }
 }
 
+/// The access mask is checked in one call so a masked group cannot supply write
+/// while another group supplies search. Traversal bypass is not deletion authority.
+#[cfg(not(test))]
+impl SecurityDescriptorRef<'_> {
+    /// Checks the effective requestor against this directory. Removing an existing
+    /// entry additionally requires matching an owner when the directory is sticky.
+    /// # Safety
+    /// The captured subject must stay live and unlocked for the duration of the call
+    /// at PASSIVE_LEVEL. Both descriptors must come from the same mapping and epoch.
+    /// # Errors
+    /// Native monitor and token failures propagate independently of ordinary denial.
+    #[expect(
+        unsafe_code,
+        reason = "the captured token is borrowed for a synchronous directory check with no privileges transferred"
+    )]
+    pub(crate) unsafe fn permits_directory_change(
+        self,
+        subject: *mut wdk_sys::SECURITY_SUBJECT_CONTEXT,
+        removed: Option<SecurityDescriptorRef<'_>>,
+    ) -> DriverResult<bool> {
+        use crate::kernel::ffi;
+        const REQUIRED: u32 = wdk_sys::FILE_ADD_FILE | wdk_sys::FILE_TRAVERSE;
+        let descriptor = self.prepare(REQUIRED)?;
+        let mode = wdk_sys::KPROCESSOR_MODE::try_from(wdk_sys::_MODE::UserMode)
+            .map_err(|_| DriverError::InternalInvariantViolation)?;
+        let mut privileges = core::ptr::null_mut();
+        let mut granted = 0;
+        let mut status = wdk_sys::STATUS_ACCESS_DENIED;
+        let mapping = unsafe {
+            // SAFETY: The I/O Manager owns the immutable file mapping at PASSIVE_LEVEL.
+            ffi::IoGetFileObjectGenericMapping()
+        };
+        let allowed = unsafe {
+            // SAFETY: The caller retains the unlocked subject, the projected descriptor owns
+            // its bytes and all outputs are private. SeAccessCheck acquires its own subject lock.
+            ffi::SeAccessCheck(
+                descriptor.as_ptr(),
+                subject,
+                0,
+                REQUIRED,
+                0,
+                &raw mut privileges,
+                mapping,
+                mode,
+                &raw mut granted,
+                &raw mut status,
+            )
+        };
+        if !privileges.is_null() {
+            unsafe {
+                // SAFETY: No directory permission here is a privilege grant to the target handle.
+                ffi::SeFreePrivileges(privileges);
+            }
+        }
+        if allowed == 0
+            && matches!(
+                status,
+                wdk_sys::STATUS_ACCESS_DENIED | wdk_sys::STATUS_PRIVILEGE_NOT_HELD
+            )
+        {
+            return Ok(false);
+        }
+        if status < 0 {
+            return Err(DriverError::SecurityCheckFailed(status));
+        }
+        if allowed == 0 || granted & REQUIRED != REQUIRED {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        if let Some(child) = removed
+            && self.access.security().permissions().as_u16() & 0o1000 != 0
+        {
+            let (user, _) = unsafe {
+                // SAFETY: The monitor released the lock and the caller still owns the captured subject.
+                subject_sids(subject)?
+            };
+            return Ok(
+                user == self.map.user_sid(self.access.security().owner().uid())?
+                    || user == self.map.user_sid(child.access.security().owner().uid())?,
+            );
+        }
+        Ok(true)
+    }
+}
+
+/// Reads both token SIDs without requiring either one to have a configured ext4 mapping.
+/// # Safety
+/// The caller retains the unlocked captured subject at PASSIVE_LEVEL.
+/// # Errors
+/// Propagates token query errors and rejects invalid lengths or SID encodings.
+#[cfg(not(test))]
+#[expect(
+    unsafe_code,
+    reason = "the native token adapter bounds each output by SECURITY_MAX_SID_SIZE and returns the initialized lengths"
+)]
+pub(crate) unsafe fn subject_sids(
+    subject: *mut wdk_sys::SECURITY_SUBJECT_CONTEXT,
+) -> DriverResult<(ext4_security::Sid, ext4_security::Sid)> {
+    let mut user = [0_u8; 68];
+    let mut group = [0_u8; 68];
+    let mut user_len = 0;
+    let mut group_len = 0;
+    let status = unsafe {
+        // SAFETY: The caller retains the subject. Both fixed output buffers and lengths are exclusive.
+        crate::kernel::ffi::ext4win_creator_sids(
+            subject,
+            user.as_mut_ptr(),
+            &raw mut user_len,
+            group.as_mut_ptr(),
+            &raw mut group_len,
+        )
+    };
+    if status < 0 {
+        return Err(DriverError::SecurityCheckFailed(status));
+    }
+    let parse = |bytes: &[u8], len: u32| -> DriverResult<ext4_security::Sid> {
+        let length = usize::try_from(len).map_err(|_| DriverError::InternalInvariantViolation)?;
+        Ok(ext4_security::Sid::parse(
+            bytes
+                .get(..length)
+                .ok_or(DriverError::InternalInvariantViolation)?,
+        )?)
+    };
+    Ok((parse(&user, user_len)?, parse(&group, group_len)?))
+}
+
 /// Byte ownership retained through one native check.
 #[cfg(not(test))]
 pub(crate) enum PreparedDescriptor<'a> {

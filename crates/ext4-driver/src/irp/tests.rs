@@ -2561,7 +2561,7 @@ fn forced_user_access_does_not_reuse_kernel_grants() -> Result<(), DriverError> 
         let mut state = current.create_access_state(kernel_mode, policy)?;
         assert_eq!(state.intent, super::CreateIntent::Ordinary);
         assert_eq!(state.disposition, CreateDisposition::Supersede);
-        let result = state.authorize_requested(descriptor.as_native(), requested);
+        let result = state.authorize_requested(descriptor.as_native(), requested, None, 0);
         match policy {
             CreateAccessCheck::HonorRequestorMode => {
                 assert_eq!(result?.as_raw(), wdk_sys::FILE_ALL_ACCESS);

@@ -1282,10 +1282,11 @@ impl<'a> PendingIrpLease<'a> {
     pub(crate) fn stat_access(
         &self,
         descriptor: crate::security_descriptor::SecurityDescriptorRef<'_>,
+        parent: Option<crate::security_descriptor::SecurityDescriptorRef<'_>>,
     ) -> DriverResult<u32> {
         match self.owner.actor_request() {
             ActorRequest::Captured(PreparedRequest::StatInformation { subject, .. }) => {
-                subject.effective_access(descriptor)
+                subject.effective_access(descriptor, parent)
             }
             _ => Err(DriverError::InternalInvariantViolation),
         }
