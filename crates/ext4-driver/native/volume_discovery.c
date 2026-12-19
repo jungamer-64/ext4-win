@@ -1,9 +1,11 @@
 #include <ntifs.h>
 #include <ntdddisk.h>
 #include <ntiologc.h>
+#include <mountmgr.h>
 
 #include "discovery_io.h"
 #include "volume_publication.h"
+#include "drive_letter.h"
 #include "volume_event.h"
 
 _IRQL_requires_(PASSIVE_LEVEL)

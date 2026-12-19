@@ -218,6 +218,10 @@ const NATIVE_ORACLES: &[(&str, &str)] = &[
         "issued physical bytes and original-requestor direct I/O accounting",
     ),
     (
+        "drive_letter.tests.c",
+        "native Mount Manager registration and per-volume drive-letter assignment",
+    ),
+    (
         "fast_io_lock.tests.c",
         "native Fast I/O lock oplock admission and resource ownership contract",
     ),

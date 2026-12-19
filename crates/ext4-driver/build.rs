@@ -68,6 +68,7 @@ const NATIVE_HEADERS: &[&str] = &[
     "native/fs_filter_callbacks.h",
     "native/operational_trace.h",
     "native/volume_publication.h",
+    "native/drive_letter.h",
     "native/volume_event.h",
     "native/discovery_io.h",
     "native/device_object_flags.h",

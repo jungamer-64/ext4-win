@@ -399,12 +399,14 @@ impl DiscoveryContext {
     }
 
     /// Recognizes the volume without writing to it. While running, discovery can enable the
-    /// existing PDO's standard interface after a signature match. Publication is idempotent;
-    /// unload neither withdraws the interface nor removes shared mount points.
+    /// existing PDO's standard interface after a signature match. Mount Manager owns the
+    /// subsequent letter assignment. Failure there leaves the interface published and a
+    /// later scan reconciles the current assignment before requesting another.
     /// # Errors
     ///
     /// Ineligible GPT entries and signature mismatches are skipped. Invalid sector geometry,
-    /// buffer sizing or allocation, unusable prefix data, native I/O and publication can fail.
+    /// buffer sizing or allocation, unusable prefix data, native I/O, publication and
+    /// drive-letter exhaustion can fail.
     #[expect(
         unsafe_code,
         reason = "referenced volume and owned buffers outlive each synchronous call"
@@ -514,8 +516,15 @@ impl DiscoveryContext {
             STATUS_SUCCESS,
             OperationalOutcome::Selected,
         );
-        let status = crate::kernel::device_interface::publish_volume_interface(volume.device)
-            .map_or_else(|status| status, |()| STATUS_SUCCESS);
+        let status = match crate::kernel::device_interface::publish_volume_interface(volume.device)
+        {
+            Err(status) => status,
+            Ok(()) => unsafe {
+                // SAFETY: The worker holds the probed volume open through registration and
+                // assignment. The channel owns any IRP still outstanding at timeout or stop.
+                ext4win_assign_drive_letter(self.io.as_ptr(), volume.device.as_ptr())
+            },
+        };
         self.trace
             .record_status(OperationalPath::DiscoveryAnnouncement, status);
         native_success(status)
@@ -670,6 +679,11 @@ unsafe extern "system" {
         buffer: *mut c_void,
         length: u32,
         sector_size: u32,
+    ) -> NTSTATUS;
+    /// After interface enablement, submits letter requests only for this referenced volume.
+    fn ext4win_assign_drive_letter(
+        channel: *mut c_void,
+        device: wdk_sys::PDEVICE_OBJECT,
     ) -> NTSTATUS;
     /// Sends asynchronous discovery failure to the system error log.
     fn ext4win_report_volume_discovery_failure(owner: wdk_sys::PDEVICE_OBJECT, status: NTSTATUS);

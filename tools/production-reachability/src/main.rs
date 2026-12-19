@@ -281,6 +281,10 @@ const REQUIRED_LINKED_SYMBOLS: &[(&str, &str)] = &[
         "ext4win_read_volume_prefix",
     ),
     ("PnP volume publication owner", "publish_volume_interface"),
+    (
+        "automatic drive-letter assignment",
+        "ext4win_assign_drive_letter",
+    ),
     ("volume interface registration", "IoRegisterDeviceInterface"),
     ("volume interface enablement", "IoSetDeviceInterfaceState"),
     (
@@ -2983,6 +2987,7 @@ entry:
              ext4win_query_volume_partition\n\
              ext4win_read_volume_prefix\n\
              publish_volume_interface\n\
+             ext4win_assign_drive_letter\n\
              IoRegisterDeviceInterface\n\
              IoSetDeviceInterfaceState\n\
              ext4win_discovery_channel_create\n\
