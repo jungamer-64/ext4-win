@@ -1,4 +1,4 @@
-//! Opt-in retained-file lifecycle on one ordinary internally journaled image.
+//! Opt-in retained-file lifecycle on internally journaled images.
 
 use super::{
     CoreMutationReceiver, FileStorageAdapter, LinuxEnvironment, TaskResult,
@@ -40,7 +40,16 @@ const ARCHIVE_BYTES: &[u8; 8] = &[1, 0, 0, 0, 0x20, 0, 0, 0];
 const ARCHIVE_LOCAL: &[u8] = b"ext4win.attributes";
 const ARCHIVE_NAME: &[u8] = b"user.ext4win.attributes";
 
-/// Generates and verifies one real internal-JBD2 retained-file lifecycle without mounting a device.
+/// Allocation and accounting policies to check during live unlink and final release.
+#[derive(Clone, Copy)]
+enum RetainedProfile {
+    /// Block allocation with an independent orphan tracker.
+    OrphanFile,
+    /// Four-block clusters charged to user, group and project ledgers.
+    BigallocQuota,
+}
+
+/// Generates and verifies internal-JBD2 retained-file lifecycles without mounting a device.
 /// # Errors
 /// Fails on a missing Linux/tool prerequisite, any production transition failure, or an independent
 /// namespace, data, allocation or e2fsck mismatch. An unsupported lane cannot pass.
@@ -56,11 +65,19 @@ pub(crate) fn verify_retained_internal_interop(repository_root: &Path) -> TaskRe
     let manifest = parse_journal_fixture_manifest(&directory.join("provenance.manifest"))?;
     let linux = LinuxEnvironment::require(&manifest.e2fsprogs_version)?;
     let temporary_root = create_task_directory(repository_root, TASK)?;
-    let image = temporary_root.join("filesystem.img");
     let restart = temporary_root.join("restart.img");
-    let result = verify_image(linux, &temporary_root, &image)
-        .and_then(|()| verify_retained_restart(linux, &restart))
-        .and_then(|()| verify_archive_replay(linux, &temporary_root));
+    let result = [
+        ("ordinary", RetainedProfile::OrphanFile),
+        ("bigalloc-quota", RetainedProfile::BigallocQuota),
+    ]
+    .into_iter()
+    .try_for_each(|(folder, profile)| {
+        let scratch = temporary_root.join(folder);
+        fs::create_dir(&scratch)?;
+        verify_image(linux, &scratch, &scratch.join("filesystem.img"), profile)
+    })
+    .and_then(|()| verify_retained_restart(linux, &restart))
+    .and_then(|()| verify_archive_replay(linux, &temporary_root));
     if result.is_err() {
         eprintln!(
             "retained internal interoperability images retained: {}",
@@ -75,27 +92,40 @@ pub(crate) fn verify_retained_internal_interop(repository_root: &Path) -> TaskRe
     Ok(())
 }
 
-/// Formats a new regular file only, with checksums and a real orphan file but no quotas or bigalloc.
+/// Creates each fixture exclusively so a stale image cannot substitute for an empty volume.
 /// # Errors
 /// Propagates regular-file creation, tool path translation and formatter failure.
-fn format_image(linux: LinuxEnvironment, image: &Path) -> TaskResult<()> {
+fn format_image(linux: LinuxEnvironment, image: &Path, profile: RetainedProfile) -> TaskResult<()> {
     const IMAGE_BYTES: u64 = 64 * 1024 * 1024;
     File::create_new(image)?.set_len(IMAGE_BYTES)?;
     let path = linux.tool_path(image)?;
     let mut command = linux.command("mke2fs");
-    command.args([
-        "-q", "-F", "-t", "ext4", "-b", "4096", "-O",
-        "has_journal,orphan_file,metadata_csum,metadata_csum_seed,64bit,^bigalloc,^quota,^inline_data",
-        "-E", "lazy_itable_init=0,lazy_journal_init=0", "-J", "size=4", &path,
-    ]);
+    command.args(["-q", "-F", "-t", "ext4", "-b", "4096", "-J", "size=4"]);
+    match profile {
+        RetainedProfile::OrphanFile => command.args([
+            "-O", "has_journal,orphan_file,metadata_csum,metadata_csum_seed,64bit,^bigalloc,^quota,^inline_data",
+            "-E", "lazy_itable_init=0,lazy_journal_init=0",
+        ]),
+        RetainedProfile::BigallocQuota => command.args([
+            "-O", "has_journal,orphan_file,metadata_csum,metadata_csum_seed,64bit,bigalloc,quota,project,^inline_data",
+            "-C", "16384", "-N", "256",
+            "-E", "quotatype=usrquota:grpquota:prjquota,lazy_itable_init=0,lazy_journal_init=0",
+        ]),
+    };
+    command.arg(path);
     run_checked(command, "internal retained-file fixture format")
 }
 
 /// Verifies the old allocation survives same-name recreation and is reclaimed only when returned.
 /// # Errors
 /// Returns a production or independent-observation failure at the first mismatch.
-fn verify_image(linux: LinuxEnvironment, scratch: &Path, image: &Path) -> TaskResult<()> {
-    format_image(linux, image)?;
+fn verify_image(
+    linux: LinuxEnvironment,
+    scratch: &Path,
+    image: &Path,
+    profile: RetainedProfile,
+) -> TaskResult<()> {
+    format_image(linux, image, profile)?;
     verify_internal_e2fsck_clean(linux, image, "fresh retained-file fixture")?;
     let name = Ext4Name::new(NAME).map_err(core_task_error)?;
     let mut mounted = RetainedImageMount::open(image)?;
@@ -113,7 +143,7 @@ fn verify_image(linux: LinuxEnvironment, scratch: &Path, image: &Path) -> TaskRe
         )
         .into());
     }
-    mounted.require_retained_payload(&owner, OLD)?;
+    mounted.require_retained_payload(&owner, FileOffset::ZERO, OLD)?;
 
     let replacement = mounted.write_new_file(&name, NEW)?;
     if replacement == original {
@@ -127,7 +157,13 @@ fn verify_image(linux: LinuxEnvironment, scratch: &Path, image: &Path) -> TaskRe
             ext4_core::RetainedWriteTimes::AUTOMATIC,
         )
     })?;
-    mounted.require_retained_payload(&owner, OVERWRITTEN)?;
+    mounted.require_retained_payload(&owner, FileOffset::ZERO, OVERWRITTEN)?;
+    // Cross the cluster boundary from a hole in the original allocation into a new cluster.
+    let offset = FileOffset::from_bytes(16_382);
+    mounted.change(|pass| {
+        pass.write_retained_file(&owner, offset, b"tail", RetainedWriteTimes::AUTOMATIC)
+    })?;
+    mounted.require_retained_payload(&owner, FileOffset::from_bytes(16_380), b"\0\0tail")?;
     mounted.read(|pass| require_named_payload(pass, &name, replacement, NEW))?;
 
     let reclaim = owner
@@ -138,16 +174,22 @@ fn verify_image(linux: LinuxEnvironment, scratch: &Path, image: &Path) -> TaskRe
         next = mounted.change(|pass| pass.reclaim_retained_file(&batch))?;
     }
     if mounted.epoch.geometry().free_cluster_count() != free_with_one_file {
-        return Err(io::Error::other(
-            "reclamation did not return the retained file's one data block",
-        )
-        .into());
+        return Err(io::Error::other("retained allocation was not fully reclaimed").into());
     }
     mounted.close()?;
     drive_internal_core_read(image, |pass| {
         require_named_payload(pass, &name, replacement, NEW)
     })?;
     debugfs_require_file(linux, scratch, image, PATH, NEW, 1, "same-name replacement")?;
+    if matches!(profile, RetainedProfile::BigallocQuota) {
+        let owner = mutation_file_metadata().map_err(core_task_error)?.owner();
+        for subject in [
+            ("user", owner.uid().as_u32()),
+            ("group", owner.gid().as_u32()),
+        ] {
+            super::quota::require_usage(linux, image, subject, (16_384, 1))?;
+        }
+    }
     verify_internal_e2fsck_clean(linux, image, "reclaimed internal retained file")
 }
 
@@ -155,7 +197,7 @@ fn verify_image(linux: LinuxEnvironment, scratch: &Path, image: &Path) -> TaskRe
 /// # Errors
 /// Propagates an inability to publish, replay, reclaim or independently verify the fresh image.
 fn verify_retained_restart(linux: LinuxEnvironment, image: &Path) -> TaskResult<()> {
-    format_image(linux, image)?;
+    format_image(linux, image, RetainedProfile::OrphanFile)?;
     verify_internal_e2fsck_clean(linux, image, "fresh retained restart fixture")?;
     let independent_before = debugfs_free_space(linux, image)?;
     let name = Ext4Name::new(NAME).map_err(core_task_error)?;
@@ -175,7 +217,7 @@ fn verify_retained_restart(linux: LinuxEnvironment, image: &Path) -> TaskResult<
             io::Error::other("durable journal overlay did not hide the retained name").into(),
         );
     }
-    mounted.require_retained_payload(&owner, OLD)?;
+    mounted.require_retained_payload(&owner, FileOffset::ZERO, OLD)?;
 
     // The commit is durable; abandon the host owner and drop the unstarted home checkpoint.
     // Reopening this ordinary image now has to replay JBD2 and reclaim the tracked inode.
@@ -212,7 +254,7 @@ fn verify_retained_restart(linux: LinuxEnvironment, image: &Path) -> TaskResult<
 fn verify_archive_replay(linux: LinuxEnvironment, scratch: &Path) -> TaskResult<()> {
     let image = scratch.join("archive-source.img");
     let replay = scratch.join("archive-oracle-replay.img");
-    format_image(linux, &image)?;
+    format_image(linux, &image, RetainedProfile::OrphanFile)?;
     verify_internal_e2fsck_clean(linux, &image, "fresh retained archive fixture")?;
     let baseline = debugfs_free_space(linux, &image)?;
     let name = Ext4Name::new(NAME).map_err(core_task_error)?;
@@ -239,7 +281,7 @@ fn verify_archive_replay(linux: LinuxEnvironment, scratch: &Path) -> TaskResult<
     let published = mounted.publish_archive_overwrite(&owner)?;
     let (epoch, not_started) = published.into_parts();
     mounted.epoch = epoch;
-    mounted.require_retained_payload(&owner, OVERWRITTEN)?;
+    mounted.require_retained_payload(&owner, FileOffset::ZERO, OVERWRITTEN)?;
     debugfs_require_file(
         linux,
         scratch,
@@ -541,14 +583,15 @@ impl RetainedImageMount {
     /// Reads using retained authority, independently of the current namespace.
     /// # Errors
     /// Propagates retained or adapter failures, unexpected EOF and wrong file bytes.
-    fn require_retained_payload(
+    fn require_retained_payload<const N: usize>(
         &mut self,
         owner: &RetainedFile,
-        expected: &[u8; 15],
+        offset: FileOffset,
+        expected: &[u8; N],
     ) -> TaskResult<()> {
         let (count, bytes) = self.read(|pass| {
-            let mut bytes = [0; 15];
-            let count = pass.read_retained_file(owner, FileOffset::ZERO, &mut bytes)?;
+            let mut bytes = [0; N];
+            let count = pass.read_retained_file(owner, offset, &mut bytes)?;
             Ok((count, bytes))
         })?;
         if count != ReadBytes::from_usize(bytes.len()) || &bytes != expected {

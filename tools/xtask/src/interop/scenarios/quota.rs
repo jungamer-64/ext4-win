@@ -44,7 +44,7 @@ pub(super) fn quota_usage_oracle(
 ///
 /// # Errors
 /// Propagates command or record parsing failures and reports which counter pair disagrees.
-fn require_usage(
+pub(super) fn require_usage(
     linux: LinuxEnvironment,
     image: &Path,
     subject: (&str, u32),
