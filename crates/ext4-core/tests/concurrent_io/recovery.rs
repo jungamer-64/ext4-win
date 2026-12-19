@@ -1128,7 +1128,7 @@ fn publish_test_retention(
         fixture.crypto.as_mut(),
         |pass| {
             let directory = pass.directory(parent)?;
-            pass.retain_final_file_link(directory, name, origin)
+            pass.retain_final_file_link(directory, name, origin, None)
         },
     )?;
     let prepared = resolved
@@ -1169,7 +1169,7 @@ fn ordinary_receiver_refuses_retention_before_writes_and_releases_commit_grant()
     assert_eq!(
         fixture.mutate(|pass| {
             let directory = pass.directory(parent)?;
-            pass.retain_final_file_link(directory, &name, &origin)
+            pass.retain_final_file_link(directory, &name, &origin, None)
         }),
         Err(Error::UnsupportedWriteFeature)
     );
@@ -1246,7 +1246,12 @@ fn retained_final_link_allows_owned_overwrite_before_reclaim() -> Result<()> {
             .ok_or(Error::InvalidClusterGeometry)?,
     );
     fixture.mutate(|pass| {
-        pass.overwrite_retained_file(&retained, FileOffset::from_bytes(3), b"old")
+        pass.overwrite_retained_file(
+            &retained,
+            FileOffset::from_bytes(3),
+            b"old",
+            ext4_core::RetainedWriteTimes::AUTOMATIC,
+        )
     })?;
     fixture.read(|pass| {
         let mut out = [0; 8];
@@ -1418,10 +1423,20 @@ fn empty_retained_file_preserves_eof_and_only_reclaims_its_inode() -> Result<()>
             );
             let before = fixture.disk.storage_effects;
             fixture.mutate(|pass| {
-                pass.overwrite_retained_file(&owner, FileOffset::from_bytes(17), b"")
+                pass.overwrite_retained_file(
+                    &owner,
+                    FileOffset::from_bytes(17),
+                    b"",
+                    ext4_core::RetainedWriteTimes::AUTOMATIC,
+                )
             })?;
             assert_eq!(
-                fixture.mutate(|pass| pass.overwrite_retained_file(&owner, FileOffset::ZERO, b"x")),
+                fixture.mutate(|pass| pass.overwrite_retained_file(
+                    &owner,
+                    FileOffset::ZERO,
+                    b"x",
+                    ext4_core::RetainedWriteTimes::AUTOMATIC
+                )),
                 Err(Error::InvalidWriteRange),
             );
             assert_eq!(fixture.disk.storage_effects, before);
@@ -1540,13 +1555,19 @@ fn reclaim_authority_survives_another_owner_in_the_same_tracker_block() -> Resul
         fixture.mutate(|pass| pass.overwrite_retained_file(
             &first,
             FileOffset::from_bytes(4095),
-            b"bb"
+            b"bb",
+            ext4_core::RetainedWriteTimes::AUTOMATIC
         )),
         Err(Error::InvalidWriteRange),
     );
     assert_eq!(fixture.disk.storage_effects, before);
     fixture.mutate(|pass| {
-        pass.overwrite_retained_file(&first, FileOffset::from_bytes(4093), b"one")
+        pass.overwrite_retained_file(
+            &first,
+            FileOffset::from_bytes(4093),
+            b"one",
+            ext4_core::RetainedWriteTimes::AUTOMATIC,
+        )
     })?;
     require_retained_tail(&mut fixture, &first, 4093, *b"one")?;
     let reclaim_first = first
@@ -1588,7 +1609,14 @@ fn reclaim_authority_survives_another_owner_in_the_same_tracker_block() -> Resul
             .checked_add(1)
             .ok_or(Error::InvalidClusterGeometry)?,
     );
-    fixture.mutate(|pass| pass.overwrite_retained_file(&second, FileOffset::ZERO, b"two"))?;
+    fixture.mutate(|pass| {
+        pass.overwrite_retained_file(
+            &second,
+            FileOffset::ZERO,
+            b"two",
+            ext4_core::RetainedWriteTimes::AUTOMATIC,
+        )
+    })?;
     require_retained_tail(&mut fixture, &second, 0, *b"two")?;
     let before = fixture.disk.storage_effects;
     assert!(matches!(
@@ -1630,7 +1658,14 @@ fn reclaim_refuses_a_resolved_write_that_publishes_for_its_own_inode() -> Result
         &fixture.coordinator,
         ticket,
         fixture.crypto.as_mut(),
-        |pass| pass.overwrite_retained_file(&owner, FileOffset::ZERO, b"late"),
+        |pass| {
+            pass.overwrite_retained_file(
+                &owner,
+                FileOffset::ZERO,
+                b"late",
+                ext4_core::RetainedWriteTimes::AUTOMATIC,
+            )
+        },
     )?;
     // Model an already resolved ordinary write which the caller failed to drain before surrender.
     let stale = owner
@@ -1750,7 +1785,7 @@ fn original_retain_identity_survives_payload_write_and_cross_directory_rename() 
     assert_eq!(
         fixture.mutate(|pass| {
             let old_parent = pass.directory(root)?;
-            pass.retain_final_file_link(old_parent, &original_name, &origin)
+            pass.retain_final_file_link(old_parent, &original_name, &origin, None)
         }),
         Err(Error::DirectoryEntryNotFound),
     );
@@ -1825,7 +1860,7 @@ fn original_retain_identity_cannot_take_same_name_after_ordinary_inode_reuse() -
     assert_eq!(
         fixture.mutate(|pass| {
             let parent = pass.directory(root)?;
-            pass.retain_final_file_link(parent, &name, &old_origin)
+            pass.retain_final_file_link(parent, &name, &old_origin, None)
         }),
         Err(Error::StaleReadContext),
     );

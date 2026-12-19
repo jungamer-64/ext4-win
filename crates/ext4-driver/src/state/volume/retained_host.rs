@@ -68,7 +68,10 @@ fn resolve<R>(
     access: &mut MountedVolumeAccess<'_>,
     disk: &mut Device,
     ticket: u64,
-    mut edit: impl FnMut(&mut MutationResolvePass<'_, '_, '_>) -> ext4_core::Result<R>,
+    mut edit: impl FnMut(
+        &mut MutationResolvePass<'_, '_, '_>,
+        &MountedVolumeAccess<'_>,
+    ) -> ext4_core::Result<R>,
 ) -> DriverResult<(ResolvedMutation, R)> {
     let now = Ext4Timestamp::from_seconds(
         std::time::SystemTime::now()
@@ -88,7 +91,7 @@ fn resolve<R>(
         let result = access.with_metadata_cache(|cache, actor| {
             let context = actor.mutation_context(cache.access(epoch.epoch()))?;
             let mut pass = ready.begin_pass(context, now, &mut crypto)?;
-            let result = match edit(&mut pass) {
+            let result = match edit(&mut pass, actor) {
                 Ok(value) => {
                     output = Some(value);
                     actor.resolve_mutation(pass, ticket)
@@ -211,7 +214,10 @@ fn publish(
 fn ordinary<R>(
     access: &mut MountedVolumeAccess<'_>,
     disk: &mut Device,
-    edit: impl FnMut(&mut MutationResolvePass<'_, '_, '_>) -> ext4_core::Result<R>,
+    edit: impl FnMut(
+        &mut MutationResolvePass<'_, '_, '_>,
+        &MountedVolumeAccess<'_>,
+    ) -> ext4_core::Result<R>,
 ) -> DriverResult<R> {
     let (ticket, _activity) = access.admit_mutation()?;
     let (resolved, output) = resolve(access, disk, ticket, edit)?;
@@ -237,7 +243,7 @@ fn create(
     name: &Ext4Name,
     payload: &[u8],
 ) -> DriverResult<FileNodeId> {
-    ordinary(access, disk, |pass| {
+    ordinary(access, disk, |pass, _actor| {
         let root = pass.directory(DirectoryNodeId::ROOT)?;
         let metadata = NewFileMetadata::new(
             Ext4Owner::new(Ext4Uid::from_u32(1000), Ext4Gid::from_u32(1000)),
@@ -298,6 +304,31 @@ fn open_recipient<'mount>(
     })
 }
 
+/// Models the existing portable retained owner with no Windows metadata authorization.
+fn plain_retention_attribute() -> ext4_core::Result<Option<ext4_core::RetainedInlineAttribute>> {
+    Ok(None)
+}
+
+/// Declares the exact Windows archive metadata using the same persisted encoder as linked writes.
+fn archive_retention_attribute() -> ext4_core::Result<Option<ext4_core::RetainedInlineAttribute>> {
+    let mask = crate::metadata::WindowsAttributes::new(crate::metadata::WindowsAttributes::ARCHIVE)
+        .map_err(core_from_driver)?;
+    let overlay = crate::metadata::WindowsOverlay::new(mask);
+    let name =
+        crate::metadata::WindowsOverlay::attributes_xattr_name().map_err(core_from_driver)?;
+    let value = overlay.to_xattr_value().map_err(core_from_driver)?;
+    Ok(Some(ext4_core::RetainedInlineAttribute::new(name, value)?))
+}
+
+fn core_from_driver(error: DriverError) -> Error {
+    match error {
+        DriverError::Core(error) => error,
+        DriverError::NotSupported => Error::UnsupportedInodeMutation,
+        DriverError::InsufficientResources => Error::OutOfMemory,
+        _ => Error::DeviceIo,
+    }
+}
+
 /// Resolves an exact unlink; no lower write occurs until the returned commit phase starts.
 fn prepare_retention(
     access: &mut MountedVolumeAccess<'_>,
@@ -306,10 +337,11 @@ fn prepare_retention(
     name: &Ext4Name,
     origin: &RetainedLinkIdentity,
     different_receiver: Option<RetainedLinkIdentity>,
+    attribute: fn() -> ext4_core::Result<Option<ext4_core::RetainedInlineAttribute>>,
 ) -> DriverResult<(CommitReadyMutation, PreparedStreamPublication)> {
-    let (resolved, ()) = resolve(access, disk, ticket, |pass| {
+    let (resolved, ()) = resolve(access, disk, ticket, |pass, _actor| {
         let root = pass.directory(DirectoryNodeId::ROOT)?;
-        pass.retain_final_file_link(root, name, origin)
+        pass.retain_final_file_link(root, name, origin, attribute()?)
     })?;
     let intent = access.grant_intent(ticket);
     let reserved = access.reserve_mutation(resolved, intent)?;
@@ -350,17 +382,17 @@ fn direct_actor_window(
     let (count, output) = read(access, disk, |pass, actor| {
         let mut output = [0; 512];
         let backing = actor
-            .regular_read_backing(stream, mode)
+            .regular_file_backing(stream, mode)
             .map_err(|_| Error::DeviceIo)?;
         assert_eq!(backing.is_retained(), retained);
         if retained {
             assert_eq!(
-                actor.regular_read_backing(stream, mode).err(),
+                actor.regular_file_backing(stream, mode).err(),
                 Some(DriverError::DeviceBusy)
             );
             assert_eq!(
                 actor
-                    .regular_read_backing(stream, DataTransferMode::Cached)
+                    .regular_file_backing(stream, DataTransferMode::Cached)
                     .err(),
                 Some(DriverError::NotSupported),
             );
@@ -455,7 +487,8 @@ fn exact_actor_handoff(
             ticket,
             name,
             &original_origin,
-            Some(other_origin)
+            Some(other_origin),
+            plain_retention_attribute,
         )
         .err(),
         Some(Error::StaleReadContext.into()),
@@ -474,7 +507,16 @@ fn exact_actor_handoff(
     // An already-admitted mutation may stage while writeback is reversible, but it
     // cannot reserve a new retained recipient or begin lower effects.
     assert_eq!(
-        prepare_retention(access, disk, close_ticket, name, &original_origin, None).err(),
+        prepare_retention(
+            access,
+            disk,
+            close_ticket,
+            name,
+            &original_origin,
+            None,
+            plain_retention_attribute
+        )
+        .err(),
         Some(DriverError::DeviceBusy),
     );
     assert!(access.is_current_epoch(&former));
@@ -488,8 +530,15 @@ fn exact_actor_handoff(
     let (ticket, _activity) = access.admit_mutation()?;
     let slots = access.reserve_epoch_publication()?;
     let other_slot = ledger.reserve_retained_recipient(other_origin)?;
-    let (prepared, streams) =
-        prepare_retention(access, disk, ticket, name, &original_origin, None)?;
+    let (prepared, streams) = prepare_retention(
+        access,
+        disk,
+        ticket,
+        name,
+        &original_origin,
+        None,
+        plain_retention_attribute,
+    )?;
     drop(other_slot);
     drop(unrelated);
     let duplicate = read(access, disk, |pass, _actor| {
@@ -554,7 +603,15 @@ fn retain_second_owner(
     })?;
     let (ticket, _activity) = access.admit_mutation()?;
     let slots = access.reserve_epoch_publication()?;
-    let (prepared, streams) = prepare_retention(access, disk, ticket, name, &origin, None)?;
+    let (prepared, streams) = prepare_retention(
+        access,
+        disk,
+        ticket,
+        name,
+        &origin,
+        None,
+        plain_retention_attribute,
+    )?;
     let deferred = opened
         .ledger
         .retain_regular_stream(opened.fcb, NodeId::File(file))?;
@@ -661,6 +718,192 @@ fn retained_owner_moves_through_mounted_actor() -> DriverResult<()> {
                 Ok((count.as_usize(), data))
             })?;
             assert_eq!(bytes, (10, *b"new stream"));
+            let close = disk.close(access.mounted_profile(), access.runtime.coordinator())?;
+            access.runtime.request_mmp_close(close)?;
+            assert!(access.runtime.mmp_close_ready()?);
+            assert!(access.runtime.finish_mmp_close()?.is_none());
+            Ok(())
+        })
+    })
+}
+
+/// Routes a sector-aligned synthetic request through the production backing and write stage.
+/// The host supplies captured bytes and a typed CCB policy, not a native IRP or user pointer.
+fn host_direct_overwrite(
+    access: &mut MountedVolumeAccess<'_>,
+    disk: &mut Device,
+    opened: &HostOpenedFcb<'_>,
+    offset: FileOffset,
+    data: &[u8; 512],
+    policy: HandleTimestampPolicy,
+) -> DriverResult<()> {
+    let mode = DataTransferMode::Direct(NoIntermediateTransfer::from_device(
+        access.storage_route().filesystem_control_device(),
+    )?);
+    mode.validate_range(offset.bytes(), data.len())?;
+    ordinary(access, disk, |pass, actor| {
+        let RegularFileBacking::Retained(loan) = actor
+            .regular_file_backing(opened.stream(), mode)
+            .map_err(core_from_driver)?
+        else {
+            return Err(Error::StaleReadContext);
+        };
+        crate::request::file_info::stage_retained_overwrite(pass, &loan, offset, data, policy)
+            .map_err(core_from_driver)
+    })
+}
+
+#[test]
+#[ignore = "requires a fresh standard 4 KiB internal ext4 image from pinned e2fsprogs"]
+fn retained_direct_overwrite_uses_the_windows_archive_profile() -> DriverResult<()> {
+    let mut disk = Device::internal_retained_fixture()?;
+    let mut native = wdk_sys::DEVICE_OBJECT {
+        SectorSize: 512,
+        Flags: wdk_sys::DO_DIRECT_IO,
+        ..Default::default()
+    };
+    let mounted = binding(&mut disk, &mut native)?;
+    let name = Ext4Name::new(b"driver-retained-write")?;
+    let unrelated = ext4_core::XattrName::new(ext4_core::XattrNamespace::User, b"fixture.example")?;
+    let old = [0x13; 512];
+    let first = [0x29; 512];
+    let second = [0x35; 512];
+    let replacement_data = [0x51; 512];
+    crate::irp::reactor::with_mounted_host_actor(mounted, |actor| {
+        let (deferred, replacement, expected_free) = actor.with_access(|access| {
+            let original = create(access, &mut disk, &name, &old)?;
+            let after_create = access
+                .acquire_epoch()?
+                .epoch()
+                .geometry()
+                .free_cluster_count();
+            ordinary(access, &mut disk, |pass, _actor| {
+                let node = pass.node(NodeId::File(original))?;
+                pass.set_xattr(
+                    node,
+                    ext4_core::XattrName::new(unrelated.namespace(), unrelated.local())?,
+                    ext4_core::XattrValue::new(b"ordinary unrelated user attribute")?,
+                )
+            })?;
+            let origin = read(access, &mut disk, |pass, _actor| {
+                pass.open_retained_link_identity(DirectoryNodeId::ROOT, &name)
+            })?;
+            let before = access.acquire_epoch()?;
+            let (ticket, activity) = access.admit_mutation()?;
+            assert_eq!(
+                prepare_retention(
+                    access,
+                    &mut disk,
+                    ticket,
+                    &name,
+                    &origin,
+                    None,
+                    archive_retention_attribute
+                )
+                .err(),
+                Some(Error::UnsupportedInodeMutation.into()),
+            );
+            assert!(access.is_current_epoch(&before));
+            drop(activity);
+            ordinary(access, &mut disk, |pass, _actor| {
+                let node = pass.node(NodeId::File(original))?;
+                pass.remove_xattr(node, &unrelated).map(|_removed| ())
+            })?;
+
+            let opened = open_recipient(access, &mut disk, original)?;
+            let (ticket, activity) = access.admit_mutation()?;
+            let slots = access.reserve_epoch_publication()?;
+            let (prepared, streams) = prepare_retention(
+                access,
+                &mut disk,
+                ticket,
+                &name,
+                &origin,
+                None,
+                archive_retention_attribute,
+            )?;
+            let durable = commit(&mut disk, prepared)?;
+            let checkpoint_work = publish(access, ticket, durable, slots, streams)?;
+            checkpoint(access, &mut disk, checkpoint_work)?;
+            drop(activity);
+            let replacement = create(access, &mut disk, &name, &replacement_data)?;
+            assert_ne!(replacement, original);
+
+            let before = access.acquire_epoch()?;
+            assert_eq!(
+                host_direct_overwrite(
+                    access,
+                    &mut disk,
+                    &opened,
+                    FileOffset::from_bytes(512),
+                    &first,
+                    HandleTimestampPolicy::AUTOMATIC
+                ),
+                Err(Error::InvalidWriteRange.into()),
+            );
+            assert!(access.is_current_epoch(&before));
+            assert_eq!(
+                direct_actor_window(access, &mut disk, &opened, FileOffset::ZERO, true)?.1,
+                old
+            );
+            host_direct_overwrite(
+                access,
+                &mut disk,
+                &opened,
+                FileOffset::ZERO,
+                &first,
+                HandleTimestampPolicy {
+                    modified: AutomaticTimeUpdate::Suppressed,
+                    ..HandleTimestampPolicy::AUTOMATIC
+                },
+            )?;
+            assert_eq!(
+                direct_actor_window(access, &mut disk, &opened, FileOffset::ZERO, true)?.1,
+                first
+            );
+            host_direct_overwrite(
+                access,
+                &mut disk,
+                &opened,
+                FileOffset::ZERO,
+                &second,
+                HandleTimestampPolicy {
+                    changed: AutomaticTimeUpdate::Suppressed,
+                    ..HandleTimestampPolicy::AUTOMATIC
+                },
+            )?;
+            assert_eq!(
+                direct_actor_window(access, &mut disk, &opened, FileOffset::ZERO, true)?.1,
+                second
+            );
+            let deferred = opened
+                .ledger
+                .retain_regular_stream(opened.fcb, NodeId::File(original))?;
+            drop(opened);
+            Ok::<_, DriverError>((deferred, replacement, after_create))
+        })?;
+        actor.await_retained_release(move || drop(deferred))?;
+        actor.reclaim_ready(1, |request| disk.complete(request))?;
+        actor.with_access(|access| {
+            assert_eq!(
+                access
+                    .acquire_epoch()?
+                    .epoch()
+                    .geometry()
+                    .free_cluster_count(),
+                expected_free
+            );
+            let (bytes, replacement_attrs) = read(access, &mut disk, |pass, _actor| {
+                let mut bytes = [0; 512];
+                let count = pass.read_file(replacement, FileOffset::ZERO, &mut bytes)?;
+                if count.as_usize() != bytes.len() {
+                    return Err(Error::DeviceIo);
+                }
+                Ok((bytes, pass.read_xattrs(NodeId::File(replacement))?))
+            })?;
+            assert_eq!(bytes, replacement_data);
+            assert!(replacement_attrs.is_empty());
+            assert!(!access.volume.file_control_blocks.has_retained_owners());
             let close = disk.close(access.mounted_profile(), access.runtime.coordinator())?;
             access.runtime.request_mmp_close(close)?;
             assert!(access.runtime.mmp_close_ready()?);

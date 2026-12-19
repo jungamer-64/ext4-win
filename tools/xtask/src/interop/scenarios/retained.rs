@@ -12,14 +12,19 @@ use ext4_core::{
     ChildLookup, CommittedEpoch, CommittedReadPass, DeviceWriteAccess, DirectoryNodeId,
     EpochReadPass, Ext4Name, FileNodeId, FileOffset, MountAccess, MountedProfile,
     MutationCoordinatorState, MutationResolvePass, NodeId, PublishedMutation, ReadBytes,
-    RetainedFile, RetainedLinkIdentity,
+    RetainedFile, RetainedInlineAttribute, RetainedLinkIdentity, RetainedTimeUpdate,
+    RetainedWriteTimes, XattrName, XattrNamespace, XattrValue,
 };
-use std::{fs::File, io, path::Path};
+use std::{
+    fs::{self, File},
+    io,
+    path::Path,
+};
 
 use super::{
     debugfs::{
-        debugfs_free_space, debugfs_path_exists, debugfs_require_file, require_free_space_delta,
-        verify_internal_e2fsck_clean,
+        debugfs_free_space, debugfs_path_exists, debugfs_request_output, debugfs_require_file,
+        debugfs_require_xattr_absent, require_free_space_delta, verify_internal_e2fsck_clean,
     },
     mutation::mutation_file_metadata,
 };
@@ -30,6 +35,10 @@ const PATH: &str = "/retained.bin";
 const OLD: &[u8; 15] = b"old stream data";
 const NEW: &[u8; 15] = b"new stream data";
 const OVERWRITTEN: &[u8; 15] = b"retained writes";
+/// Independent expected bytes for the Windows v1 archive-only metadata encoding.
+const ARCHIVE_BYTES: &[u8; 8] = &[1, 0, 0, 0, 0x20, 0, 0, 0];
+const ARCHIVE_LOCAL: &[u8] = b"ext4win.attributes";
+const ARCHIVE_NAME: &[u8] = b"user.ext4win.attributes";
 
 /// Generates and verifies one real internal-JBD2 retained-file lifecycle without mounting a device.
 /// # Errors
@@ -50,7 +59,8 @@ pub(crate) fn verify_retained_internal_interop(repository_root: &Path) -> TaskRe
     let image = temporary_root.join("filesystem.img");
     let restart = temporary_root.join("restart.img");
     let result = verify_image(linux, &temporary_root, &image)
-        .and_then(|()| verify_retained_restart(linux, &restart));
+        .and_then(|()| verify_retained_restart(linux, &restart))
+        .and_then(|()| verify_archive_replay(linux, &temporary_root));
     if result.is_err() {
         eprintln!(
             "retained internal interoperability images retained: {}",
@@ -60,7 +70,7 @@ pub(crate) fn verify_retained_internal_interop(repository_root: &Path) -> TaskRe
     result?;
     remove_task_directory(repository_root, &temporary_root, TASK)?;
     println!(
-        "internal JBD2 retained unlink, independent I/O, reclamation and restart replay: PASS"
+        "internal JBD2 retained unlink, independent I/O, atomic archive overwrite, reclamation and restart replay: PASS"
     );
     Ok(())
 }
@@ -93,7 +103,7 @@ fn verify_image(linux: LinuxEnvironment, scratch: &Path, image: &Path) -> TaskRe
     let origin =
         mounted.read(|pass| pass.open_retained_link_identity(DirectoryNodeId::ROOT, &name))?;
     let free_with_one_file = mounted.epoch.geometry().free_cluster_count();
-    let owner = mounted.retain(&name, &origin)?;
+    let owner = mounted.retain(&name, &origin, false)?;
     let after_unlink = mounted.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &name))?;
     if !matches!(after_unlink, ChildLookup::NotFound)
         || mounted.epoch.geometry().free_cluster_count() != free_with_one_file
@@ -109,7 +119,14 @@ fn verify_image(linux: LinuxEnvironment, scratch: &Path, image: &Path) -> TaskRe
     if replacement == original {
         return Err(io::Error::other("same-name recreation reused a still-retained inode").into());
     }
-    mounted.change(|pass| pass.overwrite_retained_file(&owner, FileOffset::ZERO, OVERWRITTEN))?;
+    mounted.change(|pass| {
+        pass.overwrite_retained_file(
+            &owner,
+            FileOffset::ZERO,
+            OVERWRITTEN,
+            ext4_core::RetainedWriteTimes::AUTOMATIC,
+        )
+    })?;
     mounted.require_retained_payload(&owner, OVERWRITTEN)?;
     mounted.read(|pass| require_named_payload(pass, &name, replacement, NEW))?;
 
@@ -144,7 +161,7 @@ fn verify_retained_restart(linux: LinuxEnvironment, image: &Path) -> TaskResult<
     let _original = mounted.write_new_file(&name, OLD)?;
     let origin =
         mounted.read(|pass| pass.open_retained_link_identity(DirectoryNodeId::ROOT, &name))?;
-    let (published, owner) = mounted.publish_retention(&name, &origin)?;
+    let (published, owner) = mounted.publish_retention(&name, &origin, false)?;
     let (epoch, not_started) = published.into_parts();
     mounted.epoch = epoch;
     if !matches!(
@@ -184,6 +201,131 @@ fn verify_retained_restart(linux: LinuxEnvironment, image: &Path) -> TaskResult<
         "retained restart",
     )?;
     verify_internal_e2fsck_clean(linux, image, "retained same-device replay and reclaim")
+}
+
+/// Sees both sides of the archive overwrite through an independent parser before orphan cleanup.
+/// # Errors
+/// Propagates valid image, commit or replay errors, or contradictory data, archive and timestamp evidence.
+fn verify_archive_replay(linux: LinuxEnvironment, scratch: &Path) -> TaskResult<()> {
+    let image = scratch.join("archive-source.img");
+    let replay = scratch.join("archive-oracle-replay.img");
+    format_image(linux, &image)?;
+    verify_internal_e2fsck_clean(linux, &image, "fresh retained archive fixture")?;
+    let baseline = debugfs_free_space(linux, &image)?;
+    let name = Ext4Name::new(NAME).map_err(core_task_error)?;
+    let mut mounted = RetainedImageMount::open(&image)?;
+    let original = mounted.write_new_file(&name, OLD)?;
+    let inode = format!("<{}>", NodeId::File(original).inode().as_u32());
+    mounted.change(|pass| {
+        let node = pass.node(NodeId::File(original))?;
+        let old = ext4_core::Ext4Timestamp::from_seconds(2);
+        pass.set_times(node, ext4_core::Ext4Times::new(old, old, old, Some(old)))
+    })?;
+    let origin =
+        mounted.read(|pass| pass.open_retained_link_identity(DirectoryNodeId::ROOT, &name))?;
+    let owner = mounted.retain(&name, &origin, true)?;
+    let no_bytes_epoch = mounted.epoch.sequence();
+    mounted.change(|pass| {
+        pass.overwrite_retained_file(&owner, FileOffset::ZERO, b"", RetainedWriteTimes::AUTOMATIC)
+    })?;
+    if mounted.epoch.sequence() != no_bytes_epoch {
+        return Err(io::Error::other("empty retained write published an inode change").into());
+    }
+
+    let before = debugfs_request_output(linux, &image, &format!("stat {inode}"))?;
+    let published = mounted.publish_archive_overwrite(&owner)?;
+    let (epoch, not_started) = published.into_parts();
+    mounted.epoch = epoch;
+    mounted.require_retained_payload(&owner, OVERWRITTEN)?;
+    debugfs_require_file(
+        linux,
+        scratch,
+        &image,
+        &inode,
+        OLD,
+        0,
+        "before-archive-home",
+    )?;
+    debugfs_require_xattr_absent(linux, &image, &inode, ARCHIVE_NAME)?;
+
+    // Only a disposable copy is passed to a writable debugfs. journal_run intentionally does
+    // not reclaim orphans, unlike e2fsck's journal-only boot path.
+    fs::copy(&image, &replay)?;
+    let replay_path = linux.tool_path(&replay)?;
+    let mut journal = linux.command("debugfs");
+    journal.args(["-w", "-R", "journal_run", &replay_path]);
+    run_checked(
+        journal,
+        "retained archive journal replay on independent copy",
+    )?;
+    debugfs_require_file(
+        linux,
+        scratch,
+        &replay,
+        &inode,
+        OVERWRITTEN,
+        0,
+        "archive-replayed",
+    )?;
+    let attribute = scratch.join("archive-replayed-xattr.bin");
+    let attribute_path = linux.tool_path(&attribute)?;
+    let mut dump = linux.command("debugfs");
+    dump.args([
+        "-R",
+        &format!("ea_get -f \"{attribute_path}\" {inode} user.ext4win.attributes"),
+        &replay_path,
+    ]);
+    run_checked(
+        dump,
+        "extract user.ext4win.attributes from zero-link replayed inode",
+    )?;
+    if fs::read(attribute)? != ARCHIVE_BYTES {
+        return Err(io::Error::other("replayed ARCHIVE does not have the exact v1 payload").into());
+    }
+    let after = debugfs_request_output(linux, &replay, &format!("stat {inode}"))?;
+    if timestamp(&before, "ctime:")? != timestamp(&after, "ctime:")?
+        || timestamp(&before, "mtime:")? == timestamp(&after, "mtime:")?
+        || timestamp(&before, "atime:")? != timestamp(&after, "atime:")?
+        || timestamp(&before, "crtime:")? != timestamp(&after, "crtime:")?
+        || debugfs_free_space(linux, &image)? != debugfs_free_space(linux, &replay)?
+    {
+        return Err(io::Error::other(
+            "archive replay did not preserve suppressed ctime, atime, creation time, and allocation",
+        ).into());
+    }
+
+    drop((owner, not_started, mounted));
+    let mut recovered = RetainedImageMount::open(&image)?;
+    if !matches!(
+        recovered.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &name))?,
+        ChildLookup::NotFound
+    ) {
+        return Err(io::Error::other("archive recovery restored the deleted name").into());
+    }
+    recovered.close()?;
+    require_free_space_delta(
+        baseline,
+        debugfs_free_space(linux, &image)?,
+        0,
+        0,
+        "archive recovery",
+    )?;
+    verify_internal_e2fsck_clean(
+        linux,
+        &image,
+        "archive overwrite replay and orphan reclamation",
+    )
+}
+
+/// Returns the independent base-seconds and extra-time field, not its locale calendar display.
+/// # Errors
+/// Rejects a missing or unrecognized timestamp observation.
+fn timestamp<'a>(stat: &'a str, label: &str) -> TaskResult<&'a str> {
+    stat.lines()
+        .find_map(|line| line.trim().strip_prefix(label))
+        .and_then(|after| after.split_whitespace().next())
+        .filter(|value| value.starts_with("0x"))
+        .ok_or_else(|| io::Error::other(format!("debugfs omitted {label}")).into())
 }
 
 /// Compares the final named allocation and payload using a fresh core observation.
@@ -306,8 +448,9 @@ impl RetainedImageMount {
         &mut self,
         name: &Ext4Name,
         origin: &RetainedLinkIdentity,
+        archive: bool,
     ) -> TaskResult<RetainedFile> {
-        let (published, owner) = self.publish_retention(name, origin)?;
+        let (published, owner) = self.publish_retention(name, origin, archive)?;
         self.epoch =
             complete_published_checkpoint(&mut self.storage, &mut self.coordinator, published)?;
         Ok(owner)
@@ -320,6 +463,7 @@ impl RetainedImageMount {
         &mut self,
         name: &Ext4Name,
         origin: &RetainedLinkIdentity,
+        archive: bool,
     ) -> TaskResult<(PublishedMutation, RetainedFile)> {
         let ticket = self.coordinator.admit_mutation().map_err(core_task_error)?;
         let (prepared, ()) = prepare_core_mutation_with_receiver(
@@ -331,7 +475,15 @@ impl RetainedImageMount {
             CoreMutationReceiver::Retaining(origin),
             |pass| {
                 let root = pass.directory(DirectoryNodeId::ROOT)?;
-                pass.retain_final_file_link(root, name, origin)
+                let attribute = archive
+                    .then(|| {
+                        RetainedInlineAttribute::new(
+                            XattrName::new(XattrNamespace::User, ARCHIVE_LOCAL)?,
+                            XattrValue::new(ARCHIVE_BYTES)?,
+                        )
+                    })
+                    .transpose()?;
+                pass.retain_final_file_link(root, name, origin, attribute)
             },
         )?;
         let prepared = prepared
@@ -339,6 +491,41 @@ impl RetainedImageMount {
         let durable = finish_core_commit(&mut self.storage, prepared)?
             .bind_retained_receiver(origin)
             .map_err(|(error, _durable)| core_task_error(error))?;
+        let visibility = self
+            .coordinator
+            .acquire_visibility(ticket)
+            .ok_or_else(|| core_task_error(ext4_core::Error::ClusterReferenceConflict))?;
+        Ok(durable
+            .publish(visibility, &mut self.coordinator)
+            .map_err(|(error, _durable)| core_task_error(error))?)
+    }
+
+    /// Returns the durable overwrite before the connector can run any home I/O.
+    /// # Errors
+    /// Propagates exact owner, staging, commit or visibility failure.
+    fn publish_archive_overwrite(&mut self, owner: &RetainedFile) -> TaskResult<PublishedMutation> {
+        let ticket = self.coordinator.admit_mutation().map_err(core_task_error)?;
+        let (plan, ()) = prepare_core_mutation(
+            &mut self.storage,
+            &self.profile,
+            &self.epoch,
+            &mut self.coordinator,
+            ticket,
+            |pass| {
+                pass.overwrite_retained_file(
+                    owner,
+                    FileOffset::ZERO,
+                    OVERWRITTEN,
+                    RetainedWriteTimes {
+                        modified: RetainedTimeUpdate::Automatic,
+                        changed: RetainedTimeUpdate::Preserve,
+                    },
+                )
+            },
+        )?;
+        let plan =
+            plan.ok_or_else(|| io::Error::other("archive overwrite did not prepare a change"))?;
+        let durable = finish_core_commit(&mut self.storage, plan)?;
         let visibility = self
             .coordinator
             .acquire_visibility(ticket)

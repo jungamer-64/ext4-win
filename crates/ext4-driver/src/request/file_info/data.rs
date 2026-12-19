@@ -4,8 +4,8 @@ use super::*;
 use crate::{
     irp::{DataCachePolicy, PassiveWork},
     state::{
-        DataTransferMode, FileObjectCacheLease, FileReadBacking, KernelDevice,
-        NoIntermediateTransfer,
+        DataTransferMode, FileObjectCacheLease, KernelDevice, NoIntermediateTransfer,
+        RegularFileBacking,
     },
 };
 
@@ -155,7 +155,7 @@ pub(crate) fn prepare_read_cache_plan(
         let file_object = active.current_stack()?.file_object()?;
         let opened = OpenedRegularFile::decode(file_object)?;
         if access.regular_stream_is_retained(opened.file_control_block())? {
-            access.require_retained_direct_read(
+            access.require_retained_direct_io(
                 opened.file_control_block(),
                 opened.data_transfer_mode(),
             )?;
@@ -248,7 +248,13 @@ pub(crate) fn prepare_write_cache_plan(
         }
         let file_object = active.current_stack()?.file_object()?;
         let opened = OpenedRegularFile::decode(file_object)?;
-        access.require_linked_regular_stream(opened.file_control_block())?;
+        if access.regular_stream_is_retained(opened.file_control_block())? {
+            access.require_retained_direct_io(
+                opened.file_control_block(),
+                opened.data_transfer_mode(),
+            )?;
+            return Ok(WriteCachePlan::Direct);
+        }
         let selected = select_write_start(
             opened.write_access(),
             DataIoKind::Handle,
@@ -498,30 +504,130 @@ pub(crate) fn read(
     read_regular_file_direct(request, read, authority, scratch, access)
 }
 
-/// Refuses a retained write before staging data, timestamp preservation or archive metadata.
+/// Stages only an exact already-retained handle write, leaving a current linked handle to the
+/// ordinary writer. A retained refusal never becomes linked-path fallback.
 /// # Errors
-///
-/// Returns unsupported for retained streams or a precise mismatched FILE_OBJECT/lease refusal.
-/// The current core retained profile cannot persist the required Windows archive attribute.
-pub(crate) fn require_linked_write(
+/// Returns mode, identity, access, buffer, bounds or lock failure before metadata or data effects.
+pub(crate) fn try_retained_write(
     mut request: PendingIrpLease<'_>,
+    mutation: &mut DriverMutationPass<'_, '_, '_>,
     authority: &RegularFileDataAuthority,
     access: &MountedVolumeAccess<'_>,
-) -> DriverResult<()> {
-    request.with_active(|active| {
+) -> DriverResult<Option<WriteResolution>> {
+    let stack = request.prepared_write()?.stack();
+    let input_address = request.prepared_write()?.input_address();
+    let selected = request.with_active(|active| {
         let file = active.current_stack()?.file_object()?;
         match (authority, active.data_io_kind()) {
             (RegularFileDataAuthority::Handle, DataIoKind::Handle) => {
                 let opened = OpenedRegularFile::decode(file)?;
-                access.require_linked_regular_stream(opened.file_control_block())?;
+                let original_mode = opened.data_transfer_mode();
+                let backing =
+                    access.regular_file_backing(opened.file_control_block(), original_mode)?;
+                let RegularFileBacking::Retained(loan) = backing else {
+                    return Ok(None);
+                };
+                let anchor = select_write_start(
+                    opened.write_access(),
+                    DataIoKind::Handle,
+                    stack.starting_point(),
+                )?
+                .bind_current_position(|| opened.current_file_position())?;
+                let WriteRangeAnchor::Fixed(offset) = anchor else {
+                    return Err(DriverError::NotSupported);
+                };
+                let range = ResolvedFileRange::new(offset, stack.length().as_usize())?;
+                original_mode.validate_range(range.start().bytes(), range.length())?;
+                if range.length() != 0 {
+                    original_mode.validate_buffer(
+                        input_address.ok_or(DriverError::InternalInvariantViolation)?,
+                    )?;
+                    let eof =
+                        u64::try_from(opened.file_control_block().stream_sizes()?.file_size())
+                            .map_err(|_| DriverError::InternalInvariantViolation)?;
+                    if range.start().checked_add_len(range.length())?.bytes() > eof {
+                        return Err(ext4_core::Error::InvalidWriteRange.into());
+                    }
+                    if !opened.file_control_block().permits_byte_range_write(
+                        active.requestor_process()?,
+                        opened.file_object(),
+                        range.start(),
+                        range.length(),
+                        stack.key(),
+                    )? {
+                        return Err(DriverError::FileLockConflict);
+                    }
+                }
+                Ok(Some((loan, range, opened.timestamp_policy())))
             }
             (RegularFileDataAuthority::Paging(paging), DataIoKind::Paging) => {
                 let _linked = paging.file(file)?;
+                Ok(None)
             }
-            _ => return Err(DriverError::InternalInvariantViolation),
+            _ => Err(DriverError::InternalInvariantViolation),
         }
-        Ok(())
-    })
+    })?;
+    let Some((loan, range, policy)) = selected else {
+        return Ok(None);
+    };
+    if range.length() == 0 {
+        request.with_active(|active| {
+            let file_object = active.current_stack()?.file_object()?;
+            let mut opened = OpenedRegularFile::decode(file_object)?;
+            opened.update_current_file_position(DataIoKind::Handle, range.start(), 0)
+        })?;
+        return Ok(Some(WriteResolution::Complete(IrpCompletion::EMPTY)));
+    }
+    // The exact retained lane never spans more than one ext4 data block. The cached FCB EOF
+    // is an early copy bound; core validates the same range against its authenticated inode.
+    if range.length() > MAX_DATA_TRANSFER_WINDOW_BYTES {
+        return Err(ext4_core::Error::InvalidWriteRange.into());
+    }
+    let mut snapshot = DriverVec::try_repeated_copy(0_u8, range.length())?;
+    request
+        .prepared_write()?
+        .copy_window(0, snapshot.as_mut_slice())?;
+    stage_retained_overwrite(mutation, &loan, range.start(), snapshot.as_slice(), policy)?;
+    let position = request.with_active(|active| {
+        let file_object = active.current_stack()?.file_object()?;
+        let opened = OpenedRegularFile::decode(file_object)?;
+        opened.prepare_current_file_position_update(
+            DataIoKind::Handle,
+            range.start(),
+            range.length(),
+        )
+    })?;
+    Ok(Some(WriteResolution::Mutation(PreparedWritePublication {
+        completion: IrpCompletion::from_usize(range.length())?,
+        position,
+    })))
+}
+
+/// Stages the Windows archive overlay, retained payload, and the originating handle's times.
+/// # Errors
+/// Rejects a wrong archive profile or an invalid exact inode, tracker, write range or postimage.
+pub(crate) fn stage_retained_overwrite(
+    mutation: &mut DriverMutationPass<'_, '_, '_>,
+    loan: &crate::state::RetainedStreamLoan<'_>,
+    offset: FileOffset,
+    snapshot: &[u8],
+    policy: crate::state::HandleTimestampPolicy,
+) -> DriverResult<()> {
+    let owner = loan.owner();
+    crate::metadata::WindowsOverlay::require_retained_archive(owner)?;
+    let update = |field| match field {
+        crate::state::AutomaticTimeUpdate::Suppressed => ext4_core::RetainedTimeUpdate::Preserve,
+        crate::state::AutomaticTimeUpdate::Enabled => ext4_core::RetainedTimeUpdate::Automatic,
+    };
+    Ok(mutation.overwrite_retained_file(
+        owner,
+        offset,
+        snapshot,
+        ext4_core::RetainedWriteTimes {
+            modified: update(policy.modified),
+            changed: update(policy.changed),
+        },
+    )?)
 }
 
 /// Stages writes from the captured input mapping. When bytes remain after any paging
@@ -934,7 +1040,7 @@ fn read_regular_file_direct(
                     active.device(),
                 )?;
                 data_transfer_mode.validate_range(range.start().bytes(), range.length())?;
-                let backing = access.regular_read_backing(
+                let backing = access.regular_file_backing(
                     opened_file.file_control_block(),
                     opened_file.data_transfer_mode(),
                 )?;
@@ -971,7 +1077,7 @@ fn read_regular_file_direct(
                     return Ok(None);
                 }
                 let _output = output_address.ok_or(DriverError::InternalInvariantViolation)?;
-                Ok(Some((FileReadBacking::Linked(file), range)))
+                Ok(Some((RegularFileBacking::Linked(file), range)))
             }
         }
     })?

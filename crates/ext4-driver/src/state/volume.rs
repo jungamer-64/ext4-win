@@ -1553,7 +1553,7 @@ impl MountedVolumeAccess<'_> {
     /// # Errors
     ///
     /// Refuses unsupported handle modes or native stream residency before retained direct I/O.
-    pub(crate) fn require_retained_direct_read(
+    pub(crate) fn require_retained_direct_io(
         &self,
         stream: &FileControlBlock,
         mode: DataTransferMode,
@@ -1569,25 +1569,25 @@ impl MountedVolumeAccess<'_> {
         Ok(())
     }
 
-    /// Selects an exact read backing for one synchronous actor pass.
+    /// Selects exact regular-file backing for one synchronous actor pass.
     /// # Errors
     ///
     /// Preserves mount and lifetime refusal, and refuses unsupported native states or concurrent
     /// owner loans without falling back to ordinary inode I/O.
-    pub(crate) fn regular_read_backing(
+    pub(crate) fn regular_file_backing(
         &self,
         stream: &FileControlBlock,
         mode: DataTransferMode,
-    ) -> DriverResult<FileReadBacking<'_>> {
+    ) -> DriverResult<RegularFileBacking<'_>> {
         if stream.volume() != NonNull::from(self.volume) {
             return Err(DriverError::InvalidDeviceRequest);
         }
         let backing = self
             .volume
             .file_control_blocks
-            .loan_read_backing(stream, matches!(mode, DataTransferMode::Direct(_)))?;
+            .loan_file_backing(stream, matches!(mode, DataTransferMode::Direct(_)))?;
         if backing.is_retained() {
-            self.require_retained_direct_read(stream, mode)?;
+            self.require_retained_direct_io(stream, mode)?;
         }
         Ok(backing)
     }

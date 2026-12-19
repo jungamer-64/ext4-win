@@ -58,7 +58,10 @@ mod resolution;
 mod retained;
 pub use file_data::ZeroRangeAllocation;
 use retained::{MutationOutputs, RetainedPublication};
-pub use retained::{RetainedFile, RetainedFileReclaim, RetainedLinkIdentity};
+pub use retained::{
+    RetainedFile, RetainedFileReclaim, RetainedInlineAttribute, RetainedLinkIdentity,
+    RetainedTimeUpdate, RetainedWriteTimes,
+};
 mod fscrypt;
 mod inline_data;
 mod inodes;

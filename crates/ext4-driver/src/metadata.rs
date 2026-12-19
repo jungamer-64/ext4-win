@@ -335,13 +335,32 @@ impl WindowsOverlay {
     /// Reports an inconsistent field layout or a failure to copy the eight-byte image into
     /// an owned xattr value.
     pub(crate) fn to_xattr_value(self) -> DriverResult<XattrValue> {
+        Ok(XattrValue::new(&self.encode_attributes()?)?)
+    }
+
+    /// Samples the same persisted representation for ordinary and retained metadata.
+    /// # Errors
+    /// Returns an invalid fixed field layout before copying any encoded bytes.
+    fn encode_attributes(self) -> DriverResult<[u8; 8]> {
         let mut bytes = [0_u8; 8];
         let (version, attributes) = bytes
             .split_at_mut_checked(4)
             .ok_or(DriverError::InternalInvariantViolation)?;
         memory::copy_exact(version, &Self::ATTRIBUTES_VERSION.to_le_bytes())?;
         memory::copy_exact(attributes, &self.attributes.bits().to_le_bytes())?;
-        Ok(XattrValue::new(&bytes)?)
+        Ok(bytes)
+    }
+
+    /// Requires the owner to keep exactly the ordinary persisted archive overlay on writes.
+    /// # Errors
+    /// Refuses a portable no-attribute owner or a profile other than the exact archive overlay.
+    pub(crate) fn require_retained_archive(owner: &ext4_core::RetainedFile) -> DriverResult<()> {
+        let archive = Self::new(WindowsAttributes::new(WindowsAttributes::ARCHIVE)?);
+        if owner.matches_write_attribute(Self::LOCAL_XATTR_NAME, &archive.encode_attributes()?) {
+            Ok(())
+        } else {
+            Err(DriverError::NotSupported)
+        }
     }
 
     /// Parses the version and mask stored in `user.ext4win.attributes`.

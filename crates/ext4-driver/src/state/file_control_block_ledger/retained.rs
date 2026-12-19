@@ -335,15 +335,15 @@ impl Drop for ReservedRetainedRecipient {
     }
 }
 
-/// Borrow-independent selection for one synchronous committed file-data read pass.
-pub(crate) enum FileReadBacking<'pass> {
+/// Exact regular-file backing for one synchronous data pass.
+pub(crate) enum RegularFileBacking<'pass> {
     /// Ordinary inode admitted by the existing linked-file path.
     Linked(FileNodeId),
     /// The unique unlinked owner, returned to its exact ledger slot before suspension.
-    Retained(RetainedReadLoan<'pass>),
+    Retained(RetainedStreamLoan<'pass>),
 }
 
-impl FileReadBacking<'_> {
+impl RegularFileBacking<'_> {
     /// Reports whether the selected owner needs retained direct-mode policy.
     pub(crate) const fn is_retained(&self) -> bool {
         matches!(self, Self::Retained(_))
@@ -361,18 +361,13 @@ impl FileReadBacking<'_> {
     ) -> ext4_core::Result<ReadBytes> {
         match self {
             Self::Linked(file) => pass.read_file(*file, offset, out),
-            Self::Retained(loan) => {
-                let owner = loan.owner.as_ref().unwrap_or_else(|| {
-                    KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
-                });
-                pass.read_retained_file(owner, offset, out)
-            }
+            Self::Retained(loan) => pass.read_retained_file(loan.owner(), offset, out),
         }
     }
 }
 
 /// One pass's unique owner and exact deferred pin; it must not enter a retained IRP continuation.
-pub(crate) struct RetainedReadLoan<'pass> {
+pub(crate) struct RetainedStreamLoan<'pass> {
     /// Synchronous actor borrow prevents the owner from entering a retained continuation.
     ledger: &'pass FileControlBlockLedger,
     stream: StreamCacheLease,
@@ -380,7 +375,16 @@ pub(crate) struct RetainedReadLoan<'pass> {
     owner: Option<RetainedFile>,
 }
 
-impl Drop for RetainedReadLoan<'_> {
+impl RetainedStreamLoan<'_> {
+    /// Lends the exact owner only through this pass's deferred stream pin.
+    pub(crate) fn owner(&self) -> &RetainedFile {
+        self.owner.as_ref().unwrap_or_else(|| {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
+        })
+    }
+}
+
+impl Drop for RetainedStreamLoan<'_> {
     fn drop(&mut self) {
         let owner = self.owner.take().unwrap_or_else(|| {
             KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
@@ -418,16 +422,16 @@ impl FileControlBlockLedger {
         Ok(retained)
     }
 
-    /// Selects a read backing under the exact FCB resource, then releases the lock before reading.
+    /// Selects I/O backing under the exact FCB resource, then releases the lock before transfer.
     /// # Errors
     ///
     /// Rejects foreign or retired membership, a conflicting live loan, unsupported retained mode,
     /// or failure to retain the exact stream through the pass.
-    pub(in crate::state) fn loan_read_backing(
+    pub(in crate::state) fn loan_file_backing(
         &self,
         stream: &FileControlBlock,
         retained_permitted: bool,
-    ) -> DriverResult<FileReadBacking<'_>> {
+    ) -> DriverResult<RegularFileBacking<'_>> {
         let fcb = NonNull::from(stream);
         let mut tables = self.lock.acquire();
         let table = &mut tables.table;
@@ -444,7 +448,7 @@ impl FileControlBlockLedger {
             {
                 return Err(DriverError::FileClosed);
             }
-            return Ok(FileReadBacking::Linked(file));
+            return Ok(RegularFileBacking::Linked(file));
         };
         if !retained_permitted {
             return Err(DriverError::NotSupported);
@@ -454,7 +458,7 @@ impl FileControlBlockLedger {
         }
         table.open_state_mut(fcb).acquire_deferred_lease()?;
         let owner = table.retained.loan_owner(slot, fcb, file);
-        Ok(FileReadBacking::Retained(RetainedReadLoan {
+        Ok(RegularFileBacking::Retained(RetainedStreamLoan {
             ledger: self,
             stream: StreamCacheLease {
                 retained: DeferredStreamLease {

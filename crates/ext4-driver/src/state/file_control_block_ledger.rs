@@ -8,7 +8,7 @@ mod registry;
 mod resource;
 /// Reserved retained owner and final stream-to-actor transfer.
 mod retained;
-pub(crate) use retained::{FileReadBacking, ReservedRetainedRecipient};
+pub(crate) use retained::{RegularFileBacking, ReservedRetainedRecipient, RetainedStreamLoan};
 /// Section exclusion and durable stream projection.
 mod sections;
 pub(crate) use sections::{

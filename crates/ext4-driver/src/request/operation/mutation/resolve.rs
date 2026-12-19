@@ -168,12 +168,27 @@ impl MutationRequestOperation {
                 ))
             });
         }
-        if let PreparedMutationRequest::DataWrite(authority) = request {
-            crate::request::file_info::require_linked_write(
+        if let PreparedMutationRequest::DataWrite(authority) = request
+            && let Some(resolution) = crate::request::file_info::try_retained_write(
                 owned.request(),
+                mutation,
                 authority,
                 operations,
-            )?;
+            )?
+        {
+            // Zero-link I/O has no namespace watch target and already applied the exact CCB
+            // time policy in its private inode postimage. The linked metadata paths cannot
+            // preserve its times or rediscover its obsolete name.
+            return Ok(match resolution {
+                crate::request::file_info::WriteResolution::Complete(completion) => {
+                    DriverResolveDisposition::Complete(TopLevelCompletion::Normal(completion))
+                }
+                crate::request::file_info::WriteResolution::Mutation(publication) => {
+                    DriverResolveDisposition::Mutation(PendingDriverPublication::new(
+                        PendingDriverEffect::Write(publication),
+                    ))
+                }
+            });
         }
         let preservation = match request {
             PreparedMutationRequest::DataWrite(

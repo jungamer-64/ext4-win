@@ -1543,11 +1543,21 @@ impl RecoverableOrphanInode {
     /// Records a permitted retained overwrite without changing the orphan marker or link count.
     /// # Errors
     /// Rejects a linked recovery inode or a timestamp encoding failure.
-    pub(super) fn touch_retained_contents(&mut self, now: Ext4Timestamp) -> Result<()> {
+    pub(super) fn touch_retained_contents(
+        &mut self,
+        now: Ext4Timestamp,
+        times: crate::RetainedWriteTimes,
+    ) -> Result<()> {
         let Self::Unlinked(raw) = self else {
             return Err(Error::InvalidInode);
         };
-        raw.touch_contents(now)
+        if times.changed == crate::RetainedTimeUpdate::Automatic {
+            raw.touch_metadata(now)?;
+        }
+        if times.modified == crate::RetainedTimeUpdate::Automatic {
+            TimestampField::MODIFICATION.write(&mut raw.bytes, now)?;
+        }
+        Ok(())
     }
 
     /// Reads current storage facts without creating live access for an unlinked inode.
