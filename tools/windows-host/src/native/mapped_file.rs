@@ -444,3 +444,204 @@ fn exercise_mapped_view(path: &Path, file: &File, view: &MappedView<ReadWrite>) 
     require_region(view, 0, 0x33, "extension lost a dirty mapped page")?;
     require_region(view, 2, 0x22, "extension lost a flushed mapped page")
 }
+
+/// Operations that detach the old file while its writable mapping remains active.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Detach {
+    /// Recreate the name after the issuing file object's last handle closes.
+    Unlink,
+    /// Move an independent file onto the open target.
+    Rename,
+    /// Add a second name for the independent file.
+    Link,
+}
+
+/// Issues a same-directory replacement. A null root selects the source's parent.
+/// # Errors
+/// Returns path encoding, open, set-information or handle release errors.
+fn replace_open_target(source: &Path, target: &Path, action: Detach) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_LINK_INFORMATION, FILE_LINK_POSIX_SEMANTICS, FILE_LINK_REPLACE_IF_EXISTS,
+        FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
+        FileLinkInformationEx, FileRenameInformationEx,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_WRITE_ATTRIBUTES};
+    const NAME: usize = core::mem::offset_of!(FILE_LINK_INFORMATION, FileName);
+    const LENGTH: usize = core::mem::offset_of!(FILE_LINK_INFORMATION, FileNameLength);
+    const _: () = {
+        assert!(NAME == core::mem::offset_of!(FILE_RENAME_INFORMATION, FileName));
+        assert!(LENGTH == core::mem::offset_of!(FILE_RENAME_INFORMATION, FileNameLength));
+    };
+    let (class, flags) = match action {
+        Detach::Rename => (
+            FileRenameInformationEx,
+            FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
+        ),
+        Detach::Link => (
+            FileLinkInformationEx,
+            FILE_LINK_REPLACE_IF_EXISTS | FILE_LINK_POSIX_SEMANTICS,
+        ),
+        Detach::Unlink => return Err(io::Error::other("replacement requires a source")),
+    };
+    let name: Vec<_> = target
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing target name"))?
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let bytes = u32::try_from(name.len()).map_err(io::Error::other)?;
+    let mut record = flags.to_le_bytes().to_vec();
+    record.resize(LENGTH, 0);
+    record.extend_from_slice(&bytes.to_le_bytes());
+    record.resize(NAME, 0);
+    record.extend_from_slice(&name);
+    let file = super::FileHandle::open(source, DELETE | FILE_WRITE_ATTRIBUTES, 0)?;
+    completed(
+        super::file_controls::set_information(&file, class, &record, 0),
+        file.close(),
+    )
+}
+
+/// Submits the disposition through one of two handles for the same file object.
+/// # Errors
+/// Reports a failed native operation, premature name reuse, or missing unlink at Cleanup.
+fn unlink_open_target(path: &Path) -> io::Result<()> {
+    use std::os::windows::{fs::OpenOptionsExt, io::IntoRawHandle};
+    use windows_sys::{
+        Wdk::Storage::FileSystem::{
+            FILE_DISPOSITION_DELETE, FILE_DISPOSITION_POSIX_SEMANTICS, FileDispositionInformationEx,
+        },
+        Win32::Storage::FileSystem::DELETE,
+    };
+    let issuer = OpenOptions::new().access_mode(DELETE).open(path)?;
+    let result = (|| {
+        let duplicate = super::FileHandle {
+            raw: Some(issuer.try_clone()?.into_raw_handle()),
+        };
+        let flags = FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS;
+        completed(
+            super::file_controls::set_information(
+                &duplicate,
+                FileDispositionInformationEx,
+                &flags.to_le_bytes(),
+                0,
+            ),
+            duplicate.close(),
+        )?;
+        match File::create_new(path) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+            Ok(unexpected) => completed(
+                Err(io::Error::other("name reused before issuing Cleanup")),
+                close_file(unexpected),
+            ),
+        }
+    })();
+    completed(result, close_file(issuer))
+}
+
+/// Writes a distinct short payload without truncating an unexpected existing file.
+/// # Errors
+/// Returns create, write or explicit close failure.
+fn create_peer(path: &Path) -> io::Result<()> {
+    use std::io::Write;
+    let mut file = File::create_new(path)?;
+    completed(file.write_all(b"peer"), close_file(file))
+}
+
+/// Checks stream isolation and mapped paging after the last ordinary handle closes.
+/// # Errors
+/// Returns mapped I/O, name, data, file growth or release disagreements.
+fn detach_mapped_file(target: &Path, source: &Path, action: Detach) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(target)?;
+    let mapping = (|| {
+        if file.seek_write(&[0x51; REGION], 0)? != REGION {
+            return Err(io::Error::other("short original write"));
+        }
+        FileMapping::<ReadWrite>::sized(&file, file_offset(REGION)?)
+    })();
+    let mapping = match mapping {
+        Ok(mapping) => mapping,
+        Err(error) => return completed(Err(error), close_file(file)),
+    };
+    let view = match completed(mapping.map(REGION), mapping.close()) {
+        Ok(view) => view,
+        Err(error) => return completed(Err(error), close_file(file)),
+    };
+    let edit = (|| {
+        match action {
+            Detach::Unlink => {
+                unlink_open_target(target)?;
+                create_peer(target)?;
+            }
+            Detach::Rename | Detach::Link => {
+                create_peer(source)?;
+                replace_open_target(source, target, action)?;
+                if source.try_exists()? != (action == Detach::Link) {
+                    return Err(io::Error::other(
+                        "replacement changed the wrong source link",
+                    ));
+                }
+            }
+        }
+        require_region(&view, 0, 0x51, "mapping lost its original allocation")?;
+        if file.seek_write(b"tail", file_offset(REGION)?)? != 4 {
+            return Err(io::Error::other("short write to unlinked file"));
+        }
+        let mut tail = [0; 4];
+        if file.seek_read(&mut tail, file_offset(REGION)?)? != 4 || tail != *b"tail" {
+            return Err(io::Error::other("surviving handle lost the appended tail"));
+        }
+        file.sync_all()
+    })();
+    let mapped = completed(edit, close_file(file)).and_then(|()| {
+        view.write(0, &[0x52; REGION])?;
+        view.flush()?;
+        require_region(&view, 0, 0x52, "last view lost its original stream")
+    });
+    completed(mapped, view.unmap())?;
+    if fs::read(target)? != b"peer" {
+        return Err(io::Error::other("old stream writes reached reused name"));
+    }
+    if action == Detach::Link {
+        super::remove_namespace_link(source)?;
+    }
+    super::remove_namespace_link(target)
+}
+
+/// Exercises POSIX namespace operations without backup intent on a disposable writable directory.
+/// # Errors
+/// Returns missing volume capability, native I/O, mapping, replacement or cleanup failure.
+pub fn verify_posix_namespace(directory: &Path) -> io::Result<()> {
+    use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_POSIX_UNLINK_RENAME;
+    let attributes = super::volume_information(directory)?
+        .into_iter()
+        .find(|query| query.number == 5)
+        .ok_or_else(|| io::Error::other("missing volume attributes"))?;
+    if u32::from_le_bytes(super::field(&attributes.data, 0)?) & FILE_SUPPORTS_POSIX_UNLINK_RENAME
+        == 0
+    {
+        return Err(io::Error::other(
+            "volume does not advertise POSIX namespace operations",
+        ));
+    }
+    for action in [Detach::Unlink, Detach::Rename, Detach::Link] {
+        let target = directory.join(format!("posix-{action:?}.bin"));
+        let source = directory.join(format!("source-{action:?}.bin"));
+        detach_mapped_file(&target, &source, action)
+            .map_err(|error| io::Error::other(format!("{action:?} failed with {error}")))?;
+    }
+    Ok(())
+}

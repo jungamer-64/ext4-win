@@ -1231,6 +1231,8 @@ fn exercise_io(
         &root,
         windows_host::NamespaceAccess::RestorePrivilege,
     )?;
+    println!("Checking POSIX unlink and replacement with a surviving writable view");
+    windows_host::verify_posix_namespace(&root)?;
     println!("live filesystem I/O: verify rename denial for open targets and descendants");
     windows_host::verify_open_namespace_denial(
         &root,

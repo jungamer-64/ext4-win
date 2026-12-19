@@ -1187,7 +1187,7 @@ pub use file_reset::verify_existing_file_reset;
 
 /// User-mapped data sections and their file-system size and paging requests.
 mod mapped_file;
-pub use mapped_file::verify_mapped_file_lifecycle;
+pub use mapped_file::{verify_mapped_file_lifecycle, verify_posix_namespace};
 
 /// Checks synchronous transfer cursors and explicit positioning of an overlapped handle.
 /// The caller owns the disposable regular file and its overwritten contents.
@@ -2813,7 +2813,8 @@ mod tests {
                 std::process::id()
             ));
             std::fs::create_dir(&root)?;
-            let result = verify_hard_link_lifecycle(&root, NamespaceAccess::Descriptor);
+            let result = verify_hard_link_lifecycle(&root, NamespaceAccess::Descriptor)
+                .and_then(|()| verify_posix_namespace(&root));
             completed(result, std::fs::remove_dir(&root))
         })();
         assert!(result.is_ok(), "{result:?}");
