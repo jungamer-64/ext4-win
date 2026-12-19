@@ -2,7 +2,8 @@
 //!
 //! The test is ignored by default. `EXT4_RANDOM_READ_IMAGE` names a clean image with an
 //! internal journal and `EXT4_RANDOM_READ_FILE` a root-directory regular file. When
-//! `EXT4_RANDOM_READ_ORACLE` names a host copy of that file, every read is compared with it.
+//! `EXT4_RANDOM_READ_ORACLE` names a host copy of that file, its size and sampled contents
+//! must match. Every sample checks its EOF-clipped length even without a host copy.
 //! Each run reports the lower request count, resolve passes and wall time of a fixed
 //! pseudo-random sequence, so mapping changes can be compared on one host.
 
@@ -236,12 +237,57 @@ fn number(name: &str, default: u64) -> Result<u64> {
     })
 }
 
+/// The expected range comes from the inode and request, independently of the returned count.
+fn verify_sample(
+    size: u64,
+    offset: u64,
+    output: &[u8],
+    read: ReadBytes,
+    oracle: Option<&[u8]>,
+) -> Result<()> {
+    let remaining = size.checked_sub(offset).ok_or(Error::DeviceRange)?;
+    let width = u64::try_from(output.len()).map_err(|_| Error::ArithmeticOverflow)?;
+    let expected = usize::try_from(remaining.min(width)).map_err(|_| Error::ArithmeticOverflow)?;
+    assert_eq!(
+        read.as_usize(),
+        expected,
+        "unexpected read length at offset {offset}"
+    );
+    if let Some(oracle) = oracle {
+        let start = usize::try_from(offset).map_err(|_| Error::ArithmeticOverflow)?;
+        let end = start
+            .checked_add(expected)
+            .ok_or(Error::ArithmeticOverflow)?;
+        assert_eq!(
+            output.get(..expected).ok_or(Error::DeviceRange)?,
+            oracle.get(start..end).ok_or(Error::DeviceRange)?,
+            "content mismatch at offset {offset}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn eof_clips_only_the_expected_suffix() -> Result<()> {
+    verify_sample(5, 3, b"deXX", ReadBytes::from_usize(2), Some(b"abcde"))?;
+    verify_sample(5, 5, b"XXXX", ReadBytes::from_usize(0), None)
+}
+
+#[test]
+#[should_panic(expected = "unexpected read length")]
+fn matching_prefix_does_not_excuse_a_short_read() {
+    assert_eq!(
+        verify_sample(5, 1, b"bcXX", ReadBytes::from_usize(2), Some(b"abcde")),
+        Ok(())
+    );
+}
+
 #[test]
 #[ignore = "requires EXT4_RANDOM_READ_IMAGE and EXT4_RANDOM_READ_FILE"]
 fn random_reads_over_an_external_image() -> Result<()> {
     let image = variable("EXT4_RANDOM_READ_IMAGE").ok_or(Error::DeviceRange)?;
     let name = variable("EXT4_RANDOM_READ_FILE").ok_or(Error::DeviceRange)?;
-    let oracle = variable("EXT4_RANDOM_READ_ORACLE")
+    let oracle = std::env::var_os("EXT4_RANDOM_READ_ORACLE")
         .map(std::fs::read)
         .transpose()
         .map_err(|_| Error::DeviceIo)?;
@@ -260,6 +306,13 @@ fn random_reads_over_an_external_image() -> Result<()> {
         return Err(Error::DeviceRange);
     };
     let (size, _) = mounted.read(|pass| Ok(pass.load_file(file)?.size()))?;
+    if let Some(bytes) = &oracle {
+        assert_eq!(
+            u64::try_from(bytes.len()).map_err(|_| Error::ArithmeticOverflow)?,
+            size.bytes(),
+            "oracle size differs from the inode size"
+        );
+    }
     let slots = size
         .bytes()
         .checked_div(alignment)
@@ -283,17 +336,7 @@ fn random_reads_over_an_external_image() -> Result<()> {
         let (read, used) =
             mounted.read(|pass| pass.read_file(file, FileOffset::from_bytes(offset), &mut out))?;
         passes = passes.checked_add(used).ok_or(Error::ArithmeticOverflow)?;
-        if let Some(oracle) = &oracle {
-            let start = usize::try_from(offset).map_err(|_| Error::ArithmeticOverflow)?;
-            let end = start
-                .checked_add(read.as_usize())
-                .ok_or(Error::ArithmeticOverflow)?;
-            assert_eq!(
-                out.get(..read.as_usize()),
-                oracle.get(start..end),
-                "offset {offset}"
-            );
-        }
+        verify_sample(size.bytes(), offset, &out, read, oracle.as_deref())?;
     }
     let elapsed = started.elapsed();
     let lower = mounted
