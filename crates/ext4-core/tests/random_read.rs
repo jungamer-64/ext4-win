@@ -4,8 +4,8 @@
 //! internal journal and `EXT4_RANDOM_READ_FILE` a root-directory regular file. When
 //! `EXT4_RANDOM_READ_ORACLE` names a host copy of that file, its size and sampled contents
 //! must match. Every sample checks its EOF-clipped length even without a host copy.
-//! Each run reports the lower request count, resolve passes and wall time of a fixed
-//! pseudo-random sequence, so mapping changes can be compared on one host.
+//! Each run reports lower requests, resolve passes and the sum of read durations for
+//! a fixed pseudo-random sequence. Offset selection and verification are untimed.
 
 #![feature(allocator_ext)]
 #![expect(
@@ -24,6 +24,7 @@
 extern crate alloc;
 
 use alloc::{boxed::Box, vec::Vec};
+use core::{num::NonZeroU64, time::Duration};
 use ext4_core::*;
 use std::time::Instant;
 
@@ -237,6 +238,22 @@ fn number(name: &str, default: u64) -> Result<u64> {
     })
 }
 
+/// Every aligned start strictly before EOF is eligible, even for a partial last read.
+fn aligned_slots(size: u64, alignment: NonZeroU64) -> Result<NonZeroU64> {
+    NonZeroU64::new(size.div_ceil(alignment.get())).ok_or(Error::DeviceRange)
+}
+
+#[test]
+fn aligned_starts_stop_before_eof() -> Result<()> {
+    let alignment = NonZeroU64::new(4096).ok_or(Error::DeviceRange)?;
+    assert_eq!(aligned_slots(0, alignment), Err(Error::DeviceRange));
+    assert_eq!(aligned_slots(1024, alignment)?.get(), 1);
+    assert_eq!(aligned_slots(4096, alignment)?.get(), 1);
+    assert_eq!(aligned_slots(4097, alignment)?.get(), 2);
+    assert_eq!(aligned_slots(u64::MAX, NonZeroU64::MIN)?.get(), u64::MAX);
+    Ok(())
+}
+
 /// The expected range comes from the inode and request, independently of the returned count.
 fn verify_sample(
     size: u64,
@@ -294,7 +311,8 @@ fn random_reads_over_an_external_image() -> Result<()> {
     let count = number("EXT4_RANDOM_READ_COUNT", 20_000)?;
     let width = usize::try_from(number("EXT4_RANDOM_READ_BYTES", 4096)?)
         .map_err(|_| Error::ArithmeticOverflow)?;
-    let alignment = number("EXT4_RANDOM_READ_ALIGN", 4096)?.max(1);
+    let alignment =
+        NonZeroU64::new(number("EXT4_RANDOM_READ_ALIGN", 4096)?).unwrap_or(NonZeroU64::MIN);
 
     let mut mounted = Mounted::mount(std::fs::read(image).map_err(|_| Error::DeviceIo)?)?;
     let name = Ext4Name::new(name.as_bytes())?;
@@ -313,32 +331,28 @@ fn random_reads_over_an_external_image() -> Result<()> {
             "oracle size differs from the inode size"
         );
     }
-    let slots = size
-        .bytes()
-        .checked_div(alignment)
-        .filter(|slots| *slots != 0)
-        .ok_or(Error::DeviceRange)?;
+    let slots = aligned_slots(size.bytes(), alignment)?;
 
     let mut out = vec![0_u8; width];
     let mut sequence = Sequence(0x0123_4567_89ab_cdef);
     let mut passes = 0_u64;
     let lower_before = mounted.image.reads;
     let bytes_before = mounted.image.read_bytes;
-    let started = Instant::now();
+    let mut elapsed = Duration::ZERO;
     for _ in 0..count {
-        let slot = sequence
-            .next()
-            .checked_rem(slots)
-            .ok_or(Error::DeviceRange)?;
+        let slot = sequence.next() % slots;
         let offset = slot
-            .checked_mul(alignment)
+            .checked_mul(alignment.get())
             .ok_or(Error::ArithmeticOverflow)?;
+        let started = Instant::now();
         let (read, used) =
             mounted.read(|pass| pass.read_file(file, FileOffset::from_bytes(offset), &mut out))?;
+        elapsed = elapsed
+            .checked_add(started.elapsed())
+            .ok_or(Error::ArithmeticOverflow)?;
         passes = passes.checked_add(used).ok_or(Error::ArithmeticOverflow)?;
         verify_sample(size.bytes(), offset, &out, read, oracle.as_deref())?;
     }
-    let elapsed = started.elapsed();
     let lower = mounted
         .image
         .reads
