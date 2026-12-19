@@ -444,7 +444,7 @@ fn typed_adjacent_inode_reads_match_with_registered_and_disabled_caches() -> Res
             let cold = pass.load_node_metadata(a)?;
             let adjacent = pass.load_node_metadata(b)?;
             let repeated = pass.load_node_metadata(a)?;
-            let (owned, xattrs) = pass.load_node_metadata_and_xattrs(a)?;
+            let (owned, xattrs) = pass.observe_node(a)?.into_parts();
             assert_eq!(cold, repeated);
             assert_eq!(owned, cold);
             assert!(xattrs.is_empty());

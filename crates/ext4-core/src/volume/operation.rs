@@ -47,6 +47,56 @@ pub struct NodeObservation {
     xattrs: XattrSet,
 }
 
+impl NodeObservation {
+    /// Decodes the ACL only when requested, after the caller's EA and overlay checks.
+    /// # Errors
+    /// Rejects malformed ACLs, ACLs on symlinks and disagreement with the observed mode.
+    pub fn access(&self) -> Result<Ext4Access> {
+        let acl = crate::disk_format::acl::AclKind::Access.read(&self.xattrs)?;
+        if matches!(self.metadata.node(), NodeId::Symlink(_)) && acl.is_some() {
+            return Err(Error::InvalidAcl);
+        }
+        Ext4Access::new(self.metadata.security(), acl)
+    }
+
+    /// Borrows the coherent pair without separating the ACL from its inode.
+    #[must_use]
+    pub const fn parts(&self) -> (super::NodeMetadataSnapshot, &XattrSet) {
+        (self.metadata, &self.xattrs)
+    }
+
+    /// Releases the observation once no further policy checks are needed.
+    #[must_use]
+    pub fn into_parts(self) -> (super::NodeMetadataSnapshot, XattrSet) {
+        (self.metadata, self.xattrs)
+    }
+}
+
+impl EpochReadView<'_, '_> {
+    /// Linked and retained paths establish liveness independently before this decode.
+    /// # Errors
+    /// Rejects stale node kinds and invalid or unreadable attribute storage.
+    fn observe_record(
+        &mut self,
+        node: NodeId,
+        record: &super::inode_record::LiveInodeRecord,
+        inode: crate::disk_format::inode::Inode,
+    ) -> Result<NodeObservation> {
+        let metadata = super::NodeMetadataSnapshot::from_inode(
+            &inode,
+            self.superblock
+                .has_internal_quotas()
+                .then_some(self.superblock.block_size()),
+        );
+        drop(inode);
+        if metadata.node() != node {
+            return Err(Error::WrongInodeKind);
+        }
+        let xattrs = self.read_inode_xattrs_from_live(record)?.into_public();
+        Ok(NodeObservation { metadata, xattrs })
+    }
+}
+
 /// Read surface shared by committed read passes and mutation resolve passes.
 ///
 /// These are the two concrete restart-local contexts that may inspect committed state. Neither
@@ -71,7 +121,9 @@ pub trait CommittedReadPass {
     /// Loads validated inode ownership, mode and the complete access ACL.
     /// # Errors
     /// Returns storage, ACL decoding or inode/ACL disagreement failures.
-    fn load_access(&mut self, node: NodeId) -> Result<Ext4Access>;
+    fn load_access(&mut self, node: NodeId) -> Result<Ext4Access> {
+        self.observe_node(node)?.access()
+    }
     /// Computes child access from the directory's default ACL and requested inode fields.
     /// # Errors
     /// Returns storage, default ACL or allocation failures.
@@ -301,6 +353,15 @@ impl EpochReadPass<'_, '_, '_> {
         self.view.node_data_allocation(node, offset)
     }
 
+    /// Looks up the exact displaced allocation without requiring a live directory link.
+    /// # Errors
+    /// Returns stale owner, invalid orphan metadata or attribute storage failures.
+    pub fn observe_retained(&mut self, file: &crate::RetainedFile) -> Result<NodeObservation> {
+        let record = file.load(self.view)?;
+        self.view
+            .observe_record(NodeId::File(file.file()), &record, record.parse()?)
+    }
+
     /// Observes sparse allocation without reopening a removed name.
     /// # Errors
     /// Returns a stale owner, invalid extent, unaligned offset or storage failure.
@@ -312,8 +373,6 @@ impl EpochReadPass<'_, '_, '_> {
         let inode = file.load(self.view)?.parse()?;
         self.view.stream_data_allocation(&inode, offset)
     }
-
-
 }
 
 /// Committed reads borrow the same data path. Mutation resolution also records
@@ -375,8 +434,13 @@ impl<'storage, 'epoch, Pass: ReadSource<'storage, 'epoch>> CommittedReadPass for
         ))
     }
 
-    fn load_access(&mut self, node: NodeId) -> Result<Ext4Access> {
-        self.parts().0.load_access(node)
+    fn observe_node(&mut self, node: NodeId) -> Result<NodeObservation> {
+        let view = self.parts().0;
+        view.superblock.require_namespace_inode(node.inode())?;
+        let (record, inode) = view
+            .read_raw_inode_record(node.inode())?
+            .into_parsed_live()?;
+        view.observe_record(node, &record, inode)
     }
     fn child_access(
         &mut self,

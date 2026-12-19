@@ -901,14 +901,12 @@ fn retained_direct_overwrite_uses_the_windows_archive_profile() -> DriverResult<
                 else {
                     return Err(Error::StaleReadContext);
                 };
-                let (metadata, attrs) = pass.load_retained_metadata_and_xattrs(loan.owner())?;
+                let observed = pass.observe_retained(loan.owner())?;
+                let (metadata, attrs) = observed.parts();
                 assert_eq!(metadata.node(), NodeId::File(original));
                 assert_eq!(metadata.links_count(), ext4_core::Ext4LinkCount::Unlinked);
                 assert_eq!(metadata.size().bytes(), 512);
-                assert_eq!(
-                    pass.load_retained_access(loan.owner())?.security(),
-                    metadata.security()
-                );
+                assert_eq!(observed.access()?.security(), metadata.security());
                 assert!(
                     pass.retained_data_allocation(loan.owner(), FileOffset::ZERO)?
                         .is_some_and(|run| run.physical().is_some())

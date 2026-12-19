@@ -410,7 +410,7 @@ fn query_ea(
     mut request: QueryEaRequest<'_>,
     read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
 ) -> DriverResult<IrpCompletion> {
-    let (_, xattrs) = request.node.metadata(read)?;
+    let (_, xattrs) = request.node.observe(read)?.into_parts();
     let entries = stored_eas(&xattrs)?;
     let (entries, start, cursor) = match request.selection {
         WindowsEaSelection::Names(names) => (collect_named_query_entries(entries, names)?, 0, None),

@@ -1146,7 +1146,9 @@ fn directory_entry_metadata_and_xattrs_match_separate_reads_after_remount() -> R
                 return Err(Error::DirectoryEntryNotFound);
             };
             assert_eq!(*entry.node(), node);
-            pass.load_node_metadata_and_xattrs(*entry.node())
+            let observed = pass.observe_node(*entry.node())?;
+            assert_eq!(observed.access()?.security(), observed.parts().0.security());
+            Ok(observed.into_parts())
         })?;
         let separate =
             fixture.read(|pass| Ok((pass.load_node_metadata(node)?, pass.read_xattrs(node)?)))?;

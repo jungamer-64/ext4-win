@@ -408,44 +408,6 @@ struct VerityReadPlan {
 }
 
 impl EpochReadView<'_, '_> {
-    /// Loads one cohesive access policy, checking its agreement with inode fields.
-    /// # Errors
-    /// Returns inode-kind, xattr, ACL agreement, I/O or allocation failures.
-    pub(super) fn load_access(&mut self, node: NodeId) -> Result<Ext4Access> {
-        let (raw, inode) = self
-            .read_raw_inode_record(node.inode())?
-            .into_parsed_live()?;
-        let kind = inode.kind();
-        if !matches!(
-            (node, kind),
-            (NodeId::File(_), InodeKind::File)
-                | (NodeId::Directory(_), InodeKind::Directory)
-                | (NodeId::Symlink(_), InodeKind::Symlink)
-        ) {
-            return Err(Error::WrongInodeKind);
-        }
-        self.stream_access(&raw, inode)
-    }
-
-    /// Consumes the decoded inode before resolving potentially external ACL values.
-    /// # Errors
-    /// Returns xattr I/O, invalid ACL or disagreement with the inode mode.
-    pub(super) fn stream_access(
-        &mut self,
-        raw: &LiveInodeRecord,
-        inode: Inode,
-    ) -> Result<Ext4Access> {
-        let kind = inode.kind();
-        let security = inode.security();
-        drop(inode);
-        let xattrs = self.read_inode_xattrs_from_live(raw)?;
-        let acl = AclKind::Access.read(xattrs.public())?;
-        if kind == InodeKind::Symlink && acl.is_some() {
-            return Err(Error::InvalidAcl);
-        }
-        Ext4Access::new(security, acl)
-    }
-
     /// Computes access before child creation from the parent's committed default ACL.
     /// # Errors
     /// Returns directory, default ACL, storage or allocation failures.

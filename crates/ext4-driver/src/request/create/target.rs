@@ -550,13 +550,9 @@ fn resolve_path<R: CommittedReadPass>(
         };
         ensure_directory_openable(parent_id)?;
         authorize_traverse(parent_id, read)?;
-        let parent = match read.load_directory(parent_id) {
-            Ok(directory) => directory,
-            Err(error) => return Err(DriverError::from(error)),
-        };
         let child = match crate::namespace::lookup_child(
             read,
-            parent.id(),
+            parent_id,
             name_case.lookup(component.name()),
         ) {
             Ok(ChildLookup::Found(child)) => child,
@@ -826,7 +822,7 @@ mod tests {
             Err(ext4_core::Error::DeviceIo)
         }
 
-        fn load_access(&mut self, _: NodeId) -> ext4_core::Result<ext4_core::Ext4Access> {
+        fn observe_node(&mut self, _: NodeId) -> ext4_core::Result<ext4_core::NodeObservation> {
             Err(ext4_core::Error::DeviceIo)
         }
 

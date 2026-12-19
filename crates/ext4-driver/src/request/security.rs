@@ -66,7 +66,7 @@ pub(crate) fn query(
     map: &IdentityMap,
 ) -> DriverResult<IrpCompletion> {
     let request = QuerySecurityRequest::decode(request, volume)?;
-    let access = request.node.access(read)?;
+    let access = request.node.observe(read)?.access()?;
     let descriptor = Descriptor::encode(
         &access,
         map,

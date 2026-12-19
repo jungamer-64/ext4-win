@@ -1,7 +1,9 @@
 //! QueryDirectory owns validated walk dependencies and unpublished output across completions.
 use super::*;
 use crate::request::file_info::{DirectoryQuery, DirectoryQueryStart, DirectorySelection};
-use ext4_core::{DirectoryEntryTarget, DirectoryReadOperation, DirectoryReadTransition};
+use ext4_core::{
+    CommittedReadPass, DirectoryEntryTarget, DirectoryReadOperation, DirectoryReadTransition,
+};
 
 /// The next event belongs exclusively to the comparison read, traversal, or one record's metadata.
 #[derive(Debug)]
@@ -325,8 +327,7 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                             context,
                             &mut self.crypto,
                             |pass| {
-                                let (metadata, xattrs) =
-                                    pass.load_node_metadata_and_xattrs(node)?;
+                                let (metadata, xattrs) = pass.observe_node(node)?.into_parts();
                                 let alias = crate::short_name::visible_alias_from_xattrs(
                                     pass,
                                     directory,

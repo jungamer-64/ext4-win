@@ -59,26 +59,14 @@ impl<'pass> OpenedInode<'pass> {
 
     /// # Errors
     /// Propagates allocation identity, inode decoding and xattr failures.
-    fn metadata(
+    fn observe(
         &self,
         read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
-    ) -> ext4_core::Result<(ext4_core::NodeMetadataSnapshot, ext4_core::XattrSet)> {
-        match self {
-            Self::Linked(node) => read.load_node_metadata_and_xattrs(*node),
-            Self::Retained(loan) => read.load_retained_metadata_and_xattrs(loan.owner()),
-        }
-    }
-
-    /// # Errors
-    /// Returns invalid ACL, stale stream or metadata I/O failure.
-    fn access(
-        &self,
-        read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
-    ) -> ext4_core::Result<ext4_core::Ext4Access> {
+    ) -> ext4_core::Result<ext4_core::NodeObservation> {
         use ext4_core::CommittedReadPass;
         match self {
-            Self::Linked(node) => read.load_access(*node),
-            Self::Retained(loan) => read.load_retained_access(loan.owner()),
+            Self::Linked(node) => read.observe_node(*node),
+            Self::Retained(loan) => read.observe_retained(loan.owner()),
         }
     }
 }

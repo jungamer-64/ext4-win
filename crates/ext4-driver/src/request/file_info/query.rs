@@ -259,7 +259,7 @@ pub(super) fn query_file_information(
             position,
         } => {
             let (metadata, ea_size) = {
-                let (inode, xattrs) = node.metadata(read)?;
+                let (inode, xattrs) = node.observe(read)?.into_parts();
                 let metadata = WindowsNodeMetadata::from_ext4(inode, &xattrs)?.into();
                 let ea_size = crate::request::ea::information_size_from_xattrs(&xattrs)?;
                 (metadata, ea_size)
@@ -293,14 +293,15 @@ pub(super) fn query_file_information(
         });
     }
     if information_class == QueryFileInformationClass::Ea {
-        let size = crate::request::ea::information_size_from_xattrs(&node.metadata(read)?.1)?;
+        let size =
+            crate::request::ea::information_size_from_xattrs(&node.observe(read)?.into_parts().1)?;
         return request.with_active(|active| {
             let buffer = active.buffered_output(length)?;
             pack_ea_information(buffer, size)
         });
     }
     let metadata = {
-        let (inode, xattrs) = node.metadata(read)?;
+        let (inode, xattrs) = node.observe(read)?.into_parts();
         WindowsNodeMetadata::from_ext4(inode, &xattrs)?.into()
     };
     if information_class == QueryFileInformationClass::Compression {
@@ -1020,10 +1021,11 @@ pub(crate) fn query_stat(
             opened.file_control_block().stream_sizes()?,
         ))
     })?;
-    let (inode, xattrs) = node.metadata(read)?;
-    let metadata = WindowsNodeMetadata::from_ext4(inode, &xattrs)?.into();
+    let observed = node.observe(read)?;
+    let (inode, xattrs) = observed.parts();
+    let metadata = WindowsNodeMetadata::from_ext4(inode, xattrs)?.into();
     let descriptor = crate::request::security::CreateSecurityDescriptor::from_access(
-        node.access(read)?,
+        observed.access()?,
         mapping,
     )?;
     let node = node.id();
