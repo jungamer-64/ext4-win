@@ -1350,11 +1350,38 @@ fn retained_cleanup_redeems_only_the_issuing_file_object() -> DriverResult<()> {
     })
 }
 
+/// Uses a fresh index for an independent traversal or the mounted actor's persistent index.
+fn lookup_spelling(
+    access: &mut MountedVolumeAccess<'_>,
+    disk: &mut Device,
+    parent: DirectoryNodeId,
+    spelling: &[u8],
+    reuse: bool,
+) -> DriverResult<Option<NodeId>> {
+    use crate::kernel::name_expression::NameCase;
+    use crate::namespace::{NameIndex, WindowsName, lookup_child};
+    let name = WindowsName::from_ext4(&Ext4Name::new(spelling)?)?;
+    read(access, disk, |pass, actor| {
+        let cold = NameIndex::default();
+        let result = lookup_child(
+            pass,
+            parent,
+            NameCase::Insensitive.lookup(&name),
+            if reuse { actor.names() } else { &cold },
+        );
+        match result {
+            Err(DriverError::Core(error)) => Err(error),
+            Ok(ChildLookup::Found(entry)) => Ok(Ok(Some(*entry.node()))),
+            Ok(ChildLookup::NotFound) => Ok(Ok(None)),
+            Ok(ChildLookup::Special(_)) => Ok(Err(DriverError::NotSupported)),
+            Err(error) => Ok(Err(error)),
+        }
+    })?
+}
+
 /// Compares cold walks and mount-local projections through the real ext4 reader and restart loop.
 #[test]
 fn mounted_name_lookup_preserves_collisions_ambiguity_and_exact_precedence() -> DriverResult<()> {
-    use crate::kernel::name_expression::NameCase;
-    use crate::namespace::{NameIndex, WindowsName, lookup_child};
     let mut disk = Device::retained_fixture()?;
     let mut native = wdk_sys::DEVICE_OBJECT {
         SectorSize: 512,
@@ -1373,29 +1400,30 @@ fn mounted_name_lookup_preserves_collisions_ambiguity_and_exact_precedence() -> 
                 let alias = crate::short_name::prepare(pass, parent, &library, None, actor.names())
                     .map_err(core_from_driver)?;
                 let root = pass.directory(parent)?;
-                let file = pass.create_file(root, &library, NewFileMetadata::new(
-                    Ext4Owner::new(Ext4Uid::from_u32(1000), Ext4Gid::from_u32(1000)),
-                    Ext4Permissions::new(0o644)?,
-                ))?;
-                let stored = crate::short_name::store(pass, parent, &library, NodeId::File(file.id()), alias)
-                    .map_err(core_from_driver)?;
-                assert_eq!(stored.map(|alias| alias.bytes() == b"LIBFOO~2.RME"), Some(true));
+                let file = pass.create_file(
+                    root,
+                    &library,
+                    NewFileMetadata::new(
+                        Ext4Owner::new(Ext4Uid::from_u32(1000), Ext4Gid::from_u32(1000)),
+                        Ext4Permissions::new(0o644)?,
+                    ),
+                )?;
+                let stored = crate::short_name::store(
+                    pass,
+                    parent,
+                    &library,
+                    NodeId::File(file.id()),
+                    alias,
+                )
+                .map_err(core_from_driver)?;
+                assert_eq!(
+                    stored.map(|alias| alias.bytes() == b"LIBFOO~2.RME"),
+                    Some(true)
+                );
                 Ok(file.id())
             })?;
             let mut lookup = |spelling: &[u8], reuse: bool| {
-                let name = WindowsName::from_ext4(&Ext4Name::new(spelling)?)?;
-                read(access, &mut disk, |pass, actor| {
-                    let cold = NameIndex::default();
-                    let result = lookup_child(pass, parent, NameCase::Insensitive.lookup(&name),
-                        if reuse { actor.names() } else { &cold });
-                    match result {
-                        Err(DriverError::Core(error)) => Err(error),
-                        Ok(ChildLookup::Found(entry)) => Ok(Ok(Some(*entry.node()))),
-                        Ok(ChildLookup::NotFound) => Ok(Ok(None)),
-                        Ok(ChildLookup::Special(_)) => Ok(Err(DriverError::NotSupported)),
-                        Err(error) => Ok(Err(error)),
-                    }
-                })?
+                lookup_spelling(access, &mut disk, parent, spelling, reuse)
             };
             for reuse in [false, true] {
                 assert_eq!(lookup(b"missing", reuse)?, None);
@@ -1403,23 +1431,136 @@ fn mounted_name_lookup_preserves_collisions_ambiguity_and_exact_precedence() -> 
                 assert_eq!(lookup(b"module", reuse), Err(DriverError::AmbiguousName));
                 assert_eq!(lookup(b"LIBFOO~1.RME", reuse)?, Some(NodeId::File(first)));
                 assert_eq!(lookup(b"libfoo~2.rme", reuse)?, Some(NodeId::File(file)));
-                assert_eq!(lookup(b"LIBFOO-TEST.RMETA", reuse)?, Some(NodeId::File(file)));
+                assert_eq!(
+                    lookup(b"LIBFOO-TEST.RMETA", reuse)?,
+                    Some(NodeId::File(file))
+                );
             }
-            for reuse in [false, true, true, false, false, true, true, false, false, true] {
+            for reuse in [
+                false, true, true, false, false, true, true, false, false, true,
+            ] {
                 let start = std::time::Instant::now();
                 for _ in 0..32 {
                     assert_eq!(lookup(b"missing", reuse)?, None);
                 }
                 std::println!("32 mounted misses, reuse {reuse}, {:?}", start.elapsed());
             }
+            let renamed = crate::short_name::ShortName::from_utf16(
+                &"OTHER~1.RME".encode_utf16().collect::<alloc::vec::Vec<_>>(),
+            )?;
+            ordinary(access, &mut disk, |pass, _| {
+                crate::short_name::assign(pass, parent, &library, NodeId::File(file), Some(renamed))
+                    .map_err(core_from_driver)
+            })?;
+            assert_eq!(
+                lookup_spelling(access, &mut disk, parent, b"libfoo~2.rme", true)?,
+                None
+            );
+            assert_eq!(
+                lookup_spelling(access, &mut disk, parent, b"other~1.rme", true)?,
+                Some(NodeId::File(file))
+            );
             let added = create(access, &mut disk, &Ext4Name::new(b"missing")?, b"d")?;
-            read(access, &mut disk, |pass, actor| {
-                let name = WindowsName::from_ext4(&Ext4Name::new(b"MISSING")?).map_err(core_from_driver)?;
-                let found = lookup_child(pass, parent, NameCase::Insensitive.lookup(&name), actor.names())
-                    .map_err(core_from_driver)?;
-                assert!(matches!(found, ChildLookup::Found(entry) if *entry.node() == NodeId::File(added)));
-                Ok(())
-            })
+            assert_eq!(
+                lookup_spelling(access, &mut disk, parent, b"MISSING", true)?,
+                Some(NodeId::File(added))
+            );
+            Ok(())
+        })
+    })
+}
+
+#[test]
+fn mounted_lookup_tracks_hard_links_moves_replacement_and_recreation() -> DriverResult<()> {
+    use ext4_core::{HardLinkNodeId, NamespaceDestination, NewDirectoryMetadata};
+    let mut disk = Device::retained_fixture()?;
+    let mut native = wdk_sys::DEVICE_OBJECT {
+        SectorSize: 512,
+        Flags: wdk_sys::DO_DIRECT_IO,
+        ..Default::default()
+    };
+    let mounted = binding(&mut disk, &mut native)?;
+    let parent = DirectoryNodeId::ROOT;
+    crate::irp::reactor::with_mounted_host_actor(mounted, |actor| {
+        actor.with_access(|access| {
+            let file = create(access, &mut disk, &Ext4Name::new(b"source")?, b"source")?;
+            let old = create(access, &mut disk, &Ext4Name::new(b"dest")?, b"old")?;
+            let link = Ext4Name::new(b"second")?;
+            let dest = Ext4Name::new(b"dest")?;
+            let directory = ordinary(access, &mut disk, |pass, _| {
+                let root = pass.directory(parent)?;
+                Ok(pass
+                    .create_directory(
+                        root,
+                        &Ext4Name::new(b"build")?,
+                        NewDirectoryMetadata::new(
+                            Ext4Owner::new(Ext4Uid::from_u32(1000), Ext4Gid::from_u32(1000)),
+                            Ext4Permissions::new(0o755)?,
+                        ),
+                    )?
+                    .id())
+            })?;
+            assert_eq!(
+                lookup_spelling(access, &mut disk, directory, b"SECOND", true)?,
+                None
+            );
+            ordinary(access, &mut disk, |pass, _| {
+                let source = pass.hard_link_source(HardLinkNodeId::File(file))?;
+                let target = pass.directory(directory)?;
+                pass.create_hard_link(source, target, &link, NamespaceDestination::Vacant)
+            })?;
+            assert_eq!(
+                lookup_spelling(access, &mut disk, directory, b"SECOND", true)?,
+                Some(NodeId::File(file))
+            );
+            assert_eq!(
+                lookup_spelling(access, &mut disk, parent, b"DEST", true)?,
+                Some(NodeId::File(old))
+            );
+            ordinary(access, &mut disk, |pass, _| {
+                let from = pass.directory(directory)?;
+                let root = pass.directory(parent)?;
+                pass.rename_child(
+                    from,
+                    &link,
+                    root,
+                    &dest,
+                    NamespaceDestination::Replace {
+                        existing_name: &dest,
+                    },
+                )
+            })?;
+            for reuse in [true, false] {
+                assert_eq!(
+                    lookup_spelling(access, &mut disk, directory, b"SECOND", reuse)?,
+                    None
+                );
+                assert_eq!(
+                    lookup_spelling(access, &mut disk, parent, b"DEST", reuse)?,
+                    Some(NodeId::File(file))
+                );
+            }
+            ordinary(access, &mut disk, |pass, _| {
+                let root = pass.directory(parent)?;
+                pass.unlink_file(root, &dest)
+            })?;
+            assert_eq!(
+                lookup_spelling(access, &mut disk, parent, b"DEST", true)?,
+                None
+            );
+            let replacement = create(access, &mut disk, &dest, b"new")?;
+            assert_ne!(replacement, file);
+            for reuse in [true, false] {
+                assert_eq!(
+                    lookup_spelling(access, &mut disk, parent, b"DEST", reuse)?,
+                    Some(NodeId::File(replacement))
+                );
+                assert_eq!(
+                    lookup_spelling(access, &mut disk, parent, b"SOURCE", reuse)?,
+                    Some(NodeId::File(file))
+                );
+            }
+            Ok(())
         })
     })
 }
