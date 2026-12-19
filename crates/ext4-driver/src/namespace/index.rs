@@ -27,6 +27,16 @@ struct Table {
     slots: DriverVec<Option<Member>>,
     /// Counts distinct keys rather than links.
     used: usize,
+    /// Only additions preserve this directory's known occupied prefix.
+    suffixes: crate::short_name::SuffixSearch,
+}
+
+/// Only an absent destination can use a complete table without excluding an existing link.
+pub(crate) struct Siblings<'a> {
+    /// The table cannot be invalidated or extended during selection.
+    table: RefMut<'a, Table>,
+    /// Spelling checked for absence in this table.
+    name: &'a Ext4Name,
 }
 
 impl NameKey {
@@ -269,17 +279,17 @@ impl NameIndex {
 
     /// A possibly existing destination must be excluded by exact spelling in the normal walk.
     /// Spare slots are opportunistic; publication invalidates on any insertion failure.
-    pub(crate) fn occupancy(
-        &self,
+    pub(crate) fn occupancy<'a>(
+        &'a self,
         parent: DirectoryNodeId,
-        name: &Ext4Name,
-    ) -> Option<impl Fn(ShortName) -> bool + '_> {
+        name: &'a Ext4Name,
+    ) -> Option<Siblings<'a>> {
         let mut table = self.table(parent)?;
         if table.contains(NameKey::from_link(name)?, false) {
             return None;
         }
         let _reserved = table.reserve_link(Self::bucket_budget(BUDGET));
-        Some(move |alias| table.contains(NameKey::Dos(alias), false))
+        Some(Siblings { table, name })
     }
 
     /// Runs in the durable epoch swap before any other actor request can observe the result.

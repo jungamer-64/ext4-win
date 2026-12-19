@@ -595,20 +595,8 @@ pub(crate) fn prepare(
         Err(error) => return Err(error),
     }
     let generation = metadata.generation().as_u32();
-    let alias = if let Some(occupied) = names.occupancy(parent, name) {
-        if let Some(alias) = preferred.filter(|alias| !occupied(*alias)) {
-            Some(alias)
-        } else {
-            let mut free = None;
-            for sequence in 1..=MAX_SUFFIX {
-                let proposed = candidate(name, sequence)?;
-                if !occupied(proposed) {
-                    free = Some(proposed);
-                    break;
-                }
-            }
-            free
-        }
+    let alias = if let Some(siblings) = names.occupancy(parent, name) {
+        siblings.select(preferred)?
     } else {
         scan_candidates(read, parent, generation, name, preferred, names)?
     };
