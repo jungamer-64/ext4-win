@@ -1204,7 +1204,7 @@ fn replacing_an_open_file_transfers_only_its_name() -> Result<()> {
         let reclaim = owner
             .into_reclaim(&fixture.coordinator)
             .map_err(|(error, _)| error)?;
-        fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim))?;
+        finish_reclaim(&mut fixture, &reclaim)?;
         fixture.remount()?;
         fixture.read(|pass| {
             assert_eq!(
@@ -1351,7 +1351,7 @@ fn retained_final_link_allows_owned_overwrite_before_reclaim() -> Result<()> {
     let reclaim = retained
         .into_reclaim(&fixture.coordinator)
         .map_err(|(error, _owner)| error)?;
-    fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim))?;
+    finish_reclaim(&mut fixture, &reclaim)?;
     assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
     assert_eq!(fixture_u32(&fixture.disk.filesystem, tracker)?, 0);
     assert!(matches!(
@@ -1390,6 +1390,15 @@ fn require_retained_tail(
     })
 }
 
+/// Each continuation is usable only after the preceding checkpoint.
+fn finish_reclaim(fixture: &mut Fixture, first: &RetainedFileReclaim) -> Result<()> {
+    let mut next = fixture.mutate(|pass| pass.reclaim_retained_file(first))?;
+    while let Some(batch) = next {
+        next = fixture.mutate(|pass| pass.reclaim_retained_file(&batch))?;
+    }
+    Ok(())
+}
+
 /// Resolves one retained retirement while preserving a caller's stable event clock across reads.
 fn resolve_retained_retirement_at(
     fixture: &mut Fixture,
@@ -1410,8 +1419,10 @@ fn resolve_retained_retirement_at(
                 clock,
                 fixture.crypto.as_mut(),
             )?;
-            pass.reclaim_retained_file(reclaim)
-                .and_then(|()| pass.resolve(ticket, &fixture.coordinator))
+            pass.reclaim_retained_file(reclaim).and_then(|next| {
+                assert!(next.is_none());
+                pass.resolve(ticket, &fixture.coordinator)
+            })
         };
         match ready.finish(result) {
             MutationResolveTransition::SubmitLower { request, suspended } => {
@@ -1524,7 +1535,7 @@ fn retained_sparse_extension_round_trips_and_reclaims_all_blocks() -> Result<()>
             let reclaim = owner
                 .into_reclaim(&fixture.coordinator)
                 .map_err(|(error, _owner)| error)?;
-            fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim))?;
+            finish_reclaim(&mut fixture, &reclaim)?;
         }
         assert_eq!(fixture_u32(&fixture.disk.filesystem, tracker)?, 0);
         assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
@@ -1678,7 +1689,7 @@ fn reclaim_authority_survives_another_owner_in_the_same_tracker_block() -> Resul
     );
     require_retained_tail(&mut fixture, &second, 0, *b"ccc")?;
 
-    fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim_first))?;
+    finish_reclaim(&mut fixture, &reclaim_first)?;
     assert_eq!(fixture_u32(&fixture.disk.filesystem, tracker)?, 0);
     assert_eq!(
         fixture_u32(&fixture.disk.filesystem, following_slot)?,
@@ -1708,7 +1719,7 @@ fn reclaim_authority_survives_another_owner_in_the_same_tracker_block() -> Resul
     let reclaim_second = second
         .into_reclaim(&fixture.coordinator)
         .map_err(|(error, _owner)| error)?;
-    fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim_second))?;
+    finish_reclaim(&mut fixture, &reclaim_second)?;
     assert_eq!(fixture_u32(&fixture.disk.filesystem, tracker)?, 0);
     assert_eq!(fixture_u32(&fixture.disk.filesystem, following_slot)?, 0);
     assert_eq!(
@@ -1773,10 +1784,10 @@ fn reclaim_refuses_a_resolved_write_that_publishes_for_its_own_inode() -> Result
         prepared,
     )?;
     let before = fixture.disk.storage_effects;
-    assert_eq!(
+    assert!(matches!(
         fixture.mutate(|pass| pass.reclaim_retained_file(&stale)),
         Err(Error::StaleReadContext),
-    );
+    ));
     assert_eq!(fixture.disk.storage_effects, before);
     assert_eq!(
         fixture_u32(&fixture.disk.filesystem, tracker)?,
@@ -1829,7 +1840,7 @@ fn retained_unlink_uses_logical_slot_order_in_a_fragmented_tracker() -> Result<(
     let reclaim = owner
         .into_reclaim(&fixture.coordinator)
         .map_err(|(error, _owner)| error)?;
-    fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim))?;
+    finish_reclaim(&mut fixture, &reclaim)?;
     assert_eq!(fixture_u32(&fixture.disk.filesystem, first)?, 0);
     observe_orphan_tracker_close(&mut fixture, |_| Ok(()))?;
     fixture.remount()
@@ -1895,7 +1906,7 @@ fn original_retain_identity_survives_payload_write_and_cross_directory_rename() 
     let reclaim = owner
         .into_reclaim(&fixture.coordinator)
         .map_err(|(error, _owner)| error)?;
-    fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim))?;
+    finish_reclaim(&mut fixture, &reclaim)?;
     observe_orphan_tracker_close(&mut fixture, |_| Ok(()))
 }
 
@@ -1968,7 +1979,7 @@ fn original_retain_identity_cannot_take_same_name_after_ordinary_inode_reuse() -
     let reclaim = owner
         .into_reclaim(&fixture.coordinator)
         .map_err(|(error, _owner)| error)?;
-    fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim))?;
+    finish_reclaim(&mut fixture, &reclaim)?;
     observe_orphan_tracker_close(&mut fixture, |_| Ok(()))
 }
 
@@ -2006,9 +2017,9 @@ fn chained_reclaim_splices_a_non_head_without_revoking_its_predecessor() -> Resu
     let b = b
         .into_reclaim(&fixture.coordinator)
         .map_err(|(error, _)| error)?;
-    fixture.mutate(|pass| pass.reclaim_retained_file(&a))?;
+    finish_reclaim(&mut fixture, &a)?;
     assert_eq!(fixture_u32(&fixture.disk.filesystem, link)?, 0);
-    fixture.mutate(|pass| pass.reclaim_retained_file(&b))?;
+    finish_reclaim(&mut fixture, &b)?;
     assert_eq!(fixture_u32(&fixture.disk.filesystem, 1256)?, 0);
     assert_eq!(
         fixture.epoch.geometry().free_cluster_count().as_u64(),
@@ -2477,6 +2488,147 @@ fn legacy_orphan_recovery_accounts_for_external_block_and_value_inode() -> Resul
     ] {
         let actual = fixture.read(|pass| pass.read_xattr(node, name))?;
         assert_eq!(actual.as_ref().map(XattrValue::bytes), Some(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_quota_releases_each_extent_once_across_reclaim_restart() -> Result<()> {
+    use ext4_core::{QuotaSpaceLimits, QuotaSubject};
+    let uid = Ext4Uid::from_u32(2077);
+    let subject = QuotaSubject::User(uid);
+    let name = Ext4Name::new(b"quota-orphan")?;
+    let root = DirectoryNodeId::ROOT;
+    for restart in [true, false] {
+        let mut fixture = super::allocation::user_quota_fixture(2048)?;
+        fixture.mutate(|pass| {
+            pass.set_quota_space_limits(
+                subject,
+                QuotaSpaceLimits {
+                    soft: None,
+                    hard: core::num::NonZeroU64::new(16)
+                        .map(ext4_core::QuotaBlocks::from_nonzero_kib),
+                },
+            )
+        })?;
+        let free = fixture.epoch.geometry().free_cluster_count();
+        fixture.mutate(|pass| {
+            let parent = pass.directory(root)?;
+            let metadata = NewFileMetadata::new(
+                Ext4Owner::new(uid, Ext4Gid::from_u32(1000)),
+                Ext4Permissions::new(0o644)?,
+            );
+            let file = pass.create_file(parent, &name, metadata)?;
+            pass.write_file_range(file, FileOffset::ZERO, b"a")
+        })?;
+        let origin = fixture.read(|pass| pass.open_retained_link_identity(root, &name))?;
+        let (owner, checkpoint) = publish_test_retention(&mut fixture, root, &name, &origin)?;
+        fixture.epoch = fixture.disk.checkpoint_mutation(
+            &mut fixture.coordinator,
+            &mut fixture.cache,
+            fixture.epoch,
+            checkpoint,
+        )?;
+        let usage = |fixture: &mut Fixture| -> Result<(u64, u64)> {
+            let record = fixture
+                .read(|pass| pass.quota_record(subject))?
+                .ok_or(Error::InvalidQuota)?;
+            Ok((record.space_used.as_u64(), record.inodes_used.as_u64()))
+        };
+        assert_eq!(usage(&mut fixture)?, (4096, 1));
+        fixture.mutate(|pass| {
+            pass.write_retained_file(
+                &owner,
+                FileOffset::from_bytes(8192),
+                b"b",
+                ext4_core::RetainedWriteTimes::AUTOMATIC,
+            )
+        })?;
+        assert_eq!(usage(&mut fixture)?, (8192, 1));
+        let first = owner
+            .into_reclaim(&fixture.coordinator)
+            .map_err(|(error, _)| error)?;
+        let next = fixture
+            .mutate(|pass| pass.reclaim_retained_file(&first))?
+            .ok_or(Error::InvalidOrphanTracking)?;
+        assert_eq!(usage(&mut fixture)?, (4096, 1));
+        assert!(matches!(
+            fixture.mutate(|pass| pass.reclaim_retained_file(&first)),
+            Err(Error::StaleReadContext)
+        ));
+        if !restart {
+            finish_reclaim(&mut fixture, &next)?;
+        }
+        fixture.remount()?;
+        assert_eq!(usage(&mut fixture)?, (0, 0));
+        assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, 1256)?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_writes_cross_block_boundaries_on_external_journals_and_inline_files() -> Result<()> {
+    let small = |filesystem: &[u8], journal: &[u8]| {
+        Fixture::from_disk(Disk {
+            filesystem: filesystem.to_vec(),
+            journal: journal.to_vec(),
+            storage_effects: 0,
+            fail_next_flush: false,
+        })
+    };
+    for mut fixture in [
+        small(
+            include_bytes!(
+                "../../../../tools/xtask/fixtures/journal/external-1k-v2-32.filesystem.img"
+            ),
+            include_bytes!(
+                "../../../../tools/xtask/fixtures/journal/external-1k-v2-32.journal.img"
+            ),
+        )?,
+        small(
+            include_bytes!(
+                "../../../../tools/xtask/fixtures/journal/external-2k-v3-64.filesystem.img"
+            ),
+            include_bytes!(
+                "../../../../tools/xtask/fixtures/journal/external-2k-v3-64.journal.img"
+            ),
+        )?,
+        super::fixture::inline_fixture()?,
+    ] {
+        let parent = DirectoryNodeId::ROOT;
+        let name = Ext4Name::new(b"concurrent-b")?;
+        let width = u64::from(fixture.epoch.geometry().block_size().bytes());
+        let offset = width.checked_sub(1).ok_or(Error::DeviceRange)?;
+        let origin = fixture.read(|pass| pass.open_retained_link_identity(parent, &name))?;
+        let (owner, checkpoint) = publish_test_retention(&mut fixture, parent, &name, &origin)?;
+        fixture.epoch = fixture.disk.checkpoint_mutation(
+            &mut fixture.coordinator,
+            &mut fixture.cache,
+            fixture.epoch,
+            checkpoint,
+        )?;
+        fixture.mutate(|pass| {
+            pass.write_retained_file(
+                &owner,
+                FileOffset::from_bytes(offset),
+                b"xyz",
+                ext4_core::RetainedWriteTimes::AUTOMATIC,
+            )
+        })?;
+        require_retained_tail(&mut fixture, &owner, offset, *b"xyz")?;
+        let batch = owner
+            .into_reclaim(&fixture.coordinator)
+            .map_err(|(error, _)| error)?;
+        finish_reclaim(&mut fixture, &batch)?;
+        fixture.remount()?;
+        fixture.read(|pass| {
+            assert!(matches!(
+                pass.lookup_child(parent, &name)?,
+                ChildLookup::NotFound
+            ));
+            Ok(())
+        })?;
     }
     Ok(())
 }

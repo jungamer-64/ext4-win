@@ -752,14 +752,12 @@ fn user_quota_growth_and_limit_update_reopen_the_same_ledger() -> Result<()> {
     Ok(())
 }
 
-/// Checks quota growth both beyond the prior EOF and within an already extended file.
-/// # Errors
-/// Returns quota fixture, page growth, commit, or checkpoint failures.
-fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
-    use core::num::NonZeroU64;
-    use ext4_core::{QuotaBlocks, QuotaSpaceLimits, QuotaSubject};
+const INFO_TAIL: u32 = u32::from_le_bytes(*b"info");
 
-    const INFO_TAIL: u32 = u32::from_le_bytes(*b"info");
+/// Mounts a user quota ledger with no charged subjects.
+/// # Errors
+/// Returns image initialization, ledger allocation or remount failures.
+pub(super) fn user_quota_fixture(prior_eof: u32) -> Result<Fixture> {
     // An empty vfsv1 user ledger has only the info page and the radix root.
     let mut fixture = Fixture::new()?;
     let ledger = fixture.a;
@@ -778,15 +776,6 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
         Ok(())
     })?;
     let node = NodeId::File(ledger);
-    let inode = fixture_inode_offset(&fixture.disk, node)?;
-    let size = inode.checked_add(4).ok_or(Error::ArithmeticOverflow)?;
-    // The fixture starts with a depth-zero extent at logical block zero; its
-    // 4 KiB physical block contains the INFO page throughout growth.
-    let initial_extent = inode.checked_add(60).ok_or(Error::ArithmeticOverflow)?;
-    let info_page = usize::try_from(fixture_u32(&fixture.disk.filesystem, initial_extent)?)
-        .map_err(|_| Error::ArithmeticOverflow)?
-        .checked_mul(4096)
-        .ok_or(Error::ArithmeticOverflow)?;
     // Declare the allocated stream in s_usr_quota_inum and reseal the superblock.
     for (target, byte) in fixture
         .disk
@@ -799,6 +788,26 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
     }
     fixture.disk.enable_ro_compatible_feature(0x0100)?;
     fixture.remount()?;
+    Ok(fixture)
+}
+
+/// Checks quota growth both beyond the prior EOF and within an already extended file.
+/// # Errors
+/// Returns quota fixture, page growth, commit, or checkpoint failures.
+fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
+    use core::num::NonZeroU64;
+    use ext4_core::{QuotaBlocks, QuotaSpaceLimits, QuotaSubject};
+
+    let mut fixture = user_quota_fixture(prior_eof)?;
+    let inode = fixture_inode_offset(&fixture.disk, NodeId::File(fixture.a))?;
+    let size = inode.checked_add(4).ok_or(Error::ArithmeticOverflow)?;
+    // The fixture starts with a depth-zero extent at logical block zero; its
+    // 4 KiB physical block contains the INFO page throughout growth.
+    let initial_extent = inode.checked_add(60).ok_or(Error::ArithmeticOverflow)?;
+    let info_page = usize::try_from(fixture_u32(&fixture.disk.filesystem, initial_extent)?)
+        .map_err(|_| Error::ArithmeticOverflow)?
+        .checked_mul(4096)
+        .ok_or(Error::ArithmeticOverflow)?;
     let subject = QuotaSubject::User(Ext4Uid::from_u32(2000));
     assert_eq!(fixture.read(|pass| pass.quota_record(subject))?, None);
     let free = fixture.epoch.geometry().free_cluster_count().as_u64();

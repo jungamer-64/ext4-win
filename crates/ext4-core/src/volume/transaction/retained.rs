@@ -6,7 +6,7 @@ use crate::disk_format::orphan::OrphanBlockContext;
 use crate::disk_format::superblock::{JournalMode, OrphanHeadChange};
 use crate::disk_format::xattr::{XattrName, XattrNamespace, XattrValue};
 use crate::volume::inode_record::{RawInodeRecord, RecoverableOrphanInode, StagedInodeRecord};
-use crate::volume::orphan::{OrphanFileLayout, orphan_block_entries};
+use crate::volume::orphan::{InodeAllocation, OrphanFileLayout, orphan_block_entries};
 use crate::volume::session::MountIdentity;
 
 /// The regular-file incarnation observed by a named lookup in this mount.
@@ -126,16 +126,26 @@ pub struct RetainedFileReclaim {
     file: RetainedFile,
     /// Legitimate changes to this inode, including reclaim, advance this checked version.
     version: ResourceVersion,
+    /// Exact per-inode cluster charges carried forward across a bounded release.
+    allocation: Option<Box<InodeAllocation>>,
+}
+
+impl RetainedFileReclaim {
+    /// Identifies the ledger fence which survives until the final retirement.
+    #[must_use]
+    pub const fn file(&self) -> FileNodeId {
+        self.file.file()
+    }
 }
 
 /// The chain has no stable predecessor. Reclaim finds it in the committing epoch.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum RetainedTracking {
     File(RetainedSlot),
     Chain,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct RetainedSlot {
     /// Physical block in the private orphan-file extent.
     block: BlockAddress,
@@ -301,6 +311,7 @@ impl RetainedFile {
         Ok(RetainedFileReclaim {
             file: self,
             version,
+            allocation: None,
         })
     }
 
@@ -575,13 +586,16 @@ impl MutationResolvePass<'_, '_, '_> {
         })
     }
 
-    /// Releases a retained file after its owner surrendered all stream I/O.
-    /// The exact slot removal, allocation release and terminal inode are one journal transaction.
-    /// After an uncertain commit, do not retry by name; restart and recover the persistent tracker.
+    /// Stages one retirement batch after all stream I/O has drained. A continuation
+    /// belongs to the successor inode version and may run only after this batch publishes.
+    /// None means the batch removes the tracker and retires the inode together.
+    /// If durability is uncertain, discard the continuation and let mount recovery resume.
     /// # Errors
-    /// Rejects a stale or wrong-mount release, unexpected slot or inode, or inability to stage
-    /// all three terminal postimages together.
-    pub fn reclaim_retained_file(&mut self, reclaim: &RetainedFileReclaim) -> Result<Option<RetainedFileReclaim>> {
+    /// Rejects stale ownership, malformed allocation or tracker data and staging failures.
+    pub fn reclaim_retained_file(
+        &mut self,
+        reclaim: &RetainedFileReclaim,
+    ) -> Result<Option<RetainedFileReclaim>> {
         self.edit(|pass| {
             let file = &reclaim.file;
             if pass.mutation.retained_file.is_some()
@@ -589,7 +603,56 @@ impl MutationResolvePass<'_, '_, '_> {
             {
                 return Err(Error::StaleReadContext);
             }
-            let payload = file.load(&mut pass.mutation.volume)?;
+            pass.mutation.retained_file = Some(
+                Box::try_new(RetainedPublication::Reclaim {
+                    inode: file.inode,
+                    version: reclaim.version,
+                })
+                .map_err(|_| Error::OutOfMemory)?,
+            );
+            let mut payload = file.load(&mut pass.mutation.volume)?;
+            let superblock = pass.mutation.volume.superblock;
+            // A single block cannot span groups or require pruning a separate extent node.
+            // Larger trees use the same group, depth and secure-erasure credits as replay.
+            if payload.parse()?.allocation_size().bytes()
+                > u64::from(superblock.block_size().bytes())
+            {
+                let mut orphan = payload.into_unlinked()?;
+                let initial;
+                let allocation = if let Some(existing) = &reclaim.allocation {
+                    existing.as_ref()
+                } else {
+                    initial = InodeAllocation::load(&mut pass.mutation.volume, &orphan)?;
+                    &initial
+                };
+                let released = super::orphan::release_orphan_tail(&mut pass.mutation, &mut orphan)?;
+                if !released.is_empty() {
+                    let remaining = allocation.releasing(superblock, &released)?;
+                    let encoded = superblock
+                        .inode_data_encoding()
+                        .encode_allocation_size(remaining.size(superblock)?)?;
+                    orphan.raw_mut().set_encoded_allocation_size(encoded)?;
+                    pass.mutation
+                        .inode_updates
+                        .insert(StagedInodeRecord::Recovering(orphan))?;
+                    return Ok(Some(RetainedFileReclaim {
+                        file: RetainedFile {
+                            mount: file.mount,
+                            inode: file.inode,
+                            generation: file.generation,
+                            tracking: file.tracking,
+                            attribute: None,
+                        },
+                        version: reclaim.version.next()?,
+                        allocation: Some(Box::try_new(remaining).map_err(|_| Error::OutOfMemory)?),
+                    }));
+                }
+                // Inline payloads and external attributes have no extent tail.
+                let RecoverableOrphanInode::Unlinked(raw) = orphan else {
+                    return Err(Error::InvalidOrphanTracking);
+                };
+                payload = LiveInodeRecord::retained(raw)?;
+            }
             match &file.tracking {
                 RetainedTracking::File(slot) => {
                     let mut bytes = slot.read_image(&mut pass.mutation.volume)?;
@@ -603,14 +666,7 @@ impl MutationResolvePass<'_, '_, '_> {
             pass.mutation.reclaim_inode(payload.raw())?;
             let deleted = payload.delete(pass.now, pass.mutation.volume.superblock.block_size())?;
             pass.mutation.inode_updates.insert(deleted.into())?;
-            pass.mutation.retained_file = Some(
-                Box::try_new(RetainedPublication::Reclaim {
-                    inode: file.inode,
-                    version: reclaim.version,
-                })
-                .map_err(|_| Error::OutOfMemory)?,
-            );
-            Ok(())
+            Ok(None)
         })
     }
 }

@@ -133,7 +133,7 @@ impl ResourceVersion {
     /// # Errors
     ///
     /// Returns [`Error::ArithmeticOverflow`] when the version space is exhausted.
-    fn next(self) -> Result<Self> {
+    pub(super) fn next(self) -> Result<Self> {
         self.0
             .checked_add(1)
             .map(Self)

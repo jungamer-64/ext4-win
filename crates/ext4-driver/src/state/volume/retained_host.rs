@@ -178,8 +178,34 @@ fn streams_for(
     )?;
     match access.prepare_stream_publication(updates, None, None, None, retained, || Ok(None))? {
         StreamPublicationPreparation::Ready(streams) => Ok(streams),
-        StreamPublicationPreparation::SizeChange { .. } => {
-            Err(DriverError::InternalInvariantViolation)
+        StreamPublicationPreparation::SizeChange {
+            stream,
+            mut plan,
+            deletion,
+        } => {
+            // A host pass has no asynchronous passive worker. Complete the native gates
+            // synchronously and require the same reservation to match on revalidation.
+            let policy = crate::kernel::section::PurgeFailurePolicy::FilterRetry;
+            plan.record_completion(stream.execute(policy)?)?;
+            while let Some(stream) = plan.next() {
+                plan.record_completion(stream.execute(policy)?)?;
+            }
+            let updates = StreamMetadataUpdates::try_new(
+                reserved.node_metadata_updates(),
+                access.volume_geometry().cluster_size(),
+            )?;
+            let StreamPublicationPreparation::Ready(streams) = access.prepare_stream_publication(
+                updates,
+                plan.into_prepared()?,
+                deletion,
+                None,
+                reserved.retained_origin(),
+                || Ok(None),
+            )?
+            else {
+                return Err(DriverError::InternalInvariantViolation);
+            };
+            Ok(streams)
         }
     }
 }
@@ -666,7 +692,7 @@ fn retained_owner_moves_through_mounted_actor() -> DriverResult<()> {
             require_close_blocked(access)
         })?;
         // The mounted actor—not the harness—takes Ready, commits retirement and checkpoints.
-        actor.reclaim_ready(2, |request| disk.complete(request))?;
+        actor.reclaim_ready(|request| disk.complete(request))?;
         actor.with_access(|access| {
             assert!(!access.volume.file_control_blocks.has_retained_owners());
             assert!(access.publication_is_idle());
@@ -871,6 +897,25 @@ fn retained_direct_overwrite_uses_the_windows_archive_profile() -> DriverResult<
                 );
                 Ok(())
             })?;
+            host_direct_overwrite(
+                access,
+                &mut disk,
+                &opened,
+                FileOffset::from_bytes(8192),
+                &first,
+                HandleTimestampPolicy::AUTOMATIC,
+            )?;
+            assert_eq!(
+                direct_actor_window(
+                    access,
+                    &mut disk,
+                    &opened,
+                    FileOffset::from_bytes(8192),
+                    true
+                )?
+                .1,
+                first
+            );
             let deferred = opened
                 .ledger
                 .retain_regular_stream(opened.fcb, NodeId::File(original))?;
@@ -878,7 +923,7 @@ fn retained_direct_overwrite_uses_the_windows_archive_profile() -> DriverResult<
             Ok::<_, DriverError>((deferred, replacement, after_create))
         })?;
         actor.await_retained_release(move || drop(deferred))?;
-        actor.reclaim_ready(1, |request| disk.complete(request))?;
+        actor.reclaim_ready(|request| disk.complete(request))?;
         actor.with_access(|access| {
             assert_eq!(
                 access
@@ -1185,7 +1230,7 @@ fn retained_cleanup_redeems_only_the_issuing_file_object() -> DriverResult<()> {
             Ok::<_, DriverError>((deferred, free, replacement))
         })?;
         actor.await_retained_release(move || drop(deferred))?;
-        actor.reclaim_ready(1, |request| disk.complete(request))?;
+        actor.reclaim_ready(|request| disk.complete(request))?;
         actor.with_access(|access| {
             assert!(!access.volume.file_control_blocks.has_retained_owners());
             assert_eq!(

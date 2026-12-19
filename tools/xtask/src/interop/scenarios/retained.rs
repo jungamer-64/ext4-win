@@ -133,7 +133,10 @@ fn verify_image(linux: LinuxEnvironment, scratch: &Path, image: &Path) -> TaskRe
     let reclaim = owner
         .into_reclaim(&mounted.coordinator)
         .map_err(|(error, _owner)| core_task_error(error))?;
-    mounted.change(|pass| pass.reclaim_retained_file(&reclaim))?;
+    let mut next = Some(reclaim);
+    while let Some(batch) = next {
+        next = mounted.change(|pass| pass.reclaim_retained_file(&batch))?;
+    }
     if mounted.epoch.geometry().free_cluster_count() != free_with_one_file {
         return Err(io::Error::other(
             "reclamation did not return the retained file's one data block",

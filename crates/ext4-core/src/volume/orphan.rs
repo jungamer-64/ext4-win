@@ -390,7 +390,10 @@ impl InodeAllocation {
     /// Scans allocation once with a depth-bounded walker before the write-session marker.
     /// # Errors
     /// Returns malformed metadata, checksum, arithmetic, allocation, or read errors.
-    fn load(volume: &mut EpochReadView<'_, '_>, inode: &RecoverableOrphanInode) -> Result<Self> {
+    pub(super) fn load(
+        volume: &mut EpochReadView<'_, '_>,
+        inode: &RecoverableOrphanInode,
+    ) -> Result<Self> {
         use crate::disk_format::extent::{ExtentAllocation, visit_allocations};
         let data = inode.data()?;
         let superblock = volume.superblock;

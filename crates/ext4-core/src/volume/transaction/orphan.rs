@@ -201,7 +201,7 @@ pub(in crate::volume) fn prepare_orphan_batch(
 /// Stages extent retirement within one group and the batch credit budget.
 /// # Errors
 /// Returns storage, mapping, allocation or staged-image failure.
-fn release_orphan_tail(
+pub(super) fn release_orphan_tail(
     mutation: &mut MetadataMutation<'_, '_>,
     inode: &mut RecoverableOrphanInode,
 ) -> Result<Vec<BlockAddress>> {

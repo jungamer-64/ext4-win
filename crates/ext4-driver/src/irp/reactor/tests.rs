@@ -1011,7 +1011,6 @@ impl MountedHostActor<'_> {
     /// Returns a storage adapter failure or a wrong slot, snapshot, drain or media-phase outcome.
     pub(crate) fn reclaim_ready(
         &self,
-        expected: usize,
         mut complete: impl FnMut(
             ext4_core::StorageRequest,
         ) -> ext4_core::Result<ext4_core::StorageCompletion>,
@@ -1025,11 +1024,11 @@ impl MountedHostActor<'_> {
         if admitted_during_freeze {
             return Err(DriverError::InternalInvariantViolation);
         }
-        for _ in 0..expected {
+        // A single stream may require several journal batches depending on extent
+        // fragmentation and external attributes. Check each dispatch through checkpoint.
+        self.reclaim_one(&mut complete)?;
+        while self.with_access(|access| access.retained_reclaim_ready()) {
             self.reclaim_one(&mut complete)?;
-        }
-        if reactor.maintain_retained_reclaim(timestamp) {
-            return Err(DriverError::InternalInvariantViolation);
         }
         Ok(())
     }

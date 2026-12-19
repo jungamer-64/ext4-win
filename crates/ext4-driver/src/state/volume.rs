@@ -2188,9 +2188,12 @@ impl MountedVolumeAccess<'_> {
             .file_control_blocks
             .take_ready_retained()
             .ok_or(DriverError::InternalInvariantViolation)?;
-        owner
-            .into_reclaim(self.runtime.coordinator())
-            .map_err(|(error, _owner)| error.into())
+        owner.dispatch(self.runtime.coordinator())
+    }
+
+    /// Only a durably published tail removal is eligible for another dispatch.
+    pub(crate) fn resume_retained_reclaim(&self, next: ext4_core::RetainedFileReclaim) {
+        self.volume.file_control_blocks.resume_reclaim(next);
     }
 
     /// Allocates one mutation ticket and active-mutation lifetime lease.

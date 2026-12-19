@@ -2,7 +2,6 @@
 //! storage requests and cache exclusions before the first write.
 
 use super::*;
-use crate::disk_format::superblock::JournalMode;
 use crate::volume::orphan::orphan_metadata_budget;
 
 /// Authority to admit the resolved output before any cache fencing or lower writes.
@@ -152,9 +151,7 @@ impl ReservedMutation {
         drop(self.resolved.observed);
         let journal = coordinator.journal_for_commit(current_epoch)?;
         let current_superblock = current_epoch.superblock;
-        if retained_file.is_some()
-            && matches!(current_superblock.journal_mode(), JournalMode::Internal(_))
-        {
+        if retained_file.is_some() {
             // Do not create an orphan the same journal could not reclaim after a restart.
             journal.require_metadata_capacity(
                 orphan_metadata_budget(current_superblock),

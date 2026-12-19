@@ -16,7 +16,7 @@ enum BeforeEffect {
         epoch: EpochLease,
         resolve: MutationResolveOperation,
     },
-    Intent(ResolvedMutation),
+    Intent(ResolvedMutation, Option<RetainedFileReclaim>),
     Commit {
         /// Distinguishes a normal stale reservation from an error at an unchanged epoch.
         reserved_epoch: EpochLease,
@@ -30,6 +30,7 @@ enum BeforeEffect {
 struct ReclaimPublication {
     slots: EpochPublicationSlots,
     streams: PreparedStreamPublication,
+    next: Option<RetainedFileReclaim>,
 }
 
 /// Taking Ready transfers responsibility to exactly one live Device slot until checkpoint.
@@ -154,12 +155,15 @@ impl RetainedReclaimOperation {
         if !access.is_current_epoch(&epoch) {
             return self.retry(owner);
         }
+        let mut next = None;
         let result = access.with_metadata_cache(|cache, actor| {
             let context = actor.mutation_context(cache.access(epoch.epoch()))?;
             let mut pass = ready.begin_pass(context, self.now, &mut self.crypto)?;
-            let result = pass
-                .reclaim_retained_file(&owner)
-                .and_then(|()| actor.resolve_mutation(pass, self.ticket));
+            let result = pass.reclaim_retained_file(&owner).and_then(|successor| {
+                let resolved = actor.resolve_mutation(pass, self.ticket)?;
+                next = successor;
+                Ok(resolved)
+            });
             Ok::<_, DriverError>(ready.finish(result))
         });
         match result {
@@ -180,7 +184,7 @@ impl RetainedReclaimOperation {
                 };
                 self.state = ReclaimState::BeforeEffect {
                     owner,
-                    phase: BeforeEffect::Intent(resolved),
+                    phase: BeforeEffect::Intent(resolved, next),
                 };
                 OperationTransition::RequestIntent {
                     request: intent,
@@ -209,6 +213,7 @@ impl RetainedReclaimOperation {
     fn prepare_publication(
         access: &mut MountedVolumeAccess<'_>,
         reserved: &mut ReservedMutation,
+        next: Option<RetainedFileReclaim>,
     ) -> DriverResult<ReclaimPublication> {
         let metadata = StreamMetadataUpdates::try_new(
             reserved.node_metadata_updates(),
@@ -222,6 +227,7 @@ impl RetainedReclaimOperation {
             return Err(DriverError::InternalInvariantViolation);
         };
         Ok(ReclaimPublication {
+            next,
             slots: access.reserve_epoch_publication()?,
             streams,
         })
@@ -251,7 +257,7 @@ impl RetainedReclaimOperation {
                 CompletionEvent::Dispatch(event @ DispatchEvent::StorageCompleted(_)),
             ) => self.resolve(owner, epoch, resolve, event, access),
             (
-                BeforeEffect::Intent(resolved),
+                BeforeEffect::Intent(resolved, next),
                 CompletionEvent::Dispatch(DispatchEvent::IntentGranted(intent)),
             ) => {
                 let mut reserved = match access.reserve_mutation(resolved, intent) {
@@ -259,7 +265,7 @@ impl RetainedReclaimOperation {
                     Err(Error::ClusterReferenceConflict) => return self.retry(owner),
                     Err(_error) => return Self::fail_before_effect(access),
                 };
-                let publication = match Self::prepare_publication(access, &mut reserved) {
+                let publication = match Self::prepare_publication(access, &mut reserved, next) {
                     Ok(publication) => publication,
                     Err(_error) => return Self::fail_before_effect(access),
                 };
@@ -470,7 +476,11 @@ impl PreparedPublication for RetainedReclaimOperation {
                 publication,
                 visibility,
             } => {
-                let ReclaimPublication { slots, mut streams } = publication;
+                let ReclaimPublication {
+                    slots,
+                    mut streams,
+                    next,
+                } = publication;
                 let (durable_slot, checkpoint_slot) = slots.into_parts();
                 let Ok(outcome) = access.publish_durable(
                     durable,
@@ -489,6 +499,9 @@ impl PreparedPublication for RetainedReclaimOperation {
                         published_streams,
                         unexamined_updates,
                     );
+                }
+                if let Some(next) = next {
+                    access.resume_retained_reclaim(next);
                 }
                 self.state = ReclaimState::AwaitingCheckpoint(checkpoint);
             }

@@ -50,6 +50,30 @@ pub(in crate::state) enum ReclaimWork {
     Continue(ext4_core::RetainedFileReclaim),
 }
 
+impl ReclaimWork {
+    fn file(&self) -> FileNodeId {
+        match self {
+            Self::Drained(file) => file.file(),
+            Self::Continue(batch) => batch.file(),
+        }
+    }
+
+    /// Binds the initial version once. A continuation must keep its published successor.
+    /// # Errors
+    /// Rejects a stale or revoked coordinator before the initial dispatch.
+    pub(in crate::state) fn dispatch(
+        self,
+        coordinator: &ext4_core::MutationCoordinatorState,
+    ) -> DriverResult<ext4_core::RetainedFileReclaim> {
+        match self {
+            Self::Drained(owner) => owner
+                .into_reclaim(coordinator)
+                .map_err(|(error, _)| error.into()),
+            Self::Continue(batch) => Ok(batch),
+        }
+    }
+}
+
 /// Slot indices remain stable until their reservation is consumed or canceled.
 pub(super) struct RetainedOwnerRows {
     /// Empty slots are reused; the all-empty representation returns to no allocation.
@@ -84,7 +108,8 @@ impl RetainedOwnerRows {
     /// An unlinked allocation cannot be reinserted through a stale ordinary open snapshot.
     pub(super) fn owns_unlinked_inode(&self, inode: InodeId) -> bool {
         self.slots.iter().flatten().any(|slot| match slot {
-            Row::Live { owner, .. } | Row::Draining(owner) | Row::Ready { owner, .. } => {
+            Row::Ready { owner, .. } => NodeId::File(owner.file()).inode() == inode,
+            Row::Live { owner, .. } | Row::Draining(owner) => {
                 NodeId::File(owner.file()).inode() == inode
             }
             Row::OnLoan { file, .. } | Row::Dispatched(file) => {
@@ -215,30 +240,38 @@ impl RetainedOwnerRows {
         let Some(Row::Draining(owner)) = slot.take() else {
             KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
         };
+        self.enqueue(drain.slot, ReclaimWork::Drained(owner));
+        drain.wake
+    }
+
+    /// Uses the original reserved row for every batch, without allocating after commit.
+    fn enqueue(&mut self, index: usize, owner: ReclaimWork) {
+        let Some(slot @ None) = self.slots.as_mut_slice().get_mut(index) else {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
+        };
         *slot = Some(Row::Ready { owner, next: None });
         if let Some(queue) = self.ready.as_mut() {
             let Some(Some(Row::Ready { next, .. })) = self.slots.as_mut_slice().get_mut(queue.tail)
             else {
                 KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
             };
-            if next.replace(drain.slot).is_some() {
+            if next.replace(index).is_some() {
                 KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
             }
-            queue.tail = drain.slot;
+            queue.tail = index;
         } else {
             self.ready = Some(ReadyQueue {
-                head: drain.slot,
-                tail: drain.slot,
+                head: index,
+                tail: index,
             });
         }
-        drain.wake
     }
 
     const fn has_ready(&self) -> bool {
         self.ready.is_some()
     }
 
-    fn take_ready(&mut self) -> Option<RetainedFile> {
+    fn take_ready(&mut self) -> Option<ReclaimWork> {
         let queue = self.ready.as_mut()?;
         let Some(slot) = self.slots.as_mut_slice().get_mut(queue.head) else {
             KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
@@ -493,13 +526,37 @@ impl FileControlBlockLedger {
 
     /// Transfers a quiescent owner to the actor exactly once, without retaining an FCB.
     /// The dispatched row remains an exclusion until durable retirement or session recovery.
-    pub(in crate::state) fn take_ready_retained(&self) -> Option<RetainedFile> {
+    pub(in crate::state) fn take_ready_retained(&self) -> Option<ReclaimWork> {
         let mut tables = self.lock.acquire();
         let rows = &mut tables.table.retained;
         let owner = rows.take_ready();
         self.retained_ready
             .store(rows.has_ready(), core::sync::atomic::Ordering::Release);
         owner
+    }
+
+    /// Queues the next bounded batch at the tail. The current actor is already awake.
+    pub(in crate::state) fn resume_reclaim(&self, next: ext4_core::RetainedFileReclaim) {
+        let mut tables = self.lock.acquire();
+        let rows = &mut tables.table.retained;
+        let Some(index) = rows
+            .slots
+            .iter()
+            .position(|row| matches!(row, Some(Row::Dispatched(file)) if *file == next.file()))
+        else {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
+        };
+        let _dispatched = rows
+            .slots
+            .as_mut_slice()
+            .get_mut(index)
+            .unwrap_or_else(|| {
+                KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
+            })
+            .take();
+        rows.enqueue(index, ReclaimWork::Continue(next));
+        self.retained_ready
+            .store(true, core::sync::atomic::Ordering::Release);
     }
 
     /// Ends the fences of dispatched owners after the mount actor irreversibly terminates.
