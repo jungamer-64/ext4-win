@@ -129,7 +129,7 @@ struct QuerySecurityRequest<'a> {
     /// Selected security descriptor components.
     selection: SecuritySelection,
     /// ext4 node selected by the opened FILE_OBJECT.
-    node: NodeId,
+    node: crate::request::OpenedInode<'a>,
 }
 
 impl<'a> QuerySecurityRequest<'a> {

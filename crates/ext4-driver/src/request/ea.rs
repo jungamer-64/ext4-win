@@ -130,7 +130,7 @@ struct QueryEaRequest<'a> {
     /// Owned EA selection decoded before the operation can suspend.
     selection: WindowsEaSelection,
     /// ext4 node selected by the opened FILE_OBJECT.
-    node: ext4_core::NodeId,
+    node: crate::request::OpenedInode<'a>,
 }
 
 /// Decoded set-EA request.

@@ -3,13 +3,13 @@
 use super::*;
 
 /// Owned query-file work selected before the first suspension point.
-enum QueryFilePlan {
+enum QueryFilePlan<'pass> {
     /// Assemble ext4 metadata with the I/O Manager's handle-specific fields.
     All {
         /// Caller output capacity.
         length: IrpBufferLength,
         /// Target inode.
-        node: NodeId,
+        node: crate::request::OpenedInode<'pass>,
         /// Selected namespace link.
         location: OpenedLocation,
         /// Selected-link deletion and inode pending-link count captured before metadata I/O.
@@ -24,7 +24,7 @@ enum QueryFilePlan {
         /// Caller output capacity.
         length: IrpBufferLength,
         /// Target identity, including opens made by file id.
-        node: NodeId,
+        node: crate::request::OpenedInode<'pass>,
         /// Exact selected hard link, when create supplied one.
         location: OpenedLocation,
         /// Selects the stored per-link alias rather than a volume-relative long name.
@@ -46,7 +46,7 @@ enum QueryFilePlan {
         /// Information layout selected by the stack.
         information_class: QueryFileInformationClass,
         /// Target ext4 node.
-        node: NodeId,
+        node: crate::request::OpenedInode<'pass>,
         /// Selected-link deletion and inode pending-link count captured before metadata I/O.
         deletion: LinkDeletionInformation,
         /// Coherent Windows size authority, not a projection from ext4 query metadata.
@@ -64,7 +64,7 @@ enum QueryFilePlan {
         /// Caller output capacity.
         length: IrpBufferLength,
         /// Non-directory target identity.
-        target: HardLinkNodeId,
+        target: crate::request::OpenedInode<'pass>,
     },
 }
 

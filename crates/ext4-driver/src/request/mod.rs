@@ -23,3 +23,11 @@ mod retrieval;
 mod volume_health;
 
 mod administration_control;
+
+/// Metadata reads use the same stream allocation as data I/O for this actor pass.
+pub(crate) enum OpenedInode<'pass> {
+    /// Requires the normal namespace and link-count checks.
+    Linked(ext4_core::NodeId),
+    /// Lends the exact displaced file until the operation returns or suspends.
+    Retained(crate::state::RetainedStreamLoan<'pass>),
+}
