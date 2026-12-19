@@ -39,6 +39,23 @@ pub(crate) struct Siblings<'a> {
     name: &'a Ext4Name,
 }
 
+impl Siblings<'_> {
+    /// Tests an optional tunneled alias and generated alternatives against the same projection.
+    /// # Errors
+    /// Returns candidate encoding failures before any namespace publication.
+    pub(crate) fn select(
+        mut self,
+        preferred: Option<ShortName>,
+    ) -> crate::kernel::status::DriverResult<Option<ShortName>> {
+        let mut search = self.table.suffixes;
+        let selected = search.choose(self.name, preferred, |alias| {
+            self.table.contains(NameKey::Dos(alias), false)
+        })?;
+        self.table.suffixes = search;
+        Ok(selected)
+    }
+}
+
 impl NameKey {
     /// Hashes the same folded UTF-16 sequence on the query and directory sides.
     /// Only DOS-shaped components participate in positive collision decisions.
@@ -134,6 +151,7 @@ impl Table {
             parent: self.parent,
             slots: DriverVec::try_repeated_copy(None, next).ok()?,
             used: 0,
+            suffixes: self.suffixes,
         };
         for member in self.slots.iter().flatten() {
             table.insert(*member)?;
@@ -260,6 +278,7 @@ impl NameIndex {
                 parent,
                 slots: DriverVec::new(),
                 used: 0,
+                suffixes: crate::short_name::SuffixSearch::default(),
             }),
         })
     }
@@ -342,11 +361,13 @@ mod tests {
                 .ok_or(DriverError::InternalInvariantViolation)?
                 .finish();
             assert!(index.excludes(parent, &upper));
-            assert!(!index
-                .occupancy(parent, &library)
-                .ok_or(DriverError::InternalInvariantViolation)?(
-                alias
-            ));
+            assert_eq!(
+                index
+                    .occupancy(parent, &library)
+                    .ok_or(DriverError::InternalInvariantViolation)?
+                    .select(None)?,
+                Some(alias)
+            );
             let inserted =
                 Addition::staged(parent, &library, Some(alias)).ok_or(DriverError::InvalidName)?;
             index.publish(NameChange::Insert(inserted));
@@ -355,11 +376,12 @@ mod tests {
             assert!(!index.excludes(parent, &WindowsName::from_ext4(&literal)?));
             assert!(index.excludes(parent, &missing));
             assert!(index.unshadowed(parent, alias));
-            assert!(index
+            let selected = index
                 .occupancy(parent, &next)
-                .ok_or(DriverError::InternalInvariantViolation)?(
-                alias
-            ));
+                .ok_or(DriverError::InternalInvariantViolation)?
+                .select(Some(alias))?
+                .ok_or(DriverError::InvalidName)?;
+            assert_eq!(selected.bytes(), b"LIBFOO~2.RME");
             assert!(index.occupancy(parent, &library).is_none());
             index.publish(NameChange::Insert(
                 Addition::staged(parent, &literal, None).ok_or(DriverError::InvalidName)?,
@@ -389,6 +411,7 @@ mod tests {
                     parent,
                     slots: DriverVec::new(),
                     used: 0,
+                    suffixes: crate::short_name::SuffixSearch::default(),
                 };
                 let mut links = alloc::vec::Vec::new();
                 let mut peak = 0;

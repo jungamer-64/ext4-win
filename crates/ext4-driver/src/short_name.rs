@@ -610,6 +610,49 @@ pub(crate) fn prepare(
 /// The DOS base must leave room for one stem byte and a tilde.
 const MAX_SUFFIX: u32 = 999_999;
 
+/// A table only gains entries. For matching first candidates, later stems are the
+/// same prefixes shortened to fit the decimal digits, with the same extension.
+/// The first gap is rechecked even after a successful proposal: the xattr may not
+/// fit, or the entire mutation may have been abandoned.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SuffixSearch {
+    /// First candidate identifies the family. Every smaller suffix is occupied.
+    first_gap: Option<(ShortName, u32)>,
+}
+
+impl SuffixSearch {
+    /// Advances only over collisions with committed aliases or literal spellings.
+    /// # Errors
+    /// Propagates a failure to encode a DOS candidate.
+    pub(crate) fn choose(
+        &mut self,
+        name: &Ext4Name,
+        preferred: Option<ShortName>,
+        mut occupied: impl FnMut(ShortName) -> bool,
+    ) -> DriverResult<Option<ShortName>> {
+        if let Some(alias) = preferred.filter(|alias| !occupied(*alias)) {
+            return Ok(Some(alias));
+        }
+        let first = candidate(name, 1)?;
+        let start = self
+            .first_gap
+            .filter(|(family, _)| *family == first)
+            .map_or(1, |(_, gap)| gap);
+        for sequence in start..=MAX_SUFFIX {
+            let proposed = if sequence == 1 {
+                first
+            } else {
+                candidate(name, sequence)?
+            };
+            if !occupied(proposed) {
+                self.first_gap = Some((first, sequence));
+                return Ok(Some(proposed));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// A fixed-size bitmap bounds the kernel stack even when the sibling set exceeds the mount budget.
 struct SuffixPage {
     /// First candidate in this walk, inclusive.
@@ -956,6 +999,40 @@ mod tests {
                 linkset_without(truncated, 2, b"absent"),
                 Err(DriverError::InvalidWindowsMetadata)
             ));
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn repeated_stems_probe_the_gap_again_until_the_alias_is_really_stored() {
+        let result = (|| -> DriverResult<()> {
+            let mut search = SuffixSearch::default();
+            let mut committed = alloc::collections::BTreeSet::new();
+            let mut probes = 0_usize;
+            for sequence in 1..=256 {
+                let name = Ext4Name::new(alloc::format!("libfoo-{sequence}.rmeta").as_bytes())?;
+                let selected = search
+                    .choose(&name, None, |alias| {
+                        probes = probes.saturating_add(1);
+                        committed.contains(alias.bytes())
+                    })?
+                    .ok_or(DriverError::InvalidName)?;
+                assert_eq!(selected, candidate(&name, sequence)?);
+                if sequence == 100 {
+                    let retried =
+                        search.choose(&name, None, |alias| committed.contains(alias.bytes()))?;
+                    assert_eq!(retried, Some(selected));
+                    assert_eq!(selected.bytes(), b"LIBF~100.RME");
+                }
+                committed.insert(selected.bytes().to_vec());
+            }
+            assert!(probes <= 512);
+            let distinct = Ext4Name::new(b"libfoo-17.rlib")?;
+            let fresh = search
+                .choose(&distinct, None, |alias| committed.contains(alias.bytes()))?
+                .ok_or(DriverError::InvalidName)?;
+            assert_eq!(fresh.bytes(), b"LIBFOO~1.RLI");
             Ok(())
         })();
         assert_eq!(result, Ok(()));
