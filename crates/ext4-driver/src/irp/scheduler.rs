@@ -856,23 +856,41 @@ impl Scheduler {
 
     /// Selects and grants the next conflict-free FIFO intent.
     pub(crate) fn grant_next_intent(&mut self) -> Option<(SlotId, u64)> {
-        let candidate = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| {
-                let Phase::Intent(request) = &slot.phase else {
-                    return None;
+        // The oldest request has no FIFO predecessors. Only a held conflict requires
+        // probing younger requests, including their overlap with blocked predecessors.
+        let mut oldest = None;
+        let mut held = false;
+        for (index, slot) in self.slots.iter().enumerate() {
+            held |= slot.intent.is_some();
+            if let Phase::Intent(request) = &slot.phase
+                && oldest.is_none_or(|(ticket, _)| request.ticket() < ticket)
+            {
+                oldest = Some((request.ticket(), index));
+            }
+        }
+        let (ticket, index) = oldest?;
+        let (ticket, index) = if held
+            && let Phase::Intent(request) = &self.slots.get(index)?.phase
+            && intent_conflicts_with_held(&self.slots, request)
+        {
+            let mut eligible = None;
+            for (other, slot) in self.slots.iter().enumerate() {
+                let Phase::Intent(queued) = &slot.phase else {
+                    continue;
                 };
-                if intent_conflicts_with_held(&self.slots, request)
-                    || earlier_queued_intent_conflicts(&self.slots, request)
-                {
-                    return None;
+                if other == index || eligible.is_some_and(|(best, _)| best <= queued.ticket()) {
+                    continue;
                 }
-                Some((request.ticket(), index))
-            })
-            .min_by_key(|candidate| *candidate)?;
-        let (ticket, index) = candidate;
+                if !intent_conflicts_with_held(&self.slots, queued)
+                    && !earlier_queued_intent_conflicts(&self.slots, queued)
+                {
+                    eligible = Some((queued.ticket(), other));
+                }
+            }
+            eligible?
+        } else {
+            (ticket, index)
+        };
         let slot = self.slots.get_mut(index)?;
         let phase = core::mem::replace(&mut slot.phase, Phase::Actor);
         let Phase::Intent(request) = phase else {
@@ -1359,6 +1377,34 @@ mod tests {
         assert_eq!(scheduler.grant_next_intent(), Some((first, 1)));
         assert_eq!(scheduler.grant_next_intent(), Some((disjoint, 3)));
         assert_eq!(scheduler.grant_next_intent(), None);
+    }
+
+    #[test]
+    fn a_blocked_earlier_intent_protects_its_entire_resource_set() {
+        let mut scheduler = initialized_scheduler();
+        let late = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
+        let early = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
+        let holder = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
+        let volume = MutationResource::VOLUME_METADATA;
+        let keys = MutationResource::KEY_SET;
+        for (id, ticket, scope) in [
+            (late, 3, &[keys][..]),
+            (early, 2, &[volume, keys][..]),
+            (holder, 1, &[volume][..]),
+        ] {
+            let set = require_some!(resources(scope));
+            assert_eq!(
+                scheduler.request_intent(id, IntentRequest::new(ticket, set)),
+                Some(super::IntentDisposition::Queued)
+            );
+        }
+        assert_eq!(scheduler.grant_next_intent(), Some((holder, 1)));
+        assert!(scheduler.grant_next_intent().is_none());
+        assert!(scheduler.release_intent(holder));
+        assert_eq!(scheduler.grant_next_intent(), Some((early, 2)));
+        assert!(scheduler.grant_next_intent().is_none());
+        assert!(scheduler.release_intent(early));
+        assert_eq!(scheduler.grant_next_intent(), Some((late, 3)));
     }
 
     #[test]
