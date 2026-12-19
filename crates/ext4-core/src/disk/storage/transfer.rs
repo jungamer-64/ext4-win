@@ -13,6 +13,16 @@ pub enum StorageTarget {
     ExternalJournal,
 }
 
+/// Whether a medium error can be attributed to bytes the operation requires.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageReadScope {
+    /// A failed read concerns a required range and follows normal media failure policy.
+    Required,
+    /// The range includes gaps between payloads. Return the failure to the resolver
+    /// before declaring the volume unreliable so it can isolate the required reads.
+    WithGaps,
+}
+
 /// One owned lower-storage request.
 ///
 /// The transfer buffer is never borrowed from an operation. The request moves into the lower-I/O
@@ -21,6 +31,8 @@ pub enum StorageTarget {
 pub enum StorageRequest {
     /// Read exactly the owned buffer length from one device offset.
     Read {
+        /// Determines whether failure requires isolation before media classification.
+        scope: StorageReadScope,
         /// Device selected for the transfer.
         target: StorageTarget,
         /// Starting byte offset.
@@ -79,6 +91,8 @@ impl StorageRequest {
 pub enum CompletedStorageTransfer {
     /// A read buffer filled by the lower device.
     Read {
+        /// Preserved across submission and completion to identify the read being resolved.
+        scope: StorageReadScope,
         /// Device selected for the transfer.
         target: StorageTarget,
         /// Starting byte offset.
@@ -227,7 +241,7 @@ pub struct StorageRequestIdentity {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TransferKind {
     /// Bytes read from storage.
-    Read,
+    Read(StorageReadScope),
     /// Bytes accepted for writing.
     Write,
     /// Device durability barrier.

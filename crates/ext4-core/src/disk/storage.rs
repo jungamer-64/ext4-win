@@ -12,7 +12,7 @@ use device::validate_device_range;
 mod transfer;
 pub(crate) use device::{OperationDevice, StorageReadOverlay};
 pub use transfer::{
-    CompletedStorageTransfer, PendingStorageTransfer, StorageCompletion, StorageRequest,
+    CompletedStorageTransfer, PendingStorageTransfer, StorageCompletion, StorageReadScope, StorageRequest,
     StorageRequestIdentity, StorageTarget,
 };
 
