@@ -480,7 +480,7 @@ fn worker(
 /// Selects a percentile from an ordered, nonempty latency sample.
 /// # Errors
 /// Returns empty samples or range arithmetic failures.
-fn percentile(samples: &[u64], percent: usize) -> io::Result<f64> {
+pub(super) fn percentile(samples: &[u64], percent: usize) -> io::Result<f64> {
     let index = samples
         .len()
         .checked_sub(1)

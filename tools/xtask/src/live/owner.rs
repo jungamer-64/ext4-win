@@ -28,6 +28,8 @@ use std::{
 mod benchmark;
 #[path = "mount_timing.rs"]
 mod mount_timing;
+#[path = "workloads.rs"]
+mod workloads;
 
 /// Storage and workload selected before the disposable session acquires resources.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -1865,6 +1867,12 @@ fn exercise_driver(
     let payload = exercise_io(root, session, &mount)?;
     if matches!(session.state().workload, LiveWorkload::RandomIo) {
         session.publish(Phase::Intent(Operation::FilesystemIo))?;
+        workloads::run(
+            root,
+            &mount.join("live-ci/random-io"),
+            &session.directory().join("development-io.jsonl"),
+            &artifact,
+        )?;
         benchmark::run(
             &mount.join("live-ci/random-io"),
             &session.directory().join("random-io.json"),
