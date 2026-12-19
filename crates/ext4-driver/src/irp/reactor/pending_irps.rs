@@ -776,11 +776,19 @@ impl CompletionReactor {
 
     /// Admits queued IRPs while their class has capacity. Native workers reserve notification
     /// before removal. The synchronous host actor delivers completions inline.
+    pub(super) fn admit_pending_requests(&self) -> bool {
+        self.admit_pending_requests_at(crate::kernel::time::current_ext4_timestamp)
+    }
+
+    /// Offers the ordinary lane before its available slots can be refilled by a continuous FIFO.
     #[expect(
         unsafe_code,
         reason = "removal from either queue gives the actor one live IRP to pair with its pre-reserved worker notification"
     )]
-    pub(super) fn admit_pending_requests(&self) -> bool {
+    pub(super) fn admit_pending_requests_at(
+        &self,
+        timestamp: impl Fn() -> DriverResult<ext4_core::Ext4Timestamp>,
+    ) -> bool {
         if self.state() != ReactorState::Running {
             self.with_scheduler(Scheduler::begin_drain);
         }
@@ -793,6 +801,11 @@ impl CompletionReactor {
             ExecutionClass::Ordinary,
             ExecutionClass::Writeback,
         ] {
+            if class == ExecutionClass::Ordinary {
+                // Finalization, verification, release and paging have already been offered
+                // their own capacity; Ready reclaim takes at most one ordinary vacancy.
+                admitted_any |= self.maintain_retained_reclaim(&timestamp);
+            }
             if class == ExecutionClass::Writeback
                 && self.writeback_pending.load(Ordering::Acquire) == 0
             {

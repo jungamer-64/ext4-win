@@ -123,4 +123,4 @@ pub(crate) use volume_control::{VolumeControlRequestKind, volume_control};
 mod flush;
 pub(crate) use flush::flush;
 mod mutation;
-pub(crate) use mutation::{MutationRequestKind, mutation};
+pub(crate) use mutation::{MutationRequestKind, mutation, prepare_retained_reclaim};

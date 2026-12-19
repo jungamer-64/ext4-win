@@ -1,5 +1,6 @@
 //! Ordered data, journal and home-checkpoint I/O for the active mutation.
 
+use super::durability::DurabilityStep;
 use super::*;
 
 impl MutationRequestOperation {
@@ -65,72 +66,14 @@ impl MutationRequestOperation {
         }
     }
 
-    /// Emits the next ordered-data request or its required filesystem flush.
+    /// Starts the common journal protocol with the prepared upper-publication context.
     fn drive_ordered(
         self: Box<Self>,
         context: CommitContext,
         sequence: StorageRequestSequence<OrderedDataDurability>,
     ) -> OperationTransition {
-        match sequence.advance() {
-            StorageRequestSequenceStep::Submit { request, suspended } => self
-                .submit_commit_request(
-                    context,
-                    CommitIoPhase::OrderedWrite { pending: suspended },
-                    request,
-                ),
-            StorageRequestSequenceStep::Finished(next) => {
-                let (request, pending) = next.submit();
-                self.submit_commit_request(
-                    context,
-                    CommitIoPhase::OrderedFlush { pending },
-                    request,
-                )
-            }
-        }
-    }
-
-    /// Emits the next journal payload write or its pre-commit durability flush.
-    fn drive_journal(
-        self: Box<Self>,
-        context: CommitContext,
-        sequence: StorageRequestSequence<JournalPayloadDurability>,
-    ) -> OperationTransition {
-        match sequence.advance() {
-            StorageRequestSequenceStep::Submit { request, suspended } => self
-                .submit_commit_request(
-                    context,
-                    CommitIoPhase::JournalWrite { pending: suspended },
-                    request,
-                ),
-            StorageRequestSequenceStep::Finished(next) => {
-                let (request, pending) = next.submit();
-                self.submit_commit_request(
-                    context,
-                    CommitIoPhase::JournalFlush { pending },
-                    request,
-                )
-            }
-        }
-    }
-
-    /// Submits the single commit record after journal payload durability.
-    fn submit_commit_record(
-        self: Box<Self>,
-        context: CommitContext,
-        payload: CommitRecordPhase,
-    ) -> OperationTransition {
-        let (request, pending) = payload.submit();
-        self.submit_commit_request(context, CommitIoPhase::CommitWrite { pending }, request)
-    }
-
-    /// Submits the flush that makes the commit record durable.
-    fn submit_commit_flush(
-        self: Box<Self>,
-        context: CommitContext,
-        next: CommitDurability,
-    ) -> OperationTransition {
-        let (request, pending) = next.submit();
-        self.submit_commit_request(context, CommitIoPhase::CommitFlush { pending }, request)
+        let (request, phase) = CommitIoPhase::ordered(sequence);
+        self.submit_commit_request(context, phase, request)
     }
 
     /// Converts a commit-path lower failure into a recovery-required terminal result.
@@ -177,39 +120,22 @@ impl MutationRequestOperation {
         let DispatchEvent::StorageCompleted(completion) = event else {
             return self.fail_commit_path(context, Error::DeviceIo.into(), access);
         };
-        match phase {
-            CommitIoPhase::OrderedWrite { pending } => match pending.complete(completion) {
-                Ok(remaining) => self.observed_write().drive_ordered(context, remaining),
-                Err(error) => self.fail_commit_path(context, error.into(), access),
-            },
-            CommitIoPhase::OrderedFlush { pending } => match pending.complete(completion) {
-                Ok(next) => self.drive_journal(context, next),
-                Err(error) => self.fail_commit_path(context, error.into(), access),
-            },
-            CommitIoPhase::JournalWrite { pending } => match pending.complete(completion) {
-                Ok(remaining) => self.observed_write().drive_journal(context, remaining),
-                Err(error) => self.fail_commit_path(context, error.into(), access),
-            },
-            CommitIoPhase::JournalFlush { pending } => match pending.complete(completion) {
-                Ok(next) => self.submit_commit_record(context, next),
-                Err(error) => self.fail_commit_path(context, error.into(), access),
-            },
-            CommitIoPhase::CommitWrite { pending } => match pending.complete(completion) {
-                Ok(next) => self.observed_write().submit_commit_flush(context, next),
-                Err(error) => self.fail_commit_path(context, error.into(), access),
-            },
-            CommitIoPhase::CommitFlush { pending } => match pending.complete(completion) {
-                Ok(durable) => {
-                    let ticket = self.ticket;
-                    let mut this = self;
-                    this.state = MutationOperationState::AwaitingVisibility { context, durable };
-                    OperationTransition::Wait {
-                        condition: WaitCondition::Visibility { ticket },
-                        suspended: this,
-                    }
+        let wrote = phase.writes();
+        match phase.complete(completion) {
+            Ok(DurabilityStep::Submit(request, phase)) => {
+                let this = if wrote { self.observed_write() } else { self };
+                this.submit_commit_request(context, phase, request)
+            }
+            Ok(DurabilityStep::Finished(durable)) => {
+                let ticket = self.ticket;
+                let mut this = self;
+                this.state = MutationOperationState::AwaitingVisibility { context, durable };
+                OperationTransition::Wait {
+                    condition: WaitCondition::Visibility { ticket },
+                    suspended: this,
                 }
-                Err(error) => self.fail_commit_path(context, error.into(), access),
-            },
+            }
+            Err(error) => self.fail_commit_path(context, error.into(), access),
         }
     }
 
@@ -233,63 +159,15 @@ impl MutationRequestOperation {
         }
     }
 
-    /// Emits the next home-block write or its filesystem durability flush.
+    /// Starts the common checkpoint protocol with the existing epoch slot.
     pub(super) fn drive_checkpoint_home(
         self: Box<Self>,
         sequence: StorageRequestSequence<HomeBlockDurability>,
         publication: EpochPublicationSlot,
         epoch: ext4_core::EpochSequence,
     ) -> OperationTransition {
-        match sequence.advance() {
-            StorageRequestSequenceStep::Submit { request, suspended } => self
-                .submit_checkpoint_request(
-                    CheckpointIoPhase::HomeWrite { pending: suspended },
-                    publication,
-                    epoch,
-                    request,
-                ),
-            StorageRequestSequenceStep::Finished(next) => {
-                let (request, pending) = next.submit();
-                self.submit_checkpoint_request(
-                    CheckpointIoPhase::HomeFlush { pending },
-                    publication,
-                    epoch,
-                    request,
-                )
-            }
-        }
-    }
-
-    /// Submits the clean journal-superblock write after home-block durability.
-    fn submit_clean_record(
-        self: Box<Self>,
-        next: CleanJournalRecordPhase,
-        publication: EpochPublicationSlot,
-        epoch: ext4_core::EpochSequence,
-    ) -> OperationTransition {
-        let (request, pending) = next.submit();
-        self.submit_checkpoint_request(
-            CheckpointIoPhase::CleanWrite { pending },
-            publication,
-            epoch,
-            request,
-        )
-    }
-
-    /// Submits the flush that establishes a clean journal state.
-    fn submit_clean_flush(
-        self: Box<Self>,
-        next: CleanJournalDurability,
-        publication: EpochPublicationSlot,
-        epoch: ext4_core::EpochSequence,
-    ) -> OperationTransition {
-        let (request, pending) = next.submit();
-        self.submit_checkpoint_request(
-            CheckpointIoPhase::CleanFlush { pending },
-            publication,
-            epoch,
-            request,
-        )
+        let (request, phase) = CheckpointIoPhase::home(sequence);
+        self.submit_checkpoint_request(phase, publication, epoch, request)
     }
 
     /// Ends a failed detached checkpoint while retaining the already published overlay.
@@ -432,39 +310,21 @@ impl MutationRequestOperation {
                 access,
             );
         };
-        match phase {
-            CheckpointIoPhase::HomeWrite { pending } => match pending.complete(completion) {
-                Ok(remaining) => self.drive_checkpoint_home(remaining, publication, epoch),
-                Err(_) => self.fail_checkpoint(publication, StorageFailureClass::Terminal, access),
-            },
-            CheckpointIoPhase::HomeFlush { pending } => match pending.complete(completion) {
-                Ok(next) => self.submit_clean_record(next, publication, epoch),
-                Err(_) => self.fail_checkpoint(publication, StorageFailureClass::Terminal, access),
-            },
-            CheckpointIoPhase::CleanWrite { pending } => match pending.complete(completion) {
-                Ok(next) => self.submit_clean_flush(next, publication, epoch),
-                Err(_) => self.fail_checkpoint(
+        let failure = phase.failure();
+        match phase.complete(completion) {
+            Ok(DurabilityStep::Submit(request, phase)) => {
+                self.submit_checkpoint_request(phase, publication, epoch, request)
+            }
+            Ok(DurabilityStep::Finished(durability)) => {
+                let mut this = self;
+                this.state = MutationOperationState::PublishingCheckpoint {
+                    durability,
                     publication,
-                    StorageFailureClass::DurabilityUnknown { completed: 0 },
-                    access,
-                ),
-            },
-            CheckpointIoPhase::CleanFlush { pending } => match pending.complete(completion) {
-                Ok(next) => {
-                    let mut this = self;
-                    this.state = MutationOperationState::PublishingCheckpoint {
-                        durability: next,
-                        publication,
-                        epoch,
-                    };
-                    OperationTransition::Publish { publication: this }
-                }
-                Err(_) => self.fail_checkpoint(
-                    publication,
-                    StorageFailureClass::DurabilityUnknown { completed: 0 },
-                    access,
-                ),
-            },
+                    epoch,
+                };
+                OperationTransition::Publish { publication: this }
+            }
+            Err(_) => self.fail_checkpoint(publication, failure, access),
         }
     }
 

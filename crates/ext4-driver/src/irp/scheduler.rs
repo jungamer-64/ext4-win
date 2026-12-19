@@ -394,6 +394,8 @@ pub(crate) struct Scheduler {
     slots: [Slot; MAX_OPERATIONS],
     /// Terminal drain closes further model admission.
     draining: bool,
+    /// One no-IRP reclaim may borrow ordinary capacity until its checkpoint retires.
+    retained_reclaim: Option<SlotId>,
 }
 
 impl Scheduler {
@@ -423,14 +425,23 @@ impl Scheduler {
             // SAFETY: The scalar has not yet been initialized; no other observer exists.
             draining.write(false);
         }
+        let reclaim = unsafe {
+            // SAFETY: The initializer still owns this disjoint, unpublished field.
+            core::ptr::addr_of_mut!((*scheduler).retained_reclaim)
+        };
+        unsafe {
+            // SAFETY: None starts with no borrowed ordinary capacity or outstanding reclaim.
+            reclaim.write(None);
+        }
         let initialized = unsafe {
-            // SAFETY: Both fields, including every array element, were initialized above.
+            // SAFETY: Every field, including every array element, was initialized above.
             storage.assume_init_mut()
         };
         // Exhaustive destructuring makes adding a field require revisiting initialization.
         let Self {
             slots: _,
             draining: _,
+            retained_reclaim: _,
         } = initialized;
         initialized
     }
@@ -457,6 +468,17 @@ impl Scheduler {
             return None;
         }
         self.reserve_range(class.slots(), class != ExecutionClass::Finalization)
+    }
+
+    /// Reserves at most one ordinary slot without a top-level cancellation authority.
+    /// Paging, close, and ownership maintenance reserves are not borrowed.
+    pub(super) fn reserve_retained_reclaim(&mut self) -> Option<SlotId> {
+        if self.draining || self.retained_reclaim.is_some() {
+            return None;
+        }
+        let slot = self.reserve_range(ExecutionClass::Ordinary.slots(), false)?;
+        self.retained_reclaim = Some(slot);
+        Some(slot)
     }
 
     /// Reserves the independent, completion-owned physical ownership operation.
@@ -694,6 +716,9 @@ impl Scheduler {
         slot.cancel_pending = false;
         slot.cancel_enabled = false;
         slot.phase = Phase::Vacant;
+        if self.retained_reclaim == Some(identity) {
+            self.retained_reclaim = None;
+        }
         self.clear_handle_dependency(identity.index);
         true
     }
@@ -983,7 +1008,7 @@ impl Scheduler {
     /// # Errors
     /// Returns a retryable busy status only while the journal still needs to drain.
     pub(super) fn snapshot_ready(&self, publication_idle: bool) -> DriverResult<bool> {
-        if publication_idle && !self.has_commit_work() {
+        if publication_idle && !self.has_commit_work() && self.retained_reclaim.is_none() {
             return Ok(true);
         }
         if self.has_oplock_wait() {
@@ -1220,6 +1245,31 @@ mod tests {
             }
         }
         Some(resources)
+    }
+
+    #[test]
+    fn retained_reclaim_borrows_only_one_new_ordinary_vacancy() {
+        let mut scheduler = initialized_scheduler();
+        let first = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
+        let second = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
+        while scheduler.reserve(ExecutionClass::Ordinary).is_some() {}
+        assert!(scheduler.reserve_retained_reclaim().is_none());
+
+        // A vacancy offered before the queued foreground refill goes to the Ready owner.
+        assert!(scheduler.complete(first));
+        let reclaim = require_some!(scheduler.reserve_retained_reclaim());
+        assert_eq!(reclaim.index(), first.index());
+        assert!(scheduler.reserve(ExecutionClass::Ordinary).is_none());
+
+        assert!(scheduler.complete(second));
+        assert!(scheduler.reserve_retained_reclaim().is_none());
+        assert!(scheduler.reserve(ExecutionClass::Ordinary).is_some());
+        assert!(scheduler.reserve(ExecutionClass::Paging).is_some());
+        assert!(scheduler.reserve(ExecutionClass::Finalization).is_some());
+
+        assert!(scheduler.complete(reclaim));
+        scheduler.begin_drain();
+        assert!(scheduler.reserve_retained_reclaim().is_none());
     }
 
     /// Verifies bounded admission and generation-safe slot reuse.

@@ -1,6 +1,7 @@
 //! Durable unlink ownership remains inside the mounted ledger until the exact stream drains.
 
 use super::{DeferredStreamLease, FileControlBlock, FileControlBlockLedger, StreamCacheLease};
+use crate::irp::reactor::ReactorWake;
 use crate::{
     kernel::{
         fatal::KernelWideInconsistency,
@@ -13,6 +14,7 @@ use ext4_core::{
     CommittedReadPass, EpochReadPass, FileNodeId, FileOffset, InodeId, NodeId, ReadBytes,
     RetainedFile, RetainedLinkIdentity,
 };
+use ext4_shared::Shared;
 
 /// Allocation is completed before commit. Ready entries no longer name an FCB address.
 enum Row {
@@ -22,16 +24,22 @@ enum Row {
     Live {
         fcb: NonNull<FileControlBlock>,
         owner: RetainedFile,
+        wake: Shared<ReactorWake>,
     },
     /// A synchronous actor pass owns the file while its exact deferred pin is still live.
     OnLoan {
         fcb: NonNull<FileControlBlock>,
         file: FileNodeId,
+        wake: Shared<ReactorWake>,
     },
     /// Lease counts drained; the detached FCB destructor has not acknowledged return.
     Draining(RetainedFile),
     /// Native and explicit lifetime obligations drained. Only the actor may take the owner.
-    Ready(RetainedFile),
+    Ready {
+        owner: RetainedFile,
+        /// Queue link holds only a stable index, never recursive ownership.
+        next: Option<usize>,
+    },
     /// The actor owns the operation; ordinary admission remains fenced until durable retirement.
     Dispatched(FileNodeId),
 }
@@ -40,15 +48,26 @@ enum Row {
 pub(super) struct RetainedOwnerRows {
     /// Empty slots are reused; the all-empty representation returns to no allocation.
     slots: DriverVec<Option<Row>>,
+    /// Ready order is fixed at destructor acknowledgment; reusing a low hole cannot jump it.
+    ready: Option<ReadyQueue>,
+}
+
+struct ReadyQueue {
+    head: usize,
+    tail: usize,
 }
 
 /// Exact noncopy acknowledgment carried alongside one detached terminal FCB.
-pub(super) struct RetainedDrain(usize);
+pub(super) struct RetainedDrain {
+    slot: usize,
+    wake: Shared<ReactorWake>,
+}
 
 impl RetainedOwnerRows {
     pub(super) const fn new() -> Self {
         Self {
             slots: DriverVec::new(),
+            ready: None,
         }
     }
 
@@ -59,7 +78,7 @@ impl RetainedOwnerRows {
     /// An unlinked allocation cannot be reinserted through a stale ordinary open snapshot.
     pub(super) fn owns_unlinked_inode(&self, inode: InodeId) -> bool {
         self.slots.iter().flatten().any(|slot| match slot {
-            Row::Live { owner, .. } | Row::Draining(owner) | Row::Ready(owner) => {
+            Row::Live { owner, .. } | Row::Draining(owner) | Row::Ready { owner, .. } => {
                 NodeId::File(owner.file()).inode() == inode
             }
             Row::OnLoan { file, .. } | Row::Dispatched(file) => {
@@ -145,11 +164,15 @@ impl RetainedOwnerRows {
         let Some(row) = self.slots.as_mut_slice().get_mut(slot) else {
             KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
         };
-        match row.replace(Row::OnLoan { fcb, file }) {
+        match row.take() {
             Some(Row::Live {
                 fcb: recipient,
                 owner,
-            }) if recipient == fcb && owner.file() == file => owner,
+                wake,
+            }) if recipient == fcb && owner.file() == file => {
+                *row = Some(Row::OnLoan { fcb, file, wake });
+                owner
+            }
             _ => KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck(),
         }
     }
@@ -159,11 +182,16 @@ impl RetainedOwnerRows {
         let Some(row) = self.slots.as_mut_slice().get_mut(slot) else {
             KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
         };
-        if !matches!(row.as_ref(), Some(Row::OnLoan { fcb: recipient, file }) if *recipient == fcb && *file == owner.file())
-        {
-            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
+        match row.take() {
+            Some(Row::OnLoan {
+                fcb: recipient,
+                file,
+                wake,
+            }) if recipient == fcb && file == owner.file() => {
+                *row = Some(Row::Live { fcb, owner, wake });
+            }
+            _ => KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck(),
         }
-        *row = Some(Row::Live { fcb, owner });
     }
 
     /// Detaches the exact pinned allocation without admitting reclamation during native teardown.
@@ -171,34 +199,58 @@ impl RetainedOwnerRows {
         let (index, slot) = self.slots.as_mut_slice().iter_mut().enumerate().find(
             |(_, slot)| matches!(slot, Some(Row::Live { fcb: recipient, .. }) if *recipient == fcb),
         )?;
-        let Some(Row::Live { owner, .. }) = slot.take() else {
+        let Some(Row::Live { owner, wake, .. }) = slot.take() else {
             KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
         };
         *slot = Some(Row::Draining(owner));
-        Some(RetainedDrain(index))
+        Some(RetainedDrain { slot: index, wake })
     }
 
     /// Publishes readiness only after the ordinary native stream destructor returns.
-    pub(super) fn finish_drain(&mut self, drain: RetainedDrain) {
-        let Some(slot) = self.slots.as_mut_slice().get_mut(drain.0) else {
+    pub(super) fn finish_drain(&mut self, drain: RetainedDrain) -> Shared<ReactorWake> {
+        let Some(slot) = self.slots.as_mut_slice().get_mut(drain.slot) else {
             KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
         };
         let Some(Row::Draining(owner)) = slot.take() else {
             KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
         };
-        *slot = Some(Row::Ready(owner));
+        *slot = Some(Row::Ready { owner, next: None });
+        if let Some(queue) = self.ready.as_mut() {
+            let Some(Some(Row::Ready { next, .. })) = self.slots.as_mut_slice().get_mut(queue.tail)
+            else {
+                KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
+            };
+            if next.replace(drain.slot).is_some() {
+                KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
+            }
+            queue.tail = drain.slot;
+        } else {
+            self.ready = Some(ReadyQueue {
+                head: drain.slot,
+                tail: drain.slot,
+            });
+        }
+        drain.wake
+    }
+
+    const fn has_ready(&self) -> bool {
+        self.ready.is_some()
     }
 
     fn take_ready(&mut self) -> Option<RetainedFile> {
-        let slot = self
-            .slots
-            .as_mut_slice()
-            .iter_mut()
-            .find(|slot| matches!(slot, Some(Row::Ready(_))))?;
-        let Some(Row::Ready(owner)) = slot.take() else {
+        let queue = self.ready.as_mut()?;
+        let Some(slot) = self.slots.as_mut_slice().get_mut(queue.head) else {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
+        };
+        let Some(Row::Ready { owner, next }) = slot.take() else {
             KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
         };
         *slot = Some(Row::Dispatched(owner.file()));
+        if let Some(next) = next {
+            queue.head = next;
+        } else {
+            self.ready = None;
+        }
         Some(owner)
     }
 
@@ -237,7 +289,7 @@ pub(crate) struct ReservedRetainedRecipient {
     /// Ext4 authority selected by the sealed reservation.
     origin: RetainedLinkIdentity,
     /// Removing the slot from this value transfers the sole reservation to a published owner.
-    slot: Option<usize>,
+    slot: Option<(usize, Shared<ReactorWake>)>,
 }
 
 impl ReservedRetainedRecipient {
@@ -257,13 +309,13 @@ impl ReservedRetainedRecipient {
 
     /// Fills the preallocated row after epoch visibility, then releases the temporary pin.
     pub(in crate::state) fn install(mut self, owner: RetainedFile) {
-        let index = self.slot.take().unwrap_or_else(|| {
+        let (index, wake) = self.slot.take().unwrap_or_else(|| {
             KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
         });
         let fcb = self.stream.retained.fcb;
         let mut tables = self.ledger().lock.acquire();
         let table = &mut tables.table;
-        *table.retained.reserved_at(index, fcb) = Some(Row::Live { fcb, owner });
+        *table.retained.reserved_at(index, fcb) = Some(Row::Live { fcb, owner, wake });
         // Preserve the exact stream identity for already-admitted paging/deferred leases.
         // Ordinary open and candidate insertion consult the row's unlinked admission fence.
     }
@@ -271,7 +323,7 @@ impl ReservedRetainedRecipient {
 
 impl Drop for ReservedRetainedRecipient {
     fn drop(&mut self) {
-        if let Some(index) = self.slot.take() {
+        if let Some((index, _wake)) = self.slot.take() {
             let fcb = self.stream.retained.fcb;
             self.ledger()
                 .lock
@@ -436,6 +488,7 @@ impl FileControlBlockLedger {
         if !origin.matches_allocation(file, table.resident(fcb).allocation_generation()) {
             return Err(DriverError::FileClosed);
         }
+        let wake = self.acquire_reactor_wake()?;
         let slot = table.retained.reserve(fcb)?;
         if let Err(error) = table.open_state_mut(fcb).acquire_deferred_lease() {
             table.retained.cancel(slot, fcb);
@@ -449,7 +502,7 @@ impl FileControlBlockLedger {
                 },
             },
             origin,
-            slot: Some(slot),
+            slot: Some((slot, wake)),
         })
     }
 
@@ -458,10 +511,21 @@ impl FileControlBlockLedger {
         !self.lock.acquire().table.retained.is_empty()
     }
 
+    /// Tests the idle admission hint without taking the ledger resource on unrelated actor turns.
+    pub(in crate::state) fn retained_reclaim_ready(&self) -> bool {
+        self.retained_ready
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+
     /// Transfers a quiescent owner to the actor exactly once, without retaining an FCB.
     /// The dispatched row remains an exclusion until durable retirement or session recovery.
     pub(in crate::state) fn take_ready_retained(&self) -> Option<RetainedFile> {
-        self.lock.acquire().table.retained.take_ready()
+        let mut tables = self.lock.acquire();
+        let rows = &mut tables.table.retained;
+        let owner = rows.take_ready();
+        self.retained_ready
+            .store(rows.has_ready(), core::sync::atomic::Ordering::Release);
+        owner
     }
 
     /// Ends the fences of dispatched owners after the mount actor irreversibly terminates.

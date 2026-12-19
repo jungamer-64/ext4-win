@@ -35,6 +35,10 @@ enum StreamCacheSnapshotPurpose {
 pub(super) struct FileControlBlockLedger {
     /// Stable-address executive resource that owns every table/share/reference transition.
     lock: FileControlBlockLedgerLock<LedgerTables>,
+    /// The reactor shares only this independently allocated event, not a stream pointer.
+    wake: ext4_shared::Shared<crate::irp::reactor::ReactorWake>,
+    /// Lock-published hint; the sparse row remains the sole reclaim authority.
+    retained_ready: core::sync::atomic::AtomicBool,
 }
 
 /// Ledger collections reachable only through a guard of the ledger resource.
@@ -864,7 +868,18 @@ impl FileControlBlockLedger {
                 oplock_mutations: DriverVec::new(),
                 handle_releases: HandleReleaseGeneration::INITIAL,
             })?,
+            wake: crate::irp::reactor::ReactorWake::try_new()?,
+            retained_ready: core::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Retains the ledger's signaling object without borrowing the ledger across actor turns.
+    /// # Errors
+    /// Returns reference exhaustion while mounting the reactor or reserving a retained recipient.
+    pub(super) fn acquire_reactor_wake(
+        &self,
+    ) -> DriverResult<ext4_shared::Shared<crate::irp::reactor::ReactorWake>> {
+        Ok(self.wake.try_acquire()?)
     }
 
     /// Opens an existing-node FCB and atomically records its share claim.
@@ -1916,7 +1931,16 @@ impl FileControlBlockLedger {
         };
         drop(block);
         if let Some(drain) = drain {
-            self.lock.acquire().table.retained.finish_drain(drain);
+            let wake = {
+                let mut tables = self.lock.acquire();
+                let wake = tables.table.retained.finish_drain(drain);
+                self.retained_ready
+                    .store(true, core::sync::atomic::Ordering::Release);
+                wake
+            };
+            // Ready may let another thread retire the ledger now. This local owner retains
+            // only the event, and signaling neither borrows the ledger nor reenters its lock.
+            wake.get().signal();
         }
     }
 

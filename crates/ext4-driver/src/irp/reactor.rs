@@ -8,7 +8,11 @@ mod passive_work;
 mod pending_irps;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::with_mounted_host_actor;
 mod timers;
+mod wake;
+pub(crate) use wake::ReactorWake;
 
 #[cfg(not(test))]
 use cancellation::publish_active_cancel;
@@ -581,6 +585,11 @@ pub(crate) enum OperationTransition {
         /// Pre-effect operation resumed after a ten-millisecond delay.
         suspended: Box<dyn CompletionOperation>,
     },
+    /// Return only unused mutation grants, then re-resolve the exact authority after a delay.
+    RestartUnpublishedMutation {
+        /// This operation has not issued a commit transfer.
+        suspended: Box<dyn CompletionOperation>,
+    },
     /// Arm one fixed storage retry timer.
     #[cfg(not(test))]
     ArmRetry {
@@ -995,7 +1004,7 @@ pub(crate) struct CompletionReactor {
     #[cfg(not(test))]
     journal_close_work: UnsafeCell<Option<Box<PassiveWorkEnvelope>>>,
     /// Auto-reset event signaled only when a concrete event is published.
-    wake_event: UnsafeCell<wdk_sys::KEVENT>,
+    wake_event: ext4_shared::Shared<ReactorWake>,
     /// Notification event signaled once the thread leaves `Starting`; only initialization waits.
     startup_event: UnsafeCell<wdk_sys::KEVENT>,
     /// Bitset of retry timer events published by DPC callbacks.
@@ -1183,21 +1192,9 @@ impl CompletionReactor {
         }
     }
 
-    /// Signals that at least one concrete admission/completion/cancel/grant event exists.
-    #[cfg_attr(
-        not(test),
-        expect(
-            unsafe_code,
-            reason = "waking signals the reactor's native KEVENT through the address-stable device extension shared with completion callbacks"
-        )
-    )]
+    /// Signals the same standalone event shared with terminal stream producers.
     fn wake(&self) {
-        #[cfg(not(test))]
-        unsafe {
-            // SAFETY: Admission callers retain device ownership; completion publishers retain their
-            // independent rundown lease through this event access, including after actor exit.
-            let _previous = ffi::KeSetEvent(self.wake_event.get(), 0, 0);
-        }
+        self.wake_event.get().signal();
     }
 
     /// Gives a non-reentrant actor transition both scheduling and shell authority.
@@ -1503,9 +1500,45 @@ impl CompletionReactor {
                 return;
             }
             if !progressed {
-                self.wait_for_event();
+                self.wake_event.get().wait();
             }
         }
+    }
+
+    /// Offers at most one ordinary vacancy; rechecking rows preserves coalesced Ready owners.
+    fn maintain_retained_reclaim(
+        &self,
+        timestamp: impl FnOnce() -> DriverResult<ext4_core::Ext4Timestamp>,
+    ) -> bool {
+        if self.state() != ReactorState::Running
+            || !self.with_target(|target| match target {
+                ReactorTarget::ControlDevice(_) => false,
+                ReactorTarget::MountedVolume(binding) => {
+                    binding.with_access(|access| access.retained_reclaim_ready())
+                }
+            })
+        {
+            return false;
+        }
+        let Some(slot) = self.with_scheduler(Scheduler::reserve_retained_reclaim) else {
+            return false;
+        };
+        let operation = self.with_mounted_access(|access| {
+            crate::request::operation::prepare_retained_reclaim(access, timestamp)
+        });
+        match operation {
+            Ok(operation) => self.install_admitted_at(
+                slot.index(),
+                AdmittedOperation::new(operation, OperationAdmission::Device),
+            ),
+            Err(_error) => {
+                // No reclaim transfer was issued. Quiescent owners remain replay obligations,
+                // not an idle spin on an unallocatable or unauthorized operation.
+                self.with_mounted_access(|access| access.record_durable_abort());
+                self.retire_operation(slot.index());
+            }
+        }
+        true
     }
 
     /// Observes all callback inboxes under the same lock used for their insertion and removal.
@@ -1536,28 +1569,6 @@ impl CompletionReactor {
         storage_empty && length_empty && passive_empty && oplock_empty
     }
 
-    /// Waits for a newly published admission, lower completion, cancel, timer, or grant event.
-    #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "the actor waits on its native auto-reset KEVENT through the address-stable reactor storage"
-    )]
-    fn wait_for_event(&self) {
-        let status = unsafe {
-            // SAFETY: This thread is the sole waiter on the initialized auto-reset event.
-            ffi::KeWaitForSingleObject(
-                self.wake_event.get().cast::<c_void>(),
-                wdk_sys::_KWAIT_REASON::Executive,
-                i8::try_from(wdk_sys::_MODE::KernelMode).unwrap_or(0),
-                0,
-                core::ptr::null_mut(),
-            )
-        };
-        if status < STATUS_SUCCESS {
-            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-        }
-    }
-
     /// The snapshot can start between handle installation and ready delivery.
     fn snapshot_open(&self) -> bool {
         self.with_mounted_access(|access| {
@@ -1568,6 +1579,11 @@ impl CompletionReactor {
 
     /// Advances every slot that already owns one concrete event, never probing waiting slots.
     fn drive_ready_operations(&self) -> bool {
+        self.dispatch_ready_operations(|index, transition| self.apply_transition(index, transition))
+    }
+
+    /// Separates concrete event delivery from the shell that submits its next lower command.
+    fn dispatch_ready_operations(&self, mut apply: impl FnMut(usize, OperationTransition)) -> bool {
         let mut progressed = false;
         loop {
             let Some((identity, payload)) = self.with_slots(ActorSlots::take_ready) else {
@@ -1620,7 +1636,7 @@ impl CompletionReactor {
                 _ => KernelWideInconsistency::completion_reactor_state_corruption().bugcheck(),
             };
             progressed = true;
-            self.apply_transition(index, transition);
+            apply(index, transition);
         }
     }
 
@@ -1826,6 +1842,15 @@ impl CompletionReactor {
                         Phase::Ready,
                         SlotPayload::Ready { operation, event },
                     );
+                }
+                OperationTransition::RestartUnpublishedMutation { suspended } => {
+                    self.release_intent(index);
+                    self.abandon_commit(index);
+                    self.grant_available_intents();
+                    self.grant_available_commit();
+                    self.grant_all_available_waits();
+                    transition = OperationTransition::DeferOperation { suspended };
+                    continue;
                 }
                 OperationTransition::DeferOperation { suspended } => {
                     let identity = self

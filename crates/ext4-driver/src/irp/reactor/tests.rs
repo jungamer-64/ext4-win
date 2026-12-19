@@ -603,6 +603,18 @@ impl CompletionOperation for ObservingOperation {
     }
 }
 
+/// Initializes the real scheduler and an empty host control catalog.
+/// # Errors
+/// Propagates reactor allocation or the scenario's assertion-independent setup failure.
+fn with_actor(
+    run: impl FnOnce(&CompletionReactor) -> Result<(), DriverError>,
+) -> Result<(), DriverError> {
+    with_host_actor(
+        super::ReactorTarget::ControlDevice(crate::administration::ControlCatalog::empty()),
+        run,
+    )
+}
+
 /// # Errors
 /// Propagates control-device initialization and scenario failures after checking that no slot remains active.
 #[expect(
@@ -613,7 +625,8 @@ impl CompletionOperation for ObservingOperation {
     unsafe_code,
     reason = "the device and reactor remain in their final stack locations until the synchronous actor has drained and returned its target"
 )]
-fn with_actor(
+fn with_host_actor(
+    target: super::ReactorTarget,
     run: impl FnOnce(&CompletionReactor) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     let mut raw_device = wdk_sys::DEVICE_OBJECT::default();
@@ -628,7 +641,7 @@ fn with_actor(
         CompletionReactor::initialize_at(
             storage.get().cast(),
             device,
-            super::ReactorTarget::ControlDevice(crate::administration::ControlCatalog::empty()),
+            target,
             OperationalTrace::host_test(),
         )?;
     }
@@ -638,11 +651,10 @@ fn with_actor(
     };
     let result = run(reactor);
     assert!(!reactor.has_active());
-    let target = unsafe {
+    let _target = unsafe {
         // SAFETY: All operations retired and no native work was submitted by the host actor.
         CompletionReactor::release_at(storage.get().cast())
     };
-    assert!(matches!(target, super::ReactorTarget::ControlDevice(_)));
     result
 }
 
@@ -949,4 +961,151 @@ fn intrusive_inbox_and_error_mapping_are_exact() {
         ext4_core::Error::DeviceIo
     );
     assert_eq!(slot_bit(MAX_OPERATIONS - 1), 1_u64 << 63);
+}
+
+/// Host ownership of a real mounted scheduler; only lower transfers are adapted to RAM.
+pub(crate) struct MountedHostActor<'actor>(&'actor CompletionReactor);
+
+impl MountedHostActor<'_> {
+    /// Enters the same exclusive mounted callback used for production event dispatch.
+    pub(crate) fn with_access<R>(
+        &self,
+        work: impl FnOnce(&mut crate::state::MountedVolumeAccess<'_>) -> R,
+    ) -> R {
+        self.0.with_mounted_access(work)
+    }
+
+    /// Observes one idle signal even if two out-of-actor stream releases coalesce before waiting.
+    /// # Errors
+    /// Returns a scenario invariant failure for an unexpected pending event, missing terminal
+    /// signal, producer failure or duplicate wake without another publication.
+    pub(crate) fn await_retained_release(
+        &self,
+        release: impl FnOnce() + Send,
+    ) -> Result<(), DriverError> {
+        let reactor = self.0;
+        let timestamp = || Ok(ext4_core::Ext4Timestamp::from_seconds(10));
+        if reactor.has_active()
+            || reactor.maintain_retained_reclaim(timestamp)
+            || reactor.wake_event.get().wait(core::time::Duration::ZERO)
+        {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        // The actor is idle and both Ready publications finish before it waits. The auto-reset
+        // event must retain just one signal; no foreground request or timer helps this path.
+        let released = std::thread::scope(|scope| scope.spawn(release).join()).is_ok();
+        if !released
+            || !reactor
+                .wake_event
+                .get()
+                .wait(core::time::Duration::from_secs(5))
+            || reactor.wake_event.get().wait(core::time::Duration::ZERO)
+        {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        Ok(())
+    }
+
+    /// Runs every expected no-IRP admission after a single wake, through the real scheduler.
+    /// # Errors
+    /// Returns a storage adapter failure or a wrong slot, snapshot, drain or media-phase outcome.
+    pub(crate) fn reclaim_ready(
+        &self,
+        expected: usize,
+        mut complete: impl FnMut(
+            ext4_core::StorageRequest,
+        ) -> ext4_core::Result<ext4_core::StorageCompletion>,
+    ) -> Result<(), DriverError> {
+        let reactor = self.0;
+        let timestamp = || Ok(ext4_core::Ext4Timestamp::from_seconds(10));
+        let freeze =
+            reactor.with_mounted_access(|access| access.storage_access().begin_snapshot())?;
+        let admitted_during_freeze = reactor.maintain_retained_reclaim(timestamp);
+        drop(freeze);
+        if admitted_during_freeze {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        for _ in 0..expected {
+            self.reclaim_one(&mut complete)?;
+        }
+        if reactor.maintain_retained_reclaim(timestamp) {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        Ok(())
+    }
+
+    /// Drives one real operation, replacing only lower storage submission.
+    /// # Errors
+    /// Returns a fixture transfer failure, unexpected concurrent slot, absent write or incomplete drain.
+    fn reclaim_one(
+        &self,
+        mut complete: impl FnMut(
+            ext4_core::StorageRequest,
+        ) -> ext4_core::Result<ext4_core::StorageCompletion>,
+    ) -> Result<(), DriverError> {
+        let reactor = self.0;
+        let timestamp = || Ok(ext4_core::Ext4Timestamp::from_seconds(10));
+        if !reactor.admit_pending_requests_at(timestamp)
+            || !reactor.has_active()
+            || reactor.maintain_retained_reclaim(timestamp)
+            || reactor.barrier_ready(Barrier::SnapshotDrain)?
+            || reactor.barrier_ready(Barrier::SessionDrain)?
+        {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        let mut writes = 0_u32;
+        let mut flushes = 0_u32;
+        let mut transport_error = None;
+        let progressed = reactor.dispatch_ready_operations(|index, transition| {
+            if let OperationTransition::SubmitLower {
+                request, suspended, ..
+            } = transition
+            {
+                match request {
+                    ext4_core::StorageRequest::Write { .. } => writes = writes.saturating_add(1),
+                    ext4_core::StorageRequest::Flush { .. } => flushes = flushes.saturating_add(1),
+                    ext4_core::StorageRequest::Read { .. } => {}
+                }
+                match complete(request) {
+                    Ok(transfer) => reactor.set_ready_operation_event(
+                        index,
+                        suspended,
+                        CompletionEvent::Dispatch(DispatchEvent::StorageCompleted(transfer)),
+                    ),
+                    Err(error) => {
+                        transport_error = Some(error);
+                        drop(suspended);
+                        reactor.retire_operation(index);
+                    }
+                }
+            } else {
+                reactor.apply_transition(index, transition);
+            }
+        });
+        if let Some(error) = transport_error {
+            return Err(error.into());
+        }
+        if !progressed
+            || reactor.has_active()
+            || writes == 0
+            || flushes < 5
+            || !reactor.barrier_ready(Barrier::SnapshotDrain)?
+            || !reactor.barrier_ready(Barrier::SessionDrain)?
+        {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        Ok(())
+    }
+}
+
+/// Runs a real initialized, mounted reactor with host-only lower transport.
+/// # Errors
+/// Propagates startup allocation or an observed fixture failure before reactor teardown.
+pub(crate) fn with_mounted_host_actor(
+    mounted: crate::state::MountedVolumeBinding,
+    run: impl FnOnce(MountedHostActor<'_>) -> Result<(), DriverError>,
+) -> Result<(), DriverError> {
+    with_host_actor(super::ReactorTarget::MountedVolume(mounted), |reactor| {
+        run(MountedHostActor(reactor))
+    })
 }

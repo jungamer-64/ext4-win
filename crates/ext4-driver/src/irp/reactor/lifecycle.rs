@@ -308,6 +308,10 @@ impl CompletionReactor {
                 .acquire()?
                 .ok_or(DriverError::InvalidDeviceRequest)?,
         )?;
+        let wake_event = match &target {
+            ReactorTarget::MountedVolume(binding) => binding.acquire_reactor_wake()?,
+            ReactorTarget::ControlDevice(_) => ReactorWake::try_new()?,
+        };
         #[cfg(not(test))]
         let mut target = target;
         #[cfg(not(test))]
@@ -366,7 +370,7 @@ impl CompletionReactor {
             writeback_pending: AtomicUsize::new(0),
             release_pending: AtomicUsize::new(0),
             verification_pending: AtomicUsize::new(0),
-            wake_event: UnsafeCell::new(wdk_sys::KEVENT::default()),
+            wake_event: wake_event,
             startup_event: UnsafeCell::new(wdk_sys::KEVENT::default()),
             timer_ready: AtomicU64::new(0),
             delayed_close_ready: AtomicU8::new(0),
@@ -463,14 +467,6 @@ impl CompletionReactor {
         unsafe {
             // SAFETY: Stable reactor-owned spin-lock storage.
             ffi::KeInitializeSpinLock(self.lock.get());
-        }
-        unsafe {
-            // SAFETY: Stable event storage initialized before thread publication.
-            ffi::KeInitializeEvent(
-                self.wake_event.get(),
-                wdk_sys::_EVENT_TYPE::SynchronizationEvent,
-                0,
-            );
         }
         unsafe {
             // SAFETY: Stable event storage initialized before thread publication.

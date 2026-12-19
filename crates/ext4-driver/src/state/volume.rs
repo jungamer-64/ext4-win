@@ -629,6 +629,15 @@ impl MountedVolumeBinding {
         Ok(Self { volume, actor })
     }
 
+    /// Shares the independently allocated wake signal before the reactor starts.
+    /// # Errors
+    /// Returns reference exhaustion before publishing the device or starting its actor.
+    pub(crate) fn acquire_reactor_wake(
+        &self,
+    ) -> DriverResult<ext4_shared::Shared<crate::irp::reactor::ReactorWake>> {
+        self.volume.file_control_blocks.acquire_reactor_wake()
+    }
+
     /// Borrows the shared stream owner without granting actor-state mutation.
     pub(super) fn volume(&self) -> &VolumeControlBlock {
         self.volume.as_ref().get_ref()
@@ -1202,6 +1211,9 @@ impl MountedVolumeAccess<'_> {
         if self.volume_control.handles.active_handle_count() != 1 {
             return Err(DriverError::AccessDenied);
         }
+        if self.volume.file_control_blocks.has_retained_owners() {
+            return Err(DriverError::DeviceBusy);
+        }
         let cache_drain = self
             .volume
             .file_control_blocks
@@ -1254,7 +1266,9 @@ impl MountedVolumeAccess<'_> {
         self.authorize_storage()?;
         if !matches!(target, VolumeCloseTarget::Shutdown) {
             self.volume.file_control_blocks.authorize_dismount()?;
-            if self.volume.file_control_blocks.has_retained_owners() {
+            if self.runtime.authorize_durability().is_ok()
+                && self.volume.file_control_blocks.has_retained_owners()
+            {
                 return Err(DriverError::DeviceBusy);
             }
         }
@@ -1277,7 +1291,9 @@ impl MountedVolumeAccess<'_> {
         self.require_close_preparation(preparation);
         if !matches!(preparation.target, VolumeCloseTarget::Shutdown) {
             self.volume.file_control_blocks.authorize_dismount()?;
-            if self.volume.file_control_blocks.has_retained_owners() {
+            if self.runtime.authorize_durability().is_ok()
+                && self.volume.file_control_blocks.has_retained_owners()
+            {
                 return Err(DriverError::DeviceBusy);
             }
         }
@@ -2118,6 +2134,39 @@ impl MountedVolumeAccess<'_> {
         completion: ext4_core::TrimCompletion,
     ) -> Result<ext4_core::TrimBatchResult, ext4_core::TrimCompletionMismatch> {
         self.runtime.complete_trim(pending, completion)
+    }
+
+    /// Observes quiescent work only in a healthy, ordinary mounted admission phase.
+    /// Snapshot preparation that wins first can carry the already durable orphan without edits.
+    pub(crate) fn retained_reclaim_ready(&self) -> bool {
+        self.volume.file_control_blocks.retained_reclaim_ready()
+            && self.storage_access().snapshot_phase()
+                == crate::kernel::stream::storage::SnapshotPhase::Open
+            && self.storage_access().authorize_create().is_ok()
+            && self.retained_reclaim_may_prepare()
+    }
+
+    /// Allows already admitted pre-effect work to drain through a snapshot, not to start another
+    /// reclaim while shutdown prepares close or after loss of the mounted durability authority.
+    pub(crate) fn retained_reclaim_may_prepare(&self) -> bool {
+        self.volume_control.state == MountedVolumeState::Mounted
+            && self.authorize_durability().is_ok()
+    }
+
+    /// Surrenders one exact Ready owner after the reactor reserves capacity, ticket, and activity.
+    /// # Errors
+    /// Returns removed storage or stale runtime authority without making any new disk effect.
+    /// Once dispatched, an unsuccessful conversion keeps the inode fenced until session replay.
+    pub(crate) fn take_retained_reclaim(&self) -> DriverResult<ext4_core::RetainedFileReclaim> {
+        self.authorize_storage()?;
+        let owner = self
+            .volume
+            .file_control_blocks
+            .take_ready_retained()
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        owner
+            .into_reclaim(self.runtime.coordinator())
+            .map_err(|(error, _owner)| error.into())
     }
 
     /// Allocates one mutation ticket and active-mutation lifetime lease.

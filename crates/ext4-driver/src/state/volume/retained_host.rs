@@ -26,9 +26,8 @@ use ext4_core::{
     ChildLookup, CleanCloseOperation, CleanCloseTransition, CommittedReadPass, DirectoryNodeId,
     EpochReadOperation, EpochReadPass, Error, Ext4Gid, Ext4Name, Ext4Owner, Ext4Permissions,
     Ext4Timestamp, Ext4Uid, FileNodeId, FileOffset, MutationResolution, MutationResolveOperation,
-    MutationResolveTransition, NewFileMetadata, NodeId, ReadTransition, RetainedFile,
-    RetainedLinkIdentity, StorageEvent, StorageRequest, StorageRequestSequence,
-    StorageRequestSequenceStep,
+    MutationResolveTransition, NewFileMetadata, NodeId, ReadTransition, RetainedLinkIdentity,
+    StorageEvent, StorageRequest, StorageRequestSequence, StorageRequestSequenceStep,
 };
 
 /// Runs one committed actor pass with real lower completion boundaries.
@@ -437,7 +436,7 @@ fn exact_actor_handoff(
     original: FileNodeId,
     other_file: FileNodeId,
     volume_object: KernelFileObject,
-) -> DriverResult<(RetainedFile, FileNodeId)> {
+) -> DriverResult<(StreamCacheLease, FileNodeId, CommittedNodeStreamMetadata)> {
     let original_origin = read(access, disk, |pass, _actor| {
         pass.open_retained_link_identity(DirectoryNodeId::ROOT, name)
     })?;
@@ -539,29 +538,31 @@ fn exact_actor_handoff(
     drop(opened);
     assert!(!ledger.is_empty());
     assert!(ledger.take_ready_retained().is_none());
-    drop(deferred);
-    assert!(!ledger.is_empty());
-    assert!(access.prepare_cache_writeback()?.is_empty());
-    require_close_blocked(access)?;
-    assert_eq!(
-        access.prepare_volume_close(close_target).err(),
-        Some(DriverError::DeviceBusy)
-    );
-    let retained = ledger
-        .take_ready_retained()
-        .ok_or(DriverError::InternalInvariantViolation)?;
-    assert!(ledger.take_ready_retained().is_none());
-    assert!(ledger.has_retained_owners());
-    assert_eq!(
-        ledger.host_committed_recipient(access.volume, stale).err(),
-        Some(DriverError::FileClosed),
-    );
-    assert_eq!(
-        access.prepare_volume_close(close_target).err(),
-        Some(DriverError::DeviceBusy)
-    );
-    require_close_blocked(access)?;
-    Ok((retained, replacement))
+    Ok((deferred, replacement, stale))
+}
+
+/// Retains a second ordinary file before the actor observes either Ready signal.
+fn retain_second_owner(
+    access: &mut MountedVolumeAccess<'_>,
+    disk: &mut Device,
+    name: &Ext4Name,
+    file: FileNodeId,
+) -> DriverResult<StreamCacheLease> {
+    let opened = open_recipient(access, disk, file)?;
+    let origin = read(access, disk, |pass, _actor| {
+        pass.open_retained_link_identity(DirectoryNodeId::ROOT, name)
+    })?;
+    let (ticket, _activity) = access.admit_mutation()?;
+    let slots = access.reserve_epoch_publication()?;
+    let (prepared, streams) = prepare_retention(access, disk, ticket, name, &origin, None)?;
+    let deferred = opened
+        .ledger
+        .retain_regular_stream(opened.fcb, NodeId::File(file))?;
+    let durable = commit(disk, prepared)?;
+    let pending = publish(access, ticket, durable, slots, streams)?;
+    checkpoint(access, disk, pending)?;
+    drop(opened);
+    Ok(deferred)
 }
 
 #[test]
@@ -583,73 +584,88 @@ fn retained_owner_moves_through_mounted_actor() -> DriverResult<()> {
     // SAFETY: The stack-local test FILE_OBJECT outlives the mounted binding and close intent.
     let volume_object = unsafe { KernelFileObject::from_raw(&raw mut volume_file) }
         .ok_or(DriverError::InvalidParameter)?;
-    let mut mounted = binding(&mut disk, &mut native)?;
+    let mounted = binding(&mut disk, &mut native)?;
     let name = Ext4Name::new(b"driver-retained")?;
     let other = Ext4Name::new(b"driver-other")?;
-    mounted.with_access(|access| {
-        let original = create(access, &mut disk, &name, b"old stream")?;
-        let other_file = create(access, &mut disk, &other, b"other file")?;
-        let before = access
-            .acquire_epoch()?
-            .epoch()
-            .geometry()
-            .free_cluster_count();
-        let (owner, replacement) = exact_actor_handoff(
-            access,
-            &mut disk,
-            &name,
-            &other,
-            original,
-            other_file,
-            volume_object,
-        )?;
-        let bytes = read(access, &mut disk, |pass, _actor| {
-            let mut output = [0; 10];
-            let n = pass.read_retained_file(&owner, FileOffset::ZERO, &mut output)?;
-            Ok((n.as_usize(), output))
-        })?;
-        assert_eq!(bytes, (10, *b"old stream"));
-
-        ordinary(access, &mut disk, |pass| {
-            pass.overwrite_retained_file(&owner, FileOffset::ZERO, b"old edited")
-        })?;
-        let bytes = read(access, &mut disk, |pass, _actor| {
-            let ChildLookup::Found(child) = pass.lookup_child(DirectoryNodeId::ROOT, &name)? else {
-                return Err(Error::DirectoryEntryNotFound);
-            };
-            if *child.node() != NodeId::File(replacement) {
-                return Err(Error::StaleReadContext);
-            }
-            let mut old = [0; 10];
-            let mut new = [0; 10];
-            let old_count = pass.read_retained_file(&owner, FileOffset::ZERO, &mut old)?;
-            let new_count = pass.read_file(replacement, FileOffset::ZERO, &mut new)?;
-            if old_count.as_usize() != old.len() || new_count.as_usize() != new.len() {
-                return Err(Error::DeviceIo);
-            }
-            Ok((old, new))
-        })?;
-        assert_eq!(bytes, (*b"old edited", *b"new stream"));
-
-        let reclaim = owner
-            .into_reclaim(access.runtime.coordinator())
-            .map_err(|(error, _owner)| error)?;
-        ordinary(access, &mut disk, |pass| {
-            pass.reclaim_retained_file(&reclaim)
-        })?;
-        assert!(!access.volume.file_control_blocks.has_retained_owners());
-        assert_eq!(
-            access
+    crate::irp::reactor::with_mounted_host_actor(mounted, |actor| {
+        let (before, deferred, replacement, stale) = actor.with_access(|access| {
+            let original = create(access, &mut disk, &name, b"old stream")?;
+            let other_file = create(access, &mut disk, &other, b"other file")?;
+            let before = access
                 .acquire_epoch()?
                 .epoch()
                 .geometry()
-                .free_cluster_count(),
-            before
-        );
-        let close = disk.close(access.mounted_profile(), access.runtime.coordinator())?;
-        access.runtime.request_mmp_close(close)?;
-        assert!(access.runtime.mmp_close_ready()?);
-        assert!(access.runtime.finish_mmp_close()?.is_none());
-        Ok(())
+                .free_cluster_count();
+            let (deferred, replacement, stale) = exact_actor_handoff(
+                access,
+                &mut disk,
+                &name,
+                &other,
+                original,
+                other_file,
+                volume_object,
+            )?;
+            let second = retain_second_owner(access, &mut disk, &other, other_file)?;
+            Ok::<_, DriverError>((before, (deferred, second), replacement, stale))
+        })?;
+        actor.await_retained_release(move || drop(deferred))?;
+        actor.with_access(|access| {
+            let ledger = &access.volume.file_control_blocks;
+            assert!(ledger.retained_reclaim_ready());
+            assert!(!ledger.is_empty());
+            assert!(access.prepare_cache_writeback()?.is_empty());
+            assert_eq!(
+                ledger.host_committed_recipient(access.volume, stale).err(),
+                Some(DriverError::FileClosed),
+            );
+            assert_eq!(
+                access
+                    .prepare_volume_close(VolumeCloseTarget::Dismount(volume_object))
+                    .err(),
+                Some(DriverError::DeviceBusy),
+            );
+            require_close_blocked(access)
+        })?;
+        // The mounted actor—not the harness—takes Ready, commits retirement and checkpoints.
+        actor.reclaim_ready(2, |request| disk.complete(request))?;
+        actor.with_access(|access| {
+            assert!(!access.volume.file_control_blocks.has_retained_owners());
+            assert!(access.publication_is_idle());
+            assert_eq!(
+                access
+                    .acquire_epoch()?
+                    .epoch()
+                    .geometry()
+                    .free_cluster_count()
+                    .as_u64(),
+                before
+                    .as_u64()
+                    .checked_add(1)
+                    .ok_or(DriverError::InternalInvariantViolation)?
+            );
+            let bytes = read(access, &mut disk, |pass, _actor| {
+                let ChildLookup::Found(child) = pass.lookup_child(DirectoryNodeId::ROOT, &name)?
+                else {
+                    return Err(Error::DirectoryEntryNotFound);
+                };
+                if *child.node() != NodeId::File(replacement)
+                    || !matches!(
+                        pass.lookup_child(DirectoryNodeId::ROOT, &other)?,
+                        ChildLookup::NotFound
+                    )
+                {
+                    return Err(Error::StaleReadContext);
+                }
+                let mut data = [0; 10];
+                let count = pass.read_file(replacement, FileOffset::ZERO, &mut data)?;
+                Ok((count.as_usize(), data))
+            })?;
+            assert_eq!(bytes, (10, *b"new stream"));
+            let close = disk.close(access.mounted_profile(), access.runtime.coordinator())?;
+            access.runtime.request_mmp_close(close)?;
+            assert!(access.runtime.mmp_close_ready()?);
+            assert!(access.runtime.finish_mmp_close()?.is_none());
+            Ok(())
+        })
     })
 }
