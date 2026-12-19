@@ -523,6 +523,52 @@ impl FileControlBlockLedger {
         !self.lock.acquire().table.retained.is_empty()
     }
 
+    /// Captures just detached streams without a user share. A pending allocation or live
+    /// handle is not cache residue. Every selected FCB remains pinned beyond the ledger lock.
+    /// # Errors
+    /// Returns busy for a new unlink reservation or live share, or a pin/allocation failure.
+    pub(in crate::state) fn prepare_retained_dismount(
+        &self,
+    ) -> DriverResult<DriverVec<StreamCacheLease>> {
+        let count = self.lock.acquire().table.retained.slots.len();
+        let mut streams = DriverVec::try_with_capacity(count)?;
+        let mut tables = self.lock.acquire();
+        let table = &mut tables.table;
+        if table.retained.slots.len() > count {
+            return Err(DriverError::DeviceBusy);
+        }
+        for index in 0..table.retained.slots.len() {
+            let fcb = match table
+                .retained
+                .slots
+                .as_slice()
+                .get(index)
+                .and_then(Option::as_ref)
+            {
+                Some(Row::Live { fcb, .. }) => *fcb,
+                Some(Row::Reserved(_) | Row::OnLoan { .. }) => return Err(DriverError::DeviceBusy),
+                Some(Row::Ready { .. } | Row::Dispatched(_) | Row::Draining(_)) | None => continue,
+            };
+            let state = table.open_state_mut(fcb);
+            if state.has_active_handle() {
+                return Err(DriverError::DeviceBusy);
+            }
+            state.acquire_deferred_lease()?;
+            let stream = StreamCacheLease {
+                retained: DeferredStreamLease {
+                    owner: NonNull::from(self),
+                    fcb,
+                },
+            };
+            if let Err(error) = streams.push_reserved_owned(stream) {
+                // Dropping either a single pin or the partial snapshot reacquires this ledger.
+                drop(tables);
+                return Err(error.into_parts().0);
+            }
+        }
+        Ok(streams)
+    }
+
     /// Tests the idle admission hint without taking the ledger resource on unrelated actor turns.
     pub(in crate::state) fn retained_reclaim_ready(&self) -> bool {
         self.retained_ready

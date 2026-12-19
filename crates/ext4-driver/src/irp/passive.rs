@@ -109,6 +109,8 @@ pub(crate) enum PassiveWork {
         /// Stream retained through flush completion.
         stream: StreamCacheLease,
     },
+    /// Flush detached streams before close excludes the paging and reclaim they need.
+    DrainRetained(crate::memory::DriverVec<StreamCacheLease>),
     /// Terminal cache writeback after ordinary admission closes.
     CloseWriteback {
         /// Stream retained until the native writeback call returns.
@@ -230,6 +232,8 @@ pub(crate) enum PassiveWorkCompletion {
     },
     /// Dirty-page flush status.
     Flush(DriverResult<()>),
+    /// Native references were released or prevented a detached stream drain.
+    DrainRetained(DriverResult<()>),
     /// Terminal writeback status, including pinned/mapped-page conflicts.
     CloseWriteback(DriverResult<()>),
     /// Coherency flush/purge status.
@@ -325,6 +329,7 @@ impl PassiveWork {
             | Self::Read { .. }
             | Self::Write { .. }
             | Self::Flush { .. }
+            | Self::DrainRetained(_)
             | Self::CloseWriteback { .. }
             | Self::Purge { .. }
             | Self::DrainForVolumeLock { .. }
@@ -527,6 +532,13 @@ impl PassiveWork {
                 PassiveWorkCompletion::Write { owned, result }
             }
             Self::Flush { stream } => PassiveWorkCompletion::Flush(stream.flush()),
+            Self::DrainRetained(mut streams) => PassiveWorkCompletion::DrainRetained((|| {
+                while let Some(stream) = streams.pop() {
+                    stream.close_unused_retained_sections()?;
+                }
+                Ok(())
+            })(
+            )),
             Self::CloseWriteback { stream } => {
                 PassiveWorkCompletion::CloseWriteback(stream.close_writeback())
             }
@@ -591,6 +603,7 @@ impl PassiveWork {
                 owned,
                 result: Err(error),
             },
+            Self::DrainRetained(_) => PassiveWorkCompletion::DrainRetained(Err(error)),
             Self::Flush { .. } => PassiveWorkCompletion::Flush(Err(error)),
             Self::CloseWriteback { .. } => PassiveWorkCompletion::CloseWriteback(Err(error)),
             Self::Purge { .. } => PassiveWorkCompletion::Purge(Err(error)),

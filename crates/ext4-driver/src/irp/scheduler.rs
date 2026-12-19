@@ -462,6 +462,14 @@ impl Scheduler {
             .fold(0_u64, |mask, (index, _)| mask | (1_u64 << index))
     }
 
+    /// A retained-section worker has no top-level IRP. Never borrow a paging or finalization slot.
+    pub(super) fn reserve_retained_dismount_worker(&mut self) -> Option<SlotId> {
+        if self.draining {
+            return None;
+        }
+        self.reserve_range(ExecutionClass::Ordinary.slots(), false)
+    }
+
     /// Reserves one vacant slot with a fresh generation.
     pub(crate) fn reserve(&mut self, class: ExecutionClass) -> Option<SlotId> {
         if self.draining && class != ExecutionClass::Finalization {
@@ -1879,6 +1887,79 @@ mod tests {
         assert!(scheduler.complete(acknowledgment));
         assert!(scheduler.reclaim_oplock(rename));
         assert!(scheduler.complete(rename));
+        assert!(!scheduler.has_active());
+    }
+
+    #[test]
+    fn dismount_cleanup_releases_finalization_while_native_section_close_is_in_flight() {
+        let mut scheduler = initialized_scheduler();
+        let issuer = HandleId::from_address(1);
+        let victim = HandleId::from_address(2);
+        let upper = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
+        assert_eq!(
+            scheduler.install(
+                upper,
+                Admission::Handle {
+                    handle: issuer,
+                    lane: HandleOperationLane::Ordinary,
+                },
+                false
+            ),
+            Some(AdmissionStart::Admitted)
+        );
+        assert_eq!(scheduler.take_ready(), Some(upper));
+        assert!(scheduler.set_phase(upper, Phase::Retry));
+        let worker = require_some!(scheduler.reserve_retained_dismount_worker());
+        assert_eq!(
+            scheduler.install(worker, Admission::Device, false),
+            Some(AdmissionStart::Admitted)
+        );
+        assert_eq!(scheduler.take_ready(), Some(worker));
+        assert!(scheduler.set_phase(worker, Phase::Passive));
+        let cleanup = require_some!(scheduler.reserve(ExecutionClass::Finalization));
+        assert_eq!(
+            scheduler.install(
+                cleanup,
+                Admission::Handle {
+                    handle: issuer,
+                    lane: HandleOperationLane::Finalize(FinalizationRequest::Cleanup),
+                },
+                false
+            ),
+            Some(AdmissionStart::HandleTurn)
+        );
+        assert_eq!(
+            scheduler.handle_cleanup_cancel_mask(cleanup.index(), issuer),
+            1_u64 << upper.index()
+        );
+        assert_eq!(
+            scheduler.request_cancel(upper.index()),
+            CancelDisposition::AwaitRetry
+        );
+        assert!(scheduler.enter_retry(upper));
+        assert!(scheduler.complete(upper));
+        assert_eq!(scheduler.grant_handle_turn(cleanup.index()), Some(cleanup));
+        assert!(scheduler.complete(cleanup));
+        // MM is allowed to join the backing FILE_OBJECT's final Close synchronously.
+        let close = require_some!(scheduler.reserve(ExecutionClass::Finalization));
+        assert_eq!(
+            scheduler.install(
+                close,
+                Admission::Handle {
+                    handle: victim,
+                    lane: HandleOperationLane::Finalize(FinalizationRequest::Close),
+                },
+                false
+            ),
+            Some(AdmissionStart::Admitted)
+        );
+        assert_eq!(scheduler.take_ready(), Some(close));
+        assert!(scheduler.complete(close));
+        assert_eq!(
+            scheduler.enter_phase(worker.index(), |phase| matches!(phase, Phase::Passive)),
+            Some(worker)
+        );
+        assert!(scheduler.complete(worker));
         assert!(!scheduler.has_active());
     }
 

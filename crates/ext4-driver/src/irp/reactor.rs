@@ -580,6 +580,13 @@ pub(crate) enum OperationTransition {
         /// Event the operation would have received from the wrapped protocol.
         event: CompletionEvent,
     },
+    /// Detach a single preflight worker from the issuing FILE_OBJECT's scheduler dependencies.
+    StartRetainedDismount {
+        /// Device-scoped work with its own cache leases, result receipt and session rundown.
+        worker: Box<dyn CompletionOperation>,
+        /// The still-cancellable, ordered FSCTL observes the worker's published result.
+        suspended: Box<dyn CompletionOperation>,
+    },
     /// Yield actor admission while retaining the exact operation and cancellation authority.
     DeferOperation {
         /// Pre-effect operation resumed after a ten-millisecond delay.
@@ -1851,6 +1858,37 @@ impl CompletionReactor {
                     self.grant_all_available_waits();
                     transition = OperationTransition::DeferOperation { suspended };
                     continue;
+                }
+                OperationTransition::StartRetainedDismount { worker, suspended } => {
+                    let Some(suspended) = self.resume_cancel_if_requested(index, suspended) else {
+                        return;
+                    };
+                    if let Some(slot) =
+                        self.with_scheduler(Scheduler::reserve_retained_dismount_worker)
+                    {
+                        self.install_admitted_at(
+                            slot.index(),
+                            AdmittedOperation::new(worker, OperationAdmission::Device),
+                        );
+                        transition = OperationTransition::DeferOperation { suspended };
+                        continue;
+                    }
+                    // No background work was admitted. Release its leases before notifying the caller.
+                    drop(worker);
+                    let identity = self
+                        .with_scheduler(|scheduler| scheduler.identity(index))
+                        .unwrap_or_else(|| {
+                            KernelWideInconsistency::completion_reactor_state_corruption()
+                                .bugcheck()
+                        });
+                    self.publish_slot(
+                        identity,
+                        Phase::Ready,
+                        SlotPayload::Ready {
+                            operation: suspended,
+                            event: CompletionEvent::VolumeFailed(DriverError::DeviceBusy),
+                        },
+                    );
                 }
                 OperationTransition::DeferOperation { suspended } => {
                     let identity = self

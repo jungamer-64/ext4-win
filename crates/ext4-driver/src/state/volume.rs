@@ -31,6 +31,8 @@ pub(super) struct VolumeControlPlane {
     pub(super) state: MountedVolumeState,
     /// Share claims for direct user volume opens.
     handles: FileObjectShares,
+    /// A single retained-file dismount waiter leaves the ordinary slots available to reclaim.
+    retained_dismount: Option<ext4_shared::Shared<AtomicBool>>,
     /// Direct-volume FILE_OBJECT allocations retained until Close.
     volume_file_objects: u32,
 }
@@ -50,8 +52,36 @@ impl VolumeControlPlane {
         Self {
             state: MountedVolumeState::Mounted,
             handles: FileObjectShares::new(),
+            retained_dismount: None,
             volume_file_objects: 0,
         }
+    }
+}
+
+/// Shared by the FSCTL and its independent native operation. Last drop reopens the mount gate.
+#[derive(Debug)]
+pub(crate) struct RetainedDismountPermit {
+    /// Excludes duplicate section teardown after caller cancellation or timeout.
+    gate: ext4_shared::Shared<AtomicBool>,
+    /// Pending until the native completion rejoins the actor; never a durable retirement proof.
+    result: crate::memory::ShortLock<Option<DriverResult<()>>>,
+}
+
+impl RetainedDismountPermit {
+    /// Publishes the result once after the worker drops its native stream leases.
+    pub(crate) fn complete_native(&self, result: DriverResult<()>) {
+        self.result.with(|slot| *slot = Some(result));
+    }
+
+    /// Copies the native result without retaining the lock across a scheduler or ledger call.
+    pub(crate) fn native_result(&self) -> Option<DriverResult<()>> {
+        self.result.with(|result| *result)
+    }
+}
+
+impl Drop for RetainedDismountPermit {
+    fn drop(&mut self) {
+        self.gate.get().store(false, Ordering::Release);
     }
 }
 
@@ -1254,6 +1284,74 @@ impl MountedVolumeAccess<'_> {
         let control = &mut self.volume_control;
         control.state = control.state.unlock(owner)?;
         Ok(())
+    }
+
+    /// Before dismount excludes new work, let the mounted actor drain old unlinked files.
+    /// Linked FILE_OBJECTs may outlive forced dismount and are not selected here.
+    /// # Errors
+    /// Preserves mount/paging exclusions and rejects still-open detached files.
+    pub(crate) fn prepare_retained_dismount(
+        &mut self,
+        owner: KernelFileObject,
+    ) -> DriverResult<
+        Option<(
+            ext4_shared::Shared<RetainedDismountPermit>,
+            DriverVec<StreamCacheLease>,
+        )>,
+    > {
+        self.authorize_storage()?;
+        if !self.volume.file_control_blocks.has_retained_owners()
+            || self.runtime.authorize_durability().is_err()
+        {
+            return Ok(None);
+        }
+        self.volume_control
+            .state
+            .prepare_close(VolumeCloseTarget::Dismount(owner))?;
+        self.volume.file_control_blocks.authorize_dismount()?;
+        if !self.retained_reclaim_may_prepare() {
+            return Err(DriverError::DeviceBusy);
+        }
+        let gate = match &mut self.volume_control.retained_dismount {
+            Some(gate) => gate,
+            slot @ None => slot.insert(ext4_shared::Shared::try_new(AtomicBool::new(false))?),
+        };
+        let gate = gate.try_acquire()?;
+        if gate.get().swap(true, Ordering::AcqRel) {
+            return Err(DriverError::DeviceBusy);
+        }
+        let permit = ext4_shared::Shared::try_new(RetainedDismountPermit {
+            gate,
+            result: crate::memory::ShortLock::new(None),
+        })?;
+        let streams = self
+            .volume
+            .file_control_blocks
+            .prepare_retained_dismount()?;
+        if streams.is_empty() {
+            permit.get().complete_native(Ok(()));
+        }
+        Ok(Some((permit, streams)))
+    }
+
+    /// Joins a handle-independent native drain to the existing session barrier.
+    /// # Errors
+    /// Refuses unhealthy session ownership or a full activity counter.
+    pub(crate) fn retain_dismount_work(&self) -> DriverResult<MutationActivityLease> {
+        self.runtime.retain_dismount_work()
+    }
+
+    /// A native section close is not retirement: final Close, other users and durable reclaim still own
+    /// the old inode. Recheck the live mount, not a stale snapshot of its original row count.
+    /// # Errors
+    /// Returns a competing mount transition or storage failure before further waiting.
+    pub(crate) fn retained_dismount_drained(&self) -> DriverResult<bool> {
+        self.authorize_storage()?;
+        self.authorize_durability()?;
+        if self.volume_control.state != MountedVolumeState::Mounted {
+            return Err(DriverError::DeviceBusy);
+        }
+        Ok(!self.volume.file_control_blocks.has_retained_owners())
     }
 
     /// Excludes ordinary operations while leaving paging and session ownership intact.

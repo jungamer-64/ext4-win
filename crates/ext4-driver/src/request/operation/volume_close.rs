@@ -74,6 +74,12 @@ enum CloseState {
         owned: OwnedIrp,
         close: Box<CleanCloseOperation>,
     },
+    /// Wait independently for native teardown, final Close and durable journal retirement.
+    AwaitingRetirement {
+        owned: OwnedIrp,
+        close: Box<CleanCloseOperation>,
+        admission: crate::irp::NativeAdmissionBudget,
+    },
     /// The worker retains the request while applications release their old file handles.
     Announcing {
         preparation: PreparedVolumeClose,
@@ -127,6 +133,64 @@ enum CloseState {
     Terminal,
 }
 
+/// Device-owned work, never ordered behind a Cleanup of the calling direct-volume FILE_OBJECT.
+#[derive(Debug)]
+struct RetainedDismountWorker {
+    /// Independent close accounting remains live until native completion rejoins the actor.
+    _activity: MutationActivityLease,
+    /// The caller is not required to stay alive to account a native flush failure.
+    receipt: ext4_shared::Shared<crate::state::RetainedDismountPermit>,
+    /// Transferred to the passive worker once; completion owns no cache lease.
+    streams: Option<DriverVec<StreamCacheLease>>,
+}
+
+impl MountedVolumeOperation for RetainedDismountWorker {
+    fn advance_mounted(
+        mut self: Box<Self>,
+        event: CompletionEvent,
+        access: &mut MountedVolumeAccess<'_>,
+    ) -> OperationTransition {
+        let result = match (self.streams.take(), event) {
+            (Some(streams), CompletionEvent::Dispatch(DispatchEvent::Admitted)) => {
+                // Admission and actual native submission are distinct actor turns.
+                if access.storage_access().authorize_create().is_ok()
+                    && access.retained_reclaim_may_prepare()
+                    && access.storage_access().snapshot_phase()
+                        == crate::kernel::stream::storage::SnapshotPhase::Open
+                {
+                    return OperationTransition::SubmitPassiveWork {
+                        work: crate::irp::PassiveWork::DrainRetained(streams),
+                        suspended: self,
+                    };
+                }
+                Err(DriverError::DeviceBusy)
+            }
+            (
+                None,
+                CompletionEvent::PassiveCompleted(
+                    crate::irp::PassiveWorkCompletion::DrainRetained(result),
+                ),
+            ) => result,
+            (_, CompletionEvent::VolumeFailed(error)) => Err(error),
+            (_, CompletionEvent::Dispatch(DispatchEvent::CancelRequested)) => {
+                Err(Error::OperationCancelled.into())
+            }
+            _ => {
+                crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
+                    .bugcheck()
+            }
+        };
+        if let Err(error) = result {
+            record_cache_coherency_failure(error, access);
+            access
+                .operational_trace()
+                .record_status(OperationalPath::VolumeClose, error.ntstatus());
+        }
+        self.receipt.get().complete_native(result);
+        OperationTransition::Retired
+    }
+}
+
 /// Owns completion and terminal publication across native writeback and lower durability I/O.
 #[derive(Debug)]
 struct VolumeCloseOperation {
@@ -134,6 +198,8 @@ struct VolumeCloseOperation {
     requester: CloseRequester,
     /// Mounted device retained by the operation and reactor completion rundown.
     device: KernelDevice,
+    /// Shared with the independent native worker: cancellation cannot reopen its gate early.
+    retained_dismount: Option<ext4_shared::Shared<crate::state::RetainedDismountPermit>>,
     /// Sole completion and close-publication authority.
     state: CloseState,
 }
@@ -189,6 +255,7 @@ fn prepare_close(
     };
     memory::boxed_try_map(owned, |owned| VolumeCloseOperation {
         requester: target,
+        retained_dismount: None,
         device,
         state: CloseState::Ready { owned, close },
     })
@@ -228,6 +295,84 @@ impl VolumeCloseOperation {
             completion = completion.with_volume_event(file, event);
         }
         OperationTransition::Complete(completion)
+    }
+
+    /// Bound the caller's wait, not the kernel call. Cancellation releases the issuer's lane
+    /// even when MM is waiting synchronously for another FILE_OBJECT's finalization.
+    fn await_retirement(
+        mut self: Box<Self>,
+        owned: OwnedIrp,
+        close: Box<CleanCloseOperation>,
+        mut admission: crate::irp::NativeAdmissionBudget,
+        access: &mut MountedVolumeAccess<'_>,
+    ) -> OperationTransition {
+        let receipt = self.retained_dismount.as_ref().unwrap_or_else(|| {
+            crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
+                .bugcheck()
+        });
+        let native = receipt.get().native_result();
+        match native.transpose().and_then(|finished| {
+            access
+                .retained_dismount_drained()
+                .map(|empty| finished.is_some() && empty)
+        }) {
+            Ok(true)
+                if access.storage_access().snapshot_phase()
+                    == crate::kernel::stream::storage::SnapshotPhase::Open =>
+            {
+                self.begin_close(owned, close, access)
+            }
+            Err(error) => self.complete(owned, Err(error)),
+            Ok(_) if admission.defer().is_err() => {
+                self.complete(owned, Err(DriverError::DeviceBusy))
+            }
+            Ok(_) => {
+                self.state = CloseState::AwaitingRetirement {
+                    owned,
+                    close,
+                    admission,
+                };
+                OperationTransition::DeferOperation { suspended: self }
+            }
+        }
+    }
+
+    /// Enter reversible close only after the actor has finished any retained-file preflight.
+    fn begin_close(
+        mut self: Box<Self>,
+        owned: OwnedIrp,
+        close: Box<CleanCloseOperation>,
+        access: &mut MountedVolumeAccess<'_>,
+    ) -> OperationTransition {
+        let preparation = match access.prepare_volume_close(self.requester.target()) {
+            Ok(preparation) => preparation,
+            Err(error) => {
+                access
+                    .operational_trace()
+                    .record_status(OperationalPath::VolumeClose, error.ntstatus());
+                return self.complete(owned, Err(error));
+            }
+        };
+        match &self.requester {
+            CloseRequester::DismountUnannounced(file) => {
+                self.state = CloseState::Announcing { preparation, close };
+                OperationTransition::SubmitPassiveWork {
+                    work: crate::irp::PassiveWork::NotifyVolume {
+                        owned,
+                        file: *file,
+                        event: crate::kernel::volume_event::VolumeEvent::Dismount,
+                    },
+                    suspended: self,
+                }
+            }
+            CloseRequester::Shutdown | CloseRequester::RawWrite(_) => {
+                self.drain(owned, preparation, close)
+            }
+            CloseRequester::DismountAnnounced(_) => {
+                crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
+                    .bugcheck()
+            }
+        }
     }
 
     /// Waits for prior mutations only after dismount observers had a chance to release resources.
@@ -480,25 +625,60 @@ impl MountedVolumeOperation for VolumeCloseOperation {
                         suspended: self,
                     };
                 }
-                let preparation = match access.prepare_volume_close(self.requester.target()) {
-                    Ok(preparation) => preparation,
-                    Err(error) => {
-                        trace.record_status(OperationalPath::VolumeClose, error.ntstatus());
-                        return self.complete(owned, Err(error));
-                    }
-                };
-                match &self.requester {
-                    CloseRequester::DismountUnannounced(file) => {
-                        self.state = CloseState::Announcing { preparation, close };
-                        OperationTransition::SubmitPassiveWork {
-                            work: crate::irp::PassiveWork::NotifyVolume { owned, file: *file, event: crate::kernel::volume_event::VolumeEvent::Dismount },
-                            suspended: self,
+                if let CloseRequester::DismountUnannounced(owner) = self.requester {
+                    match access.prepare_retained_dismount(owner) {
+                        Ok(Some((receipt, streams))) => {
+                            let admission = crate::irp::NativeAdmissionBudget::new();
+                            if streams.is_empty() {
+                                self.retained_dismount = Some(receipt);
+                                return self.await_retirement(owned, close, admission, access);
+                            }
+                            let worker = match memory::boxed_try_with(|| {
+                                Ok(RetainedDismountWorker {
+                                    _activity: access.retain_dismount_work()?,
+                                    receipt: receipt.try_acquire()?,
+                                    streams: Some(streams),
+                                })
+                            }) {
+                                Ok(worker) => worker,
+                                Err(error) => return self.complete(owned, Err(error)),
+                            };
+                            self.retained_dismount = Some(receipt);
+                            self.state = CloseState::AwaitingRetirement {
+                                owned,
+                                close,
+                                admission,
+                            };
+                            return OperationTransition::StartRetainedDismount {
+                                worker,
+                                suspended: self,
+                            };
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            trace.record_status(OperationalPath::VolumeClose, error.ntstatus());
+                            return self.complete(owned, Err(error));
                         }
                     }
-                    CloseRequester::Shutdown | CloseRequester::RawWrite(_) => self.drain(owned, preparation, close),
-                    CloseRequester::DismountAnnounced(_) => crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck(),
                 }
+                self.begin_close(owned, close, access)
             }
+            (
+                CloseState::AwaitingRetirement {
+                    owned,
+                    close,
+                    admission,
+                },
+                CompletionEvent::Dispatch(DispatchEvent::Admitted),
+            ) => self.await_retirement(owned, close, admission, access),
+            (
+                CloseState::AwaitingRetirement { owned, .. },
+                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
+            ) => self.complete(owned, Err(Error::OperationCancelled.into())),
+            (
+                CloseState::AwaitingRetirement { owned, .. },
+                CompletionEvent::VolumeFailed(error),
+            ) => self.complete(owned, Err(error)),
             (
                 CloseState::AnnouncingRawDismount,
                 CompletionEvent::PassiveCompleted(

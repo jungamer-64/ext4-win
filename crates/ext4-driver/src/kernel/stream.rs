@@ -1870,6 +1870,34 @@ impl StreamContext {
         }
     }
 
+    /// Flushes cached writes and asks MM to release *unused* sections. A remaining view is a
+    /// veto, not permission to discard its contents. Native Close can still follow asynchronously.
+    /// # Errors
+    /// Propagates writeback or MM errors and reports busy if a section is still referenced.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the retained stream pins native section pointers through the protected MM call"
+        )
+    )]
+    pub(crate) fn close_unused_retained_sections(&self) -> DriverResult<()> {
+        self.flush_cache()?;
+        #[cfg(not(test))]
+        {
+            let mut closed = 0;
+            // SAFETY: The caller's deferred FCB pin lives through MM and any paging reentry.
+            // Do not hold MainResource, the ledger or the actor across a synchronous section close.
+            cache_status(unsafe {
+                ext4win_mm_close_unused_sections(self.header.as_ptr(), &mut closed)
+            })?;
+            if closed == 0 {
+                return Err(DriverError::DeviceBusy);
+            }
+        }
+        Ok(())
+    }
+
     /// Flushes and purges cached data before a coherent direct mutation or size change.
     /// # Errors
     ///
@@ -2547,6 +2575,7 @@ unsafe extern "system" {
         length: u32,
         buffer: *mut c_void,
     ) -> NTSTATUS;
+    fn ext4win_mm_close_unused_sections(header: *mut c_void, closed: *mut u8) -> NTSTATUS;
     fn ext4win_cc_flush(stream_header: *mut c_void) -> NTSTATUS;
     fn ext4win_cc_purge_cache_section(stream_header: *mut c_void, purged: *mut u8) -> NTSTATUS;
     fn ext4win_stream_main_resource(header: *mut c_void) -> *mut wdk_sys::ERESOURCE;

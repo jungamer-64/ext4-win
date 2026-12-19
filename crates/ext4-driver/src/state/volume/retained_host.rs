@@ -596,6 +596,31 @@ fn exact_actor_handoff(
     let replacement = read_live_after_unlink(access, disk, name, &opened, original)?;
     let stale = opened.snapshot;
     drop(opened);
+    let (permit, mut streams) = access
+        .prepare_retained_dismount(volume_object)?
+        .ok_or(DriverError::InternalInvariantViolation)?;
+    assert_eq!(
+        access.prepare_retained_dismount(volume_object).err(),
+        Some(DriverError::DeviceBusy)
+    );
+    assert_eq!(streams.len(), 1);
+    streams
+        .pop()
+        .ok_or(DriverError::InternalInvariantViolation)?
+        .close_unused_retained_sections()?;
+    assert!(!access.retained_dismount_drained()?);
+    let native = permit.try_acquire()?;
+    assert_eq!(native.get().native_result(), None);
+    drop(permit); // Cleanup may complete the issuing FSCTL before native completion.
+    assert_eq!(
+        access.prepare_retained_dismount(volume_object).err(),
+        Some(DriverError::DeviceBusy)
+    );
+    native.get().complete_native(Ok(()));
+    assert_eq!(native.get().native_result(), Some(Ok(())));
+    assert!(!access.retained_dismount_drained()?);
+    drop(native);
+    assert!(access.prepare_retained_dismount(volume_object)?.is_some());
     assert!(!ledger.is_empty());
     assert!(ledger.take_ready_retained().is_none());
     Ok((deferred, replacement, stale))
@@ -677,6 +702,12 @@ fn retained_owner_moves_through_mounted_actor() -> DriverResult<()> {
         actor.with_access(|access| {
             let ledger = &access.volume.file_control_blocks;
             assert!(ledger.retained_reclaim_ready());
+            assert!(
+                access
+                    .prepare_retained_dismount(volume_object)?
+                    .is_some_and(|(_, streams)| streams.is_empty())
+            );
+            assert!(!access.retained_dismount_drained()?);
             assert!(!ledger.is_empty());
             assert!(access.prepare_cache_writeback()?.is_empty());
             assert_eq!(
@@ -694,6 +725,8 @@ fn retained_owner_moves_through_mounted_actor() -> DriverResult<()> {
         // The mounted actor—not the harness—takes Ready, commits retirement and checkpoints.
         actor.reclaim_ready(|request| disk.complete(request))?;
         actor.with_access(|access| {
+            assert!(access.retained_dismount_drained()?);
+            assert!(access.prepare_retained_dismount(volume_object)?.is_none());
             assert!(!access.volume.file_control_blocks.has_retained_owners());
             assert!(access.publication_is_idle());
             assert_eq!(
@@ -1226,6 +1259,11 @@ fn retained_cleanup_redeems_only_the_issuing_file_object() -> DriverResult<()> {
             let opened = open_recipient(access, &mut disk, original)?;
             let survivor =
                 claim_retained_host_unlink(access, &mut disk, &name, &opened, [a, c, b, d])?;
+            // The old stream is still usable; its independent uncleaned share forbids a drain.
+            assert_eq!(
+                access.prepare_retained_dismount(c).err(),
+                Some(DriverError::DeviceBusy)
+            );
             let replacement = create(access, &mut disk, &name, &new)?;
             assert_ne!(replacement, original);
             let (count, data, _) =
@@ -1254,6 +1292,22 @@ fn retained_cleanup_redeems_only_the_issuing_file_object() -> DriverResult<()> {
                 super::super::FileCleanupDisposition::Retained
             );
             drop(survivor);
+            let linked = open_recipient(access, &mut disk, replacement)?;
+            linked.ledger.host_admit_share(linked.fcb)?;
+            let (_permit, streams) = access
+                .prepare_retained_dismount(c)?
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            assert_eq!(streams.len(), 1);
+            assert_eq!(
+                streams
+                    .as_slice()
+                    .first()
+                    .map(|lease| lease.stream().node()),
+                Some(NodeId::File(original))
+            );
+            drop(streams);
+            linked.ledger.host_rollback_share(linked.fcb);
+            drop(linked);
             let deferred = opened
                 .ledger
                 .retain_regular_stream(opened.fcb, NodeId::File(original))?;

@@ -762,6 +762,20 @@ NTSTATUS NTAPI ext4win_cc_flush(_In_ PVOID stream_header)
     __except (EXT4WIN_CATCH_EXPECTED_EXCEPTIONS) { return GetExceptionCode(); }
 }
 
+/* Ask MM to release an unused detached stream. An outstanding section reference vetoes
+   synchronous closure; neither a timeout nor the absence of user handles overrides it. */
+_IRQL_requires_(PASSIVE_LEVEL)
+_Must_inspect_result_
+NTSTATUS NTAPI ext4win_mm_close_unused_sections(_In_ PVOID header, _Out_ PBOOLEAN closed)
+{
+    PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(header);
+    *closed = FALSE;
+    if (stream == NULL || stream->Kind != 1) { return STATUS_INVALID_PARAMETER; }
+    __try { *closed = MmForceSectionClosed(&stream->SectionObjects, FALSE); }
+    __except (EXT4WIN_CATCH_EXPECTED_EXCEPTIONS) { return GetExceptionCode(); }
+    return STATUS_SUCCESS;
+}
+
 /* Reports only whether Cc released the cache section; a retained view keeps it. */
 _IRQL_requires_max_(APC_LEVEL)
 _Must_inspect_result_

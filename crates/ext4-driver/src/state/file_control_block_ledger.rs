@@ -569,6 +569,15 @@ impl StreamCacheLease {
         }
     }
 
+    /// Drops only unused native sections from a detached stream before logical dismount.
+    /// # Errors
+    /// A live section vetoes the drain; cached writeback failures are not ignored.
+    pub(crate) fn close_unused_retained_sections(&self) -> DriverResult<()> {
+        self.stream()
+            .stream_context
+            .close_unused_retained_sections()
+    }
+
     /// Flushes every dirty page in the shared stream cache.
     /// # Errors
     ///

@@ -569,6 +569,15 @@ impl VolumeRuntime {
         self.ticket_and_activity()
     }
 
+    /// Accounts native cache work independently of its caller without allocating an ext4 ticket.
+    /// # Errors
+    /// Refuses revoked ownership, an unreliable session or exhausted activity accounting.
+    pub(super) fn retain_dismount_work(&self) -> DriverResult<MutationActivityLease> {
+        self.authorize_ownership()?;
+        self.authorize_durability()?;
+        MutationActivityLease::acquire(&self.active_mutations)
+    }
+
     /// Retains close-drain accounting for handle publication without media-write authority.
     /// # Errors
     /// Rejects a writable mount, unreadable media or exhausted lifetime accounting.
