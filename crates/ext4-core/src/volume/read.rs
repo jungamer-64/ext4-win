@@ -1,5 +1,7 @@
 //! Read-only traversal and metadata projection for mounted volumes.
 
+mod bridged;
+
 #[cfg(test)]
 use crate::disk::block::DeviceLength;
 use crate::disk::block::{BlockAddress, BlockSize, ByteOffset};
@@ -67,6 +69,7 @@ use crate::volume::session::MutationResource;
 use crate::volume::session::ReadObservations;
 use crate::volume::view::EpochReadView;
 use alloc::vec::Vec;
+use bridged::BridgedRead;
 
 use core::num::NonZeroU64;
 
@@ -1779,6 +1782,9 @@ impl EpochReadView<'_, '_> {
 
     /// Decrypts initialized full blocks directly into the target. A span with a partial block
     /// reserves one scratch block first. Holes and unwritten extents yield zeroes.
+    ///
+    /// Whole blocks are mapped as runs, so one contiguous initialized run within a read window
+    /// costs one lower transfer and is then decrypted block by block in place.
     /// # Errors
     ///
     /// Propagates scratch allocation, coordinate, extent mapping, device read and decryption
@@ -1797,6 +1803,11 @@ impl EpochReadView<'_, '_> {
         let block_size = u64::from(self.superblock.block_size().bytes());
         let block_bytes = usize::try_from(self.superblock.block_size().bytes())
             .map_err(|_| Error::ArithmeticOverflow)?;
+        let window_blocks = u64::try_from(MAX_READ_WINDOW_BYTES)
+            .map_err(|_| Error::ArithmeticOverflow)?
+            .checked_div(block_size)
+            .and_then(NonZeroU64::new)
+            .unwrap_or(NonZeroU64::MIN);
         // Whole blocks are read and decrypted directly into the caller's buffer. Reserve scratch
         // before issuing any reads only when the span can contain a partial block.
         let mut scratch =
@@ -1817,31 +1828,32 @@ impl EpochReadView<'_, '_> {
             let in_block = position
                 .checked_rem(block_size)
                 .ok_or(Error::InvalidSuperblock)?;
-            let block_remaining = block_size
-                .checked_sub(in_block)
-                .ok_or(Error::ArithmeticOverflow)?;
             let total_remaining = u64::try_from(
                 out.len()
                     .checked_sub(completed)
                     .ok_or(Error::ArithmeticOverflow)?,
             )
             .map_err(|_| Error::ArithmeticOverflow)?;
-            let chunk = usize::try_from(core::cmp::min(block_remaining, total_remaining))
-                .map_err(|_| Error::ArithmeticOverflow)?;
-            let end = completed
-                .checked_add(chunk)
-                .ok_or(Error::ArithmeticOverflow)?;
+            let whole_blocks = NonZeroU64::new(
+                total_remaining
+                    .checked_div(block_size)
+                    .ok_or(Error::InvalidSuperblock)?,
+            )
+            .filter(|_| in_block == 0);
 
-            match extent_tree.map(LogicalBlock::try_from(logical_block)?, &mut self.device)? {
-                BlockMapping::Physical(physical_block) => {
-                    let target = out.get_mut(completed..end).ok_or(Error::DeviceRange)?;
-                    if in_block == 0 && chunk == block_bytes {
-                        self.device.read_exact_at(
-                            self.superblock.block_size().offset_of(physical_block)?,
-                            target,
-                        )?;
-                        contents_key.decrypt_block(logical_block, target, crypto)?;
-                    } else {
+            let Some(whole_blocks) = whole_blocks else {
+                // A partial edge block is decrypted in scratch and only its range is copied.
+                let block_remaining = block_size
+                    .checked_sub(in_block)
+                    .ok_or(Error::ArithmeticOverflow)?;
+                let chunk = usize::try_from(core::cmp::min(block_remaining, total_remaining))
+                    .map_err(|_| Error::ArithmeticOverflow)?;
+                let end = completed
+                    .checked_add(chunk)
+                    .ok_or(Error::ArithmeticOverflow)?;
+                let target = out.get_mut(completed..end).ok_or(Error::DeviceRange)?;
+                match extent_tree.map(LogicalBlock::try_from(logical_block)?, &mut self.device)? {
+                    BlockMapping::Physical(physical_block) => {
                         let block = scratch.as_deref_mut().ok_or(Error::DeviceRange)?;
                         self.device.read_exact_at(
                             self.superblock.block_size().offset_of(physical_block)?,
@@ -1857,11 +1869,53 @@ impl EpochReadView<'_, '_> {
                             block.get(start..block_end).ok_or(Error::DeviceRange)?,
                         )?;
                     }
+                    BlockMapping::Uninitialized | BlockMapping::Hole => target.fill(0),
                 }
-                BlockMapping::Uninitialized | BlockMapping::Hole => {
-                    out.get_mut(completed..end)
-                        .ok_or(Error::DeviceRange)?
-                        .fill(0);
+                completed = end;
+                continue;
+            };
+
+            let run = extent_tree.map_run(
+                LogicalBlock::try_from(logical_block)?,
+                whole_blocks.min(window_blocks),
+                &mut self.device,
+            )?;
+            let run_bytes = usize::try_from(
+                run.blocks()
+                    .get()
+                    .checked_mul(block_size)
+                    .ok_or(Error::ArithmeticOverflow)?,
+            )
+            .map_err(|_| Error::ArithmeticOverflow)?;
+            let end = completed
+                .checked_add(run_bytes)
+                .ok_or(Error::ArithmeticOverflow)?;
+            let target = out.get_mut(completed..end).ok_or(Error::DeviceRange)?;
+            match run {
+                ExtentBlockRun::Initialized { physical_start, .. } => {
+                    self.device.read_exact_at(
+                        self.superblock.block_size().offset_of(physical_start)?,
+                        target,
+                    )?;
+                    let mut unit = logical_block;
+                    let mut block_start = 0_usize;
+                    while block_start < run_bytes {
+                        let block_end = block_start
+                            .checked_add(block_bytes)
+                            .ok_or(Error::ArithmeticOverflow)?;
+                        contents_key.decrypt_block(
+                            unit,
+                            target
+                                .get_mut(block_start..block_end)
+                                .ok_or(Error::DeviceRange)?,
+                            crypto,
+                        )?;
+                        unit = unit.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+                        block_start = block_end;
+                    }
+                }
+                ExtentBlockRun::Uninitialized { .. } | ExtentBlockRun::Hole { .. } => {
+                    target.fill(0);
                 }
             }
             completed = end;
@@ -1931,7 +1985,7 @@ impl EpochReadView<'_, '_> {
                 .checked_add(chunk)
                 .ok_or(Error::ArithmeticOverflow)?;
 
-            match run {
+            completed = match run {
                 ExtentBlockRun::Initialized { physical_start, .. } => {
                     let device_offset = self
                         .superblock
@@ -1940,21 +1994,95 @@ impl EpochReadView<'_, '_> {
                         .get()
                         .checked_add(in_block)
                         .ok_or(Error::ArithmeticOverflow)?;
-                    self.device.read_exact_at(
-                        ByteOffset::new(device_offset),
-                        out.get_mut(completed..end).ok_or(Error::DeviceRange)?,
+                    let window_end = completed
+                        .checked_add(
+                            usize::try_from(window).map_err(|_| Error::ArithmeticOverflow)?,
+                        )
+                        .ok_or(Error::ArithmeticOverflow)?;
+                    let plan = self.bridge_initialized_runs(
+                        extent_tree,
+                        offset,
+                        BridgedRead::new(completed, chunk, device_offset),
+                        window_end,
                     )?;
+                    if plan.is_single() {
+                        self.device.read_exact_at(
+                            ByteOffset::new(device_offset),
+                            out.get_mut(completed..end).ok_or(Error::DeviceRange)?,
+                        )?;
+                    } else {
+                        let (start, length) = plan.span()?;
+                        let mut span = memory::repeated_vec(0_u8, length)?;
+                        self.device.read_exact_at(start, &mut span)?;
+                        plan.scatter(&span, out)?;
+                    }
+                    plan.output_end()?
                 }
                 ExtentBlockRun::Uninitialized { .. } | ExtentBlockRun::Hole { .. } => {
                     out.get_mut(completed..end)
                         .ok_or(Error::DeviceRange)?
                         .fill(0);
+                    end
                 }
-            }
-            completed = end;
+            };
         }
 
         Ok(())
+    }
+
+    /// Extends a plan with the initialized runs that follow it in the same read window while
+    /// they stay forward and close on the device. Mapping stops at the first hole, unwritten
+    /// run, distant or backward run, or the window end; that run is mapped again by the caller.
+    /// # Errors
+    /// Propagates mapping, suspension and range arithmetic failures.
+    fn bridge_initialized_runs(
+        &mut self,
+        extent_tree: &mut ExtentMappingCursor,
+        offset: u64,
+        mut plan: BridgedRead,
+        window_end: usize,
+    ) -> Result<BridgedRead> {
+        let block_size = self.superblock.block_size();
+        let width = u64::from(block_size.bytes());
+        loop {
+            let next = plan.output_end()?;
+            let Some(remaining) = window_end.checked_sub(next).filter(|bytes| *bytes != 0) else {
+                return Ok(plan);
+            };
+            let position = offset
+                .checked_add(u64::try_from(next).map_err(|_| Error::ArithmeticOverflow)?)
+                .ok_or(Error::ArithmeticOverflow)?;
+            if !position.is_multiple_of(width) {
+                return Ok(plan);
+            }
+            let remaining = u64::try_from(remaining).map_err(|_| Error::ArithmeticOverflow)?;
+            let blocks = NonZeroU64::new(round_up_div(remaining, width)?)
+                .ok_or(Error::ArithmeticOverflow)?;
+            let logical = LogicalBlock::try_from(
+                position
+                    .checked_div(width)
+                    .ok_or(Error::InvalidSuperblock)?,
+            )?;
+            let ExtentBlockRun::Initialized {
+                physical_start,
+                blocks: mapped,
+            } = extent_tree.map_run(logical, blocks, &mut self.device)?
+            else {
+                return Ok(plan);
+            };
+            let length = mapped
+                .get()
+                .checked_mul(width)
+                .ok_or(Error::ArithmeticOverflow)?
+                .min(remaining);
+            let device = block_size.offset_of(physical_start)?.get();
+            if !plan.try_extend(
+                usize::try_from(length).map_err(|_| Error::ArithmeticOverflow)?,
+                device,
+            )? {
+                return Ok(plan);
+            }
+        }
     }
 
     /// Resolves an allocated inode before interpreting its metadata outside the namespace.

@@ -95,6 +95,27 @@ case measures a fresh attachment without requiring eviction of Windows or
 storage-device caches. The recovery case restores the committed journal before
 each attachment.
 
+## Random-read measurement
+
+The ignored [random-read test](crates/ext4-core/tests/random_read.rs) mounts a
+clean image read-only through the production completion protocol and reads a
+root-directory file at fixed pseudo-random offsets. It reports lower request
+count, bytes, resolve passes and host wall time, and compares every read with
+`EXT4_RANDOM_READ_ORACLE` when that names a copy of the file. A fragmented file
+can be produced with e2fsprogs by writing filler files, deleting alternate
+ones, and then writing the measured file into the holes.
+
+```console
+EXT4_RANDOM_READ_IMAGE=/abs/frag.img EXT4_RANDOM_READ_FILE=big \
+EXT4_RANDOM_READ_ORACLE=/abs/big.bin EXT4_RANDOM_READ_BYTES=65536 \
+cargo test -p ext4-core --release --test random_read -- --ignored --nocapture
+```
+
+`EXT4_RANDOM_READ_COUNT` and `EXT4_RANDOM_READ_ALIGN` select the sample count
+and offset alignment. Lower requests are served from host memory, so the
+timing isolates core CPU cost; request and pass counts are the device-facing
+result.
+
 ## Developer diagnostics
 
 `cargo diagnose` runs the Rust diagnostic executable. Inputs are explicit;

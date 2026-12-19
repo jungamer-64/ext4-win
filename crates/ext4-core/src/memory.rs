@@ -36,7 +36,9 @@ pub(crate) fn repeated_vec<T: Copy>(value: T, len: usize) -> Result<Vec<T>> {
     let mut output = Vec::new();
     output.try_reserve_exact(len).map_err(allocation_failed)?;
     for _index in 0..len {
-        output.try_push(value)?;
+        output
+            .push_within_capacity(value)
+            .map_err(|_value| Error::OutOfMemory)?;
     }
     Ok(output)
 }
