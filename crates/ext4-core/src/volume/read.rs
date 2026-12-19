@@ -1,5 +1,7 @@
 //! Read-only traversal and metadata projection for mounted volumes.
 
+mod bridged;
+
 #[cfg(test)]
 use crate::disk::block::DeviceLength;
 use crate::disk::block::{BlockAddress, BlockSize, ByteOffset};
@@ -67,6 +69,7 @@ use crate::volume::session::MutationResource;
 use crate::volume::session::ReadObservations;
 use crate::volume::view::EpochReadView;
 use alloc::vec::Vec;
+use bridged::BridgedRead;
 
 use core::num::NonZeroU64;
 
@@ -1931,7 +1934,7 @@ impl EpochReadView<'_, '_> {
                 .checked_add(chunk)
                 .ok_or(Error::ArithmeticOverflow)?;
 
-            match run {
+            completed = match run {
                 ExtentBlockRun::Initialized { physical_start, .. } => {
                     let device_offset = self
                         .superblock
@@ -1940,21 +1943,95 @@ impl EpochReadView<'_, '_> {
                         .get()
                         .checked_add(in_block)
                         .ok_or(Error::ArithmeticOverflow)?;
-                    self.device.read_exact_at(
-                        ByteOffset::new(device_offset),
-                        out.get_mut(completed..end).ok_or(Error::DeviceRange)?,
+                    let window_end = completed
+                        .checked_add(
+                            usize::try_from(window).map_err(|_| Error::ArithmeticOverflow)?,
+                        )
+                        .ok_or(Error::ArithmeticOverflow)?;
+                    let plan = self.bridge_initialized_runs(
+                        extent_tree,
+                        offset,
+                        BridgedRead::new(completed, chunk, device_offset),
+                        window_end,
                     )?;
+                    if plan.is_single() {
+                        self.device.read_exact_at(
+                            ByteOffset::new(device_offset),
+                            out.get_mut(completed..end).ok_or(Error::DeviceRange)?,
+                        )?;
+                    } else {
+                        let (start, length) = plan.span()?;
+                        let mut span = memory::repeated_vec(0_u8, length)?;
+                        self.device.read_exact_at(start, &mut span)?;
+                        plan.scatter(&span, out)?;
+                    }
+                    plan.output_end()?
                 }
                 ExtentBlockRun::Uninitialized { .. } | ExtentBlockRun::Hole { .. } => {
                     out.get_mut(completed..end)
                         .ok_or(Error::DeviceRange)?
                         .fill(0);
+                    end
                 }
-            }
-            completed = end;
+            };
         }
 
         Ok(())
+    }
+
+    /// Extends a plan with the initialized runs that follow it in the same read window while
+    /// they stay forward and close on the device. Mapping stops at the first hole, unwritten
+    /// run, distant or backward run, or the window end; that run is mapped again by the caller.
+    /// # Errors
+    /// Propagates mapping, suspension and range arithmetic failures.
+    fn bridge_initialized_runs(
+        &mut self,
+        extent_tree: &mut ExtentMappingCursor,
+        offset: u64,
+        mut plan: BridgedRead,
+        window_end: usize,
+    ) -> Result<BridgedRead> {
+        let block_size = self.superblock.block_size();
+        let width = u64::from(block_size.bytes());
+        loop {
+            let next = plan.output_end()?;
+            let Some(remaining) = window_end.checked_sub(next).filter(|bytes| *bytes != 0) else {
+                return Ok(plan);
+            };
+            let position = offset
+                .checked_add(u64::try_from(next).map_err(|_| Error::ArithmeticOverflow)?)
+                .ok_or(Error::ArithmeticOverflow)?;
+            if !position.is_multiple_of(width) {
+                return Ok(plan);
+            }
+            let remaining = u64::try_from(remaining).map_err(|_| Error::ArithmeticOverflow)?;
+            let blocks = NonZeroU64::new(round_up_div(remaining, width)?)
+                .ok_or(Error::ArithmeticOverflow)?;
+            let logical = LogicalBlock::try_from(
+                position
+                    .checked_div(width)
+                    .ok_or(Error::InvalidSuperblock)?,
+            )?;
+            let ExtentBlockRun::Initialized {
+                physical_start,
+                blocks: mapped,
+            } = extent_tree.map_run(logical, blocks, &mut self.device)?
+            else {
+                return Ok(plan);
+            };
+            let length = mapped
+                .get()
+                .checked_mul(width)
+                .ok_or(Error::ArithmeticOverflow)?
+                .min(remaining);
+            let device = block_size.offset_of(physical_start)?.get();
+            if !plan.try_extend(
+                usize::try_from(length).map_err(|_| Error::ArithmeticOverflow)?,
+                device,
+            )? {
+                return Ok(plan);
+            }
+        }
     }
 
     /// Resolves an allocated inode before interpreting its metadata outside the namespace.
