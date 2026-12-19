@@ -1,6 +1,6 @@
-//! The workspace lives on the ext4 drive. Mount the same volume at Cargo's
-//! target triple so only host tools (build scripts and proc macros) need to
-//! execute from the runner filesystem. New ext4 files have mode 0644.
+//! Compare the NTFS checkout with its verified copy on the ext4 drive.
+//! Mount ext4 at Cargo's target triple so host tools (build scripts and proc
+//! macros) execute from NTFS in both runs. New ext4 files have mode 0644.
 use super::{
     LiveState, LiveWorkload, VerifierObservation, VerifierPlan, activate_driver,
     attach_wsl_partition, attachment, check_live_driver_host, cleanup_bound_driver,
@@ -17,6 +17,7 @@ use crate::{
     session::{Operation, Phase, Session, SessionId},
     storage, windows,
 };
+use core::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -32,6 +33,8 @@ use std::{
 pub(super) const TARGET: &str = "x86_64-pc-windows-msvc";
 /// Path relative to the root of the partition, also used for the offline readback.
 const IMAGE: &str = "debug/ext4win.dll";
+/// Separate host and target outputs prevent reuse across filesystems.
+const NTFS_OUTPUTS: &str = "ntfs";
 
 /// # Errors
 /// Only a clean, writable root owned by the fixture creator can host both trees.
@@ -63,6 +66,7 @@ fn format_volume(session: &mut Session<LiveState>) -> TaskResult<()> {
 /// Retains cleanup responsibility on a locked host build directory or metadata file.
 pub(super) fn remove_host_outputs(directory: &Path) -> io::Result<()> {
     for result in [
+        fs::remove_dir_all(directory.join(NTFS_OUTPUTS)),
         fs::remove_dir_all(directory.join("debug")),
         fs::remove_file(directory.join(".rustc_info.json")),
     ] {
@@ -133,22 +137,27 @@ fn measure(
     check_mounts()?;
     configure_identity(session)?;
     session.publish(Phase::Intent(Operation::FilesystemIo))?;
+    // The original checkout keeps Cargo configuration discovery independent
+    // of any enclosing workspace. Revalidate it around both NTFS invocations.
+    source.require_unchanged(root)?;
+    let ntfs = measure_ntfs(root, session.directory())?;
+    source.require_unchanged(root)?;
+    check_mounts()?;
     let workspace = drive.join("src");
     source.stage(root, &workspace)?;
-    let cargo = RepositoryCargo::admit(&workspace)?;
-    let version = run_checked_output(cargo.command(&["-Vv"]), "benchmark Cargo version")?;
-    let clean = time_build(&cargo, session.directory(), &workspace, Build::Clean)?;
-    let unchanged = time_build(&cargo, session.directory(), &workspace, Build::Unchanged)?;
+    let ext4 = measure_builds(&workspace, session.directory(), &volume)?;
     check_mounts()?;
     storage::validate(&scope(session)?)?;
-    let image = mount.join(IMAGE);
-    let digest = sha256_file(&image)?;
+    if ntfs.cargo != ext4.cargo || ntfs.volume.eq_ignore_ascii_case(&volume) {
+        return Err(
+            io::Error::other("comparison requires one Cargo version and distinct volumes").into(),
+        );
+    }
     let report = json!({
         "session_id": session.id().as_str(), "artifact_id": artifact,
-        "source_snapshot_sha256": source.hex_digest()?, "volume": volume,
-        "workspace": workspace, "target_mount": mount, "target": TARGET, "profile": "dev",
-        "cargo": core::str::from_utf8(&version.stdout)?, "clean": clean, "unchanged": unchanged,
-        "image": IMAGE, "image_bytes": fs::metadata(&image)?.len(), "image_sha256": digest,
+        "source_snapshot_sha256": source.hex_digest()?,
+        "target": TARGET, "profile": "dev", "image": IMAGE,
+        "ntfs": ntfs, "ext4": ext4,
     });
     session.publish(Phase::Observed(Operation::FilesystemIo))?;
     observe_verifier(session, VerifierObservation::BeforeAttachedUnload, verifier)?;
@@ -159,8 +168,82 @@ fn measure(
     wait_removed(session)?;
     driver.prepare_unload()?;
     cleanup_bound_driver(root, session)?;
-    verify_image(session, &digest)?;
+    verify_image(session, &ext4.image_sha256)?;
     Ok(report)
+}
+
+/// # Errors
+/// Rejects a redirected checkout or output, including a switch to another NTFS volume.
+fn measure_ntfs(root: &Path, session: &Path) -> TaskResult<Measurements> {
+    let directory = session.join(NTFS_OUTPUTS);
+    fs::create_dir(&directory)?;
+    let volume = ntfs_volume(root, &directory)?;
+    let result = measure_builds(root, &directory, &volume)?;
+    let observed = ntfs_volume(root, &result.target_directory.join(IMAGE))?;
+    if !observed.eq_ignore_ascii_case(&volume) {
+        return Err(io::Error::other("NTFS build volume changed during measurement").into());
+    }
+    Ok(result)
+}
+
+/// Query resolved paths since a directory mount can change filesystems under a drive letter.
+/// # Errors
+/// Requires Windows to identify the same NTFS volume for both locations.
+fn ntfs_volume(workspace: &Path, output: &Path) -> TaskResult<String> {
+    let manifest = workspace
+        .join("crates/ext4-driver/Cargo.toml")
+        .canonicalize()?;
+    let manifest = windows::literal(manifest.as_os_str())?;
+    let output = windows::literal(output.canonicalize()?.as_os_str())?;
+    let volumes = windows::management(
+        &format!(
+            "foreach ($path in @({manifest}, {output})) {{
+                $volume = Get-Volume -FilePath $path
+                if ($volume.FileSystem -ne 'NTFS') {{ throw \"Expected NTFS at $path\" }}
+                $volume.Path
+            }}"
+        ),
+        Duration::from_secs(60),
+    )?;
+    let [source, target]: [String; 2] = serde_json::from_value(volumes)?;
+    if source.is_empty() || !source.eq_ignore_ascii_case(&target) {
+        return Err(io::Error::other("NTFS checkout and output volumes differ").into());
+    }
+    Ok(source)
+}
+
+/// Both samples use the same workspace, compiler and previously empty Cargo directories.
+#[derive(Serialize)]
+struct Measurements {
+    volume: String,
+    workspace: PathBuf,
+    target_directory: PathBuf,
+    cargo: String,
+    clean: Sample,
+    unchanged: Sample,
+    image_bytes: u64,
+    image_sha256: String,
+}
+
+/// # Errors
+/// Propagates Cargo configuration, build, receipt or linked image readback failures.
+fn measure_builds(workspace: &Path, directory: &Path, volume: &str) -> TaskResult<Measurements> {
+    let cargo = RepositoryCargo::admit(workspace)?;
+    let version = run_checked_output(cargo.command(&["-Vv"]), "benchmark Cargo version")?;
+    let clean = time_build(&cargo, directory, workspace, Build::Clean)?;
+    let unchanged = time_build(&cargo, directory, workspace, Build::Unchanged)?;
+    let target_directory = directory.join(TARGET);
+    let image = target_directory.join(IMAGE);
+    Ok(Measurements {
+        volume: volume.to_owned(),
+        workspace: workspace.to_owned(),
+        target_directory,
+        cargo: String::from_utf8(version.stdout)?,
+        clean,
+        unchanged,
+        image_bytes: fs::metadata(&image)?.len(),
+        image_sha256: sha256_file(&image)?,
+    })
 }
 
 /// Hash inside Linux so the linked image does not pass through the bounded diagnostic pipe.
@@ -378,15 +461,19 @@ mod tests {
                 "fixture lockfile",
             )?;
             let target = dir.canonicalize()?;
-            let clean = time_build(&cargo, &target, &workspace, Build::Clean)?;
-            let unchanged = time_build(&cargo, &target, &workspace, Build::Unchanged)?;
-            if !clean.driver_rebuilt
-                || clean.rebuilt_units != 1
-                || unchanged.driver_rebuilt
-                || unchanged.rebuilt_units != 0
-                || time_build(&cargo, &target, &workspace, Build::Clean).is_ok()
-            {
-                return Err(io::Error::other("incorrect Cargo rebuild evidence").into());
+            let baseline = target.join(NTFS_OUTPUTS);
+            fs::create_dir(&baseline)?;
+            for directory in [&baseline, &target] {
+                let run = measure_builds(&workspace, directory, "fixture")?;
+                if !run.clean.driver_rebuilt
+                    || run.clean.rebuilt_units != 1
+                    || run.unchanged.driver_rebuilt
+                    || run.unchanged.rebuilt_units != 0
+                    || run.image_sha256 != sha256_file(&directory.join(TARGET).join(IMAGE))?
+                    || time_build(&cargo, directory, &workspace, Build::Clean).is_ok()
+                {
+                    return Err(io::Error::other("incorrect Cargo rebuild evidence").into());
+                }
             }
             let image = target.join(TARGET).join(IMAGE);
             let other = dir.join("ext4win.dll");
@@ -401,6 +488,12 @@ mod tests {
             );
             if receipt(stream.as_bytes(), &workspace, &image, 1.0).is_ok() {
                 return Err(io::Error::other("unrelated driver accepted").into());
+            }
+            remove_host_outputs(&target)?;
+            if baseline.try_exists()? || !image.try_exists()? {
+                return Err(
+                    io::Error::other("host cleanup crossed the target mount boundary").into(),
+                );
             }
             Ok(())
         })();

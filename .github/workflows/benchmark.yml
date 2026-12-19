@@ -2,7 +2,7 @@ name: benchmark
 
 # Measurements run alongside verification but never gate it: their outcome is evidence for
 # comparison, not a pass/fail contract of the selected revision. Only a dispatch can name a
-# baseline; every other trigger measures the selected revision alone.
+# mount baseline. The build job compares filesystems at the selected revision.
 on:
   workflow_dispatch:
     inputs:
@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   build:
-    name: Build ext4win on ext4 (WDK 28000)
+    name: Build ext4win on NTFS and ext4 (WDK 28000)
     runs-on: windows-2025-vs2026
     timeout-minutes: 360
     steps:
@@ -33,7 +33,7 @@ jobs:
         timeout-minutes: 70
         uses: ./.github/actions/windows-driver-host
 
-      - name: Measure clean and unchanged builds through ext4win
+      - name: Measure clean and unchanged builds on NTFS and through ext4win
         timeout-minutes: 250
         shell: pwsh
         run: |
@@ -57,19 +57,26 @@ jobs:
         shell: pwsh
         run: |
           $report = Get-Content -Raw -LiteralPath "target/live-vhdx-sessions/$env:BUILD_SESSION/build-timing.json" | ConvertFrom-Json
-          if ($report.session_id -cne $env:BUILD_SESSION -or !$report.clean.driver_rebuilt) {
-            throw 'Missing clean build evidence for this session'
+          if ($report.session_id -cne $env:BUILD_SESSION -or
+              !$report.ntfs.clean.driver_rebuilt -or !$report.ext4.clean.driver_rebuilt) {
+            throw 'Missing NTFS or ext4 clean build evidence for this session'
           }
           @(
-            "### ext4win on ext4 · $env:GITHUB_SHA"
+            "### ext4win build on NTFS and ext4 · $env:GITHUB_SHA"
             ""
-            "Windows dev build with Driver Verifier. Host tools run on the runner filesystem."
+            "Same Windows runner, NTFS first. Driver Verifier monitors ext4win. Host tools run on NTFS."
             ""
-            "| Build | Wall time (ms) | Rebuilt units | Driver rebuilt |"
-            "| --- | ---: | ---: | --- |"
+            "| Build | NTFS (ms) | ext4 (ms) | ext4 / NTFS | Rebuilt units (NTFS / ext4) | Driver rebuilt (NTFS / ext4) |"
+            "| --- | ---: | ---: | ---: | ---: | --- |"
             foreach ($phase in 'clean', 'unchanged') {
-              $sample = $report.$phase
-              "| {0} | {1:F2} | {2} | {3} |" -f $phase, $sample.elapsed_ms, $sample.rebuilt_units, $sample.driver_rebuilt
+              $ntfs = $report.ntfs.$phase
+              $ext4 = $report.ext4.$phase
+              if ($ntfs.elapsed_ms -le 0 -or $ext4.elapsed_ms -le 0) {
+                throw "Missing or invalid $phase build time"
+              }
+              "| {0} | {1:F2} | {2:F2} | {3:F2}× | {4} / {5} | {6} / {7} |" -f
+                $phase, $ntfs.elapsed_ms, $ext4.elapsed_ms, ($ext4.elapsed_ms / $ntfs.elapsed_ms),
+                $ntfs.rebuilt_units, $ext4.rebuilt_units, $ntfs.driver_rebuilt, $ext4.driver_rebuilt
             }
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
