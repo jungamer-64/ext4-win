@@ -633,20 +633,6 @@ pub(crate) fn stage_retained_overwrite(
     )?)
 }
 
-/// Stages writes from the captured input mapping. When bytes remain after any paging
-/// clip, prepares completion and any handle position update for later publication.
-/// # Errors
-///
-/// Propagates authority, range, lock and input window errors. Snapshot allocation,
-/// file and attribute mutations and preparing the completion can also fail.
-pub(crate) fn write(
-    request: PendingIrpLease<'_>,
-    mutation: &mut DriverMutationPass<'_, '_, '_>,
-    authority: &RegularFileDataAuthority,
-) -> DriverResult<WriteResolution> {
-    write_regular_file_by_transfer_mode(request, mutation, authority)
-}
-
 /// One authorized raw-volume request ready for lower-device submission.
 #[derive(Debug)]
 pub(crate) struct PreparedRawVolumeTransfer {
@@ -991,22 +977,6 @@ fn regular_file_end(
     Ok(end)
 }
 
-/// Executes the actor-owned journal mutation after top-level cache dispatch declined the write.
-///
-/// Paging writes, direct handles, append/extension, and write-through requests reach this path
-/// only after the dispatch boundary established cache coherency when required.
-/// # Errors
-///
-/// The windowed writer can reject the captured authority or range, fail while
-/// snapshotting the input or staging writes, or fail to prepare the publication.
-fn write_regular_file_by_transfer_mode(
-    request: PendingIrpLease<'_>,
-    mutation: &mut DriverMutationPass<'_, '_, '_>,
-    authority: &RegularFileDataAuthority,
-) -> DriverResult<WriteResolution> {
-    write_regular_file_windowed(request, mutation, authority)
-}
-
 /// Reads a regular file through bounded driver-owned windows into the pending read IRP.
 /// # Errors
 ///
@@ -1126,10 +1096,11 @@ fn read_regular_file_direct(
 /// Rejects a mismatched capture or file identity. Handle writes check access, alignment
 /// and locks; paging writes clip to EOF. File selection, snapshot allocation, window
 /// copies, mutation staging and preparing a position update can fail.
-fn write_regular_file_windowed(
+pub(crate) fn write(
     mut request: PendingIrpLease<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
     authority: &RegularFileDataAuthority,
+    snapshot: &mut WriteSnapshot,
 ) -> DriverResult<WriteResolution> {
     let stack = request.prepared_write()?.stack();
     let cache_policy = request.prepared_write()?.cache_policy();

@@ -86,7 +86,12 @@ enum PreparedMutationRequest {
     /// File-information mutation pins the mapping used for replacement-target authorization.
     SetInformation(crate::identity::IdentitySnapshot),
     /// Regular-file data write with handle or paging stream authority.
-    DataWrite(crate::request::file_info::RegularFileDataAuthority),
+    DataWrite {
+        /// Stream access is rechecked on every resolution attempt.
+        authority: crate::request::file_info::RegularFileDataAuthority,
+        /// Input bytes belong to this logical IRP across suspension and conflicts.
+        snapshot: crate::request::file_info::WriteSnapshot,
+    },
     /// Data is frozen and cache coherence established before accessing file data.
     Frozen {
         /// Validated operation to apply to a stable, exclusively held stream.
