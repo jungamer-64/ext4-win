@@ -798,7 +798,7 @@ pub(crate) enum RetainedShareClass {
     /// This open uses ordinary linked paths, or its profile was not proved retainable.
     LinkedOnly,
     /// This original open has direct regular-file transfers and an exact named CCB.
-    DirectNamed,
+    Stream,
 }
 
 /// Per-handle namespace deletion authority and create-time lifecycle.

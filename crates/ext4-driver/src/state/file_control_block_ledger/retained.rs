@@ -344,11 +344,6 @@ pub(crate) enum RegularFileBacking<'pass> {
 }
 
 impl RegularFileBacking<'_> {
-    /// Reports whether the selected owner needs retained direct-mode policy.
-    pub(crate) const fn is_retained(&self) -> bool {
-        matches!(self, Self::Retained(_))
-    }
-
     /// Reads the exact selected stream, without a linked-name or inode fallback on refusal.
     /// # Errors
     ///
@@ -398,39 +393,14 @@ impl Drop for RetainedStreamLoan<'_> {
 }
 
 impl FileControlBlockLedger {
-    /// Classifies one exact existing FCB, never a fallible lookup by name or reusable inode.
-    /// # Errors
-    ///
-    /// Rejects a foreign, unbound, or wrong-kind stream rather than choosing another FCB.
-    pub(in crate::state) fn regular_stream_is_retained(
-        &self,
-        stream: &FileControlBlock,
-    ) -> DriverResult<bool> {
-        let fcb = NonNull::from(stream);
-        let tables = self.lock.acquire();
-        let table = &tables.table;
-        if stream.owner() != NonNull::from(self) || table.current_node(fcb)? != stream.node() {
-            return Err(DriverError::FileClosed);
-        }
-        if !matches!(stream.node(), NodeId::File(_)) {
-            return Err(ext4_core::Error::WrongInodeKind.into());
-        }
-        let retained = table.retained.contains_live_stream(fcb);
-        if !retained && table.retained.owns_unlinked_inode(stream.node().inode()) {
-            return Err(DriverError::FileClosed);
-        }
-        Ok(retained)
-    }
-
     /// Selects I/O backing under the exact FCB resource, then releases the lock before transfer.
     /// # Errors
     ///
-    /// Rejects foreign or retired membership, a conflicting live loan, unsupported retained mode,
+    /// Rejects foreign or retired membership, a conflicting live loan,
     /// or failure to retain the exact stream through the pass.
     pub(in crate::state) fn loan_file_backing(
         &self,
         stream: &FileControlBlock,
-        retained_permitted: bool,
     ) -> DriverResult<RegularFileBacking<'_>> {
         let fcb = NonNull::from(stream);
         let mut tables = self.lock.acquire();
@@ -450,9 +420,6 @@ impl FileControlBlockLedger {
             }
             return Ok(RegularFileBacking::Linked(file));
         };
-        if !retained_permitted {
-            return Err(DriverError::NotSupported);
-        }
         if !matches!(row, Row::Live { .. }) {
             return Err(DriverError::DeviceBusy);
         }

@@ -1518,37 +1518,6 @@ impl MountedVolumeAccess<'_> {
         self.storage_access().begin_key_removal()
     }
 
-    /// Reports whether the exact opened regular FCB requires retained data routing.
-    /// # Errors
-    ///
-    /// Rejects a foreign mounted stream or missing exact regular FCB membership.
-    pub(crate) fn regular_stream_is_retained(
-        &self,
-        stream: &FileControlBlock,
-    ) -> DriverResult<bool> {
-        if stream.volume() != NonNull::from(self.volume) {
-            return Err(DriverError::InvalidDeviceRequest);
-        }
-        self.volume
-            .file_control_blocks
-            .regular_stream_is_retained(stream)
-    }
-
-    /// Rejects cached/MDL or mutating data operations on an already retained regular stream.
-    /// # Errors
-    ///
-    /// Refuses a retained target before any native transfer or metadata effects, or propagates
-    /// an exact stream identity failure.
-    pub(crate) fn require_linked_regular_stream(
-        &self,
-        stream: &FileControlBlock,
-    ) -> DriverResult<()> {
-        if self.regular_stream_is_retained(stream)? {
-            return Err(DriverError::NotSupported);
-        }
-        Ok(())
-    }
-
     /// Rechecks the narrow private retained-cleanup profile, not a native rundown proof.
     /// # Errors
     /// Refuses reversible close/freeze or unhealthy media, a foreign/replaced stream, paging-file
@@ -1587,26 +1556,6 @@ impl MountedVolumeAccess<'_> {
         Ok(())
     }
 
-    /// Admits only a genuinely non-intermediate handle with no observed native cache resident.
-    /// # Errors
-    ///
-    /// Refuses unsupported handle modes or native stream residency before retained direct I/O.
-    pub(crate) fn require_retained_direct_io(
-        &self,
-        stream: &FileControlBlock,
-        mode: DataTransferMode,
-    ) -> DriverResult<()> {
-        if stream.volume() != NonNull::from(self.volume) {
-            return Err(DriverError::InvalidDeviceRequest);
-        }
-        if !matches!(mode, DataTransferMode::Direct(_))
-            || stream.may_have_native_stream_residency()?
-        {
-            return Err(DriverError::NotSupported);
-        }
-        Ok(())
-    }
-
     /// Selects exact regular-file backing for one synchronous actor pass.
     /// # Errors
     ///
@@ -1615,19 +1564,11 @@ impl MountedVolumeAccess<'_> {
     pub(crate) fn regular_file_backing(
         &self,
         stream: &FileControlBlock,
-        mode: DataTransferMode,
     ) -> DriverResult<RegularFileBacking<'_>> {
         if stream.volume() != NonNull::from(self.volume) {
             return Err(DriverError::InvalidDeviceRequest);
         }
-        let backing = self
-            .volume
-            .file_control_blocks
-            .loan_file_backing(stream, matches!(mode, DataTransferMode::Direct(_)))?;
-        if backing.is_retained() {
-            self.require_retained_direct_io(stream, mode)?;
-        }
-        Ok(backing)
+        self.volume.file_control_blocks.loan_file_backing(stream)
     }
 
     /// Retains one regular-file stream for paging I/O without consulting handle-local CCB state.
