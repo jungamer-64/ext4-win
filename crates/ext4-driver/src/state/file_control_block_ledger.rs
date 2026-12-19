@@ -1182,11 +1182,12 @@ impl FileControlBlockLedger {
         file_object: KernelFileObject,
         location: &OpenedLocationLease,
         release: HandleRelease,
+        retained_share: RetainedShareClass,
     ) -> FileCleanupDisposition {
         let mut guard = self.lock.acquire();
         let tables = &mut *guard;
         let state = tables.table.open_state_mut(fcb);
-        state.remove_share_access(file_object, release);
+        state.remove_share_access(file_object, release, retained_share);
         let disposition = state.locations.cleanup_link(location, file_object);
         if release == HandleRelease::Releasing {
             tables.handle_releases = tables.handle_releases.advanced();
@@ -1194,20 +1195,20 @@ impl FileControlBlockLedger {
         disposition
     }
 
-    /// Mutates link authority under ledger exclusion and updates only the native query gate.
+    /// Mutates open/link authority under ledger exclusion and updates only the native query gate.
     #[expect(
         unsafe_code,
         reason = "the retained FCB and ledger guard own link mutation and its native projection"
     )]
-    fn with_opened_locations<R>(
+    fn with_open_state_projection<R>(
         &self,
         fcb: NonNull<FileControlBlock>,
-        operation: impl FnOnce(&mut OpenedLocations) -> R,
+        operation: impl FnOnce(&mut FileControlBlockOpenState) -> R,
     ) -> R {
         let mut tables = self.lock.acquire();
         let table = &mut tables.table;
         let state = table.open_state_mut(fcb);
-        let result = operation(&mut state.locations);
+        let result = operation(state);
         let stream = unsafe {
             // SAFETY: The owning table retains this FCB throughout publication.
             &fcb.as_ref().stream_context
@@ -1219,6 +1220,50 @@ impl FileControlBlockLedger {
             KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
         }
         result
+    }
+    /// Mutates the selected links and projects the corresponding native namespace hint.
+    fn with_opened_locations<R>(
+        &self,
+        fcb: NonNull<FileControlBlock>,
+        operation: impl FnOnce(&mut OpenedLocations) -> R,
+    ) -> R {
+        self.with_open_state_projection(fcb, |state| operation(&mut state.locations))
+    }
+
+    /// Arms the exact private link only if the cohort and its idle stream still qualify.
+    /// # Errors
+    /// An immature/incompatible open, deferred worker or another armed unlink prevents arming.
+    pub(super) fn arm_retained_file_delete(
+        &self,
+        fcb: NonNull<FileControlBlock>,
+        pending: PendingFileDeletion,
+    ) -> DriverResult<()> {
+        self.with_open_state_projection(fcb, |state| {
+            if !state.retained_cohort_ready()
+                || !state.has_active_handle()
+                || !state.volume_lock_ready()
+            {
+                return Err(DriverError::NotSupported);
+            }
+            state.locations.arm_retained_file_delete(pending)
+        })
+    }
+
+    /// Publishes only the now-attached share's narrow retention cohort member.
+    pub(super) fn publish_retained_share_attachment(&self, fcb: NonNull<FileControlBlock>) {
+        self.lock
+            .acquire()
+            .table
+            .open_state_mut(fcb)
+            .publish_retained_share_attachment();
+    }
+    /// Returns whether any provisional, cached, otherwise ineligible or releasing share remains.
+    pub(super) fn retained_cohort_ready(&self, fcb: NonNull<FileControlBlock>) -> bool {
+        self.lock
+            .acquire()
+            .table
+            .open_state(fcb)
+            .retained_cohort_ready()
     }
     /// Publishes deletion on exactly the link named by the validated target.
     pub(super) fn set_delete_pending(
@@ -1237,15 +1282,42 @@ impl FileControlBlockLedger {
     ) {
         self.with_opened_locations(fcb, |_links| location.clear_pending(Some(issuer)));
     }
-    /// Host fixtures enter selection below I/O Manager share removal with real link leases.
+    /// Checks the real pre-share latch, then models native success without calling the host stub.
+    /// # Errors
+    /// Refuses a sealed cohort or active-share count exhaustion without admitting the share.
+    #[cfg(test)]
+    pub(super) fn host_admit_share(&self, fcb: NonNull<FileControlBlock>) -> DriverResult<()> {
+        let mut tables = self.lock.acquire();
+        let state = tables.table.open_state_mut(fcb);
+        state.require_new_share_admission()?;
+        state.shares.host_admit_share()
+    }
+
+    /// Accounts for rollback before an opened CCB becomes visible.
+    #[cfg(test)]
+    pub(super) fn host_rollback_share(&self, fcb: NonNull<FileControlBlock>) {
+        self.lock
+            .acquire()
+            .table
+            .open_state_mut(fcb)
+            .shares
+            .host_retire_share(HandleRelease::Retained);
+    }
+
+    /// Models only the native removal's accounting, then enters the exact live link selector.
     #[cfg(test)]
     pub(super) fn host_cleanup_link(
         &self,
         fcb: NonNull<FileControlBlock>,
         location: &OpenedLocationLease,
         issuer: KernelFileObject,
+        retained_share: RetainedShareClass,
     ) -> FileCleanupDisposition {
-        self.with_opened_locations(fcb, |links| links.cleanup_link(location, issuer))
+        self.with_open_state_projection(fcb, |state| {
+            state.retire_retained_share(retained_share);
+            state.shares.host_retire_share(HandleRelease::Retained);
+            state.locations.cleanup_link(location, issuer)
+        })
     }
 
     /// Counts accepted, unremoved namespace deletions for standard-link information.
@@ -1299,6 +1371,7 @@ impl FileControlBlockLedger {
         &self,
         fcb: NonNull<FileControlBlock>,
         file_object: KernelFileObject,
+        retained_share: RetainedShareClass,
     ) {
         let native_resident = unsafe {
             // SAFETY: The closing FILE_OBJECT retains its FCB until this release completes.
@@ -1311,9 +1384,11 @@ impl FileControlBlockLedger {
         let removed = {
             let mut tables = self.lock.acquire();
             let table = &mut tables.table;
-            table
-                .open_state_mut(fcb)
-                .remove_share_access(file_object, HandleRelease::Retained);
+            table.open_state_mut(fcb).remove_share_access(
+                file_object,
+                HandleRelease::Retained,
+                retained_share,
+            );
             release_file_object_lease_in_table(table, fcb, native_resident)
         };
         self.finish_detached_stream(removed);
@@ -1762,7 +1837,8 @@ impl FileControlBlockLedger {
 
     /// Observes sharing without recording a claim or treating conflict as terminal admission.
     /// # Errors
-    /// Returns the current native sharing conflict, leaving both accounting domains unchanged.
+    /// A sealed retained cohort rejects even this preflight; a native sharing conflict leaves
+    /// both accounting domains unchanged.
     pub(super) fn check_existing_create_sharing(
         &self,
         node: NodeId,
@@ -1776,6 +1852,7 @@ impl FileControlBlockLedger {
             return Ok(());
         };
         let state = table.open_state_mut(fcb);
+        state.require_new_share_admission()?;
         state.shares.check_operation(file, access, sharing)
     }
 
@@ -1806,7 +1883,12 @@ impl FileControlBlockLedger {
     pub(super) fn oplock_grant_available(&self, fcb: NonNull<FileControlBlock>) -> bool {
         let tables = self.lock.acquire();
         let node = tables.table.resident(fcb).node();
-        oplock_grant_available(&tables.oplock_mutations, node)
+        !tables
+            .table
+            .open_state(fcb)
+            .locations
+            .retained_unlink_armed()
+            && oplock_grant_available(&tables.oplock_mutations, node)
     }
 
     /// Acquires one stream lease for a PASSIVE_LEVEL cache worker without retaining ledger locks.

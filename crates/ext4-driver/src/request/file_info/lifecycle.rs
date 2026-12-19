@@ -670,11 +670,12 @@ fn release_file_contexts(
                 cleanup_directory_notification(&opened);
             }
             let file_object_address = file_object.address();
+            let retained_share = opened.retained_share();
             let (fcb, handle) = opened.take_node_contexts();
             match release_plan {
                 CloseReleasePlan::CleanedHandle => release_file_control_block(fcb),
                 CloseReleasePlan::CancelledOpen => {
-                    release_cancelled_file_control_block(fcb, file_object_address);
+                    release_cancelled_file_control_block(fcb, file_object_address, retained_share);
                 }
             }
             unsafe {

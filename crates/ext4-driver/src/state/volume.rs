@@ -1574,7 +1574,11 @@ impl MountedVolumeAccess<'_> {
         if !origin.matches_allocation(file, stream.allocation_generation()) {
             return Err(DriverError::CannotDelete);
         }
-        if stream.is_paging_file()
+        if !self
+            .volume
+            .file_control_blocks
+            .retained_cohort_ready(NonNull::from(stream))
+            || stream.is_paging_file()
             || stream.has_allocation_reservation()
             || stream.may_have_native_stream_residency()?
         {
@@ -1685,7 +1689,8 @@ impl MountedVolumeAccess<'_> {
 
     /// Probes existing opens before choosing the create oplock protocol; no share claim is made.
     /// # Errors
-    /// Returns the current sharing conflict for protocol selection.
+    /// Returns the current sharing conflict for protocol selection, or DeletePending before any
+    /// native preflight if a private retained unlink has sealed the stream.
     pub(crate) fn check_existing_create_sharing(
         &self,
         node: NodeId,
@@ -2041,7 +2046,35 @@ impl MountedVolumeAccess<'_> {
         self.volume.file_control_blocks.complete_delete(fcb, target);
     }
 
-    /// Publishes a validated delete-pending target into one live FCB.
+    /// Publishes the exact private retained disposition, atomically sealing new share admission.
+    /// # Errors
+    /// Refuses a foreign or unsupported stream, closing/frozen media, new provisional/cached
+    /// shares, or an existing disposition before making the named link delete-pending.
+    #[expect(
+        unsafe_code,
+        reason = "the disposition request pins the exact acquiring FCB"
+    )]
+    pub(crate) fn arm_retained_file_delete(
+        &mut self,
+        fcb: NonNull<FileControlBlock>,
+        pending: PendingFileDeletion,
+    ) -> DriverResult<()> {
+        let origin = pending
+            .target_ref()
+            .retained_origin()
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        // SAFETY: The exact disposition request or its host fixture holds this FCB through arming.
+        let stream = unsafe { fcb.as_ref() };
+        self.require_retained_cleanup(stream, origin)?;
+        if !self.volume.file_control_blocks.oplock_grant_available(fcb) {
+            return Err(DriverError::OplockNotGranted);
+        }
+        self.volume
+            .file_control_blocks
+            .arm_retained_file_delete(fcb, pending)
+    }
+
+    /// Publishes a validated ordinary delete-pending target into one live FCB.
     pub(crate) fn set_file_delete_pending(
         &mut self,
         fcb: NonNull<FileControlBlock>,

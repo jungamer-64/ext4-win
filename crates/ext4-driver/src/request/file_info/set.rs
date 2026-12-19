@@ -308,14 +308,22 @@ impl PendingDispositionDeletion {
         })
     }
 
-    /// Publishes the already validated deletion state without allocation or ordinary failure.
-    fn publish(self, operations: &mut MountedVolumeAccess<'_>) {
+    /// Publishes the validated deletion state without allocation.
+    /// # Errors
+    /// The private early unlink can be refused if another share or stream work became active.
+    fn publish(self, operations: &mut MountedVolumeAccess<'_>) -> DriverResult<()> {
         match self.publication {
+            DeletePendingPublication::Publish
+                if self.pending.target_ref().retained_origin().is_some() =>
+            {
+                return operations.arm_retained_file_delete(self.open.fcb, self.pending);
+            }
             DeletePendingPublication::Publish => {
                 operations.set_file_delete_pending(self.open.fcb, self.pending);
             }
             DeletePendingPublication::AlreadyPublishedByCreate => drop(self.pending),
         }
+        Ok(())
     }
 }
 
@@ -625,7 +633,7 @@ pub(super) fn set_file_information(
         let Some(pending) = pending_disposition.take() else {
             return Err(DriverError::InternalInvariantViolation);
         };
-        pending.publish(operations);
+        pending.publish(operations)?;
         return Ok(SetFileResolution::Complete(IrpCompletion::EMPTY));
     }
     match decode_set_file_plan(&mut request)? {
@@ -859,7 +867,7 @@ fn apply_set_file_plan(
                         None
                     }
                 })?;
-                pending.publish(operations);
+                pending.publish(operations)?;
                 if let Some(directory) = directory {
                     operations.directory_disposition_accepted(directory);
                 }

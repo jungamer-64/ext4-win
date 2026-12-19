@@ -923,10 +923,9 @@ fn claim_retained_host_unlink(
     disk: &mut Device,
     name: &Ext4Name,
     opened: &HostOpenedFcb<'_>,
-    issuer: KernelFileObject,
-    unrelated: KernelFileObject,
-    survivor: KernelFileObject,
+    objects: [KernelFileObject; 4],
 ) -> DriverResult<super::super::opened_location::OpenedLocationLease> {
+    let [issuer, unrelated, survivor, cached_object] = objects;
     let named = || OpenedLocation::try_directory_entry(DirectoryNodeId::ROOT, name);
     let a = opened.stream().acquire_opened_location(named()?)?;
     let b = opened.stream().acquire_opened_location(named()?)?;
@@ -940,12 +939,54 @@ fn claim_retained_host_unlink(
             issuer,
             origin,
         )?;
-        access.set_file_delete_pending(opened.fcb, pending);
-        Ok::<_, DriverError>(())
+        access.arm_retained_file_delete(opened.fcb, pending)
     };
     let ledger = opened.ledger;
+    let fcb = opened.fcb;
+    for _ in 0..2 {
+        ledger.host_admit_share(fcb)?;
+        opened
+            .stream()
+            .publish_share_attachment(RetainedShareClass::DirectNamed);
+    }
 
+    // A third share has passed native admission but not published its CCB. It cannot disappear
+    // from the cohort just because only A and B have fully attached contexts.
+    ledger.host_admit_share(fcb)?;
+    assert_eq!(arm(access, disk), Err(DriverError::NotSupported));
+    assert!(!a.delete_pending());
+    ledger.host_rollback_share(fcb);
+    assert!(ledger.retained_cohort_ready(fcb));
+
+    // A cached CCB accounts for an active share, never for qualified attached membership.
+    ledger.host_admit_share(fcb)?;
+    opened
+        .stream()
+        .publish_share_attachment(RetainedShareClass::LinkedOnly);
+    assert_eq!(arm(access, disk), Err(DriverError::NotSupported));
+    assert!(!a.delete_pending());
+    let cached = opened.stream().acquire_opened_location(named()?)?;
+    assert_eq!(
+        ledger.host_cleanup_link(fcb, &cached, cached_object, RetainedShareClass::LinkedOnly),
+        super::super::FileCleanupDisposition::Retained
+    );
+    drop(cached);
+
+    // A different in-flight stream worker also prevents arming while its explicit pin remains.
+    let worker = ledger.retain_regular_stream(fcb, opened.stream().node())?;
+    assert_eq!(arm(access, disk), Err(DriverError::NotSupported));
+    drop(worker);
+
+    ledger.host_admit_share(fcb)?;
+    opened
+        .stream()
+        .publish_share_attachment(RetainedShareClass::DirectNamed);
     arm(access, disk)?;
+    assert_eq!(
+        ledger.host_admit_share(fcb),
+        Err(DriverError::DeletePending)
+    );
+    assert!(!ledger.oplock_grant_available(fcb));
     // An independent object's cancellation leaves the initiating mark intact.
     assert_eq!(
         c.require_disposition_authority(unrelated),
@@ -957,13 +998,17 @@ fn claim_retained_host_unlink(
     a.require_disposition_authority(issuer)?;
     ledger.clear_delete_pending(opened.fcb, &a, issuer);
     assert!(!a.delete_pending());
+    // Cancelling before Cleanup reopens the unchanged ordinary share and oplock gates.
+    assert!(ledger.oplock_grant_available(fcb));
+    ledger.host_admit_share(fcb)?;
+    ledger.host_rollback_share(fcb);
     arm(access, disk)?;
     assert_eq!(
         opened.stream().acquire_opened_location(named()?).err(),
         Some(DriverError::DeletePending)
     );
     assert_eq!(
-        ledger.host_cleanup_link(opened.fcb, &c, unrelated),
+        ledger.host_cleanup_link(opened.fcb, &c, unrelated, RetainedShareClass::DirectNamed),
         super::super::FileCleanupDisposition::Retained
     );
     assert_eq!(
@@ -980,11 +1025,18 @@ fn claim_retained_host_unlink(
     // An alias of the same FILE_OBJECT is the same issuer. The I/O Manager delivers only one
     // Cleanup after its last duplicate handle; this fixture models that event, not DuplicateHandle.
     let last_issuing_object = issuer;
-    let super::super::FileCleanupDisposition::Delete(target) =
-        ledger.host_cleanup_link(opened.fcb, &a, last_issuing_object)
-    else {
+    let super::super::FileCleanupDisposition::Delete(target) = ledger.host_cleanup_link(
+        opened.fcb,
+        &a,
+        last_issuing_object,
+        RetainedShareClass::DirectNamed,
+    ) else {
         return Err(DriverError::CannotDelete);
     };
+    assert_eq!(
+        ledger.host_admit_share(fcb),
+        Err(DriverError::DeletePending)
+    );
     // Both ordinary Set actions check this same authority, including a resumed delete preflight.
     assert_eq!(
         b.require_disposition_authority(survivor),
@@ -1067,6 +1119,7 @@ fn retained_cleanup_redeems_only_the_issuing_file_object() -> DriverResult<()> {
     let mut a = wdk_sys::FILE_OBJECT::default();
     let mut b = wdk_sys::FILE_OBJECT::default();
     let mut c = wdk_sys::FILE_OBJECT::default();
+    let mut d = wdk_sys::FILE_OBJECT::default();
     // SAFETY: The initiating stack object stays live until actor teardown.
     let a =
         unsafe { KernelFileObject::from_raw(&raw mut a) }.ok_or(DriverError::InvalidParameter)?;
@@ -1076,6 +1129,9 @@ fn retained_cleanup_redeems_only_the_issuing_file_object() -> DriverResult<()> {
     // SAFETY: The independently cleaned stack object stays live until actor teardown.
     let c =
         unsafe { KernelFileObject::from_raw(&raw mut c) }.ok_or(DriverError::InvalidParameter)?;
+    // SAFETY: The separate cached stack object stays live until actor teardown.
+    let d =
+        unsafe { KernelFileObject::from_raw(&raw mut d) }.ok_or(DriverError::InvalidParameter)?;
     let mounted = binding(&mut disk, &mut native)?;
     let name = Ext4Name::new(b"driver-retained-cleanup")?;
     let old = [0x13; 512];
@@ -1090,7 +1146,8 @@ fn retained_cleanup_redeems_only_the_issuing_file_object() -> DriverResult<()> {
                 .geometry()
                 .free_cluster_count();
             let opened = open_recipient(access, &mut disk, original)?;
-            let survivor = claim_retained_host_unlink(access, &mut disk, &name, &opened, a, c, b)?;
+            let survivor =
+                claim_retained_host_unlink(access, &mut disk, &name, &opened, [a, c, b, d])?;
             let replacement = create(access, &mut disk, &name, &new)?;
             assert_ne!(replacement, original);
             let (count, data, _) =
@@ -1110,7 +1167,12 @@ fn retained_cleanup_redeems_only_the_issuing_file_object() -> DriverResult<()> {
             assert_eq!(count, updated.len());
             assert_eq!(data.as_slice(), updated);
             assert_eq!(
-                opened.ledger.host_cleanup_link(opened.fcb, &survivor, b),
+                opened.ledger.host_cleanup_link(
+                    opened.fcb,
+                    &survivor,
+                    b,
+                    RetainedShareClass::DirectNamed
+                ),
                 super::super::FileCleanupDisposition::Retained
             );
             drop(survivor);

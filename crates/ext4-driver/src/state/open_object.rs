@@ -792,6 +792,15 @@ pub(crate) enum OpenedNodeMode {
     ReparsePoint,
 }
 
+/// Which attached FILE_OBJECT can survive the private early unlink's restricted I/O path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RetainedShareClass {
+    /// This open uses ordinary linked paths, or its profile was not proved retainable.
+    LinkedOnly,
+    /// This original open has direct regular-file transfers and an exact named CCB.
+    DirectNamed,
+}
+
 /// Per-handle namespace deletion authority and create-time lifecycle.
 ///
 /// Ordinary delete-on-close requires `DELETE`; kernel paging cleanup is a separate lifecycle
@@ -935,6 +944,8 @@ pub(super) struct OpenedHandleState {
     namespace_replacement: NamespaceReplacementAccess,
     /// Data transfer buffering policy requested for this handle.
     data_transfer_mode: DataTransferMode,
+    /// Immutable eligibility; counted only while the attached CCB owns its active share.
+    retained_share: RetainedShareClass,
     /// Normalized-name disclosure authority retained from create.
     normalized_name_access: NormalizedNameAccess,
     /// Notify-only admission for this exact open; never a second namespace deletion state.
@@ -967,6 +978,7 @@ impl OpenedHandleState {
             deletion,
             namespace_replacement,
             data_transfer_mode,
+            retained_share: RetainedShareClass::LinkedOnly,
             normalized_name_access,
             directory_watch_admission: DirectoryWatchAdmission::new(),
             directory_watch: OnceCell::new(),
@@ -1086,6 +1098,34 @@ pub(super) enum OpenedHandleKind {
 }
 
 impl OpenedHandle {
+    /// Captures the eligibility of this create before the prepared CCB can become visible.
+    pub(crate) fn with_retained_share(
+        mut self,
+        file_mode: crate::irp::CreateFileMode,
+        access: GrantedAccess,
+    ) -> Self {
+        if matches!(self.kind, OpenedHandleKind::File { .. })
+            && file_mode == crate::irp::CreateFileMode::Ordinary
+            && self.state.node_mode() == OpenedNodeMode::Direct
+            && matches!(
+                &*self.state.location(),
+                OpenedLocation::DirectoryEntry { .. }
+            )
+            && matches!(self.state.data_transfer_mode(), DataTransferMode::Direct(_))
+            && self.state.create_deletion() == CreateDeletion::Retain
+            && access.as_raw() & (wdk_sys::FILE_READ_DATA | wdk_sys::FILE_WRITE_DATA) != 0
+            && access.regular_file_write_access() != RegularFileWriteAccess::AppendOnly
+        {
+            self.state.retained_share = RetainedShareClass::DirectNamed;
+        }
+        self
+    }
+
+    /// Returns the original share participation without decoding mutable native flags.
+    pub(crate) const fn retained_share(&self) -> RetainedShareClass {
+        self.state.retained_share
+    }
+
     /// Binds the preallocated paging deletion to this exact handle's cleanup. Other paging
     /// control handles may reopen the live link before its owner closes.
     pub(crate) fn arm_paging_file_cleanup_deletion(&self, pending: PendingFileDeletion) {
@@ -1460,8 +1500,7 @@ impl<'owner> OpenedObject<'owner> {
             return Err(DriverError::NotSupported);
         };
         let stream = self.file_control_block();
-        if self.create_deletion() != CreateDeletion::Retain
-            || !matches!(self.data_transfer_mode(), DataTransferMode::Direct(_))
+        if self.retained_share() != RetainedShareClass::DirectNamed
             || stream.is_paging_file()
             || stream.may_have_native_stream_residency()?
         {
@@ -1662,6 +1701,11 @@ impl<'owner> OpenedObject<'owner> {
         begin_file_handle_release(self.fcb);
     }
 
+    /// Returns this exact attached handle's immutable retention contribution.
+    pub(crate) fn retained_share(&self) -> RetainedShareClass {
+        self.handle().retained_share()
+    }
+
     /// Removes this handle's share claim and selects ready link deletions.
     pub(crate) fn release_share_access_for_cleanup(&self) -> FileCleanupDisposition {
         let state = &self.handle().state;
@@ -1670,6 +1714,7 @@ impl<'owner> OpenedObject<'owner> {
             self.file_object.address(),
             &state.location,
             state.release.state(),
+            state.retained_share,
         )
     }
 
@@ -2287,13 +2332,14 @@ fn release_file_share_access(
     file_object: KernelFileObject,
     location: &OpenedLocationLease,
     release: HandleRelease,
+    retained_share: RetainedShareClass,
 ) -> FileCleanupDisposition {
     let owner = file_control_block_owner(fcb);
     let owner = unsafe {
         // SAFETY: The retained FCB reference keeps its owner ledger live for cleanup.
         owner.as_ref()
     };
-    owner.release_share_access(fcb, file_object, location, release)
+    owner.release_share_access(fcb, file_object, location, release, retained_share)
 }
 
 /// Records one handle's cleanup-owned share removal on its retained FCB.
@@ -2341,7 +2387,7 @@ pub(crate) fn abandon_file_control_block(
         // SAFETY: The unpublished FCB remains owned by this ledger until rollback returns.
         owner.as_ref()
     };
-    owner.release_share_access_and_reference(fcb, file_object);
+    owner.release_share_access_and_reference(fcb, file_object, RetainedShareClass::LinkedOnly);
 }
 
 /// Atomically releases a cancelled open's active share claim and final FCB reference.
@@ -2352,13 +2398,14 @@ pub(crate) fn abandon_file_control_block(
 pub(crate) fn release_cancelled_file_control_block(
     fcb: NonNull<FileControlBlock>,
     file_object: KernelFileObject,
+    retained_share: RetainedShareClass,
 ) {
     let owner = file_control_block_owner(fcb);
     let owner = unsafe {
         // SAFETY: The cancelled FILE_OBJECT retains its FCB and owner until close consumes both.
         owner.as_ref()
     };
-    owner.release_share_access_and_reference(fcb, file_object);
+    owner.release_share_access_and_reference(fcb, file_object, retained_share);
 }
 
 /// Returns the ledger pointer stored immutably in one live FCB.

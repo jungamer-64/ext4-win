@@ -341,6 +341,7 @@ impl PendingFileControlBlockClaim {
                 policy.granted_access(),
                 normalized,
             )
+            .map(|handle| handle.with_retained_share(policy.file_mode(), policy.granted_access()))
         })
     }
 
@@ -390,6 +391,7 @@ fn publish_node_stream(
         // SAFETY: The ledger-owned FCB is retained by the open claim being published.
         fcb.as_ref()
     };
+    let retained_share = handle.retained_share();
     let sections = fcb.stream_section_objects().unwrap_or_else(|_| {
         crate::kernel::fatal::KernelWideInconsistency::file_object_context_corruption().bugcheck()
     });
@@ -403,6 +405,7 @@ fn publish_node_stream(
             file_object_flags.raw,
         );
     }
+    fcb.publish_share_attachment(retained_share);
 }
 
 /// Publishes the mounted volume's header-based stream and one per-handle CCB.

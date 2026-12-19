@@ -285,30 +285,34 @@ impl LinkTable {
         }
     }
     /// Publication binds the prevalidated parent/name to its live link authority.
+    fn find_target(&self, target: &FileDeleteTarget) -> Option<usize> {
+        self.slots.iter().enumerate().find_map(|(index, slot)| {
+            let LinkIdentity::Link(link) = &slot.as_ref()?.identity else {
+                return None;
+            };
+            if link.deletion.is_deleted() {
+                return None;
+            }
+            match &link.location {
+                OpenedLocation::DirectoryEntry { parent, name }
+                    if *parent == target.parent() && name == target.name() =>
+                {
+                    Some(index)
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// The legacy publication caller already validated a live link in this actor turn.
     fn target(&self, target: &FileDeleteTarget) -> usize {
-        self.slots
-            .iter()
-            .enumerate()
-            .find_map(|(index, slot)| {
-                let LinkIdentity::Link(link) = &slot.as_ref()?.identity else {
-                    return None;
-                };
-                if link.deletion.is_deleted() {
-                    return None;
-                }
-                match &link.location {
-                    OpenedLocation::DirectoryEntry { parent, name }
-                        if *parent == target.parent() && name == target.name() =>
-                    {
-                        Some(index)
-                    }
-                    _ => None,
-                }
-            })
-            .unwrap_or_else(corruption)
+        self.find_target(target).unwrap_or_else(corruption)
     }
     /// Moves a preallocated removal into link-wide admission only when its owner publishes it.
     fn set_pending(&mut self, pending: PendingFileDeletion) {
+        if pending.target_ref().retained_issuer().is_some() {
+            corruption::<()>();
+        }
         let index = self.target(pending.target_ref());
         let link = self.link_mut(index);
         if matches!(&link.deletion, LinkDeletion::Pending(existing)
@@ -441,6 +445,48 @@ impl OpenedLocations {
     pub(super) fn set_pending(&self, pending: PendingFileDeletion) {
         borrow_mut(self.table.as_ref().unwrap_or_else(corruption).get()).set_pending(pending);
     }
+    /// Publishes the one holder's preallocated retained intent on an unclaimed named link.
+    /// # Errors
+    /// Refuses an existing disposition or another armed link; neither obligation is displaced.
+    pub(super) fn arm_retained_file_delete(
+        &self,
+        pending: PendingFileDeletion,
+    ) -> DriverResult<()> {
+        if pending.target_ref().retained_issuer().is_none() {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        if self.retained_unlink_armed() {
+            return Err(DriverError::DeletePending);
+        }
+        let table = self.table.as_ref().ok_or(DriverError::CannotDelete)?;
+        let mut table = borrow_mut(table.get());
+        let index = table
+            .find_target(pending.target_ref())
+            .ok_or(DriverError::CannotDelete)?;
+        let link = table.link_mut(index);
+        if !matches!(link.deletion, LinkDeletion::Live) {
+            return Err(DriverError::DeletePending);
+        }
+        link.deletion = LinkDeletion::Pending(pending);
+        Ok(())
+    }
+
+    /// A live retained trigger seals all new opens until it cancels or completes.
+    pub(super) fn retained_unlink_armed(&self) -> bool {
+        let Some(table) = &self.table else {
+            return false;
+        };
+        borrow(table.get()).slots.iter().any(|slot| {
+            matches!(
+                slot.as_ref().map(|slot| &slot.identity),
+                Some(LinkIdentity::Link(OpenedLink {
+                    deletion: LinkDeletion::Pending(pending) | LinkDeletion::Removing(pending),
+                    ..
+                })) if pending.target_ref().retained_issuer().is_some()
+            )
+        })
+    }
+
     /// Finishes this exact link's active accounting, then uses only the releasing object's trigger
     /// before any generic legacy deferred-link scan.
     pub(super) fn cleanup_link(

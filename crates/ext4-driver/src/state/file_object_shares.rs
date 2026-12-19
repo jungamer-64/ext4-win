@@ -134,8 +134,31 @@ impl FileObjectShares {
         if status < STATUS_SUCCESS {
             return Err(DriverError::ShareAccessConflict);
         }
-        self.active_handles = next.get();
+        self.record_successful_open(next);
         Ok(next)
+    }
+
+    /// Publishes the active share only after successful native admission.
+    fn record_successful_open(&mut self, next: NonZeroU32) {
+        self.active_handles = next.get();
+    }
+
+    /// Counts a modeled successful native admission without simulating IoCheckShareAccess.
+    /// # Errors
+    /// Returns the same active-share capacity exhaustion as an ordinary admission.
+    #[cfg(test)]
+    pub(super) fn host_admit_share(&mut self) -> DriverResult<()> {
+        let next = self.next_handle_count()?;
+        self.record_successful_open(next);
+        Ok(())
+    }
+
+    /// Retires the modeled active share below the unavailable native callback.
+    #[cfg(test)]
+    pub(super) fn host_retire_share(&mut self, release: HandleRelease) {
+        let (active, releasing) = self.counts_after_cleanup(release);
+        self.active_handles = active;
+        self.releasing_handles = releasing;
     }
 
     /// Checks capacity before native admission can publish a share claim.
@@ -191,6 +214,11 @@ impl FileObjectShares {
     /// Counts all admitted, uncleaned FILE_OBJECTs, including metadata-only opens.
     pub(super) const fn active_handle_count(&self) -> u32 {
         self.active_handles
+    }
+
+    /// Whether all admitted shares are counted in the supplied ready cohort with none releasing.
+    pub(super) const fn all_ready_for_retained_unlink(&self, ready: u32) -> bool {
+        self.active_handles == ready && self.releasing_handles == 0
     }
 
     /// Classifies the admitted handles for a namespace change that would orphan or move them,

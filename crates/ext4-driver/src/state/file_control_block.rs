@@ -85,6 +85,17 @@ impl FileControlBlock {
         // SAFETY: The caller holds the FCB alive through its FILE_OBJECT or another stream pin.
         unsafe { self.owner.as_ref() }.has_allocation_reservation(NonNull::from(self))
     }
+    /// Counts a qualified active share only after its exact native CCB contexts were published.
+    #[expect(
+        unsafe_code,
+        reason = "the attached FILE_OBJECT pins its FCB and owning share ledger"
+    )]
+    pub(crate) fn publish_share_attachment(&self, share: RetainedShareClass) {
+        if share == RetainedShareClass::DirectNamed {
+            // SAFETY: The installed FILE_OBJECT retains this FCB and its owning ledger.
+            unsafe { self.owner.as_ref() }.publish_retained_share_attachment(NonNull::from(self));
+        }
+    }
     /// Updates a native scan-section observation without taking the ledger or stream resources.
     /// # Errors
     /// Returns an unmatched release or section-reference budget exhaustion.
@@ -597,6 +608,8 @@ pub(super) struct FileControlBlockOpenState {
     pub(super) cluster_mobility: ClusterMobility,
     /// Active FILE_OBJECT opens and their separate native sharing constraints.
     pub(super) shares: FileObjectShares,
+    /// Subset of active shares whose attached CCB is qualified, never provisional or cached.
+    ready_retained_shares: u32,
     /// Explicit stream lifetime across handle and cache/mapping residency domains.
     pub(super) lifetime: StreamLifetimeState,
     /// Current selected-link identities, interned while the ledger resource is held.
@@ -611,6 +624,7 @@ impl FileControlBlockOpenState {
             paging_storage: None,
             cluster_mobility: ClusterMobility::Movable,
             shares: FileObjectShares::new(),
+            ready_retained_shares: 0,
             lifetime: StreamLifetimeState::OpenHandles {
                 handles: NonZeroU32::MIN,
                 deferred_leases: 0,
@@ -626,11 +640,21 @@ impl FileControlBlockOpenState {
             && self.shares.active_handle_count() == 0
     }
 
+    /// Checks the single retained-link latch before any new native share preflight.
+    /// # Errors
+    /// Returns DeletePending during either the pending or claimed portion of private unlink.
+    pub(super) fn require_new_share_admission(&self) -> DriverResult<()> {
+        if self.locations.retained_unlink_armed() {
+            return Err(DriverError::DeletePending);
+        }
+        Ok(())
+    }
+
     /// Checks existing-node operation access, then admits the FILE_OBJECT share claim.
     /// # Errors
     /// An existing handle excludes a reserve-filter open. Operation or handle sharing can
-    /// conflict, and the active-handle count can be exhausted. Delete-pending checks belong
-    /// to the selected namespace link, not this share record.
+    /// conflict, and the active-handle count can be exhausted. A private retained unlink also
+    /// seals the inode's share cohort before either native preflight; legacy remains link-local.
     pub(super) fn record_share_access(
         &mut self,
         file_object: KernelFileObject,
@@ -638,6 +662,7 @@ impl FileControlBlockOpenState {
         share_access: ShareAccess,
         share_check: FileControlBlockShareCheck,
     ) -> DriverResult<NonZeroU32> {
+        self.require_new_share_admission()?;
         if let FileControlBlockShareCheck::ExistingNode(policy) = share_check {
             if matches!(policy.oplock_policy, OplockCreatePolicy::ReserveFilter)
                 && self.shares.active_handle_count() != 0
@@ -650,13 +675,44 @@ impl FileControlBlockOpenState {
         self.shares.open(file_object, desired_access, share_access)
     }
 
+    /// A prepared share becomes ready only once its qualified CCB has been attached.
+    pub(super) fn publish_retained_share_attachment(&mut self) {
+        self.ready_retained_shares = self
+            .ready_retained_shares
+            .checked_add(1)
+            .filter(|ready| *ready <= self.shares.active_handle_count())
+            .unwrap_or_else(|| {
+                KernelWideInconsistency::file_object_lifecycle_corruption().bugcheck()
+            });
+    }
+
+    /// Only qualified attached shares may remain; an uncleaned provisional share is not ready.
+    pub(super) const fn retained_cohort_ready(&self) -> bool {
+        self.shares
+            .all_ready_for_retained_unlink(self.ready_retained_shares)
+    }
+
+    /// Removes the exact attached entitlement or an unqualified/unpublished share.
+    pub(super) fn retire_retained_share(&mut self, share: RetainedShareClass) {
+        if share == RetainedShareClass::DirectNamed {
+            self.ready_retained_shares =
+                self.ready_retained_shares
+                    .checked_sub(1)
+                    .unwrap_or_else(|| {
+                        KernelWideInconsistency::file_object_lifecycle_corruption().bugcheck()
+                    });
+        }
+    }
+
     /// Consumes one FILE_OBJECT's unique active-open cleanup obligation.
     pub(super) fn remove_share_access(
         &mut self,
         file_object: KernelFileObject,
         release: HandleRelease,
+        retained_share: RetainedShareClass,
     ) {
         self.cluster_mobility.cleanup(file_object);
+        self.retire_retained_share(retained_share);
         self.shares.cleanup(file_object, release);
     }
 
