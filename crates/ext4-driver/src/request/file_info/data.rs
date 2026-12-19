@@ -353,6 +353,71 @@ struct DataTransferWindows {
     completed: usize,
 }
 
+/// Private bytes captured from one pending write. The file range, current EOF, access,
+/// locks and publication remain specific to each attempt. Only a matching input interval
+/// can skip the native copy. Larger writes replace the window in transfer order.
+pub(crate) struct WriteSnapshot {
+    /// At most one transfer window is retained until this mutation leaves the actor.
+    bytes: DriverVec<u8>,
+    /// A failed or partial input copy never leaves a readable interval.
+    captured: Option<DataTransferWindow>,
+}
+
+impl core::fmt::Debug for WriteSnapshot {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("WriteSnapshot")
+            .field("captured", &self.captured)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WriteSnapshot {
+    /// Empty, cached and rejected writes need no data allocation.
+    pub(crate) const fn new() -> Self {
+        Self {
+            bytes: DriverVec::new(),
+            captured: None,
+        }
+    }
+
+    /// The copy borrows the pending IRP only while filling private storage. Staging may
+    /// suspend after that copy. The core discards the staged prefix on a failed pass.
+    /// # Errors
+    /// Propagates window arithmetic, allocation, input mapping and mutation failures.
+    fn stage(
+        &mut self,
+        total: NonZeroUsize,
+        mut copy: impl FnMut(usize, &mut [u8]) -> DriverResult<()>,
+        mut apply: impl FnMut(usize, &[u8]) -> DriverResult<()>,
+    ) -> DriverResult<usize> {
+        let mut windows = DataTransferWindows::new(total);
+        while let Some(window) = windows.next_window()? {
+            if self.captured != Some(window) {
+                self.captured = None;
+                if self.bytes.len() < window.length() {
+                    self.bytes = DriverVec::new();
+                    self.bytes = DriverVec::try_repeated_copy(0, window.length())?;
+                }
+                let bytes = self
+                    .bytes
+                    .as_mut_slice()
+                    .get_mut(..window.length())
+                    .ok_or(DriverError::InternalInvariantViolation)?;
+                copy(window.offset(), bytes)?;
+                self.captured = Some(window);
+            }
+            let bytes = self
+                .bytes
+                .as_slice()
+                .get(..window.length())
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            apply(window.offset(), bytes)?;
+        }
+        Ok(windows.completed())
+    }
+}
+
 /// Lazily allocated window owned by the direct-read operation across lower completions.
 pub(crate) struct DirectReadScratch {
     /// Driver-owned storage; the caller's output is never used as scratch.
@@ -498,6 +563,7 @@ pub(crate) fn try_retained_write(
     mut request: PendingIrpLease<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
     authority: &RegularFileDataAuthority,
+    snapshot: &mut WriteSnapshot,
     access: &MountedVolumeAccess<'_>,
 ) -> DriverResult<Option<WriteResolution>> {
     let stack = request.prepared_write()?.stack();
@@ -582,24 +648,20 @@ pub(crate) fn try_retained_write(
             .publish(),
         )));
     };
-    let mut windows = DataTransferWindows::new(total);
-    let mut snapshot = DriverVec::try_repeated_copy(0_u8, windows.snapshot_capacity())?;
-    while let Some(window) = windows.next_window()? {
-        let chunk = snapshot
-            .as_mut_slice()
-            .get_mut(..window.length())
-            .ok_or(DriverError::InternalInvariantViolation)?;
-        request
-            .prepared_write()?
-            .copy_window(window.offset(), chunk)?;
-        stage_retained_overwrite(
-            mutation,
-            &loan,
-            range.start().checked_add_len(window.offset())?,
-            chunk,
-            policy,
-        )?;
-    }
+    let input = request.prepared_write()?;
+    snapshot.stage(
+        total,
+        |offset, chunk| input.copy_window(offset, chunk),
+        |offset, chunk| {
+            stage_retained_overwrite(
+                mutation,
+                &loan,
+                range.start().checked_add_len(offset)?,
+                chunk,
+                policy,
+            )
+        },
+    )?;
     Ok(Some(WriteResolution::Mutation(PreparedWritePublication {
         completion: IrpCompletion::from_usize(range.length())?,
         position,
@@ -1210,27 +1272,16 @@ pub(crate) fn write(
     let bytes_written = {
         let total =
             NonZeroUsize::new(range.length()).ok_or(DriverError::InternalInvariantViolation)?;
-        let mut windows = DataTransferWindows::new(total);
-        // A suspended inode read restarts this pass without touching the input.
-        // Keep allocation failure ahead of terminal selection errors as before.
-        let selected = match mutation.file(file_id) {
-            Err(error @ ext4_core::Error::OperationSuspended) => return Err(error.into()),
-            result => result,
-        };
-        let mut snapshot = DriverVec::try_repeated_copy(0_u8, windows.snapshot_capacity())?;
-        let file = selected?;
-        while let Some(window) = windows.next_window()? {
-            let chunk = snapshot
-                .as_mut_slice()
-                .get_mut(..window.length())
-                .ok_or(DriverError::InternalInvariantViolation)?;
-            request
-                .prepared_write()?
-                .copy_window(window.offset(), chunk)?;
-            let chunk_offset = range.start().checked_add_len(window.offset())?;
-            mutation.write_file_range(file, chunk_offset, chunk)?;
-        }
-        windows.completed()
+        let file = mutation.file(file_id)?;
+        let input = request.prepared_write()?;
+        snapshot.stage(
+            total,
+            |offset, chunk| input.copy_window(offset, chunk),
+            |offset, chunk| {
+                let chunk_offset = range.start().checked_add_len(offset)?;
+                Ok(mutation.write_file_range(file, chunk_offset, chunk)?)
+            },
+        )?
     };
     let node = NodeId::File(file_id);
     if let Some(overlay) = super::set::archive_overlay(

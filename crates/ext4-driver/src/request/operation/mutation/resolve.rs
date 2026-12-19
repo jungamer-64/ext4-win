@@ -159,7 +159,7 @@ impl MutationRequestOperation {
     /// Returns an error from request decoding, mutation staging, pre-commit publication
     /// preparation, or cleanup lifecycle validation.
     fn execute_resolve(
-        request: &PreparedMutationRequest,
+        request: &mut PreparedMutationRequest,
         mut state: DriverResolveState<'_>,
         owned: &mut OwnedIrp,
         operations: &mut crate::state::MountedVolumeAccess<'_>,
@@ -172,11 +172,15 @@ impl MutationRequestOperation {
                 ))
             });
         }
-        if let PreparedMutationRequest::DataWrite(authority) = request
+        if let PreparedMutationRequest::DataWrite {
+            authority,
+            snapshot,
+        } = request
             && let Some(resolution) = crate::request::file_info::try_retained_write(
                 owned.request(),
                 mutation,
                 authority,
+                snapshot,
                 operations,
             )?
         {
@@ -195,9 +199,10 @@ impl MutationRequestOperation {
             });
         }
         let preservation = match request {
-            PreparedMutationRequest::DataWrite(
-                crate::request::file_info::RegularFileDataAuthority::Handle,
-            )
+            PreparedMutationRequest::DataWrite {
+                authority: crate::request::file_info::RegularFileDataAuthority::Handle,
+                ..
+            }
             | PreparedMutationRequest::Security(_)
             | PreparedMutationRequest::SetInformation(_)
             | PreparedMutationRequest::SetEa
@@ -259,8 +264,16 @@ impl MutationRequestOperation {
             PreparedMutationRequest::Create { .. } => {
                 Self::execute_create(request, &mut state, owned, operations, mutation)
             }
-            PreparedMutationRequest::DataWrite(authority) => {
-                match crate::request::file_info::write(owned.request(), mutation, authority)? {
+            PreparedMutationRequest::DataWrite {
+                authority,
+                snapshot,
+            } => {
+                match crate::request::file_info::write(
+                    owned.request(),
+                    mutation,
+                    authority,
+                    snapshot,
+                )? {
                     crate::request::file_info::WriteResolution::Complete(completion) => Ok(
                         DriverResolveDisposition::Complete(TopLevelCompletion::Normal(completion)),
                     ),
@@ -493,7 +506,7 @@ impl MutationRequestOperation {
         } = attempt;
         if size_changes.is_none()
             && deletion.is_none()
-            && let PreparedMutationRequest::DataWrite(authority) = &self.request
+            && let PreparedMutationRequest::DataWrite { authority, .. } = &self.request
         {
             let plan = match crate::request::file_info::prepare_write_cache_plan(
                 owned.request(),
@@ -766,7 +779,7 @@ impl MutationRequestOperation {
                         let pending = &mut notifications;
                         move |event| control.observe(pending, event)
                     });
-            let request = &self.request;
+            let request = &mut self.request;
             let mut state = DriverResolveState {
                 paging: self.paging.as_ref(),
                 cleanup_deletion: &mut self.cleanup_deletion,

@@ -197,7 +197,10 @@ impl PreparedMutationRequest {
                     owned.request(),
                     access,
                 )
-                .map(Self::DataWrite)
+                .map(|authority| Self::DataWrite {
+                    authority,
+                    snapshot: crate::request::file_info::WriteSnapshot::new(),
+                })
             }
             MutationRequestKind::SetSecurity => access.identity_snapshot().map(Self::Security),
             MutationRequestKind::SetInformation => {
@@ -251,7 +254,7 @@ impl PreparedMutationRequest {
             Self::Relocation(_) => MutationRequestKind::MoveFile,
             Self::MarkVolumeDirty => MutationRequestKind::MarkVolumeDirty,
             Self::ZeroOnDeallocation => MutationRequestKind::SetZeroOnDeallocation,
-            Self::DataWrite(_) => MutationRequestKind::Write,
+            Self::DataWrite { .. } => MutationRequestKind::Write,
             Self::Frozen { operation, .. } => match operation {
                 FrozenOperation::EnableVerity => MutationRequestKind::EnableVerity,
                 FrozenOperation::Sparse(_) => MutationRequestKind::SetSparse,
@@ -272,7 +275,7 @@ impl PreparedMutationRequest {
 
     /// Reports whether this write owns cleanup-independent paging stream authority.
     const fn is_paging(&self) -> bool {
-        matches!(self, Self::DataWrite(authority) if authority.is_paging())
+        matches!(self, Self::DataWrite { authority, .. } if authority.is_paging())
     }
 }
 
@@ -906,7 +909,7 @@ impl MutationRequestOperation {
             PreparedMutationRequest::Relocation(_) => false,
             PreparedMutationRequest::MarkVolumeDirty => false,
             PreparedMutationRequest::ZeroOnDeallocation => false,
-            PreparedMutationRequest::DataWrite(authority) => {
+            PreparedMutationRequest::DataWrite { authority, .. } => {
                 !authority.is_paging()
                     && !owned
                         .request()

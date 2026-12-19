@@ -21,14 +21,15 @@ pub(super) fn prepare(
         PreparedMutationRequest::Create { .. } => {
             existing.and_then(|open| open.reset_target().map(|(node, _)| node))
         }
-        PreparedMutationRequest::DataWrite(
-            crate::request::file_info::RegularFileDataAuthority::Paging(lease),
-        ) => Some(owned.request().with_active(|active| {
+        PreparedMutationRequest::DataWrite {
+            authority: crate::request::file_info::RegularFileDataAuthority::Paging(lease),
+            ..
+        } => Some(owned.request().with_active(|active| {
             Ok::<_, DriverError>(NodeId::File(
                 lease.file(active.current_stack()?.file_object()?)?,
             ))
         })?),
-        PreparedMutationRequest::DataWrite(_)
+        PreparedMutationRequest::DataWrite { .. }
         | PreparedMutationRequest::SetInformation(_)
         | PreparedMutationRequest::SetEa
         | PreparedMutationRequest::Security(_)
@@ -282,9 +283,10 @@ mod tests {
             assert!(compares_xattrs(&request, &mut decode));
         }
         for request in [
-            PreparedMutationRequest::DataWrite(
-                crate::request::file_info::RegularFileDataAuthority::Handle,
-            ),
+            PreparedMutationRequest::DataWrite {
+                authority: crate::request::file_info::RegularFileDataAuthority::Handle,
+                snapshot: crate::request::file_info::WriteSnapshot::new(),
+            },
             PreparedMutationRequest::SetReparsePoint,
             PreparedMutationRequest::DeleteReparsePoint,
             PreparedMutationRequest::DirectoryCasefold {
