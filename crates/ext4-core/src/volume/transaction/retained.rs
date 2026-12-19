@@ -154,7 +154,7 @@ pub struct RetainedFile {
     /// The exact incarnation originally admitted with the last link.
     generation: InodeGeneration,
     /// Authenticated tracker location made durable as part of final unlink.
-    slot: RetainedSlot,
+    tracking: RetainedTracking,
     /// Immutable, optional local attribute profile selected before final unlink.
     attribute: Option<Box<RetainedAttributeProfile>>,
 }
@@ -167,6 +167,13 @@ pub struct RetainedFileReclaim {
     file: RetainedFile,
     /// Legitimate changes to this inode, including reclaim, advance this checked version.
     version: ResourceVersion,
+}
+
+/// The chain has no stable predecessor. Reclaim finds it in the committing epoch.
+#[derive(Debug)]
+enum RetainedTracking {
+    File(RetainedSlot),
+    Chain,
 }
 
 #[derive(Debug)]
