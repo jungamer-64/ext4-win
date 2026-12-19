@@ -4,7 +4,6 @@ use crate::disk::block::{BlockAddress, BlockSize};
 use crate::disk::endian::{DiskOffset, le_u32};
 use crate::disk::storage::OperationDevice;
 use crate::disk_format::extent::{ExtentTreeContext, exact_initialized_single_root_origin};
-use crate::disk_format::inode::record::INODE_DTIME_OFFSET;
 use crate::disk_format::inode::{
     Ext4LinkCount, FileAllocationSize, Inode, InodeGeneration, InodeId, InodeKind, InodeStorage,
 };
@@ -151,10 +150,7 @@ impl ValidatedOrphanInventory {
             let raw = volume
                 .read_allocated_inode_record(inode)?
                 .ok_or(Error::InvalidOrphanTracking)?;
-            let next = match le_u32(raw.bytes(), DiskOffset::new(INODE_DTIME_OFFSET))? {
-                0 => None,
-                value => Some(InodeId::try_from(value).map_err(|_| Error::InvalidOrphanTracking)?),
-            };
+            let next = raw.orphan_successor()?;
             inventory.insert(
                 volume,
                 TrackedOrphan {
@@ -302,7 +298,7 @@ impl OrphanRecoveryQueue {
 /// Rejects protected metadata inodes before interpreting tracker contents as recovery authority.
 /// # Errors
 /// Returns an orphan-tracking error for reserved, special, or out-of-range identities.
-fn validate_recovery_identity(
+pub(super) fn validate_recovery_identity(
     superblock: Superblock,
     inode: InodeId,
     special: Option<InodeId>,

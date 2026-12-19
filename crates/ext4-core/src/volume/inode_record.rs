@@ -149,6 +149,8 @@ pub(super) enum StagedInodeRecord {
     Deleted(DeletedInodeRecord),
     /// Allocated orphan whose remaining storage still requires recovery.
     Recovering(RecoverableOrphanInode),
+    /// A chain splice changes the journal image without consuming the predecessor's I/O version.
+    ChainLink(RawInodeRecord<Vec<u8>>),
 }
 
 impl From<LiveInodeRecord> for StagedInodeRecord {
@@ -949,6 +951,7 @@ impl StagedInodeRecord {
             Self::Deleted(record) => Self::Deleted(DeletedInodeRecord {
                 raw: record.raw.try_clone_record()?,
             }),
+            Self::ChainLink(raw) => Self::ChainLink(raw.try_clone_record()?),
             Self::Recovering(record) => Self::Recovering(record.try_clone()?),
         })
     }
@@ -959,6 +962,7 @@ impl StagedInodeRecord {
             Self::Live(record) => record.raw.id(),
             Self::Attribute(record) => record.raw.id(),
             Self::Deleted(record) => record.raw.id(),
+            Self::ChainLink(raw) => raw.id(),
             Self::Recovering(record) => record.raw().id(),
         }
     }
@@ -969,7 +973,9 @@ impl StagedInodeRecord {
     pub(super) fn live(&self) -> Result<&LiveInodeRecord> {
         match self {
             Self::Live(record) => Ok(record),
-            Self::Deleted(_) | Self::Recovering(_) | Self::Attribute(_) => Err(Error::InvalidInode),
+            Self::Deleted(_) | Self::ChainLink(_) | Self::Recovering(_) | Self::Attribute(_) => {
+                Err(Error::InvalidInode)
+            }
         }
     }
 
@@ -991,6 +997,7 @@ impl StagedInodeRecord {
             Self::Live(record) => record.raw.refresh_checksum(superblock),
             Self::Attribute(record) => record.raw.refresh_checksum(superblock),
             Self::Deleted(record) => record.raw.refresh_checksum(superblock),
+            Self::ChainLink(raw) => raw.refresh_checksum(superblock),
             Self::Recovering(record) => record.raw_mut().refresh_checksum(superblock),
         }
     }
@@ -1001,6 +1008,7 @@ impl StagedInodeRecord {
             Self::Live(record) => record.raw,
             Self::Attribute(record) => record.raw,
             Self::Deleted(record) => record.raw,
+            Self::ChainLink(raw) => raw,
             Self::Recovering(RecoverableOrphanInode::Unlinked(raw)) => raw,
             Self::Recovering(RecoverableOrphanInode::Truncating(record)) => record.raw,
         };
@@ -1622,6 +1630,18 @@ impl RecoverableOrphanInode {
 }
 
 impl<Bytes: AsRef<[u8]>> RawInodeRecord<Bytes> {
+    /// Decodes i_dtime only while the record belongs to the fallback orphan chain.
+    /// # Errors
+    /// Rejects a missing field or an invalid nonzero inode number.
+    pub(super) fn orphan_successor(&self) -> Result<Option<InodeId>> {
+        match le_u32(self.bytes.as_ref(), DiskOffset::new(INODE_DTIME_OFFSET))? {
+            0 => Ok(None),
+            value => InodeId::try_from(value)
+                .map(Some)
+                .map_err(|_| Error::InvalidOrphanTracking),
+        }
+    }
+
     /// Borrows the declared inode-body attribute region under either owned or read-ahead storage.
     /// # Errors
     /// Rejects truncated or out-of-record extra-field declarations.

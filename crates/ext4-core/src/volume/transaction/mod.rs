@@ -467,6 +467,10 @@ impl core::fmt::Debug for MutationResolvePass<'_, '_, '_> {
 
 /// Only a pass with persistent work may enter the intent queue.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the ordinary write path transfers the complete journal plan into reservation without an additional fallible allocation"
+)]
 pub enum MutationResolution {
     /// Validated successfully without a data or metadata change.
     Unchanged,

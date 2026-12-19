@@ -3078,17 +3078,12 @@ impl LegacyOrphanHeadAdvance {
     /// # Errors
     /// Rejects changed mounted or serialized head state, an invalid successor, or a primary
     /// image that cannot be encoded, checksummed and reparsed under the recovery policy.
-    pub(crate) fn stage(self, base: Superblock, raw: &mut [u8]) -> Result<Superblock> {
-        let offset = disk_offset(LAST_ORPHAN_OFFSET);
-        if base.last_orphan() != Some(self.expected)
-            || le_u32(raw, offset)? != self.expected.as_u32()
-            || self.next.is_some_and(|next| {
-                next == self.expected || next.as_u32() > base.inode_count().as_u32()
-            })
-        {
-            return Err(Error::InvalidOrphanTracking);
-        }
-        put_le_u32(raw, offset, self.next.map_or(0, InodeId::as_u32))?;
+    pub(crate) fn stage(self, mut base: Superblock, raw: &mut [u8]) -> Result<Superblock> {
+        let change = OrphanHeadChange {
+            expected: Some(self.expected),
+            next: self.next,
+        };
+        change.encode(&mut base, raw)?;
         Superblock::refresh_checksum(raw)?;
         Superblock::parse_orphan_cleanup(raw)
     }
@@ -3097,6 +3092,8 @@ impl LegacyOrphanHeadAdvance {
 /// Metadata to merge at the current publication and serialize into the same journal transaction.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SuperblockUpdate {
+    /// The expected head guards both the epoch projection and journal postimage.
+    pub(crate) orphan_head: Option<OrphanHeadChange>,
     /// Sum of the transactions' group changes, needed during allocation admission.
     pub(crate) clusters: FreeClusterDelta,
     /// Sum of allocated and retired inode slots.
@@ -3107,9 +3104,48 @@ pub(crate) struct SuperblockUpdate {
     pub(crate) mark_error: bool,
 }
 
+/// One insertion or removal in the fallback chain, checked against the committed head.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OrphanHeadChange {
+    /// Head observed while reading the affected links.
+    pub(crate) expected: Option<InodeId>,
+    /// First remaining inode, or the newly unlinked inode.
+    pub(crate) next: Option<InodeId>,
+}
+
+impl OrphanHeadChange {
+    /// # Errors
+    /// Rejects stale, self-referencing or out-of-range head changes.
+    fn apply(self, base: &mut Superblock) -> Result<()> {
+        if base.last_orphan != self.expected
+            || self.next == self.expected
+            || self
+                .next
+                .is_some_and(|id| id.as_u32() > base.inode_count().as_u32())
+        {
+            return Err(Error::InvalidOrphanTracking);
+        }
+        base.last_orphan = self.next;
+        Ok(())
+    }
+
+    /// The caller refreshes the checksum after all primary edits.
+    /// # Errors
+    /// Rejects an invalid transition or a serialized head that differs from the epoch.
+    fn encode(self, base: &mut Superblock, raw: &mut [u8]) -> Result<()> {
+        let offset = disk_offset(LAST_ORPHAN_OFFSET);
+        if le_u32(raw, offset)? != self.expected.map_or(0, InodeId::as_u32) {
+            return Err(Error::InvalidOrphanTracking);
+        }
+        self.apply(base)?;
+        put_le_u32(raw, offset, self.next.map_or(0, InodeId::as_u32))
+    }
+}
+
 impl SuperblockUpdate {
     /// Inode-only changes need no primary block write until a counter or label changes.
     pub(crate) const EMPTY: Self = Self {
+        orphan_head: None,
         clusters: FreeClusterDelta::ZERO,
         inodes: 0,
         label: None,
@@ -3118,13 +3154,20 @@ impl SuperblockUpdate {
 
     /// Only changes to primary fields require the volume metadata intent.
     pub(crate) fn required(self) -> bool {
-        !self.clusters.is_zero() || self.inodes != 0 || self.label.is_some() || self.mark_error
+        self.orphan_head.is_some()
+            || !self.clusters.is_zero()
+            || self.inodes != 0
+            || self.label.is_some()
+            || self.mark_error
     }
 
     /// Applies the same checked deltas to a private recovery view or the current epoch.
     /// # Errors
     /// Rejects counters outside the mounted geometry before publication.
     pub(crate) fn apply(self, mut base: Superblock) -> Result<Superblock> {
+        if let Some(change) = self.orphan_head {
+            change.apply(&mut base)?;
+        }
         base.apply_free_cluster_delta(self.clusters)?;
         base.apply_free_inode_delta(self.inodes)?;
         if let Some(label) = self.label {
@@ -3145,6 +3188,9 @@ impl SuperblockUpdate {
         raw: &mut [u8],
         seconds: Option<u64>,
     ) -> Result<()> {
+        if let Some(change) = self.orphan_head {
+            change.encode(&mut base, raw)?;
+        }
         base.apply_free_cluster_delta_to_raw(raw, self.clusters)?;
         if self.inodes != 0 {
             base.free_inodes_count =

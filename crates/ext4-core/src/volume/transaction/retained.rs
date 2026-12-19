@@ -9,7 +9,7 @@ use crate::disk_format::inode::{
     InodeStorage,
 };
 use crate::disk_format::orphan::OrphanBlockContext;
-use crate::disk_format::superblock::{JournalMode, MetadataChecksum};
+use crate::disk_format::superblock::{JournalMode, OrphanHeadChange};
 use crate::disk_format::xattr::{
     InodeXattrSet, XattrName, XattrNamespace, XattrValue, parse_inline_xattrs,
     serialize_inline_xattrs,
@@ -415,10 +415,11 @@ impl RetainedFile {
         if raw.generation()? != self.generation {
             return Err(Error::InvalidInode);
         }
-        let bytes = self.slot.read_image(volume)?;
-        self.slot
-            .context
-            .require_inode(&bytes, self.slot.block, self.slot.index, self.inode)?;
+        if let RetainedTracking::File(slot) = &self.tracking {
+            let bytes = slot.read_image(volume)?;
+            slot.context
+                .require_inode(&bytes, slot.block, slot.index, self.inode)?;
+        }
         let data = plain_payload(&raw, volume.superblock)?;
         let inline = raw.inline_xattr_region()?;
         let attribute_present = inline.iter().any(|byte| *byte != 0);
@@ -492,28 +493,22 @@ fn plain_payload(raw: &RawInodeRecord<Vec<u8>>, superblock: Superblock) -> Resul
     })
 }
 
-/// Authenticates the entire admitted tracker run and reserves the first vacant slot postimage.
+/// A full or absent orphan file selects the fallback chain. A corrupt file never does.
 /// # Errors
-/// Rejects an unsupported session, malformed or full tracker, existing entry or failed image read.
-fn vacant_slot(volume: &mut EpochReadView<'_, '_>, inode: InodeId) -> Result<RetainedSlotImage> {
+/// Rejects an inactive session, duplicate orphan, malformed tracker or failed image read.
+fn vacant_slot(
+    volume: &mut EpochReadView<'_, '_>,
+    inode: InodeId,
+) -> Result<Option<RetainedSlotImage>> {
     let superblock = volume.superblock;
-    let tracker = superblock
-        .orphan_file()
-        .filter(|tracker| tracker.present)
-        .ok_or(Error::UnsupportedWriteFeature)?;
-    let writable_journal = match superblock.journal_mode() {
-        JournalMode::None => false,
-        JournalMode::External(_) => true,
-        JournalMode::Internal(_) => {
-            superblock.block_size().bytes() == 4096 && superblock.permits_orphan_cleanup()
-        }
-    };
-    if !writable_journal
-        || superblock.metadata_checksum() != MetadataChecksum::Crc32c
-        || superblock.blocks_per_cluster().as_u32() != 1
-        || superblock.has_internal_quotas()
-    {
+    if superblock.journal_mode() == JournalMode::None || !superblock.permits_orphan_cleanup() {
         return Err(Error::UnsupportedWriteFeature);
+    }
+    let Some(tracker) = superblock.orphan_file() else {
+        return Ok(None);
+    };
+    if !tracker.present {
+        return Err(Error::InvalidOrphanTracking);
     }
     let layout = OrphanFileLayout::load(volume, tracker.inode)?;
     let context = layout.context();
@@ -549,21 +544,18 @@ fn vacant_slot(volume: &mut EpochReadView<'_, '_>, inode: InodeId) -> Result<Ret
         }
         Ok(())
     })?;
-    result.ok_or(Error::NoSpace)
+    Ok(result)
 }
 
 impl MutationResolvePass<'_, '_, '_> {
     /// Removes the sole name of a plain empty or initialized one-block regular file while retaining it.
     /// The supplied current name must still denote the previously opened allocation.
     /// Only publishing the resulting durable mutation yields a RetainedFile.
-    /// This limited portable lane requires a checksummed orphan file and a writable external
-    /// journal or supported 4 KiB internal journal. It excludes quotas, BIGALLOC, file protection,
-    /// external or value-inode xattrs and special attributes. The optional sole local user attribute
-    /// must fit the inode body and either be absent or already have its exact declared value.
-    /// Internal admission also requires capacity for orphan recovery.
+    /// An active orphan file takes priority over the fallback chain. A single journal
+    /// commit publishes the directory edit, zero link count and recovery pointer.
     /// # Errors
-    /// Rejects an unsupported profile, foreign mount, changed incarnation or name, non-final link,
-    /// full or invalid tracker, or failure staging the inode, directory or one journal block.
+    /// Rejects an unsupported file, foreign mount, changed incarnation or name, non-final link,
+    /// invalid tracker or failure staging the inode, directory or recovery metadata.
     pub fn retain_final_file_link(
         &mut self,
         parent: TransactionDirectory,
@@ -608,20 +600,33 @@ impl MutationResolvePass<'_, '_, '_> {
                 }
                 None
             };
-            let mut image = vacant_slot(&mut pass.mutation.volume, inode)?;
+            let slot = vacant_slot(&mut pass.mutation.volume, inode)?;
             let removed = pass.remove_directory_entry(parent.inode(), name)?;
             if removed.inode() != inode {
                 return Err(Error::StaleReadContext);
             }
-            image.slot.context.insert(
-                &mut image.bytes,
-                image.slot.block,
-                image.slot.index,
-                inode,
-            )?;
-            pass.mutation
-                .stage_retained_tracker_write(&image.slot, image.bytes)?;
-            let record = record.into_retained_orphan(pass.now)?;
+            let mut record = record.into_retained_orphan(pass.now)?;
+            let tracking = if let Some(mut image) = slot {
+                image.slot.context.insert(
+                    &mut image.bytes,
+                    image.slot.block,
+                    image.slot.index,
+                    inode,
+                )?;
+                pass.mutation
+                    .stage_retained_tracker_write(&image.slot, image.bytes)?;
+                RetainedTracking::File(image.slot)
+            } else {
+                let head = pass.mutation.volume.superblock.last_orphan();
+                record
+                    .raw_mut()
+                    .set_deletion_time(head.map_or(0, InodeId::as_u32))?;
+                pass.mutation.primary.orphan_head = Some(OrphanHeadChange {
+                    expected: head,
+                    next: Some(inode),
+                });
+                RetainedTracking::Chain
+            };
             pass.mutation
                 .inode_updates
                 .finish_retained_edit(edit, record)?;
@@ -631,7 +636,7 @@ impl MutationResolvePass<'_, '_, '_> {
                         mount,
                         inode,
                         generation,
-                        slot: image.slot,
+                        tracking,
                         attribute,
                     },
                     node_updates: Vec::new(),
@@ -712,12 +717,15 @@ impl MutationResolvePass<'_, '_, '_> {
                 return Err(Error::StaleReadContext);
             }
             let mut payload = file.load(&mut pass.mutation.volume)?;
-            let mut bytes = file.slot.read_image(&mut pass.mutation.volume)?;
-            file.slot
-                .context
-                .remove(&mut bytes, file.slot.block, file.slot.index, file.inode)?;
-            pass.mutation
-                .stage_retained_tracker_write(&file.slot, bytes)?;
+            match &file.tracking {
+                RetainedTracking::File(slot) => {
+                    let mut bytes = slot.read_image(&mut pass.mutation.volume)?;
+                    slot.context
+                        .remove(&mut bytes, slot.block, slot.index, file.inode)?;
+                    pass.mutation.stage_retained_tracker_write(slot, bytes)?;
+                }
+                RetainedTracking::Chain => pass.mutation.splice_chain(payload.record.raw())?,
+            }
             if let RetainedData::Initialized { block, .. } = payload.data {
                 pass.mutation.release_cluster_reference(block)?;
             }
@@ -749,6 +757,59 @@ impl MutationResolvePass<'_, '_, '_> {
 }
 
 impl MetadataMutation<'_, '_> {
+    /// Only the current epoch knows which retained inode precedes this one. A non-head
+    /// splice journals that predecessor's checksum and pointer with the victim's retirement.
+    /// # Errors
+    /// Rejects a missing victim, invalid chain, or another edit of the predecessor.
+    fn splice_chain(&mut self, victim: &RawInodeRecord<Vec<u8>>) -> Result<()> {
+        let superblock = self.volume.superblock;
+        let head = superblock.last_orphan();
+        let next = victim.orphan_successor()?;
+        let validate = |id| {
+            crate::volume::orphan::validate_recovery_identity(
+                superblock,
+                id,
+                superblock.orphan_file().map(|file| file.inode),
+            )
+        };
+        if let Some(id) = next {
+            validate(id)?;
+            if id == victim.id() {
+                return Err(Error::InvalidOrphanTracking);
+            }
+        }
+        if head == Some(victim.id()) {
+            self.primary.orphan_head = Some(OrphanHeadChange {
+                expected: head,
+                next,
+            });
+            return Ok(());
+        }
+        let mut cursor = head;
+        let mut seen = Vec::new();
+        while let Some(id) = cursor {
+            validate(id)?;
+            if Some(id) == next || seen.contains(&id) {
+                return Err(Error::InvalidOrphanTracking);
+            }
+            seen.try_push(id)?;
+            let raw = self
+                .volume
+                .read_allocated_inode_record(id)?
+                .ok_or(Error::InvalidOrphanTracking)?;
+            let RecoverableOrphanInode::Unlinked(mut raw) = RecoverableOrphanInode::parse(raw)?
+            else {
+                return Err(Error::InvalidOrphanTracking);
+            };
+            cursor = raw.orphan_successor()?;
+            if cursor == Some(victim.id()) {
+                raw.set_deletion_time(next.map_or(0, InodeId::as_u32))?;
+                return self.inode_updates.insert(StagedInodeRecord::ChainLink(raw));
+            }
+        }
+        Err(Error::InvalidOrphanTracking)
+    }
+
     /// Sends a complete tracker image through the same journal resource and publication as the inode.
     /// No tracker slot is independently committed and the first lane stages at most one per block.
     /// # Errors

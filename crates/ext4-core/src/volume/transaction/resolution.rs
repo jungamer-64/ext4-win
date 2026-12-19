@@ -23,6 +23,7 @@ fn metadata_update_kind(
         }
         StagedInodeRecord::Deleted(_) => Some(MetadataUpdateKind::Retired),
         StagedInodeRecord::Live(_)
+        | StagedInodeRecord::ChainLink(_)
         | StagedInodeRecord::Recovering(_)
         | StagedInodeRecord::Attribute(_) => None,
     }
@@ -96,6 +97,10 @@ impl MetadataMutation<'_, '_> {
                 .inode_updates
                 .record_at(index)
                 .ok_or(Error::InvalidInode)?;
+            if matches!(inode, StagedInodeRecord::ChainLink(_)) {
+                // Block dependencies above serialize splices with data writes and other splices.
+                continue;
+            }
             let inode_id = inode.id();
             match metadata_update_kind(inode, &self.volume.superblock) {
                 Some(MetadataUpdateKind::Live) => {

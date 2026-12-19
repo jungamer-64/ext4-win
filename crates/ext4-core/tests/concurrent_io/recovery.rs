@@ -1892,6 +1892,74 @@ fn original_retain_identity_cannot_take_same_name_after_ordinary_inode_reuse() -
 }
 
 #[test]
+fn chained_reclaim_splices_a_non_head_without_revoking_its_predecessor() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let free = fixture.epoch.geometry().free_cluster_count().as_u64();
+    let mut owners = Vec::new();
+    for name in [b"concurrent-a", b"concurrent-b"] {
+        let parent = DirectoryNodeId::ROOT;
+        let name = Ext4Name::new(name)?;
+        let origin = fixture.read(|pass| pass.open_retained_link_identity(parent, &name))?;
+        let (owner, checkpoint) = publish_test_retention(&mut fixture, parent, &name, &origin)?;
+        fixture.epoch = fixture.disk.checkpoint_mutation(
+            &mut fixture.coordinator,
+            &mut fixture.cache,
+            fixture.epoch,
+            checkpoint,
+        )?;
+        owners.push(owner);
+    }
+    let [a, b]: [RetainedFile; 2] = owners
+        .try_into()
+        .map_err(|_| Error::InvalidOrphanTracking)?;
+    let link = fixture_inode_offset(&fixture.disk, NodeId::File(fixture.b))?
+        .checked_add(20)
+        .ok_or(Error::DeviceRange)?;
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, link)?,
+        NodeId::File(fixture.a).inode().as_u32()
+    );
+    let a = a
+        .into_reclaim(&fixture.coordinator)
+        .map_err(|(error, _)| error)?;
+    let b = b
+        .into_reclaim(&fixture.coordinator)
+        .map_err(|(error, _)| error)?;
+    fixture.mutate(|pass| pass.reclaim_retained_file(&a))?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, link)?, 0);
+    fixture.mutate(|pass| pass.reclaim_retained_file(&b))?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, 1256)?, 0);
+    assert_eq!(
+        fixture.epoch.geometry().free_cluster_count().as_u64(),
+        free.checked_add(2).ok_or(Error::DeviceRange)?
+    );
+    fixture.remount()
+}
+
+#[test]
+fn restart_replays_chained_retention_before_orphan_recovery() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let root = DirectoryNodeId::ROOT;
+    let name = Ext4Name::new(b"concurrent-a")?;
+    let origin = fixture.read(|pass| pass.open_retained_link_identity(root, &name))?;
+    let free = fixture.epoch.geometry().free_cluster_count().as_u64();
+    let (_owner, _checkpoint) = publish_test_retention(&mut fixture, root, &name, &origin)?;
+    fixture.remount()?;
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, 1256)?, 0);
+    assert_eq!(
+        fixture.epoch.geometry().free_cluster_count().as_u64(),
+        free.checked_add(1).ok_or(Error::DeviceRange)?
+    );
+    fixture.read(|pass| {
+        assert!(matches!(
+            pass.lookup_child(root, &name)?,
+            ChildLookup::NotFound
+        ));
+        Ok(())
+    })
+}
+
+#[test]
 fn restart_before_retained_checkpoint_replays_then_reclaims_the_orphan() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let inode = fixture.b;

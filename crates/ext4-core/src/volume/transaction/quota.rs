@@ -211,7 +211,12 @@ impl MetadataMutation<'_, '_> {
                     &self.xattr_updates,
                 )?),
                 StagedInodeRecord::Deleted(_) => None,
-                StagedInodeRecord::Recovering(_) | StagedInodeRecord::Attribute(_) => continue,
+                StagedInodeRecord::Recovering(record) => Some(InodeCharge::read(
+                    record.raw(),
+                    &mut self.volume,
+                    &self.xattr_updates,
+                )?),
+                StagedInodeRecord::ChainLink(_) | StagedInodeRecord::Attribute(_) => continue,
             };
             let predecessor = self.volume.read_allocated_inode_record(id)?;
             let before = match predecessor {
@@ -303,7 +308,8 @@ impl InodeCharge {
         xattrs: &StagedBlocks,
     ) -> Result<Self> {
         let superblock = volume.superblock;
-        let inode = raw.parse()?;
+        let inode =
+            crate::disk_format::inode::InodeData::parse(raw.id(), raw.bytes(), raw.encoding)?;
         let mut inodes = 1_usize;
         if superblock.attribute_value_storage() == xattr_storage::AttributeValueStorage::Inodes {
             let body = xattr_storage::parse_inline_xattrs(raw.inline_xattr_region()?)?;
