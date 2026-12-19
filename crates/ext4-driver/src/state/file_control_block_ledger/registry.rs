@@ -384,7 +384,7 @@ mod index_tests {
         };
         let deactivate = |handle: &OpenedLocationLease| {
             let _guard = ledger.lock.acquire();
-            handle.cleanup();
+            assert!(handle.cleanup(None).is_none());
         };
 
         let first = open(b"shared")?;

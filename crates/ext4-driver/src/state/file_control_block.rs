@@ -79,6 +79,12 @@ impl FileControlBlock {
         };
         owner.allocation_release_needed(NonNull::from(self))
     }
+    /// Checks whether any active open still owns a Windows allocation reservation.
+    #[expect(unsafe_code, reason = "the live FCB pins its owning ledger")]
+    pub(super) fn has_allocation_reservation(&self) -> bool {
+        // SAFETY: The caller holds the FCB alive through its FILE_OBJECT or another stream pin.
+        unsafe { self.owner.as_ref() }.has_allocation_reservation(NonNull::from(self))
+    }
     /// Updates a native scan-section observation without taking the ledger or stream resources.
     /// # Errors
     /// Returns an unmatched release or section-reference budget exhaustion.

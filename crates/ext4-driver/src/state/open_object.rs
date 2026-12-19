@@ -48,6 +48,16 @@ pub(crate) struct FileDeleteTarget {
     parent: DirectoryNodeId,
     /// Exact ext4 link name that must still resolve to the opened inode.
     name: Ext4Name,
+    /// Only private owner-bound disposition uses this; legacy targets hold no issuer.
+    retained: Option<Box<RetainedCleanupIntent>>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct RetainedCleanupIntent {
+    /// Compared only as an identity while this link's accepting FILE_OBJECT owns Cleanup.
+    issuer: KernelFileObject,
+    /// Exact committed inode incarnation and mount, not an independent namespace authority.
+    origin: ext4_core::RetainedLinkIdentity,
 }
 
 impl FileDeleteTarget {
@@ -59,6 +69,16 @@ impl FileDeleteTarget {
     /// Returns the exact ext4 link name selected for deletion.
     pub(crate) const fn name(&self) -> &Ext4Name {
         &self.name
+    }
+
+    /// The selected FILE_OBJECT owns the early-unlink trigger. The address is never dereferenced.
+    pub(super) fn retained_issuer(&self) -> Option<KernelFileObject> {
+        self.retained.as_ref().map(|intent| intent.issuer)
+    }
+
+    /// Borrowed only after Cleanup exclusively claims this heap-stable Removing target.
+    pub(crate) fn retained_origin(&self) -> Option<&ext4_core::RetainedLinkIdentity> {
+        self.retained.as_ref().map(|intent| &intent.origin)
     }
 }
 
@@ -79,6 +99,21 @@ impl PendingFileDeletion {
     /// the deletion target are separate fallible allocations.
     pub(crate) fn try_from_disposition(location: &OpenedLocation) -> DriverResult<Self> {
         Self::try_from_location(location, FileDeletionCause::Disposition)
+    }
+
+    /// Prepares one private owner-bound disposition after the exact open has been authorized.
+    /// # Errors
+    /// Rejects a non-name location and any failure allocating the stable target and issuer receipt.
+    pub(super) fn try_from_retained_disposition(
+        location: &OpenedLocation,
+        issuer: KernelFileObject,
+        origin: ext4_core::RetainedLinkIdentity,
+    ) -> DriverResult<Self> {
+        let mut pending = Self::try_from_disposition(location)?;
+        pending.target.retained = Some(memory::boxed_try_with(|| {
+            Ok(RetainedCleanupIntent { issuer, origin })
+        })?);
+        Ok(pending)
     }
 
     /// Copies a mandatory delete-on-close target into stable link-owned storage.
@@ -127,7 +162,13 @@ impl PendingFileDeletion {
     ) -> DriverResult<Self> {
         let name = name.try_to_owned_name()?;
         Ok(Self {
-            target: memory::boxed_try_with(|| Ok(FileDeleteTarget { parent, name }))?,
+            target: memory::boxed_try_with(|| {
+                Ok(FileDeleteTarget {
+                    parent,
+                    name,
+                    retained: None,
+                })
+            })?,
             cause,
         })
     }
@@ -171,7 +212,7 @@ pub(crate) struct LinkDeletionInformation {
 pub(crate) enum FileCleanupDisposition {
     /// Other active handles remain or no deletion is pending.
     Retained,
-    /// This was the final active handle and must remove the selected namespace link.
+    /// This cleanup acquired exact removal authority under the selected link's trigger.
     Delete(NonNull<FileDeleteTarget>),
 }
 
@@ -1403,12 +1444,47 @@ impl<'owner> OpenedObject<'owner> {
         self.handle().state.normalized_name_access.require()
     }
 
-    /// Copies this handle's exact deletable location into stable link-owned storage.
+    /// Binds this opened link to a legacy or privately authorized same-object cleanup trigger.
     /// # Errors
-    ///
-    /// Returns cannot-delete for root or file-reference handles, or an allocation failure.
-    pub(crate) fn prepare_pending_deletion(&self) -> DriverResult<PendingFileDeletion> {
-        PendingFileDeletion::try_from_disposition(&self.location())
+    /// Rejects non-name locations, a retained trigger without DELETE or an exact direct regular
+    /// allocation, and allocation failure before the disposition becomes visible.
+    pub(crate) fn prepare_pending_deletion(
+        &self,
+        retained: Option<ext4_core::RetainedLinkIdentity>,
+    ) -> DriverResult<PendingFileDeletion> {
+        let Some(origin) = retained else {
+            return PendingFileDeletion::try_from_disposition(&self.location());
+        };
+        self.require_delete_access()?;
+        let NodeId::File(file) = self.node() else {
+            return Err(DriverError::NotSupported);
+        };
+        let stream = self.file_control_block();
+        if self.create_deletion() != CreateDeletion::Retain
+            || !matches!(self.data_transfer_mode(), DataTransferMode::Direct(_))
+            || stream.is_paging_file()
+            || stream.may_have_native_stream_residency()?
+        {
+            return Err(DriverError::NotSupported);
+        }
+        if !origin.matches_allocation(file, stream.allocation_generation()) {
+            return Err(DriverError::CannotDelete);
+        }
+        PendingFileDeletion::try_from_retained_disposition(
+            &self.location(),
+            self.file_object.address(),
+            origin,
+        )
+    }
+
+    /// Checks whether ordinary disposition may still change this FILE_OBJECT's original link.
+    /// # Errors
+    /// Returns DeletePending when a private early unlink belongs to another object or has run.
+    pub(crate) fn require_disposition_authority(&self) -> DriverResult<()> {
+        self.handle()
+            .state
+            .location
+            .require_disposition_authority(self.file_object.address())
     }
 
     /// Cancels delete-pending for the selected namespace link.
@@ -1422,7 +1498,11 @@ impl<'owner> OpenedObject<'owner> {
             // SAFETY: This opened FILE_OBJECT keeps the FCB and its ledger owner live.
             owner.as_ref()
         }
-        .clear_delete_pending(self.fcb, &self.handle().state.location);
+        .clear_delete_pending(
+            self.fcb,
+            &self.handle().state.location,
+            self.file_object.address(),
+        );
     }
 
     /// Returns deletion state for this handle's selected link, independent of other hard links.

@@ -351,6 +351,17 @@ impl WindowsOverlay {
         Ok(bytes)
     }
 
+    /// Declares the sole Windows metadata admitted for the narrow owner-bound cleanup path.
+    /// # Errors
+    /// Returns attribute encoding or allocation failure before any retained unlink is staged.
+    pub(crate) fn retained_archive_attribute() -> DriverResult<ext4_core::RetainedInlineAttribute> {
+        let archive = Self::new(WindowsAttributes::new(WindowsAttributes::ARCHIVE)?);
+        Ok(ext4_core::RetainedInlineAttribute::new(
+            Self::attributes_xattr_name()?,
+            archive.to_xattr_value()?,
+        )?)
+    }
+
     /// Requires the owner to keep exactly the ordinary persisted archive overlay on writes.
     /// # Errors
     /// Refuses a portable no-attribute owner or a profile other than the exact archive overlay.

@@ -384,6 +384,19 @@ impl MutationRequestOperation {
             }
         };
         reserved.discard_node_metadata_updates();
+        let retained_origin = reserved.retained_origin();
+        if let Some(cleanup) = self.cleanup_deletion.as_ref() {
+            if cleanup.retains_stream() != retained_origin.is_some()
+                || (cleanup.retains_stream() && deletion.is_some())
+            {
+                return MutationStep::Transition(
+                    self.complete_error(owned, DriverError::InternalInvariantViolation),
+                );
+            }
+            if let Err(error) = cleanup.require_retained_profile(access) {
+                return MutationStep::Transition(self.complete_error(owned, error));
+            }
+        }
         if let Some(prepared) = deletion.as_ref()
             && !self.cleanup_deletion.as_ref().is_some_and(|cleanup| {
                 prepared.authorizes(cleanup.file_control_block(), cleanup.node())
@@ -394,6 +407,7 @@ impl MutationRequestOperation {
             );
         }
         if deletion.is_none()
+            && retained_origin.is_none()
             && let Some(cleanup) = self.cleanup_deletion.as_ref()
         {
             let stream = match access
@@ -430,7 +444,7 @@ impl MutationRequestOperation {
             size_changes,
             deletion,
             reset_node,
-            reserved.retained_origin(),
+            retained_origin,
             || requester_size_exclusion(&mut owned),
         ) {
             Ok(crate::state::StreamPublicationPreparation::Ready(streams)) => streams,
@@ -511,6 +525,11 @@ impl MutationRequestOperation {
                 );
             }
         };
+        if let Some(cleanup) = self.cleanup_deletion.as_ref()
+            && let Err(error) = cleanup.require_retained_profile(access)
+        {
+            return MutationStep::Transition(self.complete_error(owned, error));
+        }
         let mut publication = publication;
         if let Some((fcb, open_count)) = publication.oplock_reservation_target() {
             if !access.oplock_grant_available(fcb) {

@@ -131,6 +131,8 @@ pub(crate) struct PendingCleanupDeletion {
     node: NodeId,
     /// Stable link-owned target allocation.
     target: NonNull<FileDeleteTarget>,
+    /// The primary claim uses the initiating object's retained trigger, not legacy link-idle.
+    retains_stream: bool,
     /// Additional ready links, acquired before parent oplock checks and commit preparation.
     additional: DriverVec<NonNull<FileDeleteTarget>>,
     /// Whether a known pre-effect failure must restore the claimed links to live state.
@@ -146,6 +148,29 @@ pub(crate) struct PendingCleanupDeletion {
 unsafe impl Send for PendingCleanupDeletion {}
 
 impl PendingCleanupDeletion {
+    /// Keeps a claimed Removing link with its Cleanup-owned FCB until publication or abort.
+    ///
+    /// # Safety
+    /// The exclusive Cleanup claim returned this target for the exact live FCB and node. The
+    /// initiating FILE_OBJECT or an equivalent owner must retain that FCB through the plan.
+    #[expect(unsafe_code, reason = "Cleanup owns the exact target in Removing")]
+    pub(crate) unsafe fn from_claim(
+        fcb: NonNull<FileControlBlock>,
+        node: NodeId,
+        target: NonNull<FileDeleteTarget>,
+    ) -> Self {
+        // SAFETY: The caller transferred the unique Cleanup claim on this live target.
+        let retains_stream = unsafe { target.as_ref() }.retained_origin().is_some();
+        Self {
+            fcb,
+            node,
+            target,
+            retains_stream,
+            additional: DriverVec::new(),
+            abort_on_drop: true,
+        }
+    }
+
     /// Returns the exact FCB retained by the cleanup FILE_OBJECT until Close.
     pub(crate) const fn file_control_block(&self) -> NonNull<FileControlBlock> {
         self.fcb
@@ -154,6 +179,49 @@ impl PendingCleanupDeletion {
     /// Returns the immutable inode shared by the claimed namespace links.
     pub(crate) const fn node(&self) -> NodeId {
         self.node
+    }
+
+    /// Borrows the primary target retained in Removing until this plan publishes or aborts.
+    /// # Errors
+    /// Returns an invariant error after this plan has surrendered rollback authority.
+    #[expect(
+        unsafe_code,
+        reason = "the exact claimed target is retained by its link while this cleanup owns removal"
+    )]
+    fn primary_target_before_effects(&self) -> DriverResult<&FileDeleteTarget> {
+        if !self.abort_on_drop {
+            return Err(DriverError::InternalInvariantViolation);
+        }
+        // SAFETY: The claim still owns rollback. Durable publication cannot have removed the
+        // target: the actor revokes rollback as soon as lower effects can be observed.
+        Ok(unsafe { self.target.as_ref() })
+    }
+
+    /// Distinguishes same-object retained unlink from an ordinary delayed final link.
+    pub(crate) const fn retains_stream(&self) -> bool {
+        self.retains_stream
+    }
+
+    /// Revalidates exact recipient and close/snapshot state before any retained lower effect.
+    /// # Errors
+    /// Returns the refusal of the exact retained profile; an ordinary claim needs no such guard.
+    #[expect(
+        unsafe_code,
+        reason = "the active Cleanup retains its FCB until the separately owned Close"
+    )]
+    pub(crate) fn require_retained_profile(
+        &self,
+        ops: &MountedVolumeAccess<'_>,
+    ) -> DriverResult<()> {
+        if self.retains_stream {
+            let origin = self
+                .primary_target_before_effects()?
+                .retained_origin()
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            // SAFETY: The exact Cleanup FILE_OBJECT retains the pinned FCB through this check.
+            ops.require_retained_cleanup(unsafe { self.fcb.as_ref() }, origin)?;
+        }
+        Ok(())
     }
 
     /// Iterates uniquely claimed targets; their stable allocations belong to this batch's FCB.
@@ -167,6 +235,11 @@ impl PendingCleanupDeletion {
         &mut self,
         operations: &MountedVolumeAccess<'_>,
     ) -> DriverResult<()> {
+        // The issuing object's retained claim can only remove its own final regular link.
+        // It never appropriates or bundles another ordinary or exact-owner obligation.
+        if self.retains_stream() {
+            return Ok(());
+        }
         while let FileCleanupDisposition::Delete(target) = operations.claim_file_delete(self.fcb) {
             if let Err(error) = retain_additional_cleanup_target(&mut self.additional, target) {
                 crate::state::abort_cleanup_file_delete(self.fcb, target);
@@ -259,6 +332,10 @@ fn begin_cleanup_file_object(
 /// Releases notification and share state once, then selects any deferred node work.
 /// A repeated, already published cleanup has no further effect. Disagreement between the
 /// local cleanup state and the file-object flag is a terminal lifecycle violation.
+#[expect(
+    unsafe_code,
+    reason = "synchronous Cleanup transfers its exact link claim"
+)]
 fn cleanup_opened_node(
     file_object: ActiveFileObject<'_>,
     opened_file: OpenedObject<'_>,
@@ -286,13 +363,11 @@ fn cleanup_opened_node(
                 CleanupPlan::Complete
             }
         }
-        FileCleanupDisposition::Delete(target) => CleanupPlan::Delete(PendingCleanupDeletion {
-            fcb,
-            node,
-            target,
-            additional: DriverVec::new(),
-            abort_on_drop: true,
-        }),
+        FileCleanupDisposition::Delete(target) => {
+            // SAFETY: The same FILE_OBJECT's Cleanup owns the Removing target and pins this
+            // exact FCB through completion. Close cannot reclaim either during the plan.
+            CleanupPlan::Delete(unsafe { PendingCleanupDeletion::from_claim(fcb, node, target) })
+        }
     }
 }
 
@@ -312,6 +387,9 @@ pub(crate) fn stage_cleanup_deletion(
     operations: &MountedVolumeAccess<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
 ) -> DriverResult<Option<PreparedCleanupPublication>> {
+    if plan.retains_stream() {
+        return stage_retained_link_cleanup(plan, operations, mutation).map(Some);
+    }
     let allocation_released = stage_stream_allocation_release(plan.fcb, mutation)?;
     let identity = operations.identity_snapshot()?;
     let mut links = DriverVec::try_with_capacity(
@@ -386,6 +464,56 @@ pub(crate) fn stage_cleanup_deletion(
         deferred,
         allocation_released,
     }))
+}
+
+/// Stages the issuer's final regular link and one actual parent notification. The ext4
+/// owner keeps allocation/data accessible until the existing stream rundown, not until this
+/// cleanup or the remaining link counters reach zero.
+/// # Errors
+/// Refuses a changed/read-only link, unverified shape or unsupported native state before commit.
+fn stage_retained_link_cleanup(
+    plan: &PendingCleanupDeletion,
+    operations: &MountedVolumeAccess<'_>,
+    mutation: &mut DriverMutationPass<'_, '_, '_>,
+) -> DriverResult<PreparedCleanupPublication> {
+    let target = plan.primary_target_before_effects()?;
+    let origin = target
+        .retained_origin()
+        .ok_or(DriverError::InternalInvariantViolation)?;
+    plan.require_retained_profile(operations)?;
+    // This private lane neither changes read-only semantics nor drops any explicit inode metadata.
+    super::validate_pending_deletion(
+        mutation,
+        plan.node,
+        target,
+        super::DeleteReadonlyPolicy::Enforce,
+    )?;
+    let identity = operations.identity_snapshot()?;
+    let notification = DirectoryChange::new(
+        mutation,
+        &identity.get().map,
+        target.parent(),
+        target.name(),
+        plan.node,
+        DirectoryChangeAction::Removed,
+    )?
+    .with_tunnel(mutation, target.parent(), target.name(), plan.node)?;
+    let mut links = DriverVec::try_with_capacity(1)?;
+    links
+        .push_reserved_owned(CleanupLinkPublication {
+            target: plan.target,
+            notification,
+        })
+        .map_err(|failure| failure.into_parts().0)?;
+    let parent = mutation.directory(target.parent())?;
+    let archive = crate::metadata::WindowsOverlay::retained_archive_attribute()?;
+    mutation.retain_final_file_link(parent, target.name(), origin, Some(archive))?;
+    Ok(PreparedCleanupPublication {
+        fcb: plan.fcb,
+        links,
+        deferred: None,
+        allocation_released: false,
+    })
 }
 
 /// Releases only a committed Windows reservation after the stream's active handles are gone.

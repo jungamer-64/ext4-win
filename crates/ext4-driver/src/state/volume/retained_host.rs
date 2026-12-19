@@ -912,3 +912,247 @@ fn retained_direct_overwrite_uses_the_windows_archive_profile() -> DriverResult<
         })
     })
 }
+
+/// The exact link selector used by Cleanup, below the native share and oplock boundary.
+#[expect(
+    unsafe_code,
+    reason = "the real host-open reference pins the exact claimed FCB"
+)]
+fn claim_retained_host_unlink(
+    access: &mut MountedVolumeAccess<'_>,
+    disk: &mut Device,
+    name: &Ext4Name,
+    opened: &HostOpenedFcb<'_>,
+    issuer: KernelFileObject,
+    unrelated: KernelFileObject,
+    survivor: KernelFileObject,
+) -> DriverResult<super::super::opened_location::OpenedLocationLease> {
+    let named = || OpenedLocation::try_directory_entry(DirectoryNodeId::ROOT, name);
+    let a = opened.stream().acquire_opened_location(named()?)?;
+    let b = opened.stream().acquire_opened_location(named()?)?;
+    let c = opened.stream().acquire_opened_location(named()?)?;
+    let arm = |access: &mut MountedVolumeAccess<'_>, disk: &mut Device| {
+        let origin = read(access, disk, |pass, _actor| {
+            pass.open_retained_link_identity(DirectoryNodeId::ROOT, name)
+        })?;
+        let pending = super::super::PendingFileDeletion::try_from_retained_disposition(
+            &a.location(),
+            issuer,
+            origin,
+        )?;
+        access.set_file_delete_pending(opened.fcb, pending);
+        Ok::<_, DriverError>(())
+    };
+    let ledger = opened.ledger;
+
+    arm(access, disk)?;
+    // An independent object's cancellation leaves the initiating mark intact.
+    assert_eq!(
+        c.require_disposition_authority(unrelated),
+        Err(DriverError::DeletePending)
+    );
+    ledger.clear_delete_pending(opened.fcb, &c, unrelated);
+    assert!(a.delete_pending());
+    // The issuing object can cancel before Cleanup; no namespace removal has occurred.
+    a.require_disposition_authority(issuer)?;
+    ledger.clear_delete_pending(opened.fcb, &a, issuer);
+    assert!(!a.delete_pending());
+    arm(access, disk)?;
+    assert_eq!(
+        opened.stream().acquire_opened_location(named()?).err(),
+        Some(DriverError::DeletePending)
+    );
+    assert_eq!(
+        ledger.host_cleanup_link(opened.fcb, &c, unrelated),
+        super::super::FileCleanupDisposition::Retained
+    );
+    assert_eq!(
+        access.claim_file_delete(opened.fcb),
+        super::super::FileCleanupDisposition::Retained
+    );
+    assert!(matches!(
+        read(access, disk, |pass, _actor| pass
+            .lookup_child(DirectoryNodeId::ROOT, name))?,
+        ChildLookup::Found(_)
+    ));
+    assert_ne!(issuer, survivor);
+
+    // An alias of the same FILE_OBJECT is the same issuer. The I/O Manager delivers only one
+    // Cleanup after its last duplicate handle; this fixture models that event, not DuplicateHandle.
+    let last_issuing_object = issuer;
+    let super::super::FileCleanupDisposition::Delete(target) =
+        ledger.host_cleanup_link(opened.fcb, &a, last_issuing_object)
+    else {
+        return Err(DriverError::CannotDelete);
+    };
+    // Both ordinary Set actions check this same authority, including a resumed delete preflight.
+    assert_eq!(
+        b.require_disposition_authority(survivor),
+        Err(DriverError::DeletePending)
+    );
+    ledger.clear_delete_pending(opened.fcb, &b, survivor);
+    let ordinary_pending = super::super::PendingFileDeletion::try_from_disposition(&b.location())?;
+    access.set_file_delete_pending(opened.fcb, ordinary_pending);
+    assert!(b.delete_pending());
+    // SAFETY: This is the exact Removing target from the modeled Cleanup; opened pins its FCB
+    // until the caller has checkpointed the mutation, tested survivor I/O, and released it.
+    let mut cleanup = unsafe {
+        crate::request::file_info::PendingCleanupDeletion::from_claim(
+            opened.fcb,
+            opened.stream().node(),
+            target,
+        )
+    };
+    assert!(cleanup.retains_stream());
+    cleanup.capture_ready(access)?;
+    let (ticket, _activity) = access.admit_mutation()?;
+    let (resolved, notification) = resolve(access, disk, ticket, |pass, actor| {
+        crate::request::file_info::stage_cleanup_deletion(&mut cleanup, actor, pass)
+            .map_err(core_from_driver)?
+            .ok_or(Error::StaleReadContext)
+    })?;
+    let slots = access.reserve_epoch_publication()?;
+    let intent = access.grant_intent(ticket);
+    let reserved = access.reserve_mutation(resolved, intent)?;
+    let NodeId::File(file) = opened.stream().node() else {
+        return Err(DriverError::InternalInvariantViolation);
+    };
+    let retained = reserved.retained_origin();
+    assert!(retained.as_ref().is_some_and(|origin| {
+        origin.matches_allocation(file, opened.stream().allocation_generation())
+    }));
+    let streams = streams_for(access, &reserved, retained)?;
+    let grant = access
+        .acquire_commit(ticket)?
+        .ok_or(DriverError::InternalInvariantViolation)?;
+    cleanup.require_retained_profile(access)?;
+    let ready = access.prepare_mutation_commit(reserved, grant, &streams)?;
+    // The production executor makes the same no-rollback transition as lower effects begin.
+    cleanup.preserve_pending_after_uncertain_effect();
+    let durable = commit(disk, ready)?;
+    let pending = publish(access, ticket, durable, slots, streams)?;
+    let _completion = notification.publish(access);
+    assert!(matches!(
+        read(access, disk, |pass, _actor| pass
+            .lookup_child(DirectoryNodeId::ROOT, name))?,
+        ChildLookup::NotFound
+    ));
+    assert_eq!(
+        access.claim_file_delete(opened.fcb),
+        super::super::FileCleanupDisposition::Retained
+    );
+    assert_eq!(
+        b.require_disposition_authority(survivor),
+        Err(DriverError::DeletePending)
+    );
+    ledger.clear_delete_pending(opened.fcb, &b, survivor);
+    assert!(b.delete_pending());
+    checkpoint(access, disk, pending)?;
+    Ok(b)
+}
+
+#[test]
+#[ignore = "requires a fresh standard 4 KiB internal ext4 image from pinned e2fsprogs"]
+#[expect(
+    unsafe_code,
+    reason = "each live test FILE_OBJECT has a stable stack address"
+)]
+fn retained_cleanup_redeems_only_the_issuing_file_object() -> DriverResult<()> {
+    let mut disk = Device::internal_retained_fixture()?;
+    let mut native = wdk_sys::DEVICE_OBJECT {
+        SectorSize: 512,
+        Flags: wdk_sys::DO_DIRECT_IO,
+        ..Default::default()
+    };
+    let mut a = wdk_sys::FILE_OBJECT::default();
+    let mut b = wdk_sys::FILE_OBJECT::default();
+    let mut c = wdk_sys::FILE_OBJECT::default();
+    // SAFETY: The initiating stack object stays live until actor teardown.
+    let a =
+        unsafe { KernelFileObject::from_raw(&raw mut a) }.ok_or(DriverError::InvalidParameter)?;
+    // SAFETY: The survivor's distinct stack object stays live until actor teardown.
+    let b =
+        unsafe { KernelFileObject::from_raw(&raw mut b) }.ok_or(DriverError::InvalidParameter)?;
+    // SAFETY: The independently cleaned stack object stays live until actor teardown.
+    let c =
+        unsafe { KernelFileObject::from_raw(&raw mut c) }.ok_or(DriverError::InvalidParameter)?;
+    let mounted = binding(&mut disk, &mut native)?;
+    let name = Ext4Name::new(b"driver-retained-cleanup")?;
+    let old = [0x13; 512];
+    let updated = [0x29; 512];
+    let new = [0x51; 512];
+    crate::irp::reactor::with_mounted_host_actor(mounted, |actor| {
+        let (deferred, free_after_one_file, replacement) = actor.with_access(|access| {
+            let original = create(access, &mut disk, &name, &old)?;
+            let free = access
+                .acquire_epoch()?
+                .epoch()
+                .geometry()
+                .free_cluster_count();
+            let opened = open_recipient(access, &mut disk, original)?;
+            let survivor = claim_retained_host_unlink(access, &mut disk, &name, &opened, a, c, b)?;
+            let replacement = create(access, &mut disk, &name, &new)?;
+            assert_ne!(replacement, original);
+            let (count, data, _) =
+                direct_actor_window(access, &mut disk, &opened, FileOffset::ZERO, true)?;
+            assert_eq!(count, old.len());
+            assert_eq!(data.as_slice(), old);
+            host_direct_overwrite(
+                access,
+                &mut disk,
+                &opened,
+                FileOffset::ZERO,
+                &updated,
+                HandleTimestampPolicy::AUTOMATIC,
+            )?;
+            let (count, data, _) =
+                direct_actor_window(access, &mut disk, &opened, FileOffset::ZERO, true)?;
+            assert_eq!(count, updated.len());
+            assert_eq!(data.as_slice(), updated);
+            assert_eq!(
+                opened.ledger.host_cleanup_link(opened.fcb, &survivor, b),
+                super::super::FileCleanupDisposition::Retained
+            );
+            drop(survivor);
+            let deferred = opened
+                .ledger
+                .retain_regular_stream(opened.fcb, NodeId::File(original))?;
+            drop(opened);
+            assert!(!access.volume.file_control_blocks.retained_reclaim_ready());
+            Ok::<_, DriverError>((deferred, free, replacement))
+        })?;
+        actor.await_retained_release(move || drop(deferred))?;
+        actor.reclaim_ready(1, |request| disk.complete(request))?;
+        actor.with_access(|access| {
+            assert!(!access.volume.file_control_blocks.has_retained_owners());
+            assert_eq!(
+                access
+                    .acquire_epoch()?
+                    .epoch()
+                    .geometry()
+                    .free_cluster_count(),
+                free_after_one_file
+            );
+            read(access, &mut disk, |pass, _actor| {
+                let ChildLookup::Found(child) = pass.lookup_child(DirectoryNodeId::ROOT, &name)?
+                else {
+                    return Err(Error::DirectoryEntryNotFound);
+                };
+                assert_eq!(*child.node(), NodeId::File(replacement));
+                let mut data = [0; 512];
+                assert_eq!(
+                    pass.read_file(replacement, FileOffset::ZERO, &mut data)?
+                        .as_usize(),
+                    new.len()
+                );
+                assert_eq!(data, new);
+                Ok(())
+            })?;
+            let close = disk.close(access.mounted_profile(), access.runtime.coordinator())?;
+            access.runtime.request_mmp_close(close)?;
+            assert!(access.runtime.mmp_close_ready()?);
+            assert!(access.runtime.finish_mmp_close()?.is_none());
+            Ok(())
+        })
+    })
+}

@@ -1549,6 +1549,40 @@ impl MountedVolumeAccess<'_> {
         Ok(())
     }
 
+    /// Rechecks the narrow private retained-cleanup profile, not a native rundown proof.
+    /// # Errors
+    /// Refuses reversible close/freeze or unhealthy media, a foreign/replaced stream, paging-file
+    /// or allocation ownership, or observed cache/section residency. Starts no lower work.
+    pub(crate) fn require_retained_cleanup(
+        &self,
+        stream: &FileControlBlock,
+        origin: &ext4_core::RetainedLinkIdentity,
+    ) -> DriverResult<()> {
+        self.authorize_durability()?;
+        if self.volume_control.state != MountedVolumeState::Mounted
+            || self.storage_access().snapshot_phase()
+                != crate::kernel::stream::storage::SnapshotPhase::Open
+        {
+            return Err(DriverError::DeviceBusy);
+        }
+        if stream.volume() != NonNull::from(self.volume) {
+            return Err(DriverError::InvalidDeviceRequest);
+        }
+        let NodeId::File(file) = stream.node() else {
+            return Err(DriverError::NotSupported);
+        };
+        if !origin.matches_allocation(file, stream.allocation_generation()) {
+            return Err(DriverError::CannotDelete);
+        }
+        if stream.is_paging_file()
+            || stream.has_allocation_reservation()
+            || stream.may_have_native_stream_residency()?
+        {
+            return Err(DriverError::NotSupported);
+        }
+        Ok(())
+    }
+
     /// Admits only a genuinely non-intermediate handle with no observed native cache resident.
     /// # Errors
     ///

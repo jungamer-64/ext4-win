@@ -8,7 +8,7 @@ use ext4_shared::Shared;
 
 use super::{
     DriverError, DriverResult, DriverVec, FileCleanupDisposition, FileDeleteTarget,
-    KernelWideInconsistency, OpenedLocation, PendingFileDeletion,
+    KernelFileObject, KernelWideInconsistency, OpenedLocation, PendingFileDeletion,
 };
 use core::{
     cell::{Cell, Ref, RefCell, RefMut},
@@ -58,12 +58,14 @@ struct OpenedLink {
 enum LinkDeletion {
     /// May admit another handle.
     Live,
-    /// Validated removal waits for the last link handle.
+    /// Validated removal waits for its legacy-idle or exact issuing-object trigger.
     Pending(PendingFileDeletion),
     /// One cleanup owns the stable target through its external outcome.
     Removing(PendingFileDeletion),
-    /// Removal committed; cleaned handles retain only the removed identity.
+    /// Legacy removal committed after the link's active handle count reached zero.
     Deleted,
+    /// Durable early unlink; surviving handles keep the stream but not the old namespace entry.
+    DeletedRetained,
 }
 /// Completion policy for an exclusively claimed link deletion.
 pub(super) enum LinkDeletionOutcome {
@@ -79,6 +81,31 @@ impl LinkDeletion {
     fn is_pending(&self) -> bool {
         !matches!(self, Self::Live)
     }
+    /// Keep both kinds of committed removal outside fresh name and parent projections.
+    fn is_deleted(&self) -> bool {
+        matches!(self, Self::Deleted | Self::DeletedRetained)
+    }
+
+    /// Checks whether this handle still controls ordinary disposition on the original name.
+    /// # Errors
+    /// Returns DeletePending if an early unlink owns the original name or already removed it.
+    fn require_disposition_authority(&self, issuer: KernelFileObject) -> DriverResult<()> {
+        let blocked = match self {
+            Self::Pending(pending) => pending
+                .target_ref()
+                .retained_issuer()
+                .is_some_and(|owner| owner != issuer),
+            Self::Removing(pending) => pending.target_ref().retained_issuer().is_some(),
+            Self::DeletedRetained => true,
+            Self::Live | Self::Deleted => false,
+        };
+        if blocked {
+            Err(DriverError::DeletePending)
+        } else {
+            Ok(())
+        }
+    }
+
     /// A committed removal no longer subtracts from the inode's remaining link count.
     fn counts_as_pending_link(&self) -> bool {
         matches!(self, Self::Pending(_) | Self::Removing(_))
@@ -132,8 +159,7 @@ impl LinkTable {
             let LinkIdentity::Link(link) = &slot.as_ref()?.identity else {
                 return None;
             };
-            (link.location == *location && !matches!(link.deletion, LinkDeletion::Deleted))
-                .then_some(index)
+            (link.location == *location && !link.deletion.is_deleted()).then_some(index)
         })
     }
     /// Pins an occupied slot without counting another active handle.
@@ -267,7 +293,7 @@ impl LinkTable {
                 let LinkIdentity::Link(link) = &slot.as_ref()?.identity else {
                     return None;
                 };
-                if matches!(link.deletion, LinkDeletion::Deleted) {
+                if link.deletion.is_deleted() {
                     return None;
                 }
                 match &link.location {
@@ -285,7 +311,11 @@ impl LinkTable {
     fn set_pending(&mut self, pending: PendingFileDeletion) {
         let index = self.target(pending.target_ref());
         let link = self.link_mut(index);
-        if matches!(&link.deletion, LinkDeletion::Pending(existing) if existing.cause() == super::FileDeletionCause::DeleteOnClose)
+        if matches!(&link.deletion, LinkDeletion::Pending(existing)
+            if existing.cause() == super::FileDeletionCause::DeleteOnClose
+                || existing.target_ref().retained_issuer().is_some())
+            || matches!(&link.deletion, LinkDeletion::Removing(existing)
+                if existing.target_ref().retained_issuer().is_some())
         {
             return;
         }
@@ -378,7 +408,7 @@ impl OpenedLocations {
             let LinkIdentity::Link(link) = &slot.identity else {
                 continue;
             };
-            if link.active_handles == 0 || matches!(link.deletion, LinkDeletion::Deleted) {
+            if link.active_handles == 0 || link.deletion.is_deleted() {
                 continue;
             }
             if let OpenedLocation::DirectoryEntry { parent, .. } = &link.location {
@@ -411,7 +441,25 @@ impl OpenedLocations {
     pub(super) fn set_pending(&self, pending: PendingFileDeletion) {
         borrow_mut(self.table.as_ref().unwrap_or_else(corruption).get()).set_pending(pending);
     }
-    /// Any finalizing inode handle can claim a deferred link, but each target has one cleanup owner.
+    /// Finishes this exact link's active accounting, then uses only the releasing object's trigger
+    /// before any generic legacy deferred-link scan.
+    pub(super) fn cleanup_link(
+        &self,
+        location: &OpenedLocationLease,
+        issuer: KernelFileObject,
+    ) -> FileCleanupDisposition {
+        let table = self.table.as_ref().unwrap_or_else(corruption);
+        if !core::ptr::eq(table.get(), location.identity.table.get()) {
+            corruption::<()>();
+        }
+        if let Some(target) = location.cleanup(Some(issuer)) {
+            return FileCleanupDisposition::Delete(target);
+        }
+        self.claim_deletion()
+    }
+
+    /// Any finalizing inode handle can claim a deferred legacy link, never another FILE_OBJECT's
+    /// retained unlink. Each selected target has one cleanup owner.
     pub(super) fn claim_deletion(&self) -> FileCleanupDisposition {
         let Some(table) = &self.table else {
             return FileCleanupDisposition::Retained;
@@ -421,20 +469,26 @@ impl OpenedLocations {
             let LinkIdentity::Link(link) = &mut slot.identity else {
                 continue;
             };
-            if link.active_handles != 0 || !matches!(link.deletion, LinkDeletion::Pending(_)) {
-                continue;
+            if link.active_handles == 0
+                && matches!(&link.deletion, LinkDeletion::Pending(pending)
+                    if pending.target_ref().retained_issuer().is_none())
+            {
+                return FileCleanupDisposition::Delete(Self::claim(link));
             }
-            let LinkDeletion::Pending(pending) =
-                core::mem::replace(&mut link.deletion, LinkDeletion::Live)
-            else {
-                corruption()
-            };
-            let target = pending.target();
-            link.deletion = LinkDeletion::Removing(pending);
-            return FileCleanupDisposition::Delete(target);
         }
         FileCleanupDisposition::Retained
     }
+    fn claim(link: &mut OpenedLink) -> NonNull<FileDeleteTarget> {
+        let LinkDeletion::Pending(pending) =
+            core::mem::replace(&mut link.deletion, LinkDeletion::Live)
+        else {
+            corruption()
+        };
+        let target = pending.target();
+        link.deletion = LinkDeletion::Removing(pending);
+        target
+    }
+
     /// Completes the exact claimed target without allocating or repeating an uncertain effect.
     pub(super) fn finish_deletion(
         &self,
@@ -450,9 +504,22 @@ impl OpenedLocations {
             corruption()
         };
         link.deletion = match outcome {
-            LinkDeletionOutcome::Removed => LinkDeletion::Deleted,
+            LinkDeletionOutcome::Removed => {
+                if pending.target_ref().retained_issuer().is_some() {
+                    LinkDeletion::DeletedRetained
+                } else {
+                    LinkDeletion::Deleted
+                }
+            }
             LinkDeletionOutcome::Aborted => LinkDeletion::Live,
-            LinkDeletionOutcome::Deferred => LinkDeletion::Pending(pending),
+            LinkDeletionOutcome::Deferred => {
+                if pending.target_ref().retained_issuer().is_some() {
+                    // The issuing Cleanup has already released its ownership. A later handle
+                    // cannot inherit the retained unlink's once-only trigger.
+                    corruption::<()>();
+                }
+                LinkDeletion::Pending(pending)
+            }
         };
         if table.slot(index).references == 0 && !table.link(index).deletion.counts_as_pending_link()
         {
@@ -584,8 +651,12 @@ impl OpenedLocationLease {
             .deletion
             .is_pending()
     }
-    /// Consumes the link-open obligation while leaving its Close reference intact.
-    pub(super) fn cleanup(&self) {
+    /// Consumes the link-open obligation, retaining its Close reference. Only a matching
+    /// issuing object can move its private disposition to Removing before link-idle.
+    pub(super) fn cleanup(
+        &self,
+        issuer: Option<KernelFileObject>,
+    ) -> Option<NonNull<FileDeleteTarget>> {
         if !self.active.replace(false) {
             corruption::<()>();
         }
@@ -593,13 +664,39 @@ impl OpenedLocationLease {
         if let Some(pending) = borrow_mut(&self.paging_cleanup).take() {
             table.set_pending(pending);
         }
-        table.deactivate(self.identity.index());
+        let index = self.identity.index();
+        table.deactivate(index);
+        let link = table.link_mut(index);
+        if let Some(issuer) = issuer
+            && matches!(&link.deletion, LinkDeletion::Pending(pending)
+                if pending.target_ref().retained_issuer() == Some(issuer))
+        {
+            return Some(OpenedLocations::claim(link));
+        }
+        None
     }
-    /// Normal disposition cancellation cannot revoke mandatory delete-on-close.
-    pub(super) fn clear_pending(&self) {
+    /// Refuses change to a claimed or removed early-unlink name through a surviving open.
+    /// # Errors
+    /// Returns DeletePending while the exact issuer has exclusive disposition authority.
+    pub(super) fn require_disposition_authority(
+        &self,
+        issuer: KernelFileObject,
+    ) -> DriverResult<()> {
+        borrow(self.identity.table.get())
+            .link(self.identity.index())
+            .deletion
+            .require_disposition_authority(issuer)
+    }
+    /// Normal disposition cancellation cannot revoke mandatory or another object's early unlink.
+    pub(super) fn clear_pending(&self, issuer: Option<KernelFileObject>) {
         let mut table = borrow_mut(self.identity.table.get());
         let link = table.link_mut(self.identity.index());
-        if matches!(&link.deletion, LinkDeletion::Pending(pending) if pending.cause() == super::FileDeletionCause::DeleteOnClose)
+        if matches!(&link.deletion, LinkDeletion::Pending(pending)
+            if pending.cause() == super::FileDeletionCause::DeleteOnClose
+                || pending.target_ref().retained_issuer().is_some_and(|owner| Some(owner) != issuer))
+            || matches!(&link.deletion, LinkDeletion::Removing(pending)
+                if pending.target_ref().retained_issuer().is_some())
+            || matches!(link.deletion, LinkDeletion::DeletedRetained)
         {
             return;
         }
@@ -765,24 +862,24 @@ mod tests {
         let other_b = links.acquire(location(b"b")?)?;
         let pending = PendingFileDeletion::try_from_disposition(&b.location())?;
         links.set_pending(pending);
-        b.clear_pending();
+        b.clear_pending(None);
         assert!(a.delete_pending());
         assert!(!b.delete_pending());
         let second = PendingFileDeletion::try_from_disposition(&b.location())?;
         let second_target = second.target();
         links.set_pending(second);
         assert_eq!(links.pending_links(), 2);
-        a.cleanup();
+        assert!(a.cleanup(None).is_none());
         assert_eq!(links.claim_deletion(), FileCleanupDisposition::Retained);
-        same_a.cleanup();
+        assert!(same_a.cleanup(None).is_none());
         assert_eq!(
             links.claim_deletion(),
             FileCleanupDisposition::Delete(first_target)
         );
         links.finish_deletion(first_target, LinkDeletionOutcome::Removed);
-        b.cleanup();
+        assert!(b.cleanup(None).is_none());
         assert_eq!(links.claim_deletion(), FileCleanupDisposition::Retained);
-        other_b.cleanup();
+        assert!(other_b.cleanup(None).is_none());
         assert_eq!(
             links.claim_deletion(),
             FileCleanupDisposition::Delete(second_target)
@@ -796,7 +893,7 @@ mod tests {
         let pending = PendingFileDeletion::try_from_disposition(&fresh_a.location())?;
         let target = pending.target();
         links.set_pending(pending);
-        fresh_a.cleanup();
+        assert!(fresh_a.cleanup(None).is_none());
         assert_eq!(
             links.claim_deletion(),
             FileCleanupDisposition::Delete(target)
@@ -822,13 +919,13 @@ mod tests {
         links.set_pending(disposition);
         assert!(!by_id.delete_pending());
         assert_eq!(links.ensure_openable(None), Err(DriverError::DeletePending));
-        named.clear_pending();
+        named.clear_pending(None);
         assert_eq!(links.ensure_openable(None), Ok(()));
 
         // Create-time deletion is not cancelled by ordinary disposition.
         let delete_on_close = PendingFileDeletion::try_from_delete_on_close(&named.location())?;
         links.set_pending(delete_on_close);
-        named.clear_pending();
+        named.clear_pending(None);
         assert_eq!(links.ensure_openable(None), Err(DriverError::DeletePending));
         Ok(())
     }
@@ -841,10 +938,10 @@ mod tests {
         let pending = PendingFileDeletion::try_from_delete_on_close(&a.location())?;
         let target = pending.target();
         links.set_pending(pending);
-        a.clear_pending();
+        a.clear_pending(None);
         let replacement = PendingFileDeletion::try_from_disposition(&a.location())?;
         links.set_pending(replacement);
-        a.cleanup();
+        assert!(a.cleanup(None).is_none());
         assert_eq!(
             links.claim_deletion(),
             FileCleanupDisposition::Delete(target)
@@ -873,16 +970,16 @@ mod tests {
         let control = links.acquire(location(b"paging")?)?;
         assert_eq!(links.ensure_openable(Some(&location(b"paging")?)), Ok(()));
         assert!(!owner.delete_pending());
-        control.cleanup();
+        assert!(control.cleanup(None).is_none());
         assert_eq!(links.claim_deletion(), FileCleanupDisposition::Retained);
         let remaining = links.acquire(location(b"paging")?)?;
-        owner.cleanup();
+        assert!(owner.cleanup(None).is_none());
         assert_eq!(
             links.ensure_openable(Some(&location(b"paging")?)),
             Err(DriverError::DeletePending)
         );
         assert_eq!(links.claim_deletion(), FileCleanupDisposition::Retained);
-        remaining.cleanup();
+        assert!(remaining.cleanup(None).is_none());
         assert_eq!(
             links.claim_deletion(),
             FileCleanupDisposition::Delete(target)
@@ -905,7 +1002,7 @@ mod tests {
         for handle in &handles {
             let pending = PendingFileDeletion::try_from_disposition(&handle.location())?;
             links.set_pending(pending);
-            handle.cleanup();
+            assert!(handle.cleanup(None).is_none());
         }
         let FileCleanupDisposition::Delete(first) = links.claim_deletion() else {
             return Err(DriverError::InternalInvariantViolation);
@@ -917,7 +1014,7 @@ mod tests {
         links.finish_deletion(second, LinkDeletionOutcome::Deferred);
         drop(handles);
         assert_eq!(links.pending_links(), 2);
-        inode.cleanup();
+        assert!(inode.cleanup(None).is_none());
         let FileCleanupDisposition::Delete(first) = links.claim_deletion() else {
             return Err(DriverError::InternalInvariantViolation);
         };
@@ -962,9 +1059,9 @@ mod tests {
         links.set_pending(pending);
         assert!(current.delete_pending());
         assert!(!reopened.delete_pending());
-        first.cleanup();
+        assert!(first.cleanup(None).is_none());
         assert_eq!(links.claim_deletion(), FileCleanupDisposition::Retained);
-        current.cleanup();
+        assert!(current.cleanup(None).is_none());
         assert_eq!(
             links.claim_deletion(),
             FileCleanupDisposition::Delete(target)
@@ -1031,10 +1128,10 @@ mod tests {
         assert!(reopened.delete_pending());
         assert!(!reused_a.delete_pending());
         for handle in [&a, &same_a, &b, &c] {
-            handle.cleanup();
+            assert!(handle.cleanup(None).is_none());
             assert_eq!(links.claim_deletion(), FileCleanupDisposition::Retained);
         }
-        reopened.cleanup();
+        assert!(reopened.cleanup(None).is_none());
         assert_eq!(
             links.claim_deletion(),
             FileCleanupDisposition::Delete(target)

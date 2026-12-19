@@ -300,6 +300,7 @@ impl PendingDispositionDeletion {
             let opened = OpenedObject::decode(file_object)?;
             self.open.require_same(DispositionOpen::capture(&opened))?;
             opened.require_delete_access()?;
+            opened.require_disposition_authority()?;
             if !disposition_location_matches(self.pending.target_ref(), &opened.location()) {
                 return Err(DriverError::CannotDelete);
             }
@@ -1400,6 +1401,7 @@ fn disposition_plan(
         }
     };
     request.target.validate(opened.create_deletion())?;
+    opened.require_disposition_authority()?;
     match request.action {
         FileDispositionAction::Keep => {
             if request.target == FileDispositionTarget::Mutable
@@ -1416,7 +1418,7 @@ fn disposition_plan(
             let readonly = readonly.bind(opened.file_attributes_write_access());
             let (pending, publication) = match request.target {
                 FileDispositionTarget::Mutable => (
-                    opened.prepare_pending_deletion()?,
+                    opened.prepare_pending_deletion(None)?,
                     DeletePendingPublication::Publish,
                 ),
                 FileDispositionTarget::CreateDeleteOnClose => (

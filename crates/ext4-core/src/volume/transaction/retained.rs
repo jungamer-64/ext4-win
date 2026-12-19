@@ -22,7 +22,7 @@ use crate::volume::session::MountIdentity;
 /// The receipt follows the allocation across rename, not a saved pathname. A later retain
 /// must resolve the supplied current link to this exact number and persisted generation.
 /// This receipt supplies no native open, DELETE access, or share authorization.
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct RetainedLinkIdentity {
     /// The mount in which the original named lookup was committed.
     mount: MountIdentity,

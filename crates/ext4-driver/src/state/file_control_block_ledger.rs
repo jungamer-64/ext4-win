@@ -1187,8 +1187,7 @@ impl FileControlBlockLedger {
         let tables = &mut *guard;
         let state = tables.table.open_state_mut(fcb);
         state.remove_share_access(file_object, release);
-        location.cleanup();
-        let disposition = state.locations.claim_deletion();
+        let disposition = state.locations.cleanup_link(location, file_object);
         if release == HandleRelease::Releasing {
             tables.handle_releases = tables.handle_releases.advanced();
         }
@@ -1234,9 +1233,21 @@ impl FileControlBlockLedger {
         &self,
         fcb: NonNull<FileControlBlock>,
         location: &OpenedLocationLease,
+        issuer: KernelFileObject,
     ) {
-        self.with_opened_locations(fcb, |_links| location.clear_pending());
+        self.with_opened_locations(fcb, |_links| location.clear_pending(Some(issuer)));
     }
+    /// Host fixtures enter selection below I/O Manager share removal with real link leases.
+    #[cfg(test)]
+    pub(super) fn host_cleanup_link(
+        &self,
+        fcb: NonNull<FileControlBlock>,
+        location: &OpenedLocationLease,
+        issuer: KernelFileObject,
+    ) -> FileCleanupDisposition {
+        self.with_opened_locations(fcb, |links| links.cleanup_link(location, issuer))
+    }
+
     /// Counts accepted, unremoved namespace deletions for standard-link information.
     pub(super) fn pending_link_count(&self, fcb: NonNull<FileControlBlock>) -> u32 {
         self.with_opened_locations(fcb, |links| links.pending_links())
@@ -1967,6 +1978,15 @@ impl FileControlBlockLedger {
         let tables = self.lock.acquire();
         let table = &tables.table;
         table.open_state(fcb).allocation_release_needed()
+    }
+
+    /// Reads the allocation promise without requiring the last active handle.
+    pub(super) fn has_allocation_reservation(&self, fcb: NonNull<FileControlBlock>) -> bool {
+        self.lock
+            .acquire()
+            .table
+            .open_state(fcb)
+            .allocation_reserved
     }
 
     /// Returns the current user-handle count for one table-owned FCB.
