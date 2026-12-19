@@ -174,6 +174,7 @@ impl<'a> AuthorizedChildCreation<'a> {
             parent,
             &name,
             tunneled.as_ref().and_then(|cached| cached.alias),
+            operations.names(),
         )?;
         let mut creation = operations.begin_child_creation(mutation, parent, &name, target)?;
         let node = creation.node();
@@ -194,7 +195,12 @@ impl<'a> AuthorizedChildCreation<'a> {
                 parent: parent_attributes,
             },
         )?;
-        crate::short_name::store(mutation, parent, &name, node, alias)?;
+        let stored = crate::short_name::store(mutation, parent, &name, node, alias)?;
+        let addition = if parent_metadata.is_encrypted() {
+            None
+        } else {
+            crate::namespace::Addition::staged(parent, &name, stored)
+        };
         if let NodeId::Directory(directory) = node {
             let folder = crate::metadata::KnownFolder::load(mutation, NodeId::Directory(parent))?;
             if folder.raw() != 0 {
@@ -237,6 +243,7 @@ impl<'a> AuthorizedChildCreation<'a> {
             policy,
             location: OpenedLocation::DirectoryEntry { parent, name },
             pending_deletion,
+            addition,
             notification,
         })
     }
@@ -345,7 +352,7 @@ pub(crate) struct PendingCreatePublication {
     /// Optional delete-on-close publication.
     pending_deletion: Option<PendingFileDeletion>,
     /// Names actually staged in this creation, pending durable publication.
-    pub(crate) addition: crate::namespace::Addition,
+    pub(crate) addition: Option<crate::namespace::Addition>,
     /// Preallocated directory notification payload.
     notification: DirectoryChange,
 }
@@ -372,6 +379,7 @@ impl PendingCreatePublication {
             policy,
             location,
             pending_deletion,
+            addition,
             notification,
         } = self;
         let admission = creation.open_file_control_block(
@@ -411,6 +419,7 @@ impl PendingCreatePublication {
                 policy.oplock_policy(),
                 admission.open_count(),
             ),
+            addition,
             notification: Some(notification),
         })
     }
@@ -428,7 +437,7 @@ pub(crate) struct PreparedCreatePublication {
     /// Atomic create reservation state retained through commit durability.
     oplock: NewCreateOplockState,
     /// Names actually staged in this creation, pending durable publication.
-    pub(crate) addition: crate::namespace::Addition,
+    pub(crate) addition: Option<crate::namespace::Addition>,
     /// Preallocated directory notification payload.
     notification: Option<DirectoryChange>,
 }

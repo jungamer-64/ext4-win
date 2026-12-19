@@ -333,6 +333,7 @@ impl MountedVolumeOperation for DirectoryRequestOperation {
                                     directory,
                                     record.entry().name(),
                                     &xattrs,
+                                    access.names(),
                                 );
                                 if let Err(DriverError::Core(error)) = alias {
                                     return Err(error);

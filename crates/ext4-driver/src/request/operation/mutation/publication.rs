@@ -274,6 +274,24 @@ impl PreparedPublication for MutationRequestOperation {
                     durable_slot,
                     checkpoint_slot,
                     &mut streams,
+                    match &driver_publication.effect {
+                        PreparedDriverEffect::Create(created) => created.addition.map_or(
+                            crate::namespace::NameChange::Invalidate,
+                            crate::namespace::NameChange::Insert,
+                        ),
+                        PreparedDriverEffect::Write(_)
+                        | PreparedDriverEffect::ReleaseAllocation
+                        | PreparedDriverEffect::VolumeLabel(_)
+                        | PreparedDriverEffect::PagingStep(_) => {
+                            crate::namespace::NameChange::Unchanged
+                        }
+                        PreparedDriverEffect::SetFile(_)
+                        | PreparedDriverEffect::ExistingCreate
+                        | PreparedDriverEffect::Cleanup(_)
+                        | PreparedDriverEffect::Normal(_) => {
+                            crate::namespace::NameChange::Invalidate
+                        }
+                    },
                 ) {
                     Ok(publication) => publication,
                     Err(error) => {

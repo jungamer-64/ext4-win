@@ -720,6 +720,10 @@ impl MountedVolumeAccess<'_> {
             .file_control_blocks
             .acquire_paging_file_setup(fcb, file, extension)
     }
+    /// Borrows the current name projection without granting publication authority.
+    pub(crate) fn names(&self) -> &crate::namespace::NameIndex {
+        &self.runtime.names
+    }
     /// Borrows advisory tunneling without granting ext4 namespace mutation authority.
     pub(crate) fn name_tunnel(&self) -> &crate::kernel::name_tunnel::NameTunnel {
         &self.volume.name_tunnel
@@ -2610,6 +2614,7 @@ impl MountedVolumeAccess<'_> {
         durable_slot: EpochPublicationSlot,
         checkpoint_slot: EpochPublicationSlot,
         streams: &mut PreparedStreamPublication,
+        names: crate::namespace::NameChange,
     ) -> DriverResult<DurablePublicationOutcome> {
         let checkpoint = if let Some(recipient) = streams.take_retained_recipient() {
             let exact = match mutation.bind_retained_receiver(recipient.origin()) {
@@ -2638,6 +2643,7 @@ impl MountedVolumeAccess<'_> {
             self.runtime
                 .publish_durable(mutation, visibility, durable_slot, checkpoint_slot)?
         };
+        self.runtime.names.publish(names);
         let epoch = checkpoint.epoch();
         let stream_projection = self
             .volume

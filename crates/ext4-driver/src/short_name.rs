@@ -93,7 +93,7 @@ impl ShortName {
     }
 
     /// Borrows initialized ASCII bytes.
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         self.bytes.get(..usize::from(self.length)).unwrap_or(&[])
     }
 
@@ -330,7 +330,7 @@ pub(crate) fn read_alias(
 /// Observes the parent whose incarnation authorizes aliases; encrypted parents expose none.
 /// # Errors
 /// Returns failure to observe the parent inode.
-fn unencrypted_alias_parent(
+pub(crate) fn unencrypted_alias_parent(
     read: &mut impl CommittedReadPass,
     parent: DirectoryNodeId,
 ) -> DriverResult<Option<u32>> {
@@ -420,10 +420,16 @@ pub(crate) fn visible_alias_from_xattrs(
     parent: DirectoryNodeId,
     name: &Ext4Name,
     xattrs: &XattrSet,
+    names: &crate::namespace::NameIndex,
 ) -> DriverResult<Option<ShortName>> {
     let alias = alias_in_xattrs(xattrs, parent, name, || {
         unencrypted_alias_parent(read, parent)
     })?;
+    if let Some(alias) = alias
+        && names.unshadowed(parent, alias)
+    {
+        return Ok(Some(alias));
+    }
     visible_alias_candidate(read, parent, name, alias, upcase)
 }
 
@@ -508,11 +514,7 @@ fn available<R: CommittedReadPass>(
         if sibling == name {
             continue;
         }
-        // Preserve the old projection admission on a hit, including skipping a
-        // failed allocation and continuing to the sibling's stored alias.
-        if lookup.matches_visible_ext4(sibling).unwrap_or_default()
-            && WindowsName::from_ext4(sibling).is_ok()
-        {
+        if lookup.matches_visible_ext4(sibling)? {
             return Ok(false);
         }
         if let ext4_core::DirectoryEntryTarget::Node(node) = entry.entry().target()
@@ -546,12 +548,9 @@ pub(crate) fn assign(
     let Some(alias) = alias else {
         return forget(mutation, parent, name, node);
     };
-    // Keep the parent observation per sibling; only reuse the lazily allocated key.
+    let generation = metadata.generation().as_u32();
     let mut key = None;
     if !available(mutation, parent, name, alias, |read, name, node| {
-        let Some(generation) = unencrypted_alias_parent(read, parent)? else {
-            return Ok(None);
-        };
         prepared_sibling_alias(&mut key, parent, generation, name, |key| {
             Ok(read.read_xattr(node, key)?)
         })
@@ -565,11 +564,12 @@ pub(crate) fn assign(
         name,
         node,
         Some(PreparedAlias {
-            generation: metadata.generation().as_u32(),
+            generation,
             storage: AliasStorage::Required,
             alias,
         }),
     )
+    .map(drop)
 }
 
 /// Tries the preferred alias before generated candidates. Returns `None` for an
@@ -582,6 +582,7 @@ pub(crate) fn prepare(
     parent: DirectoryNodeId,
     name: &Ext4Name,
     preferred: Option<ShortName>,
+    names: &crate::namespace::NameIndex,
 ) -> DriverResult<Option<PreparedAlias>> {
     let metadata = read.load_node_metadata(NodeId::Directory(parent))?;
     if metadata.is_encrypted() {
@@ -594,27 +595,156 @@ pub(crate) fn prepare(
         Err(error) => return Err(error),
     }
     let generation = metadata.generation().as_u32();
-    // Keep the key lazy: a conflicting long name can end a scan before the first alias read.
-    let mut key = None;
-    for sequence in 0..=999_999 {
-        let alias = if sequence == 0 {
-            let Some(alias) = preferred else {
-                continue;
-            };
-            alias
+    let alias = if let Some(occupied) = names.occupancy(parent, name) {
+        if let Some(alias) = preferred.filter(|alias| !occupied(*alias)) {
+            Some(alias)
         } else {
-            candidate(name, sequence)?
+            let mut free = None;
+            for sequence in 1..=MAX_SUFFIX {
+                let proposed = candidate(name, sequence)?;
+                if !occupied(proposed) {
+                    free = Some(proposed);
+                    break;
+                }
+            }
+            free
+        }
+    } else {
+        scan_candidates(read, parent, generation, name, preferred, names)?
+    };
+    Ok(alias.map(|alias| PreparedAlias {
+        generation,
+        storage: AliasStorage::Optional,
+        alias,
+    }))
+}
+
+/// The DOS base must leave room for one stem byte and a tilde.
+const MAX_SUFFIX: u32 = 999_999;
+
+/// A fixed-size bitmap bounds the kernel stack even when the sibling set exceeds the mount budget.
+struct SuffixPage {
+    /// First candidate in this walk, inclusive.
+    first: u32,
+    /// Occupied decimal suffixes, relative to the first candidate.
+    words: [u64; 32],
+}
+
+impl SuffixPage {
+    /// Decimal tails alone are insufficient: the stem shrinks at each power of ten.
+    /// # Errors
+    /// Propagates a failure to construct the candidate for the observed suffix.
+    fn observe(&mut self, name: &Ext4Name, alias: ShortName) -> DriverResult<()> {
+        let mut parts = alias.bytes().split(|b| *b == b'.');
+        let Some(base) = parts.next() else {
+            return Ok(());
         };
-        if available(read, parent, name, alias, |read, sibling, node| {
-            prepared_sibling_alias(&mut key, parent, generation, sibling, |key| {
-                Ok(read.read_xattr(node, key)?)
-            })
-        })? {
-            return Ok(Some(PreparedAlias {
-                generation,
-                storage: AliasStorage::Optional,
-                alias,
-            }));
+        let Some(tilde) = base.iter().rposition(|b| *b == b'~') else {
+            return Ok(());
+        };
+        let Some(suffix) = base
+            .get(tilde.saturating_add(1)..)
+            .and_then(|bytes| core::str::from_utf8(bytes).ok())
+            .and_then(|text| text.parse::<u32>().ok())
+            .filter(|n| *n <= MAX_SUFFIX)
+        else {
+            return Ok(());
+        };
+        let Some(bit) = suffix.checked_sub(self.first) else {
+            return Ok(());
+        };
+        if let Some(slot) = usize::try_from(bit / u64::BITS)
+            .ok()
+            .and_then(|i| self.words.get_mut(i))
+            && candidate(name, suffix)? == alias
+        {
+            *slot |= 1_u64 << (bit % u64::BITS);
+        }
+        Ok(())
+    }
+
+    /// Reports the first gap, or advances past an entirely occupied page.
+    /// # Errors
+    /// Rejects a page outside the decimal search range's integer representation.
+    fn advance(&self) -> DriverResult<core::ops::ControlFlow<u32, u32>> {
+        let mut start = self.first;
+        for word in self.words {
+            if word != u64::MAX {
+                return Ok(core::ops::ControlFlow::Break(
+                    start
+                        .checked_add(word.trailing_ones())
+                        .ok_or(DriverError::InvalidParameter)?,
+                ));
+            }
+            start = start
+                .checked_add(u64::BITS)
+                .ok_or(DriverError::InvalidParameter)?;
+        }
+        Ok(core::ops::ControlFlow::Continue(start))
+    }
+}
+
+/// One complete walk covers the preferred alias and a page of generated alternatives.
+/// Exact destination spelling is excluded for a replacement or alias change.
+/// # Errors
+/// Propagates traversal, alias decoding and candidate construction failures.
+fn scan_candidates(
+    read: &mut impl CommittedReadPass,
+    parent: DirectoryNodeId,
+    generation: u32,
+    name: &Ext4Name,
+    mut preferred: Option<ShortName>,
+    names: &crate::namespace::NameIndex,
+) -> DriverResult<Option<ShortName>> {
+    let mut walk = names.begin(parent);
+    let mut key = None;
+    let mut first = 1;
+    while first <= MAX_SUFFIX {
+        let mut page = SuffixPage {
+            first,
+            words: [0; 32],
+        };
+        let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
+        while let Some(entry) = read.next_directory_entry(&mut reader)? {
+            let sibling = entry.entry().name();
+            if sibling == name {
+                // This walk excludes the destination and cannot prove complete membership.
+                walk = None;
+                continue;
+            }
+            let stored = match entry.entry().target() {
+                ext4_core::DirectoryEntryTarget::Node(node) => {
+                    prepared_sibling_alias(&mut key, parent, generation, sibling, |key| {
+                        Ok(read.read_xattr(node, key)?)
+                    })?
+                }
+                _ => None,
+            };
+            if let Some(walk) = &mut walk {
+                walk.record(sibling, stored);
+            }
+            for occupied in crate::namespace::literal_dos(sibling)
+                .into_iter()
+                .chain(stored)
+            {
+                if preferred == Some(occupied) {
+                    preferred = None;
+                }
+                page.observe(name, occupied)?;
+            }
+        }
+        if let Some(walk) = walk.take() {
+            walk.finish();
+        }
+        if preferred.is_some() {
+            return Ok(preferred);
+        }
+        match page.advance()? {
+            core::ops::ControlFlow::Break(n) if n <= MAX_SUFFIX => {
+                return candidate(name, n).map(Some);
+            }
+            core::ops::ControlFlow::Break(_) => break,
+            core::ops::ControlFlow::Continue(next) => first = next,
         }
     }
     Ok(None)
@@ -623,7 +753,7 @@ pub(crate) fn prepare(
 /// Reads one sibling alias using the already authenticated parent incarnation.
 /// # Errors
 /// Returns key allocation, xattr read or persisted alias errors.
-fn prepared_sibling_alias(
+pub(crate) fn prepared_sibling_alias(
     key: &mut Option<XattrName>,
     parent: DirectoryNodeId,
     generation: u32,
@@ -664,7 +794,7 @@ pub(crate) fn store(
             {
                 bytes.try_extend_from_copy_slice(record.encoded)?;
             }
-            Ok(Some(prepared.alias))
+            Ok(())
         })?;
     }
     drop(xattrs);
@@ -838,6 +968,39 @@ mod tests {
                 linkset_without(truncated, 2, b"absent"),
                 Err(DriverError::InvalidWindowsMetadata)
             ));
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn suffix_pages_distinguish_stem_extension_and_decimal_boundaries() {
+        let result = (|| -> DriverResult<()> {
+            use core::ops::ControlFlow::{Break, Continue};
+            let name = Ext4Name::new(b"libfoo-9ee88.rmeta")?;
+            let mut page = SuffixPage {
+                first: 1,
+                words: [0; 32],
+            };
+            for n in 1..=9 {
+                page.observe(&name, candidate(&name, n)?)?;
+            }
+            for unrelated in [b"LIBFX~10.RME", b"LIBFO~10.RLI", b"LIBFO~01.RME"] {
+                page.observe(&name, ShortName::parse(unrelated)?)?;
+            }
+            assert_eq!(page.advance()?, Break(10));
+            page.observe(&name, ShortName::parse(b"LIBFO~10.RME")?)?;
+            assert_eq!(page.advance()?, Break(11));
+            for n in 11..=2048 {
+                page.observe(&name, candidate(&name, n)?)?;
+            }
+            assert_eq!(page.advance()?, Continue(2049));
+            let mut last = SuffixPage {
+                first: MAX_SUFFIX,
+                words: [0; 32],
+            };
+            last.observe(&name, ShortName::parse(b"L~999999.RME")?)?;
+            assert_eq!(last.advance()?, Break(1_000_000));
             Ok(())
         })();
         assert_eq!(result, Ok(()));

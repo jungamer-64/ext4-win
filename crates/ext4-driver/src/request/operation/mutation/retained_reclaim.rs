@@ -488,6 +488,7 @@ impl PreparedPublication for RetainedReclaimOperation {
                     durable_slot,
                     checkpoint_slot,
                     &mut streams,
+                    crate::namespace::NameChange::Invalidate,
                 ) else {
                     return PublicationOutcome::Rejected(Self::fail_after_effect(access));
                 };

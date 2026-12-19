@@ -1,5 +1,8 @@
 //! Windows component representation and namespace comparison policy.
 
+mod index;
+pub(crate) use index::{NameChange, NameIndex};
+
 use crate::kernel::name_expression::NameCase;
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::memory::DriverVec;
@@ -31,6 +34,18 @@ enum NameKey {
     Other(u64),
 }
 
+/// Folds a visible sibling into the exact comparison domain of generated aliases.
+pub(crate) fn literal_dos(name: &Ext4Name) -> Option<ShortName> {
+    let (text, units) = WindowsName::ext4_text(name).ok()?;
+    if units > 12 {
+        return None;
+    }
+    match NameKey::fold(text.encode_utf16()) {
+        NameKey::Dos(alias) => Some(alias),
+        NameKey::Other(_) => None,
+    }
+}
+
 /// Tries the parent's ext4 lookup first, including its own casefold rules. Only an allowed
 /// insensitive fallback scans visible names, then short aliases if no visible name matched.
 /// Each scan and final lookup use the same restart-local read pass.
@@ -40,6 +55,7 @@ pub(crate) fn lookup_child(
     read: &mut impl CommittedReadPass,
     parent: DirectoryNodeId,
     lookup: WindowsNameLookup<'_>,
+    names: &NameIndex,
 ) -> DriverResult<ChildLookup> {
     let exact = read.lookup_child(parent, &lookup.name().to_ext4()?)?;
     if !matches!(exact, ChildLookup::NotFound) || matches!(lookup, WindowsNameLookup::Exact(_)) {
@@ -49,6 +65,9 @@ pub(crate) fn lookup_child(
         == NameCase::Exact
     {
         return Ok(exact);
+    }
+    if names.excludes(parent, lookup.name()) {
+        return Ok(ChildLookup::NotFound);
     }
     let mut found = None;
     let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
@@ -63,11 +82,30 @@ pub(crate) fn lookup_child(
     if let Some(found) = found {
         return Ok(read.lookup_child(parent, found.name())?);
     }
+    let generation = crate::short_name::unencrypted_alias_parent(read, parent)?;
+    let Some(generation) = generation else {
+        return Ok(ChildLookup::NotFound);
+    };
+    let mut walk = names.begin(parent);
     let mut reader = DirectoryReader::new(parent, DirectoryScanCursor::start());
+    let mut key = None;
     while let Some(scanned) = read.next_directory_entry(&mut reader)? {
-        if let DirectoryEntryTarget::Node(node) = scanned.entry().target()
-            && let Some(alias) =
-                crate::short_name::read_alias(read, parent, scanned.entry().name(), node)?
+        let entry = scanned.entry();
+        let alias = if let DirectoryEntryTarget::Node(node) = entry.target() {
+            crate::short_name::prepared_sibling_alias(
+                &mut key,
+                parent,
+                generation,
+                entry.name(),
+                |key| Ok(read.read_xattr(node, key)?),
+            )?
+        } else {
+            None
+        };
+        if let Some(walk) = &mut walk {
+            walk.record(entry.name(), alias);
+        }
+        if let Some(alias) = alias
             && lookup.matches_short_name(alias)?
         {
             if found.is_some() {
@@ -75,6 +113,9 @@ pub(crate) fn lookup_child(
             }
             found = Some(scanned.into_entry());
         }
+    }
+    if let Some(walk) = walk {
+        walk.finish();
     }
     match found {
         Some(entry) => Ok(read.lookup_child(parent, entry.name())?),

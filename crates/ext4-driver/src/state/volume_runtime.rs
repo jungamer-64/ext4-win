@@ -275,6 +275,8 @@ pub(crate) struct VolumeRuntime {
     pub(super) quotas: Option<Shared<crate::quota_control::Binding>>,
     /// Raw metadata reuse owned by this volume and borrowed only by the sole reactor actor.
     pub(super) metadata_cache: ext4_core::MetadataCache,
+    /// Complete Windows name membership belongs only to this mounted actor.
+    pub(super) names: crate::namespace::NameIndex,
     /// Immutable feature, geometry, and device identity.
     profile: MountedProfile,
     /// Current immutable epoch owner.
@@ -328,6 +330,7 @@ impl VolumeRuntime {
             identity,
             quotas,
             metadata_cache,
+            names: crate::namespace::NameIndex::default(),
             profile,
             epochs: EpochRegistry::try_new(epoch)?,
             coordinator,
@@ -700,6 +703,7 @@ impl VolumeRuntime {
             Err((error, _change)) => return Err(self.reject_publication(error).into()),
         };
         self.metadata_cache.publish(&epoch);
+        self.names.publish(crate::namespace::NameChange::Invalidate);
         self.epochs.publish(slot, epoch);
         Ok(())
     }

@@ -75,7 +75,9 @@ enum NamespaceName {
 
 /// Windows lookup rules needed to interpret a decoded namespace name.
 #[derive(Clone, Copy)]
-pub(super) struct LookupOptions {
+pub(super) struct LookupOptions<'a> {
+    /// Only the current mounted actor can lend a complete sibling projection.
+    pub(super) names: &'a crate::namespace::NameIndex,
     /// Caller-requested name comparison, subject to the directory's policy.
     pub(super) name_case: NameCase,
     /// Selects whether a final reparse point may be opened directly.
@@ -186,7 +188,7 @@ impl NamespaceTarget {
     /// Returns the first selection, traversal, namespace, or reparse failure.
     pub(super) fn resolve<R: CommittedReadPass>(
         self,
-        options: LookupOptions,
+        options: LookupOptions<'_>,
         read: &mut R,
         ensure_directory_openable: impl Fn(DirectoryNodeId) -> DriverResult<()>,
         ensure_location_openable: impl Fn(NodeId, &OpenedLocation) -> DriverResult<()>,
@@ -525,13 +527,14 @@ fn file_reference_lookup_error(error: ext4_core::Error) -> DriverError {
 fn resolve_path<R: CommittedReadPass>(
     name: CreatePathName,
     anchor: CreatePathAnchor,
-    options: LookupOptions,
+    options: LookupOptions<'_>,
     read: &mut R,
     ensure_directory_openable: impl Fn(DirectoryNodeId) -> DriverResult<()>,
     ensure_location_openable: impl Fn(NodeId, &OpenedLocation) -> DriverResult<()>,
     mut authorize_traverse: impl FnMut(DirectoryNodeId, &mut R) -> DriverResult<()>,
 ) -> DriverResult<CreateTargetLookup> {
     let LookupOptions {
+        names,
         reparse_point_mode,
         name_case,
         target_selection,
@@ -554,6 +557,7 @@ fn resolve_path<R: CommittedReadPass>(
             read,
             parent_id,
             name_case.lookup(component.name()),
+            names,
         ) {
             Ok(ChildLookup::Found(child)) => child,
             Ok(ChildLookup::NotFound)
@@ -917,6 +921,7 @@ mod tests {
         let resolve = |target_selection, read: &mut UnavailableNamespace| {
             NamespaceTarget(NamespaceName::FileReference(reference)).resolve(
                 LookupOptions {
+                    names: &crate::namespace::NameIndex::default(),
                     name_case: NameCase::Exact,
                     reparse_point_mode: CreateReparsePointMode::ResolveFinalTarget,
                     target_selection,
