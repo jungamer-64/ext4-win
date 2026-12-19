@@ -66,12 +66,12 @@ impl RetainedLinkIdentity {
 /// The value is fixed before final unlink; a nonempty overwrite installs it in the same journal
 /// transaction as data and inode times. This does not grant general xattr editing.
 #[derive(Debug)]
-pub struct RetainedInlineAttribute {
+pub struct RetainedWriteAttribute {
     name: XattrName,
     value: XattrValue,
 }
 
-impl RetainedInlineAttribute {
+impl RetainedWriteAttribute {
     /// Declares the sole value allowed on this file and installed by a nonempty retained write.
     /// # Errors
     /// Rejects non-user namespaces. Local body capacity is checked before the final unlink.
@@ -82,37 +82,6 @@ impl RetainedInlineAttribute {
         Ok(Self { name, value })
     }
 
-    /// Preserves an independently decoded existing local value, but rejects different entries.
-    /// # Errors
-    /// Propagates invalid inline framing rather than rewriting unsupported attributes.
-    fn matches_region(&self, region: &[u8]) -> Result<bool> {
-        Ok(parse_inline_xattrs(region)?.is_only_local_attribute(&self.name, &self.value))
-    }
-
-    /// Prepares the one bounded body image before namespace changes or a retained owner exists.
-    /// # Errors
-    /// Rejects bodies too small for the new attribute or failure to allocate the image.
-    fn prepare(self, region: &[u8]) -> Result<Box<RetainedAttributeProfile>> {
-        if region.iter().any(|byte| *byte != 0) && !self.matches_region(region)? {
-            return Err(Error::UnsupportedInodeMutation);
-        }
-        let mut attributes = InodeXattrSet::empty();
-        attributes
-            .public_mut()
-            .insert(self.name.try_clone()?, XattrValue::new(self.value.bytes())?)?;
-        let image = serialize_inline_xattrs(&attributes, region.len())?;
-        Box::try_new(RetainedAttributeProfile {
-            attribute: self,
-            image,
-        })
-        .map_err(|_| Error::OutOfMemory)
-    }
-}
-
-#[derive(Debug)]
-struct RetainedAttributeProfile {
-    attribute: RetainedInlineAttribute,
-    image: Vec<u8>,
 }
 
 /// Independent host policy for timestamps normally touched by a successful nonempty overwrite.
@@ -156,7 +125,7 @@ pub struct RetainedFile {
     /// Authenticated tracker location made durable as part of final unlink.
     tracking: RetainedTracking,
     /// Immutable, optional local attribute profile selected before final unlink.
-    attribute: Option<Box<RetainedAttributeProfile>>,
+    attribute: Option<Box<RetainedWriteAttribute>>,
 }
 
 /// Reclaim-only ownership after the host has removed access from every stream user.
@@ -298,28 +267,6 @@ impl MutationOutputs {
     }
 }
 
-struct RetainedPayload {
-    /// No live namespace link is constructed for this record.
-    record: RecoverableOrphanInode,
-    /// All admitted data and mapping allocation of this file.
-    data: RetainedData,
-    /// Existing inline metadata already matches the only admitted value.
-    attribute_present: bool,
-}
-
-/// Only a verified empty leaf or exactly one initialized block can be retained here.
-enum RetainedData {
-    /// Zero EOF and no data or mapping allocation.
-    Empty,
-    /// The only initialized data block, with no external mapping metadata.
-    Initialized {
-        /// Physical block from the authenticated inode root.
-        block: BlockAddress,
-        /// Stable EOF; the retained overwrite lane never extends it.
-        size: FileSize,
-    },
-}
-
 impl RetainedFile {
     /// Identity of the held allocation, not an authorization to reopen its retired name.
     #[must_use]
@@ -459,40 +406,6 @@ impl RetainedSlot {
     }
 }
 
-/// Proves an empty leaf or one initialized block accounts for the entire file and its allocation.
-/// # Errors
-/// Rejects unsupported mode, flags, attributes, allocation charge, extent mapping or EOF.
-fn plain_payload(raw: &RawInodeRecord<Vec<u8>>, superblock: Superblock) -> Result<RetainedData> {
-    let data = InodeData::parse(raw.id(), raw.bytes(), raw.encoding)?;
-    let width = u64::from(superblock.block_size().bytes());
-    if data.kind() != InodeKind::File
-        || !raw.flags()?.is_plain_extent_record()
-        || raw.mode()? & 0o7000 != 0
-        || raw.xattr_block()?.is_some()
-        || data.size().bytes() > width
-    {
-        return Err(Error::UnsupportedInodeMutation);
-    }
-    let InodeStorage::Extents(root) = data.storage() else {
-        return Err(Error::UnsupportedInodeMutation);
-    };
-    if data.size().bytes() == 0 {
-        if data.allocation_size().bytes() == 0 && exact_empty_inode_root(root) {
-            return Ok(RetainedData::Empty);
-        }
-        return Err(Error::UnsupportedInodeMutation);
-    }
-    if data.allocation_size().bytes() != width {
-        return Err(Error::UnsupportedInodeMutation);
-    }
-    let block =
-        exact_initialized_single_root_origin(root, 1).ok_or(Error::UnsupportedInodeMutation)?;
-    Ok(RetainedData::Initialized {
-        block,
-        size: data.size(),
-    })
-}
-
 /// A full or absent orphan file selects the fallback chain. A corrupt file never does.
 /// # Errors
 /// Rejects an inactive session, duplicate orphan, malformed tracker or failed image read.
@@ -561,7 +474,7 @@ impl MutationResolvePass<'_, '_, '_> {
         parent: TransactionDirectory,
         name: &Ext4Name,
         expected: &RetainedLinkIdentity,
-        write_attribute: Option<RetainedInlineAttribute>,
+        write_attribute: Option<RetainedWriteAttribute>,
     ) -> Result<()> {
         self.edit(|pass| {
             let mount = pass
@@ -644,61 +557,6 @@ impl MutationResolvePass<'_, '_, '_> {
                 .map_err(|_| Error::OutOfMemory)?,
             );
             Ok(())
-        })
-    }
-
-    /// Overwrites a retained file range without extending EOF or allocating disk space.
-    /// A nonempty write installs the declared local attribute and selected timestamp updates
-    /// in the same journaled transaction. An empty write changes neither data nor inode.
-    /// # Errors
-    /// Rejects a foreign or returned authority, a range outside EOF, or inode, tracker,
-    /// storage, allocation or staging failure.
-    pub fn overwrite_retained_file(
-        &mut self,
-        file: &RetainedFile,
-        offset: FileOffset,
-        bytes: &[u8],
-        times: RetainedWriteTimes,
-    ) -> Result<()> {
-        self.edit(|pass| {
-            let mut payload = file.load(&mut pass.mutation.volume)?;
-            if pass.mutation.inode_updates.find(file.inode).is_some() {
-                return Err(Error::InvalidInode);
-            }
-            if bytes.is_empty() {
-                return Ok(());
-            }
-            let RetainedData::Initialized { block, size } = payload.data else {
-                return Err(Error::InvalidWriteRange);
-            };
-            if offset.checked_add_len(bytes.len())?.bytes() > size.bytes() {
-                return Err(Error::InvalidWriteRange);
-            }
-            let base = pass
-                .mutation
-                .volume
-                .superblock
-                .block_size()
-                .offset_of(block)?;
-            let at = ByteOffset::new(
-                base.get()
-                    .checked_add(offset.bytes())
-                    .ok_or(Error::DeviceRange)?,
-            );
-            pass.mutation
-                .stage_borrowed_file_write(FileDataPersistence::Journaled, at, bytes)?;
-            if !payload.attribute_present
-                && let Some(profile) = &file.attribute
-            {
-                crate::memory::copy_exact(
-                    payload.record.raw_mut().writable_inline_xattr_region()?,
-                    &profile.image,
-                )?;
-            }
-            payload.record.touch_retained_contents(pass.now, times)?;
-            pass.mutation
-                .inode_updates
-                .insert(StagedInodeRecord::Recovering(payload.record))
         })
     }
 

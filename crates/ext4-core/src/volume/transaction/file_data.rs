@@ -46,41 +46,6 @@ pub enum ZeroRangeAllocation {
 
 /// An ordinary linked payload edit retains its staged slot and writable record together.
 /// This is not the namespace authority used for changing links or retiring allocations.
-#[must_use = "publish the stream record before resolving the payload mutation"]
-struct LinkedFilePayloadEdit {
-    /// Unique successor admission of the staged linked inode.
-    edit: inodes::InodeEdit,
-    /// Private working record selected for this byte-range write.
-    record: LiveInodeRecord,
-}
-
-impl LinkedFilePayloadEdit {
-    /// Binds the payload edit to an authenticated regular-file record from the current pass.
-    /// # Errors
-    /// Propagates inode staging or parsing failures and rejects any other inode kind.
-    fn begin(
-        mutation: &mut MetadataMutation<'_, '_>,
-        file: TransactionFile,
-    ) -> Result<(Self, Inode)> {
-        let (edit, record) = mutation.edit_live_inode(file.inode())?;
-        let inode = record.parse()?;
-        if inode.kind() != InodeKind::File {
-            return Err(Error::WrongInodeKind);
-        }
-        Ok((Self { edit, record }, inode))
-    }
-
-    /// Seals the edited payload record into the same staged slot for the journal.
-    /// # Errors
-    /// Rejects an invalid or mismatched staged edit token.
-    fn finish(self, mutation: &mut MetadataMutation<'_, '_>) -> Result<()> {
-        mutation
-            .inode_updates
-            .finish_edit(self.edit, self.record.into())
-    }
-}
-
-/// Allocation authority is absent from an EOF-bounded initialized overwrite.
 enum FileWritePlan {
     /// Every payload byte has a validated initialized physical destination.
     Overwrite(InitializedOverwrite),
