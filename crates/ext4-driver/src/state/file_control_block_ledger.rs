@@ -1295,7 +1295,7 @@ impl FileControlBlockLedger {
 
     /// Arms the exact private link only if the cohort and its idle stream still qualify.
     /// # Errors
-    /// An incomplete or incompatible open or another armed unlink prevents arming.
+    /// An incomplete share or a conflicting disposition on the selected link prevents arming.
     pub(super) fn arm_retained_file_delete(
         &self,
         fcb: NonNull<FileControlBlock>,
@@ -1316,14 +1316,6 @@ impl FileControlBlockLedger {
             .table
             .open_state_mut(fcb)
             .publish_retained_share_attachment();
-    }
-    /// Returns whether any provisional, cached, otherwise ineligible or releasing share remains.
-    pub(super) fn retained_cohort_ready(&self, fcb: NonNull<FileControlBlock>) -> bool {
-        self.lock
-            .acquire()
-            .table
-            .open_state(fcb)
-            .retained_cohort_ready()
     }
     /// Publishes deletion on exactly the link named by the validated target.
     pub(super) fn set_delete_pending(

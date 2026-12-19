@@ -454,6 +454,7 @@ impl OpenedLocations {
         };
         let table = borrow(table.get());
         let pending = match location {
+            Some(OpenedLocation::FileReference(_)) if self.retained_unlink_armed() => true,
             Some(location) => table.find(location).is_some_and(|index| table.link(index).deletion.is_pending()),
             None => table.slots.iter().flatten().any(|slot| matches!(&slot.identity, LinkIdentity::Link(link) if link.deletion.is_pending())),
         };
@@ -469,23 +470,22 @@ impl OpenedLocations {
     }
     /// Publishes the one holder's preallocated retained intent on an unclaimed named link.
     /// # Errors
-    /// Refuses an existing disposition or another armed link; neither obligation is displaced.
+    /// A different issuer cannot revoke the selected link's pending disposition.
     pub(super) fn arm_retained_file_delete(
         &self,
         pending: PendingFileDeletion,
     ) -> DriverResult<()> {
-        if pending.target_ref().retained_issuer().is_none() {
-            return Err(DriverError::InternalInvariantViolation);
-        }
-        if self.retained_unlink_armed() {
-            return Err(DriverError::DeletePending);
-        }
         let table = self.table.as_ref().ok_or(DriverError::CannotDelete)?;
         let mut table = borrow_mut(table.get());
         let index = table
             .find_target(pending.target_ref())
             .ok_or(DriverError::CannotDelete)?;
         let link = table.link_mut(index);
+        let issuer = pending
+            .target_ref()
+            .retained_issuer()
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        link.deletion.require_disposition_authority(issuer)?;
         if !matches!(link.deletion, LinkDeletion::Live | LinkDeletion::Pending(_)) {
             return Err(DriverError::DeletePending);
         }
@@ -493,7 +493,19 @@ impl OpenedLocations {
         Ok(())
     }
 
-    /// A live retained trigger seals all new opens until it cancels or completes.
+    /// While cleanup is resolving the last link, even a provisional share could
+    /// invalidate its stream cohort. Pending dispositions only block their own names.
+    pub(super) fn removing_retained_link(&self) -> bool {
+        self.table.as_ref().is_some_and(|table| {
+            borrow(table.get()).slots.iter().flatten().any(|slot| {
+                matches!(&slot.identity, LinkIdentity::Link(OpenedLink {
+                deletion: LinkDeletion::Removing(pending), ..
+            }) if pending.target_ref().retained_issuer().is_some())
+            })
+        })
+    }
+
+    /// Oplocks cover the entire stream. File-ID admission has no separate link to validate.
     pub(super) fn retained_unlink_armed(&self) -> bool {
         let Some(table) = &self.table else {
             return false;

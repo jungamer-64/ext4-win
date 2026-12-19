@@ -235,7 +235,7 @@ impl PendingCleanupDeletion {
         &mut self,
         operations: &MountedVolumeAccess<'_>,
     ) -> DriverResult<()> {
-        // The issuing object's retained claim can only remove its own final regular link.
+        // Each issuing file object claims only its own named link.
         // It never appropriates or bundles another ordinary or exact-owner obligation.
         if self.retains_stream() {
             return Ok(());
@@ -481,7 +481,6 @@ fn stage_retained_link_cleanup(
         .retained_origin()
         .ok_or(DriverError::InternalInvariantViolation)?;
     plan.require_retained_profile(operations)?;
-    // This private lane neither changes read-only semantics nor drops any explicit inode metadata.
     super::validate_pending_deletion(mutation, plan.node, target, target.readonly_policy())?;
     let identity = operations.identity_snapshot()?;
     let notification = DirectoryChange::new(

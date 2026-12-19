@@ -495,6 +495,11 @@ impl FileControlBlockLedger {
         if !origin.matches_allocation(file, table.resident(fcb).allocation_generation()) {
             return Err(DriverError::FileClosed);
         }
+        // Another name can admit a handle between disposition and Cleanup. Only the
+        // last-link transaction needs a closed cohort at the point it reserves ownership.
+        if !table.open_state(fcb).retained_cohort_ready() {
+            return Err(DriverError::ShareAccessConflict);
+        }
         let wake = self.acquire_reactor_wake()?;
         let slot = table.retained.reserve(fcb)?;
         if let Err(error) = table.open_state_mut(fcb).acquire_deferred_lease() {

@@ -634,11 +634,11 @@ impl FileControlBlockOpenState {
             && self.shares.active_handle_count() == 0
     }
 
-    /// Checks the single retained-link latch before any new native share preflight.
+    /// Keeps the share set stable during the journaled removal.
     /// # Errors
-    /// Returns DeletePending during either the pending or claimed portion of private unlink.
+    /// Returns DeletePending until a claimed unlink publishes or aborts.
     pub(super) fn require_new_share_admission(&self) -> DriverResult<()> {
-        if self.locations.retained_unlink_armed() {
+        if self.locations.removing_retained_link() {
             return Err(DriverError::DeletePending);
         }
         Ok(())
@@ -647,8 +647,8 @@ impl FileControlBlockOpenState {
     /// Checks existing-node operation access, then admits the FILE_OBJECT share claim.
     /// # Errors
     /// An existing handle excludes a reserve-filter open. Operation or handle sharing can
-    /// conflict, and the active-handle count can be exhausted. A private retained unlink also
-    /// seals the inode's share cohort before either native preflight; legacy remains link-local.
+    /// conflict, and the active-handle count can be exhausted. Claimed POSIX cleanup also
+    /// seals the stream before either native preflight.
     pub(super) fn record_share_access(
         &mut self,
         file_object: KernelFileObject,

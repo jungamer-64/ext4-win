@@ -997,7 +997,6 @@ fn claim_retained_host_unlink(
     assert_eq!(arm(access, disk), Err(DriverError::NotSupported));
     assert!(!a.delete_pending());
     ledger.host_rollback_share(fcb);
-    assert!(ledger.retained_cohort_ready(fcb));
 
     // A special-use CCB cannot participate in ordinary stream routing.
     ledger.host_admit_share(fcb)?;
@@ -1024,10 +1023,15 @@ fn claim_retained_host_unlink(
         .stream()
         .publish_share_attachment(RetainedShareClass::Stream);
     arm(access, disk)?;
+    let sibling =
+        OpenedLocation::try_directory_entry(DirectoryNodeId::ROOT, &Ext4Name::new(b"sibling")?)?;
     assert_eq!(
-        ledger.host_admit_share(fcb),
+        access.ensure_location_openable(opened.stream().node(), &named()?),
         Err(DriverError::DeletePending)
     );
+    access.ensure_location_openable(opened.stream().node(), &sibling)?;
+    ledger.host_admit_share(fcb)?;
+    ledger.host_rollback_share(fcb);
     assert!(!ledger.oplock_grant_available(fcb));
     // An independent object's cancellation leaves the initiating mark intact.
     assert_eq!(

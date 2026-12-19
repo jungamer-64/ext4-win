@@ -1518,10 +1518,10 @@ impl MountedVolumeAccess<'_> {
         self.storage_access().begin_key_removal()
     }
 
-    /// Rechecks stream identity and share admission before zero-link publication.
+    /// Rechecks stream identity and mount authority before a POSIX link removal.
     /// # Errors
-    /// Refuses reversible close/freeze or unhealthy media, a foreign/replaced stream, a paging file
-    /// or an incompatible share. Native residency delays reclamation.
+    /// Refuses reversible close/freeze or unhealthy media, a foreign/replaced stream or a paging file.
+    /// Final-link admission rechecks shares when reserving the recipient.
     pub(crate) fn require_retained_cleanup(
         &self,
         stream: &FileControlBlock,
@@ -1543,12 +1543,7 @@ impl MountedVolumeAccess<'_> {
         if !origin.matches_allocation(file, stream.allocation_generation()) {
             return Err(DriverError::CannotDelete);
         }
-        if !self
-            .volume
-            .file_control_blocks
-            .retained_cohort_ready(NonNull::from(stream))
-            || stream.is_paging_file()
-        {
+        if stream.is_paging_file() {
             return Err(DriverError::NotSupported);
         }
         Ok(())
