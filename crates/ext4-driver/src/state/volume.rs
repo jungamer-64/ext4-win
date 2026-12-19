@@ -1998,10 +1998,10 @@ impl MountedVolumeAccess<'_> {
         self.volume.file_control_blocks.complete_delete(fcb, target);
     }
 
-    /// Publishes the exact private retained disposition, atomically sealing new share admission.
+    /// Arms the selected link while the issuing SET_INFORMATION still excludes new oplock grants.
     /// # Errors
-    /// Refuses a foreign or unsupported stream, closing/frozen media, new provisional/cached
-    /// shares, or an existing disposition before making the named link delete-pending.
+    /// Rejects a grant barrier for another volume or node, an unsupported stream/cohort, or a
+    /// conflicting disposition before making the selected link delete-pending.
     #[expect(
         unsafe_code,
         reason = "the disposition request pins the exact acquiring FCB"
@@ -2010,6 +2010,7 @@ impl MountedVolumeAccess<'_> {
         &mut self,
         fcb: NonNull<FileControlBlock>,
         pending: PendingFileDeletion,
+        exclusion: &OplockMutationLease,
     ) -> DriverResult<()> {
         let origin = pending
             .target_ref()
@@ -2018,8 +2019,8 @@ impl MountedVolumeAccess<'_> {
         // SAFETY: The exact disposition request or its host fixture holds this FCB through arming.
         let stream = unsafe { fcb.as_ref() };
         self.require_retained_cleanup(stream, origin)?;
-        if !self.volume.file_control_blocks.oplock_grant_available(fcb) {
-            return Err(DriverError::OplockNotGranted);
+        if !exclusion.covers_stream(&self.volume.file_control_blocks, stream.node()) {
+            return Err(DriverError::InternalInvariantViolation);
         }
         self.volume
             .file_control_blocks

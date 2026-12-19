@@ -970,7 +970,9 @@ fn claim_retained_host_unlink(
     let a = opened.stream().acquire_opened_location(named()?)?;
     let b = opened.stream().acquire_opened_location(named()?)?;
     let c = opened.stream().acquire_opened_location(named()?)?;
-    let arm = |access: &mut MountedVolumeAccess<'_>, disk: &mut Device| {
+    let arm_with = |access: &mut MountedVolumeAccess<'_>,
+                    disk: &mut Device,
+                    exclusion: &OplockMutationLease| {
         let origin = read(access, disk, |pass, _actor| {
             pass.open_retained_link_identity(DirectoryNodeId::ROOT, name)
         })?;
@@ -980,7 +982,16 @@ fn claim_retained_host_unlink(
             origin,
             crate::state::DeleteReadonlyPolicy::Enforce,
         )?;
-        access.arm_retained_file_delete(opened.fcb, pending)
+        access.arm_retained_file_delete(opened.fcb, pending, exclusion)
+    };
+    let arm = |access: &mut MountedVolumeAccess<'_>, disk: &mut Device| {
+        // Model the grant barrier retained by a handle SET_INFORMATION after FsRtl has
+        // completed its stream check. Publishing a disposition does not request a new grant.
+        let (exclusion, checked_stream) =
+            access.acquire_node_oplock_mutation(opened.stream().node())?;
+        drop(checked_stream);
+        assert!(!access.oplock_grant_available(opened.fcb));
+        arm_with(access, disk, &exclusion)
     };
     let ledger = opened.ledger;
     let fcb = opened.fcb;
@@ -990,6 +1001,16 @@ fn claim_retained_host_unlink(
             .stream()
             .publish_share_attachment(RetainedShareClass::Stream);
     }
+
+    let (parent_barrier, parent_stream) =
+        access.acquire_node_oplock_mutation(NodeId::Directory(DirectoryNodeId::ROOT))?;
+    drop(parent_stream);
+    assert_eq!(
+        arm_with(access, disk, &parent_barrier),
+        Err(DriverError::InternalInvariantViolation)
+    );
+    assert!(!a.delete_pending());
+    drop(parent_barrier);
 
     // A third share has passed native admission but not published its CCB. It cannot disappear
     // from the cohort just because only A and B have fully attached contexts.
@@ -1022,6 +1043,10 @@ fn claim_retained_host_unlink(
     opened
         .stream()
         .publish_share_attachment(RetainedShareClass::Stream);
+    let (atomic_create, checked_stream) =
+        access.acquire_node_oplock_mutation(opened.stream().node())?;
+    drop(checked_stream);
+    assert!(atomic_create.permits_atomic_grant());
     arm(access, disk)?;
     let sibling =
         OpenedLocation::try_directory_entry(DirectoryNodeId::ROOT, &Ext4Name::new(b"sibling")?)?;
@@ -1033,6 +1058,7 @@ fn claim_retained_host_unlink(
     ledger.host_admit_share(fcb)?;
     ledger.host_rollback_share(fcb);
     assert!(!ledger.oplock_grant_available(fcb));
+    assert!(!atomic_create.permits_atomic_grant());
     // An independent object's cancellation leaves the initiating mark intact.
     assert_eq!(
         c.require_disposition_authority(unrelated),
@@ -1050,6 +1076,8 @@ fn claim_retained_host_unlink(
     ledger.clear_delete_pending(opened.fcb, &a, issuer, crate::irp::CreateDeletion::Retain);
     assert!(!a.delete_pending());
     // Cancelling before Cleanup reopens the unchanged ordinary share and oplock gates.
+    assert!(atomic_create.permits_atomic_grant());
+    drop(atomic_create);
     assert!(ledger.oplock_grant_available(fcb));
     ledger.host_admit_share(fcb)?;
     ledger.host_rollback_share(fcb);

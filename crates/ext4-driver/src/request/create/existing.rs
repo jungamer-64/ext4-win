@@ -51,7 +51,7 @@ pub(crate) struct CheckedCreateOplock {
 impl CheckedCreateOplock {
     /// Atomic establishment may bypass only its own exclusion, never another mutation's lease.
     pub(crate) fn permits_atomic_establishment(&self) -> bool {
-        self._exclusion.is_exclusive()
+        self._exclusion.permits_atomic_grant()
     }
 }
 

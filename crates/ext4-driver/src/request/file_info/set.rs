@@ -317,9 +317,14 @@ impl PendingDispositionDeletion {
     /// Publishes the validated deletion state without allocation.
     /// # Errors
     /// The private early unlink can be refused if another share or stream work became active.
-    fn publish(self, operations: &mut MountedVolumeAccess<'_>) -> DriverResult<()> {
+    fn publish(
+        self,
+        operations: &mut MountedVolumeAccess<'_>,
+        exclusion: Option<&crate::state::OplockMutationLease>,
+    ) -> DriverResult<()> {
         if self.pending.target_ref().retained_origin().is_some() {
-            return operations.arm_retained_file_delete(self.open.fcb, self.pending);
+            let exclusion = exclusion.ok_or(DriverError::InternalInvariantViolation)?;
+            return operations.arm_retained_file_delete(self.open.fcb, self.pending, exclusion);
         }
         operations.set_file_delete_pending(self.open.fcb, self.pending);
         Ok(())
@@ -627,16 +632,13 @@ pub(super) fn set_file_information(
     continuation: SetFileContinuation<'_>,
     mapping: &ext4_security::IdentityMap,
 ) -> DriverResult<SetFileResolution> {
-    let SetFileContinuation {
-        pending_disposition,
-        prepared_deletion,
-        namespace_oplocks,
-        descendant_oplocks,
-    } = continuation;
-    if let Some(pending) = pending_disposition.as_ref() {
+    if let Some(pending) = continuation.pending_disposition.as_ref() {
         pending.with_origin(&mut request, |_| ())?;
         let (fcb, node) = pending.stream_target();
-        if !prepared_deletion.is_some_and(|prepared| prepared.authorizes(fcb, node)) {
+        if !continuation
+            .prepared_deletion
+            .is_some_and(|prepared| prepared.authorizes(fcb, node))
+        {
             return Err(DriverError::InternalInvariantViolation);
         }
         validate_pending_deletion(
@@ -645,10 +647,10 @@ pub(super) fn set_file_information(
             pending.pending.target_ref(),
             pending.readonly,
         )?;
-        let Some(pending) = pending_disposition.take() else {
+        let Some(pending) = continuation.pending_disposition.take() else {
             return Err(DriverError::InternalInvariantViolation);
         };
-        pending.publish(operations)?;
+        pending.publish(operations, continuation.oplock_mutation)?;
         return Ok(SetFileResolution::Complete(IrpCompletion::EMPTY));
     }
     match decode_set_file_plan(&mut request, mutation)? {
@@ -657,8 +659,7 @@ pub(super) fn set_file_information(
             &mut request,
             operations,
             mutation,
-            pending_disposition,
-            namespace_oplocks,
+            continuation,
             mapping,
         ),
         SetFilePlan::Rename {
@@ -668,7 +669,7 @@ pub(super) fn set_file_information(
             if let NodeId::Directory(directory) = rename.source_node {
                 let open = open_descendants(operations, mutation, directory)?;
                 if !open.is_empty() {
-                    return match descendant_oplocks {
+                    return match continuation.descendant_oplocks {
                         DescendantOplockProgress::Unchecked => {
                             Ok(SetFileResolution::CheckDescendantOplocks(open))
                         }
@@ -684,7 +685,7 @@ pub(super) fn set_file_information(
             else {
                 return Ok(SetFileResolution::Mutation(SetFilePublication::None));
             };
-            if namespace_oplocks != Some(prepared.oplocks) {
+            if continuation.namespace_oplocks != Some(prepared.oplocks) {
                 return Ok(SetFileResolution::CheckNamespaceOplocks(prepared.oplocks));
             }
             if let RenameNamespaceAction::Move(destination) = &prepared.destination
@@ -704,6 +705,8 @@ pub(super) fn set_file_information(
 
 /// Request state that one set-information operation carries across its resolve restarts.
 pub(crate) struct SetFileContinuation<'state> {
+    /// The handle mutation's own grant exclusion survives its successful native break check.
+    pub(crate) oplock_mutation: Option<&'state crate::state::OplockMutationLease>,
     /// Disposition deletion retained across its native preflight.
     pub(crate) pending_disposition: &'state mut Option<PendingDispositionDeletion>,
     /// Exact successful deletion gate, when the preflight completed.
@@ -796,8 +799,7 @@ fn apply_set_file_plan(
     request: &mut PendingIrpLease<'_>,
     operations: &mut MountedVolumeAccess<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
-    pending_disposition: &mut Option<PendingDispositionDeletion>,
-    namespace_oplocks: Option<NamespaceOplockPlan>,
+    continuation: SetFileContinuation<'_>,
     mapping: &ext4_security::IdentityMap,
 ) -> DriverResult<SetFileResolution> {
     let resolution = match plan {
@@ -872,7 +874,7 @@ fn apply_set_file_plan(
                 pending.readonly,
             )?;
             if let Some(check) = pending.check {
-                *pending_disposition = Some(pending);
+                *continuation.pending_disposition = Some(pending);
                 SetFileResolution::PrepareDeletion { fcb, node, check }
             } else {
                 let directory = pending.with_origin(request, |opened| {
@@ -883,7 +885,7 @@ fn apply_set_file_plan(
                         None
                     }
                 })?;
-                pending.publish(operations)?;
+                pending.publish(operations, continuation.oplock_mutation)?;
                 if let Some(directory) = directory {
                     operations.directory_disposition_accepted(directory);
                 }
@@ -894,7 +896,7 @@ fn apply_set_file_plan(
             let prepared =
                 PreparedHardLinkMutation::prepare(link, operations, mutation, request, mapping)?;
             let oplocks = prepared.oplock_plan();
-            if namespace_oplocks != Some(oplocks) {
+            if continuation.namespace_oplocks != Some(oplocks) {
                 SetFileResolution::CheckNamespaceOplocks(oplocks)
             } else if let HandleGate::Await(releases) =
                 prepared.destination.replacement_gate(operations)?

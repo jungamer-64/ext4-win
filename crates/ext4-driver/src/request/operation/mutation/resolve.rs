@@ -16,6 +16,8 @@ struct DriverResolveState<'a> {
     descendant_oplocks: crate::request::file_info::DescendantOplockProgress,
     /// Completed pre-share create oplock inputs, independent from share admission.
     create_oplock: Option<&'a crate::request::create::CheckedCreateOplock>,
+    /// Grant exclusion held by the initiating handle mutation across every resolve attempt.
+    oplock_mutation: Option<&'a crate::state::OplockMutationLease>,
     /// Disposition deletion plan retained across its native preflight.
     disposition_deletion: &'a mut Option<crate::request::file_info::PendingDispositionDeletion>,
     /// Exact successful deletion gate retained for revalidation.
@@ -275,6 +277,7 @@ impl MutationRequestOperation {
                     operations,
                     mutation,
                     crate::request::file_info::SetFileContinuation {
+                        oplock_mutation: state.oplock_mutation,
                         pending_disposition: state.disposition_deletion,
                         prepared_deletion: state.prepared_deletion,
                         namespace_oplocks: state.namespace_oplocks,
@@ -775,6 +778,7 @@ impl MutationRequestOperation {
                     crate::request::file_info::DescendantOplockProgress::Unchecked
                 },
                 create_oplock: self.create_oplock.as_ref(),
+                oplock_mutation: self.oplock_mutation.as_ref(),
                 disposition_deletion: &mut self.disposition_deletion,
                 prepared_deletion: deletion.as_ref(),
                 pending_existing_create: &mut self.pending_existing_create,

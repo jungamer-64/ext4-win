@@ -121,21 +121,36 @@ pub(crate) struct OplockMutationLease {
 }
 
 impl OplockMutationLease {
-    /// Whether this operation is the sole mutation that can authorize an atomic create grant.
+    /// An atomic create may bypass its own grant barrier, but not a peer's barrier or a pending
+    /// retained disposition on any link of the stream.
     #[expect(
         unsafe_code,
         reason = "the live lease retains its owning mounted ledger"
     )]
-    pub(crate) fn is_exclusive(&self) -> bool {
+    pub(crate) fn permits_atomic_grant(&self) -> bool {
         let owner = unsafe {
             // SAFETY: This lease's mounted operation retains the ledger through release.
             self.owner.as_ref()
         };
         let tables = owner.lock.acquire();
-        let mutations = &tables.oplock_mutations;
-        mutations
+        if let Some(fcb) = find_file_control_block_in_table(&tables.table, self.node)
+            && tables
+                .table
+                .open_state(fcb)
+                .locations
+                .retained_unlink_armed()
+        {
+            return false;
+        }
+        tables
+            .oplock_mutations
             .iter()
             .any(|entry| entry.node == self.node && entry.count == NonZeroU32::MIN)
+    }
+
+    /// A node number identifies the disposition stream only within its originating mount.
+    pub(super) fn covers_stream(&self, ledger: &FileControlBlockLedger, node: NodeId) -> bool {
+        self.owner == NonNull::from(ledger) && self.covers_node(node)
     }
 
     /// Whether this grant exclusion covers the exact stream being checked or mutated.
