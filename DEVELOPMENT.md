@@ -79,7 +79,10 @@ and procedural macros execute from separate NTFS directories because
 Windows-created ext4 files lack execute permission.
 
 Each run times a frozen Cargo development build and an unchanged rebuild.
-Both require the linked driver and its PDB in the same Cargo artifact record.
+The measured driver library uses the Rust toolchain's COFF linker on both
+filesystems so its PDB writer is fixed by the toolchain. This selection
+is local to the benchmark. Both runs require the linked driver and its PDB
+in the same Cargo artifact record.
 Setup, signing, source staging and validation are outside the clock. The job
 leaves system caches in place and runs Driver Verifier on ext4win. The
 ext4/NTFS ratio compares elapsed time under these conditions. After unload,

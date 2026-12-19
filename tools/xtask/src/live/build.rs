@@ -33,6 +33,9 @@ use std::{
 pub(super) const TARGET: &str = "x86_64-pc-windows-msvc";
 /// Path relative to the root of the partition, also used for the offline readback.
 const IMAGE: &str = "debug/ext4win.dll";
+/// Both samples use the toolchain's COFF linker to write the image and its
+/// debug database directly, independently of the host's MSVC PDB writer.
+const DRIVER_LINKER: &str = "rust-lld";
 /// Separate host and target outputs prevent reuse across filesystems.
 const NTFS_OUTPUTS: &str = "ntfs";
 
@@ -166,7 +169,7 @@ fn measure(
     Ok(json!({
         "session_id": session.id().as_str(), "artifact_id": artifact,
         "source_snapshot_sha256": source.hex_digest()?,
-        "target": TARGET, "profile": "dev", "image": IMAGE,
+        "target": TARGET, "profile": "dev", "image": IMAGE, "driver_linker": DRIVER_LINKER,
         "ext4": ext4, "ntfs": ntfs,
     }))
 }
@@ -314,8 +317,9 @@ fn time_build(
     {
         return Err(io::Error::other("clean build requires empty host and target outputs").into());
     }
+    // Cargo passes the trailing flags only to the measured driver library.
     let mut command = cargo.command(&[
-        "build",
+        "rustc",
         "--frozen",
         "--package",
         "ext4win",
@@ -331,6 +335,8 @@ fn time_build(
     }
     command
         .arg(target_dir)
+        .arg("--")
+        .arg(format!("-Clinker={DRIVER_LINKER}"))
         .env_remove(artifact_identity::ENVIRONMENT)
         .env("CARGO_NET_OFFLINE", "true")
         .stderr(Stdio::inherit());
