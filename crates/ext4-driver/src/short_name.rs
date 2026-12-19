@@ -482,9 +482,9 @@ impl AliasStorage {
     ///
     /// # Errors
     /// Returns `NoSpace` when the caller explicitly requested the alias.
-    fn exhausted(self) -> DriverResult<()> {
+    fn exhausted(self) -> DriverResult<Option<ShortName>> {
         match self {
-            Self::Optional => Ok(()),
+            Self::Optional => Ok(None),
             Self::Required => Err(ext4_core::Error::NoSpace.into()),
         }
     }
@@ -638,7 +638,7 @@ fn prepared_sibling_alias(
     alias_in_value(value.as_ref(), parent, generation, name)
 }
 
-/// Stages the alias in the link's namespace mutation. An absent candidate is a no-op.
+/// Returns only the alias included in the staged link mutation. A proposed alias may not fit.
 /// # Errors
 /// Malformed existing records, allocation and xattr staging can fail. If the link set
 /// or xattr layout has no room, an optional alias is skipped and a required alias
@@ -649,9 +649,9 @@ pub(crate) fn store(
     name: &Ext4Name,
     node: NodeId,
     prepared: Option<PreparedAlias>,
-) -> DriverResult<()> {
+) -> DriverResult<Option<ShortName>> {
     let Some(prepared) = prepared else {
-        return Ok(());
+        return Ok(None);
     };
     let xattrs = mutation.staged_xattrs(node)?;
     let key = xattr_name()?;
@@ -664,7 +664,7 @@ pub(crate) fn store(
             {
                 bytes.try_extend_from_copy_slice(record.encoded)?;
             }
-            Ok(())
+            Ok(Some(prepared.alias))
         })?;
     }
     drop(xattrs);
@@ -698,7 +698,7 @@ pub(crate) fn store(
     } else {
         return prepared.storage.exhausted();
     }
-    Ok(())
+    Ok(Some(prepared.alias))
 }
 
 /// Checks for any stored linkset without interpreting alias visibility or link identity.

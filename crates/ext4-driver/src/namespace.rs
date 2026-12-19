@@ -10,6 +10,27 @@ use ext4_core::{
     DirectoryScanCursor, Ext4Name, NodeId,
 };
 
+/// Only a committed creation can extend a complete sibling set without another walk.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Addition {
+    /// Directory whose unencrypted link is inserted.
+    parent: DirectoryNodeId,
+    /// Folded name membership without retaining a kernel string.
+    name: NameKey,
+    /// Alias that fit the final xattr layout.
+    alias: Option<ShortName>,
+}
+
+/// Short components require exact membership. A fingerprint hit for a longer name
+/// merely forces a normal scan, so a collision never authorizes a match.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NameKey {
+    /// Valid DOS spelling after the Windows uppercase mapping.
+    Dos(ShortName),
+    /// A negative lookup filter only.
+    Other(u64),
+}
+
 /// Tries the parent's ext4 lookup first, including its own casefold rules. Only an allowed
 /// insensitive fallback scans visible names, then short aliases if no visible name matched.
 /// Each scan and final lookup use the same restart-local read pass.

@@ -344,6 +344,8 @@ pub(crate) struct PendingCreatePublication {
     location: OpenedLocation,
     /// Optional delete-on-close publication.
     pending_deletion: Option<PendingFileDeletion>,
+    /// Names actually staged in this creation, pending durable publication.
+    pub(crate) addition: crate::namespace::Addition,
     /// Preallocated directory notification payload.
     notification: DirectoryChange,
 }
@@ -425,6 +427,8 @@ pub(crate) struct PreparedCreatePublication {
     attachment: PreparedNodeAttachment,
     /// Atomic create reservation state retained through commit durability.
     oplock: NewCreateOplockState,
+    /// Names actually staged in this creation, pending durable publication.
+    pub(crate) addition: crate::namespace::Addition,
     /// Preallocated directory notification payload.
     notification: Option<DirectoryChange>,
 }
