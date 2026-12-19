@@ -41,6 +41,34 @@ impl EaCursor {
     }
 }
 
+/// Read-only attribute policy with all required handle authority attached.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeleteReadonlyPolicy {
+    /// A Windows read-only attribute prevents deletion.
+    Enforce,
+    /// Bypass read-only protection only when `FILE_WRITE_ATTRIBUTES` was retained.
+    Ignore(FileAttributesWriteAccess),
+}
+
+impl DeleteReadonlyPolicy {
+    /// Validates the target attributes under the bound override authority.
+    /// # Errors
+    ///
+    /// Returns cannot-delete when a read-only target is protected or the requested override lacks
+    /// `FILE_WRITE_ATTRIBUTES`.
+    pub(crate) const fn validate_attributes(self, attributes: wdk_sys::ULONG) -> DriverResult<()> {
+        if attributes & wdk_sys::FILE_ATTRIBUTE_READONLY == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Enforce | Self::Ignore(FileAttributesWriteAccess::Denied) => {
+                Err(DriverError::CannotDelete)
+            }
+            Self::Ignore(FileAttributesWriteAccess::Granted) => Ok(()),
+        }
+    }
+}
+
 /// Stable namespace identity selected for a deferred Windows deletion.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct FileDeleteTarget {
@@ -54,6 +82,8 @@ pub(crate) struct FileDeleteTarget {
 
 #[derive(Debug, Eq, PartialEq)]
 struct RetainedCleanupIntent {
+    /// Effective authorization survives the final handle cleanup.
+    readonly: DeleteReadonlyPolicy,
     /// Compared only as an identity while this link's accepting FILE_OBJECT owns Cleanup.
     issuer: KernelFileObject,
     /// Exact committed inode incarnation and mount, not an independent namespace authority.
@@ -69,6 +99,13 @@ impl FileDeleteTarget {
     /// Returns the exact ext4 link name selected for deletion.
     pub(crate) const fn name(&self) -> &Ext4Name {
         &self.name
+    }
+
+    /// Revalidates read-only changes using the original grant.
+    pub(crate) fn readonly_policy(&self) -> DeleteReadonlyPolicy {
+        self.retained
+            .as_ref()
+            .map_or(DeleteReadonlyPolicy::Enforce, |intent| intent.readonly)
     }
 
     /// The selected FILE_OBJECT owns the early-unlink trigger. The address is never dereferenced.
@@ -108,10 +145,15 @@ impl PendingFileDeletion {
         location: &OpenedLocation,
         issuer: KernelFileObject,
         origin: ext4_core::RetainedLinkIdentity,
+        readonly: DeleteReadonlyPolicy,
     ) -> DriverResult<Self> {
         let mut pending = Self::try_from_disposition(location)?;
         pending.target.retained = Some(memory::boxed_try_with(|| {
-            Ok(RetainedCleanupIntent { issuer, origin })
+            Ok(RetainedCleanupIntent {
+                issuer,
+                origin,
+                readonly,
+            })
         })?);
         Ok(pending)
     }
@@ -1483,17 +1525,14 @@ impl<'owner> OpenedObject<'owner> {
         self.handle().state.normalized_name_access.require()
     }
 
-    /// Binds this opened link to a legacy or privately authorized same-object cleanup trigger.
+    /// Binds this opened link to the exact FILE_OBJECT that may trigger unlink.
     /// # Errors
-    /// Rejects non-name locations, a retained trigger without DELETE or an exact direct regular
-    /// allocation, and allocation failure before the disposition becomes visible.
-    pub(crate) fn prepare_pending_deletion(
+    /// Rejects unqualified streams, stale allocation identity and target allocation failure.
+    pub(crate) fn prepare_posix_deletion(
         &self,
-        retained: Option<ext4_core::RetainedLinkIdentity>,
+        origin: ext4_core::RetainedLinkIdentity,
+        readonly: DeleteReadonlyPolicy,
     ) -> DriverResult<PendingFileDeletion> {
-        let Some(origin) = retained else {
-            return PendingFileDeletion::try_from_disposition(&self.location());
-        };
         self.require_delete_access()?;
         let NodeId::File(file) = self.node() else {
             return Err(DriverError::NotSupported);
@@ -1509,6 +1548,7 @@ impl<'owner> OpenedObject<'owner> {
             &self.location(),
             self.file_object.address(),
             origin,
+            readonly,
         )
     }
 
@@ -1537,6 +1577,7 @@ impl<'owner> OpenedObject<'owner> {
             self.fcb,
             &self.handle().state.location,
             self.file_object.address(),
+            self.create_deletion(),
         );
     }
 

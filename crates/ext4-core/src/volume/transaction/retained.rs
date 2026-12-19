@@ -264,16 +264,14 @@ impl RetainedFile {
         FileNodeId::new(self.inode)
     }
 
-    /// Tests the locked write-side attribute without selecting a new attribute on an open owner.
-    /// The comparison covers exact user local name and value; no disk access or allocation.
+    /// Retrieves the bound user value for validation by the mounted host.
     #[must_use]
-    pub fn matches_write_attribute(&self, local_name: &[u8], value: &[u8]) -> bool {
-        self.attribute.as_ref().is_some_and(|profile| {
-            profile.name.local() == local_name && profile.value.bytes() == value
-        })
+    pub fn write_attribute(&self, local_name: &[u8]) -> Option<&XattrValue> {
+        let attribute = self.attribute.as_ref()?;
+        (attribute.name.local() == local_name).then_some(&attribute.value)
     }
 
-    /// Copies only the allocation identity, never the unique tracker owner.
+    /// Preserves the mount and allocation identity through receiver selection.
     pub(super) const fn origin(&self) -> RetainedLinkIdentity {
         RetainedLinkIdentity::new(self.mount, self.file(), self.generation)
     }

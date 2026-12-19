@@ -386,7 +386,7 @@ impl MutationRequestOperation {
         reserved.discard_node_metadata_updates();
         let retained_origin = reserved.retained_origin();
         if let Some(cleanup) = self.cleanup_deletion.as_ref() {
-            if cleanup.retains_stream() != retained_origin.is_some()
+            if (!cleanup.retains_stream() && retained_origin.is_some())
                 || (cleanup.retains_stream() && deletion.is_some())
             {
                 return MutationStep::Transition(
@@ -409,10 +409,13 @@ impl MutationRequestOperation {
         if deletion.is_none()
             && retained_origin.is_none()
             && let Some(cleanup) = self.cleanup_deletion.as_ref()
+            && !cleanup.retains_stream()
         {
-            let stream = match access
-                .prepare_stream_deletion(cleanup.file_control_block(), cleanup.node())
-            {
+            let stream = match access.prepare_stream_deletion(
+                cleanup.file_control_block(),
+                cleanup.node(),
+                crate::kernel::section::DeletionCheck::Full,
+            ) {
                 Ok(stream) => stream,
                 Err(error) => {
                     return MutationStep::Transition(self.complete_error(owned, error));

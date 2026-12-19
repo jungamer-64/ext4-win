@@ -310,6 +310,8 @@ impl ReservedRetainedRecipient {
         let fcb = self.stream.retained.fcb;
         let mut tables = self.ledger().lock.acquire();
         let table = &mut tables.table;
+        // The orphan now owns every reserved extent through final stream rundown.
+        table.open_state_mut(fcb).allocation_reserved = false;
         *table.retained.reserved_at(index, fcb) = Some(Row::Live { fcb, owner, wake });
         // Preserve the exact stream identity for already-admitted paging/deferred leases.
         // Ordinary open and candidate insertion consult the row's unlinked admission fence.

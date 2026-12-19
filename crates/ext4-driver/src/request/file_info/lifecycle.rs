@@ -482,12 +482,7 @@ fn stage_retained_link_cleanup(
         .ok_or(DriverError::InternalInvariantViolation)?;
     plan.require_retained_profile(operations)?;
     // This private lane neither changes read-only semantics nor drops any explicit inode metadata.
-    super::validate_pending_deletion(
-        mutation,
-        plan.node,
-        target,
-        super::DeleteReadonlyPolicy::Enforce,
-    )?;
+    super::validate_pending_deletion(mutation, plan.node, target, target.readonly_policy())?;
     let identity = operations.identity_snapshot()?;
     let notification = DirectoryChange::new(
         mutation,
@@ -506,8 +501,16 @@ fn stage_retained_link_cleanup(
         })
         .map_err(|failure| failure.into_parts().0)?;
     let parent = mutation.directory(target.parent())?;
-    let archive = crate::metadata::WindowsOverlay::retained_archive_attribute()?;
-    mutation.retain_final_file_link(parent, target.name(), origin, Some(archive))?;
+    let metadata = crate::metadata::staged_node_metadata(mutation, plan.node)?;
+    if metadata.links_count() == Ext4LinkCount::ONE {
+        let archive = WindowsOverlay::retained_archive_attribute(metadata.windows_attributes())?;
+        mutation.retain_final_file_link(parent, target.name(), origin, Some(archive))?;
+    } else {
+        if crate::short_name::has_stored_linkset(&mutation.staged_xattrs(plan.node)?) {
+            crate::short_name::forget(mutation, target.parent(), target.name(), plan.node)?;
+        }
+        mutation.unlink_file(parent, target.name())?;
+    }
     Ok(PreparedCleanupPublication {
         fcb: plan.fcb,
         links,

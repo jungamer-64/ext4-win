@@ -1283,8 +1283,11 @@ impl FileControlBlockLedger {
         fcb: NonNull<FileControlBlock>,
         location: &OpenedLocationLease,
         issuer: KernelFileObject,
+        deletion: crate::irp::CreateDeletion,
     ) {
-        self.with_opened_locations(fcb, |_links| location.clear_pending(Some(issuer)));
+        self.with_opened_locations(fcb, |_links| {
+            location.clear_pending(Some((issuer, deletion)))
+        });
     }
     /// Checks the real pre-share latch, then models native success without calling the host stub.
     /// # Errors
@@ -2064,15 +2067,6 @@ impl FileControlBlockLedger {
         let tables = self.lock.acquire();
         let table = &tables.table;
         table.open_state(fcb).allocation_release_needed()
-    }
-
-    /// Reads the allocation promise without requiring the last active handle.
-    pub(super) fn has_allocation_reservation(&self, fcb: NonNull<FileControlBlock>) -> bool {
-        self.lock
-            .acquire()
-            .table
-            .open_state(fcb)
-            .allocation_reserved
     }
 
     /// Returns the current user-handle count for one table-owned FCB.

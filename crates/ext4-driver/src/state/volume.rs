@@ -1712,10 +1712,11 @@ impl MountedVolumeAccess<'_> {
         &self,
         fcb: NonNull<FileControlBlock>,
         node: NodeId,
+        check: crate::kernel::section::DeletionCheck,
     ) -> DriverResult<Option<StreamDeletionLease>> {
         self.volume
             .file_control_blocks
-            .prepare_stream_deletion(fcb, node)
+            .prepare_stream_deletion(fcb, node, check)
     }
 
     /// Retains a resident regular-file stream for an existing write-open image check.

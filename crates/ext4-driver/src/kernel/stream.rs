@@ -1639,7 +1639,7 @@ impl NodeStream {
                         allocation: FileSize::from_bytes(sizes.allocation_size.unsigned_abs()),
                     }
                 }
-                SectionMutationOperation::Delete => super::paging_file::PagingMutation::Delete,
+                SectionMutationOperation::Delete(_) => super::paging_file::PagingMutation::Delete,
                 _ => return Err(DriverError::NotSupported),
             };
             if !state.permits_mutation(mutation) {
@@ -1699,16 +1699,16 @@ impl NodeStream {
                         }
                         self.purge_sections(MAPPED_SECTION_CONFLICT)?;
                     }
-                    SectionMutationOperation::Delete => {
-                        // Preparation admits paging while MM decides whether user mappings or
-                        // write probes prevent deletion. A retained cache section is only
-                        // residency: Cc may keep its pointers after successful invalidation.
-                        if !self.flush_image(wdk_sys::_MMFLUSH_TYPE::MmFlushForDelete)?
-                            || !self.truncation_allowed(0)?
-                        {
+                    SectionMutationOperation::Delete(check) => {
+                        if !self.flush_image(wdk_sys::_MMFLUSH_TYPE::MmFlushForDelete)? {
                             return Err(DriverError::CannotDelete);
                         }
-                        self.purge_sections(DriverError::CannotDelete)?;
+                        if check == crate::kernel::section::DeletionCheck::Full {
+                            if !self.truncation_allowed(0)? {
+                                return Err(DriverError::CannotDelete);
+                            }
+                            self.purge_sections(DriverError::CannotDelete)?;
+                        }
                     }
                     SectionMutationOperation::WriteOpen => {
                         if !self.flush_image(wdk_sys::_MMFLUSH_TYPE::MmFlushForWrite)? {
@@ -1747,8 +1747,10 @@ impl NodeStream {
                     | SectionMutationOperation::Reset(sizes) => {
                         let _validated = sizes;
                     }
-                    SectionMutationOperation::Delete
-                    | SectionMutationOperation::WriteOpen
+                    SectionMutationOperation::Delete(check) => {
+                        let _validated = check;
+                    }
+                    SectionMutationOperation::WriteOpen
                     | SectionMutationOperation::Relocate
                     | SectionMutationOperation::Freeze => {}
                 }

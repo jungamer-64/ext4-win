@@ -649,7 +649,7 @@ pub(super) fn resume_existing_open<'a, P: CreatePass>(
             mutation,
             pending.target.node,
             deletion.target_ref(),
-            crate::request::file_info::DeleteReadonlyPolicy::Enforce,
+            crate::state::DeleteReadonlyPolicy::Enforce,
         )?;
     }
     finish_existing_create(pending_existing, prepared_write_open, operations, mutation)
@@ -931,7 +931,7 @@ fn prepare_create_deletion(
         read,
         node,
         pending.target_ref(),
-        crate::request::file_info::DeleteReadonlyPolicy::Enforce,
+        crate::state::DeleteReadonlyPolicy::Enforce,
     )?;
     Ok(Some(pending))
 }

@@ -464,7 +464,7 @@ impl OpenedLocations {
             .find_target(pending.target_ref())
             .ok_or(DriverError::CannotDelete)?;
         let link = table.link_mut(index);
-        if !matches!(link.deletion, LinkDeletion::Live) {
+        if !matches!(link.deletion, LinkDeletion::Live | LinkDeletion::Pending(_)) {
             return Err(DriverError::DeletePending);
         }
         link.deletion = LinkDeletion::Pending(pending);
@@ -742,11 +742,19 @@ impl OpenedLocationLease {
             .require_disposition_authority(issuer)
     }
     /// Normal disposition cancellation cannot revoke mandatory or another object's early unlink.
-    pub(super) fn clear_pending(&self, issuer: Option<KernelFileObject>) {
+    pub(super) fn clear_pending(
+        &self,
+        authority: Option<(KernelFileObject, crate::irp::CreateDeletion)>,
+    ) {
+        let issuer = authority.map(|(object, _)| object);
+        let may_clear_on_close = matches!(
+            authority,
+            Some((_, crate::irp::CreateDeletion::DeleteOnClose))
+        );
         let mut table = borrow_mut(self.identity.table.get());
         let link = table.link_mut(self.identity.index());
         if matches!(&link.deletion, LinkDeletion::Pending(pending)
-            if pending.cause() == super::FileDeletionCause::DeleteOnClose
+            if (pending.cause() == super::FileDeletionCause::DeleteOnClose && !may_clear_on_close)
                 || pending.target_ref().retained_issuer().is_some_and(|owner| Some(owner) != issuer))
             || matches!(&link.deletion, LinkDeletion::Removing(pending)
                 if pending.target_ref().retained_issuer().is_some())

@@ -351,11 +351,15 @@ impl WindowsOverlay {
         Ok(bytes)
     }
 
-    /// Declares the sole Windows metadata admitted for the narrow owner-bound cleanup path.
+    /// Binds archive-on-write while preserving all other attributes of the removed file.
     /// # Errors
     /// Returns attribute encoding or allocation failure before any retained unlink is staged.
-    pub(crate) fn retained_archive_attribute() -> DriverResult<ext4_core::RetainedWriteAttribute> {
-        let archive = Self::new(WindowsAttributes::new(WindowsAttributes::ARCHIVE)?);
+    pub(crate) fn retained_archive_attribute(
+        current: WindowsAttributes,
+    ) -> DriverResult<ext4_core::RetainedWriteAttribute> {
+        let archive = Self::new(WindowsAttributes::new(
+            current.bits() | WindowsAttributes::ARCHIVE,
+        )?);
         Ok(ext4_core::RetainedWriteAttribute::new(
             Self::attributes_xattr_name()?,
             archive.to_xattr_value()?,
@@ -364,10 +368,12 @@ impl WindowsOverlay {
 
     /// Requires the owner to keep exactly the ordinary persisted archive overlay on writes.
     /// # Errors
-    /// Refuses a portable no-attribute owner or a profile other than the exact archive overlay.
+    /// Refuses a portable no-attribute owner or an overlay without the archive bit.
     pub(crate) fn require_retained_archive(owner: &ext4_core::RetainedFile) -> DriverResult<()> {
-        let archive = Self::new(WindowsAttributes::new(WindowsAttributes::ARCHIVE)?);
-        if owner.matches_write_attribute(Self::LOCAL_XATTR_NAME, &archive.encode_attributes()?) {
+        let value = owner
+            .write_attribute(Self::LOCAL_XATTR_NAME)
+            .ok_or(DriverError::NotSupported)?;
+        if Self::parse(value)?.attributes().bits() & WindowsAttributes::ARCHIVE != 0 {
             Ok(())
         } else {
             Err(DriverError::NotSupported)

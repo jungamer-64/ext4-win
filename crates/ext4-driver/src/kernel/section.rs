@@ -287,6 +287,15 @@ impl SectionPreparation {
     }
 }
 
+/// The image-only gate leaves data mappings and cached sizes intact.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeletionCheck {
+    /// Ordinary deletion requires image removal and truncation consent.
+    Full,
+    /// Forced image check on a POSIX disposition.
+    Image,
+}
+
 /// Operation whose Windows section contract must be accepted before publication.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SectionMutationOperation {
@@ -294,8 +303,8 @@ pub(crate) enum SectionMutationOperation {
     Resize(super::stream::StreamSizes),
     /// An existing-file reset combines write-open image exclusion with final EOF/cache preparation.
     Reset(super::stream::StreamSizes),
-    /// Image and data sections must admit namespace removal.
-    Delete,
+    /// MM preflight for the selected deletion protocol.
+    Delete(DeletionCheck),
     /// Executable image residency must admit a writable handle.
     WriteOpen,
     /// Dirty data must reach disk and all data mappings must drain before accessing file data.

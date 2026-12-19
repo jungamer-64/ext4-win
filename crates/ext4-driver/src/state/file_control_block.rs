@@ -79,12 +79,6 @@ impl FileControlBlock {
         };
         owner.allocation_release_needed(NonNull::from(self))
     }
-    /// Checks whether any active open still owns a Windows allocation reservation.
-    #[expect(unsafe_code, reason = "the live FCB pins its owning ledger")]
-    pub(super) fn has_allocation_reservation(&self) -> bool {
-        // SAFETY: The caller holds the FCB alive through its FILE_OBJECT or another stream pin.
-        unsafe { self.owner.as_ref() }.has_allocation_reservation(NonNull::from(self))
-    }
     /// Counts a qualified active share only after its exact native CCB contexts were published.
     #[expect(
         unsafe_code,

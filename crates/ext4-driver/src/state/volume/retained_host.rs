@@ -925,6 +925,7 @@ fn claim_retained_host_unlink(
             &a.location(),
             issuer,
             origin,
+            crate::state::DeleteReadonlyPolicy::Enforce,
         )?;
         access.arm_retained_file_delete(opened.fcb, pending)
     };
@@ -962,7 +963,7 @@ fn claim_retained_host_unlink(
     // A deferred stream pin extends ownership beyond the issuing cleanup.
     let worker = ledger.retain_regular_stream(fcb, opened.stream().node())?;
     arm(access, disk)?;
-    ledger.clear_delete_pending(opened.fcb, &a, issuer);
+    ledger.clear_delete_pending(opened.fcb, &a, issuer, crate::irp::CreateDeletion::Retain);
     drop(worker);
 
     ledger.host_admit_share(fcb)?;
@@ -980,11 +981,16 @@ fn claim_retained_host_unlink(
         c.require_disposition_authority(unrelated),
         Err(DriverError::DeletePending)
     );
-    ledger.clear_delete_pending(opened.fcb, &c, unrelated);
+    ledger.clear_delete_pending(
+        opened.fcb,
+        &c,
+        unrelated,
+        crate::irp::CreateDeletion::Retain,
+    );
     assert!(a.delete_pending());
     // The issuing object can cancel before Cleanup; no namespace removal has occurred.
     a.require_disposition_authority(issuer)?;
-    ledger.clear_delete_pending(opened.fcb, &a, issuer);
+    ledger.clear_delete_pending(opened.fcb, &a, issuer, crate::irp::CreateDeletion::Retain);
     assert!(!a.delete_pending());
     // Cancelling before Cleanup reopens the unchanged ordinary share and oplock gates.
     assert!(ledger.oplock_grant_available(fcb));
@@ -1030,7 +1036,7 @@ fn claim_retained_host_unlink(
         b.require_disposition_authority(survivor),
         Err(DriverError::DeletePending)
     );
-    ledger.clear_delete_pending(opened.fcb, &b, survivor);
+    ledger.clear_delete_pending(opened.fcb, &b, survivor, crate::irp::CreateDeletion::Retain);
     let ordinary_pending = super::super::PendingFileDeletion::try_from_disposition(&b.location())?;
     access.set_file_delete_pending(opened.fcb, ordinary_pending);
     assert!(b.delete_pending());
@@ -1085,7 +1091,7 @@ fn claim_retained_host_unlink(
         b.require_disposition_authority(survivor),
         Err(DriverError::DeletePending)
     );
-    ledger.clear_delete_pending(opened.fcb, &b, survivor);
+    ledger.clear_delete_pending(opened.fcb, &b, survivor, crate::irp::CreateDeletion::Retain);
     assert!(b.delete_pending());
     checkpoint(access, disk, pending)?;
     Ok(b)

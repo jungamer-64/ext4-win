@@ -6,7 +6,7 @@
 use super::*;
 
 #[test]
-fn extended_disposition_decodes_non_posix_and_on_close_semantics() {
+fn extended_disposition_separates_posix_image_and_on_close_semantics() {
     assert_eq!(
         super::decode_extended_disposition(0),
         Ok(super::FileDispositionRequest::keep(
@@ -81,18 +81,27 @@ fn extended_disposition_decodes_non_posix_and_on_close_semantics() {
             super::DeleteReadonlyRequest::Ignore
         ))
     );
-    for unsupported in [
-        wdk_sys::FILE_DISPOSITION_DELETE | wdk_sys::FILE_DISPOSITION_POSIX_SEMANTICS,
-        wdk_sys::FILE_DISPOSITION_DELETE
-            | wdk_sys::FILE_DISPOSITION_POSIX_SEMANTICS
-            | wdk_sys::FILE_DISPOSITION_ON_CLOSE,
-        0x20,
+    for (flag, force_image) in [
+        (0, false),
+        (wdk_sys::FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK, true),
     ] {
         assert_eq!(
-            super::decode_extended_disposition(unsupported),
-            Err(DriverError::NotSupported)
+            decode_extended_disposition(
+                wdk_sys::FILE_DISPOSITION_DELETE | wdk_sys::FILE_DISPOSITION_POSIX_SEMANTICS | flag
+            ),
+            Ok(FileDispositionRequest {
+                action: FileDispositionAction::Posix {
+                    readonly: DeleteReadonlyRequest::Enforce,
+                    force_image
+                },
+                target: FileDispositionTarget::Mutable
+            })
         );
     }
+    assert_eq!(
+        decode_extended_disposition(0x20),
+        Err(DriverError::NotSupported)
+    );
 }
 
 #[test]

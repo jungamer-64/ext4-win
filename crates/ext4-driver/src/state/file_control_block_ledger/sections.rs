@@ -339,6 +339,8 @@ impl PreparedStreamSizeChange {
 /// Exact regular-file stream retained before a namespace deletion calls Cc/MM.
 #[derive(Debug)]
 pub(crate) struct StreamDeletionLease {
+    /// The issuer selected this MM operation before suspension.
+    check: crate::kernel::section::DeletionCheck,
     /// Shared stream retained independently from the cleaned-up handle.
     stream: StreamCacheLease,
     /// Typed inode identity fixed by the deletion state machine.
@@ -360,7 +362,7 @@ impl StreamDeletionLease {
             .stream()
             .stream_context
             .prepare_section_mutation(
-                crate::kernel::section::SectionMutationOperation::Delete,
+                crate::kernel::section::SectionMutationOperation::Delete(self.check),
                 policy,
             )?;
         Ok(PreparedStreamDeletion {
@@ -732,6 +734,7 @@ impl FileControlBlockLedger {
         &self,
         fcb: NonNull<FileControlBlock>,
         node: NodeId,
+        check: crate::kernel::section::DeletionCheck,
     ) -> DriverResult<Option<StreamDeletionLease>> {
         if !matches!(node, NodeId::File(_)) {
             return Ok(None);
@@ -743,6 +746,7 @@ impl FileControlBlockLedger {
         }
         table.open_state_mut(fcb).acquire_deferred_lease()?;
         Ok(Some(StreamDeletionLease {
+            check,
             stream: StreamCacheLease {
                 retained: DeferredStreamLease {
                     owner: NonNull::from(self),

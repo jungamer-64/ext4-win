@@ -38,6 +38,8 @@ enum DriverResolveDisposition {
     Complete(TopLevelCompletion),
     /// A regular-file disposition must establish a native deletion gate outside the actor.
     PrepareDispositionDeletion {
+        /// Image-only or complete MM consent.
+        check: crate::kernel::section::DeletionCheck,
         /// Stable FCB retained by the pending SET_INFORMATION IRP.
         fcb: core::ptr::NonNull<crate::state::FileControlBlock>,
         /// Exact regular-file inode bound to that FCB.
@@ -283,9 +285,15 @@ impl MutationRequestOperation {
                     crate::request::file_info::SetFileResolution::Complete(completion) => Ok(
                         DriverResolveDisposition::Complete(TopLevelCompletion::Normal(completion)),
                     ),
-                    crate::request::file_info::SetFileResolution::PrepareDeletion { fcb, node } => {
-                        Ok(DriverResolveDisposition::PrepareDispositionDeletion { fcb, node })
-                    }
+                    crate::request::file_info::SetFileResolution::PrepareDeletion {
+                        fcb,
+                        node,
+                        check,
+                    } => Ok(DriverResolveDisposition::PrepareDispositionDeletion {
+                        fcb,
+                        node,
+                        check,
+                    }),
                     crate::request::file_info::SetFileResolution::CheckNamespaceOplocks(plan) => {
                         Ok(DriverResolveDisposition::CheckNamespaceOplocks { plan })
                     }
@@ -917,9 +925,9 @@ impl MutationRequestOperation {
                         suspended: self,
                     });
                 }
-                Ok(DriverResolveDisposition::PrepareDispositionDeletion { fcb, node }) => {
+                Ok(DriverResolveDisposition::PrepareDispositionDeletion { fcb, node, check }) => {
                     drop(pass);
-                    let stream = match operations.prepare_stream_deletion(fcb, node) {
+                    let stream = match operations.prepare_stream_deletion(fcb, node, check) {
                         Ok(Some(stream)) => stream,
                         Ok(None) => {
                             return MutationStep::Transition(

@@ -1649,6 +1649,8 @@ impl RecoverableOrphanInode {
         }
     }
 
+    /// # Errors
+    /// Rejects malformed storage or a size, charge or deletion time that cannot be encoded.
     fn finish_unlinked(
         mut raw: RawInodeRecord<Vec<u8>>,
         deletion_time: u32,

@@ -175,6 +175,8 @@ pub(crate) enum SetFileResolution {
     Complete(IrpCompletion),
     /// A regular-file disposition must flush image/data sections outside the actor.
     PrepareDeletion {
+        /// Native checks selected by the disposition flags.
+        check: crate::kernel::section::DeletionCheck,
         /// Stable FCB whose stream gate must be acquired.
         fcb: NonNull<FileControlBlock>,
         /// Exact regular-file inode bound to that FCB.
@@ -267,8 +269,8 @@ pub(crate) struct PendingDispositionDeletion {
     open: DispositionOpen,
     /// Prepared exact parent/name identity allocated before Cc/MM.
     pending: PendingFileDeletion,
-    /// Whether publication creates ordinary state or reaffirms create-time delete-on-close.
-    publication: DeletePendingPublication,
+    /// A forced image check never truncates the surviving stream.
+    check: Option<crate::kernel::section::DeletionCheck>,
     /// Read-only validation policy retained across the external preflight.
     readonly: DeleteReadonlyPolicy,
 }
@@ -312,17 +314,10 @@ impl PendingDispositionDeletion {
     /// # Errors
     /// The private early unlink can be refused if another share or stream work became active.
     fn publish(self, operations: &mut MountedVolumeAccess<'_>) -> DriverResult<()> {
-        match self.publication {
-            DeletePendingPublication::Publish
-                if self.pending.target_ref().retained_origin().is_some() =>
-            {
-                return operations.arm_retained_file_delete(self.open.fcb, self.pending);
-            }
-            DeletePendingPublication::Publish => {
-                operations.set_file_delete_pending(self.open.fcb, self.pending);
-            }
-            DeletePendingPublication::AlreadyPublishedByCreate => drop(self.pending),
+        if self.pending.target_ref().retained_origin().is_some() {
+            return operations.arm_retained_file_delete(self.open.fcb, self.pending);
         }
+        operations.set_file_delete_pending(self.open.fcb, self.pending);
         Ok(())
     }
 }
@@ -395,7 +390,10 @@ fn publish_timestamp_policy(request: &mut PendingIrpLease<'_>, policy: HandleTim
 /// # Errors
 /// Rejects invalid request layout, input, access, or paging-file operation.
 #[inline(never)]
-fn decode_set_file_plan(request: &mut PendingIrpLease<'_>) -> DriverResult<SetFilePlan> {
+fn decode_set_file_plan(
+    request: &mut PendingIrpLease<'_>,
+    read: &mut impl CommittedReadPass,
+) -> DriverResult<SetFilePlan> {
     request.with_active(|active| {
         let current = active.current_stack()?;
         let file_object = current.file_object()?;
@@ -540,13 +538,18 @@ fn decode_set_file_plan(request: &mut PendingIrpLease<'_>) -> DriverResult<SetFi
                     ),
                 }
             }
-            SetFileOperation::Disposition => {
-                disposition_plan(active, stack, &opened_file, DispositionInputFormat::Legacy)?
-            }
+            SetFileOperation::Disposition => disposition_plan(
+                active,
+                stack,
+                &opened_file,
+                read,
+                DispositionInputFormat::Legacy,
+            )?,
             SetFileOperation::DispositionEx => disposition_plan(
                 active,
                 stack,
                 &opened_file,
+                read,
                 DispositionInputFormat::Extended,
             )?,
             SetFileOperation::Link(parent) => OrdinarySetFilePlan::Link {
@@ -636,7 +639,7 @@ pub(super) fn set_file_information(
         pending.publish(operations)?;
         return Ok(SetFileResolution::Complete(IrpCompletion::EMPTY));
     }
-    match decode_set_file_plan(&mut request)? {
+    match decode_set_file_plan(&mut request, mutation)? {
         SetFilePlan::Ordinary(plan) => apply_set_file_plan(
             plan,
             &mut request,
@@ -855,9 +858,9 @@ fn apply_set_file_plan(
                 pending.pending.target_ref(),
                 pending.readonly,
             )?;
-            if matches!(node, NodeId::File(_)) {
+            if let Some(check) = pending.check {
                 *pending_disposition = Some(pending);
-                SetFileResolution::PrepareDeletion { fcb, node }
+                SetFileResolution::PrepareDeletion { fcb, node, check }
             } else {
                 let directory = pending.with_origin(request, |opened| {
                     if let NodeId::Directory(directory) = node {
@@ -1297,6 +1300,13 @@ enum FileDispositionAction {
     Keep,
     /// Validate deletion, then publish or reaffirm the selected target state.
     Delete(DeleteReadonlyRequest),
+    /// Remove the named link on the issuing FILE_OBJECT's Cleanup.
+    Posix {
+        /// Read-only override awaiting the issuing handle grant.
+        readonly: DeleteReadonlyRequest,
+        /// Whether MM must consent to image removal before publication.
+        force_image: bool,
+    },
 }
 
 /// Deletion state selected by extended `FILE_DISPOSITION_ON_CLOSE`.
@@ -1325,15 +1335,6 @@ impl FileDispositionTarget {
     }
 }
 
-/// Post-validation mutation selected without optional FCB authority.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DeletePendingPublication {
-    /// Publish a new cancellable disposition state to this exact FCB.
-    Publish,
-    /// Create already published the mandatory delete-on-close state.
-    AlreadyPublishedByCreate,
-}
-
 /// Raw read-only behavior selected before binding handle authority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DeleteReadonlyRequest {
@@ -1353,34 +1354,6 @@ impl DeleteReadonlyRequest {
     }
 }
 
-/// Read-only attribute policy with all required handle authority attached.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DeleteReadonlyPolicy {
-    /// A Windows read-only attribute prevents deletion.
-    Enforce,
-    /// Bypass read-only protection only when `FILE_WRITE_ATTRIBUTES` was retained.
-    Ignore(FileAttributesWriteAccess),
-}
-
-impl DeleteReadonlyPolicy {
-    /// Validates the target attributes under the bound override authority.
-    /// # Errors
-    ///
-    /// Returns cannot-delete when a read-only target is protected or the requested override lacks
-    /// `FILE_WRITE_ATTRIBUTES`.
-    const fn validate_attributes(self, attributes: wdk_sys::ULONG) -> DriverResult<()> {
-        if attributes & wdk_sys::FILE_ATTRIBUTE_READONLY == 0 {
-            return Ok(());
-        }
-        match self {
-            Self::Enforce | Self::Ignore(FileAttributesWriteAccess::Denied) => {
-                Err(DriverError::CannotDelete)
-            }
-            Self::Ignore(FileAttributesWriteAccess::Granted) => Ok(()),
-        }
-    }
-}
-
 /// Builds a disposition plan from one fully decoded handle and buffered input.
 /// # Errors
 ///
@@ -1390,6 +1363,7 @@ fn disposition_plan(
     active: &ActiveIrp<'_>,
     stack: SetFileStack,
     opened: &OpenedObject<'_>,
+    read: &mut impl CommittedReadPass,
     format: DispositionInputFormat,
 ) -> DriverResult<OrdinarySetFilePlan> {
     opened.require_delete_access()?;
@@ -1412,33 +1386,49 @@ fn disposition_plan(
     opened.require_disposition_authority()?;
     match request.action {
         FileDispositionAction::Keep => {
-            if request.target == FileDispositionTarget::Mutable
-                && opened.create_deletion() == CreateDeletion::Retain
+            if request.target == FileDispositionTarget::CreateDeleteOnClose
+                || opened.create_deletion() == CreateDeletion::Retain
             {
                 opened.clear_delete_pending();
             }
             Ok(OrdinarySetFilePlan::Complete)
         }
-        FileDispositionAction::Delete(readonly) => {
+        FileDispositionAction::Delete(readonly) | FileDispositionAction::Posix { readonly, .. } => {
+            use crate::kernel::section::DeletionCheck;
             if opened.file_control_block().is_paging_file() {
                 return Err(DriverError::NotSupported);
             }
             let readonly = readonly.bind(opened.file_attributes_write_access());
-            let (pending, publication) = match request.target {
-                FileDispositionTarget::Mutable => (
-                    opened.prepare_pending_deletion(None)?,
-                    DeletePendingPublication::Publish,
-                ),
-                FileDispositionTarget::CreateDeleteOnClose => (
-                    PendingFileDeletion::try_from_delete_on_close(&opened.location())?,
-                    DeletePendingPublication::AlreadyPublishedByCreate,
-                ),
+            let (pending, check) = match (opened.node(), request.action) {
+                (NodeId::File(_), FileDispositionAction::Posix { force_image, .. }) => {
+                    let location = opened.location();
+                    let OpenedLocation::DirectoryEntry { parent, name } = &*location else {
+                        return Err(DriverError::CannotDelete);
+                    };
+                    let origin = read.open_retained_link_identity(*parent, name)?;
+                    let pending = opened.prepare_posix_deletion(origin, readonly)?;
+                    (pending, force_image.then_some(DeletionCheck::Image))
+                }
+                (node, _) => {
+                    let pending = match request.target {
+                        FileDispositionTarget::Mutable => {
+                            PendingFileDeletion::try_from_disposition(&opened.location())?
+                        }
+                        FileDispositionTarget::CreateDeleteOnClose => {
+                            PendingFileDeletion::try_from_delete_on_close(&opened.location())?
+                        }
+                    };
+                    (
+                        pending,
+                        matches!(node, NodeId::File(_)).then_some(DeletionCheck::Full),
+                    )
+                }
             };
             Ok(OrdinarySetFilePlan::Disposition(
                 PendingDispositionDeletion {
                     open: DispositionOpen::capture(opened),
                     pending,
-                    publication,
+                    check,
                     readonly,
                 },
             ))
@@ -1446,12 +1436,9 @@ fn disposition_plan(
     }
 }
 
-/// Decodes the supported non-POSIX subset of `FILE_DISPOSITION_INFORMATION_EX`.
+/// Selects the link-removal trigger independently of the requested attribute policy.
 /// # Errors
-///
-/// Returns not-supported when a delete or ON_CLOSE update requests POSIX semantics, or when unknown
-/// flags are present. The force-image flag is accepted because every supported non-POSIX delete
-/// executes the image/data-section preflight.
+/// Rejects unknown bits before any disposition change.
 fn decode_extended_disposition(flags: wdk_sys::ULONG) -> DriverResult<FileDispositionRequest> {
     const KNOWN_FLAGS: wdk_sys::ULONG = wdk_sys::FILE_DISPOSITION_DELETE
         | wdk_sys::FILE_DISPOSITION_POSIX_SEMANTICS
@@ -1465,9 +1452,6 @@ fn decode_extended_disposition(flags: wdk_sys::ULONG) -> DriverResult<FileDispos
     let posix = flags & wdk_sys::FILE_DISPOSITION_POSIX_SEMANTICS != 0;
     let on_close = flags & wdk_sys::FILE_DISPOSITION_ON_CLOSE != 0;
     let ignore_readonly = flags & wdk_sys::FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE != 0;
-    if (delete && posix) || (on_close && posix) {
-        return Err(DriverError::NotSupported);
-    }
     let target = if on_close {
         FileDispositionTarget::CreateDeleteOnClose
     } else {
@@ -1481,6 +1465,15 @@ fn decode_extended_disposition(flags: wdk_sys::ULONG) -> DriverResult<FileDispos
     } else {
         DeleteReadonlyRequest::Enforce
     };
+    if posix {
+        return Ok(FileDispositionRequest {
+            action: FileDispositionAction::Posix {
+                readonly,
+                force_image: flags & wdk_sys::FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK != 0,
+            },
+            target,
+        });
+    }
     Ok(FileDispositionRequest::delete(target, readonly))
 }
 
