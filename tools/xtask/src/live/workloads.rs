@@ -6,7 +6,7 @@ use crate::{
     cargo::RepositoryCargo,
     process::{combine_verification_and_cleanup, run_checked_output},
 };
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -37,6 +37,51 @@ impl Report<'_> {
         writeln!(self.output, "{row}")?;
         Ok(())
     }
+}
+
+/// A summary requires every repetition of the same profile. Per-run tail latencies
+/// remain separate samples, so a slow run is not diluted by pooling individual operations.
+const REPETITIONS: usize = 5;
+
+/// Preserves the report shape while combining only matching numerical observations.
+/// # Errors
+/// Rejects an incomplete series, inconsistent phases and non-finite metrics.
+fn medians(rows: &[&Value]) -> io::Result<Value> {
+    let invalid = || io::Error::other("inconsistent development workload samples");
+    if rows.len() != REPETITIONS {
+        return Err(invalid());
+    }
+    if let Some(fields) = rows.first().and_then(|row| row.as_object()) {
+        if rows
+            .iter()
+            .any(|row| row.as_object().is_none_or(|map| map.len() != fields.len()))
+        {
+            return Err(invalid());
+        }
+        let mut summary = serde_json::Map::new();
+        for field in fields.keys() {
+            let values = rows
+                .iter()
+                .map(|row| row.get(field).ok_or_else(invalid))
+                .collect::<io::Result<Vec<_>>>()?;
+            summary.insert(field.clone(), medians(&values)?);
+        }
+        return Ok(Value::Object(summary));
+    }
+    let mut values = rows
+        .iter()
+        .map(|row| {
+            row.as_f64()
+                .filter(|value| value.is_finite())
+                .ok_or_else(invalid)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the five checked finite timing values have a total order and the in-place host sort cannot allocate"
+    )]
+    values.sort_unstable_by(f64::total_cmp);
+    Ok(json!(values.get(REPETITIONS / 2).ok_or_else(invalid)?))
 }
 
 /// Concurrent workers partition a fixed population. Spawn failures close all unopened
@@ -215,6 +260,7 @@ fn namespace(
         times.insert(
             phase.into(),
             json!({
+                "open": measure(&entries, workers, |entry| windows_host::close_file(File::open(&entry.path)?))?,
                 "attributes": measure(&entries, workers, |entry| {
                     if fs::metadata(&entry.path)?.len() != 8 {
                         return Err(io::Error::other("unexpected initial file size"));
@@ -232,9 +278,19 @@ fn namespace(
         );
     }
     update(&entries, workers, &mut times)?;
+    times.insert(
+        "append".into(),
+        measure(&entries, workers, |entry| {
+            let mut file = File::options().append(true).open(&entry.path)?;
+            let written = file.write_all(b"tail");
+            written.and(windows_host::close_file(file))
+        })?,
+    );
     for entry in &entries {
-        if fs::read(&entry.path)? != entry.payload.repeat(2) {
-            return Err(io::Error::other("extended data differs after flush").into());
+        let mut extended = entry.payload.repeat(2);
+        extended.extend_from_slice(b"tail");
+        if fs::read(&entry.path)? != extended {
+            return Err(io::Error::other("overwrite, extension or append data differs").into());
         }
         fs::write(&entry.staging, entry.payload)?;
     }
@@ -395,20 +451,41 @@ pub(super) fn run(repository: &Path, root: &Path, output: &Path, artifact: &str)
     };
     let version = run_checked_output(cargo.command(&["-Vv"]), "workload cargo version")?;
     report.record(json!({"cargo": core::str::from_utf8(&version.stdout)?, "jobs":8}))?;
-    for repetition in 0..5 {
+    let mut namespace_runs = BTreeMap::new();
+    let mut build_runs = Vec::new();
+    let files = 256;
+    for repetition in 0..REPETITIONS {
         for workers in [1, 8, 32] {
             for directories in [1, 8] {
                 for colliding in [false, true] {
-                    let files = 256;
                     let timings =
                         namespace(&root.join("churn"), files, workers, directories, colliding)?;
-                    report.record(json!({"repetition":repetition, "workers":workers,"files":files,"directories":directories,"shared_prefix":colliding,"namespace":timings}))?;
+                    report.record(json!({
+                        "repetition": repetition, "workers": workers, "files": files,
+                        "directories": directories, "shared_prefix": colliding, "namespace": timings
+                    }))?;
+                    namespace_runs
+                        .entry((workers, directories, colliding))
+                        .or_insert_with(Vec::new)
+                        .push(timings);
                 }
             }
         }
         let timings = builds(&cargo, &root.join(format!("build{repetition}")))?;
         report.record(json!({"repetition":repetition, "build":timings}))?;
+        build_runs.push(timings);
     }
+    for ((workers, directories, colliding), samples) in namespace_runs {
+        report.record(json!({
+            "statistic": "median", "runs": REPETITIONS, "workers": workers, "files": files,
+            "directories": directories, "shared_prefix": colliding,
+            "namespace": medians(&samples.iter().collect::<Vec<_>>())?
+        }))?;
+    }
+    report.record(json!({
+        "statistic": "median", "runs": REPETITIONS,
+        "build": medians(&build_runs.iter().collect::<Vec<_>>())?
+    }))?;
     report.output.sync_all()?;
     windows_host::close_file(report.output)?;
     Ok(())
@@ -418,6 +495,29 @@ pub(super) fn run(repository: &Path, root: &Path, output: &Path, artifact: &str)
 mod tests {
     use super::*;
     use crate::process::{create_task_directory, remove_task_directory, repository_root};
+
+    /// # Errors
+    /// Reports aggregation failure for complete timings or acceptance of mixed build phases.
+    #[test]
+    fn summaries_require_complete_matching_runs() -> io::Result<()> {
+        let samples = [9, 3, 8, 1, 5].map(|ms| json!({"clean":{"elapsed_ms":ms}}));
+        let mut rows: Vec<_> = samples.iter().collect();
+        if medians(&rows)? != json!({"clean":{"elapsed_ms":5.0}}) {
+            return Err(io::Error::other("incorrect per-phase median"));
+        }
+        rows.pop();
+        if medians(&rows).is_ok() {
+            return Err(io::Error::other(
+                "partial measurement reported as a full run",
+            ));
+        }
+        let different = json!({"unchanged":{"elapsed_ms":5}});
+        rows.push(&different);
+        if medians(&rows).is_ok() {
+            return Err(io::Error::other("different workload phases merged"));
+        }
+        Ok(())
+    }
 
     /// Verifies the measurement protocol on the host, independent of live driver timing.
     /// # Errors
