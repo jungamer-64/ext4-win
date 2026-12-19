@@ -69,15 +69,17 @@ file to permit a fresh download.
 ## Driver build benchmark
 
 The [benchmark workflow](.github/workflows/benchmark.yml) runs the build job
-independently of required verification. It builds the signed driver's source
-snapshot first in the NTFS checkout and then from a verified copy on ext4
-on the same runner. Each filesystem gets fresh Cargo outputs. Windows mounts
-ext4 at Cargo's target triple directory for target dependencies, intermediate
-files and the linked driver. Build scripts and procedural macros execute
-from separate NTFS directories because Windows-created ext4 files lack
-execute permission.
+independently of required verification. It builds a verified copy of the
+signed driver's source snapshot on ext4. The NTFS checkout is measured on
+the same runner after driver unload and Linux readback to keep baseline
+build activity outside the driver lifetime. Each filesystem gets fresh
+Cargo outputs. Windows mounts ext4 at Cargo's target triple directory for
+target dependencies, intermediate files and the linked driver. Build scripts
+and procedural macros execute from separate NTFS directories because
+Windows-created ext4 files lack execute permission.
 
 Each run times a frozen Cargo development build and an unchanged rebuild.
+Both require the linked driver and its PDB in the same Cargo artifact record.
 Setup, signing, source staging and validation are outside the clock. The job
 leaves system caches in place and runs Driver Verifier on ext4win. The
 ext4/NTFS ratio compares elapsed time under these conditions. After unload,
