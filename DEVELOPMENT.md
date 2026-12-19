@@ -28,6 +28,7 @@ Cargo commands for a canonical gate.
 | `cargo xtask verify-live-vhdx <session-id>` | The same host with a prepared session, unchanged source inputs, an idle Driver Verifier, and English Windows runtime output | Exercises live I/O and remount with session-owned runtime verification. |
 | `cargo xtask verify-live-vhdx-boot-verifier <session-id>` | A dedicated guest booted with the required I/O and Deadlock Detection rules for the test driver, with the same preparation and evidence requirements | Exercises the same workload with all required rules active from driver initialization. |
 | `cargo xtask benchmark-mount <fixture-dir>` | A host that passes the live preflight | Measures kernel mount phases and synchronous file open on a sparsely populated volume, retained-handle remount, and a volume requiring journal replay. |
+| `cargo xtask benchmark-build <session-id>` | A host that passes the live preflight with automount and a free drive letter, and a fresh 32-digit lowercase hexadecimal ID | Measures clean and unchanged Windows builds of the driver on its own disposable ext4 volume. |
 | `cargo xtask benchmark-multi-file` | A host that passes the live preflight | Measures native random reads and writes on independently populated disposable storage, retaining artifact-bound latency and flush evidence. |
 | `cargo xtask cleanup-live-vhdx-session <session-id>` | Dedicated elevated Windows host | Reconciles an interrupted session and removes only resources whose recorded identities still match. |
 
@@ -64,6 +65,22 @@ Inputs are cached in `ext4-win-ucd-<version>` under the host temporary directory
 only dependency resolution, so offline generation and packaging need every UCD input
 and the notice in that cache. A hash mismatch fails the build; remove the named cache
 file to permit a fresh download.
+
+## Driver build benchmark
+
+The [benchmark workflow](.github/workflows/benchmark.yml) runs the build job
+independently of required verification. Windows stages the signed driver's
+source snapshot on the ext4 drive. The same volume is mounted at Cargo's
+target triple directory for target dependencies, intermediate files and the
+linked driver. Build scripts and procedural macros execute from a fresh host
+directory because Windows-created ext4 files lack execute permission.
+
+Each sample times one frozen Cargo development build with runtime Driver
+Verifier active. Setup, signing, source staging and validation are outside the
+clock. The second invocation leaves sources and outputs in place and reports
+any recompilation. After unload, Linux checks filesystem integrity and the
+linked image digest. The job summary and `ext4-win-live-build-benchmark`
+artifact report timings only after successful readback and cleanup.
 
 ## Mount latency
 

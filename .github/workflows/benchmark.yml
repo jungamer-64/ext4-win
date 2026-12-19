@@ -18,6 +18,75 @@ permissions:
   contents: read
 
 jobs:
+  build:
+    name: Build ext4win on ext4 (WDK 28000)
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Provision Windows driver host
+        timeout-minutes: 70
+        uses: ./.github/actions/windows-driver-host
+
+      - name: Measure clean and unchanged builds through ext4win
+        timeout-minutes: 250
+        shell: pwsh
+        run: |
+          $session = [Guid]::NewGuid().ToString('N')
+          "BUILD_SESSION=$session" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          ./.github/scripts/invoke-cargo-with-log.ps1 -LogPath target/build-benchmark.log -CargoArguments @('xtask', 'benchmark-build', $session)
+          exit $LASTEXITCODE
+
+      - name: Reconcile interrupted build session
+        if: always() && env.BUILD_SESSION != ''
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath "target/live-vhdx-sessions/$env:BUILD_SESSION" -PathType Container) {
+            cargo xtask cleanup-live-vhdx-session $env:BUILD_SESSION
+            if ($LASTEXITCODE -ne 0) { throw "Build session cleanup failed for $env:BUILD_SESSION" }
+          }
+
+      - name: Summarize verified build timings
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $report = Get-Content -Raw -LiteralPath "target/live-vhdx-sessions/$env:BUILD_SESSION/build-timing.json" | ConvertFrom-Json
+          if ($report.session_id -cne $env:BUILD_SESSION -or !$report.clean.driver_rebuilt) {
+            throw 'Missing clean build evidence for this session'
+          }
+          @(
+            "### ext4win on ext4 · $env:GITHUB_SHA"
+            ""
+            "Windows dev build with Driver Verifier. Host tools run on the runner filesystem."
+            ""
+            "| Build | Wall time (ms) | Rebuilt units | Driver rebuilt |"
+            "| --- | ---: | ---: | --- |"
+            foreach ($phase in 'clean', 'unchanged') {
+              $sample = $report.$phase
+              "| {0} | {1:F2} | {2} | {3} |" -f $phase, $sample.elapsed_ms, $sample.rebuilt_units, $sample.driver_rebuilt
+            }
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload build benchmark evidence
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ext4-win-live-build-benchmark
+          path: |
+            target/build-benchmark.log
+            target/live-vhdx-sessions/*/build-timing.json
+            target/live-vhdx-sessions/*/record-*.json
+            target/live-vhdx-sessions/*/verifier-*.txt
+          if-no-files-found: warn
+          retention-days: 14
+
   mount:
     name: mount latency (WDK 28000)
     runs-on: windows-2025-vs2026
