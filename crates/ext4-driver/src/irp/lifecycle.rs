@@ -1595,7 +1595,7 @@ impl OwnedIrp {
         result: DriverResult<CreateCompletion>,
     ) -> PreparedIrpCompletion {
         let Self {
-            target,
+            mut target,
             context,
             #[cfg(not(test))]
             notification,
@@ -1605,12 +1605,24 @@ impl OwnedIrp {
         #[cfg(not(test))]
         drop(active_cancellation);
         drop(context);
+        if let Ok(
+            CreateCompletion::Handle(_, grant) | CreateCompletion::OplockBreakInProgress(_, grant),
+        ) = &result
+        {
+            let active = target.active();
+            let Ok(stack) = active.current_stack() else {
+                crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption(
+                )
+                .bugcheck();
+            };
+            stack.publish_create_grant(*grant);
+        }
         let (status, information) = match result {
-            Ok(CreateCompletion::Handle(action)) => (
+            Ok(CreateCompletion::Handle(action, _)) => (
                 wdk_sys::STATUS_SUCCESS,
                 wdk_sys::ULONG_PTR::from(action.as_ulong()),
             ),
-            Ok(CreateCompletion::OplockBreakInProgress(action)) => (
+            Ok(CreateCompletion::OplockBreakInProgress(action, _)) => (
                 wdk_sys::STATUS_OPLOCK_BREAK_IN_PROGRESS,
                 wdk_sys::ULONG_PTR::from(action.as_ulong()),
             ),

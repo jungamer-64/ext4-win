@@ -520,13 +520,15 @@ impl PendingExistingCreateOpen {
         let action = self.intent.action();
         let oplock = core::mem::replace(&mut self.oplock, ExistingCreateOplockState::Ready);
         let completion = match oplock {
-            ExistingCreateOplockState::Ready => CreateCompletion::Handle(action),
+            ExistingCreateOplockState::Ready => {
+                CreateCompletion::Handle(action, self.policy.granted_access())
+            }
             ExistingCreateOplockState::BreakInProgress => {
-                CreateCompletion::OplockBreakInProgress(action)
+                CreateCompletion::OplockBreakInProgress(action, self.policy.granted_access())
             }
             ExistingCreateOplockState::Reserved(reservation) => {
                 reservation.publish();
-                CreateCompletion::Handle(action)
+                CreateCompletion::Handle(action, self.policy.granted_access())
             }
             ExistingCreateOplockState::Reserve(_) => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
@@ -630,7 +632,8 @@ pub(super) fn resume_existing_open<'a, P: CreatePass>(
     let current_policy =
         CreateHandlePolicy::from_authorized(parameters, owner.granted_access(), device)?;
     if current_policy != pending.policy {
-        return Err(DriverError::InternalInvariantViolation);
+        // The outstanding share and oplock claim belongs to the original grant.
+        return Err(DriverError::AccessDenied);
     }
     if pending.oplock_reservation_target().is_some() {
         return Err(DriverError::InternalInvariantViolation);

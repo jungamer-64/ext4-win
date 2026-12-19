@@ -358,20 +358,14 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
         })
     }
 
-    /// Borrows the live ACCESS_STATE carried by an active create stack.
+    /// Locates the same I/O Manager storage for authorization and terminal grant publication.
     /// # Errors
-    ///
-    /// Returns an error when the security context/access state is absent or requestor mode is not
-    /// one of the two WDK processor modes.
+    /// A missing context rejects create before attachment.
     #[expect(
         unsafe_code,
         reason = "the active IRP stack retains its create security context and ACCESS_STATE for the owner-bound view"
     )]
-    pub(super) fn create_access_state(
-        self,
-        requestor_mode: wdk_sys::KPROCESSOR_MODE,
-        policy: CreateAccessCheck,
-    ) -> DriverResult<CreateAccessState<'owner>> {
+    fn create_access_pointer(self) -> DriverResult<NonNull<wdk_sys::ACCESS_STATE>> {
         let stack = self.location();
         let create = unsafe {
             // SAFETY: The caller selects this accessor only for IRP_MJ_CREATE.
@@ -384,6 +378,39 @@ impl<'owner> CurrentIrpStackLocation<'owner> {
             NonNull::new(security_context.as_ref().AccessState)
         }
         .ok_or(DriverError::InvalidParameter)?;
+        Ok(access_state)
+    }
+
+    /// The successful attachment has consumed the last retry. No preliminary grant may
+    /// enter a later name resolution as a right supplied by the I/O Manager.
+    #[expect(
+        unsafe_code,
+        reason = "the create completion owner exclusively updates the retained native access state before notification"
+    )]
+    pub(super) fn publish_create_grant(self, granted: GrantedAccess) {
+        let Ok(mut pointer) = self.create_access_pointer() else {
+            crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
+                .bugcheck();
+        };
+        let state = unsafe {
+            // SAFETY: The create IRP retains this access state through terminal completion.
+            pointer.as_mut()
+        };
+        state.PreviouslyGrantedAccess = granted.as_raw();
+        state.RemainingDesiredAccess = 0;
+    }
+
+    /// Borrows the live ACCESS_STATE carried by an active create stack.
+    /// # Errors
+    ///
+    /// Returns an error when the security context/access state is absent or requestor mode is not
+    /// one of the two WDK processor modes.
+    pub(super) fn create_access_state(
+        self,
+        requestor_mode: wdk_sys::KPROCESSOR_MODE,
+        policy: CreateAccessCheck,
+    ) -> DriverResult<CreateAccessState<'owner>> {
+        let access_state = self.create_access_pointer()?;
         let kernel_mode = wdk_sys::KPROCESSOR_MODE::try_from(wdk_sys::_MODE::KernelMode)
             .map_err(|_| DriverError::InternalInvariantViolation)?;
         let user_mode = wdk_sys::KPROCESSOR_MODE::try_from(wdk_sys::_MODE::UserMode)

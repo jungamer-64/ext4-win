@@ -950,6 +950,29 @@ fn create_handle_completion_publishes_exact_action() {
             return;
         };
         let mut irp = wdk_sys::IRP::default();
+        let mut state = wdk_sys::ACCESS_STATE {
+            RemainingDesiredAccess: wdk_sys::MAXIMUM_ALLOWED,
+            ..Default::default()
+        };
+        let mut context = wdk_sys::IO_SECURITY_CONTEXT {
+            AccessState: core::ptr::from_mut(&mut state),
+            ..Default::default()
+        };
+        let mut stack = wdk_sys::IO_STACK_LOCATION::default();
+        stack.Parameters.Create = wdk_sys::_IO_STACK_LOCATION__bindgen_ty_1__bindgen_ty_1 {
+            SecurityContext: core::ptr::from_mut(&mut context),
+            ..Default::default()
+        };
+        irp.Tail
+            .Overlay
+            .__bindgen_anon_2
+            .__bindgen_anon_1
+            .CurrentStackLocation = core::ptr::from_mut(&mut stack);
+        let grant = super::GrantedAccess::from_authorized(
+            wdk_sys::DELETE,
+            super::ValidDataLengthAccess::Denied,
+            super::NamespaceReplacementAccess::CheckDescriptor,
+        );
         let owned = owned_irp_fixture(device, &mut irp);
         assert!(owned.is_some());
         let Some(owned) = owned else {
@@ -958,7 +981,7 @@ fn create_handle_completion_publishes_exact_action() {
 
         assert_eq!(
             owned
-                .prepare_create_result(Ok(CreateCompletion::Handle(action)))
+                .prepare_create_result(Ok(CreateCompletion::Handle(action, grant)))
                 .notify(),
             wdk_sys::STATUS_SUCCESS
         );
@@ -968,6 +991,8 @@ fn create_handle_completion_publishes_exact_action() {
             irp.Tail.Overlay.AuxiliaryBuffer
         };
         assert!(auxiliary.is_null());
+        assert_eq!(state.PreviouslyGrantedAccess, wdk_sys::DELETE);
+        assert_eq!(state.RemainingDesiredAccess, 0);
         assert_eq!(irp_status(&irp), wdk_sys::STATUS_SUCCESS);
         assert_eq!(irp.IoStatus.Information, wdk_sys::ULONG_PTR::from(expected));
     }
@@ -986,6 +1011,29 @@ fn create_oplock_break_completion_preserves_status_and_action() {
         return;
     };
     let mut irp = wdk_sys::IRP::default();
+    let mut state = wdk_sys::ACCESS_STATE {
+        RemainingDesiredAccess: wdk_sys::MAXIMUM_ALLOWED,
+        ..Default::default()
+    };
+    let mut context = wdk_sys::IO_SECURITY_CONTEXT {
+        AccessState: core::ptr::from_mut(&mut state),
+        ..Default::default()
+    };
+    let mut stack = wdk_sys::IO_STACK_LOCATION::default();
+    stack.Parameters.Create = wdk_sys::_IO_STACK_LOCATION__bindgen_ty_1__bindgen_ty_1 {
+        SecurityContext: core::ptr::from_mut(&mut context),
+        ..Default::default()
+    };
+    irp.Tail
+        .Overlay
+        .__bindgen_anon_2
+        .__bindgen_anon_1
+        .CurrentStackLocation = core::ptr::from_mut(&mut stack);
+    let grant = super::GrantedAccess::from_authorized(
+        wdk_sys::DELETE,
+        super::ValidDataLengthAccess::Denied,
+        super::NamespaceReplacementAccess::CheckDescriptor,
+    );
     let owned = owned_irp_fixture(device, &mut irp);
     assert!(owned.is_some());
     let Some(owned) = owned else {
@@ -996,6 +1044,7 @@ fn create_oplock_break_completion_preserves_status_and_action() {
         owned
             .prepare_create_result(Ok(CreateCompletion::OplockBreakInProgress(
                 CreateAction::Opened,
+                grant,
             )))
             .notify(),
         wdk_sys::STATUS_OPLOCK_BREAK_IN_PROGRESS
@@ -1005,6 +1054,8 @@ fn create_oplock_break_completion_preserves_status_and_action() {
         irp.Tail.Overlay.AuxiliaryBuffer
     };
     assert!(auxiliary.is_null());
+    assert_eq!(state.PreviouslyGrantedAccess, wdk_sys::DELETE);
+    assert_eq!(state.RemainingDesiredAccess, 0);
     assert_eq!(irp_status(&irp), wdk_sys::STATUS_OPLOCK_BREAK_IN_PROGRESS);
     assert_eq!(
         irp.IoStatus.Information,

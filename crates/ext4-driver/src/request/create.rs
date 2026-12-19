@@ -661,7 +661,10 @@ impl PreparedOpen {
                         prepared.handle,
                         prepared.policy.file_object_flags(),
                     );
-                    Ok(CreateCompletion::Handle(CreateAction::Opened))
+                    Ok(CreateCompletion::Handle(
+                        CreateAction::Opened,
+                        prepared.policy.granted_access(),
+                    ))
                 })
             }
         }

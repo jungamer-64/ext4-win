@@ -631,7 +631,8 @@ impl CreateAccessState<'_> {
         state.Flags & wdk_sys::TOKEN_HAS_TRAVERSE_PRIVILEGE == 0
     }
 
-    /// Authorizes and records the rights that become persistent handle authority.
+    /// Computes the provisional share and handle grant. Only successful create completion may
+    /// publish it to ACCESS_STATE, as a retry can resolve a different link or parent.
     /// # Errors
     ///
     /// Rejects an unrepresentable kernel-mode constant. A required descriptor check can fail
@@ -649,17 +650,14 @@ impl CreateAccessState<'_> {
         let kernel_mode = wdk_sys::KPROCESSOR_MODE::try_from(wdk_sys::_MODE::KernelMode)
             .map_err(|_| DriverError::InternalInvariantViolation)?;
         if self.access_mode == kernel_mode {
-            let granted = trusted_kernel_access(requested.as_raw());
-            let state = unsafe {
-                // SAFETY: The active create is the sole ACCESS_STATE executor; no native call
-                // overlaps this field update.
-                self.access_state.as_mut()
+            let previous = unsafe {
+                // SAFETY: This create IRP retains the original I/O Manager grant across retries.
+                self.access_state.as_ref().PreviouslyGrantedAccess
             };
-            state.PreviouslyGrantedAccess |= granted;
-            state.RemainingDesiredAccess = 0;
+            let granted = trusted_kernel_access(requested.as_raw()) | previous;
             return Ok(GrantedAccess::from_authorized(
-                state.PreviouslyGrantedAccess,
-                self.valid_data_length_access(state.PreviouslyGrantedAccess),
+                granted,
+                self.valid_data_length_access(granted),
                 NamespaceReplacementAccess::CheckDescriptor,
             ));
         }
@@ -690,15 +688,10 @@ impl CreateAccessState<'_> {
         } else {
             self.check(descriptor, desired, previously_granted)?
         };
-        let state = unsafe {
-            // SAFETY: The native check has completed and released all state borrows.
-            self.access_state.as_mut()
-        };
-        state.PreviouslyGrantedAccess = previously_granted | granted;
-        state.RemainingDesiredAccess = desired & !(granted | wdk_sys::MAXIMUM_ALLOWED);
+        let mask = previously_granted | granted;
         Ok(GrantedAccess::from_authorized(
-            state.PreviouslyGrantedAccess,
-            self.valid_data_length_access(state.PreviouslyGrantedAccess),
+            mask,
+            self.valid_data_length_access(mask),
             namespace_replacement,
         ))
     }

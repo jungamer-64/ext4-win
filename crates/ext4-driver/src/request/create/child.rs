@@ -397,6 +397,7 @@ impl PendingCreatePublication {
             None
         };
         Ok(PreparedCreatePublication {
+            granted: policy.granted_access(),
             paging,
             attachment,
             oplock: NewCreateOplockState::from_policy(
@@ -411,6 +412,8 @@ impl PendingCreatePublication {
 /// Fully prepared post-commit create publication.
 #[derive(Debug)]
 pub(crate) struct PreparedCreatePublication {
+    /// Pending native grant for the first handle, distinct from namespace publication.
+    granted: GrantedAccess,
     /// Setup owns allocation until the fully initialized map can attach its FILE_OBJECT.
     paging: Option<paging_file::PagingInitialization>,
     /// Fully prepared handle and its unpublished stream claim.
@@ -464,7 +467,7 @@ impl PreparedCreatePublication {
         if let Some(notification) = self.notification {
             operations.report_directory_change(notification);
         }
-        CreateCompletion::Handle(CreateAction::Created)
+        CreateCompletion::Handle(CreateAction::Created, self.granted)
     }
 }
 
