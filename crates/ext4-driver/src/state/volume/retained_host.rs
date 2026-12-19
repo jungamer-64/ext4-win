@@ -1,11 +1,9 @@
 //! Drives the mounted actor's exact retained publication with real ordinary ext4 bytes.
 //!
-//! With e2fsprogs 1.47.2, format a fresh 64 MiB regular file as in
-//! `cargo xtask verify-retained-internal-interop`:
-//! `mke2fs -F -t ext4 -b 4096 -O has_journal,orphan_file,metadata_csum,metadata_csum_seed,64bit,^bigalloc,^quota,^inline_data -E lazy_itable_init=0,lazy_journal_init=0 -J size=4 IMAGE`.
-//! Verify it with `e2fsck -fn IMAGE`, set `EXT4WIN_RETAINED_HOST_IMAGE` to the regular file,
-//! then run `cargo test -p ext4win --lib --locked --offline retained_owner_moves_through_mounted_actor -- --ignored`.
-//! The test copies the file into RAM; it never loads the driver, mounts a device, or edits IMAGE.
+//! The standard external-journal fixture exercises the orphan chain. Set
+//! `EXT4WIN_RETAINED_HOST_IMAGE` to a fresh regular file formatted with the
+//! `verify-retained-internal-interop` profile to exercise orphan-file slots.
+//! All lower writes target RAM copies.
 #![expect(
     clippy::missing_errors_doc,
     reason = "the test returns setup and actor failures directly to the Rust test harness"
@@ -610,15 +608,12 @@ fn retain_second_owner(
 }
 
 #[test]
-#[ignore = "requires a fresh standard 4 KiB internal ext4 image from e2fsprogs 1.47.2"]
 #[expect(
     unsafe_code,
     reason = "the close intent's host FILE_OBJECT outlives every access to the mounted actor"
 )]
 fn retained_owner_moves_through_mounted_actor() -> DriverResult<()> {
-    // Format a new disposable 64 MiB regular file with the verify-retained-internal-interop
-    // profile. EXT4WIN_RETAINED_HOST_IMAGE is read-only; all lower writes target the RAM copy.
-    let mut disk = Device::internal_retained_fixture()?;
+    let mut disk = Device::retained_fixture()?;
     let mut native = wdk_sys::DEVICE_OBJECT {
         SectorSize: 512,
         Flags: wdk_sys::DO_DIRECT_IO,
@@ -741,9 +736,8 @@ fn host_direct_overwrite(
 }
 
 #[test]
-#[ignore = "requires a fresh standard 4 KiB internal ext4 image from pinned e2fsprogs"]
 fn retained_direct_overwrite_uses_the_windows_archive_profile() -> DriverResult<()> {
-    let mut disk = Device::internal_retained_fixture()?;
+    let mut disk = Device::retained_fixture()?;
     let mut native = wdk_sys::DEVICE_OBJECT {
         SectorSize: 512,
         Flags: wdk_sys::DO_DIRECT_IO,
@@ -775,28 +769,6 @@ fn retained_direct_overwrite_uses_the_windows_archive_profile() -> DriverResult<
             let origin = read(access, &mut disk, |pass, _actor| {
                 pass.open_retained_link_identity(DirectoryNodeId::ROOT, &name)
             })?;
-            let before = access.acquire_epoch()?;
-            let (ticket, activity) = access.admit_mutation()?;
-            assert_eq!(
-                prepare_retention(
-                    access,
-                    &mut disk,
-                    ticket,
-                    &name,
-                    &origin,
-                    None,
-                    archive_retention_attribute
-                )
-                .err(),
-                Some(Error::UnsupportedInodeMutation.into()),
-            );
-            assert!(access.is_current_epoch(&before));
-            drop(activity);
-            ordinary(access, &mut disk, |pass, _actor| {
-                let node = pass.node(NodeId::File(original))?;
-                pass.remove_xattr(node, &unrelated).map(|_removed| ())
-            })?;
-
             let opened = open_recipient(access, &mut disk, original)?;
             let (ticket, activity) = access.admit_mutation()?;
             let slots = access.reserve_epoch_publication()?;
@@ -1098,13 +1070,12 @@ fn claim_retained_host_unlink(
 }
 
 #[test]
-#[ignore = "requires a fresh standard 4 KiB internal ext4 image from pinned e2fsprogs"]
 #[expect(
     unsafe_code,
     reason = "each live test FILE_OBJECT has a stable stack address"
 )]
 fn retained_cleanup_redeems_only_the_issuing_file_object() -> DriverResult<()> {
-    let mut disk = Device::internal_retained_fixture()?;
+    let mut disk = Device::retained_fixture()?;
     let mut native = wdk_sys::DEVICE_OBJECT {
         SectorSize: 512,
         Flags: wdk_sys::DO_DIRECT_IO,

@@ -32,11 +32,13 @@ pub(in crate::state) struct Device {
     millis: u64,
 }
 impl Device {
-    /// Copies a separately formatted internal-journal image into the host RAM adapter.
+    /// Runs on the checked-in external journal pair or an independent internal journal image.
     /// # Errors
-    /// Returns unavailable image data; the supplied file is never modified.
-    pub(in crate::state) fn internal_retained_fixture() -> Result<Self> {
-        let path = std::env::var_os("EXT4WIN_RETAINED_HOST_IMAGE").ok_or(Error::DeviceIo)?;
+    /// Returns unavailable image data. All writes go to the in-memory copy.
+    pub(in crate::state) fn retained_fixture() -> Result<Self> {
+        let Some(path) = std::env::var_os("EXT4WIN_RETAINED_HOST_IMAGE") else {
+            return Self::fixture();
+        };
         if !std::fs::metadata(&path)
             .map_err(|_| Error::DeviceIo)?
             .is_file()
