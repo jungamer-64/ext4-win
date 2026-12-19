@@ -118,12 +118,48 @@ impl SourceSnapshot {
         Ok(())
     }
 
+    /// Copies just the signed build's inputs into a fresh workspace. Reopen the
+    /// destination through its filesystem before trusting it as a build source.
+    /// # Errors
+    /// Rejects path escapes, an existing workspace, copy failures or a different digest.
+    #[cfg(any(windows, test))]
+    pub(crate) fn stage(&self, repository: &Path, destination: &Path) -> TaskResult<()> {
+        let listing = source_listing(repository)?;
+        let paths = source_snapshot_paths(&listing)?;
+        fs::create_dir(destination)?;
+        for relative in &paths {
+            let path = Path::new(relative);
+            if !path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+            {
+                return Err(io::Error::other("invalid relative source path").into());
+            }
+            let source = repository.join(path);
+            if !source.is_file() {
+                continue;
+            }
+            let copy = destination.join(path);
+            fs::create_dir_all(
+                copy.parent()
+                    .ok_or_else(|| io::Error::other("missing source parent"))?,
+            )?;
+            fs::File::create_new(copy)?.write_all(&fs::read(source)?)?;
+        }
+        if snapshot_tree(destination, paths)? != *self {
+            return Err(
+                io::Error::other("staged sources differ from the signed driver snapshot").into(),
+            );
+        }
+        Ok(())
+    }
+
     /// Formats the exact source digest recorded in a production manifest.
     ///
     /// # Errors
     ///
     /// Returns an error only when hexadecimal formatting fails.
-    fn hex_digest(&self) -> TaskResult<String> {
+    pub(crate) fn hex_digest(&self) -> TaskResult<String> {
         let mut output = String::with_capacity(64);
         for byte in self.0 {
             write!(&mut output, "{byte:02X}")?;
@@ -1293,6 +1329,14 @@ fn run_production_reachability(
 ///
 /// Propagates Git and path decoding errors or a failed read of a selected regular file.
 fn source_snapshot(repository_root: &Path) -> TaskResult<SourceSnapshot> {
+    let listing = source_listing(repository_root)?;
+    snapshot_tree(repository_root, source_snapshot_paths(&listing)?)
+}
+
+/// Includes worktree additions while retaining tracked deletions in the digest.
+/// # Errors
+/// Returns a failed Git invocation before any paths can be consumed.
+fn source_listing(repository_root: &Path) -> TaskResult<Vec<u8>> {
     let mut command = Command::new("git");
     command.arg("-C").arg(repository_root).args([
         "ls-files",
@@ -1316,8 +1360,15 @@ fn source_snapshot(repository_root: &Path) -> TaskResult<SourceSnapshot> {
         return Err(io::Error::other(format!("git ls-files failed with {}", output.status)).into());
     }
 
-    let relative_paths = source_snapshot_paths(&output.stdout)?;
+    Ok(output.stdout)
+}
 
+/// # Errors
+/// Propagates read failures for any selected regular file.
+fn snapshot_tree(
+    repository_root: &Path,
+    relative_paths: BTreeSet<&str>,
+) -> TaskResult<SourceSnapshot> {
     let mut hasher = Sha256::new();
     for relative_path in relative_paths {
         let absolute_path = repository_root.join(Path::new(relative_path));
@@ -1837,6 +1888,14 @@ mod tests {
                     io::Error::other("source records differ from the buffered snapshot").into(),
                 );
             }
+            let staged = directory.join("staged");
+            actual.stage(&directory, &staged)?;
+            if fs::read(staged.join("crates/large.rs"))? != large
+                || staged.join("crates/missing.rs").exists()
+                || actual.stage(&directory, &staged).is_ok()
+            {
+                return Err(io::Error::other("invalid or reused staged source tree").into());
+            }
             fs::create_dir(&missing)?;
             let with_directory = source_snapshot(&directory)?;
             if with_directory != expected {
@@ -1844,6 +1903,10 @@ mod tests {
                     "a tracked directory must remain an absent-content record",
                 )
                 .into());
+            }
+            fs::write(directory.join("crates/large.rs"), b"changed")?;
+            if actual.stage(&directory, &directory.join("changed")).is_ok() {
+                return Err(io::Error::other("staged source drift was accepted").into());
             }
             Ok(())
         })();
