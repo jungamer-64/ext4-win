@@ -1064,7 +1064,7 @@ pub fn find_volume(identity: &PartitionIdentity) -> io::Result<Option<String>> {
     Ok(found)
 }
 
-/// Reads the exact Mount Manager target of one generated directory mount point.
+/// Reads the exact Mount Manager target of a drive root or directory mount point.
 /// # Errors
 /// Returns Windows lookup or invalid output errors.
 pub fn volume_at_mount(path: &Path) -> io::Result<String> {

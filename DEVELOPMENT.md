@@ -105,6 +105,13 @@ cancel a pending kernel operation.
 
 ## Volume control operations
 
+With Windows automount enabled, discovery requests a drive letter for each
+eligible Linux data partition with an ext filesystem signature. Mount Manager
+retains existing letters. If it returns no letter, the driver requests a free
+one explicitly, skipping persistent reservations. Removing a letter alone
+does not prevent reassignment on discovery. Explicit GPT restrictions still
+exclude the partition. A failed assignment leaves the volume interface enabled.
+
 Run `cargo run -p ext4ctl -- --help` for commands and arguments. Use `volumes`
 to find a mounted filesystem's UUID and `whoami` to inspect the effective user
 and primary group.
@@ -337,7 +344,10 @@ boot. The boot configuration belongs to the guest operator. The workload
 requires both the I/O and Deadlock Detection rules on each load and reads their runtime status
 without reconfiguring them. See the [Driver Verifier command syntax](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/verifier-command-line).
 
-Disk offline/online cycles must preserve the volume GUID and drive letters.
+Live VHDX verification requires Windows automount and a free drive letter.
+It checks the drive root against the discovered volume GUID before creating
+the test directory mount at startup and on hot attachment. Disk offline/online
+cycles must preserve the volume GUID and drive letters.
 Live results apply to the generated volume and exercised scenarios. The
 [live-session owner](tools/xtask/src/live/owner.rs) defines execution and evidence
 collection.

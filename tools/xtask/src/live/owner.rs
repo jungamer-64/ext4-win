@@ -1130,6 +1130,34 @@ fn finish_wsl(
     session.publish(Phase::Observed(Operation::ShutdownWsl))
 }
 
+/// Checks the drive root before the harness creates its own directory mount. Enumeration
+/// can expose the volume GUID sooner than the asynchronous letter assignment.
+/// # Errors
+/// Returns lookup failures, a different target or a missing automatic assignment.
+fn require_drive_letter(volume: &str, start: Instant) -> TaskResult<()> {
+    loop {
+        for path in windows_host::volume_mount_paths(volume)? {
+            if matches!(
+                path.as_os_str().as_encoded_bytes(),
+                [b'A'..=b'Z', b':', b'\\']
+            ) {
+                if !windows_host::volume_at_mount(&path)?.eq_ignore_ascii_case(volume) {
+                    return Err(io::Error::other("drive root targets a different volume").into());
+                }
+                println!("automatic drive letter for {volume}: {}", path.display());
+                return Ok(());
+            }
+        }
+        if start.elapsed() >= Duration::from_secs(30) {
+            return Err(io::Error::other(format!(
+                "Mount Manager registered {volume} without a drive letter"
+            ))
+            .into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Waits for Mount Manager registration and creates only the owner-generated directory mount point.
 /// # Errors
 /// Returns changed identity, absent discovery, mount or publication failures.
@@ -1148,6 +1176,9 @@ fn mount_namespace(session: &mut Session<LiveState>) -> TaskResult<PathBuf> {
         }
         thread::sleep(Duration::from_millis(200));
     };
+    if matches!(session.state().workload, LiveWorkload::Assurance) {
+        require_drive_letter(&volume, start)?;
+    }
     storage::validate(&scope(session)?)?;
     session.state_mut().observe_volume(volume.clone())?;
     session.publish(Phase::Intent(Operation::MountNamespace))?;
