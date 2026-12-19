@@ -380,9 +380,9 @@ impl CreateSymlinkReparseBuffer {
 #[must_use]
 pub(crate) enum CreateCompletion {
     /// A handle was established with one exact Windows create action.
-    Handle(CreateAction),
+    Handle(CreateAction, GrantedAccess),
     /// A handle was established while its requested nonblocking oplock break remains underway.
-    OplockBreakInProgress(CreateAction),
+    OplockBreakInProgress(CreateAction, GrantedAccess),
     /// Name resolution must continue through the Microsoft symbolic-link reparse handler.
     ReparseSymlink(CreateSymlinkReparseBuffer),
 }
