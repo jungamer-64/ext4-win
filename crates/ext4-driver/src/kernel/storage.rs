@@ -1297,6 +1297,11 @@ impl<O> CompletedLowerIrp<StorageCommand<O>> {
             status,
             information,
         } = self;
+        // IRP_MJ_FLUSH_BUFFERS defines no output parameters; only its status is meaningful.
+        let information = match command.phase {
+            TransferPhase::Flush { .. } => 0,
+            TransferPhase::Read { .. } | TransferPhase::Write { .. } => information,
+        };
         if status < wdk_sys::STATUS_SUCCESS || information != command.phase.lower_range().1 {
             // A failed or short read can have modified the original allocation.
             // Retain the physical progress count but expose no unverified bytes to
@@ -2313,6 +2318,48 @@ mod tests {
                 matches!(returned, StorageRequest::Read { scope: returned_scope, .. } if returned_scope == scope)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn flush_outcome_ignores_the_undefined_information_length() -> Result<(), DriverError> {
+        let fixture = storage_fixture().ok_or(DriverError::InsufficientResources)?;
+        let complete = |status| {
+            let suspended = StorageCommand::prepare(
+                fixture.devices,
+                StorageOrigin::Volume(VolumeIo::Mounted),
+                StorageRequest::Flush {
+                    target: StorageTarget::Filesystem,
+                },
+                29_u64,
+            )
+            .map_err(|error| error.into_parts().0)?;
+            CompletedLowerIrp {
+                suspended,
+                status,
+                information: 512,
+            }
+            .advance()
+        };
+        let StorageCommandStep::Complete {
+            suspended,
+            completion,
+        } = complete(wdk_sys::STATUS_SUCCESS)?
+        else {
+            return Err(DriverError::InternalInvariantViolation);
+        };
+        assert_eq!(suspended, 29);
+        let (_, transferred, result) = completion.into_parts();
+        assert_eq!(transferred, 0);
+        assert_eq!(result, Ok(()));
+
+        let StorageCommandStep::Failed(failure) = complete(wdk_sys::STATUS_VERIFY_REQUIRED)? else {
+            return Err(DriverError::InternalInvariantViolation);
+        };
+        assert!(matches!(
+            failure.into_retry(StorageRetryPolicy::Classified),
+            StorageRetryDecision::Verify(_)
+        ));
         Ok(())
     }
 
