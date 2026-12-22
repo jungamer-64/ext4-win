@@ -12,7 +12,7 @@ use super::crash::{
 };
 use super::debugfs::{
     debugfs_block_sequence, debugfs_directory_names, debugfs_path_exists, debugfs_request_output,
-    debugfs_require_absent, verify_internal_e2fsck_clean,
+    debugfs_require_absent, require_no_declined_repair, verify_internal_e2fsck_clean,
 };
 use super::image::read_image_block;
 use super::journal_fixtures::{journal_fixture_directory, parse_journal_fixture_manifest};
@@ -335,6 +335,7 @@ done
                 ))
                 .into());
             }
+            require_no_declined_repair(fsck, &case.label)?;
             verify_htree_fault_endpoint(listing, tree_dump, case.commit, &case.label)
         })();
         preserve_failed_cut(result, matrix_root, &case.label, &[&case.image])?;

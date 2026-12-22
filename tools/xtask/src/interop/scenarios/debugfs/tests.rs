@@ -45,6 +45,23 @@ fn block_queries_reject_incomplete_observations() {
     }
 }
 
+/// Prompts e2fsck prints under `-n` while still exiting successfully.
+#[test]
+fn declined_repairs_are_defects_and_optimizations_are_not() -> TaskResult<()> {
+    let clean = "Pass 5: Checking group summary information\nimage: 11/16 files (0.0% non-contiguous), 40/64 blocks\n";
+    require_no_declined_repair(clean, "clean")?;
+    let narrow = "Inode 12 extent tree (at level 1) could be shorter.  Optimize? no\n\n";
+    require_no_declined_repair(&format!("{narrow}{clean}"), "narrow")?;
+    for defect in [
+        "Group descriptor 0 marked uninitialized without feature set.\nFix? no\n\n",
+        "Free inodes count wrong (4085, counted=4084).\nFix? no\n\n",
+        "Unattached zero-length inode 13.  Clear? no\n\n",
+    ] {
+        assert!(require_no_declined_repair(&format!("{narrow}{defect}{clean}"), "defect").is_err());
+    }
+    Ok(())
+}
+
 /// An empty listing or a failed read cannot substitute for an explicit missing-key result.
 #[test]
 fn xattr_absence_requires_an_explicit_completed_lookup() -> TaskResult<()> {

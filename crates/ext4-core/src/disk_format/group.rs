@@ -516,8 +516,7 @@ impl BlockGroupDescriptor {
     /// Whether a verified, unchanged inode bitmap would preserve the descriptor's unused tail.
     /// Keep the ordinary refresh path if the comparison cannot be established.
     pub(crate) fn inode_bitmap_tail_matches(&self, superblock: &Superblock, bitmap: &[u8]) -> bool {
-        trailing_unused_inode_count(bitmap, superblock.inodes_per_group().as_u32())
-            .is_ok_and(|unused| unused == self.itable_unused_count)
+        unused_inode_tail(superblock, bitmap).is_ok_and(|unused| unused == self.itable_unused_count)
     }
 
     /// Recomputes inode-bitmap-derived descriptor metadata for this group.
@@ -531,7 +530,7 @@ impl BlockGroupDescriptor {
         group: BlockGroupId,
         bitmap: &[u8],
     ) -> Result<()> {
-        let unused = trailing_unused_inode_count(bitmap, superblock.inodes_per_group().as_u32())?;
+        let unused = unused_inode_tail(superblock, bitmap)?;
         write_descriptor_count(
             &mut self.bytes,
             BG_ITABLE_UNUSED_LO_OFFSET,
@@ -680,6 +679,17 @@ fn verify_block_group_descriptor_checksum(
     } else {
         Err(Error::ChecksumMismatch)
     }
+}
+
+/// Value of `bg_itable_unused` for one inode bitmap. The field is defined only alongside descriptor
+/// checksums; without them a nonzero value marks the descriptor as inconsistent.
+/// # Errors
+/// Returns an error when the bitmap is shorter than the group's inode count.
+fn unused_inode_tail(superblock: &Superblock, bitmap: &[u8]) -> Result<u32> {
+    if superblock.descriptor_checksum() == BlockGroupDescriptorChecksum::None {
+        return Ok(0);
+    }
+    trailing_unused_inode_count(bitmap, superblock.inodes_per_group().as_u32())
 }
 
 /// Computes the descriptor checksum using the validated checksum mode.
@@ -928,11 +938,85 @@ fn trailing_unused_inode_count(bitmap: &[u8], bitmap_bits: u32) -> Result<u32> {
     reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
 )]
 mod tests {
+    use super::{AllocationBitmapInitialization, BG_ITABLE_UNUSED_LO_OFFSET, BlockGroupDescriptor};
     use super::{
         BG_FREE_INODES_HI_OFFSET, BG_FREE_INODES_LO_OFFSET, BlockGroupDescriptorLayout,
         descriptor_count, write_descriptor_count,
     };
+    use crate::disk::block::{BlockAddress, ByteOffset};
+    use crate::disk::endian::{DiskOffset, le_u16, put_le_u16, put_le_u32};
+    use crate::disk_format::superblock::{BlockGroupId, Superblock};
     use crate::error::{Error, Result};
+
+    #[test]
+    fn unused_inode_tails_are_recorded_only_alongside_descriptor_checksums() -> Result<()> {
+        // 128 inodes per group with the first eleven allocated leave a tail of 117.
+        for (read_only_compatible, tail) in [(0, 0), (0x10, 117)] {
+            let mut primary = [0_u8; 1024];
+            for (offset, value) in [
+                (0, 128),
+                (4, 8193),
+                (20, 1),
+                (32, 8192),
+                (36, 8192),
+                (40, 128),
+                (76, 1),
+                (84, 11),
+                (96, 0x42),
+                (100, read_only_compatible),
+            ] {
+                put_le_u32(&mut primary, DiskOffset::new(offset), value)?;
+            }
+            for (offset, value) in [(56, 0xef53), (58, 1), (88, 256)] {
+                put_le_u16(&mut primary, DiskOffset::new(offset), value)?;
+            }
+            let superblock = Superblock::parse_read_only(&primary)?;
+            let mut bitmap = [0xff_u8; 1024];
+            for (byte, bits) in bitmap
+                .iter_mut()
+                .zip([0xff, 0x07].into_iter().chain([0; 14]))
+            {
+                *byte = bits;
+            }
+            for recorded in [0, 5, 117] {
+                let mut bytes = alloc::vec![0; 32];
+                put_le_u16(
+                    &mut bytes,
+                    DiskOffset::new(BG_ITABLE_UNUSED_LO_OFFSET),
+                    recorded,
+                )?;
+                let mut descriptor = BlockGroupDescriptor {
+                    offset: ByteOffset::new(2048),
+                    bytes,
+                    block_bitmap: BlockAddress::new(3),
+                    inode_bitmap: BlockAddress::new(4),
+                    inode_table: BlockAddress::new(5),
+                    free_clusters_count: 0,
+                    free_inodes_count: 117,
+                    used_dirs_count: 0,
+                    itable_unused_count: u32::from(recorded),
+                    block_bitmap_initialization: AllocationBitmapInitialization::Initialized,
+                    inode_bitmap_initialization: AllocationBitmapInitialization::Initialized,
+                };
+                assert_eq!(
+                    descriptor.inode_bitmap_tail_matches(&superblock, &bitmap),
+                    recorded == tail
+                );
+                descriptor.refresh_inode_bitmap_metadata(
+                    &superblock,
+                    BlockGroupId::from_u32(0),
+                    &bitmap,
+                )?;
+                assert!(descriptor.inode_bitmap_tail_matches(&superblock, &bitmap));
+                let (_, bytes) = descriptor.into_write_parts();
+                assert_eq!(
+                    le_u16(&bytes, DiskOffset::new(BG_ITABLE_UNUSED_LO_OFFSET))?,
+                    tail
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn counts_beyond_the_descriptor_fields_are_refused_unchanged() -> Result<()> {

@@ -359,16 +359,46 @@ fn require_debugfs_xattr_missing(stdout: &[u8], stderr: &[u8]) -> TaskResult<()>
 ///
 /// # Errors
 ///
-/// Returns an error for path conversion, process launch, or non-clean e2fsck status.
+/// Returns an error for path conversion, process launch, or any reported inconsistency.
 pub(super) fn verify_internal_e2fsck_clean(
     linux: LinuxEnvironment,
     image: &Path,
     label: &str,
 ) -> TaskResult<()> {
     let image_path = linux.tool_path(image)?;
-    let mut e2fsck = linux.command("e2fsck");
-    e2fsck.args(["-f", "-n", &image_path]);
-    run_checked(e2fsck, &format!("e2fsck for {label}"))
+    require_clean_e2fsck(linux, &[&image_path], label)
+}
+
+/// Runs a forced read-only check and requires that it had nothing to repair.
+/// # Errors
+/// Returns process launch failure, a non-clean status or a declined repair.
+pub(super) fn require_clean_e2fsck(
+    linux: LinuxEnvironment,
+    operands: &[&str],
+    label: &str,
+) -> TaskResult<()> {
+    let mut e2fsck = linux.command_with_environment("e2fsck", "LC_ALL", "C");
+    e2fsck.args(["-f", "-n"]).args(operands);
+    let output = run_checked_output(e2fsck, &format!("e2fsck for {label}"))?;
+    require_no_declined_repair(core::str::from_utf8(&output.stdout)?, label)
+}
+
+/// Rejects a report in which e2fsck found something to repair. Some inconsistencies, such as wrong
+/// free counts, do not change its exit status; only the declined prompt reveals them. Suggestions to
+/// optimize a valid extent tree are not defects.
+/// # Errors
+/// Returns the complete report when any repair was declined.
+pub(super) fn require_no_declined_repair(report: &str, label: &str) -> TaskResult<()> {
+    if report
+        .lines()
+        .map(str::trim_end)
+        .any(|line| line.ends_with("? no") && !line.ends_with("Optimize? no"))
+    {
+        return Err(
+            io::Error::other(format!("e2fsck declined repairs for {label}: {report}")).into(),
+        );
+    }
+    Ok(())
 }
 
 /// Returns the ordered block sequence printed by one read-only debugfs command.

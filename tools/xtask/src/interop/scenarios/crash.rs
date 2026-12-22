@@ -845,7 +845,7 @@ fn replay_external_journal(
 ///
 /// # Errors
 ///
-/// Returns an error for path conversion, process launch, or non-clean e2fsck status.
+/// Returns an error for path conversion, process launch, or any reported inconsistency.
 fn verify_external_e2fsck_clean(
     linux: LinuxEnvironment,
     filesystem: &Path,
@@ -854,9 +854,7 @@ fn verify_external_e2fsck_clean(
 ) -> TaskResult<()> {
     let filesystem_path = linux.tool_path(filesystem)?;
     let journal_path = linux.tool_path(journal)?;
-    let mut e2fsck = linux.command("e2fsck");
-    e2fsck.args(["-f", "-n", "-j", &journal_path, &filesystem_path]);
-    run_checked(e2fsck, &format!("fault-matrix e2fsck for {label}"))
+    debugfs::require_clean_e2fsck(linux, &["-j", &journal_path, &filesystem_path], label)
 }
 
 /// Mounts a clean external-journal pair and runs one rename/write/xattr commit through checkpoint.

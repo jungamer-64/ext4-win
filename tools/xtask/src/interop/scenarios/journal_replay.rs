@@ -3,7 +3,9 @@
 use super::*;
 
 use super::crash::verify_external_journal_fault_matrix;
-use super::debugfs::{comma_separated_blocks, debugfs_block_sequence, debugfs_first_free_block};
+use super::debugfs::{
+    comma_separated_blocks, debugfs_block_sequence, debugfs_first_free_block, require_clean_e2fsck,
+};
 use super::image::write_pattern_block;
 use super::journal_fixtures::{ExternalJournalFixture, require_fixture_digest};
 use super::journal_image::{
@@ -50,13 +52,11 @@ pub(super) fn verify_external_journal_fixture(
 
     let filesystem_path = linux.tool_path(&filesystem)?;
     let journal_path = linux.tool_path(&journal)?;
-    let mut e2fsck = linux.command("e2fsck");
-    e2fsck.args(["-f", "-n", "-j", &journal_path, &filesystem_path]);
-    run_checked(
-        e2fsck,
-        &format!("external-journal e2fsck for {}", fixture.name),
-    )?;
-    Ok(())
+    require_clean_e2fsck(
+        linux,
+        &["-j", &journal_path, &filesystem_path],
+        &fixture.name,
+    )
 }
 
 /// Generates one committed/revoked/multi-descriptor transaction stream and validates core replay.
@@ -193,10 +193,7 @@ pub(super) fn verify_linux_generated_journal_case(
     )?;
     verify_volume_label(&image, core_label)?;
 
-    let mut e2fsck = linux.command("e2fsck");
-    e2fsck.args(["-f", "-n", &image_tool_path]);
-    run_checked(e2fsck, &format!("e2fsck clean check for {}", case.name()))?;
-    Ok(())
+    require_clean_e2fsck(linux, &[&image_tool_path], &case.name())
 }
 
 /// Chooses enough payload blocks to require a second descriptor both on disk and in the `debugfs`
