@@ -240,7 +240,7 @@ static NTSTATUS KeWaitForMultipleObjects(ULONG count, PVOID *objects, unsigned w
     unsigned reason, unsigned mode, BOOLEAN alertable, LARGE_INTEGER *timeout, PVOID blocks) {
     PKEVENT done = objects[0], stopping = objects[1];
     assert(count == 2 && wait_type == WaitAny && reason == Executive && mode == KernelMode);
-    assert(!alertable && timeout != NULL && timeout->QuadPart < 0 && blocks == NULL);
+    assert(!alertable && timeout != NULL && timeout->QuadPart == -70000 && blocks == NULL);
     if (schedule == AtWait) { complete(pending_irp, STATUS_SUCCESS, transfer_length(pending_irp)); }
     if (schedule == StopAtWait) { ext4win_discovery_channel_close(channel); }
     if (schedule == CompleteAfterDeadline) {
@@ -268,7 +268,7 @@ static VOID begin(enum SCHEDULE selected) {
     target.AlignmentRequirement = 511;
     target.Flags = DO_DIRECT_IO;
     schedule = selected;
-    channel = ext4win_discovery_channel_create(&owner);
+    channel = ext4win_discovery_channel_create(&owner, 7);
     assert(channel != NULL);
 }
 static VOID finish(VOID) {

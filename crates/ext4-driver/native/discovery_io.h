@@ -16,6 +16,7 @@ typedef struct _EXT4WIN_DISCOVERY_CHANNEL {
     KEVENT Stopping;
     volatile LONG Closed;
     PDEVICE_OBJECT CompletionOwner;
+    LARGE_INTEGER ExchangeInterval; /* Relative wait, chosen by Rust. */
     EXT4WIN_DISCOVERY_REQUEST *Pending;
 } EXT4WIN_DISCOVERY_CHANNEL;
 
@@ -118,7 +119,7 @@ BOOLEAN NTAPI ext4win_discovery_channel_idle(EXT4WIN_DISCOVERY_CHANNEL *channel)
     return idle;
 }
 
-PVOID NTAPI ext4win_discovery_channel_create(PDEVICE_OBJECT owner)
+PVOID NTAPI ext4win_discovery_channel_create(PDEVICE_OBJECT owner, ULONG exchange_milliseconds)
 {
     EXT4WIN_DISCOVERY_CHANNEL *channel = ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(*channel), EXT4WIN_DISCOVERY_POOL_TAG);
@@ -126,6 +127,7 @@ PVOID NTAPI ext4win_discovery_channel_create(PDEVICE_OBJECT owner)
     KeInitializeSpinLock(&channel->Lock);
     KeInitializeEvent(&channel->Stopping, NotificationEvent, FALSE);
     channel->CompletionOwner = owner;
+    channel->ExchangeInterval.QuadPart = -10000LL * exchange_milliseconds;
     return channel;
 }
 
@@ -236,7 +238,6 @@ static NTSTATUS ext4win_discovery_exchange(
     EXT4WIN_DISCOVERY_REQUEST *request;
     KIRQL irql;
     PVOID events[2];
-    LARGE_INTEGER deadline;
     NTSTATUS status;
     ULONG_PTR copied;
     *transferred = 0;
@@ -270,9 +271,8 @@ static NTSTATUS ext4win_discovery_exchange(
     }
     events[0] = &request->Completed;
     events[1] = &channel->Stopping;
-    deadline.QuadPart = -5LL * 1000 * 1000 * 10;
     status = KeWaitForMultipleObjects(2, events, WaitAny, Executive, KernelMode,
-        FALSE, &deadline, NULL);
+        FALSE, &channel->ExchangeInterval, NULL);
     if (status == STATUS_WAIT_0) {
         copied = request->Result.Information;
         if (copied > output_length) { copied = output_length; }

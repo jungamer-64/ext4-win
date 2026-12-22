@@ -6,6 +6,11 @@ use wdk_sys::NTSTATUS;
 use crate::kernel::fatal::KernelWideInconsistency;
 use crate::state::KernelDevice;
 
+/// Longest wait for one lower exchange. A device that answers later keeps the channel's only slot
+/// until it completes, so discovery reports the timeout and defers the remaining volumes instead
+/// of holding the worker behind that device.
+const EXCHANGE_DEADLINE_MILLISECONDS: u32 = 5_000;
+
 /// One finite native request slot, retained by discovery until worker and lower callbacks retire.
 #[derive(Debug)]
 pub(in crate::kernel) struct DiscoveryIo {
@@ -24,7 +29,7 @@ impl DiscoveryIo {
     pub(super) fn try_new(owner: KernelDevice) -> Result<Self, NTSTATUS> {
         let channel = unsafe {
             // SAFETY: Control-device initialization retains this live completion-owner device.
-            ext4win_discovery_channel_create(owner.as_ptr())
+            ext4win_discovery_channel_create(owner.as_ptr(), EXCHANGE_DEADLINE_MILLISECONDS)
         };
         Ok(Self {
             channel: NonNull::new(channel).ok_or(wdk_sys::STATUS_INSUFFICIENT_RESOURCES)?,
@@ -99,8 +104,12 @@ impl Drop for DiscoveryIo {
     reason = "opaque native ownership contains private IRP, buffer and callback lifetimes"
 )]
 unsafe extern "system" {
-    /// Creates one request channel under the driver's live completion-owner device.
-    fn ext4win_discovery_channel_create(owner: wdk_sys::PDEVICE_OBJECT) -> *mut c_void;
+    /// Creates one request channel under the driver's live completion-owner device. Each exchange
+    /// is abandoned to its late completion after the given number of milliseconds.
+    fn ext4win_discovery_channel_create(
+        owner: wdk_sys::PDEVICE_OBJECT,
+        milliseconds: u32,
+    ) -> *mut c_void;
     /// Closes admission and requests cancellation without joining lower I/O.
     fn ext4win_discovery_channel_close(channel: *mut c_void);
     /// Waits for the interval or for channel closure, whichever comes first.
