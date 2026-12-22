@@ -1798,17 +1798,7 @@ fn long_symlink_orders_one_zero_terminated_block_before_publication() -> Result<
     assert!(offset.get().is_multiple_of(4096));
     assert_eq!(buffer.split_last(), Some((&0, target.bytes())));
     let writes = suspended.complete(fixture.disk.complete(request)?)?;
-    let StorageRequestSequenceStep::Finished(ordered) = writes.advance() else {
-        return Err(Error::DeviceIo);
-    };
-    let (flush, pending) = ordered.submit();
-    assert!(matches!(
-        flush,
-        StorageRequest::Flush {
-            target: StorageTarget::Filesystem
-        }
-    ));
-    let payloads = pending.complete(fixture.disk.complete(flush)?)?;
+    let payloads = fixture.disk.filesystem_fence(writes)?;
     let payloads = fixture.disk.sequence(payloads)?;
     let commit = fixture.disk.transfer(payloads.submit())?;
     let durability = fixture.disk.transfer(commit.submit())?;

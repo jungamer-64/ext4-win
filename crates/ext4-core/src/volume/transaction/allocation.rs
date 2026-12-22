@@ -40,9 +40,9 @@ use crate::protection::fscrypt::FscryptKeySet;
 use crate::volume::block_group::ClusterReferenceIndex;
 use crate::volume::block_group::{
     BitmapBitState, ClusterBitmapPosition, ClusterReferenceDelta, InodeBitmapPosition,
-    cluster_bitmap_bit_state, inode_bitmap_bit_state, materialize_uninitialized_block_bitmap,
-    materialize_uninitialized_inode_bitmap, read_group_metadata_layouts, set_cluster_bitmap_bit,
-    set_inode_bitmap_bit,
+    cluster_bitmap_bit_state, free_bitmap_bits, inode_bitmap_bit_state,
+    materialize_uninitialized_block_bitmap, materialize_uninitialized_inode_bitmap,
+    read_group_metadata_layouts, set_cluster_bitmap_bit, set_inode_bitmap_bit,
 };
 use crate::volume::inode_record::{AllocatedInodeRecord, RawInodeRecord};
 #[cfg(test)]
@@ -56,6 +56,16 @@ mod accounting;
 mod bitmap;
 mod ownership;
 use crate::disk_format::journal::fast_commit::{DeltaProgram, ParsedDelta};
+
+/// All positions up to and including this first-fit claim are unavailable until a bit
+/// is freed. Claimed images stay in the append-only staging list for the rest of the pass.
+#[derive(Clone, Copy)]
+pub(super) struct AllocationCursor {
+    /// Last successful ordinary claim, never a caller-selected destination.
+    claimed: ClusterBitmapPosition,
+    /// Index of the retained image for that group.
+    bitmap_index: usize,
+}
 
 /// An exclusion snapshot observes reserved space; it cannot create allocation ownership.
 #[derive(Debug)]
@@ -272,7 +282,24 @@ impl MetadataMutation<'_, '_> {
     /// references, or cluster/group accounting cannot be updated.
     pub(super) fn allocate_cluster(&mut self) -> Result<BlockAddress> {
         let groups = self.volume.superblock.block_group_count();
-        for group in 0..groups.as_u32() {
+        let start = if let Some(cursor) = self.allocation_cursor {
+            let group = cursor.claimed.group();
+            let next = cursor
+                .claimed
+                .bit()
+                .checked_add(1)
+                .ok_or(Error::ArithmeticOverflow)?;
+            if let Some(block) = self.claim_first_available(group, cursor.bitmap_index, next)? {
+                return Ok(block);
+            }
+            group
+                .as_u32()
+                .checked_add(1)
+                .ok_or(Error::ArithmeticOverflow)?
+        } else {
+            0
+        };
+        for group in start..groups.as_u32() {
             let group = BlockGroupId::from_u32(group);
             let descriptor = BlockGroupDescriptor::read_from(
                 &mut self.volume.device,
@@ -281,20 +308,8 @@ impl MetadataMutation<'_, '_> {
             )?;
             let prior_bitmap_updates = self.block_bitmap_updates.len();
             let bitmap_index = self.ensure_block_bitmap_update(group, &descriptor)?;
-            let clusters_in_group = self.volume.superblock.clusters_in_group(group)?;
-            for bit in 0..clusters_in_group {
-                let position = ClusterBitmapPosition::new(group, bit);
-                let cluster = ClusterAddress::new(
-                    u64::from(group.as_u32())
-                        .checked_mul(u64::from(
-                            self.volume.superblock.clusters_per_group().as_u32(),
-                        ))
-                        .and_then(|start| start.checked_add(u64::from(bit)))
-                        .ok_or(Error::ArithmeticOverflow)?,
-                );
-                if let Some(block) = self.claim_cluster(cluster, position, bitmap_index)? {
-                    return Ok(block);
-                }
+            if let Some(block) = self.claim_first_available(group, bitmap_index, 0)? {
+                return Ok(block);
             }
             if bitmap_index == prior_bitmap_updates
                 && descriptor.block_bitmap_initialization()
@@ -309,6 +324,43 @@ impl MetadataMutation<'_, '_> {
             }
         }
         Err(Error::NoSpace)
+    }
+
+    /// Continue within a staged group. Even a clear bit can be excluded by committed
+    /// ownership, a discard reservation or a recovery range.
+    /// # Errors
+    /// Propagates malformed group geometry, inconsistent ownership or failed staging.
+    fn claim_first_available(
+        &mut self,
+        group: BlockGroupId,
+        bitmap_index: usize,
+        start: u32,
+    ) -> Result<Option<BlockAddress>> {
+        let count = self.volume.superblock.clusters_in_group(group)?;
+        let bitmap = self
+            .block_bitmap_updates
+            .get(bitmap_index)
+            .ok_or(Error::InvalidSuperblock)?;
+        let mut selected = None;
+        for bit in free_bitmap_bits(&bitmap.bytes, start..count)? {
+            let position = ClusterBitmapPosition::new(group, bit);
+            let cluster = position.cluster(&self.volume.superblock)?;
+            if self.cluster_available(cluster, position, &bitmap.bytes)? {
+                selected = Some((cluster, position));
+                break;
+            }
+        }
+        let Some((cluster, claimed)) = selected else {
+            return Ok(None);
+        };
+        let block = self
+            .claim_cluster(cluster, claimed, bitmap_index)?
+            .ok_or(Error::NoSpace)?;
+        self.allocation_cursor = Some(AllocationCursor {
+            claimed,
+            bitmap_index,
+        });
+        Ok(Some(block))
     }
 
     /// Claims one requested cluster through the same bitmap and reference authority as ordinary
@@ -357,12 +409,11 @@ impl MetadataMutation<'_, '_> {
                 staged.bytes.as_slice()
             } else {
                 owned_bitmap = match descriptor.block_bitmap_initialization() {
-                    AllocationBitmapInitialization::Initialized => descriptor
-                        .read_mutation_bitmap(
-                            &mut self.volume.device,
-                            &self.volume.superblock,
-                            AllocationBitmapKind::Block,
-                        )?,
+                    AllocationBitmapInitialization::Initialized => descriptor.read_bitmap(
+                        &mut self.volume.device,
+                        &self.volume.superblock,
+                        AllocationBitmapKind::Block,
+                    )?,
                     AllocationBitmapInitialization::Uninitialized => {
                         if layouts.is_none() {
                             layouts = Some(read_group_metadata_layouts(
@@ -379,22 +430,16 @@ impl MetadataMutation<'_, '_> {
                 };
                 owned_bitmap.as_slice()
             };
-            for bit in 0..self.volume.superblock.clusters_in_group(group)? {
-                let cluster = ClusterAddress::new(
-                    u64::from(group.as_u32())
-                        .checked_mul(u64::from(
-                            self.volume.superblock.clusters_per_group().as_u32(),
-                        ))
-                        .and_then(|base| base.checked_add(u64::from(bit)))
-                        .ok_or(Error::ArithmeticOverflow)?,
-                );
-                if self.cluster_available(
-                    cluster,
-                    ClusterBitmapPosition::new(group, bit),
-                    bitmap,
-                )? {
-                    if run == 0 {
+            for bit in
+                free_bitmap_bits(bitmap, 0..self.volume.superblock.clusters_in_group(group)?)?
+            {
+                let position = ClusterBitmapPosition::new(group, bit);
+                let cluster = position.cluster(&self.volume.superblock)?;
+                if self.cluster_available(cluster, position, bitmap)? {
+                    // Occupied bits are skipped in bulk; a gap also ends a run across groups.
+                    if run == 0 || first.get().checked_add(run) != Some(cluster.get()) {
                         first = cluster;
+                        run = 0;
                     }
                     run = run.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
                     if run == count.as_u64() {
@@ -560,30 +605,27 @@ impl MetadataMutation<'_, '_> {
             }
             let bitmap_index = self.ensure_inode_bitmap_update(group, &descriptor)?;
             let inodes_in_group = self.inodes_in_group(group)?;
-            for bit in 0..inodes_in_group {
+            let bitmap = self
+                .inode_bitmap_updates
+                .get_mut(bitmap_index)
+                .ok_or(Error::InvalidSuperblock)?;
+            let mut selected = None;
+            for bit in free_bitmap_bits(&bitmap.bytes, 0..inodes_in_group)? {
                 let position = InodeBitmapPosition::new(group, bit);
                 let inode_id = position.inode_id(&self.volume.superblock)?;
-                if inode_id.as_u32() < self.volume.superblock.first_inode().as_u32() {
-                    continue;
-                }
-                let bitmap = self
-                    .inode_bitmap_updates
-                    .get_mut(bitmap_index)
-                    .ok_or(Error::InvalidSuperblock)?;
-                if inode_bitmap_bit_state(bitmap.bytes.as_slice(), position)?
-                    == BitmapBitState::Free
+                if inode_id.as_u32() >= self.volume.superblock.first_inode().as_u32()
                     && self.inode_updates.find(inode_id).is_none()
                 {
-                    set_inode_bitmap_bit(
-                        bitmap.bytes.as_mut_slice(),
-                        position,
-                        BitmapBitState::Used,
-                    )?;
-                    self.record_group_free_inodes_delta(group, -1)?;
-                    return self
-                        .empty_allocated_inode_record(inode_id, position, &descriptor)?
-                        .with_next_generation(&mut self.volume.device);
+                    selected = Some((inode_id, position));
+                    break;
                 }
+            }
+            if let Some((inode_id, position)) = selected {
+                set_inode_bitmap_bit(&mut bitmap.bytes, position, BitmapBitState::Used)?;
+                self.record_group_free_inodes_delta(group, -1)?;
+                return self
+                    .empty_allocated_inode_record(inode_id, position, &descriptor)?
+                    .with_next_generation(&mut self.volume.device);
             }
         }
         Err(Error::NoFreeInode)
@@ -1063,6 +1105,18 @@ mod tests {
                     assert_eq!(mutation.allocate_cluster_at(next)?.get(), 8232);
                     let next = mutation.find_free_cluster_run(width)?;
                     assert_eq!(epoch.superblock.first_block_of_cluster(next)?.get(), 8233);
+                    let gap = epoch.superblock.cluster_of_block(BlockAddress::new(8234))?;
+                    mutation.allocate_cluster_at(gap)?;
+                    let after_gap = mutation.find_free_cluster_run(width)?;
+                    assert_eq!(
+                        epoch.superblock.first_block_of_cluster(after_gap)?.get(),
+                        8235
+                    );
+                    assert_eq!(mutation.allocate_cluster()?.get(), 8233);
+                    assert_eq!(mutation.allocate_cluster()?.get(), 8235);
+                    mutation.release_cluster_reference(BlockAddress::new(8231))?;
+                    assert_eq!(mutation.allocate_cluster()?.get(), 8231);
+                    assert_eq!(mutation.allocate_cluster()?.get(), 8236);
                     assert_eq!(mutation.block_bitmap_updates.len(), 1);
                     let image = mutation
                         .block_bitmap_updates

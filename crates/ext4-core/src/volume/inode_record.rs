@@ -474,7 +474,7 @@ enum StreamBinding {
 impl LiveInodeRecord {
     /// Admits the working copy of an independently authenticated retained allocation.
     /// # Errors
-    /// Rejects linked and non-file records before entering shared payload code.
+    /// Rejects linked records before entering shared payload code.
     pub(super) fn retained(raw: RawInodeRecord<Vec<u8>>) -> Result<Self> {
         let record = Self {
             raw,
@@ -803,14 +803,16 @@ impl LiveInodeRecord {
     }
 
     /// Drops only the final namespace link; the transaction must publish the tracker alongside it.
+    /// A directory has one name whatever its count, which covers its own dot entry; the caller
+    /// must have found it empty.
     /// # Errors
-    /// Rejects a non-final or non-file record or failure recording the unlink change time.
+    /// Rejects a non-final link or failure recording the unlink change time.
     pub(super) fn into_retained_orphan(
         mut self,
         now: Ext4Timestamp,
     ) -> Result<RecoverableOrphanInode> {
         let inode = self.parse()?;
-        if inode.kind() != InodeKind::File || inode.links_count() != Ext4LinkCount::ONE {
+        if inode.kind() != InodeKind::Directory && inode.links_count() != Ext4LinkCount::ONE {
             return Err(Error::UnsupportedInodeMutation);
         }
         self.raw.touch_metadata(now)?;

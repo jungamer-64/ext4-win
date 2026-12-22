@@ -6,10 +6,293 @@ use super::*;
 mod tests;
 
 use super::debugfs::{debugfs_path_exists, debugfs_require_file, debugfs_require_xattr};
-use super::image::read_image_block;
+use super::image::{read_image_block, write_image_block};
 use super::journal_fixtures::ExternalJournalFixture;
 use super::journal_image::verify_primary_recovery_marker;
 use super::mutation::{mutation_file_metadata, mutation_root_file, mutation_xattr_name};
+
+/// Interrupt file creation after a checkpoint or a series of label updates in
+/// the internal log. Both replayers must preserve the last label and can only
+/// expose the new name with its complete ordered data.
+/// # Errors
+/// Propagates image, commit, crash selection, recovery and independent oracle failures.
+pub(super) fn verify_internal_checkpoint_cuts(
+    linux: LinuxEnvironment,
+    root: &Path,
+    source: &Path,
+) -> TaskResult<()> {
+    for predecessor in [Predecessor::AtHome, Predecessor::InLog] {
+        checkpoint_cuts(linux, root, source, predecessor)?;
+    }
+    Ok(())
+}
+
+/// Whether the label must still be recovered from a preceding transaction.
+#[derive(Clone, Copy, Debug)]
+enum Predecessor {
+    /// The replay origin can move to the file transaction.
+    AtHome,
+    /// The whole chain shares a replay origin until the combined checkpoint.
+    InLog,
+}
+
+/// # Errors
+/// Propagates failure to retain the original transaction or to recover either endpoint.
+fn checkpoint_cuts(
+    linux: LinuxEnvironment,
+    root: &Path,
+    source: &Path,
+    predecessor: Predecessor,
+) -> TaskResult<()> {
+    let image = root.join("checkpoint-cut.img");
+    let reference = root.join("checkpoint-replay.img");
+    let prior = b"prior-home";
+    let data = [0x5a; 1024];
+    let name = ext4_core::Ext4Name::new(b"ordered.bin").map_err(core_task_error)?;
+    // On the 1 KiB internal journal fixture the second transaction starts one
+    // byte into a sector. Recovery must retain that byte even after a torn write.
+    let chain = ext4_core::Ext4Name::new(b"chain.bin").map_err(core_task_error)?;
+    let original = [0x37; 1537];
+    let mut extended = original.to_vec();
+    extended.extend_from_slice(&[0x92; 1535]);
+    let execute = |cut| -> TaskResult<(EffectBoundaryRun, CrashDeviceImage)> {
+        fs::copy(source, &image)?;
+        let mut storage = CrashStorageAdapter::open_internal(&image)?;
+        let mounted = mount_internal_core(
+            &mut storage,
+            ext4_core::MountAccess::ReadWrite,
+            ext4_core::DeviceWriteAccess::Writable,
+        )?;
+        let (profile, mut epoch, mut coordinator, _mmp) = (*mounted).into_parts();
+        let count = match predecessor {
+            Predecessor::AtHome => 1,
+            Predecessor::InLog => 16,
+        };
+        for remaining in (0..count).rev() {
+            let next = format!("revision-{remaining}");
+            let bytes = if remaining == 0 {
+                prior.as_slice()
+            } else {
+                next.as_bytes()
+            };
+            let ticket = coordinator.admit_mutation().map_err(core_task_error)?;
+            let (label, ()) = prepare_core_mutation(
+                &mut storage,
+                &profile,
+                &epoch,
+                &mut coordinator,
+                ticket,
+                |pass| pass.set_volume_label(ext4_core::Ext4VolumeLabel::new(bytes)?),
+            )?;
+            let label =
+                label.ok_or_else(|| io::Error::other("missing predecessor label update"))?;
+            epoch = match predecessor {
+                Predecessor::AtHome => {
+                    complete_prepared_mutation(&mut storage, &mut coordinator, ticket, label)?
+                }
+                Predecessor::InLog => {
+                    let durable = finish_core_commit(&mut storage, label)?;
+                    let grant = coordinator
+                        .acquire_visibility(ticket)
+                        .ok_or_else(|| io::Error::other("label visibility denied"))?;
+                    let (epoch, _pending) = durable
+                        .publish(grant, &mut coordinator)
+                        .map_err(|(error, _)| core_task_error(error))?
+                        .into_parts();
+                    if !coordinator.checkpoint_can_extend(&epoch) {
+                        return Err(
+                            io::Error::other("label has no protected append interval").into()
+                        );
+                    }
+                    epoch
+                }
+            };
+        }
+        if matches!(predecessor, Predecessor::InLog) {
+            let ticket = coordinator.admit_mutation().map_err(core_task_error)?;
+            let (create, ()) = prepare_core_mutation(
+                &mut storage,
+                &profile,
+                &epoch,
+                &mut coordinator,
+                ticket,
+                |pass| {
+                    let root = pass.directory(ext4_core::DirectoryNodeId::ROOT)?;
+                    let inode = pass.create_file(root, &chain, mutation_file_metadata()?)?;
+                    pass.write_file_range(inode, ext4_core::FileOffset::ZERO, &original)
+                },
+            )?;
+            let durable = finish_core_commit(
+                &mut storage,
+                create.ok_or_else(|| io::Error::other("missing ordered predecessor"))?,
+            )?;
+            let grant = coordinator
+                .acquire_visibility(ticket)
+                .ok_or_else(|| io::Error::other("predecessor visibility denied"))?;
+            (epoch, _) = durable
+                .publish(grant, &mut coordinator)
+                .map_err(|(error, _)| core_task_error(error))?
+                .into_parts();
+        }
+        let ticket = coordinator.admit_mutation().map_err(core_task_error)?;
+        let (file, ()) = prepare_core_mutation(
+            &mut storage,
+            &profile,
+            &epoch,
+            &mut coordinator,
+            ticket,
+            |pass| {
+                if matches!(predecessor, Predecessor::InLog) {
+                    let (_, id) = mutation_root_file(pass, &chain)?;
+                    let file = pass.file(id)?;
+                    pass.write_file_range(
+                        file,
+                        ext4_core::FileOffset::from_bytes(1537),
+                        &[0x92; 1535],
+                    )?;
+                }
+                let root = pass.directory(ext4_core::DirectoryNodeId::ROOT)?;
+                let file = pass.create_file(root, &name, mutation_file_metadata()?)?;
+                pass.write_file_range(file, ext4_core::FileOffset::ZERO, &data)
+            },
+        )?;
+        let file = file.ok_or_else(|| io::Error::other("missing ordered file creation"))?;
+        let run = run_prepared_mutation_until_boundary(
+            &mut storage,
+            &mut coordinator,
+            ticket,
+            file,
+            cut,
+        )?;
+        Ok((run, storage.filesystem))
+    };
+    let (probe, _) = execute(None)?;
+    let effects = require_completed_effect_probe("internal checkpoint", probe)?;
+    if matches!(predecessor, Predecessor::InLog)
+        && !matches!(
+            effects.first(),
+            Some(StorageEffect::Write {
+                target: ext4_core::StorageTarget::Filesystem,
+                bytes
+            }) if *bytes >= 2048 && bytes.is_multiple_of(1024)
+        )
+    {
+        return Err(io::Error::other(format!(
+            "expected the first write to cover both append blocks, got {:?}",
+            effects.first()
+        ))
+        .into());
+    }
+    let fences = effects
+        .iter()
+        .filter(|effect| matches!(effect, StorageEffect::Flush { .. }))
+        .count();
+    if fences != 3 {
+        return Err(
+            io::Error::other(format!("internal transaction used {fences} barriers")).into(),
+        );
+    }
+    let cuts = enumerate_effect_cuts(&effects)?;
+    let mut torn = 0_usize;
+    for cut in &cuts {
+        let stem = format!("checkpoint-{predecessor:?}-{}", effect_cut_stem(*cut));
+        let result = (|| -> TaskResult<()> {
+            let (run, device) = execute(Some(*cut))?;
+            fs::copy(&image, &reference)?;
+            let commit = require_stopped_effect("internal checkpoint", *cut, run)?;
+            drive_core_mount_and_clean_close(&image)?;
+            if prepare_checkpoint_replay(&reference, &device, commit)? {
+                torn = torn
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("cut count overflow"))?;
+            }
+            let path = linux.tool_path(&reference)?;
+            let mut replay = linux.command("e2fsck");
+            replay.args(["-E", "journal_only", "-y", &path]);
+            run_checked(replay, &format!("internal log replay for {stem}"))?;
+            let mut endpoint = None;
+            for recovered in [&image, &reference] {
+                verify_volume_label(recovered, prior)?;
+                verify_primary_recovery_marker(recovered, false)?;
+                debugfs::verify_internal_e2fsck_clean(linux, recovered, &stem)?;
+                let observed = if debugfs_path_exists(linux, recovered, "/ordered.bin")? {
+                    debugfs_require_file(linux, root, recovered, "/ordered.bin", &data, 1, &stem)?;
+                    MutationEndpoint::New
+                } else {
+                    MutationEndpoint::Old
+                };
+                if matches!(predecessor, Predecessor::InLog) {
+                    let expected = match observed {
+                        MutationEndpoint::Old => original.as_slice(),
+                        MutationEndpoint::New => extended.as_slice(),
+                    };
+                    debugfs_require_file(linux, root, recovered, "/chain.bin", expected, 1, &stem)?;
+                }
+                commit.require_endpoint(observed)?;
+                if endpoint
+                    .replace(observed)
+                    .is_some_and(|other| other != observed)
+                {
+                    return Err(io::Error::other("checkpoint replayers disagree").into());
+                }
+            }
+            Ok(())
+        })();
+        preserve_failed_cut(result, root, &stem, &[&image, &reference])?;
+    }
+    if torn == 0 {
+        return Err(io::Error::other("checkpoint matrix did not tear the primary").into());
+    }
+    fs::remove_file(image)?;
+    fs::remove_file(reference)?;
+    println!(
+        "internal checkpoint recovery ({predecessor:?}): {} sector and barrier cuts, {torn} torn primaries",
+        cuts.len()
+    );
+    Ok(())
+}
+
+/// e2fsck falls back to stale backup metadata on a torn primary, even with
+/// journal_only. For this cut only, give the independent replayer the last
+/// durable primary and leave the log and all other homes untouched. The core
+/// always receives the exact crash image, including the torn sector.
+/// # Errors
+/// Rejects any other mixture, any tear before commit, and image I/O failures.
+fn prepare_checkpoint_replay(
+    reference: &Path,
+    device: &CrashDeviceImage,
+    commit: MutationCommit,
+) -> TaskResult<bool> {
+    // Each run samples its own mount and mutation times. Compare sectors
+    // against this device's last flush and its actual pending writes.
+    let before = device
+        .durable
+        .get(1024..2048)
+        .ok_or_else(|| io::Error::other("short durable primary"))?;
+    let mut file = OpenOptions::new().read(true).write(true).open(reference)?;
+    let primary = read_image_block(&mut file, 1, 1024)?;
+    if primary == before {
+        return Ok(false);
+    }
+    if commit != MutationCommit::Durable {
+        return Err(io::Error::other("primary changed before durable commit").into());
+    }
+    let after = device
+        .pending
+        .iter()
+        .rev()
+        .find_map(|write| {
+            let start = usize::try_from(1024_u64.checked_sub(write.offset)?).ok()?;
+            write.bytes.get(start..start.checked_add(1024)?)
+        })
+        .ok_or_else(|| io::Error::other("primary changed without a pending home write"))?;
+    if primary == after {
+        return Ok(false);
+    }
+    require_old_new_or_sector_prefix_bytes("checkpoint primary", &primary, before, after)?;
+    write_image_block(&mut file, 1, 1024, before)?;
+    Ok(true)
+}
 
 /// Captures only the failed cut's images and error for CI collection.
 /// # Errors

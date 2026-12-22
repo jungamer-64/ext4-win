@@ -13,9 +13,6 @@ pub(super) enum StorageSubmission {
     VerifyMedia,
 }
 
-#[cfg(not(test))]
-use super::pending_irps::{insert_tail_list, remove_head_list};
-
 /// Scheduler metadata retained with an operation through lower phases and retries.
 #[derive(Debug)]
 pub(crate) struct ScheduledStorageOperation {
@@ -35,16 +32,16 @@ impl ScheduledStorageOperation {
 /// One concrete storage command captured by a private lower IRP.
 #[cfg(not(test))]
 type ReactorStorageCommand = StorageCommand<ScheduledStorageOperation>;
-/// Stable completion envelope type linked into this reactor's storage inbox.
+/// Stable completion envelope type published to this reactor's storage inbox.
 #[cfg(not(test))]
-type ReactorStorageEnvelope =
+pub(super) type ReactorStorageEnvelope =
     LowerCompletionEnvelope<ReactorStorageCommand, StorageCompletionRoute>;
 /// Mount probes, snapshot holds and trim commands carrying the operation to resume.
 #[cfg(not(test))]
-type ReactorDeviceControlCommand = DeviceControlCommand<SuspendedOperation>;
+type ReactorDeviceControlCommand = crate::kernel::storage::ControlTransfer<SuspendedOperation>;
 /// Completion envelope for the device-control inbox, separate from storage reads and writes.
 #[cfg(not(test))]
-type ReactorDeviceControlEnvelope =
+pub(super) type ReactorDeviceControlEnvelope =
     LowerCompletionEnvelope<ReactorDeviceControlCommand, DeviceControlCompletionRoute>;
 
 /// Stable, statically dispatched destination for storage-command completions.
@@ -73,9 +70,9 @@ unsafe impl Send for StorageCompletionRoute {}
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "completion routines share the raw reactor address, and the reactor spin lock serializes every inbox mutation it reaches"
+    reason = "the raw reactor address is shared only for rundown-protected atomic publication and signaling"
 )]
-// SAFETY: Callback publication serializes reactor inbox mutation with its spin lock.
+// SAFETY: Each callback reserves its own cell in a live, typed inbox.
 unsafe impl Sync for StorageCompletionRoute {}
 #[cfg(not(test))]
 #[expect(
@@ -87,9 +84,9 @@ unsafe impl Send for DeviceControlCompletionRoute {}
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "completion routines share the raw reactor address, and the reactor spin lock serializes every inbox mutation it reaches"
+    reason = "the raw reactor address is shared only for rundown-protected atomic publication and signaling"
 )]
-// SAFETY: Callback publication serializes reactor inbox mutation with its spin lock.
+// SAFETY: Each callback reserves its own cell in a live, typed inbox.
 unsafe impl Sync for DeviceControlCompletionRoute {}
 
 #[cfg(not(test))]
@@ -97,16 +94,16 @@ unsafe impl Sync for DeviceControlCompletionRoute {}
     unsafe_code,
     reason = "storage completion publishes raw envelopes into the reactor inbox, implementing the unsafe one-publication route contract"
 )]
-// SAFETY: Publication retains a separate rundown lease through the final wakeup and locks
-// every inbox mutation; copying this identity does not confer envelope ownership.
+// SAFETY: Publication retains a separate rundown lease through the final wakeup and uses
+// a distinct atomic cell; copying this identity does not confer envelope ownership.
 unsafe impl LowerCompletionRoute<ReactorStorageCommand> for StorageCompletionRoute {
     #[expect(
         unsafe_code,
-        reason = "normal completion or the cancel caller transfers the unlinked storage envelope exactly once to the storage inbox"
+        reason = "normal completion or the cancel caller transfers the unpublished storage envelope exactly once to the storage inbox"
     )]
     unsafe fn publish(self, envelope: NonNull<ReactorStorageEnvelope>) {
         unsafe {
-            // SAFETY: The unlinked envelope retains its destination until publication takes its
+            // SAFETY: The unpublished envelope retains its destination until publication takes its
             // own lease; this copied route does not borrow storage the actor can reclaim.
             CompletionReactor::enqueue_storage(self.reactor, envelope);
         }
@@ -118,16 +115,16 @@ unsafe impl LowerCompletionRoute<ReactorStorageCommand> for StorageCompletionRou
     unsafe_code,
     reason = "device-control completion publishes raw envelopes into the reactor inbox, implementing the unsafe one-publication route contract"
 )]
-// SAFETY: Publication retains a separate rundown lease through the final wakeup and locks
-// every inbox mutation; copying this identity does not confer envelope ownership.
+// SAFETY: Publication retains a separate rundown lease through the final wakeup and uses
+// a distinct atomic cell; copying this identity does not confer envelope ownership.
 unsafe impl LowerCompletionRoute<ReactorDeviceControlCommand> for DeviceControlCompletionRoute {
     #[expect(
         unsafe_code,
-        reason = "normal completion or the cancel caller transfers the unlinked control envelope exactly once to the control inbox"
+        reason = "normal completion or the cancel caller transfers the unpublished control envelope exactly once to the control inbox"
     )]
     unsafe fn publish(self, envelope: NonNull<ReactorDeviceControlEnvelope>) {
         unsafe {
-            // SAFETY: The unlinked envelope retains its destination until publication takes its
+            // SAFETY: The unpublished envelope retains its destination until publication takes its
             // own lease; this copied route does not borrow storage the actor can reclaim.
             CompletionReactor::enqueue_device_control(self.reactor, envelope);
         }
@@ -284,7 +281,7 @@ impl CompletionReactor {
             operation,
             cancellation,
         };
-        match PreparedStorageCommand::prepare(devices, origin, request, scheduled) {
+        match StorageCommand::prepare(devices, origin, request, scheduled) {
             Ok(prepared) => self.submit_prepared_storage(index, prepared),
             Err(error) => {
                 let (error, scheduled, request) = error.into_parts();
@@ -368,7 +365,7 @@ impl CompletionReactor {
             let cancellation = lower.cancellation_identity();
             self.begin_registering(index);
             match lower.register_and_submit(
-                |probe| self.acquire_operation_submission(probe.suspended().as_ref()),
+                |probe| self.acquire_operation_submission(probe.command.suspended().as_ref()),
                 |transfer| self.record_physical_io(index, transfer),
             ) {
                 Ok(()) => {
@@ -380,7 +377,7 @@ impl CompletionReactor {
                 Err(error) => {
                     let (error, probe) = error.into_parts();
                     self.recover_registering(index);
-                    self.set_ready_control_completion(index, probe.unsubmitted(error));
+                    self.set_ready_control_completion(index, probe.command.unsubmitted(error));
                 }
             }
         }
@@ -463,7 +460,7 @@ impl CompletionReactor {
             let cancellation = lower.cancellation_identity();
             self.begin_registering(index);
             match lower.register_and_submit(
-                |command| self.acquire_operation_submission(command.suspended().as_ref()),
+                |command| self.acquire_operation_submission(command.command.suspended().as_ref()),
                 |transfer| self.record_physical_io(index, transfer),
             ) {
                 Ok(()) => self.finish_registering_lower(
@@ -473,24 +470,24 @@ impl CompletionReactor {
                 Err(error) => {
                     let (error, command) = error.into_parts();
                     self.recover_registering(index);
-                    self.set_ready_control_completion(index, command.unsubmitted(error));
+                    self.set_ready_control_completion(index, command.command.unsubmitted(error));
                 }
             }
         }
     }
 
-    /// Sends one completely prepared command through a fresh private IRP.
+    /// Sends one completely prepared command through an exclusively owned private IRP.
     pub(super) fn submit_prepared_storage(
         &self,
         index: usize,
-        prepared: PreparedStorageCommand<ScheduledStorageOperation>,
+        prepared: StorageCommand<ScheduledStorageOperation>,
     ) {
         let cancellation = prepared.suspended().cancellation;
         if cancellation == EffectCancellation::AbortBeforeEffect
             && prepared.is_effect_bearing()
             && self.consume_cancellation_before_effect(index)
         {
-            let (scheduled, _request) = prepared.into_command().into_parts();
+            let (scheduled, _request) = prepared.into_parts();
             self.set_ready_operation_event(
                 index,
                 scheduled.into_operation(),
@@ -501,8 +498,7 @@ impl CompletionReactor {
         let rundown = match self.completion_rundown.acquire() {
             Ok(Some(rundown)) => rundown,
             Ok(None) => {
-                let command = prepared.into_command();
-                let (scheduled, request) = command.into_parts();
+                let (scheduled, request) = prepared.into_parts();
                 self.set_ready_storage_failure(
                     index,
                     scheduled.into_operation(),
@@ -512,8 +508,7 @@ impl CompletionReactor {
                 return;
             }
             Err(error) => {
-                let command = prepared.into_command();
-                let (scheduled, request) = command.into_parts();
+                let (scheduled, request) = prepared.into_parts();
                 self.set_ready_storage_failure(index, scheduled.into_operation(), request, error);
                 return;
             }
@@ -524,10 +519,15 @@ impl CompletionReactor {
         ));
         #[cfg(not(test))]
         {
+            let accounting = prepared
+                .suspended()
+                .operation
+                .write_parent()
+                .map_or(index, SlotId::index);
             let destination = StorageCompletionRoute {
                 reactor: NonNull::from(self),
             };
-            let lower = match prepared.build_lower(destination, rundown) {
+            let lower = match prepared.build_lower(destination, rundown, &self.storage_irps) {
                 Ok(lower) => lower,
                 Err(error) => {
                     let (error, command) = error.into_parts();
@@ -545,7 +545,7 @@ impl CompletionReactor {
             self.begin_registering(index);
             match lower.register_and_submit(
                 |command| self.acquire_operation_submission(command.suspended().operation.as_ref()),
-                |transfer| self.record_physical_io(index, transfer),
+                |transfer| self.record_physical_io(accounting, transfer),
             ) {
                 Ok(()) => {
                     self.finish_registering_lower(
@@ -648,64 +648,22 @@ impl CompletionReactor {
         }
     }
 
-    /// Links one completed envelope into the allocation-free storage inbox.
+    /// Publishes one completed envelope into the allocation-free storage inbox.
     /// # Safety
     ///
-    /// `envelope` must be uniquely completion-owned, unlinked, nonpaged, and protected by this
+    /// `envelope` must be uniquely completion-owned, unpublished, nonpaged, and protected by this
     /// reactor's completion rundown lease.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "the selected publisher links a raw storage node under the queue lock and holds a separate lease through wakeup"
+        reason = "the selected publisher transfers a raw storage envelope and holds a separate lease through wakeup"
     )]
     unsafe fn enqueue_storage(reactor: NonNull<Self>, envelope: NonNull<ReactorStorageEnvelope>) {
         let reactor = unsafe {
-            // SAFETY: The incoming, still unlinked envelope retains this exact destination.
+            // SAFETY: The incoming, still unpublished envelope retains this exact destination.
             reactor.as_ref()
         };
-        // Acquire before the actor can reclaim the envelope and release its lease. Each retained
-        // reference requires distinct live envelope or callback storage, so this private gate
-        // cannot reach usize::MAX references. Shutdown cannot close acquisition while an
-        // unpublished envelope remains.
-        let publication = reactor
-            .completion_rundown
-            .acquire()
-            .unwrap_or_else(|_| {
-                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-            })
-            .unwrap_or_else(|| {
-                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-            });
-        let queue_lock = reactor.lock_queues();
-        let node = ReactorStorageEnvelope::node_ptr(envelope);
-        unsafe {
-            // SAFETY: The reactor lock is held and `node` is live and unlinked.
-            insert_tail_list(reactor.completion_head.get(), node);
-        }
-        drop(queue_lock);
-        reactor.wake();
-        // The actor may already have reclaimed the envelope. Release only after the last
-        // destination access; teardown waits for this independent publication lease.
-        drop(publication);
-    }
-
-    /// Removes one completed storage envelope, if present.
-    #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "unlinks a raw storage envelope from the reactor's intrusive inbox under its spin lock"
-    )]
-    fn pop_storage_completion(&self) -> Option<NonNull<ReactorStorageEnvelope>> {
-        let queue_lock = self.lock_queues();
-        let node = unsafe {
-            // SAFETY: The reactor lock is held for this initialized completion list.
-            remove_head_list(self.completion_head.get())
-        };
-        drop(queue_lock);
-        node.map(|node| unsafe {
-            // SAFETY: The envelope's node is its first field.
-            LowerCompletionEnvelope::from_node(node)
-        })
+        reactor.publish_completion(&reactor.storage_inbox, envelope);
     }
 
     /// Reclaims storage completions, resuming the next transfer or routing the result to the actor.
@@ -716,17 +674,14 @@ impl CompletionReactor {
     )]
     pub(super) fn drain_storage_completions(&self) -> bool {
         let mut progressed = false;
-        while let Some(envelope) = self.pop_storage_completion() {
+        while let Some(envelope) = self.storage_inbox.pop() {
             progressed = true;
             let index = self.take_completed_lower_slot(envelope);
             let envelope = unsafe {
                 // SAFETY: Inbox removal and slot detachment grant unique envelope ownership.
                 Box::from_raw(envelope.as_ptr())
             };
-            let completed = unsafe {
-                // SAFETY: Publication ends lower use; slot detachment excludes cancellation.
-                LowerCompletionEnvelope::reclaim(envelope)
-            };
+            let completed = envelope.retire(Some(&self.storage_irps));
             match completed.advance() {
                 Ok(StorageCommandStep::SubmitNext(prepared)) => {
                     self.submit_prepared_storage(index, prepared);
@@ -781,67 +736,25 @@ impl CompletionReactor {
         progressed
     }
 
-    /// Links one completed device-control envelope into its type-separated inbox.
+    /// Publishes one completed device-control envelope into its type-separated inbox.
     /// # Safety
     ///
-    /// `envelope` must be uniquely completion-owned, unlinked, nonpaged, and protected by this
+    /// `envelope` must be uniquely completion-owned, unpublished, nonpaged, and protected by this
     /// reactor's completion rundown lease.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "the selected publisher links a raw control node under the queue lock and holds a separate lease through wakeup"
+        reason = "the selected publisher transfers a raw control envelope and holds a separate lease through wakeup"
     )]
     unsafe fn enqueue_device_control(
         reactor: NonNull<Self>,
         envelope: NonNull<ReactorDeviceControlEnvelope>,
     ) {
         let reactor = unsafe {
-            // SAFETY: The incoming, still unlinked envelope retains this exact destination.
+            // SAFETY: The incoming, still unpublished envelope retains this exact destination.
             reactor.as_ref()
         };
-        // Acquire before the actor can reclaim the envelope and release its lease. Each retained
-        // reference requires distinct live envelope or callback storage, so this private gate
-        // cannot reach usize::MAX references. Shutdown cannot close acquisition while an
-        // unpublished envelope remains.
-        let publication = reactor
-            .completion_rundown
-            .acquire()
-            .unwrap_or_else(|_| {
-                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-            })
-            .unwrap_or_else(|| {
-                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-            });
-        let queue_lock = reactor.lock_queues();
-        let node = ReactorDeviceControlEnvelope::node_ptr(envelope);
-        unsafe {
-            // SAFETY: The reactor lock is held and `node` is live and unlinked.
-            insert_tail_list(reactor.control_completion_head.get(), node);
-        }
-        drop(queue_lock);
-        reactor.wake();
-        // The actor may already have reclaimed the envelope. Release only after the last
-        // destination access; teardown waits for this independent publication lease.
-        drop(publication);
-    }
-
-    /// Removes one completed device-control envelope, if present.
-    #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "unlinks a raw device-control envelope from the reactor's intrusive inbox under its spin lock"
-    )]
-    fn pop_device_control_completion(&self) -> Option<NonNull<ReactorDeviceControlEnvelope>> {
-        let queue_lock = self.lock_queues();
-        let node = unsafe {
-            // SAFETY: The reactor lock is held for this initialized completion list.
-            remove_head_list(self.control_completion_head.get())
-        };
-        drop(queue_lock);
-        node.map(|node| unsafe {
-            // SAFETY: The envelope's node is its first field.
-            LowerCompletionEnvelope::from_node(node)
-        })
+        reactor.publish_completion(&reactor.control_inbox, envelope);
     }
 
     /// Reclaims and routes every completed one-shot device control.
@@ -852,17 +765,14 @@ impl CompletionReactor {
     )]
     pub(super) fn drain_device_control_completions(&self) -> bool {
         let mut progressed = false;
-        while let Some(envelope) = self.pop_device_control_completion() {
+        while let Some(envelope) = self.control_inbox.pop() {
             progressed = true;
             let index = self.take_completed_device_control_slot(envelope);
             let envelope = unsafe {
                 // SAFETY: Inbox removal and slot detachment grant unique envelope ownership.
                 Box::from_raw(envelope.as_ptr())
             };
-            let completed = unsafe {
-                // SAFETY: Publication ends lower use; slot detachment excludes cancellation.
-                LowerCompletionEnvelope::reclaim(envelope)
-            };
+            let completed = envelope.retire(None);
             self.set_ready_control_completion(index, completed.finish_control());
         }
         progressed

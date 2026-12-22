@@ -30,6 +30,20 @@ fn zero_interval(bytes: &[u8]) -> DriverResult<FrozenOperation> {
     })
 }
 
+/// Selects the bytes whose locks can conflict with zeroing. Zeroing never extends the file, so
+/// a lock wholly beyond EOF protects nothing this operation changes.
+/// # Errors
+/// Rejects a range longer than the native address width.
+fn lock_window(
+    start: FileOffset,
+    end: FileOffset,
+    size: u64,
+) -> DriverResult<Option<(FileOffset, usize)>> {
+    let bytes = end.bytes().min(size).saturating_sub(start.bytes());
+    let count = usize::try_from(bytes).map_err(|_| DriverError::InvalidParameter)?;
+    Ok((count != 0).then_some((start, count)))
+}
+
 /// Retains the target stream for passive writeback and mapped-section exclusion.
 /// # Errors
 /// Rejects an invalid request or file handle, a paging file, or insufficient access. Zeroing
@@ -102,27 +116,27 @@ pub(super) fn apply(
         if !prepared.authorizes(opened.id()) {
             return Err(DriverError::FileClosed);
         }
-        if let FrozenOperation::Zero { start, end } = operation {
-            let bytes = end
-                .bytes()
-                .checked_sub(start.bytes())
-                .ok_or(DriverError::InvalidParameter)?;
-            let count = usize::try_from(bytes).map_err(|_| DriverError::InvalidParameter)?;
-            if count != 0
-                && !opened.file_control_block().permits_byte_range_write(
-                    active.requestor_process()?,
-                    opened.file_object(),
-                    *start,
-                    count,
-                    ByteRangeLockKey::UNKEYED,
-                )?
-            {
-                return Err(DriverError::FileLockConflict);
-            }
-        }
         Ok(opened.id())
     })?;
     let metadata = crate::metadata::load_node_metadata(mutation, NodeId::File(id))?;
+    if let FrozenOperation::Zero { start, end } = *operation
+        && let Some((start, count)) = lock_window(start, end, metadata.size().bytes())?
+    {
+        request.with_active(|active| {
+            let opened = OpenedRegularFile::decode(active.current_stack()?.file_object()?)?;
+            if opened.file_control_block().permits_byte_range_write(
+                active.requestor_process()?,
+                opened.file_object(),
+                start,
+                count,
+                ByteRangeLockKey::UNKEYED,
+            )? {
+                Ok(())
+            } else {
+                Err(DriverError::FileLockConflict)
+            }
+        })?;
+    }
     let sparse = metadata.windows_file_attributes() & wdk_sys::FILE_ATTRIBUTE_SPARSE_FILE != 0;
     let file = mutation.file(id)?;
     match *operation {
@@ -146,6 +160,18 @@ pub(super) fn apply(
         FrozenOperation::EnableVerity => return Err(DriverError::InternalInvariantViolation),
     }
     Ok(IrpCompletion::EMPTY)
+}
+
+/// # Panics
+/// Fails if locks beyond EOF can conflict or bytes below EOF escape the check.
+#[test]
+fn zero_data_checks_locks_only_below_eof() {
+    let at = FileOffset::from_bytes;
+    assert_eq!(lock_window(at(4), at(100), 10), Ok(Some((at(4), 6))));
+    assert_eq!(lock_window(at(4), at(8), 10), Ok(Some((at(4), 4))));
+    assert_eq!(lock_window(at(10), at(100), 10), Ok(None));
+    assert_eq!(lock_window(at(20), at(100), 10), Ok(None));
+    assert_eq!(lock_window(at(4), at(4), 10), Ok(None));
 }
 
 /// # Panics

@@ -575,7 +575,7 @@ impl CompletionReactor {
     }
 
     /// Resumes the retry, wait or observation for each ready slot. Only a permitted storage
-    /// retry builds a fresh private IRP here.
+    /// retry can submit a reinitialized stack here.
     #[cfg(not(test))]
     pub(super) fn drain_retry_events(&self) -> bool {
         let mut ready = self.timer_ready.swap(0, Ordering::AcqRel);

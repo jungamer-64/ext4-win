@@ -197,6 +197,18 @@ impl JournalSuperblock {
         self.encode_with_state(block_size, sequence, start, start)
     }
 
+    /// Keeps the exact tail still discoverable by recovery while the in-memory
+    /// append cursor has already advanced to the following transaction.
+    pub(super) fn replayable(&self, tail: JournalCursor, raw: Vec<u8>) -> Self {
+        Self {
+            raw,
+            sequence: tail.sequence,
+            start: tail.head,
+            head: tail.head,
+            ..*self
+        }
+    }
+
     /// Retains the prepared clean image without copying the superseded raw block.
     pub(super) fn clean_successor(&self, cursor: JournalCursor, raw: Vec<u8>) -> Self {
         Self {
@@ -270,9 +282,9 @@ fn journal_superblock_checksum(block: &[u8]) -> Result<u32> {
         .ok_or(Error::TruncatedStructure)?;
     let prefix = checked.get(..0xFC).ok_or(Error::TruncatedStructure)?;
     let suffix = checked.get(0x100..).ok_or(Error::TruncatedStructure)?;
-    let seed = ext4_crc32c(u32::MAX, prefix);
-    let seed = ext4_crc32c(seed, &[0_u8; 4]);
-    Ok(ext4_crc32c(seed, suffix))
+    let seed = crc32c(u32::MAX, prefix);
+    let seed = crc32c(seed, &[0_u8; 4]);
+    Ok(crc32c(seed, suffix))
 }
 
 #[cfg(test)]

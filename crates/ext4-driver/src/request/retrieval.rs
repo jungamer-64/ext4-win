@@ -504,9 +504,10 @@ pub(crate) fn regions(mut request: PendingIrpLease<'_>) -> DriverResult<IrpCompl
 
 /// Valid-data usage and DAX alignment are independent request modes.
 /// # Errors
-/// Rejects absent or mixed modes, nonpositive length, overflow and DAX-only queries.
+/// Rejects absent or mixed modes, a negative offset, nonpositive length, an end beyond the
+/// signed file range and DAX-only queries.
 fn region_window(start: i64, length: i64, usage: u32) -> DriverResult<(i64, i64)> {
-    if length <= 0 {
+    if start < 0 || length <= 0 {
         return Err(DriverError::InvalidParameter);
     }
     match (usage & 1 != 0, usage & 0x18 != 0) {
@@ -515,7 +516,7 @@ fn region_window(start: i64, length: i64, usage: u32) -> DriverResult<(i64, i64)
             start,
             start
                 .checked_add(length)
-                .ok_or(DriverError::IntegerOverflow)?,
+                .ok_or(DriverError::InvalidParameter)?,
         )),
         _ => Err(DriverError::InvalidParameter),
     }
@@ -982,8 +983,9 @@ mod tests {
         assert_eq!(region_window(0, 3, 9), Err(DriverError::InvalidParameter));
         assert_eq!(
             region_window(1, i64::MAX, 1),
-            Err(DriverError::IntegerOverflow)
+            Err(DriverError::InvalidParameter)
         );
+        assert_eq!(region_window(-5, 10, 1), Err(DriverError::InvalidParameter));
         assert_eq!(region_window(0, 0, 1), Err(DriverError::InvalidParameter));
         let mut bytes = [0xcc; 40];
         assert_eq!(

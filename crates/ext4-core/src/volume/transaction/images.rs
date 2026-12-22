@@ -193,17 +193,14 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
     /// failures encoding the label, error flag, write time or final checksum.
     fn updated_superblock_bytes(&mut self, purpose: ImagePurpose) -> Result<Vec<u8>> {
         let offset = ByteOffset::new(crate::ExtVolumeSignature::BYTE_OFFSET);
-        let mut bytes = match purpose {
+        let mut bytes = memory::repeated_vec(0_u8, crate::ExtVolumeSignature::BYTE_LEN)?;
+        match purpose {
             ImagePurpose::Mutation(_) => self
                 .volume
                 .device
-                .read_copied_exact_unstamped(crate::ExtVolumeSignature::BYTE_LEN, || Ok(offset))?,
-            ImagePurpose::Recovery => {
-                let mut bytes = memory::repeated_vec(0_u8, crate::ExtVolumeSignature::BYTE_LEN)?;
-                self.volume.device.read_exact_at(offset, &mut bytes)?;
-                bytes
-            }
-        };
+                .read_metadata_exact_at(offset, &mut bytes)?,
+            ImagePurpose::Recovery => self.volume.device.read_exact_at(offset, &mut bytes)?,
+        }
         self.primary.encode(
             self.volume.superblock,
             &mut bytes,

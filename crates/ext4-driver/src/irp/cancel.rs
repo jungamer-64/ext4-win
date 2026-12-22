@@ -1,28 +1,38 @@
-//! Address-stable active top-level IRP cancellation envelopes.
+//! One native registration from dispatch through queued and active ownership.
+//! Cancellation takes the route in DriverContext[1]. Admission can redirect it
+//! to a fixed reactor slot, but cannot resurrect a route the callback consumed.
 
-use core::cell::UnsafeCell;
-use core::ffi::c_void;
-use core::ptr::NonNull;
-
-#[cfg(not(test))]
-use wdk_sys::{PDEVICE_OBJECT, PIRP};
-
-#[cfg(not(test))]
 use super::KernelIrp;
 use crate::kernel::fatal::KernelWideInconsistency;
 #[cfg(not(test))]
 use crate::kernel::ffi;
+use core::cell::UnsafeCell;
+use core::ffi::c_void;
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicPtr, Ordering};
+use wdk_sys::LIST_ENTRY;
+#[cfg(not(test))]
+use wdk_sys::{PDEVICE_OBJECT, PIRP};
+
+/// Pending cancellation triggers a sweep independent of free execution slots.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CancelTarget {
+    /// The actor still owns selection from the pending FIFO.
+    Pending,
+    /// This one slot owns the operation until cancellation rundown.
+    Active(usize),
+}
 
 /// Allocation-free callback destination installed before an active cancel routine is visible.
 #[derive(Clone, Copy)]
-pub(crate) struct ActiveCancelDestination {
+pub(super) struct CancelDestination {
     /// Stable reactor context.
     context: NonNull<c_void>,
-    /// Callback that publishes one fixed slot's concrete cancel event.
-    publish: unsafe fn(NonNull<c_void>, usize),
+    /// Callback that publishes the selected cancellation event.
+    publish: unsafe fn(NonNull<c_void>, CancelTarget),
 }
 
-impl ActiveCancelDestination {
+impl CancelDestination {
     /// Binds one stable reactor destination.
     /// # Safety
     ///
@@ -31,28 +41,28 @@ impl ActiveCancelDestination {
         unsafe_code,
         reason = "the destination stores a type-erased raw context for the cancel routine, and only the caller can guarantee it outlives every token"
     )]
-    pub(crate) const unsafe fn new(
+    pub(super) const unsafe fn new(
         context: NonNull<c_void>,
-        publish: unsafe fn(NonNull<c_void>, usize),
+        publish: unsafe fn(NonNull<c_void>, CancelTarget),
     ) -> Self {
         Self { context, publish }
     }
 }
 
-/// One fixed nonpaged cancellation envelope for a bounded reactor slot.
-pub(crate) struct ActiveCancelEnvelope {
+/// A nonpaged notification destination retained through cancellation rundown.
+pub(crate) struct CancelEnvelope {
     /// Destination initialized only after the containing reactor reaches its final address.
-    destination: UnsafeCell<Option<ActiveCancelDestination>>,
-    /// Fixed reactor slot index.
-    index: usize,
+    destination: UnsafeCell<Option<CancelDestination>>,
+    /// Stable address shared by waiting requests or reserved for one active slot.
+    target: CancelTarget,
 }
 
-impl ActiveCancelEnvelope {
+impl CancelEnvelope {
     /// Creates an inert envelope before final-address initialization.
-    pub(crate) const fn inert(index: usize) -> Self {
+    pub(super) const fn inert(target: CancelTarget) -> Self {
         Self {
             destination: UnsafeCell::new(None),
-            index,
+            target,
         }
     }
 
@@ -64,7 +74,7 @@ impl ActiveCancelEnvelope {
         unsafe_code,
         reason = "the envelope is initialized in place inside the device extension before the native cancel routine can observe it"
     )]
-    pub(crate) unsafe fn initialize(&self, destination: ActiveCancelDestination) {
+    pub(super) unsafe fn initialize(&self, destination: CancelDestination) {
         let slot = unsafe {
             // SAFETY: Device initialization has exclusive access before callback publication.
             &mut *self.destination.get()
@@ -90,7 +100,7 @@ impl ActiveCancelEnvelope {
         };
         unsafe {
             // SAFETY: The containing reactor remains live under active top-level IRP ownership.
-            (destination.publish)(destination.context, self.index);
+            (destination.publish)(destination.context, self.target);
         }
     }
 }
@@ -100,115 +110,282 @@ impl ActiveCancelEnvelope {
     reason = "the native cancel routine reads the envelope from arbitrary threads, and its destination is immutable after initialization"
 )]
 // SAFETY: Initialization happens-before device publication; the destination is immutable later.
-unsafe impl Sync for ActiveCancelEnvelope {}
+unsafe impl Sync for CancelEnvelope {}
 
-/// Installed cancel-routine authority tied to one top-level IRP and fixed envelope.
+/// One producer at a time publishes while installing the native cancel routine.
+/// Detachment is independent of the cancel spin lock. Only the actor reads links.
+#[derive(Default)]
+pub(super) struct PendingInbox {
+    /// Newest first. Each dispatch lends its own nonpaged IRP list entry.
+    head: AtomicPtr<LIST_ENTRY>,
+}
+
+impl PendingInbox {
+    /// Arms cancellation and publishes the node before a callback can run.
+    /// # Safety
+    /// The caller transfers a unique pended IRP, its unlinked list entry and
+    /// its pending budget. The envelope and device survive through rundown.
+    /// Host fixtures serialize submission in place of the I/O Manager.
+    #[expect(
+        unsafe_code,
+        reason = "the cancel lock protects native routine installation; only the unpublished node is written"
+    )]
+    pub(super) unsafe fn submit(
+        &self,
+        irp: KernelIrp,
+        node: NonNull<LIST_ENTRY>,
+        pending: &CancelEnvelope,
+    ) {
+        #[cfg(not(test))]
+        let lock = CancelLock::acquire();
+        // SAFETY: Queue publication owns this IRP and holds the cancel lock.
+        let cancelled = unsafe { arm(irp, NonNull::from(pending)) };
+        let node = node.as_ptr();
+        let previous = self.head.load(Ordering::Acquire);
+        // SAFETY: This node has not been published. No producer dereferences a predecessor.
+        unsafe { (*node).Flink = previous };
+        // While the cancel lock excludes other producers the only possible
+        // change is one actor detachment to null. It owns the whole old batch.
+        if self
+            .head
+            .compare_exchange(previous, node, Ordering::Release, Ordering::Relaxed)
+            .is_err()
+        {
+            // SAFETY: The failed exchange left this node exclusively with dispatch.
+            unsafe { (*node).Flink = core::ptr::null_mut() };
+            self.head.store(node, Ordering::Release);
+        }
+        // Publication ends every dispatch access to the IRP.
+        #[cfg(not(test))]
+        drop(lock);
+        if cancelled {
+            pending.publish();
+        }
+    }
+
+    /// Acquires every published node once. Reversal gives FIFO order across
+    /// producers and never holds the cancel lock during a list traversal.
+    #[expect(
+        unsafe_code,
+        reason = "the atomic exchange acquires the complete initialized chain from dispatch"
+    )]
+    pub(super) fn take(&self) -> Option<NonNull<LIST_ENTRY>> {
+        if self.head.load(Ordering::Acquire).is_null() {
+            return None;
+        }
+        let mut entry = self.head.swap(core::ptr::null_mut(), Ordering::Acquire);
+        let mut first = core::ptr::null_mut();
+        while !entry.is_null() {
+            // SAFETY: This detached batch exclusively owns every forward link.
+            let next = unsafe { (*entry).Flink };
+            // SAFETY: Producers cannot modify or traverse any published predecessor.
+            unsafe { (*entry).Flink = first };
+            first = entry;
+            entry = next;
+        }
+        NonNull::new(first)
+    }
+}
+
+/// The guard stays on its acquiring thread. No notification, allocation or
+/// queue traversal runs between acquisition and release.
 #[cfg(not(test))]
-#[derive(Debug)]
-pub(crate) struct ActiveCancellation {
-    /// Top-level IRP whose cancel routine/context must be removed before terminal completion.
-    irp: NonNull<wdk_sys::IRP>,
-    /// Stable envelope named from `DriverContext[1]` by the callback.
-    envelope: NonNull<ActiveCancelEnvelope>,
+struct CancelLock {
+    /// Restore exactly the interrupt level from this acquisition.
+    previous: wdk_sys::KIRQL,
+    /// The global cancel lock cannot be released on a different thread.
+    thread: core::marker::PhantomData<*mut ()>,
 }
 
 #[cfg(not(test))]
-impl ActiveCancellation {
-    /// Installs a cancel routine or publishes an already-requested cancel before returning.
-    /// # Safety
-    ///
-    /// The caller must exclusively own an IRP removed from its CSQ, and `envelope` must remain
-    /// stable until this returned token is dropped.
+impl CancelLock {
+    /// Only dispatch, admission and terminal owners at or below DISPATCH_LEVEL enter here.
     #[expect(
         unsafe_code,
-        reason = "installing a cancel routine writes the IRP's native cancel fields and driver-context slot under the global cancel spin lock"
+        reason = "the I/O Manager initializes the saved IRQL on acquisition"
     )]
-    pub(crate) unsafe fn install(irp: PIRP, envelope: NonNull<ActiveCancelEnvelope>) -> Self {
-        let Some(irp_address) = NonNull::new(irp) else {
-            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-        };
-        let mut old_irql = 0;
-        unsafe {
-            // SAFETY: Standard cancel-routine installation is serialized by the global cancel lock.
-            ffi::IoAcquireCancelSpinLock(core::ptr::addr_of_mut!(old_irql));
-        }
-        let context = unsafe {
-            // SAFETY: The live IRP and cancel lock retain the active driver context slot.
-            active_cancel_context(irp_address)
-        };
-        let context = unsafe {
-            // SAFETY: The cancel lock and exclusive installation own only this context slot.
-            &mut *context
-        };
-        if !context.is_null() {
-            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-        }
-        *context = envelope.as_ptr().cast::<c_void>();
-        let cancelled = unsafe {
-            // SAFETY: The global cancel lock excludes mutation of this live cancel flag.
-            (*irp).Cancel != 0
-        };
-        if !cancelled {
-            let previous = unsafe {
-                // SAFETY: The cancel spin lock is held and no earlier active routine exists.
-                ffi::IoSetCancelRoutine(irp, Some(active_irp_cancelled))
-            };
-            if previous.is_some() {
-                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-            }
-        }
-        unsafe {
-            // SAFETY: Releases the exact acquisition above after routine/context publication.
-            ffi::IoReleaseCancelSpinLock(old_irql);
-        }
-        if cancelled {
-            unsafe {
-                // SAFETY: The caller-provided stable envelope is initialized before installation.
-                envelope.as_ref()
-            }
-            .publish();
-        }
+    fn acquire() -> Self {
+        let mut previous = 0;
+        // SAFETY: The caller holds no cancel lock and the output byte is writable.
+        unsafe { ffi::IoAcquireCancelSpinLock(&raw mut previous) };
         Self {
-            irp: irp_address,
-            envelope,
+            previous,
+            thread: core::marker::PhantomData,
         }
     }
 }
 
 #[cfg(not(test))]
-impl Drop for ActiveCancellation {
+impl Drop for CancelLock {
     #[expect(
         unsafe_code,
-        reason = "withdrawing cancel authority clears the IRP's native cancel routine and driver-context slot under the global cancel spin lock"
+        reason = "the non-Send acquisition restores its own saved IRQL"
     )]
     fn drop(&mut self) {
-        let mut old_irql = 0;
-        unsafe {
-            // SAFETY: Terminal ownership still retains the live IRP until this drop returns.
-            ffi::IoAcquireCancelSpinLock(core::ptr::addr_of_mut!(old_irql));
+        // SAFETY: Only acquire constructs a guard, and the thread never changes.
+        unsafe { ffi::IoReleaseCancelSpinLock(self.previous) };
+    }
+}
+
+/// # Safety
+/// Dispatch or a returning delegate exclusively owns the IRP, holds the native
+/// cancel lock and retains the envelope until removal. A pre-existing cancel
+/// leaves the route consumed and must be delivered by the caller.
+#[expect(
+    unsafe_code,
+    reason = "the lock serializes installation with the native Cancel flag and routine selection"
+)]
+unsafe fn arm(irp: KernelIrp, envelope: NonNull<CancelEnvelope>) -> bool {
+    // SAFETY: The lock and unique installation own this driver slot.
+    let route = unsafe { &*route_address(irp) };
+    // Another driver may have used the slot while it owned the IRP. Its leftover value is
+    // neither a route nor evidence of a competing registration.
+    route.store(core::ptr::null_mut(), Ordering::Relaxed);
+    // SAFETY: The cancel lock excludes a concurrent Cancel update.
+    if unsafe { (*irp.as_ptr()).Cancel } != 0 {
+        return true;
+    }
+    route.store(envelope.as_ptr(), Ordering::Release);
+    #[cfg(not(test))]
+    // SAFETY: Neither a prior routine nor a competing registration owns this IRP.
+    if unsafe { ffi::IoSetCancelRoutine(irp.as_ptr(), Some(irp_cancelled)) }.is_some() {
+        corruption();
+    }
+    false
+}
+
+/// Consuming the route races only with promotion; null is terminal for this
+/// installation. The cancel spin lock joins the callback before slot reuse.
+#[expect(
+    unsafe_code,
+    reason = "the initialized IRP lends only its aligned second driver context slot"
+)]
+fn route_address(irp: KernelIrp) -> *mut AtomicPtr<CancelEnvelope> {
+    // SAFETY: This is the in-bounds pointer-sized second field, independent of
+    // the actor's capture in the first field. The WDK storage is pointer-aligned.
+    unsafe { irp.driver_context_slots().cast::<*mut c_void>().add(1) }
+        .cast()
+        .as_ptr()
+}
+
+/// # Safety
+/// The actor must still own the queued IRP and its registration.
+#[expect(
+    unsafe_code,
+    reason = "the actor observes the cancellation route without borrowing any other IRP fields"
+)]
+pub(super) unsafe fn cancelled_while_pending(irp: KernelIrp) -> bool {
+    // SAFETY: The callback can only atomically consume this slot until activation.
+    unsafe { &*route_address(irp) }
+        .load(Ordering::Acquire)
+        .is_null()
+}
+
+/// The successful exchange is the queued-to-active cancellation boundary.
+/// # Safety
+/// The actor has selected the request exclusively, owns the pending registration
+/// and retains both envelopes until unregistering the callback.
+#[expect(
+    unsafe_code,
+    reason = "only the reactor can redirect one live pending registration into a reserved slot"
+)]
+pub(super) unsafe fn activate(
+    irp: KernelIrp,
+    pending: &CancelEnvelope,
+    active: &CancelEnvelope,
+) -> bool {
+    // SAFETY: Active admission races only with the atomic callback exchange.
+    let route = unsafe { &*route_address(irp) };
+    match route.compare_exchange(
+        NonNull::from(pending).as_ptr(),
+        NonNull::from(active).as_ptr(),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => true,
+        Err(value) if value.is_null() => false,
+        Err(_) => corruption(),
+    }
+}
+
+/// Called while the I/O Manager retains the IRP under its cancel lock.
+/// # Safety
+/// The native handler has been selected exactly once. The lock pins the
+/// selected envelope until publication returns.
+#[expect(
+    unsafe_code,
+    reason = "a registered callback consumes one live envelope under the cancel lock"
+)]
+unsafe fn deliver(irp: KernelIrp) {
+    // SAFETY: Admission can redirect the pointer but cannot free either destination.
+    let route = unsafe { &*route_address(irp) };
+    let selected = NonNull::new(route.swap(core::ptr::null_mut(), Ordering::AcqRel))
+        .unwrap_or_else(|| corruption());
+    // SAFETY: Removal must join this callback under the same lock before retirement.
+    unsafe { selected.as_ref() }.publish();
+}
+
+#[cfg(not(test))]
+/// Terminal responsibility for the cancellation registration, including joining
+/// a callback that won before selection. Carries no independent completion right.
+#[derive(Debug)]
+pub(crate) struct CancelRegistration {
+    /// Pinned by the enclosing completion authority until removal.
+    irp: NonNull<wdk_sys::IRP>,
+}
+
+#[cfg(not(test))]
+impl CancelRegistration {
+    /// Takes the registration published with a queued capture.
+    /// # Safety
+    /// The actor removed this nonterminal capture exactly once, before any delegation.
+    #[expect(
+        unsafe_code,
+        reason = "only the unique actor removal proves transfer of native cancellation ownership"
+    )]
+    pub(super) unsafe fn from_queue(irp: KernelIrp) -> Self {
+        Self { irp: irp.irp }
+    }
+
+    /// Restores cancellation after native delegation.
+    /// # Safety
+    /// The returning owner exclusively holds this IRP and the fixed slot
+    /// remains reserved until this registration is withdrawn.
+    #[expect(
+        unsafe_code,
+        reason = "native delegation has returned cancel-routine authority to the reactor"
+    )]
+    pub(super) unsafe fn install(irp: PIRP, envelope: NonNull<CancelEnvelope>) -> Self {
+        let irp = NonNull::new(irp).unwrap_or_else(|| corruption());
+        let lock = CancelLock::acquire();
+        // SAFETY: The delegate relinquished its routine and the lock excludes cancellation.
+        let cancelled = unsafe { arm(KernelIrp { irp }, envelope) };
+        drop(lock);
+        if cancelled {
+            // SAFETY: The owner retains this reserved slot through registration withdrawal.
+            unsafe { envelope.as_ref() }.publish();
         }
-        let _previous = unsafe {
-            // SAFETY: The cancel spin lock excludes routine selection while authority is removed.
-            ffi::IoSetCancelRoutine(self.irp.as_ptr(), None)
-        };
-        let context = unsafe {
-            // SAFETY: Terminal ownership and the cancel lock retain this context slot.
-            active_cancel_context(self.irp)
-        };
-        let context = unsafe {
-            // SAFETY: The cancel spin lock grants sole access to the active context slot.
-            &mut *context
-        };
-        if !core::ptr::eq(
-            (*context).cast_const(),
-            self.envelope.as_ptr().cast_const().cast(),
-        ) {
-            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-        }
-        *context = core::ptr::null_mut();
-        unsafe {
-            // SAFETY: Releases the exact acquisition above before IRP completion/delegation.
-            ffi::IoReleaseCancelSpinLock(old_irql);
+        Self { irp }
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for CancelRegistration {
+    #[expect(
+        unsafe_code,
+        reason = "the I/O Manager lock joins cancellation before releasing the IRP and any active slot"
+    )]
+    fn drop(&mut self) {
+        let _lock = CancelLock::acquire();
+        // SAFETY: The enclosing owner still retains the live request under the cancel lock.
+        let previous = unsafe { ffi::IoSetCancelRoutine(self.irp.as_ptr(), None) };
+        // SAFETY: Callback selection and execution cannot overlap this withdrawal.
+        let route = unsafe { &*route_address(KernelIrp { irp: self.irp }) };
+        let armed = !route
+            .swap(core::ptr::null_mut(), Ordering::AcqRel)
+            .is_null();
+        if previous.is_some() != armed {
+            corruption();
         }
     }
 }
@@ -216,67 +393,32 @@ impl Drop for ActiveCancellation {
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "the token holds a raw IRP pointer and moves only with its uniquely owned IRP, which needs an explicit Send assertion"
+    reason = "the pinned IRP registration travels exclusively with its unique completion authority"
 )]
-// SAFETY: The token is moved only with its uniquely owned top-level IRP.
-unsafe impl Send for ActiveCancellation {}
+// SAFETY: This token does not own thread-affine state. Its drop acquires and releases on one thread.
+unsafe impl Send for CancelRegistration {}
 
-/// Returns the driver-owned active-cancel context slot.
 /// # Safety
-/// The pointer must identify a live IRP whose driver-context union arm has been initialized.
+/// The I/O Manager enters with its cancel spin lock held and retains the IRP
+/// until the matching release. Nothing may read the request after that release.
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "projects the IRP's driver-context slot by raw address so cancellation, completion and queue fields stay unborrowed"
+    reason = "the native cancellation ABI supplies the IRP and the interrupt level to restore"
 )]
-unsafe fn active_cancel_context(irp: NonNull<wdk_sys::IRP>) -> *mut *mut c_void {
-    let slots = KernelIrp { irp }
-        .driver_context_slots()
-        .cast::<*mut c_void>();
-    unsafe {
-        // SAFETY: The caller retains this initialized arm; computing the slot address creates no
-        // reference to independently accessed cancellation, completion or queue-linkage fields.
-        slots.add(1).as_ptr()
-    }
+unsafe extern "C" fn irp_cancelled(_device: PDEVICE_OBJECT, irp: PIRP) {
+    let request = NonNull::new(irp).unwrap_or_else(|| corruption());
+    // SAFETY: The I/O Manager initializes CancelIrql before invoking this routine.
+    let previous = unsafe { (*irp).CancelIrql };
+    // SAFETY: This handler owns the selected notification until releasing the lock.
+    unsafe { deliver(KernelIrp { irp: request }) };
+    // SAFETY: The restored level belongs to this native callback.
+    unsafe { ffi::IoReleaseCancelSpinLock(previous) };
 }
 
-/// Native top-level cancel routine: publish one event and release the cancel spin lock immediately.
-/// # Safety
-///
-/// The I/O Manager invokes this only for an IRP installed by [`ActiveCancellation::install`].
-#[cfg(not(test))]
-#[expect(
-    unsafe_code,
-    reason = "the I/O Manager calls this cancel routine with a raw IRP while holding the cancel spin lock that the routine must release"
-)]
-unsafe extern "C" fn active_irp_cancelled(_device: PDEVICE_OBJECT, irp: PIRP) {
-    let Some(irp_address) = NonNull::new(irp) else {
-        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-    };
-    let context = unsafe {
-        // SAFETY: Installed cancellation retains the live IRP and initialized driver slots.
-        active_cancel_context(irp_address)
-    };
-    let context = unsafe {
-        // SAFETY: The I/O Manager-held cancel spin lock retains the published envelope pointer.
-        context.read()
-    };
-    let Some(envelope) = NonNull::new(context.cast::<ActiveCancelEnvelope>()) else {
-        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
-    };
-    unsafe {
-        // SAFETY: ActiveCancellation retains this stable slot envelope until callback completion.
-        envelope.as_ref()
-    }
-    .publish();
-    let cancel_irql = unsafe {
-        // SAFETY: The I/O Manager initialized this field and holds the cancel lock through entry.
-        (*irp).CancelIrql
-    };
-    unsafe {
-        // SAFETY: Cancel routines release the I/O Manager-held lock using its initialized IRQL.
-        ffi::IoReleaseCancelSpinLock(cancel_irql);
-    }
+/// A foreign or duplicate registration leaves no safe completion owner.
+fn corruption() -> ! {
+    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
 }
 
 #[cfg(test)]
@@ -285,11 +427,8 @@ unsafe extern "C" fn active_irp_cancelled(_device: PDEVICE_OBJECT, irp: PIRP) {
     reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
 )]
 mod tests {
-    use core::ffi::c_void;
-    use core::ptr::NonNull;
-    use core::sync::atomic::{AtomicUsize, Ordering};
-
-    use super::{ActiveCancelDestination, ActiveCancelEnvelope};
+    use super::*;
+    use core::sync::atomic::AtomicUsize;
 
     /// Records one published slot in the test destination.
     /// # Safety
@@ -299,12 +438,15 @@ mod tests {
         unsafe_code,
         reason = "the test destination callback receives the type-erased raw context the cancellation contract supplies"
     )]
-    unsafe fn record_cancel(context: NonNull<c_void>, index: usize) {
+    unsafe fn record_cancel(context: NonNull<c_void>, target: CancelTarget) {
         let counter = unsafe {
             // SAFETY: The test destination points to this live `AtomicUsize` for the whole call.
             context.cast::<AtomicUsize>().as_ref()
         };
-        let recorded = index.saturating_add(1);
+        let recorded = match target {
+            CancelTarget::Pending => 1,
+            CancelTarget::Active(index) => index.saturating_add(2),
+        };
         counter.store(recorded, Ordering::Release);
     }
 
@@ -313,18 +455,45 @@ mod tests {
         unsafe_code,
         reason = "the test binds a destination to a stack-local raw context to observe slot publication"
     )]
-    fn stable_envelope_publishes_exact_slot_without_allocation() {
+    fn cancellation_claims_only_the_destination_at_handoff() {
         let observed = AtomicUsize::new(0);
-        let envelope = ActiveCancelEnvelope::inert(17);
+        let pending = CancelEnvelope::inert(CancelTarget::Pending);
+        let active = CancelEnvelope::inert(CancelTarget::Active(17));
         let destination = unsafe {
             // SAFETY: `observed` remains live and address-stable until publication returns.
-            ActiveCancelDestination::new(NonNull::from(&observed).cast(), record_cancel)
+            CancelDestination::new(NonNull::from(&observed).cast(), record_cancel)
         };
-        unsafe {
-            // SAFETY: This is the envelope's sole initialization before publication.
-            envelope.initialize(destination);
+        for envelope in [&pending, &active] {
+            // SAFETY: Both local routes are initialized once before any request borrows them.
+            unsafe { envelope.initialize(destination) };
         }
-        envelope.publish();
-        assert_eq!(observed.load(Ordering::Acquire), 18);
+        for admitted_first in [false, true] {
+            observed.store(0, Ordering::Release);
+            let mut raw = wdk_sys::IRP::default();
+            let request = KernelIrp {
+                irp: NonNull::from(&mut raw),
+            };
+            // A driver above may leave its own value in the slot.
+            // SAFETY: The fixture IRP is exclusively held and its slot is writable.
+            unsafe { &*route_address(request) }.store(core::ptr::dangling_mut(), Ordering::Relaxed);
+            // SAFETY: No native callback can access this exclusively held fixture.
+            assert!(!unsafe { arm(request, NonNull::from(&pending)) });
+            let promote = || {
+                // SAFETY: Both fixed envelopes and the selected request stay live through delivery.
+                unsafe { activate(request, &pending, &active) }
+            };
+            if admitted_first {
+                assert!(promote());
+            }
+            // SAFETY: This is the only callback on the registration just armed above.
+            unsafe { deliver(request) };
+            if !admitted_first {
+                assert!(!promote());
+            }
+            assert_eq!(
+                observed.load(Ordering::Acquire),
+                if admitted_first { 19 } else { 1 }
+            );
+        }
     }
 }

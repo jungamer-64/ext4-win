@@ -1,7 +1,6 @@
 //! Superblock parsing and mount-policy validation.
 
 use crate::disk::block::{BlockAddress, BlockSize, ByteOffset};
-use crate::disk::checksum::ext4_crc32c;
 use crate::disk::endian::{DiskOffset, le_u16, le_u32, le_u64, put_le_u16, put_le_u32};
 use crate::disk::storage::OperationDevice;
 use crate::disk_format::inode::{
@@ -11,6 +10,7 @@ use crate::disk_format::quota::QuotaKind;
 use crate::error::{Error, Result};
 use crate::memory;
 use core::num::NonZeroU32;
+use ext4_checksum::crc32c;
 
 // ext4 superblock and feature-policy constants. Feature masks stay here so the
 // mount boundary is the only place where unsupported on-disk formats enter.
@@ -1321,7 +1321,7 @@ impl ChecksumSeedSource {
     fn seed(self, raw: &[u8], uuid: &[u8; 16]) -> Result<ChecksumSeed> {
         match self {
             Self::Zero => Ok(ChecksumSeed::from_u32(0)),
-            Self::FilesystemUuid => Ok(ChecksumSeed::from_u32(ext4_crc32c(u32::MAX, uuid))),
+            Self::FilesystemUuid => Ok(ChecksumSeed::from_u32(crc32c(u32::MAX, uuid))),
             Self::SuperblockField => Ok(ChecksumSeed::from_u32(le_u32(raw, disk_offset(624))?)),
         }
     }
@@ -1920,7 +1920,7 @@ fn validate_superblock_checksum(
             let checksum_input = raw
                 .get(..SUPERBLOCK_CHECKSUM_OFFSET)
                 .ok_or(Error::TruncatedStructure)?;
-            if ext4_crc32c(u32::MAX, checksum_input) != expected {
+            if crc32c(u32::MAX, checksum_input) != expected {
                 return Err(Error::ChecksumMismatch);
             }
         }
@@ -2855,7 +2855,7 @@ impl Superblock {
         let checksum_input = raw
             .get(..SUPERBLOCK_CHECKSUM_OFFSET)
             .ok_or(Error::TruncatedStructure)?;
-        let checksum = ext4_crc32c(u32::MAX, checksum_input);
+        let checksum = crc32c(u32::MAX, checksum_input);
         put_le_u32(raw, disk_offset(SUPERBLOCK_CHECKSUM_OFFSET), checksum)
     }
 

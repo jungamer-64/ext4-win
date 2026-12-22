@@ -528,9 +528,9 @@ impl JournalData {
     pub(super) fn tag_checksum(&self, sequence: JournalSequence, data: &[u8]) -> Result<u32> {
         let mut sequence_bytes = [0_u8; 4];
         put_be_u32(&mut sequence_bytes, disk_offset(0), sequence.get())?;
-        let seed = ext4_crc32c(u32::MAX, self.superblock.uuid());
-        let seed = ext4_crc32c(seed, &sequence_bytes);
-        Ok(ext4_crc32c(seed, data))
+        let seed = crc32c(u32::MAX, self.superblock.uuid());
+        let seed = crc32c(seed, &sequence_bytes);
+        Ok(crc32c(seed, data))
     }
 
     /// Verifies the optional checksum stored at the end of a control block.
@@ -609,10 +609,10 @@ impl JournalData {
         let suffix = header
             .get(checksum_end..)
             .ok_or(Error::TruncatedStructure)?;
-        let seed = ext4_crc32c(u32::MAX, self.superblock.uuid());
-        let seed = ext4_crc32c(seed, prefix);
-        let seed = ext4_crc32c(seed, &[0_u8; 4]);
-        let mut seed = ext4_crc32c(seed, suffix);
+        let seed = crc32c(u32::MAX, self.superblock.uuid());
+        let seed = crc32c(seed, prefix);
+        let seed = crc32c(seed, &[0_u8; 4]);
+        let mut seed = crc32c(seed, suffix);
         let mut remaining = block
             .len()
             .checked_sub(header.len())
@@ -620,7 +620,7 @@ impl JournalData {
         while remaining != 0 {
             let count = remaining.min(ZERO_CHUNK.len());
             let zeroes = ZERO_CHUNK.get(..count).ok_or(Error::TruncatedStructure)?;
-            seed = ext4_crc32c(seed, zeroes);
+            seed = crc32c(seed, zeroes);
             remaining = remaining
                 .checked_sub(zeroes.len())
                 .ok_or(Error::ArithmeticOverflow)?;
@@ -644,10 +644,10 @@ impl JournalData {
             .get(..checksum_offset)
             .ok_or(Error::TruncatedStructure)?;
         let suffix = block.get(end..).ok_or(Error::TruncatedStructure)?;
-        let seed = ext4_crc32c(u32::MAX, self.superblock.uuid());
-        let seed = ext4_crc32c(seed, prefix);
-        let seed = ext4_crc32c(seed, &[0_u8; 4]);
-        Ok(ext4_crc32c(seed, suffix))
+        let seed = crc32c(u32::MAX, self.superblock.uuid());
+        let seed = crc32c(seed, prefix);
+        let seed = crc32c(seed, &[0_u8; 4]);
+        Ok(crc32c(seed, suffix))
     }
 }
 

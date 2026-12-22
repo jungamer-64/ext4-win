@@ -277,6 +277,20 @@ impl ClusterBitmapPosition {
         })
     }
 
+    /// Converts a group-local bit into a filesystem cluster, excluding group padding.
+    /// # Errors
+    /// Rejects nonexistent groups and bits beyond the last (possibly short) group.
+    pub(super) fn cluster(self, superblock: &Superblock) -> Result<ClusterAddress> {
+        if self.bit >= superblock.clusters_in_group(self.group)? {
+            return Err(Error::InvalidClusterGeometry);
+        }
+        u64::from(self.group.as_u32())
+            .checked_mul(u64::from(superblock.clusters_per_group().as_u32()))
+            .and_then(|start| start.checked_add(u64::from(self.bit)))
+            .map(ClusterAddress::new)
+            .ok_or(Error::ArithmeticOverflow)
+    }
+
     /// Block group owning the bitmap.
     pub(super) const fn group(self) -> BlockGroupId {
         self.group
@@ -383,6 +397,46 @@ pub(super) enum BitmapBitState {
     Used,
     /// The represented inode or cluster is free.
     Free,
+}
+
+/// Enumerates clear bits in allocation order. Bitmap padding is never a candidate,
+/// even when its on-disk value is zero. Other owners and exclusions are checked at claim time.
+/// # Errors
+/// Returns an error when the bitmap is too short for the group.
+pub(super) fn free_bitmap_bits(
+    bytes: &[u8],
+    range: core::ops::Range<u32>,
+) -> Result<impl Iterator<Item = u32> + '_> {
+    let count = range.end;
+    let skip = usize::try_from(range.start >> 6).map_err(|_| Error::ArithmeticOverflow)?;
+    let len = usize::try_from(count.div_ceil(8)).map_err(|_| Error::ArithmeticOverflow)?;
+    let (words, tail) = bytes
+        .get(..len)
+        .ok_or(Error::InvalidSuperblock)?
+        .as_chunks::<8>();
+    let mut last = [u8::MAX; 8];
+    memory::copy_exact(
+        last.get_mut(..tail.len()).ok_or(Error::InvalidSuperblock)?,
+        tail,
+    )?;
+    let occupied = words.iter().copied().chain(core::iter::once(last));
+    Ok((0..count)
+        .step_by(64)
+        .zip(occupied)
+        .skip(skip)
+        .flat_map(move |(base, word)| {
+            let mut free =
+                !u64::from_le_bytes(word) & (u64::MAX << range.start.saturating_sub(base));
+            core::iter::from_fn(move || {
+                if free == 0 {
+                    return None;
+                }
+                // Word bases are multiples of 64, so the low six bits hold only the local index.
+                let bit = base | free.trailing_zeros();
+                free &= free.wrapping_sub(1);
+                (bit < count).then_some(bit)
+            })
+        }))
 }
 
 /// Reads one allocation bitmap bit.
@@ -575,10 +629,35 @@ pub(super) fn round_up_div(value: u64, divisor: u64) -> Result<u64> {
 mod tests {
     use alloc::vec;
 
-    use super::{parse_resize_pointer_block, reserve_bitmap_padding};
+    use super::{free_bitmap_bits, parse_resize_pointer_block, reserve_bitmap_padding};
     use crate::disk::block::BlockAddress;
     use crate::disk::endian::{DiskOffset, put_le_u32};
     use crate::error::Error;
+
+    #[test]
+    fn free_bits_skip_occupied_words_and_ignore_group_padding() {
+        let mut bytes = [u8::MAX; 17];
+        bytes[0] = 0x7e;
+        bytes[7] = 0x7f;
+        bytes[16] = 0xf0;
+        for (range, expected) in [
+            (0..0, &[][..]),
+            (0..64, &[0, 7, 63]),
+            (0..130, &[0, 7, 63, 128, 129]),
+            (8..130, &[63, 128, 129]),
+            (64..130, &[128, 129]),
+            (129..130, &[129]),
+            (130..130, &[]),
+        ] {
+            assert!(
+                free_bitmap_bits(&bytes, range).is_ok_and(|bits| bits.eq(expected.iter().copied()))
+            );
+        }
+        assert!(matches!(
+            free_bitmap_bits(&bytes, 0..137),
+            Err(Error::InvalidSuperblock)
+        ));
+    }
 
     #[test]
     fn allocation_bitmap_padding_preserves_populated_bits() {

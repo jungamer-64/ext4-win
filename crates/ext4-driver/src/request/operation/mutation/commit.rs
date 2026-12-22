@@ -12,6 +12,12 @@ impl MutationRequestOperation {
         access: &mut MountedVolumeAccess<'_>,
     ) -> MutationStep {
         match event {
+            DispatchEvent::Admitted
+                if pending.epoch() != access.current_epoch_sequence()
+                    && self.checkpoint_acknowledgment.is_none() =>
+            {
+                MutationStep::Transition(OperationTransition::Retired)
+            }
             DispatchEvent::Admitted => MutationStep::Transition(OperationTransition::Wait {
                 condition: WaitCondition::Checkpoint {
                     epoch: pending.epoch(),
@@ -67,12 +73,12 @@ impl MutationRequestOperation {
     }
 
     /// Starts the common journal protocol with the prepared upper-publication context.
-    fn drive_ordered(
+    fn drive_precommit(
         self: Box<Self>,
         context: CommitContext,
-        sequence: StorageRequestSequence<OrderedDataDurability>,
+        sequence: StorageRequestSequence<JournalPayloadDurability>,
     ) -> OperationTransition {
-        let (request, phase) = CommitIoPhase::ordered(sequence);
+        let (request, phase) = CommitIoPhase::precommit(sequence);
         self.submit_commit_request(context, phase, request)
     }
 
@@ -121,6 +127,8 @@ impl MutationRequestOperation {
             return self.fail_commit_path(context, Error::DeviceIo.into(), access);
         };
         let wrote = phase.writes();
+        let paired =
+            matches!(&phase, CommitIoPhase::PrecommitWrite {pending} if pending.partner_issued());
         match phase.complete(completion) {
             Ok(DurabilityStep::Submit(request, phase)) => {
                 let this = if wrote { self.observed_write() } else { self };
@@ -135,7 +143,11 @@ impl MutationRequestOperation {
                     suspended: this,
                 }
             }
-            Err(error) => self.fail_commit_path(context, error.into(), access),
+            Err(error) => {
+                // A peer may already have succeeded even if the first failed without progress.
+                let this = if paired { self.observed_write() } else { self };
+                this.fail_commit_path(context, error.into(), access)
+            }
         }
     }
 
@@ -572,6 +584,6 @@ impl MutationRequestOperation {
             checkpoint_slot,
             streams,
         };
-        MutationStep::Transition(self.drive_ordered(context, ready.start()))
+        MutationStep::Transition(self.drive_precommit(context, ready.start()))
     }
 }

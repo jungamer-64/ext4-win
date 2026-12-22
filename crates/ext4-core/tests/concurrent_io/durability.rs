@@ -62,17 +62,7 @@ fn inline_growth_orders_one_padded_prefix_then_the_appended_bytes() -> Result<()
         assert_eq!(buffer.as_slice(), expected);
         writes = suspended.complete(fixture.disk.complete(request)?)?;
     }
-    let StorageRequestSequenceStep::Finished(ordered) = writes.advance() else {
-        return Err(Error::DeviceIo);
-    };
-    let (flush, pending) = ordered.submit();
-    assert!(matches!(
-        flush,
-        StorageRequest::Flush {
-            target: StorageTarget::Filesystem
-        }
-    ));
-    let payloads = pending.complete(fixture.disk.complete(flush)?)?;
+    let payloads = fixture.disk.filesystem_fence(writes)?;
     let payloads = fixture.disk.sequence(payloads)?;
     let commit = fixture.disk.transfer(payloads.submit())?;
     let durability = fixture.disk.transfer(commit.submit())?;
@@ -185,17 +175,7 @@ fn fresh_ordered_hole_emits_one_padded_block_before_journal_persistence() -> Res
             *expected.get_mut(14).ok_or(Error::DeviceRange)? = b'Q';
             writes = suspended.complete(fixture.disk.complete(request)?)?;
         }
-        let StorageRequestSequenceStep::Finished(ordered) = writes.advance() else {
-            return Err(Error::DeviceIo);
-        };
-        let (flush, pending) = ordered.submit();
-        assert!(matches!(
-            flush,
-            StorageRequest::Flush {
-                target: StorageTarget::Filesystem
-            }
-        ));
-        let payloads = pending.complete(fixture.disk.complete(flush)?)?;
+        let payloads = fixture.disk.filesystem_fence(writes)?;
         let payloads = fixture.disk.sequence(payloads)?;
         let commit = fixture.disk.transfer(payloads.submit())?;
         let durability = fixture.disk.transfer(commit.submit())?;
@@ -233,6 +213,104 @@ fn fresh_ordered_hole_emits_one_padded_block_before_journal_persistence() -> Res
     Ok(())
 }
 
+/// Stop at a multi-block transfer without acknowledging it or issuing its barrier.
+/// # Errors
+/// Rejects a missing batch or a failed preceding transfer.
+fn interrupt_batch<N>(
+    disk: &mut Disk,
+    mut sequence: StorageRequestSequence<N>,
+) -> Result<StorageRequest> {
+    while let StorageRequestSequenceStep::Submit { request, suspended } = sequence.advance() {
+        if matches!(&request, StorageRequest::Write { buffer, .. } if buffer.len() >= 3 * 4096) {
+            return Ok(request);
+        }
+        sequence = suspended.complete(disk.complete(request)?)?;
+    }
+    Err(Error::DeviceIo)
+}
+
+#[test]
+fn incomplete_data_or_journal_batch_cannot_publish_file_growth() -> Result<()> {
+    for target in [StorageTarget::Filesystem, StorageTarget::ExternalJournal] {
+        let mut fixture = Fixture::new()?;
+        let file = fixture.a;
+        let ticket = fixture.coordinator.admit_mutation()?;
+        let data = vec![0x5a; 3 * 4096];
+        let (resolved, ()) = fixture.disk.resolve_change(
+            &fixture.profile,
+            &fixture.epoch,
+            &fixture.coordinator,
+            ticket,
+            &mut PlainCrypto,
+            |pass| {
+                let selected = pass.file(file)?;
+                pass.write_file_range(selected, FileOffset::from_bytes(4096), &data)
+            },
+        )?;
+        let prepared = resolved
+            .reserve(
+                fixture.coordinator.grant_intent(ticket),
+                &fixture.coordinator,
+            )?
+            .prepare_commit(
+                fixture
+                    .coordinator
+                    .acquire_commit(ticket)?
+                    .ok_or(Error::ClusterReferenceConflict)?,
+                &mut fixture.coordinator,
+                &fixture.epoch,
+                &mut fixture.cache,
+            )?;
+        let request = match target {
+            StorageTarget::Filesystem => interrupt_batch(&mut fixture.disk, prepared.start())?,
+            StorageTarget::ExternalJournal => {
+                let payloads = fixture.disk.ordered_data(prepared.start(), |_, _| Ok(()))?;
+                interrupt_batch(&mut fixture.disk, payloads)?
+            }
+        };
+        assert_eq!(request.target(), target);
+        let StorageRequest::Write { offset, buffer, .. } = request else {
+            return Err(Error::DeviceIo);
+        };
+        let start = usize::try_from(offset.get()).map_err(|_| Error::DeviceRange)?;
+        let (blocks, tail) = buffer.as_chunks::<4096>();
+        assert!(tail.is_empty());
+        let filesystem = fixture.disk.filesystem.clone();
+        let journal = fixture.disk.journal.clone();
+        // A device may persist a later block first. Exercise each block both as
+        // the sole survivor and as the only gap in the submitted transfer.
+        for selected in 0..blocks.len() {
+            for isolated in [true, false] {
+                fixture.disk.filesystem.clone_from(&filesystem);
+                fixture.disk.journal.clone_from(&journal);
+                let image = match target {
+                    StorageTarget::Filesystem => &mut fixture.disk.filesystem,
+                    StorageTarget::ExternalJournal => &mut fixture.disk.journal,
+                };
+                let (destinations, _) = image
+                    .get_mut(start..)
+                    .and_then(|bytes| bytes.get_mut(..buffer.len()))
+                    .ok_or(Error::DeviceRange)?
+                    .as_chunks_mut::<4096>();
+                for (index, (destination, block)) in destinations.iter_mut().zip(blocks).enumerate()
+                {
+                    if (index == selected) == isolated {
+                        *destination = *block;
+                    }
+                }
+                fixture.remount()?;
+                let mut bytes = [0; 2];
+                assert_eq!(
+                    fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut bytes))?,
+                    ReadBytes::from_usize(1)
+                );
+                assert_eq!(bytes.first(), Some(&b'a'));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Writes the label transaction through its commit record, stopping before the durability flush.
 /// The caller can supply a completion for that exact barrier without publishing the epoch.
 ///
@@ -262,9 +340,7 @@ fn label_commit_barrier(fixture: &mut Fixture) -> Result<(u64, ext4_core::Commit
             &fixture.epoch,
             &mut fixture.cache,
         )?;
-    let ordered = fixture.disk.sequence(prepared.start())?;
-    let payloads = fixture.disk.transfer(ordered.submit())?;
-    let payloads = fixture.disk.sequence(payloads)?;
+    let payloads = fixture.disk.sequence(prepared.start())?;
     let commit = fixture.disk.transfer(payloads.submit())?;
     Ok((ticket, fixture.disk.transfer(commit.submit())?))
 }
@@ -494,7 +570,10 @@ fn revoked_session_rejects_completed_checkpoint_publication() -> Result<()> {
         .start(lease, &fixture.coordinator)
         .map_err(|(error, _checkpoint)| error)?;
     let home = fixture.disk.sequence(sequence)?;
-    let record = fixture.disk.transfer(home.submit())?;
+    let ext4_core::HomeBlockCompletion::Retire(record) = fixture.disk.transfer(home.submit())?
+    else {
+        return Err(Error::JournalCorrupt);
+    };
     let barrier = fixture.disk.transfer(record.submit())?;
     let (request, pending) = barrier.submit();
     let publication = pending.complete(fixture.disk.complete(request)?)?;
@@ -539,9 +618,7 @@ fn durable_publications_retain_state_after_mismatched_authority() -> Result<()> 
             &origin.epoch,
             &mut origin.cache,
         )?;
-    let ordered = origin.disk.sequence(prepared.start())?;
-    let sequence = origin.disk.transfer(ordered.submit())?;
-    let payload = origin.disk.sequence(sequence)?;
+    let payload = origin.disk.sequence(prepared.start())?;
     let record = origin.disk.transfer(payload.submit())?;
     let barrier = origin.disk.transfer(record.submit())?;
     let (request, pending) = barrier.submit();
@@ -620,7 +697,10 @@ fn durable_publications_retain_state_after_mismatched_authority() -> Result<()> 
         )
         .map_err(|(error, _checkpoint)| error)?;
     let home = origin.disk.sequence(sequence)?;
-    let record = origin.disk.transfer(home.submit())?;
+    let ext4_core::HomeBlockCompletion::Retire(record) = origin.disk.transfer(home.submit())?
+    else {
+        return Err(Error::JournalCorrupt);
+    };
     let barrier = origin.disk.transfer(record.submit())?;
     let (request, pending) = barrier.submit();
     let publication = pending.complete(origin.disk.complete(request)?)?;
@@ -673,8 +753,7 @@ fn sparse_extension_zeroes_initialized_storage_after_interrupted_write() -> Resu
             &mut fixture.cache,
         )?;
     {
-        let ordered = fixture.disk.sequence(prepared.start())?;
-        let _payload_sequence = fixture.disk.transfer(ordered.submit())?;
+        let _payload_sequence = fixture.disk.ordered_data(prepared.start(), |_, _| Ok(()))?;
         // A crash loses preparation and publication state after data reaches its home block.
     }
     let (profile, epoch, coordinator, _mmp) =
@@ -812,9 +891,7 @@ fn check_journaled_overwrite_visibility(edit: JournaledEdit) -> Result<()> {
             &fixture.epoch,
             &mut fixture.cache,
         )?;
-    let ordered = fixture.disk.sequence(ready.start())?;
-    let payload_sequence = fixture.disk.transfer(ordered.submit())?;
-    let payload = fixture.disk.sequence(payload_sequence)?;
+    let payload = fixture.disk.sequence(ready.start())?;
     let commit_record = fixture.disk.transfer(payload.submit())?;
     let durability = fixture.disk.transfer(commit_record.submit())?;
     let (request, pending) = durability.submit();
@@ -859,7 +936,11 @@ fn check_journaled_overwrite_visibility(edit: JournaledEdit) -> Result<()> {
             )
             .map_err(|(error, _checkpoint)| error)?,
     )?;
-    let clean_record = fixture.disk.transfer(home_writes.submit())?;
+    let ext4_core::HomeBlockCompletion::Retire(clean_record) =
+        fixture.disk.transfer(home_writes.submit())?
+    else {
+        return Err(Error::JournalCorrupt);
+    };
     let clean_durability = fixture.disk.transfer(clean_record.submit())?;
     let (request, pending) = clean_durability.submit();
     let clean = pending.complete(fixture.disk.complete(request)?)?;

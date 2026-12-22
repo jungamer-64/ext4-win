@@ -130,8 +130,6 @@ pub(crate) enum DriverError {
     BufferTooSmall,
     /// Caller set-information input is shorter than its fixed structure.
     InfoLengthMismatch,
-    /// A signed file-region window cannot represent its exclusive end.
-    IntegerOverflow,
     /// The requested page-alignment observation requires a DAX volume.
     NotADaxVolume,
     /// Caller output buffer holds a partial variable payload.
@@ -255,7 +253,6 @@ impl DriverError {
             Self::NotLocked => ntstatus(0xC000_002A),
             Self::BufferTooSmall => STATUS_BUFFER_TOO_SMALL,
             Self::InfoLengthMismatch => ntstatus(0xC000_0004),
-            Self::IntegerOverflow => ntstatus(0xC000_0095),
             Self::NotADaxVolume => ntstatus(0xC000_04B1),
             Self::BufferOverflow => STATUS_BUFFER_OVERFLOW,
             Self::InvalidInfoClass => STATUS_INVALID_INFO_CLASS,

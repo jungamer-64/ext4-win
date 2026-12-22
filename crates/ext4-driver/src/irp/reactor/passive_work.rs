@@ -260,7 +260,7 @@ impl CompletionReactor {
         let envelope = self.cancel_envelopes.get(index).unwrap_or_else(|| {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
         });
-        owned.install_active_cancellation(NonNull::from(envelope));
+        owned.restore_cancel_registration(NonNull::from(envelope));
         let operation = suspended.resume_after_oplock(owned, status);
         self.set_ready_operation_event(
             index,
@@ -269,67 +269,25 @@ impl CompletionReactor {
         );
     }
 
-    /// Links one completed native work envelope into its type-separated inbox.
+    /// Publishes one completed native work envelope into its type-separated inbox.
     /// # Safety
     ///
-    /// `envelope` must be uniquely worker-owned, unlinked, nonpaged, and protected by this
+    /// `envelope` must be uniquely worker-owned, unpublished, nonpaged, and protected by this
     /// reactor's completion rundown lease.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "the work callback transfers one completed intrusive envelope under the reactor lock"
+        reason = "the work callback transfers its unique nonpaged envelope to the reactor protected by its lease"
     )]
     pub(in crate::irp) unsafe fn enqueue_passive_completion(
         reactor: NonNull<Self>,
         envelope: NonNull<PassiveWorkEnvelope>,
     ) {
         let reactor = unsafe {
-            // SAFETY: The incoming, still unlinked envelope retains this exact destination.
+            // SAFETY: The incoming, still unpublished envelope retains this exact destination.
             reactor.as_ref()
         };
-        // Acquire before the actor can reclaim the envelope and release its lease. Each retained
-        // reference requires distinct live envelope or callback storage, so this private gate
-        // cannot reach usize::MAX references. Shutdown cannot close acquisition while an
-        // unpublished envelope remains.
-        let publication = reactor
-            .completion_rundown
-            .acquire()
-            .unwrap_or_else(|_| {
-                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-            })
-            .unwrap_or_else(|| {
-                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-            });
-        let queue_lock = reactor.lock_queues();
-        let node = PassiveWorkEnvelope::node_ptr(envelope);
-        unsafe {
-            // SAFETY: The reactor lock is held and `node` is live and unlinked.
-            insert_tail_list(reactor.passive_completion_head.get(), node);
-        }
-        drop(queue_lock);
-        reactor.wake();
-        // The actor may already have reclaimed the envelope. Release only after the last
-        // destination access; teardown waits for this independent publication lease.
-        drop(publication);
-    }
-
-    /// Removes one completed passive work envelope, if present.
-    #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "the reactor lock protects the typed passive-completion intrusive list"
-    )]
-    fn pop_passive_completion(&self) -> Option<NonNull<PassiveWorkEnvelope>> {
-        let queue_lock = self.lock_queues();
-        let node = unsafe {
-            // SAFETY: The reactor lock is held for this initialized completion list.
-            remove_head_list(self.passive_completion_head.get())
-        };
-        drop(queue_lock);
-        node.map(|node| unsafe {
-            // SAFETY: The passive envelope's node is its first field.
-            PassiveWorkEnvelope::from_node(node)
-        })
+        reactor.publish_completion(&reactor.passive_inbox, envelope);
     }
 
     /// Reclaims and routes every completed native work item.
@@ -340,7 +298,7 @@ impl CompletionReactor {
     )]
     pub(super) fn drain_passive_completions(&self) -> bool {
         let mut progressed = false;
-        while let Some(envelope) = self.pop_passive_completion() {
+        while let Some(envelope) = self.passive_inbox.pop() {
             progressed = true;
             let identity = unsafe {
                 // SAFETY: Inbox ownership retains the complete envelope through this observation.
@@ -409,67 +367,25 @@ impl CompletionReactor {
         progressed
     }
 
-    /// Links one completed oplock wait into its type-separated inbox.
+    /// Publishes one completed oplock wait into its type-separated inbox.
     /// # Safety
     ///
-    /// `envelope` must be uniquely callback-owned, unlinked, nonpaged, and protected by this
+    /// `envelope` must be uniquely callback-owned, unpublished, nonpaged, and protected by this
     /// reactor's completion rundown lease.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "the FsRtl callback transfers one completed intrusive envelope under the reactor lock"
+        reason = "the FsRtl callback transfers its unique nonpaged envelope to the reactor protected by its lease"
     )]
     pub(in crate::irp) unsafe fn enqueue_oplock_completion(
         reactor: NonNull<Self>,
         envelope: NonNull<OplockEnvelope>,
     ) {
         let reactor = unsafe {
-            // SAFETY: The incoming, still unlinked envelope retains this exact destination.
+            // SAFETY: The incoming, still unpublished envelope retains this exact destination.
             reactor.as_ref()
         };
-        // Acquire before the actor can reclaim the envelope and release its lease. Each retained
-        // reference requires distinct live envelope or callback storage, so this private gate
-        // cannot reach usize::MAX references. Shutdown cannot close acquisition while an
-        // unpublished envelope remains.
-        let publication = reactor
-            .completion_rundown
-            .acquire()
-            .unwrap_or_else(|_| {
-                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-            })
-            .unwrap_or_else(|| {
-                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-            });
-        let queue_lock = reactor.lock_queues();
-        let node = OplockEnvelope::node_ptr(envelope);
-        unsafe {
-            // SAFETY: The reactor lock is held and `node` is live and unlinked.
-            insert_tail_list(reactor.oplock_completion_head.get(), node);
-        }
-        drop(queue_lock);
-        reactor.wake();
-        // The actor may already have reclaimed the envelope. Release only after the last
-        // destination access; teardown waits for this independent publication lease.
-        drop(publication);
-    }
-
-    /// Removes one completed oplock envelope, if present.
-    #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "the reactor lock protects the typed oplock-completion intrusive list"
-    )]
-    fn pop_oplock_completion(&self) -> Option<NonNull<OplockEnvelope>> {
-        let queue_lock = self.lock_queues();
-        let node = unsafe {
-            // SAFETY: The reactor lock is held for this initialized completion list.
-            remove_head_list(self.oplock_completion_head.get())
-        };
-        drop(queue_lock);
-        node.map(|node| unsafe {
-            // SAFETY: The oplock envelope's node is its first field.
-            OplockEnvelope::from_node(node)
-        })
+        reactor.publish_completion(&reactor.oplock_inbox, envelope);
     }
 
     /// Restores actor ownership and detaches the exact FsRtl publication before envelope reclaim.
@@ -496,7 +412,7 @@ impl CompletionReactor {
     )]
     pub(super) fn drain_oplock_completions(&self) -> bool {
         let mut progressed = false;
-        while let Some(envelope) = self.pop_oplock_completion() {
+        while let Some(envelope) = self.oplock_inbox.pop() {
             progressed = true;
             let identity = unsafe {
                 // SAFETY: Inbox ownership retains the complete envelope through this observation.

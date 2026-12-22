@@ -9,27 +9,20 @@ pub(super) enum DurabilityStep<Phase, Done> {
 }
 
 impl CommitIoPhase {
-    /// Advances ordered data before the filesystem flush, even for a metadata-only mutation.
-    pub(super) fn ordered(
-        sequence: StorageRequestSequence<OrderedDataDurability>,
-    ) -> (StorageRequest, Self) {
-        match sequence.advance() {
-            StorageRequestSequenceStep::Submit { request, suspended } => {
-                (request, Self::OrderedWrite { pending: suspended })
-            }
-            StorageRequestSequenceStep::Finished(next) => {
-                let (request, pending) = next.submit();
-                (request, Self::OrderedFlush { pending })
-            }
-        }
-    }
-
-    fn journal(
+    /// Explicit fences in the precommit plan separate independent write groups.
+    pub(super) fn precommit(
         sequence: StorageRequestSequence<JournalPayloadDurability>,
     ) -> (StorageRequest, Self) {
         match sequence.advance() {
             StorageRequestSequenceStep::Submit { request, suspended } => {
-                (request, Self::JournalWrite { pending: suspended })
+                let phase = if matches!(request, StorageRequest::Flush { .. }) {
+                    Self::PrecommitFlush { pending: suspended }
+                } else {
+                    Self::PrecommitWrite {
+                        pending: suspended.into(),
+                    }
+                };
+                (request, phase)
             }
             StorageRequestSequenceStep::Finished(next) => {
                 let (request, pending) = next.submit();
@@ -40,10 +33,7 @@ impl CommitIoPhase {
 
     /// Only an accepted write, not a barrier completion, confirms an ordinary pre-visibility effect.
     pub(super) const fn writes(&self) -> bool {
-        matches!(
-            self,
-            Self::OrderedWrite { .. } | Self::JournalWrite { .. } | Self::CommitWrite { .. }
-        )
+        matches!(self, Self::PrecommitWrite { .. } | Self::CommitWrite { .. })
     }
 
     /// Consumes exactly one matching transfer and advances the ordered journal protocol.
@@ -54,10 +44,8 @@ impl CommitIoPhase {
         completion: ext4_core::StorageCompletion,
     ) -> ext4_core::Result<DurabilityStep<Self, DurableMutation>> {
         let (request, phase) = match self {
-            Self::OrderedWrite { pending } => Self::ordered(pending.complete(completion)?),
-            Self::OrderedFlush { pending } | Self::JournalWrite { pending } => {
-                Self::journal(pending.complete(completion)?)
-            }
+            Self::PrecommitWrite { pending } => Self::precommit(pending.complete(completion)?),
+            Self::PrecommitFlush { pending } => Self::precommit(pending.complete(completion)?),
             Self::JournalFlush { pending } => {
                 let (request, pending) = pending.complete(completion)?.submit();
                 (request, Self::CommitWrite { pending })
@@ -80,9 +68,12 @@ impl CheckpointIoPhase {
         sequence: StorageRequestSequence<HomeBlockDurability>,
     ) -> (StorageRequest, Self) {
         match sequence.advance() {
-            StorageRequestSequenceStep::Submit { request, suspended } => {
-                (request, Self::HomeWrite { pending: suspended })
-            }
+            StorageRequestSequenceStep::Submit { request, suspended } => (
+                request,
+                Self::HomeWrite {
+                    pending: suspended.into(),
+                },
+            ),
             StorageRequestSequenceStep::Finished(next) => {
                 let (request, pending) = next.submit();
                 (request, Self::HomeFlush { pending })
@@ -110,7 +101,13 @@ impl CheckpointIoPhase {
         let (request, phase) = match self {
             Self::HomeWrite { pending } => Self::home(pending.complete(completion)?),
             Self::HomeFlush { pending } => {
-                let (request, pending) = pending.complete(completion)?.submit();
+                let retire = match pending.complete(completion)? {
+                    HomeBlockCompletion::Checkpointed(publication) => {
+                        return Ok(DurabilityStep::Finished(publication));
+                    }
+                    HomeBlockCompletion::Retire(retire) => retire,
+                };
+                let (request, pending) = retire.submit();
                 (request, Self::CleanWrite { pending })
             }
             Self::CleanWrite { pending } => {

@@ -270,6 +270,10 @@ const NATIVE_ORACLES: &[(&str, &str)] = &[
         "native requestor token retention and cancellation contract",
     ),
     (
+        "storage_submission.tests.c",
+        "native lower call rundown, media publication and critical region balance",
+    ),
+    (
         "stream_metadata.tests.c",
         "native conditional header publication and pending Cc size projection contract",
     ),

@@ -125,15 +125,6 @@ pub(super) enum EncryptedBlockBase {
     ZeroedPlaintext,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-/// Byte range write staged for ordered data or metadata persistence.
-pub(super) struct RangeWrite {
-    /// Absolute device byte offset.
-    pub(super) offset: ByteOffset,
-    /// Bytes to write at the offset.
-    pub(super) bytes: Vec<u8>,
-}
-
 /// A byte image owned by one physical block for the lifetime of its allocation.
 ///
 /// Ordered ranges stay within that block; journaled ranges cover it completely. Block release
@@ -526,6 +517,7 @@ impl MetadataMutation<'_, '_> {
 
     /// Revokes every staged representation whose owning physical block has been released.
     pub(super) fn release_block_images(&mut self, block: BlockAddress) {
+        self.released_storage = true;
         self.file_writes.retain(|write| write.block != block);
         self.directory_updates.discard(block);
         self.extent_updates.discard(block);

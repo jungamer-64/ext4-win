@@ -10,12 +10,13 @@ use ext4_core::{
 use wdk_sys::NTSTATUS;
 
 use crate::irp::lower::{
-    AlignedTransferBuffer, CompletedLowerIrp, LowerOperation, LowerTransferMethod,
+    AlignedTransferBuffer, CompletedLowerIrp, LowerBuffer, LowerOperation, LowerPayload,
+    LowerTransferMethod,
 };
 #[cfg(not(test))]
 use crate::irp::lower::{
     CompletionRundownLease, LowerBuildError, LowerCompletionRoute, LowerIrpTransfer,
-    PreparedLowerIrp,
+    PreparedLowerIrp, StorageIrps,
 };
 use crate::kernel::status::{DriverError, DriverResult, STATUS_RETRY};
 use crate::memory;
@@ -36,6 +37,8 @@ unsafe extern "system" {
 }
 
 mod control;
+#[cfg(not(test))]
+pub(crate) use control::ControlTransfer;
 pub(crate) use control::{DeviceControlCommand, DeviceControlCompletion, DeviceControlKind};
 
 /// Retryable lower status `STATUS_DEVICE_BUSY`.
@@ -617,6 +620,60 @@ struct SectorData {
     buffer: alloc::vec::Vec<u8>,
     /// Sector span computed while the logical range is immutable.
     coverage: CoveredTransfer,
+    /// Absent only for an exact sector range whose original allocation meets the device mask.
+    scratch: Option<AlignedTransferBuffer>,
+}
+
+impl SectorData {
+    /// The allocation belongs to the pending core request and stays nonpaged until
+    /// native release. Address alignment is independent of logical sector coverage.
+    /// # Errors
+    /// Returns the unmodified source on an invalid device span or failed scratch allocation.
+    fn prepare(
+        device: LowerStorageDevice,
+        target: StorageTarget,
+        offset: ByteOffset,
+        buffer: alloc::vec::Vec<u8>,
+    ) -> Result<Self, (DriverError, alloc::vec::Vec<u8>)> {
+        let coverage = match device.cover(offset, buffer.len()) {
+            Ok(span) => span,
+            Err(error) => return Err((error, buffer)),
+        };
+        let scratch = if coverage.is_complete_sector_range()
+            && buffer
+                .as_ptr()
+                .addr()
+                .is_multiple_of(device.buffer_alignment)
+        {
+            None
+        } else {
+            match AlignedTransferBuffer::try_zeroed(coverage.transfer_len, device.buffer_alignment)
+            {
+                Ok(storage) => Some(storage),
+                Err(error) => return Err((error, buffer)),
+            }
+        };
+        Ok(Self {
+            target,
+            offset,
+            buffer,
+            coverage,
+            scratch,
+        })
+    }
+
+    /// # Errors
+    /// A mismatched issued span cannot be patched for write submission.
+    fn stage_write(&mut self) -> DriverResult<()> {
+        if let Some(image) = &mut self.scratch {
+            let destination = image
+                .as_mut_slice()
+                .get_mut(self.coverage.requested_range())
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            memory::copy_exact(destination, &self.buffer)?;
+        }
+        Ok(())
+    }
 }
 
 /// A successful pre-read replaces only the requested subrange before submission.
@@ -659,37 +716,28 @@ enum TransferPhase {
 }
 
 impl TransferPhase {
-    /// Prepares scratch storage before consuming the core allocation. Only full-sector writes
-    /// can initialize the lower image without first observing the surrounding bytes.
+    /// Full-sector writes can be issued immediately even when virtual address
+    /// alignment requires a separate image. Partial writes must read the edges first.
     /// # Errors
-    /// A verification effect, invalid sector span, or unavailable aligned image returns
-    /// the unsubmitted logical request with its original buffer.
+    /// An invalid origin, span or unavailable backing returns the unsubmitted request.
     fn prepare(
         device: LowerStorageDevice,
         request: StorageRequest,
         origin: StorageOrigin,
-    ) -> Result<(Self, AlignedTransferBuffer), (DriverError, StorageRequest)> {
-        let target = request.target();
-        let allocate = |offset, length| -> DriverResult<_> {
-            let coverage = device.cover(offset, length)?;
-            let transfer =
-                AlignedTransferBuffer::try_zeroed(coverage.transfer_len, device.buffer_alignment)?;
-            Ok((coverage, transfer))
-        };
+    ) -> Result<Self, (DriverError, StorageRequest)> {
         match (origin, request) {
             (
                 origin,
                 StorageRequest::Read {
                     scope,
+                    target,
                     offset,
                     buffer,
-                    ..
                 },
             ) => {
-                let (coverage, transfer) = match allocate(offset, buffer.len()) {
-                    Ok(pair) => pair,
-                    Err(error) => {
-                        return Err((
+                let data = SectorData::prepare(device, target, offset, buffer).map_err(
+                    |(error, buffer)| {
+                        (
                             error,
                             StorageRequest::Read {
                                 scope,
@@ -697,66 +745,51 @@ impl TransferPhase {
                                 offset,
                                 buffer,
                             },
-                        ));
-                    }
-                };
-                let data = SectorData {
+                        )
+                    },
+                )?;
+                Ok(Self::Read {
+                    origin,
+                    scope,
+                    data,
+                })
+            }
+            (
+                StorageOrigin::Volume(authority),
+                StorageRequest::Write {
                     target,
                     offset,
                     buffer,
-                    coverage,
+                },
+            ) => {
+                let reject = |(error, buffer)| {
+                    (
+                        error,
+                        StorageRequest::Write {
+                            target,
+                            offset,
+                            buffer,
+                        },
+                    )
                 };
-                Ok((
-                    Self::Read {
-                        origin,
-                        scope,
-                        data,
-                    },
-                    transfer,
-                ))
-            }
-            (StorageOrigin::Volume(authority), StorageRequest::Write { offset, buffer, .. }) => {
-                let image = allocate(offset, buffer.len()).and_then(|(coverage, mut transfer)| {
-                    let phase = if coverage.is_complete_sector_range() {
-                        memory::copy_exact(transfer.as_mut_slice(), &buffer)?;
-                        WritePhase::SubmitImage
-                    } else {
-                        WritePhase::ReadSectors
-                    };
-                    Ok((coverage, transfer, phase))
-                });
-                let (coverage, transfer, phase) = match image {
-                    Ok(image) => image,
-                    Err(error) => {
-                        return Err((
-                            error,
-                            StorageRequest::Write {
-                                target,
-                                offset,
-                                buffer,
-                            },
-                        ));
+                let mut data =
+                    SectorData::prepare(device, target, offset, buffer).map_err(reject)?;
+                let phase = if data.coverage.is_complete_sector_range() {
+                    if let Err(error) = data.stage_write() {
+                        return Err(reject((error, data.buffer)));
                     }
+                    WritePhase::SubmitImage
+                } else {
+                    WritePhase::ReadSectors
                 };
-                let data = SectorData {
-                    target,
-                    offset,
-                    buffer,
-                    coverage,
-                };
-                Ok((
-                    Self::Write {
-                        authority,
-                        data,
-                        phase,
-                    },
-                    transfer,
-                ))
+                Ok(Self::Write {
+                    authority,
+                    data,
+                    phase,
+                })
             }
-            (StorageOrigin::Volume(authority), request @ StorageRequest::Flush { .. }) => {
-                AlignedTransferBuffer::try_zeroed(0, 1)
-                    .map(|transfer| (Self::Flush { authority, target }, transfer))
-                    .map_err(|error| (error, request))
+            (StorageOrigin::Volume(authority), StorageRequest::Flush { target }) => {
+                Ok(Self::Flush { authority, target })
             }
             (StorageOrigin::VerifyMedia, request) => {
                 Err((DriverError::InvalidDeviceRequest, request))
@@ -880,6 +913,27 @@ pub struct StorageCommand<O> {
     attempt: Attempt,
 }
 
+#[expect(
+    unsafe_code,
+    reason = "lower transfers retain a pointer to the command's nonpaged allocation"
+)]
+// SAFETY: SectorData owns both the core Vec and any covering image in the driver
+// allocator. Only scheduler state is examined during authorization, and neither
+// buffer is read, reallocated or freed until the private IRP is retired.
+unsafe impl<O> LowerPayload for StorageCommand<O> {
+    fn lower_buffer(&mut self) -> LowerBuffer<'_> {
+        match &mut self.phase {
+            TransferPhase::Read { data, .. } | TransferPhase::Write { data, .. } => {
+                match &mut data.scratch {
+                    None => LowerBuffer::Direct(&mut data.buffer),
+                    Some(image) => LowerBuffer::Aligned(image),
+                }
+            }
+            TransferPhase::Flush { .. } => LowerBuffer::Empty,
+        }
+    }
+}
+
 impl<O> StorageCommand<O> {
     /// Borrows scheduler metadata without exposing the transfer or its mutable bytes.
     pub(crate) const fn suspended(&self) -> &O {
@@ -918,29 +972,10 @@ impl<O> StorageCommandBuildError<O> {
     }
 }
 
-/// Fully prepared lower transfer before private-IRP construction.
-#[derive(Debug)]
-pub struct PreparedStorageCommand<O> {
-    /// Command moved into the stable completion envelope.
-    command: StorageCommand<O>,
-    /// Stable aligned transfer allocation.
-    transfer: AlignedTransferBuffer,
-}
-
-impl<O> PreparedStorageCommand<O> {
-    /// Recovers the command when rundown closes before private IRP construction.
-    pub(crate) fn into_command(self) -> StorageCommand<O> {
-        self.command
-    }
-
-    /// Scheduler policy follows the operation through both halves of a partial write.
-    pub(crate) const fn suspended(&self) -> &O {
-        self.command.suspended()
-    }
-
+impl<O> StorageCommand<O> {
     /// Only the actual write or flush crosses the effect cancellation boundary.
     pub(crate) const fn is_effect_bearing(&self) -> bool {
-        !self.command.is_read_phase()
+        !self.is_read_phase()
     }
 
     /// # Errors
@@ -963,15 +998,12 @@ impl<O> PreparedStorageCommand<O> {
             }
         };
         match TransferPhase::prepare(device, request, origin) {
-            Ok((phase, transfer)) => Ok(Self {
-                command: StorageCommand {
-                    completion_owner: devices.completion_owner,
-                    device,
-                    suspended,
-                    phase,
-                    attempt: Attempt::Initial,
-                },
-                transfer,
+            Ok(phase) => Ok(Self {
+                completion_owner: devices.completion_owner,
+                device,
+                suspended,
+                phase,
+                attempt: Attempt::Initial,
             }),
             Err((error, request)) => Err(StorageCommandBuildError {
                 error,
@@ -995,25 +1027,26 @@ impl<O> PreparedStorageCommand<O> {
         self,
         destination: R,
         rundown: CompletionRundownLease,
+        reserve: &StorageIrps,
     ) -> Result<PreparedLowerIrp<StorageCommand<O>, R>, LowerBuildError<StorageCommand<O>>>
     where
         O: Send + 'static,
         R: LowerCompletionRoute<StorageCommand<O>>,
     {
-        let device = self.command.device;
-        let (offset, _) = self.command.phase.lower_range();
+        let device = self.device;
+        let (offset, _) = self.phase.lower_range();
         PreparedLowerIrp::try_new(
-            self.command.completion_owner,
+            self.completion_owner,
             LowerIrpTransfer::new(
                 device.device,
-                self.command.phase.operation(),
+                self.phase.operation(),
                 device.transfer_method,
                 offset,
-                self.transfer,
             ),
-            self.command,
+            self,
             destination,
             rundown,
+            Some(reserve),
         )
     }
 }
@@ -1062,8 +1095,6 @@ pub enum StorageRetryPolicy {
 pub struct FailedStorageCommand<O> {
     /// Original command and suspended operation.
     command: StorageCommand<O>,
-    /// Reusable aligned buffer; each retry still constructs a fresh private IRP.
-    transfer: AlignedTransferBuffer,
     /// Raw lower status.
     status: NTSTATUS,
     /// Raw lower information length.
@@ -1156,13 +1187,7 @@ impl<O> FailedStorageCommand<O> {
             return StorageRetryDecision::Terminal(self);
         }
         self.command.attempt = attempt;
-        if read {
-            self.transfer.as_mut_slice().fill(0);
-        }
-        let prepared = PreparedStorageCommand {
-            command: self.command,
-            transfer: self.transfer,
-        };
+        let prepared = self.command;
         if verify {
             StorageRetryDecision::Verify(VerifyingStorageCommand { prepared })
         } else {
@@ -1176,7 +1201,7 @@ impl<O> FailedStorageCommand<O> {
 pub enum StorageRetryDecision<O> {
     /// A guaranteed pre-I/O gate must verify this mounted association before any resubmission.
     Verify(VerifyingStorageCommand<O>),
-    /// A fixed timer must issue one permit before a fresh private IRP can be built.
+    /// A fixed timer must issue one permit before another private IRP can be submitted.
     Retry(RetryingStorageCommand<O>),
     /// Retry is forbidden or exhausted; failure classification owns the command.
     Terminal(FailedStorageCommand<O>),
@@ -1189,13 +1214,13 @@ pub enum StorageRetryDecision<O> {
 #[derive(Debug)]
 pub struct VerifyingStorageCommand<O> {
     /// Retained transfer awaiting same-media confirmation and current session admission.
-    prepared: PreparedStorageCommand<O>,
+    prepared: StorageCommand<O>,
 }
 
 impl<O> VerifyingStorageCommand<O> {
     /// Revalidate the logical operation even if the failed IRP was only its sector pre-read.
     pub(crate) const fn requirement(&self) -> StorageRequirement {
-        match self.prepared.command.phase {
+        match self.prepared.phase {
             TransferPhase::Read { .. } => StorageRequirement::MediaRead,
             TransferPhase::Write { .. } | TransferPhase::Flush { .. } => {
                 StorageRequirement::Durability
@@ -1205,11 +1230,11 @@ impl<O> VerifyingStorageCommand<O> {
 
     /// Recovery after cancellation or failed verification consumes the pending retry.
     pub(crate) fn into_parts(self) -> (O, StorageRequest) {
-        self.prepared.command.into_parts()
+        self.prepared.into_parts()
     }
 
     /// Releases the reserved attempt after the mounted association has been revalidated.
-    pub(crate) fn verified(self) -> PreparedStorageCommand<O> {
+    pub(crate) fn verified(self) -> StorageCommand<O> {
         self.prepared
     }
 }
@@ -1218,7 +1243,7 @@ impl<O> VerifyingStorageCommand<O> {
 #[derive(Debug)]
 pub struct RetryingStorageCommand<O> {
     /// Scratch reads are cleared before parking. Writes preserve the complete sector image.
-    prepared: PreparedStorageCommand<O>,
+    prepared: StorageCommand<O>,
     /// Delay for this attempt, including earlier verification attempts in the budget.
     delay: StorageRetryDelay,
 }
@@ -1237,11 +1262,11 @@ impl<O> RetryingStorageCommand<O> {
 
     /// Cancels an unsubmitted retry while preserving the suspended operation.
     pub(crate) fn into_parts(self) -> (O, StorageRequest) {
-        self.prepared.command.into_parts()
+        self.prepared.into_parts()
     }
 
     /// Releases the reserved attempt after the matching timer has fired.
-    pub(crate) fn permitted(self) -> PreparedStorageCommand<O> {
+    pub(crate) fn permitted(self) -> StorageCommand<O> {
         self.prepared
     }
 }
@@ -1250,7 +1275,7 @@ impl<O> RetryingStorageCommand<O> {
 #[derive(Debug)]
 pub enum StorageCommandStep<O> {
     /// Submit the write half of a successful read-modify-write command immediately.
-    SubmitNext(PreparedStorageCommand<O>),
+    SubmitNext(StorageCommand<O>),
     /// Deliver one concrete successful core completion to the suspended operation.
     Complete {
         /// Suspended operation.
@@ -1269,40 +1294,39 @@ impl<O> CompletedLowerIrp<StorageCommand<O>> {
     pub fn advance(self) -> DriverResult<StorageCommandStep<O>> {
         let Self {
             suspended: mut command,
-            mut transfer,
             status,
             information,
         } = self;
         if status < wdk_sys::STATUS_SUCCESS || information != command.phase.lower_range().1 {
+            // A failed or short read can have modified the original allocation.
+            // Retain the physical progress count but expose no unverified bytes to
+            // either retry or terminal recovery. A sector pre-read clears scratch only.
+            if command.is_read_phase() {
+                command.lower_buffer().into_bytes().fill(0);
+            }
             return Ok(StorageCommandStep::Failed(FailedStorageCommand {
                 command,
-                transfer,
                 status,
                 information,
             }));
         }
         match &mut command.phase {
             TransferPhase::Read { data, .. } => {
-                let source = transfer
-                    .as_slice()
-                    .get(data.coverage.requested_range())
-                    .ok_or(DriverError::InternalInvariantViolation)?;
-                memory::copy_exact(&mut data.buffer, source)?;
+                if let Some(transfer) = &data.scratch {
+                    let source = transfer
+                        .as_slice()
+                        .get(data.coverage.requested_range())
+                        .ok_or(DriverError::InternalInvariantViolation)?;
+                    memory::copy_exact(&mut data.buffer, source)?;
+                }
             }
             TransferPhase::Write { data, phase, .. }
                 if matches!(phase, WritePhase::ReadSectors) =>
             {
-                let destination = transfer
-                    .as_mut_slice()
-                    .get_mut(data.coverage.requested_range())
-                    .ok_or(DriverError::InternalInvariantViolation)?;
-                memory::copy_exact(destination, &data.buffer)?;
+                data.stage_write()?;
                 *phase = WritePhase::SubmitImage;
                 command.attempt = Attempt::Initial;
-                return Ok(StorageCommandStep::SubmitNext(PreparedStorageCommand {
-                    command,
-                    transfer,
-                }));
+                return Ok(StorageCommandStep::SubmitNext(command));
             }
             TransferPhase::Write { .. } | TransferPhase::Flush { .. } => {}
         }
@@ -1337,6 +1361,7 @@ pub fn failed_unsubmitted_request(request: StorageRequest, error: Error) -> Stor
     reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
 )]
 mod tests {
+    use crate::irp::lower::LowerPayload;
     #[expect(
         unsafe_code,
         reason = "the native handle oracle changes only close protection on its uniquely retained test handle"
@@ -1458,9 +1483,9 @@ mod tests {
 
     use super::{
         DeviceControlCommand, DeviceControlCompletion, FailedStorageCommand, LowerStorageDevice,
-        MountedStorageRoute, PreparedStorageCommand, STATUS_CRC_ERROR, STATUS_DEVICE_BUSY,
-        STATUS_IO_TIMEOUT, StorageCommandStep, StorageFailureClass, StorageOrigin,
-        StorageRequirement, StorageRetryDecision, StorageRetryDelay, StorageRetryPolicy, VolumeIo,
+        MountedStorageRoute, STATUS_CRC_ERROR, STATUS_DEVICE_BUSY, STATUS_IO_TIMEOUT,
+        StorageCommand, StorageCommandStep, StorageFailureClass, StorageOrigin, StorageRequirement,
+        StorageRetryDecision, StorageRetryDelay, StorageRetryPolicy, VolumeIo,
         failed_unsubmitted_request,
     };
     use crate::irp::lower::{CompletedLowerIrp, LowerOperation};
@@ -1642,14 +1667,13 @@ mod tests {
     }
 
     fn failed_command(
-        prepared: PreparedStorageCommand<u64>,
+        prepared: StorageCommand<u64>,
         status: wdk_sys::NTSTATUS,
         information: usize,
     ) -> Option<FailedStorageCommand<u64>> {
-        let PreparedStorageCommand { command, transfer } = prepared;
+        let command = prepared;
         let completed = CompletedLowerIrp {
             suspended: command,
-            transfer,
             status,
             information,
         };
@@ -1707,7 +1731,7 @@ mod tests {
                 offset: ByteOffset::new(1024),
                 buffer: vec![0; 1024],
             };
-            let prepared = PreparedStorageCommand::prepare(
+            let prepared = StorageCommand::prepare(
                 fixture.devices,
                 StorageOrigin::VerifyMedia,
                 request,
@@ -1718,10 +1742,7 @@ mod tests {
                 return;
             };
             assert!(!prepared.is_effect_bearing());
-            assert_eq!(
-                prepared.command.phase.operation(),
-                LowerOperation::VerifyRead
-            );
+            assert_eq!(prepared.phase.operation(), LowerOperation::VerifyRead);
             let Some(failed) = failed_command(prepared, status, 0) else {
                 return;
             };
@@ -1749,7 +1770,7 @@ mod tests {
             offset: ByteOffset::new(0),
             buffer: vec![0x5a; 512],
         };
-        let prepared = PreparedStorageCommand::prepare(
+        let prepared = StorageCommand::prepare(
             fixture.devices,
             StorageOrigin::Volume(VolumeIo::Mounted),
             request,
@@ -1770,9 +1791,14 @@ mod tests {
                 return;
             };
             assert_eq!(gate.requirement(), StorageRequirement::Durability);
-            let next = gate.verified();
-            assert_eq!(next.command.phase.operation(), LowerOperation::Write);
-            assert!(next.transfer.as_slice().iter().all(|byte| *byte == 0x5a));
+            let mut next = gate.verified();
+            assert_eq!(next.phase.operation(), LowerOperation::Write);
+            assert!(
+                next.lower_buffer()
+                    .into_bytes()
+                    .iter()
+                    .all(|byte| *byte == 0x5a)
+            );
             prepared = next;
         }
         let Some(failed) = failed_command(prepared, wdk_sys::STATUS_VERIFY_REQUIRED, 0) else {
@@ -1790,7 +1816,7 @@ mod tests {
             offset: ByteOffset::new(0),
             buffer: vec![0x7f; 512],
         };
-        let Ok(prepared) = PreparedStorageCommand::prepare(
+        let Ok(prepared) = StorageCommand::prepare(
             fixture.devices,
             StorageOrigin::Volume(VolumeIo::Mounted),
             request,
@@ -1818,7 +1844,7 @@ mod tests {
             offset: ByteOffset::new(0),
             buffer: vec![0; 512],
         };
-        let Ok(prepared) = PreparedStorageCommand::prepare(
+        let Ok(prepared) = StorageCommand::prepare(
             fixture.devices,
             StorageOrigin::Volume(VolumeIo::Mounted),
             request,
@@ -1855,7 +1881,7 @@ mod tests {
             offset: ByteOffset::new(1024),
             buffer: vec![0; 1024],
         };
-        let prepared = PreparedStorageCommand::prepare(
+        let prepared = StorageCommand::prepare(
             fixture.devices,
             StorageOrigin::Volume(VolumeIo::MountRecovery),
             request,
@@ -1865,10 +1891,7 @@ mod tests {
         let Ok(prepared) = prepared else {
             return;
         };
-        assert_eq!(
-            prepared.command.phase.operation(),
-            LowerOperation::VerifyRead
-        );
+        assert_eq!(prepared.phase.operation(), LowerOperation::VerifyRead);
         let Some(failed) = failed_command(prepared, wdk_sys::STATUS_VERIFY_REQUIRED, 0) else {
             panic!("missing recovery read failure");
         };
@@ -1881,7 +1904,7 @@ mod tests {
             offset: ByteOffset::new(1),
             buffer: vec![0x33; 7],
         };
-        let Ok(prepared) = PreparedStorageCommand::prepare(
+        let Ok(prepared) = StorageCommand::prepare(
             fixture.devices,
             StorageOrigin::Volume(VolumeIo::MountRecovery),
             request,
@@ -1889,32 +1912,25 @@ mod tests {
         ) else {
             panic!("invalid recovery fixture");
         };
-        assert_eq!(
-            prepared.command.phase.operation(),
-            LowerOperation::VerifyRead
-        );
-        let PreparedStorageCommand {
-            command,
-            mut transfer,
-        } = prepared;
-        transfer.as_mut_slice().fill(0x55);
+        assert_eq!(prepared.phase.operation(), LowerOperation::VerifyRead);
+        let mut command = prepared;
+        command.lower_buffer().into_bytes().fill(0x55);
         let completed = CompletedLowerIrp {
             suspended: command,
-            transfer,
             status: wdk_sys::STATUS_SUCCESS,
             information: 512,
         };
-        let Ok(StorageCommandStep::SubmitNext(next)) = completed.advance() else {
+        let Ok(StorageCommandStep::SubmitNext(mut next)) = completed.advance() else {
             panic!("missing recovery write phase");
         };
-        assert_eq!(next.command.phase.operation(), LowerOperation::MountWrite);
+        assert_eq!(next.phase.operation(), LowerOperation::MountWrite);
         assert!(next.is_effect_bearing());
-        assert_eq!(next.transfer.as_slice().first(), Some(&0x55));
+        assert_eq!(next.lower_buffer().into_bytes().first(), Some(&0x55));
         assert_eq!(
-            next.transfer.as_slice().get(1..8),
+            next.lower_buffer().into_bytes().get(1..8),
             Some([0x33; 7].as_slice())
         );
-        assert_eq!(next.transfer.as_slice().get(8), Some(&0x55));
+        assert_eq!(next.lower_buffer().into_bytes().get(8), Some(&0x55));
     }
 
     fn aligned_write() -> StorageRequest {
@@ -1934,13 +1950,99 @@ mod tests {
         }
     }
 
+    #[test]
+    fn exact_sector_transfers_return_the_original_allocation() -> Result<(), DriverError> {
+        let mut fixture = storage_fixture().ok_or(DriverError::InsufficientResources)?;
+        for alignment in [1, 512] {
+            fixture.devices.filesystem.buffer_alignment = alignment;
+            for request in [aligned_read(), aligned_write()] {
+                let (original, read) = match &request {
+                    StorageRequest::Read { buffer, .. } => (buffer.as_ptr(), true),
+                    StorageRequest::Write { buffer, .. } => (buffer.as_ptr(), false),
+                    StorageRequest::Flush { .. } => {
+                        return Err(DriverError::InternalInvariantViolation);
+                    }
+                };
+                let mut command = StorageCommand::prepare(
+                    fixture.devices,
+                    StorageOrigin::Volume(VolumeIo::Mounted),
+                    request,
+                    19_u64,
+                )
+                .map_err(|failure| failure.into_parts().0)?;
+                let image = command.lower_buffer().into_bytes();
+                assert_eq!(image.len(), 512);
+                assert!(image.as_ptr().addr().is_multiple_of(alignment));
+                assert_eq!(
+                    image.as_ptr() == original,
+                    original.addr().is_multiple_of(alignment)
+                );
+                if read {
+                    image.fill(0xc3);
+                } else {
+                    assert_eq!(image, &[0xc3; 512]);
+                }
+                let completed = CompletedLowerIrp {
+                    suspended: command,
+                    status: wdk_sys::STATUS_SUCCESS,
+                    information: 512,
+                };
+                let StorageCommandStep::Complete {
+                    suspended,
+                    completion,
+                } = completed.advance()?
+                else {
+                    return Err(DriverError::InternalInvariantViolation);
+                };
+                assert_eq!(suspended, 19);
+                let (transfer, count, result) = completion.into_parts();
+                assert_eq!(count, 512);
+                assert!(result.is_ok());
+                let buffer = match (transfer, read) {
+                    (ext4_core::CompletedStorageTransfer::Read { buffer, .. }, true)
+                    | (ext4_core::CompletedStorageTransfer::Write { buffer, .. }, false) => buffer,
+                    _ => return Err(DriverError::InternalInvariantViolation),
+                };
+                assert_eq!(buffer.as_ptr(), original);
+                assert_eq!(buffer, [0xc3; 512]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn short_direct_read_reports_progress_without_returning_unverified_bytes()
+    -> Result<(), DriverError> {
+        let mut fixture = storage_fixture().ok_or(DriverError::InsufficientResources)?;
+        fixture.devices.filesystem.buffer_alignment = 1;
+        let mut command = StorageCommand::prepare(
+            fixture.devices,
+            StorageOrigin::Volume(VolumeIo::Mounted),
+            aligned_read(),
+            12_u64,
+        )
+        .map_err(|failure| failure.into_parts().0)?;
+        command.lower_buffer().into_bytes().fill(0x55);
+        let failed = failed_command(command, wdk_sys::STATUS_SUCCESS, 7)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        assert_eq!(failed.information, 7);
+        let (owner, request, class) = failed.into_failure();
+        assert_eq!(owner, 12);
+        assert_eq!(class, StorageFailureClass::Terminal);
+        let StorageRequest::Read { buffer, .. } = request else {
+            return Err(DriverError::InternalInvariantViolation);
+        };
+        assert_eq!(buffer, [0; 512]);
+        Ok(())
+    }
+
     fn failed_transfer(
         fixture: &StorageFixture,
         request: StorageRequest,
         status: wdk_sys::NTSTATUS,
         information: usize,
     ) -> Result<FailedStorageCommand<u64>, DriverError> {
-        let prepared = PreparedStorageCommand::prepare(
+        let prepared = StorageCommand::prepare(
             fixture.devices,
             StorageOrigin::Volume(VolumeIo::Mounted),
             request,
@@ -1998,14 +2100,14 @@ mod tests {
             offset: ByteOffset::new(513),
             buffer: vec![0x42; 2],
         };
-        let mut read = PreparedStorageCommand::prepare(
+        let mut read = StorageCommand::prepare(
             fixture.devices,
             StorageOrigin::Volume(VolumeIo::Mounted),
             request,
             17_u64,
         )
         .map_err(|error| error.into_parts().0)?;
-        read.transfer.as_mut_slice().fill(0xa1);
+        read.lower_buffer().into_bytes().fill(0xa1);
         let failure = failed_command(read, wdk_sys::STATUS_VERIFY_REQUIRED, 0)
             .ok_or(DriverError::InternalInvariantViolation)?;
         let StorageRetryDecision::Verify(gate) = failure.into_retry(StorageRetryPolicy::Classified)
@@ -2015,8 +2117,8 @@ mod tests {
         assert_eq!(gate.requirement(), StorageRequirement::Durability);
         let mut read = gate.verified();
         assert!(!read.is_effect_bearing());
-        assert_eq!(read.transfer.as_slice(), &[0; 512]);
-        read.transfer.as_mut_slice().fill(0x17);
+        assert_eq!(read.lower_buffer().into_bytes(), &[0; 512]);
+        read.lower_buffer().into_bytes().fill(0x17);
         let failure = failed_command(read, STATUS_IO_TIMEOUT, 7)
             .ok_or(DriverError::InternalInvariantViolation)?;
         let StorageRetryDecision::Retry(timer) = failure.into_retry(StorageRetryPolicy::Classified)
@@ -2024,16 +2126,12 @@ mod tests {
             return Err(DriverError::InternalInvariantViolation);
         };
         assert_eq!(timer.delay(), StorageRetryDelay::HundredMilliseconds);
-        let PreparedStorageCommand {
-            command,
-            mut transfer,
-        } = timer.permitted();
+        let mut command = timer.permitted();
         assert_eq!(command.phase.operation(), LowerOperation::Read);
-        assert_eq!(transfer.as_slice(), &[0; 512]);
-        transfer.as_mut_slice().fill(0x71);
+        assert_eq!(command.lower_buffer().into_bytes(), &[0; 512]);
+        command.lower_buffer().into_bytes().fill(0x71);
         let completed = CompletedLowerIrp {
             suspended: command,
-            transfer,
             status: wdk_sys::STATUS_SUCCESS,
             information: 512,
         };
@@ -2047,13 +2145,13 @@ mod tests {
             return Err(DriverError::InternalInvariantViolation);
         };
         assert_eq!(timer.delay(), StorageRetryDelay::TenMilliseconds);
-        let write = timer.permitted();
+        let mut write = timer.permitted();
         assert!(write.is_effect_bearing());
-        assert_eq!(write.command.phase.operation(), LowerOperation::Write);
+        assert_eq!(write.phase.operation(), LowerOperation::Write);
         let mut image = [0x71; 512];
         image[1] = 0x42;
         image[2] = 0x42;
-        assert_eq!(write.transfer.as_slice(), &image);
+        assert_eq!(write.lower_buffer().into_bytes(), &image);
         let failure = failed_command(write, STATUS_IO_TIMEOUT, 7)
             .ok_or(DriverError::InternalInvariantViolation)?;
         let StorageRetryDecision::Terminal(failure) =
@@ -2078,7 +2176,7 @@ mod tests {
         let flush = || StorageRequest::Flush {
             target: StorageTarget::Filesystem,
         };
-        let mount = PreparedStorageCommand::prepare(
+        let mount = StorageCommand::prepare(
             fixture.devices,
             StorageOrigin::Volume(VolumeIo::MountRecovery),
             flush(),
@@ -2097,10 +2195,7 @@ mod tests {
             return Err(DriverError::InternalInvariantViolation);
         };
         assert_eq!(gate.requirement(), StorageRequirement::Durability);
-        assert_eq!(
-            gate.verified().command.phase.operation(),
-            LowerOperation::Flush
-        );
+        assert_eq!(gate.verified().phase.operation(), LowerOperation::Flush);
         Ok(())
     }
 
@@ -2115,7 +2210,7 @@ mod tests {
             },
         ] {
             let kind = core::mem::discriminant(&request);
-            let Err(error) = PreparedStorageCommand::prepare(
+            let Err(error) = StorageCommand::prepare(
                 fixture.devices,
                 StorageOrigin::VerifyMedia,
                 request,
@@ -2137,7 +2232,7 @@ mod tests {
     #[test]
     fn reads_retry_only_on_two_explicit_timer_permits() -> Result<(), DriverError> {
         let fixture = storage_fixture().ok_or(DriverError::InsufficientResources)?;
-        let mut attempt = PreparedStorageCommand::prepare(
+        let mut attempt = StorageCommand::prepare(
             fixture.devices,
             StorageOrigin::Volume(VolumeIo::Mounted),
             aligned_read(),
@@ -2149,15 +2244,12 @@ mod tests {
             StorageRetryDelay::HundredMilliseconds,
         ] {
             assert!(!attempt.is_effect_bearing());
+            assert_eq!(attempt.completion_owner, fixture.devices.completion_owner);
             assert_eq!(
-                attempt.command.completion_owner,
-                fixture.devices.completion_owner
-            );
-            assert_eq!(
-                attempt.command.device.device,
+                attempt.device.device,
                 fixture.devices.filesystem_control_device()
             );
-            let (offset, _) = attempt.command.phase.lower_range();
+            let (offset, _) = attempt.phase.lower_range();
             assert_eq!(offset, ByteOffset::new(512));
             let failed = failed_command(attempt, wdk_sys::STATUS_IO_TIMEOUT, 0)
                 .ok_or(DriverError::InternalInvariantViolation)?;
@@ -2280,7 +2372,7 @@ mod tests {
             offset: ByteOffset::new(513),
             buffer: vec![0_u8; 2],
         };
-        let Ok(mut prepared) = PreparedStorageCommand::prepare(
+        let Ok(mut prepared) = StorageCommand::prepare(
             fixture.devices,
             StorageOrigin::Volume(VolumeIo::Mounted),
             read,
@@ -2288,19 +2380,18 @@ mod tests {
         ) else {
             return;
         };
-        let (_, range) = prepared.command.phase.lower_range();
+        let (_, range) = prepared.phase.lower_range();
         assert_eq!(range, 512);
-        let Some(destination) = prepared.transfer.as_mut_slice().get_mut(1..3) else {
+        let Some(destination) = prepared.lower_buffer().into_bytes().get_mut(1..3) else {
             return;
         };
         assert_eq!(
             crate::memory::copy_exact(destination, &[0x11, 0x22]),
             Ok(())
         );
-        let PreparedStorageCommand { command, transfer } = prepared;
+        let command = prepared;
         let completed = CompletedLowerIrp {
             suspended: command,
-            transfer,
             status: wdk_sys::STATUS_SUCCESS,
             information: 512,
         };
@@ -2325,7 +2416,7 @@ mod tests {
             offset: ByteOffset::new(513),
             buffer: vec![0x33, 0x44],
         };
-        let Ok(prepared) = PreparedStorageCommand::prepare(
+        let Ok(prepared) = StorageCommand::prepare(
             fixture.devices,
             StorageOrigin::Volume(VolumeIo::Mounted),
             write,
@@ -2333,22 +2424,21 @@ mod tests {
         ) else {
             return;
         };
-        assert_eq!(prepared.command.phase.operation(), LowerOperation::Read);
+        assert_eq!(prepared.phase.operation(), LowerOperation::Read);
         assert!(!prepared.is_effect_bearing());
-        let PreparedStorageCommand { command, transfer } = prepared;
+        let command = prepared;
         let read_half = CompletedLowerIrp {
             suspended: command,
-            transfer,
             status: wdk_sys::STATUS_SUCCESS,
             information: 512,
         };
-        let Ok(StorageCommandStep::SubmitNext(write_half)) = read_half.advance() else {
+        let Ok(StorageCommandStep::SubmitNext(mut write_half)) = read_half.advance() else {
             return;
         };
-        assert_eq!(write_half.command.phase.operation(), LowerOperation::Write);
+        assert_eq!(write_half.phase.operation(), LowerOperation::Write);
         assert!(write_half.is_effect_bearing());
         assert_eq!(
-            write_half.transfer.as_slice().get(1..3),
+            write_half.lower_buffer().into_bytes().get(1..3),
             Some([0x33, 0x44].as_slice())
         );
     }
@@ -2368,8 +2458,10 @@ mod tests {
             Ok(())
         );
         let completed = CompletedLowerIrp {
-            suspended: DeviceControlCommand::Length { suspended: 77_u64 },
-            transfer,
+            suspended: super::control::ControlTransfer {
+                command: DeviceControlCommand::Length { suspended: 77_u64 },
+                transfer,
+            },
             status: wdk_sys::STATUS_SUCCESS,
             information: core::mem::size_of::<i64>(),
         };
@@ -2396,7 +2488,7 @@ mod tests {
         let request = StorageRequest::Flush {
             target: StorageTarget::ExternalJournal,
         };
-        let result = PreparedStorageCommand::prepare(
+        let result = StorageCommand::prepare(
             fixture.devices,
             StorageOrigin::Volume(VolumeIo::Mounted),
             request,
@@ -2419,7 +2511,7 @@ mod tests {
         let request = StorageRequest::Flush {
             target: StorageTarget::Filesystem,
         };
-        let Ok(prepared) = PreparedStorageCommand::prepare(
+        let Ok(prepared) = StorageCommand::prepare(
             fixture.devices,
             StorageOrigin::Volume(VolumeIo::Mounted),
             request,
@@ -2427,7 +2519,7 @@ mod tests {
         ) else {
             return;
         };
-        let (suspended, request) = prepared.into_command().into_parts();
+        let (suspended, request) = prepared.into_parts();
         assert_eq!(suspended, 92);
         assert!(matches!(request, StorageRequest::Flush { .. }));
     }

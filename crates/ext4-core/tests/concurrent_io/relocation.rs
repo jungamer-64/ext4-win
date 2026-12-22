@@ -115,17 +115,7 @@ fn ordered_relocation_writes_one_full_destination_image_before_flush() -> Result
     assert_eq!(written_offset.get(), offset);
     assert_eq!(buffer.as_slice(), expected);
     let writes = suspended.complete(fixture.disk.complete(request)?)?;
-    let StorageRequestSequenceStep::Finished(ordered) = writes.advance() else {
-        return Err(Error::DeviceIo);
-    };
-    let (flush, pending) = ordered.submit();
-    assert!(matches!(
-        flush,
-        StorageRequest::Flush {
-            target: StorageTarget::Filesystem
-        }
-    ));
-    let next = pending.complete(fixture.disk.complete(flush)?)?;
+    let next = fixture.disk.filesystem_fence(writes)?;
     let payload = fixture.disk.sequence(next)?;
     let commit = fixture.disk.transfer(payload.submit())?;
     let durability = fixture.disk.transfer(commit.submit())?;
@@ -326,9 +316,7 @@ fn zero_retirement_does_not_modify_the_old_file_before_commit() -> Result<()> {
             &fixture.epoch,
             &mut fixture.cache,
         )?;
-    let ordered = fixture.disk.sequence(prepared.start())?;
-    let payload_sequence = fixture.disk.transfer(ordered.submit())?;
-    let payload = fixture.disk.sequence(payload_sequence)?;
+    let payload = fixture.disk.sequence(prepared.start())?;
     assert_eq!(fixture.disk.filesystem.get(home), Some(&b'a'));
     drop(payload);
     fixture.remount()?;

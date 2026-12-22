@@ -1,7 +1,12 @@
 //! Bounded completion-driven filesystem operation reactor.
 
 mod cancellation;
+mod finalization_queue;
+use finalization_queue::FinalizationQueue;
+mod inbox;
 mod lifecycle;
+#[cfg(not(test))]
+use inbox::CompletionInbox;
 mod lower_io;
 mod media_verification;
 mod passive_work;
@@ -12,10 +17,10 @@ mod tests;
 pub(crate) use tests::with_mounted_host_actor;
 mod timers;
 mod wake;
+mod write_pair;
 pub(crate) use wake::ReactorWake;
 
-#[cfg(not(test))]
-use cancellation::publish_active_cancel;
+use cancellation::publish_cancel;
 #[cfg(not(test))]
 use lifecycle::ExpandedReactorStack;
 #[cfg(not(test))]
@@ -30,11 +35,13 @@ use media_verification::verification_completion_result;
 #[cfg(not(test))]
 pub(super) use passive_work::PassiveContinuation;
 #[cfg(test)]
+use pending_irps::release_operation_reservation;
+#[cfg(test)]
 use pending_irps::{PendingIrpSelection, initialize_list_head};
-use pending_irps::{insert_tail_list, remove_head_list};
+#[cfg(not(test))]
+use pending_irps::{insert_tail_list, list_is_empty, remove_head_list};
 #[cfg(not(test))]
 use pending_irps::{irp_from_list_entry, irp_list_entry};
-use pending_irps::{list_is_empty, release_operation_reservation};
 use timers::ActorTimerState;
 use timers::TimerDelay;
 use timers::{ActorTimerEnvelope, ActorTimerPurpose, OperationTimerEnvelope};
@@ -47,9 +54,9 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use ext4_core::StorageRequest;
-use wdk_sys::{LIST_ENTRY, NTSTATUS, PIRP, PLIST_ENTRY, PVOID};
+use wdk_sys::{LIST_ENTRY, NTSTATUS, PIRP, PLIST_ENTRY};
 #[cfg(not(test))]
-use wdk_sys::{PIO_CSQ, STATUS_SUCCESS};
+use wdk_sys::{PVOID, STATUS_SUCCESS};
 
 #[cfg(not(test))]
 use crate::kernel::ffi;
@@ -64,8 +71,6 @@ use crate::state::{KernelDevice, KernelFileObject, MountedVolumeAccess, MountedV
 use crate::state::{MountedVolumeDevice, VolumeRetirement};
 
 #[cfg(not(test))]
-use super::ActiveCancelDestination;
-#[cfg(not(test))]
 use super::lower::{LowerCompletionEnvelope, LowerCompletionRoute, PublishedLowerRequest};
 use super::oplock::{OplockCheck, OplockContinuation};
 #[cfg(not(test))]
@@ -79,18 +84,19 @@ pub(crate) use super::scheduler::{
     Barrier, HandleOperationLane, IntentRequest, MAX_OPERATIONS, WaitCondition,
 };
 use super::scheduler::{ExecutionClass, Phase, Scheduler, SlotId};
+use super::{CancelDestination, CancelTarget, PendingInbox};
 use super::{
-    ActiveCancelEnvelope, DispatchMajor, KernelIrp, OwnedIrp, PendingIrp, ReceivedIrp,
+    CancelEnvelope, DispatchMajor, KernelIrp, OwnedIrp, PendingIrp, ReceivedIrp,
     lower::CompletionRundown,
 };
 use crate::kernel::storage::{
-    DeviceControlCommand, DeviceControlCompletion, MountedStorageRoute, PreparedStorageCommand,
+    DeviceControlCommand, DeviceControlCompletion, MountedStorageRoute, StorageCommand,
     StorageFailureClass, StorageRetryDelay, failed_unsubmitted_request,
 };
 #[cfg(not(test))]
 use crate::kernel::storage::{
-    RetryingStorageCommand, StorageCommand, StorageCommandStep, StorageRetryDecision,
-    StorageRetryPolicy, VerifyingStorageCommand,
+    RetryingStorageCommand, StorageCommandStep, StorageRetryDecision, StorageRetryPolicy,
+    VerifyingStorageCommand,
 };
 
 /// Fails the host scenario at the first event or kernel handoff it cannot service.
@@ -169,6 +175,22 @@ impl AdmittedOperation {
 /// Multiple request, mount, and checkpoint state machines implement this boundary. The boxed
 /// receiver is an owned continuation, not a `Future`; the reactor never probes it for readiness.
 pub(crate) trait CompletionOperation: fmt::Debug + Send + 'static {
+    /// A phase that can split a second transfer while keeping its continuation sealed.
+    fn parallel_writes(&mut self) -> Option<&mut dyn ext4_core::WritePartner> {
+        None
+    }
+
+    /// Physical requests of a joined operation retain the original attribution.
+    #[cfg(not(test))]
+    fn write_parent(&self) -> Option<SlotId> {
+        None
+    }
+
+    /// Only a parked ordinary mutation may extend an unissued checkpoint.
+    fn append_candidate(&self) -> Option<&ext4_core::ReservedMutation> {
+        None
+    }
+
     /// Names the retained authority required at each physical submission, including retries.
     #[cfg(not(test))]
     fn storage_submission_source(&self) -> crate::state::StorageSubmissionSource {
@@ -354,6 +376,16 @@ pub(crate) trait ControlDeviceOperation: fmt::Debug + Send + 'static {
 
 /// Operation payload valid only for a mounted-volume device.
 pub(crate) trait MountedVolumeOperation: fmt::Debug + Send + 'static {
+    /// Only ordered data and home writes can supply this capability.
+    fn mounted_writes(&mut self) -> Option<&mut dyn ext4_core::WritePartner> {
+        None
+    }
+
+    /// The intent-protected reservation for admission at the commit lane.
+    fn append_reservation(&self) -> Option<&ext4_core::ReservedMutation> {
+        None
+    }
+
     /// Ext4 operations use session ownership; direct-volume operations retain their raw owner.
     #[cfg(not(test))]
     fn storage_submission_source(&self) -> crate::state::StorageSubmissionSource {
@@ -386,6 +418,14 @@ pub(crate) trait MountedVolumeOperation: fmt::Debug + Send + 'static {
 /// The reactor borrows the binding for exactly one callback. Suspended requests retain
 /// their own leases and cannot carry this borrow into a worker or lower-device completion.
 impl<T: MountedVolumeOperation> CompletionOperation for T {
+    fn parallel_writes(&mut self) -> Option<&mut dyn ext4_core::WritePartner> {
+        self.mounted_writes()
+    }
+
+    fn append_candidate(&self) -> Option<&ext4_core::ReservedMutation> {
+        self.append_reservation()
+    }
+
     #[cfg(not(test))]
     fn storage_submission_source(&self) -> crate::state::StorageSubmissionSource {
         MountedVolumeOperation::storage_submission_source(self)
@@ -453,6 +493,13 @@ pub(crate) enum PublicationOutcome {
 /// One consuming action emitted by an event-driven operation.
 #[derive(Debug)]
 pub(crate) enum OperationTransition {
+    /// Return one child to the parent that owns both write identities.
+    ReturnWrite {
+        /// Parent generation and the exact position in its write set.
+        child: Box<write_pair::WriteChild>,
+        /// The lower result after any permitted zero-progress retries.
+        completion: ext4_core::StorageCompletion,
+    },
     /// Native preflight finished before any filesystem or handle admission; reuse sealed captures.
     ReadmitCaptured {
         /// Original completion authority and sealed captures retained across native preflight.
@@ -607,7 +654,7 @@ pub(crate) enum OperationTransition {
     #[cfg(not(test))]
     ResumeVerifiedStorage {
         /// Consumed same-media gate with original operation, buffer and ordinary lower flags.
-        prepared: PreparedStorageCommand<ScheduledStorageOperation>,
+        prepared: StorageCommand<ScheduledStorageOperation>,
     },
     /// Wait for a visibility, checkpoint, or terminal-barrier grant.
     Wait {
@@ -618,7 +665,7 @@ pub(crate) enum OperationTransition {
     },
     /// Wait for pre-closing mutations/checkpoints without allowing cancellation to undo closing.
     WaitForClosingDrain {
-        /// Clean-journal and admitted-mutation drain condition.
+        /// Home checkpoint and admitted-mutation drain condition.
         condition: WaitCondition,
         /// Close operation resumed only when the condition becomes true.
         suspended: Box<dyn CompletionOperation>,
@@ -693,6 +740,9 @@ impl ReactorState {
 
 /// WDK-shell payload ownership paired with the pointer-free scheduler slot at the same index.
 enum SlotPayload {
+    /// The parent owns the operation, logical grants and physical accounting.
+    JoiningWrites(write_pair::Join),
+
     /// One operation waiting for a complete monotonic observation interval.
     Observation(Box<dyn CompletionOperation>),
     /// Scheduler or the sole actor owns no shell payload in this slot.
@@ -740,6 +790,7 @@ impl fmt::Debug for SlotPayload {
             Self::Empty => formatter.write_str("Empty"),
             Self::OrderedMutation(_) => formatter.write_str("OrderedMutation"),
             Self::Waiting(_) => formatter.write_str("Waiting"),
+            Self::JoiningWrites(_) => formatter.write_str("JoiningWrites"),
             Self::Ready { .. } => formatter.write_str("Ready"),
             #[cfg(not(test))]
             Self::Verification { .. } => formatter.write_str("ReadyVerification"),
@@ -966,25 +1017,32 @@ impl ShellSlot {
 
 /// Device-owned completion reactor.
 ///
-/// The CSQ remains the first field because native callbacks receive only its address. All shared
-/// callback state is atomic or protected by `lock`; operation state advances only on the dedicated
-/// PASSIVE_LEVEL system thread.
-#[repr(C)]
+/// Dispatch publishes requests and cancellation without borrowing actor state.
+/// The dedicated PASSIVE_LEVEL thread owns selection and retirement.
 pub(crate) struct CompletionReactor {
-    /// Cancel-safe pending top-level IRP queue; must remain first.
-    csq: wdk_sys::IO_CSQ,
-    /// Spin lock shared by CSQ, completion-inbox, and active-cancel publication.
-    lock: UnsafeCell<wdk_sys::KSPIN_LOCK>,
+    /// Dispatch hands pending IRPs to the sole actor in cancel-registration order.
+    incoming: PendingInbox,
+    /// All pending registrations wake the same sweep independent of slot capacity.
+    pending_cancel: CancelEnvelope,
+    /// A callback consumed a pending route since the actor's last sweep.
+    pending_cancel_ready: core::sync::atomic::AtomicBool,
     /// FIFO pending IRPs using `IRP.Tail.Overlay.ListEntry`.
     pending_head: UnsafeCell<LIST_ENTRY>,
-    /// Completed lower envelopes using their first-field intrusive node.
-    completion_head: UnsafeCell<LIST_ENTRY>,
-    /// Completed mount device-control envelopes kept type-separated from storage commands.
-    control_completion_head: UnsafeCell<LIST_ENTRY>,
-    /// Completed native work envelopes kept type-separated from lower I/O.
-    passive_completion_head: UnsafeCell<LIST_ENTRY>,
-    /// Completed oplock-wait envelopes kept type-separated from all lower and worker callbacks.
-    oplock_completion_head: UnsafeCell<LIST_ENTRY>,
+    /// Actor-only storage stack reserve, dropped after thread and callback rundown.
+    #[cfg(not(test))]
+    storage_irps: super::lower::StorageIrps,
+    /// Bounded callback publication for each distinct envelope owner.
+    #[cfg(not(test))]
+    storage_inbox: CompletionInbox<lower_io::ReactorStorageEnvelope>,
+    /// Control completions retain their own verification and trim results.
+    #[cfg(not(test))]
+    control_inbox: CompletionInbox<lower_io::ReactorDeviceControlEnvelope>,
+    /// Native worker returns never cross into the lower transfer queues.
+    #[cfg(not(test))]
+    passive_inbox: CompletionInbox<PassiveWorkEnvelope>,
+    /// Oplock waits have independent cancellation and completion ownership.
+    #[cfg(not(test))]
+    oplock_inbox: CompletionInbox<OplockEnvelope>,
     /// Ordinary pending queue budget; execution capacity is independently reserved.
     ordinary_pending: AtomicUsize,
     /// Exhausting ordinary queue capacity cannot exclude oplock owner writeback.
@@ -997,8 +1055,8 @@ pub(crate) struct CompletionReactor {
     paging_pending: AtomicUsize,
     /// Non-cancellable terminal IRPs retain the native FILE_OBJECT resources they release.
     terminal_pending: AtomicUsize,
-    /// Allocation-free terminal FIFO, protected by the same native queue lock.
-    terminal_head: UnsafeCell<LIST_ENTRY>,
+    /// Unbounded by scheduler slots. Each pending Cleanup or Close supplies its own node.
+    finalization_queue: FinalizationQueue,
     /// Actor-owned terminal statuses awaiting an available outer notification worker.
     deferred_notification_head: UnsafeCell<LIST_ENTRY>,
     /// Single actor-owned mandatory-release continuation reserve.
@@ -1010,7 +1068,7 @@ pub(crate) struct CompletionReactor {
     /// Aborted preparations retain it; terminal close consumes it without post-durability allocation.
     #[cfg(not(test))]
     journal_close_work: UnsafeCell<Option<Box<PassiveWorkEnvelope>>>,
-    /// Auto-reset event signaled only when a concrete event is published.
+    /// All producers participate in the same scan and wait handoff.
     wake_event: ext4_shared::Shared<ReactorWake>,
     /// Notification event signaled once the thread leaves `Starting`; only initialization waits.
     startup_event: UnsafeCell<wdk_sys::KEVENT>,
@@ -1044,7 +1102,7 @@ pub(crate) struct CompletionReactor {
     /// Callback publication drained before the owning device extension can be released.
     ownership_timer_ready: AtomicU8,
     /// One address-stable top-level cancel envelope per bounded active slot.
-    cancel_envelopes: [ActiveCancelEnvelope; MAX_OPERATIONS],
+    cancel_envelopes: [CancelEnvelope; MAX_OPERATIONS],
     /// Device object owning this stable extension.
     device: KernelDevice,
     /// Write-only operational event capability retained no longer than this device.
@@ -1053,55 +1111,7 @@ pub(crate) struct CompletionReactor {
     target: UnsafeCell<ReactorTarget>,
 }
 
-/// Holds the reactor spin lock for one critical section over its intrusive queues.
-///
-/// The cancel-safe queue acquires and releases the same lock from separate callbacks, so those
-/// callbacks use the native routines directly; every other critical section goes through this
-/// guard so its release is tied to scope.
-#[cfg(not(test))]
-pub(super) struct ReactorQueueLock<'reactor> {
-    /// Reactor whose spin lock this guard holds.
-    reactor: &'reactor CompletionReactor,
-    /// IRQL restored when the lock is released.
-    old_irql: wdk_sys::KIRQL,
-    /// A spin lock must be released on the processor that acquired it.
-    _not_send: core::marker::PhantomData<*mut ()>,
-}
-
-#[cfg(not(test))]
-impl Drop for ReactorQueueLock<'_> {
-    #[expect(
-        unsafe_code,
-        reason = "the native spin-lock release restores the IRQL saved by the matching acquisition"
-    )]
-    fn drop(&mut self) {
-        unsafe {
-            // SAFETY: This guard acquired the lock on the current processor and saved its IRQL.
-            ffi::KeReleaseSpinLock(self.reactor.lock.get(), self.old_irql);
-        }
-    }
-}
-
 impl CompletionReactor {
-    /// Acquires the reactor spin lock until the returned guard drops.
-    #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "the reactor spin lock is a native KSPIN_LOCK in address-stable reactor storage"
-    )]
-    pub(super) fn lock_queues(&self) -> ReactorQueueLock<'_> {
-        let old_irql = unsafe {
-            // SAFETY: Initialization zeroed this lock at its final address, and the live reactor
-            // retains it for the guard's borrow.
-            ffi::KeAcquireSpinLockRaiseToDpc(self.lock.get())
-        };
-        ReactorQueueLock {
-            reactor: self,
-            old_irql,
-            _not_send: core::marker::PhantomData,
-        }
-    }
-
     /// Defers a never-started queue cancellation so no upper callback runs inside the actor.
     #[cfg(not(test))]
     #[expect(
@@ -1138,10 +1148,10 @@ impl CompletionReactor {
             } {
                 return progressed;
             }
-            let permit = match self
-                .notifications
-                .reserve(&self.completion_rundown, ExecutionClass::Ordinary)
-            {
+            let permit = match self.notifications.reserve(
+                &self.completion_rundown,
+                super::notification::NotificationClass::PendingCancel,
+            ) {
                 Ok(permit) => permit,
                 Err(_) => return progressed,
             };
@@ -1199,9 +1209,9 @@ impl CompletionReactor {
         }
     }
 
-    /// Signals the same standalone event shared with terminal stream producers.
+    /// Requests a scan through the same handoff used by terminal stream producers.
     fn wake(&self) {
-        self.wake_event.get().signal();
+        self.wake_event.get().notify();
     }
 
     /// Gives a non-reentrant actor transition both scheduling and shell authority.
@@ -1269,7 +1279,7 @@ impl CompletionReactor {
         });
     }
 
-    /// Initial CSQ removal and return from media verification share the same handoff.
+    /// Initial actor selection and return from media verification share the same handoff.
     /// A terminal reply stays with the caller until its slot and accounting have retired.
     fn admit_at(&self, index: usize, owned: OwnedIrp) -> Option<super::PreparedIrpCompletion> {
         use crate::request::admission::{AdmittedRequest, admit_owned};
@@ -1447,10 +1457,11 @@ impl CompletionReactor {
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "the reactor loop drains native intrusive inboxes that only this actor thread owns"
+        reason = "the sole actor checks the deferred native notification list before leaving the expanded stack"
     )]
     fn run(&self, _stack: &ExpandedReactorStack) {
         loop {
+            let scan = self.wake_event.get().begin_scan();
             let mut progressed = false;
             if let Some(retirement) = self.with_target(ReactorTarget::observe_storage_revocation) {
                 MountedVolumeDevice::unregister_shutdown_notification(self.device);
@@ -1506,8 +1517,20 @@ impl CompletionReactor {
                     .store(ReactorState::Stopped.as_raw(), Ordering::Release);
                 return;
             }
-            if !progressed {
-                self.wake_event.get().wait();
+            let draining = self.state() == ReactorState::Draining;
+            let timeout = self.with_target(|target| match target {
+                ReactorTarget::ControlDevice(_) => None,
+                ReactorTarget::MountedVolume(binding) => binding.with_access(|access| {
+                    if draining {
+                        access.seal_checkpoint();
+                    }
+                    access.checkpoint_wait()
+                }),
+            });
+            if timeout == Some(0) {
+                self.grant_all_available_waits();
+            } else if !progressed {
+                scan.wait_if_idle(timeout);
             }
         }
     }
@@ -1548,32 +1571,27 @@ impl CompletionReactor {
         true
     }
 
-    /// Observes all callback inboxes under the same lock used for their insertion and removal.
+    /// Each published item retains its active operation until the actor
+    /// detaches it. Check emptiness only after joining those operations.
     #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "callback inbox links are read only while holding their native spin lock"
-    )]
     fn completion_inboxes_empty(&self) -> bool {
-        let queue_lock = self.lock_queues();
-        let storage_empty = unsafe {
-            // SAFETY: This acquisition excludes every writer of these initialized list links.
-            list_is_empty(self.completion_head.get())
+        self.storage_inbox.is_empty()
+            && self.control_inbox.is_empty()
+            && self.passive_inbox.is_empty()
+            && self.oplock_inbox.is_empty()
+    }
+
+    /// The envelope retains this destination until publication. The additional
+    /// rundown reference covers the final signal even if the actor immediately
+    /// frees the envelope. Each such reference belongs to a live callback.
+    #[cfg(not(test))]
+    fn publish_completion<T>(&self, inbox: &CompletionInbox<T>, envelope: NonNull<T>) {
+        let Ok(Some(publication)) = self.completion_rundown.acquire() else {
+            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
         };
-        let length_empty = unsafe {
-            // SAFETY: The same lock excludes length completion insertion and removal.
-            list_is_empty(self.control_completion_head.get())
-        };
-        let passive_empty = unsafe {
-            // SAFETY: The same lock excludes passive completion insertion and removal.
-            list_is_empty(self.passive_completion_head.get())
-        };
-        let oplock_empty = unsafe {
-            // SAFETY: The same lock excludes oplock completion insertion and removal.
-            list_is_empty(self.oplock_completion_head.get())
-        };
-        drop(queue_lock);
-        storage_empty && length_empty && passive_empty && oplock_empty
+        inbox.push(envelope);
+        self.wake();
+        drop(publication);
     }
 
     /// The snapshot can start between handle installation and ready delivery.
@@ -1633,6 +1651,14 @@ impl CompletionReactor {
                     }
                 }
                 SlotPayload::Ready { operation, event } => {
+                    // A queued commit lease can still be revoked. Once delivered, core
+                    // preparation can consume it before returning the first write. Replacing
+                    // that write with cancellation would strand the journal transaction.
+                    let event = match event {
+                        CompletionEvent::Dispatch(DispatchEvent::CommitGranted(_)) => event
+                            .prefer_cancellation(self.consume_cancellation_before_effect(index)),
+                        other => other,
+                    };
                     self.with_target(|target| operation.advance(event, target))
                 }
                 #[cfg(not(test))]
@@ -1726,17 +1752,16 @@ impl CompletionReactor {
                 } => {
                     self.submit_trim(index, devices, request, suspended);
                 }
+                OperationTransition::ReturnWrite { child, completion } => {
+                    self.return_write(index, *child, completion);
+                }
                 OperationTransition::SubmitLower {
                     devices,
                     request,
                     suspended,
-                } => self.submit_storage(
-                    index,
-                    devices,
-                    request,
-                    suspended,
-                    StorageSubmission::Mounted(EffectCancellation::AbortBeforeEffect),
-                ),
+                } => {
+                    self.submit_mounted(index, devices, request, suspended);
+                }
                 OperationTransition::SubmitMountLower {
                     devices,
                     request,
@@ -2031,7 +2056,6 @@ impl CompletionReactor {
     fn retire_operation(&self, index: usize) {
         self.release_intent(index);
         self.abandon_commit(index);
-        self.release_handle_lane(index);
         self.retire_cancel_slot(index);
         #[cfg(not(test))]
         self.release_disk_accounting(index);
@@ -2185,7 +2209,7 @@ impl CompletionReactor {
 
     /// Rechecks every concrete gate after commit/checkpoint ownership changes.
     fn grant_all_available_waits(&self) {
-        for index in 0..MAX_OPERATIONS {
+        for index in self.with_scheduler(|scheduler| scheduler.active_indices()) {
             self.grant_wait_if_ready(index);
         }
     }
@@ -2224,7 +2248,13 @@ impl CompletionReactor {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
             };
             *was_attempted = true;
-            let grant = self.with_mounted_access(|access| access.acquire_commit(ticket));
+            let grant = self.with_slots(|slots| {
+                let SlotPayload::Waiting(operation) = &slots.slot_mut(identity).payload else {
+                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+                };
+                let candidate = operation.append_candidate();
+                self.with_mounted_access(|access| access.acquire_commit(ticket, candidate))
+            });
             let (operation, event) = match grant {
                 Ok(Some(grant)) => self.with_slots(|slots| {
                     if !slots.scheduler.grant_commit(identity, grant.acquisition()) {
@@ -2255,13 +2285,19 @@ impl CompletionReactor {
     /// Propagates failed durability, discard or ownership checks and an oplock conflict
     /// that requires the snapshot owner to release its reversible freeze.
     fn barrier_ready(&self, barrier: Barrier) -> DriverResult<bool> {
+        if !matches!(barrier, Barrier::HandleRelease { .. }) {
+            self.with_mounted_access(|access| access.seal_checkpoint());
+        }
         match barrier {
-            Barrier::VolumeDurability | Barrier::JournalClean => {
+            Barrier::VolumeDurability => {
+                let pending = self.with_scheduler(|scheduler| scheduler.has_commit_work());
+                self.with_mounted_access(|access| Ok(access.flush_ready()? && !pending))
+            }
+            Barrier::CheckpointDrain => {
                 let has_commit_work = self.with_scheduler(|scheduler| scheduler.has_commit_work());
                 self.with_mounted_access(|access| {
                     access.authorize_durability()?;
-                    Ok(!has_commit_work
-                        && (barrier == Barrier::VolumeDurability || access.publication_is_idle()))
+                    Ok(!has_commit_work && access.publication_is_idle())
                 })
             }
             Barrier::SnapshotDrain => {
@@ -2297,6 +2333,11 @@ impl CompletionReactor {
                 })
             }),
             WaitCondition::Checkpoint { epoch } => self.with_mounted_access(|access| {
+                if access.current_epoch_sequence() != epoch {
+                    // The successor owns the complete set of home images. Let
+                    // the previous operation release its preallocated slot.
+                    return Some(CompletionEvent::Dispatch(DispatchEvent::Admitted));
+                }
                 CompletionEvent::grant_wait(access.try_grant_checkpoint(epoch), |grant| {
                     CompletionEvent::Dispatch(DispatchEvent::CheckpointGranted(grant))
                 })
@@ -2326,10 +2367,11 @@ impl CompletionReactor {
 
 #[expect(
     unsafe_code,
-    reason = "native callbacks and the reactor thread share the reactor through raw pointers; spin locks and thread confinement serialize its interior fields"
+    reason = "callbacks publish through atomic inboxes and the cancel lock while the dedicated thread alone owns the scheduling state"
 )]
-// SAFETY: Stable device placement and documented spin-lock/reactor-thread disciplines serialize
-// every interior field.
+// SAFETY: The stable device outlives each callback. Only the actor traverses detached links,
+// owns the pending FIFO, advances slots and accesses the idle IRP cells. Neither cancel
+// nor completion callbacks touch the reserve, including during synchronous completion.
 unsafe impl Sync for CompletionReactor {}
 
 /// Returns the single bit assigned to one validated bounded slot index.

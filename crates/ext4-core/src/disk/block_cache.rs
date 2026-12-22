@@ -261,16 +261,20 @@ impl CacheStorage {
             .and_then(|last| last.checked_div(width))
             .ok_or(Error::ArithmeticOverflow)?;
         for block in first..=last {
-            let block = BlockAddress::new(block);
-            if let Some(set) = self.set(block).and_then(|index| self.sets.get_mut(index)) {
-                for key in &mut set.blocks {
-                    if *key == Some(block) {
-                        *key = None;
-                    }
+            self.invalidate_block(BlockAddress::new(block));
+        }
+        Ok(())
+    }
+
+    /// Retire the previous owner even when a replacement image cannot be cached.
+    pub(crate) fn invalidate_block(&mut self, block: BlockAddress) {
+        if let Some(set) = self.set(block).and_then(|index| self.sets.get_mut(index)) {
+            for key in &mut set.blocks {
+                if *key == Some(block) {
+                    *key = None;
                 }
             }
         }
-        Ok(())
     }
 }
 

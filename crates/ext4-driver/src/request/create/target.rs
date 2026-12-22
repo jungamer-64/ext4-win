@@ -416,6 +416,7 @@ impl CreatePathAnchor {
             return Err(DriverError::InvalidParameter);
         }
         let opened = OpenedObject::decode(related_file)?;
+        opened.require_linked()?;
         Self::from_related_opened_directory(
             vcb,
             opened.volume(),

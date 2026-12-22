@@ -1619,6 +1619,71 @@ impl NodeStream {
         Err(DriverError::NotSupported)
     }
 
+    /// An unmapped extension needs neither truncation checks nor Cc writeback. Seal it
+    /// without suspending the actor, so the resolved mutation and its intent stay current.
+    /// Any contention releases the preparation before the caller can submit passive work.
+    /// # Errors
+    /// Propagates storage revocation, a malformed stream or failure to retain or seal the gate.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the reactor borrows the retained FCB's native resources in main-then-paging order for one nonblocking section preparation"
+        )
+    )]
+    pub(crate) fn try_seal_unmapped_growth(
+        &self,
+        target: StreamSizes,
+    ) -> DriverResult<Option<SealedSectionMutation>> {
+        #[cfg(not(test))]
+        if ensure_passive().is_err() {
+            return Ok(None);
+        }
+        let Some(preparation) = SectionSynchronization::try_prepare(&self.sections)? else {
+            return Ok(None);
+        };
+        #[cfg(not(test))]
+        let Ok(_main) = (unsafe {
+            // SAFETY: The passive reactor holds no stream resources or ledger lock. Its
+            // deferred lease retains this FCB until after both guards leave this thread.
+            self.main_resource()?.try_acquire_exclusive()
+        }) else {
+            return Ok(None);
+        };
+        #[cfg(not(test))]
+        self.ensure_storage()?;
+        if self.paging.get().is_special()
+            || self.sections.get().scans_active()
+            || target.file_size() <= self.sizes()?.file_size()
+        {
+            return Ok(None);
+        }
+        #[cfg(not(test))]
+        let Ok(_paging) = (unsafe {
+            // SAFETY: MainResource is held exclusively. A paging user must be able to
+            // finish through this reactor, so a busy resource always defers the gate.
+            self.paging_resource()?.try_acquire_exclusive()
+        }) else {
+            return Ok(None);
+        };
+        #[cfg(not(test))]
+        let resident = self.section_residency() != 0;
+        #[cfg(test)]
+        let resident = self.may_have_native_residency()?;
+        if resident {
+            return Ok(None);
+        }
+        self.trace.record(
+            OperationalPath::MappedSection,
+            wdk_sys::STATUS_SUCCESS,
+            OperationalOutcome::Selected,
+        );
+        let sealed = preparation.seal();
+        self.trace
+            .record_result(OperationalPath::MappedSection, &sealed);
+        sealed.map(Some)
+    }
+
     /// Acquires one operation-specific, uniquely owned section gate through committed publication.
     /// # Errors
     /// Rejects a mutation incompatible with an active paging map or a failed preparation.
@@ -1896,6 +1961,41 @@ impl StreamContext {
             }
         }
         Ok(())
+    }
+
+    /// Completes the empty case of a direct handle's coherency barrier in the reactor.
+    /// A busy stream needs the worker's wait and revalidation protocol. Only the observation
+    /// under ordinary exclusive ownership can discharge the barrier without calling Cc.
+    /// # Errors
+    /// Returns a malformed stream or revoked storage before admitting direct I/O.
+    pub(crate) fn try_complete_empty_purge(&self) -> DriverResult<bool> {
+        #[cfg(not(test))]
+        {
+            if ensure_passive().is_err() {
+                return Ok(false);
+            }
+            let Some(_main) =
+                super::section::try_ordinary_exclusive(self.main_resource()?, self.sections.get())
+            else {
+                return Ok(false);
+            };
+            self.ensure_storage()?;
+            if self.section_residency() != 0 {
+                return Ok(false);
+            }
+        }
+        #[cfg(test)]
+        if !self.sections.get().idle() || self.may_have_native_residency()? {
+            return Ok(false);
+        }
+        for outcome in [OperationalOutcome::Selected, OperationalOutcome::Completed] {
+            self.trace.record(
+                OperationalPath::CacheCoherency,
+                wdk_sys::STATUS_SUCCESS,
+                outcome,
+            );
+        }
+        Ok(true)
     }
 
     /// Flushes and purges cached data before a coherent direct mutation or size change.
@@ -2684,6 +2784,64 @@ mod tests {
             crate::kernel::volume_verify::acknowledge(device);
             assert_eq!(storage.authorize_create(), Err(DriverError::DeviceRemoved));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn growth_seals_only_an_idle_unmapped_stream_and_releases_on_deferral() -> DriverResult<()> {
+        use super::ScanSectionChange;
+        let sizes = |bytes| {
+            StreamSizes::try_from_ext4(
+                FileSize::from_bytes(bytes),
+                FileAllocationSize::from_bytes(4_096),
+                ClusterSize::new(4_096)?,
+            )
+        };
+        let mut stream =
+            NodeStream::try_new_staged_node(sizes(16)?, OperationalTrace::host_test())?;
+        let target = sizes(17)?;
+        assert!(stream.try_seal_unmapped_growth(sizes(15)?)?.is_none());
+        stream.change_scan_section(ScanSectionChange::Enable)?;
+        assert!(stream.try_seal_unmapped_growth(target)?.is_none());
+        stream.change_scan_section(ScanSectionChange::Disable)?;
+        let mut data = 0_u8;
+        stream.native.section_objects.get_mut().DataSectionObject =
+            core::ptr::from_mut(&mut data).cast();
+        assert!(stream.try_seal_unmapped_growth(target)?.is_none());
+        stream.native.section_objects.get_mut().DataSectionObject = core::ptr::null_mut();
+
+        let permit = stream
+            .try_seal_unmapped_growth(target)?
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        assert!(stream.try_seal_unmapped_growth(target)?.is_none());
+        assert!(!stream.try_complete_empty_purge()?);
+        drop(permit);
+        assert!(stream.try_complete_empty_purge()?);
+        Ok(())
+    }
+
+    #[test]
+    fn direct_io_defers_while_cache_or_section_ownership_remains() -> DriverResult<()> {
+        let mut stream =
+            NodeStream::try_new_staged_node(StreamSizes::EMPTY, OperationalTrace::host_test())?;
+        assert!(stream.try_complete_empty_purge()?);
+        let preparing = super::SectionSynchronization::begin(&stream.sections)?;
+        assert!(!stream.try_complete_empty_purge()?);
+        let sealed = preparing.seal()?;
+        assert!(!stream.try_complete_empty_purge()?);
+        drop(sealed);
+        assert!(stream.try_complete_empty_purge()?);
+
+        let mut cache = 0_u8;
+        stream.native.section_objects.get_mut().SharedCacheMap =
+            core::ptr::from_mut(&mut cache).cast();
+        assert!(!stream.try_complete_empty_purge()?);
+        stream.native.section_objects.get_mut().SharedCacheMap = core::ptr::null_mut();
+        stream.native.section_objects.get_mut().DataSectionObject =
+            core::ptr::from_mut(&mut cache).cast();
+        assert!(!stream.try_complete_empty_purge()?);
+        stream.native.section_objects.get_mut().DataSectionObject = core::ptr::null_mut();
+        assert!(stream.try_complete_empty_purge()?);
         Ok(())
     }
 

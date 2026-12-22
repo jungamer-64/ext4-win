@@ -4,12 +4,12 @@ use alloc::vec::Vec;
 use core::num::NonZeroU64;
 
 use crate::disk::block::{BlockAddress, BlockSize, ByteOffset};
-use crate::disk::checksum::ext4_crc32c;
 use crate::disk::endian::{DiskOffset, le_u16, le_u32, put_le_u16, put_le_u32};
 use crate::disk::storage::OperationDevice;
 use crate::disk_format::inode::{InodeExtentRoot, InodeId};
 use crate::error::{Error, Result};
 use crate::memory::{self, FallibleVec};
+use ext4_checksum::crc32c;
 
 mod tail;
 pub(crate) use tail::{
@@ -1782,9 +1782,9 @@ fn extent_block_checksum(
     raw: &[u8],
     checksum_offset: usize,
 ) -> Result<u32> {
-    let mut seed = ext4_crc32c(checksum.seed, &checksum.inode_id.as_u32().to_le_bytes());
-    seed = ext4_crc32c(seed, &checksum.generation.to_le_bytes());
-    Ok(ext4_crc32c(
+    let mut seed = crc32c(checksum.seed, &checksum.inode_id.as_u32().to_le_bytes());
+    seed = crc32c(seed, &checksum.generation.to_le_bytes());
+    Ok(crc32c(
         seed,
         raw.get(..checksum_offset)
             .ok_or(Error::TruncatedStructure)?,

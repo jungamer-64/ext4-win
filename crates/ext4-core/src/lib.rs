@@ -7,6 +7,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![feature(allocator_ext)]
+#![feature(try_with_capacity)]
 #![feature(vec_push_within_capacity)]
 
 extern crate alloc;
@@ -64,25 +65,26 @@ pub use volume::{
     DurableRetainedMutation, EpochReadOperation, EpochReadPass, EpochSequence,
     ExternalJournalProbeOperation, ExternalJournalProbeOutcome, ExternalJournalProbeTransition,
     ExternalJournalRequirement, FileNode, FileNodeId, HardLinkEntry, HardLinkNodeId, HardLinks,
-    HomeBlockDurability, JournalPayloadDurability, MediaAccess, MediaVerificationOperation,
-    MediaVerificationOutcome, MediaVerificationTransition, MetadataCache, MetadataCacheAccess,
-    MmpChange, MmpCompletion, MmpDeadline, MmpEffect, MmpEvent, MmpFailure, MmpLease, MmpOperation,
-    MmpOwner, MmpRenewal, MmpRenewingLease, MmpTime, MmpTransition, MountAccess, MountEvent,
-    MountFailure, MountMediaOutcome, MountOperation, MountProbeOperation, MountProbeTransition,
-    MountTransition, MountedProfile, MutationCompletionDurability, MutationCoordinatorState,
-    MutationLease, MutationResolution, MutationResolveContext, MutationResolveOperation,
-    MutationResolvePass, MutationResolveReady, MutationResolveTransition, MutationResource,
-    NamespaceDestination, NodeDataPolicy, NodeId, NodeMetadataSnapshot, NodeMetadataUpdate,
-    NodeObservation, ObservedResourceVersionSet, OrderedDataDurability,
-    PendingCleanJournalDurability, PendingCommitDurability, PendingTrim, PreparedKeyChange,
-    PreparedTrim, ProbedMount, PublishedMutation, ReadOnlyRecovery, ReadTransition,
-    RecoveryMemoryLimit, ReservedKeyChange, ReservedMutation, ResolvedKeyChange, ResolvedMutation,
-    ResourceVersion, RetainedFile, RetainedFileReclaim, RetainedLinkIdentity, RetainedTimeUpdate,
-    RetainedWriteAttribute, RetainedWriteTimes, ScannedDirectoryEntry, StorageEvent,
-    StorageRequestSequence, StorageRequestSequenceStep, SymlinkNode, SymlinkNodeId,
+    HomeBlockCompletion, HomeBlockDurability, JournalPayloadDurability, MediaAccess,
+    MediaVerificationOperation, MediaVerificationOutcome, MediaVerificationTransition,
+    MetadataCache, MetadataCacheAccess, MmpChange, MmpCompletion, MmpDeadline, MmpEffect, MmpEvent,
+    MmpFailure, MmpLease, MmpOperation, MmpOwner, MmpRenewal, MmpRenewingLease, MmpTime,
+    MmpTransition, MountAccess, MountEvent, MountFailure, MountMediaOutcome, MountOperation,
+    MountProbeOperation, MountProbeTransition, MountTransition, MountedProfile,
+    MutationCompletionDurability, MutationCoordinatorState, MutationLease, MutationResolution,
+    MutationResolveContext, MutationResolveOperation, MutationResolvePass, MutationResolveReady,
+    MutationResolveTransition, MutationResource, NamespaceDestination, NodeDataPolicy, NodeId,
+    NodeMetadataSnapshot, NodeMetadataUpdate, NodeObservation, ObservedResourceVersionSet,
+    PendingCleanJournalDurability, PendingCommitDurability, PendingTrim, PendingWrites,
+    PreparedKeyChange, PreparedTrim, ProbedMount, PublishedMutation, ReadOnlyRecovery,
+    ReadTransition, RecoveryMemoryLimit, ReservedKeyChange, ReservedMutation, ResolvedKeyChange,
+    ResolvedMutation, ResourceVersion, RetainedLinkIdentity, RetainedNode, RetainedNodeReclaim,
+    RetainedTimeUpdate, RetainedWriteAttribute, RetainedWriteTimes, ScannedDirectoryEntry,
+    StorageEvent, StorageRequestSequence, StorageRequestSequenceStep, SymlinkNode, SymlinkNodeId,
     TRIM_BATCH_BYTES, TRIM_BATCH_RANGES, TransactionDirectory, TransactionFile,
     TransactionHardLinkSource, TransactionNode, TransactionSymlink, TrimAdmission, TrimAlignment,
     TrimBatchResult, TrimCompletion, TrimCompletionMismatch, TrimCursor, TrimFailure,
     TrimIoOutcome, TrimRange, TrimRequest, TrimScanOperation, TrimScanTransition, TrimSelection,
-    ValidatedExternalJournal, VisibilityLease, VolumeGeometry, VolumeIdentity, ZeroRangeAllocation,
+    ValidatedExternalJournal, VisibilityLease, VolumeGeometry, VolumeIdentity, WritePartner,
+    ZeroRangeAllocation,
 };

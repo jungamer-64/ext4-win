@@ -443,7 +443,7 @@ fn terminal_recovery_releases_scan_storage_before_durability_requests() -> Resul
     use crate::{CompletedStorageTransfer, StorageCompletion};
 
     for discard in [false, true] {
-        let journal = test_external_journal::<CleanJournal>(
+        let journal = test_external_journal::<Checkpointed>(
             2,
             JBD2_FEATURE_INCOMPAT_CSUM_V3,
             64,
@@ -485,14 +485,7 @@ fn terminal_recovery_releases_scan_storage_before_durability_requests() -> Resul
                     if *offset == full.commit_write.offset {
                         memory::copy_exact(buffer, &full.commit_write.bytes)?;
                     } else if let Some(bytes) =
-                        full.precommit.iter().find_map(|request| match request {
-                            StorageRequest::Write {
-                                offset: write,
-                                buffer,
-                                ..
-                            } if *write == *offset => Some(buffer),
-                            _ => None,
-                        })
+                        super::super::tests::persisted_bytes(&full.precommit, *offset, buffer.len())
                     {
                         memory::copy_exact(buffer, bytes)?;
                     }

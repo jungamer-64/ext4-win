@@ -3,14 +3,14 @@
 use alloc::boxed::Box;
 use ext4_core::{
     CheckpointPublication, CleanCloseOperation, CleanCloseTransition, CleanJournalDurability,
-    CleanJournalRecordPhase, CommitDurability, CommitReadyMutation, CommitRecordPhase,
-    CompletedStorageTransfer, DurableMutation, EpochReadOperation, Error,
-    ExternalJournalProbeOperation, ExternalJournalProbeOutcome, ExternalJournalProbeTransition,
-    ExternalJournalRequirement, FscryptKeySet, HomeBlockDurability, JournalPayloadDurability,
+    CommitDurability, CommitReadyMutation, CommitRecordPhase, CompletedStorageTransfer,
+    DurableMutation, EpochReadOperation, Error, ExternalJournalProbeOperation,
+    ExternalJournalProbeOutcome, ExternalJournalProbeTransition, ExternalJournalRequirement,
+    FscryptKeySet, HomeBlockCompletion, HomeBlockDurability, JournalPayloadDurability,
     MountOperation, MountProbeOperation, MountProbeTransition, MountTransition,
-    MutationResolveOperation, MutationResolveTransition, OrderedDataDurability,
-    PendingStorageTransfer, ReadTransition, ReservedMutation, ResolvedMutation, StorageRequest,
-    StorageRequestIdentity, StorageRequestSequence, StorageRequestSequenceStep,
+    MutationResolveOperation, MutationResolveTransition, PendingStorageTransfer, ReadTransition,
+    ReservedMutation, ResolvedMutation, StorageRequest, StorageRequestIdentity,
+    StorageRequestSequence, StorageRequestSequenceStep,
 };
 use wdk_sys::STATUS_SUCCESS;
 

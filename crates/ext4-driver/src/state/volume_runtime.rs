@@ -265,12 +265,71 @@ impl EpochPublicationSlots {
     }
 }
 
+/// Admission lifetime of a published, unissued home checkpoint.
+#[derive(Debug, Default)]
+enum HomeSchedule {
+    /// No appendable checkpoint has been offered.
+    #[default]
+    Idle,
+    /// The first publication fixes the deadline for all successors.
+    Collecting {
+        /// Boot-relative end of the interval.
+        deadline_ms: u64,
+    },
+    /// Recheck parked checkpoint owners after the actor releases its borrows.
+    Closing,
+    /// A drain cannot be reopened by a previously granted append.
+    Draining,
+}
+
+impl HomeSchedule {
+    /// Cap the time a burst of independently durable updates can defer home I/O.
+    /// A durability barrier closes the group without waiting for this timer.
+    const COLLECTION_MS: u64 = 100;
+
+    /// One deadline per group, including when a successor is already writing at expiry.
+    fn offer(&mut self, now_ms: u64) {
+        if matches!(self, Self::Idle) {
+            *self = Self::Collecting {
+                deadline_ms: now_ms.saturating_add(Self::COLLECTION_MS),
+            };
+        }
+    }
+
+    fn seal(&mut self) {
+        if matches!(self, Self::Collecting { .. }) {
+            *self = Self::Closing;
+        }
+    }
+
+    fn collecting(&self) -> bool {
+        matches!(self, Self::Collecting { .. })
+    }
+
+    /// Zero requests a single wait-queue rescan after the actor borrow ends.
+    /// A granted append retains exclusive access until publication or abort.
+    fn poll(&mut self, now: impl FnOnce() -> u64) -> Option<u64> {
+        match *self {
+            Self::Idle | Self::Draining => return None,
+            Self::Collecting { deadline_ms } => {
+                let remaining = deadline_ms.saturating_sub(now());
+                if remaining != 0 {
+                    return Some(remaining);
+                }
+            }
+            Self::Closing => {}
+        }
+        *self = Self::Draining;
+        Some(0)
+    }
+}
+
 /// Driver-local mounted runtime split into immutable profile, immutable epochs, and mutable
 /// mutation coordination.
 #[derive(Debug)]
 pub(crate) struct VolumeRuntime {
     /// UUID-specific identity publication independent of inode epochs.
-    pub(super) identity: crate::identity::IdentityBinding,
+    pub(super) identity: crate::identity::MountedIdentity,
     /// UUID publication is retained only when a user quota file is mounted.
     pub(super) quotas: Option<Shared<crate::quota_control::Binding>>,
     /// Raw metadata reuse owned by this volume and borrowed only by the sole reactor actor.
@@ -283,6 +342,8 @@ pub(crate) struct VolumeRuntime {
     epochs: EpochRegistry,
     /// Journal cursor, allocation state, and resource versions.
     coordinator: MutationCoordinatorState,
+    /// Only the sole volume actor may extend or seal this home write set.
+    homes: HomeSchedule,
     /// Physical media ownership retained independently of journal state.
     ownership: MediaOwnership,
     /// Validated lower-device geometry and completion owner.
@@ -310,7 +371,7 @@ impl VolumeRuntime {
     ) -> DriverResult<Self> {
         let (profile, epoch, coordinator, mmp) = mount.into_parts();
         let uuid = epoch.identity().uuid();
-        let identity = catalog.identities.binding(uuid)?;
+        let identity = catalog.identities.mount(uuid)?;
         let quotas = if profile.has_user_quotas() {
             Some(catalog.quotas.bind(uuid)?)
         } else {
@@ -334,6 +395,7 @@ impl VolumeRuntime {
             profile,
             epochs: EpochRegistry::try_new(epoch)?,
             coordinator,
+            homes: HomeSchedule::Idle,
             ownership: MediaOwnership::from_mount(mmp),
             storage,
             crypto,
@@ -353,7 +415,7 @@ impl VolumeRuntime {
         self.storage.route()
     }
 
-    /// Admission owner used to acquire provider leases and prebuild operation-owned CNG objects.
+    /// Admission owner for leases on the validated CNG providers.
     pub(crate) const fn crypto(&self) -> &CngProvider {
         &self.crypto
     }
@@ -409,10 +471,16 @@ impl VolumeRuntime {
         self.storage.take_external_journal_exclusion()
     }
 
-    /// Whether journal space has no granted commit or published overlay awaiting checkpoint.
+    /// A flush orders committed work. Provisional native cache work can
+    /// itself need a flush and participates only in a full session drain.
+    pub(super) fn journal_is_idle(&self) -> bool {
+        self.coordinator.publication_is_idle()
+    }
+
+    /// Whether all mutation, checkpoint and discard owners have drained.
     pub(crate) fn publication_is_idle(&self) -> bool {
         self.active_mutations.get().load(Ordering::Acquire) == 0
-            && self.coordinator.publication_is_idle()
+            && self.journal_is_idle()
             && !self.coordinator.has_pending_trim()
     }
 
@@ -721,9 +789,20 @@ impl VolumeRuntime {
     pub(crate) fn acquire_commit(
         &mut self,
         ticket: u64,
+        candidate: Option<&ext4_core::ReservedMutation>,
     ) -> DriverResult<Option<ext4_core::CommitLease>> {
         self.authorize_ownership()?;
         self.failure.authorize_mutation()?;
+        if self.homes.collecting() {
+            if let Some(reserved) = candidate
+                && let Some(grant) =
+                    reserved.acquire_append(&mut self.coordinator, self.epochs.current())?
+            {
+                return Ok(Some(grant));
+            }
+            self.homes.seal();
+            return Ok(None);
+        }
         Ok(self.coordinator.acquire_commit(ticket)?)
     }
 
@@ -750,8 +829,35 @@ impl VolumeRuntime {
         &mut self,
         epoch: EpochSequence,
     ) -> DriverResult<Option<ext4_core::CheckpointLease>> {
-        self.authorize_ownership()?;
+        // A failed append can leave its consumed claim in the journal.
+        // Never strand the preceding checkpoint behind an unrecoverable claim.
+        self.authorize_durability()?;
+        if self.homes.collecting() {
+            return Ok(None);
+        }
         Ok(self.coordinator.acquire_checkpoint(epoch))
+    }
+
+    /// Called only for an independently acknowledged terminal request. Other
+    /// publications keep their checkpoint owner until home durability.
+    pub(super) fn offer_checkpoint(&mut self) {
+        if self
+            .coordinator
+            .checkpoint_can_extend(self.epochs.current())
+        {
+            self.homes.offer(crate::kernel::time::monotonic_millis());
+        } else {
+            self.homes.seal();
+        }
+    }
+
+    pub(super) fn seal_checkpoint(&mut self) {
+        self.homes.seal();
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn checkpoint_wait(&mut self) -> Option<u64> {
+        self.homes.poll(crate::kernel::time::monotonic_millis)
     }
 
     /// Allocation-free durable epoch publication after a matching visibility grant.
@@ -807,7 +913,7 @@ impl VolumeRuntime {
         durable: EpochPublicationSlot,
         checkpoint: EpochPublicationSlot,
     ) -> Result<
-        (PendingCheckpoint, ext4_core::RetainedFile),
+        (PendingCheckpoint, ext4_core::RetainedNode),
         (DriverError, ext4_core::DurableRetainedMutation),
     > {
         if let Err(error) = self.require_media_ownership() {
@@ -840,6 +946,7 @@ impl VolumeRuntime {
         };
         self.metadata_cache.publish(&checkpointed);
         self.epochs.publish(publication, checkpointed);
+        self.homes = HomeSchedule::Idle;
         Ok(())
     }
 
@@ -1071,7 +1178,7 @@ impl Drop for MutationActivityLease {
 pub(crate) struct PendingCheckpoint {
     /// Visible overlay epoch being checkpointed.
     epoch: EpochSequence,
-    /// Prebuilt home/journal-clean operation.
+    /// Prebuilt home writes and journal retirement decision.
     operation: CheckpointOperation,
     /// Overlay-free epoch slot reserved before the original commit.
     publication: EpochPublicationSlot,
@@ -1096,7 +1203,31 @@ impl PendingCheckpoint {
     reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
 )]
 mod tests {
-    use super::VolumeFailureState;
+    use super::{HomeSchedule, VolumeFailureState};
+
+    #[test]
+    fn subsequent_publications_do_not_extend_the_home_deadline() {
+        let mut homes = HomeSchedule::Idle;
+        let deadline = 10 + HomeSchedule::COLLECTION_MS;
+        homes.offer(10);
+        homes.offer(deadline - 1);
+        assert_eq!(homes.poll(|| deadline - 1), Some(1));
+        assert_eq!(homes.poll(|| deadline), Some(0));
+        homes.offer(deadline + 1);
+        assert!(!homes.collecting());
+        assert_eq!(homes.poll(|| deadline + 1), None);
+    }
+
+    #[test]
+    fn drain_preempts_a_pending_home_deadline_once() {
+        let mut homes = HomeSchedule::Idle;
+        homes.offer(1);
+        homes.seal();
+        homes.offer(2);
+        assert!(!homes.collecting());
+        assert_eq!(homes.poll(|| 2), Some(0));
+        assert_eq!(homes.poll(|| 3), None);
+    }
 
     #[test]
     fn volume_failure_transitions_are_monotonic() {

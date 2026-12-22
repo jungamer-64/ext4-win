@@ -3,7 +3,6 @@
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
 
-use crate::disk::checksum::ext4_crc32c;
 use crate::disk::endian::{DiskOffset, le_u16, le_u32, put_le_u16, put_le_u32};
 use crate::disk_format::directory_hash::{DirectoryHash, DirectoryHashScheme};
 use crate::disk_format::inode::InodeId;
@@ -13,6 +12,7 @@ use crate::disk_format::superblock::{
 };
 use crate::error::{Error, Result};
 use crate::memory::{self, FallibleVec};
+use ext4_checksum::crc32c;
 
 mod htree;
 pub(crate) use htree::{
@@ -401,8 +401,8 @@ impl DirectoryChecksum {
         inode_id: InodeId,
         generation: u32,
     ) -> Self {
-        let mut seed = ext4_crc32c(checksum_seed.as_u32(), &inode_id.as_u32().to_le_bytes());
-        seed = ext4_crc32c(seed, &generation.to_le_bytes());
+        let mut seed = crc32c(checksum_seed.as_u32(), &inode_id.as_u32().to_le_bytes());
+        seed = crc32c(seed, &generation.to_le_bytes());
         Self::Crc32c { inode_seed: seed }
     }
 
@@ -457,7 +457,7 @@ impl DirectoryChecksum {
         put_le_u32(
             bytes,
             disk_offset(tail_offset).checked_add_bytes(8)?,
-            ext4_crc32c(
+            crc32c(
                 inode_seed,
                 bytes
                     .get(..tail_offset)
@@ -503,7 +503,7 @@ impl DirectoryChecksum {
         {
             return Err(Error::InvalidDirectoryEntry);
         }
-        let expected = ext4_crc32c(
+        let expected = crc32c(
             inode_seed,
             bytes
                 .get(..tail_offset)

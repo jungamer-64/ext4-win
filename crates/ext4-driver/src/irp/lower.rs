@@ -5,14 +5,15 @@ use ext4_shared::{Shared, SharedSlot};
 use alloc::alloc::{alloc_zeroed, dealloc};
 use alloc::boxed::Box;
 use core::alloc::Layout;
+use core::cell::Cell;
+#[cfg(not(test))]
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::fmt;
-use core::mem::ManuallyDrop;
 #[cfg(not(test))]
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering};
 
 #[cfg(not(test))]
 use ext4_core::ByteOffset;
@@ -41,11 +42,11 @@ pub const STATUS_MORE_PROCESSING_REQUIRED: NTSTATUS =
 
 /// Initial state. Cancellation may claim it only once submission has returned successfully.
 const LOWER_SUBMITTED: u8 = 0;
-/// The cancel caller owns the IRP across `IoCancelIrp`; completion must defer release.
+/// The cancel caller borrows the IRP across `IoCancelIrp`; completion must defer publication.
 const LOWER_CANCEL_CALLING: u8 = 1;
-/// Completion has claimed the right to release the IRP and publish the envelope.
+/// Completion has claimed the right to publish the entire envelope.
 const LOWER_COMPLETED_QUEUED: u8 = 2;
-/// Completion handed publication to the cancel caller; inbox reclaim must release the IRP.
+/// Completion handed publication to the cancel caller until IoCancelIrp returns.
 const LOWER_COMPLETED_DURING_CANCEL: u8 = 3;
 /// After `IoCancelIrp` returned, the cancel caller committed to deferred publication.
 const LOWER_DEFERRED_QUEUED: u8 = 4;
@@ -53,7 +54,7 @@ const LOWER_DEFERRED_QUEUED: u8 = 4;
 /// Publication owner selected by the lower completion/cancel state machine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LowerCompletionClaim {
-    /// Completion owns immediate private-IRP release and inbox publication.
+    /// Completion owns immediate inbox publication.
     PublishNow,
     /// The active cancel caller owns publication after `IoCancelIrp` returns.
     DeferToCancel,
@@ -595,36 +596,134 @@ pub(crate) unsafe trait LowerCompletionRoute<O>:
     unsafe fn publish(self, envelope: NonNull<LowerCompletionEnvelope<O, Self>>);
 }
 
-/// Sole release authority for one ext4win-created private lower IRP and its attached MDLs.
-#[cfg(not(test))]
-struct LowerIrpReleaseAuthority {
-    /// Live private IRP released exactly once by this value's destructor.
+/// A reactor retains enough idle stacks for one pair of independent storage writes.
+/// Only the actor takes and returns them. Control requests never enter this reserve.
+#[derive(Default)]
+pub(crate) struct StorageIrps {
+    /// Exclusive owners, with no transfer buffers, MDLs or cancellation registrations.
+    idle: [Cell<Option<PrivateIrp>>; 2],
+}
+
+impl StorageIrps {
+    /// Retire spare stacks with obsolete geometry before allocating for a changed target.
+    fn take(&self, depth: i8) -> Option<PrivateIrp> {
+        self.idle
+            .iter()
+            .filter_map(Cell::take)
+            .find(|irp| irp.depth == depth)
+    }
+}
+
+/// One driver-allocated IRP. The allocation depth belongs to the owner even while
+/// the lower driver controls the contents of the native stack.
+struct PrivateIrp {
+    /// Same-depth requests can reuse the entire private stack.
+    depth: i8,
+    /// Obtained only from IoAllocateIrp, with no thread or quota association.
+    #[cfg(not(test))]
     irp: NonNull<wdk_sys::IRP>,
+    /// A host allocation models the lifetime of the opaque WDM allocation.
+    #[cfg(test)]
+    irp: NativeAllocation<wdk_sys::IRP>,
+}
+
+impl PrivateIrp {
+    /// # Errors
+    /// Rejects an unusable stack depth or a failed allocation on a reserve miss.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "IoAllocateIrp supplies a driver-owned stack for the selected lower device"
+        )
+    )]
+    fn acquire(depth: i8, reserve: Option<&StorageIrps>) -> DriverResult<Self> {
+        if depth <= 0 {
+            return Err(DriverError::InvalidParameter);
+        }
+        if let Some(idle) = reserve.and_then(|reserve| reserve.take(depth)) {
+            return Ok(idle);
+        }
+        #[cfg(not(test))]
+        let irp = unsafe {
+            // SAFETY: The target supplied a positive stack depth. We retain the
+            // sole destruction authority whether registration succeeds or fails.
+            ffi::IoAllocateIrp(depth, 0)
+        };
+        #[cfg(not(test))]
+        let irp = NonNull::new(irp).ok_or(DriverError::InsufficientResources)?;
+        #[cfg(test)]
+        let irp = NativeAllocation::from_box(crate::memory::boxed_try_with(|| {
+            Ok(wdk_sys::IRP::default())
+        })?);
+        Ok(Self { irp, depth })
+    }
+
+    /// Only the registered completion and serialized cancel caller can observe this
+    /// address after submission. The reserve never owns a published request.
+    fn address(&self) -> NonNull<wdk_sys::IRP> {
+        #[cfg(not(test))]
+        {
+            self.irp
+        }
+        #[cfg(test)]
+        {
+            self.irp.address()
+        }
+    }
+
+    /// WDM borrows this address only while the envelope has exclusive release authority.
+    #[cfg(not(test))]
+    fn as_ptr(&self) -> PIRP {
+        self.address().as_ptr()
+    }
+
+    /// Consumes the retired owner before its command releases the transfer allocation.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "resetting the private WDM stack requires exclusive ownership after slot detachment"
+        )
+    )]
+    fn recycle(self, reserve: &StorageIrps) {
+        #[cfg(not(test))]
+        unsafe {
+            // SAFETY: Retirement has excluded both the lower stack and IoCancelIrp.
+            // The command still owns the referenced nonpaged image.
+            detach_transfer(self.as_ptr());
+        }
+        #[cfg(not(test))]
+        unsafe {
+            // SAFETY: Only IoAllocateIrp-created requests reach this point. No MDL,
+            // buffer alias or active cancellation identity may survive into the reserve.
+            ffi::IoReuseIrp(self.as_ptr(), wdk_sys::STATUS_PENDING);
+        }
+        let mut returned = Some(self);
+        for slot in &reserve.idle {
+            returned = slot.replace(returned);
+            if returned.is_none() {
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(not(test))]
-impl LowerIrpReleaseAuthority {
-    /// Takes pre-submit release ownership of a freshly allocated private IRP.
-    const fn new(irp: NonNull<wdk_sys::IRP>) -> Self {
-        Self { irp }
-    }
-
-    /// Raw IRP address for registration, submission, or a serialized cancel call.
-    const fn as_ptr(&self) -> PIRP {
-        self.irp.as_ptr()
-    }
-}
-
-#[cfg(not(test))]
-impl Drop for LowerIrpReleaseAuthority {
+impl Drop for PrivateIrp {
     #[expect(
         unsafe_code,
-        reason = "the unique release authority frees the private IRP through the native release path once lower ownership has ended"
+        reason = "retirement, excess idle capacity and failed construction all release a uniquely owned WDM stack"
     )]
     fn drop(&mut self) {
         unsafe {
-            // SAFETY: This value is the unique release authority and lower ownership has ended.
-            release_private_irp(self.irp.as_ptr());
+            // SAFETY: Either the stack was never submitted, or the slot was detached
+            // before reclaim. A reset idle stack has no remaining transfer aliases.
+            detach_transfer(self.as_ptr());
+        }
+        unsafe {
+            // SAFETY: This is the last owner of this IoAllocateIrp allocation.
+            ffi::IoFreeIrp(self.as_ptr());
         }
     }
 }
@@ -632,223 +731,75 @@ impl Drop for LowerIrpReleaseAuthority {
 /// Nonpaged, address-stable context passed as the sole lower completion context.
 #[repr(C)]
 pub struct LowerCompletionEnvelope<O, R: LowerCompletionRoute<O>> {
-    /// Intrusive completion-inbox node. The envelope address is also this first field's address.
-    node: UnsafeCell<wdk_sys::LIST_ENTRY>,
-    /// Suspended scheduler operation; no raw pointer into it is ever created.
-    suspended: ManuallyDrop<O>,
-    /// Stable lower transfer buffer/MDL backing storage.
-    transfer: ManuallyDrop<AlignedTransferBuffer>,
+    /// Fields drop in order. The private stack and MDL must lose every alias before
+    /// the command can release its buffer, including on registration failure.
+    irp: PrivateIrp,
+    /// Command owns the nonpaged allocation through terminal slot detachment.
+    suspended: O,
     /// Reactor destination retained by value.
     destination: R,
-    /// Ext4win rundown lease independent of `IoSetCompletionRoutineEx` image protection.
-    rundown: ManuallyDrop<CompletionRundownLease>,
-    /// Completion-owned private-IRP release authority installed only after registration succeeds.
-    #[cfg(not(test))]
-    release_authority: UnsafeCell<MaybeUninit<LowerIrpReleaseAuthority>>,
-    /// Publication bit for the release-authority slot.
-    release_authority_ready: AtomicBool,
+    /// Protects the inbox until the reactor takes back the command.
+    rundown: CompletionRundownLease,
     /// Cancel/completion/release protocol.
     lifecycle: AtomicU8,
     /// Terminal lower NTSTATUS staged before inbox publication.
     status: AtomicI32,
     /// Terminal lower information byte count staged before inbox publication.
     information: AtomicUsize,
-    /// Ensures payload destructors run once whether registration fails or completion is reclaimed.
-    payload_taken: bool,
 }
 
 impl<O, R: LowerCompletionRoute<O>> LowerCompletionEnvelope<O, R> {
-    /// Packs the operation, buffer and lease; IRP authority awaits successful registration.
-    fn new(
-        suspended: O,
-        transfer: AlignedTransferBuffer,
-        destination: R,
-        rundown: CompletionRundownLease,
-    ) -> Self {
+    /// Binds the private stack to its buffer owner before registration can expose either.
+    fn new(irp: PrivateIrp, suspended: O, destination: R, rundown: CompletionRundownLease) -> Self {
         Self {
-            node: UnsafeCell::new(wdk_sys::LIST_ENTRY::default()),
-            suspended: ManuallyDrop::new(suspended),
-            transfer: ManuallyDrop::new(transfer),
+            irp,
+            suspended,
             destination,
-            rundown: ManuallyDrop::new(rundown),
-            #[cfg(not(test))]
-            release_authority: UnsafeCell::new(MaybeUninit::uninit()),
-            release_authority_ready: AtomicBool::new(false),
+            rundown,
             lifecycle: AtomicU8::new(LOWER_SUBMITTED),
             status: AtomicI32::new(wdk_sys::STATUS_PENDING),
             information: AtomicUsize::new(0),
-            payload_taken: false,
         }
     }
 
-    /// Projects the first-field inbox node without narrowing allocation provenance to that field.
-    pub const fn node_ptr(envelope: NonNull<Self>) -> *mut wdk_sys::LIST_ENTRY {
-        envelope.as_ptr().cast()
-    }
-
-    /// Recovers the envelope from its first-field intrusive node.
-    /// # Safety
-    ///
-    /// `node` must be the node of a live `LowerCompletionEnvelope<O, R>` allocated by this module
-    /// and retain access to its complete allocation, as established by [`Self::node_ptr`].
-    #[expect(
-        unsafe_code,
-        reason = "the completion inbox is intrusive, so the envelope is recovered from its embedded LIST_ENTRY head by pointer conversion"
-    )]
-    pub unsafe fn from_node(node: NonNull<wdk_sys::LIST_ENTRY>) -> NonNull<Self> {
-        node.cast()
-    }
-
-    /// Installs completion-side IRP release authority after successful registration.
-    /// # Safety
-    ///
-    /// The slot must be uninitialized, completion registration must have succeeded, and the
-    /// caller must proceed directly to `IoCallDriver` without exposing the envelope elsewhere.
-    #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "the release-authority slot is written before IoCallDriver and read by the native completion routine, so it lives outside Rust borrowing"
-    )]
-    unsafe fn install_release_authority(&self, authority: LowerIrpReleaseAuthority) {
-        unsafe {
-            // SAFETY: Registration success is the sole writer and completion cannot run before
-            // the immediately following `IoCallDriver`.
-            (*self.release_authority.get()).write(authority);
-        }
-        self.release_authority_ready.store(true, Ordering::Release);
-    }
-
-    /// Borrows the IRP address before cancellation or deferred release.
-    /// # Safety
-    ///
-    /// Only the cancel caller in `LOWER_CANCEL_CALLING` or the unique inbox owner reclaiming
-    /// `LOWER_DEFERRED_QUEUED` may borrow the slot. The former must keep release excluded through
-    /// `IoCancelIrp`; the latter must have excluded cancellation before taking release authority.
-    #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "the ready bit proves initialization, but the cancel or deferred-reclaim owner must also exclude concurrent extraction"
-    )]
-    unsafe fn irp_for_cancel(&self) -> PIRP {
-        if !self.release_authority_ready.load(Ordering::Acquire) {
+    /// Only the inbox consumer can recover the command after removing the
+    /// matching cancellation identity and waiting out any active cancel call.
+    pub(crate) fn retire(self, reserve: Option<&StorageIrps>) -> CompletedLowerIrp<O> {
+        let lifecycle = self.lifecycle.load(Ordering::Acquire);
+        if !matches!(lifecycle, LOWER_COMPLETED_QUEUED | LOWER_DEFERRED_QUEUED) {
             KernelWideInconsistency::lower_completion_ownership_corruption().bugcheck();
         }
-        let authority_slot = unsafe {
-            // SAFETY: The cancel or deferred-reclaim owner keeps the envelope live.
-            &*self.release_authority.get()
-        };
-        let authority = unsafe {
-            // SAFETY: The bit publishes the value; lifecycle ownership excludes removal.
-            authority_slot.assume_init_ref()
-        };
-        authority.as_ptr()
-    }
-
-    /// Consumes and drops completion-side IRP release authority.
-    /// # Safety
-    ///
-    /// Lower completion must uniquely own release for `completed_irp`, or deferred reclaim must
-    /// own the lifecycle state published after the cancel caller returned.
-    #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "normal completion or deferred reclaim must own release before swapping the ready bit and taking the initialized authority"
-    )]
-    unsafe fn release_private_irp(&self, completed_irp: PIRP) {
-        if !self.release_authority_ready.swap(false, Ordering::AcqRel) {
-            KernelWideInconsistency::lower_completion_ownership_corruption().bugcheck();
+        let status = self.status.load(Ordering::Relaxed);
+        let information = self.information.load(Ordering::Relaxed);
+        if let Some(reserve) = reserve
+            && lifecycle == LOWER_COMPLETED_QUEUED
+            && status == wdk_sys::STATUS_SUCCESS
+        {
+            self.irp.recycle(reserve);
+        } else {
+            drop(self.irp);
         }
-        let authority_slot = unsafe {
-            // SAFETY: The envelope remains live while the successful swap grants unique access.
-            &*self.release_authority.get()
-        };
-        let authority = unsafe {
-            // SAFETY: The successful ready-bit swap grants unique extraction of this initialized
-            // authority slot.
-            authority_slot.assume_init_read()
-        };
-        if authority.as_ptr() != completed_irp {
-            KernelWideInconsistency::lower_completion_ownership_corruption().bugcheck();
-        }
-        drop(authority);
-    }
-
-    /// Recovers the operation and buffer at `PASSIVE_LEVEL`, releasing any deferred IRP first.
-    /// # Safety
-    ///
-    /// The caller must have removed this exact envelope once from its completion inbox and must
-    /// exclude every cancellation caller.
-    #[expect(
-        unsafe_code,
-        reason = "unique inbox removal permits taking the ManuallyDrop payload and dropping its lease; only a deferred IRP still needs release"
-    )]
-    pub unsafe fn reclaim(mut envelope: Box<Self>) -> CompletedLowerIrp<O> {
-        let lifecycle = envelope.lifecycle.load(Ordering::Acquire);
-        if lifecycle == LOWER_DEFERRED_QUEUED {
-            #[cfg(not(test))]
-            {
-                let irp = unsafe {
-                    // SAFETY: Deferred publication occurs only after `IoCancelIrp` returned.
-                    envelope.irp_for_cancel()
-                };
-                unsafe {
-                    // SAFETY: Inbox reclaim now uniquely owns the deferred release authority.
-                    envelope.release_private_irp(irp);
-                }
-            }
-        } else if lifecycle != LOWER_COMPLETED_QUEUED {
-            KernelWideInconsistency::lower_completion_ownership_corruption().bugcheck();
-        }
-        let status = envelope.status.load(Ordering::Relaxed);
-        let information = envelope.information.load(Ordering::Relaxed);
-        let suspended = unsafe {
-            // SAFETY: Inbox ownership is unique and callback code never touches this field.
-            ManuallyDrop::take(&mut envelope.suspended)
-        };
-        let transfer = unsafe {
-            // SAFETY: Normal or deferred release has ended all lower use of this buffer.
-            ManuallyDrop::take(&mut envelope.transfer)
-        };
-        unsafe {
-            // SAFETY: This unique reclaim consumes the envelope's sole rundown lease.
-            ManuallyDrop::drop(&mut envelope.rundown);
-        }
-        envelope.payload_taken = true;
-        drop(envelope);
+        drop(self.rundown);
         CompletedLowerIrp {
-            suspended,
-            transfer,
+            suspended: self.suspended,
             status,
             information,
         }
     }
 
-    /// Returns the operation and drops its buffer and lease after admission or registration failed.
+    /// Returns the unsubmitted command after removing all native transfer aliases.
     #[expect(
         unsafe_code,
-        reason = "without successful registration the raw allocation is still ours to rebox and its ManuallyDrop payload has not been taken"
+        reason = "the original allocation pointer remains ours on admission or registration failure"
     )]
     fn reclaim_unsubmitted(envelope: NativeAllocation<Self>) -> O {
-        let mut envelope = unsafe {
-            // SAFETY: Neither rejection path leaves a registered completion callback.
-            // Consuming its owner restores the sole matching Box destruction authority.
+        let envelope = unsafe {
+            // SAFETY: No callback can run on either rejection path. This returns
+            // the original Box owner exactly once before any lower submission.
             Box::from_raw(envelope.into_raw().as_ptr())
         };
-        let suspended = unsafe {
-            // SAFETY: No callback or lower driver acquired the suspended operation.
-            ManuallyDrop::take(&mut envelope.suspended)
-        };
-        unsafe {
-            // SAFETY: The transfer never reached a lower stack and remains locally owned.
-            ManuallyDrop::drop(&mut envelope.transfer);
-        }
-        unsafe {
-            // SAFETY: Admission or registration failed before any transfer of this lease.
-            ManuallyDrop::drop(&mut envelope.rundown);
-        }
-        envelope.payload_taken = true;
-        drop(envelope);
-        suspended
+        drop(envelope.irp);
+        envelope.suspended
     }
 }
 
@@ -863,44 +814,9 @@ impl<O, R: LowerCompletionRoute<O>> fmt::Debug for LowerCompletionEnvelope<O, R>
     }
 }
 
-impl<O, R: LowerCompletionRoute<O>> Drop for LowerCompletionEnvelope<O, R> {
-    #[expect(
-        unsafe_code,
-        reason = "the ready bit guards the optional IRP authority; payload_taken separately guards the operation, transfer and lease"
-    )]
-    fn drop(&mut self) {
-        #[cfg(not(test))]
-        if self.release_authority_ready.swap(false, Ordering::AcqRel) {
-            let authority_slot = unsafe {
-                // SAFETY: Unique envelope drop owns the unpublished authority slot.
-                &*self.release_authority.get()
-            };
-            let authority = unsafe {
-                // SAFETY: The ready bit proves this uniquely owned slot is initialized.
-                authority_slot.assume_init_read()
-            };
-            drop(authority);
-        }
-        if !self.payload_taken {
-            unsafe {
-                // SAFETY: No extraction occurred, so suspended remains initialized.
-                ManuallyDrop::drop(&mut self.suspended);
-            }
-            unsafe {
-                // SAFETY: No extraction occurred, so transfer remains initialized.
-                ManuallyDrop::drop(&mut self.transfer);
-            }
-            unsafe {
-                // SAFETY: No extraction occurred, so rundown remains initialized.
-                ManuallyDrop::drop(&mut self.rundown);
-            }
-        }
-    }
-}
-
 #[expect(
     unsafe_code,
-    reason = "the envelope is reached by the native completion routine through raw pointers, so moving its payload between reactor threads needs an explicit Send assertion"
+    reason = "the completion inbox transfers exclusive ownership after all access by the lower stack and cancel caller ends"
 )]
 // SAFETY: `O` moves only between the reactor and envelope; callbacks never access it.
 unsafe impl<O: Send, R: LowerCompletionRoute<O>> Send for LowerCompletionEnvelope<O, R> {}
@@ -908,8 +824,9 @@ unsafe impl<O: Send, R: LowerCompletionRoute<O>> Send for LowerCompletionEnvelop
     unsafe_code,
     reason = "the completion routine and the reactor share the envelope through raw pointers; atomics and inbox ownership serialize its fields"
 )]
-// SAFETY: Callback-visible fields are atomic or callback-exclusive; payload fields are not read
-// until completion inbox ownership is acquired.
+// SAFETY: The IRP address is immutable. Completion reads terminal status while
+// the cancel protocol protects the native stack. Only the actor accesses the
+// command, before submission and after detaching its published identity.
 unsafe impl<O: Send, R: LowerCompletionRoute<O>> Sync for LowerCompletionEnvelope<O, R> {}
 
 /// Reactor-owned values recovered after lower completion and private-IRP release.
@@ -917,8 +834,6 @@ unsafe impl<O: Send, R: LowerCompletionRoute<O>> Sync for LowerCompletionEnvelop
 pub struct CompletedLowerIrp<O> {
     /// Suspended operation resumed by the concrete completion event.
     pub suspended: O,
-    /// Transfer buffer no longer visible to any lower stack.
-    pub transfer: AlignedTransferBuffer,
     /// Raw terminal NTSTATUS for retry/failure classification.
     pub status: NTSTATUS,
     /// Raw terminal information byte count.
@@ -967,10 +882,7 @@ impl<O, R: LowerCompletionRoute<O>> PublishedLowerRequest<O, R> {
                 KernelWideInconsistency::lower_completion_ownership_corruption().bugcheck();
             }
         }
-        let irp = unsafe {
-            // SAFETY: CANCEL_CALLING prevents completion from releasing the IRP during this call.
-            envelope.irp_for_cancel()
-        };
+        let irp = envelope.irp.as_ptr();
         let _cancel_was_observed = unsafe {
             // SAFETY: The caller invokes this only after the private IRP was submitted and while
             // CANCEL_CALLING keeps its release authority live.
@@ -1059,20 +971,54 @@ fn completion_registration_error(status: NTSTATUS) -> DriverError {
     }
 }
 
-/// Envelope payload retained intact until every fallible IRP construction step succeeds.
-#[cfg(not(test))]
-struct UnregisteredEnvelope<O, R: LowerCompletionRoute<O>> {
-    /// Suspended scheduler operation.
-    suspended: O,
-    /// Stable lower transfer allocation.
-    transfer: AlignedTransferBuffer,
-    /// Completion destination.
-    destination: R,
-    /// Completion rundown lease.
-    rundown: CompletionRundownLease,
+/// A private IRP can refer only to an independently allocated nonpaged image.
+/// Moving the command into the envelope never moves the bytes behind these owners.
+pub(crate) enum LowerBuffer<'a> {
+    /// Empty flush or control.
+    Empty,
+    /// A complete device-aligned allocation supplied by the core.
+    Direct(&'a mut alloc::vec::Vec<u8>),
+    /// Device-aligned sector image or control input/output.
+    Aligned(&'a mut AlignedTransferBuffer),
 }
 
-/// One concrete lower-stack transfer contract with its owned stable buffer.
+impl<'a> LowerBuffer<'a> {
+    /// The retry owner can clear a failed read only after all native aliases are gone.
+    pub(crate) fn into_bytes(self) -> &'a mut [u8] {
+        match self {
+            Self::Empty => &mut [],
+            Self::Direct(bytes) => bytes.as_mut_slice(),
+            Self::Aligned(bytes) => bytes.as_mut_slice(),
+        }
+    }
+
+    /// No reference to the allocation contents survives publication to the lower stack.
+    #[cfg(not(test))]
+    fn parts(self) -> (*mut c_void, usize) {
+        match self {
+            Self::Empty => (core::ptr::null_mut(), 0),
+            Self::Direct(bytes) => (bytes.as_mut_ptr().cast(), bytes.len()),
+            Self::Aligned(bytes) => (bytes.as_void_ptr(), bytes.len()),
+        }
+    }
+}
+
+/// Only the registered command owns the backing allocation. A failed registration
+/// returns that same command after freeing any MDL and detaching native aliases.
+/// # Safety
+/// The returned image must have a stable, nonpaged allocation held exclusively
+/// by this command. Moving the command or inspecting submission authority must
+/// neither invalidate the allocation nor borrow its bytes before IRP release.
+#[expect(
+    unsafe_code,
+    reason = "the private IRP and its MDL retain the allocation across command moves"
+)]
+pub(crate) unsafe trait LowerPayload {
+    /// Selects the image for this physical operation before publication.
+    fn lower_buffer(&mut self) -> LowerBuffer<'_>;
+}
+
+/// Physical stack parameters independent of command-owned buffer storage.
 #[cfg(not(test))]
 #[derive(Debug)]
 pub struct LowerIrpTransfer {
@@ -1084,8 +1030,6 @@ pub struct LowerIrpTransfer {
     method: LowerTransferMethod,
     /// Starting byte offset for transfers, zero for non-range operations.
     offset: ByteOffset,
-    /// Stable nonpaged bytes retained through lower completion.
-    transfer: AlignedTransferBuffer,
 }
 
 #[cfg(not(test))]
@@ -1096,14 +1040,12 @@ impl LowerIrpTransfer {
         operation: LowerOperation,
         method: LowerTransferMethod,
         offset: ByteOffset,
-        transfer: AlignedTransferBuffer,
     ) -> Self {
         Self {
             target,
             operation,
             method,
             offset,
-            transfer,
         }
     }
 }
@@ -1117,8 +1059,6 @@ pub struct PreparedLowerIrp<O, R: LowerCompletionRoute<O>> {
     completion_owner: KernelDevice,
     /// Target lower storage device.
     target: KernelDevice,
-    /// Pre-submit IRP release authority.
-    irp: LowerIrpReleaseAuthority,
     /// Sole allocation owner; cancellation and completion retain its original raw pointer.
     envelope: NativeAllocation<LowerCompletionEnvelope<O, R>>,
 }
@@ -1136,74 +1076,48 @@ impl<O: Send + 'static, R: LowerCompletionRoute<O>> PreparedLowerIrp<O, R> {
     /// # Errors
     ///
     /// On conversion, stack setup or allocation failure, returns the suspended operation in
-    /// `LowerBuildError`. The transfer, lease and any private IRP or MDL are released locally.
+    /// `LowerBuildError` with its original buffer. The lease and any IRP or MDL are released locally.
     pub fn try_new(
         completion_owner: KernelDevice,
         lower: LowerIrpTransfer,
-        suspended: O,
+        mut suspended: O,
         destination: R,
         rundown: CompletionRundownLease,
-    ) -> Result<Self, LowerBuildError<O>> {
+        reserve: Option<&StorageIrps>,
+    ) -> Result<Self, LowerBuildError<O>>
+    where
+        O: LowerPayload,
+    {
         let LowerIrpTransfer {
             target,
             operation,
             method,
             offset,
-            transfer,
         } = lower;
-        let source = UnregisteredEnvelope {
-            suspended,
-            transfer,
-            destination,
-            rundown,
-        };
-        let transfer_length = match wdk_sys::ULONG::try_from(source.transfer.len()) {
-            Ok(length) => length,
-            Err(_) => {
-                return Err(LowerBuildError {
-                    error: DriverError::InvalidBufferSize,
-                    suspended: source.suspended,
-                });
-            }
-        };
-        let (authority, physical_io) = match prepare_private_irp(
+        let (irp, physical_io) = match prepare_private_irp(
             target,
             operation,
             method,
             offset,
-            &source.transfer,
-            transfer_length,
+            suspended.lower_buffer(),
+            reserve,
         ) {
-            Ok(authority) => authority,
-            Err(error) => {
-                return Err(LowerBuildError {
-                    error,
-                    suspended: source.suspended,
-                });
-            }
+            Ok(prepared) => prepared,
+            Err(error) => return Err(LowerBuildError { error, suspended }),
         };
-        let envelope = match memory::boxed_try_map(source, |source| {
-            LowerCompletionEnvelope::new(
-                source.suspended,
-                source.transfer,
-                source.destination,
-                source.rundown,
-            )
-        }) {
-            Ok(envelope) => envelope,
-            Err(error) => {
-                let (error, source) = error.into_parts();
-                return Err(LowerBuildError {
-                    error,
-                    suspended: source.suspended,
-                });
-            }
-        };
+        // On allocation failure boxed_try_map drops the closure (including the
+        // IRP and its MDL) before returning the command to the caller.
+        let envelope = memory::boxed_try_map(suspended, move |command| {
+            LowerCompletionEnvelope::new(irp, command, destination, rundown)
+        })
+        .map_err(|failure| {
+            let (error, suspended) = failure.into_parts();
+            LowerBuildError { error, suspended }
+        })?;
         Ok(Self {
             physical_io,
             completion_owner,
             target,
-            irp: authority,
             envelope: NativeAllocation::from_box(envelope),
         })
     }
@@ -1245,7 +1159,7 @@ impl<O: Send + 'static, R: LowerCompletionRoute<O>> PreparedLowerIrp<O, R> {
             // the context is exactly the envelope head, never an operation field.
             ffi::IoSetCompletionRoutineEx(
                 self.completion_owner.as_ptr(),
-                self.irp.as_ptr(),
+                self.envelope.get().irp.as_ptr(),
                 Some(lower_request_completed::<O, R>),
                 envelope.as_ptr().cast::<c_void>(),
                 BOOLEAN_TRUE,
@@ -1259,59 +1173,22 @@ impl<O: Send + 'static, R: LowerCompletionRoute<O>> PreparedLowerIrp<O, R> {
 
         observe(self.physical_io);
 
-        // From this point the release authority moves irreversibly into the completion envelope.
-        // This infallible move is followed immediately by the sole legal action: IoCallDriver.
-        let registered = unsafe {
-            // SAFETY: Registration succeeded and completion cannot run until IoCallDriver below.
-            self.into_registered()
+        let registered = RegisteredLowerRequest {
+            target: self.target,
+            irp: self.envelope.get().irp.address(),
         };
+        // Successful registration requires one unconditional lower call. Inbox
+        // removal will reconstitute the Box, even for synchronous completion.
+        let _completion_owned_envelope = self.envelope.into_raw();
         registered.call_driver();
         Ok(())
     }
 
     /// Retires an unsubmitted private IRP while preserving the caller's unique completion owner.
     fn reject_unsubmitted(self, error: DriverError) -> LowerSubmissionError<O> {
-        let Self {
-            physical_io: _,
-            completion_owner: _,
-            target: _,
-            irp,
-            envelope,
-        } = self;
-        drop(irp);
         LowerSubmissionError {
             error,
-            suspended: LowerCompletionEnvelope::reclaim_unsubmitted(envelope),
-        }
-    }
-
-    /// Irreversibly transfers envelope and IRP release ownership to completion.
-    /// # Safety
-    ///
-    /// Completion registration must have succeeded for this envelope; the caller must invoke
-    /// the returned request immediately and exactly once.
-    #[expect(
-        unsafe_code,
-        reason = "consuming the registration hands lifetime authority to the native completion routine, so the caller must submit with no intervening work"
-    )]
-    unsafe fn into_registered(self) -> RegisteredLowerRequest {
-        let Self {
-            physical_io: _,
-            completion_owner: _,
-            target,
-            irp,
-            envelope,
-        } = self;
-        let irp_address = irp.irp;
-        unsafe {
-            // SAFETY: Registration succeeded and the caller submits without intervening work.
-            envelope.get().install_release_authority(irp);
-        }
-        let raw_envelope = envelope.into_raw();
-        let _completion_owned_envelope = raw_envelope;
-        RegisteredLowerRequest {
-            target,
-            irp: irp_address,
+            suspended: LowerCompletionEnvelope::reclaim_unsubmitted(self.envelope),
         }
     }
 }
@@ -1330,7 +1207,7 @@ impl RegisteredLowerRequest {
     /// Calls the lower driver exactly once and never touches IRP/envelope state afterward.
     #[expect(
         unsafe_code,
-        reason = "IofCallDriver hands the registered private IRP to the lower stack, which may complete and free it before the call returns"
+        reason = "IofCallDriver hands the registered private IRP to the lower stack, which may publish completion before the call returns"
     )]
     fn call_driver(self) {
         unsafe {
@@ -1339,15 +1216,14 @@ impl RegisteredLowerRequest {
         }
         unsafe {
             // SAFETY: Successful completion registration transferred all lifetime authority to
-            // the callback. Synchronous completion may free the IRP inside this call.
+            // the inbox. Synchronous completion can publish before this call returns.
             let _call_status = ffi::IofCallDriver(self.target.as_ptr(), self.irp.as_ptr());
         }
     }
 }
 
 #[cfg(not(test))]
-/// Builds the private IRP and optional MDL while the ownership-bearing envelope source remains
-/// untouched.
+/// Builds the private IRP and optional MDL against the command-owned transfer allocation.
 /// # Errors
 ///
 /// Returns an error when the transfer contract is inconsistent, target geometry is invalid, an
@@ -1361,10 +1237,15 @@ fn prepare_private_irp(
     operation: LowerOperation,
     transfer_method: LowerTransferMethod,
     offset: ByteOffset,
-    transfer: &AlignedTransferBuffer,
-    transfer_length: wdk_sys::ULONG,
-) -> DriverResult<(LowerIrpReleaseAuthority, PhysicalIo)> {
-    if operation.transfers_bytes() == transfer.is_empty() {
+    transfer: LowerBuffer<'_>,
+    reserve: Option<&StorageIrps>,
+) -> DriverResult<(PrivateIrp, PhysicalIo)> {
+    let (address, length) = transfer.parts();
+    let transfer_length =
+        wdk_sys::ULONG::try_from(length).map_err(|_| DriverError::InvalidBufferSize)?;
+    if operation.transfers_bytes() == (transfer_length == 0)
+        || address.is_null() != (transfer_length == 0)
+    {
         return Err(DriverError::InvalidBufferSize);
     }
     let starting_offset = LARGE_INTEGER {
@@ -1373,16 +1254,10 @@ fn prepare_private_irp(
     let major = operation.major_function()?;
     let kernel_mode = wdk_sys::KPROCESSOR_MODE::try_from(wdk_sys::_MODE::KernelMode)
         .map_err(|_| DriverError::InternalInvariantViolation)?;
-    let stack_size = target
-        .stack_size()
-        .filter(|stack_size| *stack_size > 0)
-        .ok_or(DriverError::InvalidParameter)?;
-    let irp = unsafe {
-        // SAFETY: The validated target stack depth supplies every lower stack slot.
-        ffi::IoAllocateIrp(stack_size, 0)
-    };
-    let irp = NonNull::new(irp).ok_or(DriverError::InsufficientResources)?;
-    let authority = LowerIrpReleaseAuthority::new(irp);
+    let authority = PrivateIrp::acquire(
+        target.stack_size().ok_or(DriverError::InvalidParameter)?,
+        reserve,
+    )?;
     unsafe {
         // SAFETY: The private pre-submit owner initializes this requestor-mode field.
         (*authority.as_ptr()).RequestorMode = kernel_mode;
@@ -1483,19 +1358,13 @@ fn prepare_private_irp(
                     // SAFETY: This pre-submit owner exclusively publishes its associated buffer.
                     &mut (*authority.as_ptr()).AssociatedIrp
                 };
-                associated.SystemBuffer = transfer.as_void_ptr();
+                associated.SystemBuffer = address;
             }
             LowerTransferMethod::Direct => {
                 let mdl = unsafe {
                     // SAFETY: The nonpaged transfer will move into a stable envelope before
                     // registration, and the private IRP remains uniquely pre-submit owned.
-                    ffi::IoAllocateMdl(
-                        transfer.as_void_ptr(),
-                        transfer_length,
-                        0,
-                        0,
-                        authority.as_ptr(),
-                    )
+                    ffi::IoAllocateMdl(address, transfer_length, 0, 0, authority.as_ptr())
                 };
                 let mdl = NonNull::new(mdl).ok_or(DriverError::InsufficientResources)?;
                 unsafe {
@@ -1506,7 +1375,7 @@ fn prepare_private_irp(
             LowerTransferMethod::Neither => {
                 unsafe {
                     // SAFETY: This pre-submit owner publishes its retained neither-I/O transfer.
-                    (*authority.as_ptr()).UserBuffer = transfer.as_void_ptr();
+                    (*authority.as_ptr()).UserBuffer = address;
                 }
             }
         }
@@ -1515,15 +1384,15 @@ fn prepare_private_irp(
 }
 
 #[cfg(not(test))]
-/// Releases the private IRP and attached MDLs, clearing aliases without freeing the transfer.
+/// Detaches all MDLs and buffer aliases before the command releases the transfer.
 /// # Safety
 ///
 /// `irp` must be uniquely release-owned; neither a lower stack nor cancellation may still use it.
 #[expect(
     unsafe_code,
-    reason = "the sole release owner walks and frees the native MDL chain, clears borrowed buffer pointers and frees the IRP"
+    reason = "the sole release owner walks and frees the native MDL chain, clears borrowed transfer pointers"
 )]
-unsafe fn release_private_irp(irp: PIRP) {
+unsafe fn detach_transfer(irp: PIRP) {
     let mut mdl = unsafe {
         // SAFETY: Sole release authority detaches this MDL slot after lower and cancel use ended.
         core::mem::replace(&mut (*irp).MdlAddress, core::ptr::null_mut())
@@ -1556,10 +1425,6 @@ unsafe fn release_private_irp(irp: PIRP) {
         // SAFETY: Sole release authority clears this driver-owned user-buffer slot.
         (*irp).UserBuffer = core::ptr::null_mut();
     }
-    unsafe {
-        // SAFETY: Completion processing is stopped or submission never occurred.
-        ffi::IoFreeIrp(irp);
-    }
 }
 
 #[cfg(not(test))]
@@ -1588,6 +1453,9 @@ unsafe extern "C" fn lower_request_completed<O: Send + 'static, R: LowerCompleti
     let Some(irp_address) = NonNull::new(irp) else {
         KernelWideInconsistency::lower_completion_ownership_corruption().bugcheck();
     };
+    if envelope.irp.as_ptr() != irp {
+        KernelWideInconsistency::lower_completion_ownership_corruption().bugcheck();
+    }
     let status_block = unsafe {
         // SAFETY: The retained lower IRP's terminal status block is stable during this callback;
         // concurrent IoCancelIrp accesses only fields outside this narrow borrow.
@@ -1606,11 +1474,8 @@ unsafe extern "C" fn lower_request_completed<O: Send + 'static, R: LowerCompleti
     match claim_lower_completion(&envelope.lifecycle) {
         Some(LowerCompletionClaim::PublishNow) => {
             unsafe {
-                // SAFETY: Normal completion owns release authority and no cancel call is active.
-                envelope.release_private_irp(irp);
-            }
-            unsafe {
-                // SAFETY: IRP/MDL/buffer use ended before this release-published inbox insertion.
+                // SAFETY: Completion won publication. The consumer detaches the
+                // cancel identity before taking the still-owned private stack.
                 envelope.destination.publish(envelope_address);
             }
         }
@@ -1661,7 +1526,7 @@ mod tests {
     }
 
     /// Exact envelope type accepted by the synchronous test route.
-    type TestEnvelope = LowerCompletionEnvelope<u64, TestCompletionRoute>;
+    type TestEnvelope = LowerCompletionEnvelope<(u64, AlignedTransferBuffer), TestCompletionRoute>;
 
     #[expect(
         unsafe_code,
@@ -1681,7 +1546,7 @@ mod tests {
         reason = "the test route implements the unsafe publication contract by writing into a live stack-local inbox"
     )]
     // SAFETY: Publication writes exactly one matching envelope into a live synchronous inbox.
-    unsafe impl LowerCompletionRoute<u64> for TestCompletionRoute {
+    unsafe impl LowerCompletionRoute<(u64, AlignedTransferBuffer)> for TestCompletionRoute {
         #[expect(
             unsafe_code,
             reason = "publication receives the raw envelope pointer handed over by the completion contract"
@@ -1870,42 +1735,30 @@ mod tests {
         unsafe_code,
         reason = "the test reproduces the completion routine's raw envelope publication and reclaim against a local inbox"
     )]
-    fn stable_envelope_head_round_trips_owned_payload_once() {
-        let Ok(rundown) = CompletionRundown::try_new() else {
-            return;
-        };
-        let Ok(Some(lease)) = rundown.acquire() else {
-            return;
-        };
-        let Ok(transfer) = AlignedTransferBuffer::try_zeroed(16, 16) else {
-            return;
-        };
+    fn completion_route_transfers_owned_payload_once() -> Result<(), DriverError> {
+        let rundown = CompletionRundown::try_new()?;
+        let lease = rundown
+            .acquire()?
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        let transfer = AlignedTransferBuffer::try_zeroed(16, 16)?;
+        let reserve = super::StorageIrps::default();
+        let irp = super::PrivateIrp::acquire(2, Some(&reserve))?;
+        let original = irp.address();
         assert!(!transfer.as_void_ptr().is_null());
         let mut inbox: Option<NonNull<TestEnvelope>> = None;
         let destination = TestCompletionRoute {
             inbox: NonNull::from(&mut inbox),
         };
-        let Ok(envelope) = memory::boxed_try_with(move || {
+        let envelope = memory::boxed_try_with(move || {
             Ok(LowerCompletionEnvelope::new(
-                0x5A_u64,
-                transfer,
+                irp,
+                (0x5A_u64, transfer),
                 destination,
                 lease,
             ))
-        }) else {
-            return;
-        };
+        })?;
         let envelope = super::NativeAllocation::from_box(envelope);
         let address = envelope.address();
-        let Some(node) = NonNull::new(TestEnvelope::node_ptr(address)) else {
-            return;
-        };
-        let recovered = unsafe {
-            // SAFETY: `node` is the live first field of this exact envelope.
-            TestEnvelope::from_node(node)
-        };
-        assert_eq!(address, recovered);
-
         envelope
             .get()
             .status
@@ -1915,14 +1768,14 @@ mod tests {
             .get()
             .lifecycle
             .store(LOWER_COMPLETED_QUEUED, Ordering::Release);
-        let _completion_owned = envelope.into_raw();
+        let completion_owned = envelope.into_raw();
         unsafe {
             // SAFETY: This publishes the one live envelope to the type-matched local inbox.
-            destination.publish(recovered);
+            destination.publish(completion_owned);
         }
-        let Some(published) = inbox.take() else {
-            return;
-        };
+        let published = inbox
+            .take()
+            .ok_or(DriverError::InternalInvariantViolation)?;
         let cancellation = PublishedLowerRequest {
             envelope: published,
         };
@@ -1933,18 +1786,75 @@ mod tests {
             // this completed envelope exactly once and no cancellation access remains.
             Box::from_raw(published.as_ptr())
         };
-        let completed = unsafe {
-            // SAFETY: Inbox removal ended callback access and restored sole envelope ownership.
-            LowerCompletionEnvelope::reclaim(reclaimed)
-        };
-        assert_eq!(completed.suspended, 0x5A);
-        assert_eq!(completed.transfer.len(), 16);
+        assert!(reserve.take(2).is_none());
+        let completed = reclaimed.retire(Some(&reserve));
+        let reused = super::PrivateIrp::acquire(2, Some(&reserve))?;
+        assert_eq!(reused.address(), original);
+        assert!(reserve.take(2).is_none());
+        assert_eq!(completed.suspended.0, 0x5A);
+        assert_eq!(completed.suspended.1.len(), 16);
         assert_eq!(completed.status, wdk_sys::STATUS_SUCCESS);
         assert_eq!(completed.information, 16);
         unsafe {
             // SAFETY: Reclaim released the envelope's sole lease.
             rundown.close_and_wait();
         }
+        Ok(())
+    }
+
+    #[test]
+    fn storage_reserve_bounds_idle_depth_matched_stacks() -> Result<(), DriverError> {
+        let reserve = super::StorageIrps::default();
+        let first = super::PrivateIrp::acquire(3, Some(&reserve))?;
+        let second = super::PrivateIrp::acquire(3, Some(&reserve))?;
+        let third = super::PrivateIrp::acquire(3, Some(&reserve))?;
+        first.recycle(&reserve);
+        second.recycle(&reserve);
+        third.recycle(&reserve);
+        let a = reserve
+            .take(3)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        let b = reserve
+            .take(3)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        assert_ne!(a.address(), b.address());
+        assert!(reserve.take(3).is_none());
+        a.recycle(&reserve);
+        assert!(matches!(
+            super::PrivateIrp::acquire(0, Some(&reserve)),
+            Err(DriverError::InvalidParameter)
+        ));
+        assert!(reserve.take(4).is_none());
+        assert!(reserve.take(3).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_or_cancel_deferred_completions_retire_without_reuse() -> Result<(), DriverError> {
+        let rundown = CompletionRundown::try_new()?;
+        let reserve = super::StorageIrps::default();
+        for (phase, status) in [
+            (LOWER_COMPLETED_QUEUED, wdk_sys::STATUS_IO_DEVICE_ERROR),
+            (LOWER_DEFERRED_QUEUED, wdk_sys::STATUS_SUCCESS),
+        ] {
+            let mut inbox = None;
+            let envelope = LowerCompletionEnvelope::new(
+                super::PrivateIrp::acquire(2, Some(&reserve))?,
+                (19_u64, AlignedTransferBuffer::try_zeroed(16, 16)?),
+                TestCompletionRoute {
+                    inbox: NonNull::from(&mut inbox),
+                },
+                rundown
+                    .acquire()?
+                    .ok_or(DriverError::InternalInvariantViolation)?,
+            );
+            envelope.status.store(status, Ordering::Relaxed);
+            envelope.lifecycle.store(phase, Ordering::Release);
+            let completed = envelope.retire(Some(&reserve));
+            assert_eq!((completed.suspended.0, completed.status), (19, status));
+            assert!(reserve.take(2).is_none());
+        }
+        Ok(())
     }
 
     #[test]
@@ -1965,8 +1875,8 @@ mod tests {
         };
         let envelope = memory::boxed_try_with(move || {
             Ok(LowerCompletionEnvelope::new(
-                41_u64,
-                transfer,
+                super::PrivateIrp::acquire(2, None)?,
+                (41_u64, transfer),
                 destination,
                 lease,
             ))
@@ -1978,7 +1888,11 @@ mod tests {
             ),
         };
         let (error, suspended) = registration.into_parts();
-        assert_eq!((error, suspended), (DriverError::InsufficientResources, 41));
+        assert_eq!(
+            (error, suspended.0),
+            (DriverError::InsufficientResources, 41)
+        );
+        assert!(suspended.1.is_empty());
         assert_eq!(error.ntstatus(), wdk_sys::STATUS_INSUFFICIENT_RESOURCES);
         assert!(inbox.is_none());
 

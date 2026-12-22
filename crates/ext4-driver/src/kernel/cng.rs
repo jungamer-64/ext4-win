@@ -329,19 +329,24 @@ impl HashProvider {
     }
 }
 
-/// Mount admission owner for immutable CNG providers.
-///
-/// Algorithm handles are opened once while mounting at PASSIVE_LEVEL. Mutable hash/key objects and
-/// their backing buffers belong to each admitted operation. Operations acquire independent leases;
-/// releasing this admission owner cannot close a provider that still has a dependent operation.
+/// Mount admission validates all algorithms together. A single operation lease
+/// keeps the set available across suspension and after mount-owner release.
 #[derive(Debug)]
 pub(crate) struct CngProvider {
+    /// Only immutable provider state is shared by operations.
+    algorithms: Shared<Algorithms>,
+}
+
+/// Symmetric keys borrow the operation lease. A native reusable hash retains
+/// its own provider until its destructor has released the CNG object.
+#[derive(Debug)]
+struct Algorithms {
     /// AES-256-XTS contents provider.
-    xts: Shared<SymmetricProvider>,
+    xts: SymmetricProvider,
     /// AES-256 ECB primitive used to implement Linux-compatible CBC-CS3.
-    aes_ecb: Shared<SymmetricProvider>,
+    aes_ecb: SymmetricProvider,
     /// HKDF-SHA512 key derivation provider.
-    hkdf: Shared<SymmetricProvider>,
+    hkdf: SymmetricProvider,
     /// SHA-256 provider.
     sha256: Shared<HashProvider>,
     /// SHA-512 provider.
@@ -355,51 +360,36 @@ impl CngProvider {
     /// Returns an error when a provider is unavailable, reports unexpected geometry, or CNG runs
     /// out of resources during mount construction.
     pub(crate) fn try_open() -> DriverResult<Self> {
-        let xts = Shared::try_new(SymmetricProvider::open_aes(&XTS_AES_ALGORITHM)?)?;
+        let xts = SymmetricProvider::open_aes(&XTS_AES_ALGORITHM)?;
         let mut aes_ecb = SymmetricProvider::open_aes(&AES_ALGORITHM)?;
         set_wide_property(
             &mut aes_ecb.algorithm,
             &CHAINING_MODE_PROPERTY,
             &CHAINING_MODE_ECB,
         )?;
-        let aes_ecb = Shared::try_new(aes_ecb)?;
-        let hkdf = Shared::try_new(SymmetricProvider::open(&HKDF_ALGORITHM)?)?;
+        let hkdf = SymmetricProvider::open(&HKDF_ALGORITHM)?;
         let sha256 = Shared::try_new(HashProvider::open(&SHA256_ALGORITHM, 32)?)?;
         let sha512 = Shared::try_new(HashProvider::open(&SHA512_ALGORITHM, 64)?)?;
         Ok(Self {
-            xts,
-            aes_ecb,
-            hkdf,
-            sha256,
-            sha512,
+            algorithms: Shared::try_new(Algorithms {
+                xts,
+                aes_ecb,
+                hkdf,
+                sha256,
+                sha512,
+            })?,
         })
     }
 
-    /// Allocates every mutable object and nonpaged work buffer needed by one operation.
+    /// Acquires the mounted algorithms without allocating mutable CNG objects.
     /// # Errors
-    ///
-    /// Returns an error when a provider's finite reference budget is exhausted, nonpaged
-    /// allocation fails, or CNG rejects reusable-hash construction. Partial construction releases
-    /// native objects before their provider leases.
+    /// Returns a resource failure if the shared operation lease cannot be acquired.
     pub(crate) fn try_new_operation(&self) -> DriverResult<CngOperation> {
-        let xts = self.xts.try_acquire()?;
-        let aes_ecb = self.aes_ecb.try_acquire()?;
-        let hkdf = self.hkdf.try_acquire()?;
-        let key_object_bytes = xts
-            .get()
-            .key_object_bytes
-            .max(aes_ecb.get().key_object_bytes)
-            .max(hkdf.get().key_object_bytes);
-        let key_object = DriverVec::try_repeated_copy(0_u8, key_object_bytes)?;
-        let sha256 = ReusableHash::try_new(self.sha256.try_acquire()?)?;
-        let sha512 = ReusableHash::try_new(self.sha512.try_acquire()?)?;
         Ok(CngOperation {
-            xts,
-            aes_ecb,
-            hkdf,
-            sha256,
-            sha512,
-            key_object,
+            algorithms: self.algorithms.try_acquire()?,
+            sha256: None,
+            sha512: None,
+            key_object: DriverVec::new(),
         })
     }
 }
@@ -450,6 +440,30 @@ impl ReusableHash {
             object,
             provider,
         })
+    }
+
+    /// Retain only a successfully finalized hash for another input. A failed
+    /// hash may have consumed a prefix and cannot be used to start a new digest.
+    /// # Errors
+    /// Propagates provider exhaustion, object allocation or hashing failure.
+    fn digest_for<const N: usize>(
+        slot: &mut Option<Self>,
+        provider: &Shared<HashProvider>,
+        input: &[u8],
+    ) -> Ext4Result<[u8; N]> {
+        let mut hash = match slot.take() {
+            Some(hash) => hash,
+            None => {
+                let lease = provider.try_acquire().map_err(|error| match error {
+                    ext4_shared::Error::ReferenceLimit => Error::ReferenceLimitExceeded,
+                    ext4_shared::Error::AllocationFailed => Error::OutOfMemory,
+                })?;
+                Self::try_new(lease).map_err(operation_error)?
+            }
+        };
+        let digest = hash.digest(input)?;
+        *slot = Some(hash);
+        Ok(digest)
     }
 
     /// Hashes one input and lets CNG reset this reusable object after finalization.
@@ -560,22 +574,17 @@ impl Drop for GeneratedKey<'_> {
     }
 }
 
-/// All mutable CNG state owned by one top-level operation.
-///
-/// This value is built fallibly before the operation can issue lower writes. It moves by value with
-/// the suspended operation and is never referenced from a completion context.
+/// First use during resolution acquires the required scratch space at PASSIVE_LEVEL.
+/// The operation retains it across suspensions. Neither completion callbacks nor
+/// the lower write sequence need to initialize a provider object.
 #[derive(Debug)]
 pub(crate) struct CngOperation {
-    /// Independent lifetime ownership for XTS key generation.
-    xts: Shared<SymmetricProvider>,
-    /// Independent lifetime ownership for CBC-CS3 key generation.
-    aes_ecb: Shared<SymmetricProvider>,
-    /// Independent lifetime ownership for HKDF key generation.
-    hkdf: Shared<SymmetricProvider>,
-    /// Reusable SHA-256 object.
-    sha256: ReusableHash,
-    /// Reusable SHA-512 object.
-    sha512: ReusableHash,
+    /// Retains all validated algorithms independently of mounted state.
+    algorithms: Shared<Algorithms>,
+    /// Each digest is initialized independently and reused only after finalization.
+    sha256: Option<ReusableHash>,
+    /// SHA-512 state stays private even while a SHA-256 object is live.
+    sha512: Option<ReusableHash>,
     /// Single nonpaged buffer leased exclusively to each generated key.
     key_object: DriverVec<u8>,
 }
@@ -590,7 +599,7 @@ impl CryptographicOperation for CngOperation {
         reason = "HKDF derivation passes raw key, info and output buffers to the CNG key-derivation ABI"
     )]
     fn hkdf_sha512(&mut self, key: &[u8], info: &[u8], output: &mut [u8]) -> Ext4Result<()> {
-        let generated = generate_key(self.hkdf.get(), self.key_object.as_mut_slice(), key)?;
+        let generated = generate_key(&self.algorithms.get().hkdf, &mut self.key_object, key)?;
         set_wide_property_core(
             generated.as_raw(),
             &HKDF_HASH_ALGORITHM_PROPERTY,
@@ -649,8 +658,8 @@ impl CryptographicOperation for CngOperation {
         buffer: &mut [u8],
     ) -> Ext4Result<()> {
         crypt_xts(
-            self.xts.get(),
-            self.key_object.as_mut_slice(),
+            &self.algorithms.get().xts,
+            &mut self.key_object,
             key,
             data_unit,
             buffer,
@@ -665,8 +674,8 @@ impl CryptographicOperation for CngOperation {
         buffer: &mut [u8],
     ) -> Ext4Result<()> {
         crypt_xts(
-            self.xts.get(),
-            self.key_object.as_mut_slice(),
+            &self.algorithms.get().xts,
+            &mut self.key_object,
             key,
             data_unit,
             buffer,
@@ -675,21 +684,21 @@ impl CryptographicOperation for CngOperation {
     }
 
     fn encrypt_aes_256_cbc_cs3(&mut self, key: &[u8; 32], buffer: &mut [u8]) -> Ext4Result<()> {
-        let generated = generate_key(self.aes_ecb.get(), self.key_object.as_mut_slice(), key)?;
+        let generated = generate_key(&self.algorithms.get().aes_ecb, &mut self.key_object, key)?;
         encrypt_cbc_cs3(&generated, buffer)
     }
 
     fn decrypt_aes_256_cbc_cs3(&mut self, key: &[u8; 32], buffer: &mut [u8]) -> Ext4Result<()> {
-        let generated = generate_key(self.aes_ecb.get(), self.key_object.as_mut_slice(), key)?;
+        let generated = generate_key(&self.algorithms.get().aes_ecb, &mut self.key_object, key)?;
         decrypt_cbc_cs3(&generated, buffer)
     }
 
     fn sha256(&mut self, input: &[u8]) -> Ext4Result<[u8; 32]> {
-        self.sha256.digest(input)
+        ReusableHash::digest_for(&mut self.sha256, &self.algorithms.get().sha256, input)
     }
 
     fn sha512(&mut self, input: &[u8]) -> Ext4Result<[u8; 64]> {
-        self.sha512.digest(input)
+        ReusableHash::digest_for(&mut self.sha512, &self.algorithms.get().sha512, input)
     }
 }
 
@@ -702,21 +711,38 @@ enum CipherDirection {
     Decrypt,
 }
 
+/// Preserve the distinction between native resource exhaustion and failure
+/// of a provider when a resolve pass first needs operation-local storage.
+fn operation_error(error: DriverError) -> Error {
+    match error {
+        DriverError::Core(error) => error,
+        DriverError::InsufficientResources => Error::OutOfMemory,
+        DriverError::InvalidBufferSize => Error::ArithmeticOverflow,
+        _ => Error::CryptographicFailure,
+    }
+}
+
 /// Generates one key into a checked prefix of the operation-owned object buffer.
 /// # Errors
 ///
-/// Returns an error when the object prefix or ABI lengths are invalid, or CNG cannot construct a
-/// non-null key handle.
+/// Returns an allocation failure before native access, or an error when the
+/// object prefix, ABI lengths or returned key handle are invalid.
 #[expect(
     unsafe_code,
     reason = "CNG generates the key inside a caller-supplied raw object allocation that must outlive the returned key handle"
 )]
 fn generate_key<'object>(
     provider: &'object SymmetricProvider,
-    key_object: &'object mut [u8],
+    key_object: &'object mut DriverVec<u8>,
     secret: &[u8],
 ) -> Ext4Result<GeneratedKey<'object>> {
+    if key_object.len() < provider.key_object_bytes {
+        key_object
+            .try_resize_copy(provider.key_object_bytes, 0)
+            .map_err(operation_error)?;
+    }
     let object = key_object
+        .as_mut_slice()
         .get_mut(..provider.key_object_bytes)
         .ok_or(Error::CryptographicFailure)?;
     object.fill(0);
@@ -769,7 +795,7 @@ fn generate_key<'object>(
 /// encryption/decryption failure.
 fn crypt_xts(
     provider: &SymmetricProvider,
-    key_object: &mut [u8],
+    key_object: &mut DriverVec<u8>,
     key: &[u8; 64],
     data_unit: u64,
     buffer: &mut [u8],
@@ -1249,11 +1275,44 @@ mod tests {
 
     #[test]
     fn cng_status_mapping_preserves_success_and_crypto_failure() {
+        assert_eq!(
+            super::operation_error(super::DriverError::InsufficientResources),
+            Error::OutOfMemory
+        );
+        assert_eq!(
+            super::operation_error(super::DriverError::InvalidBufferSize),
+            Error::ArithmeticOverflow
+        );
         assert_eq!(cng_status_to_core(STATUS_SUCCESS), Ok(()));
         assert_eq!(
             cng_status_to_core(STATUS_UNSUCCESSFUL),
             Err(Error::CryptographicFailure)
         );
+    }
+
+    #[test]
+    fn operations_allocate_only_the_workspaces_they_use() {
+        let provider = must!(CngProvider::try_open());
+        let mut names = must!(provider.try_new_operation());
+        let mut content = must!(provider.try_new_operation());
+        drop(provider);
+
+        assert!(names.key_object.is_empty());
+        assert!(names.sha256.is_none() && names.sha512.is_none());
+        let digest = must!(names.sha256(b"entry"));
+        assert!(names.sha512.is_none() && names.key_object.is_empty());
+        assert!(content.sha256.is_none() && content.sha512.is_none());
+
+        let mut key = [0; 64];
+        for (byte, value) in key.iter_mut().zip(0_u8..) {
+            *byte = value;
+        }
+        let mut block = [0x15; 32];
+        must!(content.encrypt_aes_256_xts(&key, 1, &mut block));
+        assert!(content.sha256.is_none() && content.sha512.is_none());
+        must!(content.decrypt_aes_256_xts(&key, 1, &mut block));
+        assert_eq!(block, [0x15; 32]);
+        assert_eq!(names.sha256(b"entry"), Ok(digest));
     }
 
     #[test]
@@ -1362,8 +1421,8 @@ mod tests {
         drop(provider);
         let key = *b"chicken teriyaki";
         let generated = must!(generate_key(
-            operation.aes_ecb.get(),
-            operation.key_object.as_mut_slice(),
+            &operation.algorithms.get().aes_ecb,
+            &mut operation.key_object,
             &key
         ));
         let plaintext = b"I would like the General Gau's Chicken, please, and wonton soup.";

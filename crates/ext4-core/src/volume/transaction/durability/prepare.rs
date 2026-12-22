@@ -8,13 +8,72 @@ use crate::volume::orphan::orphan_metadata_budget;
 enum OutputAdmission<'a> {
     /// Portable caller handles either result.
     Any,
-    /// Existing caller can only publish a mutation that emits no retained file.
+    /// Existing caller can only publish a mutation that emits no retained node.
     Ordinary,
     /// The receiver was reserved for exactly this named allocation in its original mount.
     Retained(&'a RetainedLinkIdentity),
 }
 
 impl ReservedMutation {
+    /// Requests an independent durable commit behind the current replay origin.
+    /// A refusal leaves both the reservation and the previous checkpoint intact.
+    /// # Errors
+    /// Returns a revoked grant, an exhausted identity or an invalid physical range.
+    pub fn acquire_append(
+        &self,
+        coordinator: &mut MutationCoordinatorState,
+        current: &CommittedEpoch,
+    ) -> Result<Option<crate::CommitLease>> {
+        let Some(window) = coordinator.append_window(current) else {
+            return Ok(None);
+        };
+        if !self.append_eligible()
+            || !window.fits(&current.overlay, &self.resolved.journal_blocks)
+            || self.aliases_pending_home(current)?
+        {
+            return Ok(None);
+        }
+        coordinator.issue_commit(self.resolved.observed.ticket())
+    }
+
+    /// A freed block could be reused as ordered data while its old journal
+    /// image is still replayable. Net reference counts alone miss free/reuse.
+    fn append_eligible(&self) -> bool {
+        self.resolved.completion_durability == MutationCompletionDurability::JournalCommit
+            && matches!(self.resolved.outputs, MutationOutputs::Ordinary(_))
+            && !self.resolved.released_storage
+            && !self
+                .resolved
+                .cluster_deltas
+                .iter()
+                .any(|change| change.delta < 0)
+    }
+
+    /// Ordered data cannot be shadowed by any image that recovery would replay.
+    /// # Errors
+    /// Returns an invalid block coordinate or range overflow.
+    fn aliases_pending_home(&self, current: &CommittedEpoch) -> Result<bool> {
+        let size = current.superblock.block_size();
+        for write in &self.resolved.data_writes {
+            let start = write.offset.get();
+            let end = start
+                .checked_add(
+                    u64::try_from(write.bytes.len()).map_err(|_| Error::ArithmeticOverflow)?,
+                )
+                .ok_or(Error::ArithmeticOverflow)?;
+            for image in &current.overlay {
+                let home = size.offset_of(image.block())?.get();
+                let limit = home
+                    .checked_add(u64::from(size.bytes()))
+                    .ok_or(Error::ArithmeticOverflow)?;
+                if start < limit && home < end {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Releases the preparation snapshots after the caller has made its own publication metadata.
     ///
     /// This does not publish the mutation or change its reservation. Subsequent calls to
@@ -113,8 +172,8 @@ impl ReservedMutation {
                     }
                     (OutputAdmission::Retained(origin), MutationOutputs::Retained(output)) => {
                         match output.as_ref() {
-                            RetainedPublication::Owner { file, .. }
-                                if file.matches_origin(origin) => {}
+                            RetainedPublication::Owner { owner, .. }
+                                if owner.matches_origin(origin) => {}
                             _ => return Err(Error::StaleReadContext),
                         }
                     }
@@ -143,20 +202,27 @@ impl ReservedMutation {
         if !self.resolved.is_current(coordinator) {
             return Err(Error::ClusterReferenceConflict);
         }
+        let eligible = self.append_eligible();
+        if coordinator.checkpoint_can_extend(current_epoch)
+            && (!eligible || self.aliases_pending_home(current_epoch)?)
+        {
+            return Err(Error::ClusterReferenceConflict);
+        }
         // These snapshots were available on the reservation, not to commit preparation.
-        let retained_file = self.resolved.outputs.into_retained();
+        let retained_node = self.resolved.outputs.into_retained();
         let version_publication =
             coordinator.prepare_version_publication(&self.resolved.observed)?;
         // Publication owns the slot increments; snapshot preparation no longer needs the inputs.
         drop(self.resolved.observed);
-        let journal = coordinator.journal_for_commit(current_epoch)?;
         let current_superblock = current_epoch.superblock;
-        if retained_file.is_some() {
+        if retained_node.is_some() {
             // Do not create an orphan the same journal could not reclaim after a restart.
-            journal.require_metadata_capacity(
-                orphan_metadata_budget(current_superblock),
-                current_superblock.block_size(),
-            )?;
+            coordinator
+                .journal_for_commit(current_epoch)?
+                .require_metadata_capacity(
+                    orphan_metadata_budget(current_superblock),
+                    current_superblock.block_size(),
+                )?;
         }
 
         let current_clusters = current_epoch
@@ -176,26 +242,59 @@ impl ReservedMutation {
         let checkpoint_keys = durable_keys.try_clone()?;
         let superblock = self.resolved.primary.apply(current_epoch.superblock)?;
 
-        let mut ordered_data_writes = Vec::new();
-        ordered_data_writes
-            .try_reserve_exact(self.resolved.data_writes.len())
-            .map_err(|_| Error::OutOfMemory)?;
-        for write in self.resolved.data_writes {
-            ordered_data_writes.try_push(crate::StorageRequest::Write {
-                target: crate::StorageTarget::Filesystem,
-                offset: write.offset,
-                buffer: write.bytes,
-            })?;
-        }
-
-        let prepared = journal.prepare_commit(
-            current_epoch.superblock.block_size(),
-            self.resolved.journal_blocks,
+        let mut precommit = Vec::new();
+        crate::disk::storage::append_write_runs(
+            &mut precommit,
+            crate::StorageTarget::Filesystem,
+            current_superblock.block_size(),
+            self.resolved.data_writes,
         )?;
+
+        if let Some(tail) = coordinator.ordered_tail(current_epoch) {
+            tail.join_next_run(&mut precommit)?;
+        }
+        let data_count = precommit.len();
+        let prior = coordinator.append_window(current_epoch);
+        let prepared = match prior {
+            Some(window) => window.extend(&current_epoch.overlay, self.resolved.journal_blocks)?,
+            None => coordinator
+                .journal_for_commit(current_epoch)?
+                .prepare_commit(
+                    current_epoch.superblock.block_size(),
+                    self.resolved.journal_blocks,
+                )?,
+        };
         let (journal_writes, planned_commit_write, journal_target, overlay, checkpoint) =
             prepared.into_parts();
+        // The commit record is withheld until the payload barrier. One device can
+        // persist both ordered data and log at that boundary. An independent log
+        // cannot cover the filesystem, so fence it before touching that log.
+        if journal_target == crate::StorageTarget::ExternalJournal {
+            precommit.try_push(crate::StorageRequest::Flush {
+                target: crate::StorageTarget::Filesystem,
+            })?;
+        }
+        if precommit.is_empty() {
+            precommit = journal_writes;
+        } else {
+            precommit
+                .try_reserve_exact(journal_writes.len())
+                .map_err(|_| Error::OutOfMemory)?;
+            for request in journal_writes {
+                precommit.try_push(request)?;
+            }
+        }
         let commit_write = planned_commit_write.into_request();
-        let (home_writes, planned_clean_write, clean_journal) = checkpoint.into_parts();
+        let (home_writes, retirement) = checkpoint.into_parts();
+        let window = if eligible {
+            crate::disk_format::journal::AppendWindow::prepare(&retirement, overlay.len())?
+        } else {
+            None
+        };
+        let ordered_tail = window.as_ref().and_then(|_| {
+            let data = precommit.get(..data_count)?;
+            OrderedTail::capture(current_superblock.block_size(), data.last()?, &overlay)
+        });
         let durable_sequence = current_epoch.sequence().next()?;
         let checkpoint_sequence = durable_sequence.next()?;
         let durable_epoch = CommittedEpoch::prepared(
@@ -215,30 +314,107 @@ impl ReservedMutation {
             Vec::new(),
         )?;
         let checkpoint = CheckpointOperation {
+            window,
+            ordered_tail,
             home_writes,
-            clean_write: planned_clean_write.into_request(),
-            clean_journal,
+            retirement,
             checkpointed_epoch,
         };
+        // Any clean marker targets the same superblock as the initial dirty write.
         cache.begin_mutation(
-            ordered_data_writes
-                .iter()
-                .chain(journal_writes.iter())
-                .chain(core::iter::once(&commit_write))
-                .chain(checkpoint.home_writes.iter())
-                .chain(core::iter::once(&checkpoint.clean_write)),
+            precommit.iter().chain(core::iter::once(&commit_write)),
+            &checkpoint.home_writes,
         )?;
         Ok(CommitReadyMutation {
             claim,
-            ordered_data_writes,
-            journal_writes,
+            precommit,
             commit_write,
             journal_target,
 
             durable_epoch,
             checkpoint,
             version_publication,
-            retained_file,
+            retained_node,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BlockSize, ByteOffset, Error, RangeWrite, Result, StorageRequestSequence,
+        StorageRequestSequenceStep,
+    };
+    use crate::{CompletedStorageTransfer, StorageCompletion, StorageRequest, StorageTarget};
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    /// # Errors
+    /// Reports preparation failure or a missing ordered transfer.
+    /// # Panics
+    /// Fails if a transfer crosses a gap, overwrite, partial block or the contiguous allocation budget,
+    /// or if a partial device completion exposes the next request.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "assertions distinguish incorrect transfer boundaries from a fixture preparation error"
+    )]
+    fn ordered_transfers_keep_physical_order_and_require_exact_completion() -> Result<()> {
+        let mut writes = Vec::new();
+        for value in 0..17_u8 {
+            writes.push(RangeWrite {
+                offset: ByteOffset::new(u64::from(value) * 4096),
+                bytes: vec![value; 4096],
+            });
+        }
+        for (offset, len, value) in [
+            (18 * 4096, 4096, 18),
+            (18 * 4096, 4096, 19),
+            (19 * 4096, 512, 20),
+        ] {
+            writes.push(RangeWrite {
+                offset: ByteOffset::new(offset),
+                bytes: vec![value; len],
+            });
+        }
+        let mut requests = Vec::new();
+        crate::disk::storage::append_write_runs(
+            &mut requests,
+            StorageTarget::Filesystem,
+            BlockSize::from_superblock_log(2)?,
+            writes,
+        )?;
+        assert_eq!(requests.len(), 5);
+        for (request, (start, len, first)) in requests.iter().zip([
+            (0, 65536, 0),
+            (16, 4096, 16),
+            (18, 4096, 18),
+            (18, 4096, 19),
+            (19, 512, 20),
+        ]) {
+            let StorageRequest::Write {
+                target: StorageTarget::Filesystem,
+                offset,
+                buffer,
+            } = request
+            else {
+                return Err(Error::DeviceIo);
+            };
+            assert_eq!((offset.get(), buffer.len()), (start * 4096, len));
+            let (blocks, remainder) = buffer.as_chunks::<4096>();
+            for (block, expected) in blocks.iter().zip(first..=u8::MAX) {
+                assert!(block.iter().all(|byte| *byte == expected));
+            }
+            assert!(remainder.iter().all(|byte| *byte == first));
+        }
+        let StorageRequestSequenceStep::Submit { request, suspended } =
+            StorageRequestSequence::new(requests, ()).advance()
+        else {
+            return Err(Error::DeviceIo);
+        };
+        let partial =
+            StorageCompletion::success(CompletedStorageTransfer::from_request(request), 4096);
+        assert!(matches!(suspended.complete(partial), Err(Error::DeviceIo)));
+        Ok(())
     }
 }

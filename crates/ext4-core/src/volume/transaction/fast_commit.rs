@@ -718,6 +718,7 @@ impl MetadataMutation<'_, '_> {
         if prior != wanted {
             set_cluster_bitmap_bit(&mut bitmap.bytes, position, wanted)?;
             let delta = if wanted == BitmapBitState::Free {
+                self.allocation_cursor = None;
                 1
             } else {
                 -1

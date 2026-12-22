@@ -17,8 +17,11 @@ use crate::kernel::status::{DriverError, DriverResult};
 use zeroize::Zeroize;
 
 mod native_allocation;
+mod pool;
 mod short_lock;
 pub(crate) use native_allocation::NativeAllocation;
+#[cfg(not(test))]
+pub(crate) use pool::Pool;
 pub(crate) use short_lock::ShortLock;
 
 /// Converts allocator failure into the driver error domain.
@@ -172,8 +175,7 @@ pub(crate) struct KernelVec<T, A: Allocator = Global> {
 
 /// Driver vector using the crate-global allocator.
 ///
-/// In driver builds, `Global` is backed by `wdk_alloc::WdkAllocator`, which allocates from
-/// `POOL_FLAG_NON_PAGED`.
+/// The driver pool keeps both live and reusable buffers in nonpaged memory.
 pub(crate) type DriverVec<T> = KernelVec<T, Global>;
 
 /// Fixed-length captured secret storage erased before its allocation is released.

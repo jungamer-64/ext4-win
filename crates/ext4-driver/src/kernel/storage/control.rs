@@ -2,6 +2,28 @@
 use super::*;
 use ext4_core::{TrimCompletion, TrimFailure, TrimIoOutcome, TrimRequest};
 
+/// A control input or output has the same lifetime as the private IRP and
+/// must remain available to the decoder after native release.
+#[derive(Debug)]
+pub(crate) struct ControlTransfer<O> {
+    /// Holds the continuation even when registration fails.
+    pub(crate) command: DeviceControlCommand<O>,
+    /// Retained until decoding or unsubmitted recovery.
+    pub(super) transfer: AlignedTransferBuffer,
+}
+
+#[expect(
+    unsafe_code,
+    reason = "control input and output use a separately allocated kernel transfer"
+)]
+// SAFETY: This command owns the aligned nonpaged buffer until decoding. Admission
+// inspects only the suspended operation and has no access to control bytes.
+unsafe impl<O> LowerPayload for ControlTransfer<O> {
+    fn lower_buffer(&mut self) -> LowerBuffer<'_> {
+        LowerBuffer::Aligned(&mut self.transfer)
+    }
+}
+
 /// Fixed Windows DSM input structure size; the range array requires eight-byte alignment.
 const DSM_INPUT_BYTES: usize = 28;
 /// First eight-byte-aligned position after the fixed DSM input.
@@ -105,10 +127,10 @@ impl<O> DeviceControlCommand<O> {
         suspended: O,
         destination: R,
         rundown: CompletionRundownLease,
-    ) -> Result<PreparedLowerIrp<Self, R>, LowerBuildError<Self>>
+    ) -> Result<PreparedLowerIrp<ControlTransfer<O>, R>, LowerBuildError<Self>>
     where
         O: Send + 'static,
-        R: LowerCompletionRoute<Self>,
+        R: LowerCompletionRoute<ControlTransfer<O>>,
     {
         let (command, operation, bytes) = match query {
             DeviceControlKind::SnapshotHold => (
@@ -139,12 +161,16 @@ impl<O> DeviceControlCommand<O> {
                 operation,
                 LowerTransferMethod::Buffered,
                 ByteOffset::new(0),
-                transfer,
             ),
-            command,
+            ControlTransfer { command, transfer },
             destination,
             rundown,
+            None,
         )
+        .map_err(|failure| {
+            let (error, payload) = failure.into_parts();
+            LowerBuildError::from_unsubmitted(error, payload.command)
+        })
     }
 
     /// Prepares one bounded filesystem discard; it cannot target the external journal.
@@ -157,10 +183,10 @@ impl<O> DeviceControlCommand<O> {
         suspended: O,
         destination: R,
         rundown: CompletionRundownLease,
-    ) -> Result<PreparedLowerIrp<Self, R>, LowerBuildError<Self>>
+    ) -> Result<PreparedLowerIrp<ControlTransfer<O>, R>, LowerBuildError<Self>>
     where
         O: Send + 'static,
-        R: LowerCompletionRoute<Self>,
+        R: LowerCompletionRoute<ControlTransfer<O>>,
     {
         let transfer = encode_trim(
             devices.filesystem.length,
@@ -181,12 +207,16 @@ impl<O> DeviceControlCommand<O> {
                 LowerOperation::Trim,
                 LowerTransferMethod::Buffered,
                 ByteOffset::new(0),
-                transfer,
             ),
-            command,
+            ControlTransfer { command, transfer },
             destination,
             rundown,
+            None,
         )
+        .map_err(|failure| {
+            let (error, payload) = failure.into_parts();
+            LowerBuildError::from_unsubmitted(error, payload.command)
+        })
     }
 
     /// Reclaims a command known not to have reached any lower device.
@@ -322,12 +352,11 @@ fn trim_failure(status: NTSTATUS) -> TrimFailure {
     }
 }
 
-impl<O> CompletedLowerIrp<DeviceControlCommand<O>> {
+impl<O> CompletedLowerIrp<ControlTransfer<O>> {
     /// Decodes the completed control only after lower buffer ownership and cancellation ended.
     pub(crate) fn finish_control(self) -> DeviceControlCompletion<O> {
         let Self {
-            suspended: command,
-            transfer,
+            suspended: ControlTransfer { command, transfer },
             status,
             information,
         } = self;

@@ -103,10 +103,10 @@ impl EpochReadView<'_, '_> {
 /// implementation can survive suspension: all storage and continuation ownership remains in its
 /// enclosing operation.
 pub trait CommittedReadPass {
-    /// Captures a committed named regular file's mount and allocation incarnation for later retain.
+    /// Captures a committed named node's mount and allocation incarnation for later retain.
     /// The subsequent retain may use a different current name of the same allocation.
     /// # Errors
-    /// Rejects a missing or non-file child and propagates lookup, inode or stale-view failure.
+    /// Rejects a missing or special child and propagates lookup, inode or stale-view failure.
     fn open_retained_link_identity(
         &mut self,
         parent: DirectoryNodeId,
@@ -242,7 +242,7 @@ impl EpochReadPass<'_, '_, '_> {
     /// Rejects a foreign or obsolete owner or propagates tracker, inode, or storage failures.
     pub fn read_retained_file(
         &mut self,
-        file: &crate::RetainedFile,
+        file: &crate::RetainedNode,
         offset: FileOffset,
         out: &mut [u8],
     ) -> Result<ReadBytes> {
@@ -356,10 +356,10 @@ impl EpochReadPass<'_, '_, '_> {
     /// Looks up the exact displaced allocation without requiring a live directory link.
     /// # Errors
     /// Returns stale owner, invalid orphan metadata or attribute storage failures.
-    pub fn observe_retained(&mut self, file: &crate::RetainedFile) -> Result<NodeObservation> {
-        let record = file.load(self.view)?;
+    pub fn observe_retained(&mut self, owner: &crate::RetainedNode) -> Result<NodeObservation> {
+        let record = owner.load(self.view)?;
         self.view
-            .observe_record(NodeId::File(file.file()), &record, record.parse()?)
+            .observe_record(owner.node(), &record, record.parse()?)
     }
 
     /// Observes sparse allocation without reopening a removed name.
@@ -367,7 +367,7 @@ impl EpochReadPass<'_, '_, '_> {
     /// Returns a stale owner, invalid extent, unaligned offset or storage failure.
     pub fn retained_data_allocation(
         &mut self,
-        file: &crate::RetainedFile,
+        file: &crate::RetainedNode,
         offset: FileOffset,
     ) -> Result<Option<super::node::DataAllocationRun>> {
         let inode = file.load(self.view)?.parse()?;
@@ -417,21 +417,16 @@ impl<'storage, 'epoch, Pass: ReadSource<'storage, 'epoch>> CommittedReadPass for
             ChildLookup::NotFound => return Err(Error::DirectoryEntryNotFound),
             ChildLookup::Special(_) => return Err(Error::WrongInodeKind),
         };
-        let NodeId::File(id) = *child.node() else {
-            return Err(Error::WrongInodeKind);
-        };
-        let file = self.load_file(id)?;
-        let mount = self
-            .parts()
-            .0
-            .published_epoch()
-            .ok_or(Error::StaleReadContext)?
-            .mount;
-        Ok(crate::RetainedLinkIdentity::new(
-            mount,
-            id,
-            file.inode().generation(),
-        ))
+        let node = *child.node();
+        let view = self.parts().0;
+        view.superblock.require_namespace_inode(node.inode())?;
+        let inode = view.read_inode_record(node.inode())?;
+        let generation = inode.generation();
+        if LoadedNode::from_inode(inode).id() != node {
+            return Err(Error::InvalidInode);
+        }
+        let mount = view.published_epoch().ok_or(Error::StaleReadContext)?.mount;
+        Ok(crate::RetainedLinkIdentity::new(mount, node, generation))
     }
 
     fn observe_node(&mut self, node: NodeId) -> Result<NodeObservation> {

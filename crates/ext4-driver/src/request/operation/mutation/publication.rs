@@ -423,12 +423,20 @@ impl PreparedPublication for MutationRequestOperation {
                             completion,
                             publication_failure,
                         },
-                    ) => Some(self.prepare_committed_acknowledgment(
-                        owned,
-                        completion,
-                        publication_failure,
-                    )),
+                    ) => {
+                        if publication_failure.is_none() {
+                            access.offer_checkpoint();
+                        } else {
+                            access.seal_checkpoint();
+                        }
+                        Some(self.prepare_committed_acknowledgment(
+                            owned,
+                            completion,
+                            publication_failure,
+                        ))
+                    }
                     (_, acknowledgment) => {
+                        access.seal_checkpoint();
                         self.checkpoint_acknowledgment = Some(acknowledgment);
                         None
                     }

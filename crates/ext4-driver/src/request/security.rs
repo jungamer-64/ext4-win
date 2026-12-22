@@ -177,6 +177,7 @@ impl<'a> SetSecurityRequest<'a> {
         let node = request.with_active(|active| {
             let file_object = active.current_stack()?.file_object()?;
             let opened_file = OpenedObject::decode(file_object)?;
+            opened_file.require_linked()?;
             Ok::<_, DriverError>(opened_file.node())
         })?;
         let (selection, descriptor) = request.set_security_parts()?;

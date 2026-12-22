@@ -173,6 +173,7 @@ pub(crate) fn get_reparse_point(
             let file_object = current.file_object()?;
             let stack = current.file_system_control()?;
             let opened = OpenedObject::decode(file_object)?;
+            opened.require_linked()?;
             let node = opened.node();
             Ok::<_, DriverError>((stack.output_buffer_length(), node))
         })?
@@ -276,6 +277,7 @@ pub(crate) fn set_reparse_point(
             let reparse_point = ReparseInput::new(body)?.into_symlink()?;
             let opened = OpenedObject::decode(file_object)?;
             opened.require_reparse_write_access()?;
+            opened.require_linked()?;
             let node = opened.node();
             validate_mutable_reparse_node(&opened.location(), node)?;
             Ok::<_, DriverError>((reparse_point, node, expected))
@@ -303,6 +305,7 @@ pub(crate) fn delete_reparse_point(
             let tag = parse_delete_reparse_buffer(input)?;
             let opened = OpenedObject::decode(file_object)?;
             opened.require_reparse_write_access()?;
+            opened.require_linked()?;
             let node = opened.node();
             validate_mutable_reparse_node(&opened.location(), node)?;
             Ok::<_, DriverError>((tag, node))

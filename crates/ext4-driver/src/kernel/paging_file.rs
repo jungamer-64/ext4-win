@@ -8,6 +8,7 @@ use super::notification::AdmissionNotification;
 use super::status::{DriverError, DriverResult};
 use crate::memory::{NativeAllocation, ShortLock};
 use crate::state::{KernelDevice, KernelFileObject};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::{ffi::c_void, ptr::NonNull};
 use ext4_core::{ByteOffset, FileSize};
 
@@ -234,10 +235,19 @@ enum Phase {
     Retired,
 }
 
+impl Phase {
+    /// Retirement keeps the node excluded from ordinary I/O even without a live map.
+    const fn is_special(self) -> bool {
+        !matches!(self, Self::Vacant)
+    }
+}
+
 /// Address-stable, nonpaged shared state; all phase and event transitions share one lock.
 pub(super) struct PagingFile {
     /// Transition serialization, including notification publication.
     phase: ShortLock<Phase>,
+    /// Published classification only. Transfer admission and ownership still require the map lock.
+    special: AtomicBool,
     /// Signaled exactly when no original IRP owns a transfer obligation.
     idle: AdmissionNotification,
     /// Signaled when the unique setup or extension has resolved.
@@ -264,8 +274,10 @@ impl PagingFile {
     /// Returns nonpaged allocation failure before setup or transfer admission.
     pub(super) fn try_new() -> DriverResult<NativeAllocation<Self>> {
         let owner = NativeAllocation::from_box(crate::memory::boxed_try_with(|| {
+            let phase = Phase::Vacant;
             Ok(Self {
-                phase: ShortLock::new(Phase::Vacant),
+                phase: ShortLock::new(phase),
+                special: AtomicBool::new(phase.is_special()),
                 idle: AdmissionNotification::new(),
                 setup_done: AdmissionNotification::new(),
             })
@@ -277,12 +289,21 @@ impl PagingFile {
 
     /// Serializes a complete logical transition with its notification projection.
     fn transition<R>(&self, operation: impl FnOnce(&mut Phase) -> R) -> R {
-        self.phase.with(operation)
+        self.phase.with(|phase| {
+            let previous = phase.is_special();
+            let result = operation(phase);
+            let special = phase.is_special();
+            if previous != special {
+                self.special.store(special, Ordering::Release);
+            }
+            result
+        })
     }
 
-    /// Special-file ownership includes unpublished setup and completed retirement.
+    /// A vacant observation orders ordinary I/O before any concurrent setup publication.
+    /// A positive observation may race setup rollback, so map users recheck under the lock.
     pub(super) fn is_special(&self) -> bool {
-        self.transition(|phase| !matches!(phase, Phase::Vacant))
+        self.special.load(Ordering::Acquire)
     }
 
     /// Returns only the acknowledged prefix available to direct transfers.
@@ -416,6 +437,9 @@ impl PagingFile {
     /// The matching owner can revoke initial setup, wait out an extension or close admission and
     /// drain active transfers. Other file objects leave the phase unchanged.
     fn retire(&self, owner: KernelFileObject) {
+        if !self.is_special() {
+            return;
+        }
         loop {
             let waiting = self.transition(|phase| match *phase {
                 Phase::Extending(map) if map.owner == owner => Some(&self.setup_done),
@@ -442,8 +466,8 @@ impl PagingFile {
         }
     }
 
-    /// Selects fallback, local completion or forwarding under the phase lock. Only forwarding
-    /// acquires a completion obligation.
+    /// Ordinary dispatch consumes no map state. Forwarding acquires its completion
+    /// obligation in the same locked turn that selects the physical route.
     fn begin(
         &self,
         offset: i64,
@@ -451,6 +475,9 @@ impl PagingFile {
         request_valid: bool,
         storage_available: bool,
     ) -> Transfer {
+        if !self.is_special() {
+            return Transfer::Fallback;
+        }
         self.transition(|phase| {
             let map = match phase {
                 Phase::Vacant => return Transfer::Fallback,
@@ -738,6 +765,11 @@ mod tests {
             Err(DriverError::InvalidParameter)
         );
         state.abort(claim);
+        assert!(state.is_special());
+        assert!(matches!(
+            state.begin(0, 4096, true, true),
+            Transfer::Complete(wdk_sys::STATUS_FILE_CLOSED)
+        ));
         assert!(state.reserve(file, false).is_err());
         assert!(state.permits_mutation(PagingMutation::Delete));
         Ok(())
@@ -762,6 +794,10 @@ mod tests {
         ));
         state.abort(claim);
         assert!(!state.is_special());
+        assert!(matches!(
+            state.begin(0, 4096, true, true),
+            Transfer::Fallback
+        ));
         let claim = state.reserve(file, false)?;
         let mapping = Mapping::new(
             lower,

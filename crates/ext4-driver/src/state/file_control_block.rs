@@ -734,12 +734,6 @@ impl FileControlBlockOpenState {
         self.lifetime.with_additional_handle()
     }
 
-    /// Consumes one FILE_OBJECT lease while preserving a native or deferred stream resident.
-    pub(super) fn release_file_object_reference(&mut self, native_resident: bool) -> bool {
-        self.lifetime = self.lifetime.without_handle(native_resident);
-        matches!(self.lifetime, StreamLifetimeState::Reclaimable)
-    }
-
     /// Acquires one explicit lease for work that must outlive the ledger guard.
     /// # Errors
     ///
@@ -747,12 +741,6 @@ impl FileControlBlockOpenState {
     pub(super) fn acquire_deferred_lease(&mut self) -> DriverResult<()> {
         self.lifetime = self.lifetime.with_additional_deferred_lease()?;
         Ok(())
-    }
-
-    /// Releases one explicit lease using a fresh observation of native cache/section residency.
-    pub(super) fn release_deferred_lease(&mut self, native_resident: bool) -> bool {
-        self.lifetime = self.lifetime.without_deferred_lease(native_resident);
-        matches!(self.lifetime, StreamLifetimeState::Reclaimable)
     }
 
     /// Makes a previously observed native resident eligible for one actor-owned recheck pass.

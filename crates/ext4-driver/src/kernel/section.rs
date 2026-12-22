@@ -5,8 +5,8 @@
 //! no paging or creation authority. From a thread that does not yet own the main resource it
 //! waits only for a sealed permit: the reactor publishes a sealed size change under that
 //! resource, and an exclusion owner may be awaiting the same reactor. Reentry by an owning
-//! thread never waits. Each admission class has a level-triggered notification projected under
-//! the phase transition lock. Preparing closes ordinary admission while keeping paging signaled.
+//! thread never waits. Ordinary admission can remain blocked across successive preparations
+//! even when paging may proceed, so each class requires an independent wakeup.
 
 use ext4_shared::Shared;
 
@@ -26,6 +26,28 @@ enum SectionPhase {
     Preparing,
     /// Neither ordinary acquisition nor new paging may cross the mutation boundary.
     Sealed,
+}
+
+impl SectionPhase {
+    /// The idle word never carries a wakeup. Only a rejected admission can arm one.
+    const IDLE: u8 = 0;
+    /// Exclusive preparation before main and paging resources have drained.
+    const PREPARING: u8 = 1;
+    /// Exclusive publication with further paging excluded.
+    const SEALED: u8 = 2;
+    /// Set by the first blocked callback and consumed only by the owner's release.
+    const WAKE: u8 = 4;
+
+    /// A wakeup obligation does not change callback eligibility.
+    fn decode(word: u8) -> Self {
+        match word & !Self::WAKE {
+            Self::IDLE => Self::Idle,
+            Self::PREPARING => Self::Preparing,
+            Self::SEALED => Self::Sealed,
+            _ => super::fatal::KernelWideInconsistency::file_control_block_ownership_corruption()
+                .bugcheck(),
+        }
+    }
 }
 
 /// Filter Manager brackets each data-scan section independently from stream mutation admission.
@@ -54,13 +76,13 @@ pub(super) struct SectionSynchronization {
     scans: AtomicU32,
     /// Signaled exactly while no Filter Manager scan section remains.
     scans_released: AdmissionNotification,
-    /// Acquire/release observation consumed by native cache callbacks.
-    phase: AtomicU8,
-    /// Serializes state publication with resetting and signaling the notification.
-    lock: ShortLock<()>,
-    /// Signaled exactly while ordinary acquisitions are admitted.
+    /// Mutation phase and pending wakeup are changed together by one atomic operation.
+    admission: AtomicU8,
+    /// Serializes event reset and notification, including the separate scan lifetime.
+    notifications: ShortLock<()>,
+    /// Armed by an ordinary waiter during preparation or sealed publication.
     ordinary: AdmissionNotification,
-    /// Signaled while paging is admitted, including successor preparations.
+    /// Armed by a paging or kernel exclusion waiter during sealed publication.
     paging: AdmissionNotification,
 }
 
@@ -80,8 +102,8 @@ impl SectionSynchronization {
         let owner = Shared::try_new(Self {
             scans: AtomicU32::new(0),
             scans_released: AdmissionNotification::new(),
-            phase: AtomicU8::new(0),
-            lock: ShortLock::new(()),
+            admission: AtomicU8::new(SectionPhase::IDLE),
+            notifications: ShortLock::new(()),
             ordinary: AdmissionNotification::new(),
             paging: AdmissionNotification::new(),
         })?;
@@ -97,7 +119,7 @@ impl SectionSynchronization {
     /// Rejects unmatched release or reference-budget exhaustion before changing either fact.
     pub(super) fn change_scan(&self, change: ScanSectionChange) -> DriverResult<()> {
         const MAX_SCAN_SECTIONS: u32 = 0x7fff_ffff;
-        self.transition(|| {
+        self.notifications.with(|()| {
             let current = self.scans.load(Ordering::Relaxed);
             let next = match change {
                 ScanSectionChange::Enable if current == MAX_SCAN_SECTIONS => {
@@ -126,63 +148,100 @@ impl SectionSynchronization {
         self.scans_released.wait();
     }
 
-    /// Observes admission without acquiring mutation authority.
+    /// Native resource acquisition checks this on both sides of a potentially blocking call.
     fn phase(&self) -> SectionPhase {
-        match self.phase.load(Ordering::Acquire) {
-            0 => SectionPhase::Idle,
-            1 => SectionPhase::Preparing,
-            _ => SectionPhase::Sealed,
-        }
+        SectionPhase::decode(self.admission.load(Ordering::Acquire))
     }
 
-    /// Keeps a transition and its notification publication under the same lock.
-    fn transition<T>(&self, operation: impl FnOnce() -> T) -> T {
-        self.lock.with(|()| operation())
-    }
-
-    /// Begins only after the previous owner published Idle and signaled its notification.
+    /// Acquires the publication of the previous owner, including an abandoned preparation.
     fn try_begin(&self) -> bool {
-        self.transition(|| {
-            if self.phase() != SectionPhase::Idle {
-                return false;
-            }
-            self.ordinary.publish(false);
-            self.phase.store(1, Ordering::Release);
-            true
-        })
+        self.admission
+            .compare_exchange(
+                SectionPhase::IDLE,
+                SectionPhase::PREPARING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
-    /// Claims a unique preparation while retaining its state independently of owner movement.
-    /// # Errors
-    /// Returns finite shared-reference exhaustion before admission changes.
-    pub(super) fn begin(owner: &Shared<Self>) -> DriverResult<SectionPreparation> {
-        let state = owner.try_acquire()?;
-        while !state.get().try_begin() {
-            state.get().wait(SectionAdmission::Ordinary);
-        }
-        Ok(SectionPreparation {
-            ownership: MutationOwnership { state },
-        })
+    /// A racing ordinary waiter stays registered while the owner excludes paging.
+    fn try_seal(&self) -> bool {
+        self.admission
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+                (SectionPhase::decode(word) == SectionPhase::Preparing)
+                    .then_some(SectionPhase::SEALED | (word & SectionPhase::WAKE))
+            })
+            .is_ok()
     }
 
-    /// Releases the unique owner before waking waiters or admitting a successor.
+    /// The swap either consumes a registration or precedes its predicate recheck. In the
+    /// former case the notification lock orders the wake after the registering callback's
+    /// reset, even if the callback hasn't entered the native wait yet.
     fn release(&self) {
-        self.transition(|| {
-            self.phase.store(0, Ordering::Release);
-            self.ordinary.publish(true);
-            self.paging.publish(true);
-        });
+        let previous = self.admission.swap(SectionPhase::IDLE, Ordering::AcqRel);
+        if previous & SectionPhase::WAKE != 0 {
+            self.notifications.with(|()| {
+                self.ordinary.publish(true);
+                self.paging.publish(true);
+            });
+        }
     }
 
-    /// Waits for admission; a native callback may hold no filesystem resource during this wait.
+    /// Register only against a still-closed phase. Even a second waiter must synchronize
+    /// its reset with release, so a successful update always participates in atomic order.
+    fn register_wait(&self, admission: SectionAdmission) -> Option<&AdmissionNotification> {
+        let event = match admission {
+            SectionAdmission::Ordinary => &self.ordinary,
+            SectionAdmission::Paging | SectionAdmission::KernelExclusion => &self.paging,
+            SectionAdmission::Reentry => return None,
+        };
+        self.notifications.with(|()| {
+            self.admission
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+                    (!admission.accepts(SectionPhase::decode(word)))
+                        .then_some(word | SectionPhase::WAKE)
+                })
+                .ok()?;
+            event.publish(false);
+            Some(event)
+        })
+    }
+
+    /// An earlier owner's wake can arrive during a successor. Recheck outside all locks
+    /// before proceeding or registering against the new owner.
     fn wait(&self, admission: SectionAdmission) {
         while !admission.accepts(self.phase()) {
-            match admission {
-                SectionAdmission::Ordinary => self.ordinary.wait(),
-                SectionAdmission::Paging | SectionAdmission::KernelExclusion => self.paging.wait(),
-                SectionAdmission::Reentry => return,
-            }
+            let Some(event) = self.register_wait(admission) else {
+                return;
+            };
+            event.wait();
         }
+    }
+
+    /// Waits outside the volume reactor until the preceding mutation has published.
+    /// # Errors
+    /// Returns finite shared-reference exhaustion before claiming the preparation.
+    pub(super) fn begin(owner: &Shared<Self>) -> DriverResult<SectionPreparation> {
+        loop {
+            if let Some(preparation) = Self::try_prepare(owner)? {
+                return Ok(preparation);
+            }
+            owner.get().wait(SectionAdmission::Ordinary);
+        }
+    }
+
+    /// Contention leaves the existing owner's phase and notifications untouched.
+    /// # Errors
+    /// Returns finite shared-reference exhaustion before admission changes.
+    pub(super) fn try_prepare(owner: &Shared<Self>) -> DriverResult<Option<SectionPreparation>> {
+        let state = owner.try_acquire()?;
+        if !state.get().try_begin() {
+            return Ok(None);
+        }
+        Ok(Some(SectionPreparation {
+            ownership: MutationOwnership { state },
+        }))
     }
 
     /// Native destruction may retire only a stream without active mutation authority.
@@ -201,7 +260,7 @@ unsafe impl Send for SectionSynchronization {}
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "the transition lock protects notification mutation and phase observations are atomic"
+    reason = "the notification lock protects event mutation and phase transitions are atomic"
 )]
 // SAFETY: No mutable Rust reference to event/lock storage is exposed; native wait/signal supports sharing.
 unsafe impl Sync for SectionSynchronization {}
@@ -265,20 +324,7 @@ impl SectionPreparation {
     /// # Errors
     /// Returns an invariant violation if this unique preparation lost its phase.
     pub(super) fn seal(self) -> DriverResult<SealedSectionMutation> {
-        let sealed = self.ownership.state.get().transition(|| {
-            let sealed = self
-                .ownership
-                .state
-                .get()
-                .phase
-                .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok();
-            if sealed {
-                self.ownership.state.get().paging.publish(false);
-            }
-            sealed
-        });
-        if !sealed {
+        if !self.ownership.state.get().try_seal() {
             return Err(DriverError::InternalInvariantViolation);
         }
         Ok(SealedSectionMutation {
@@ -385,6 +431,16 @@ pub(super) fn ordinary_shared<'a>(
             super::fatal::KernelWideInconsistency::file_control_block_ownership_corruption()
                 .bugcheck()
         })
+}
+
+/// The reactor cannot wait on section publication or on a native callback that may need it.
+/// Use the callback's phase checks on both sides of the nonblocking acquisition.
+#[cfg(not(test))]
+pub(super) fn try_ordinary_exclusive<'a>(
+    resource: ResourceRef<'a>,
+    state: &SectionSynchronization,
+) -> Option<ResourceGuard<'a>> {
+    acquire_callback(state, resource, true, false, SectionAdmission::Ordinary).0
 }
 
 /// Retains exclusive ordinary stream access once no section mutation is in progress.
@@ -610,23 +666,35 @@ mod tests {
     fn successor_preparation_preserves_paging_notification() -> DriverResult<()> {
         let owner = SectionSynchronization::try_new()?;
         let sealed = SectionSynchronization::begin(&owner)?.seal()?;
-        // Both callbacks observed rejection before the previous owner releases. They may reach
-        // the event wait only after a successor has reset its ordinary notification.
-        assert!(!SectionAdmission::Paging.accepts(owner.get().phase()));
-        assert!(!SectionAdmission::Ordinary.accepts(owner.get().phase()));
-        let paging = owner.try_acquire()?;
-        let ordinary = owner.try_acquire()?;
+        // Delay entry into the native wait across release and an ordinary registration
+        // on the successor. Only the ordinary event may have been reset.
+        let paging = owner
+            .get()
+            .register_wait(SectionAdmission::Paging)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        let ordinary = owner
+            .get()
+            .register_wait(SectionAdmission::Ordinary)
+            .ok_or(DriverError::InternalInvariantViolation)?;
         drop(sealed);
         let successor = SectionSynchronization::begin(&owner)?;
+        let pending = owner.get().register_wait(SectionAdmission::Ordinary);
+        assert!(pending.is_some());
+        assert!(
+            owner
+                .get()
+                .register_wait(SectionAdmission::Paging)
+                .is_none()
+        );
         std::thread::scope(|scope| {
             let (paging_done, paging_result) = std::sync::mpsc::channel();
             let (ordinary_done, ordinary_result) = std::sync::mpsc::channel();
             let paging_worker = scope.spawn(move || {
-                paging.get().paging.wait();
+                paging.wait();
                 paging_done.send(())
             });
             let ordinary_worker = scope.spawn(move || {
-                ordinary.get().ordinary.wait();
+                ordinary.wait();
                 ordinary_done.send(())
             });
             let paging_resumed = paging_result.recv_timeout(core::time::Duration::from_secs(2));
@@ -642,6 +710,61 @@ mod tests {
             assert_eq!(paging_resumed, Ok(()));
             assert_eq!(ordinary_blocked, Err(std::sync::mpsc::TryRecvError::Empty));
             assert_eq!(ordinary_result.recv(), Ok(()));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn preparation_wait_survives_sealing_and_abandonment() -> DriverResult<()> {
+        let owner = SectionSynchronization::try_new()?;
+        let preparation = SectionSynchronization::begin(&owner)?;
+        let ordinary = owner
+            .get()
+            .register_wait(SectionAdmission::Ordinary)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        let sealed = preparation.seal()?;
+        assert!(SectionSynchronization::try_prepare(&owner)?.is_none());
+        drop(sealed);
+        // A missed notification must be observable even if the waiter starts late.
+        ordinary.wait();
+        let abandoned = SectionSynchronization::begin(&owner)?;
+        let retry = owner
+            .get()
+            .register_wait(SectionAdmission::Ordinary)
+            .ok_or(DriverError::InternalInvariantViolation)?;
+        drop(abandoned);
+        retry.wait();
+        assert!(owner.get().idle());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_preparations_exclude_other_owners_across_release() -> DriverResult<()> {
+        let owner = SectionSynchronization::try_new()?;
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let contender = || -> DriverResult<()> {
+                start.wait();
+                for attempt in 0..128 {
+                    let preparation = SectionSynchronization::begin(&owner)?;
+                    std::thread::yield_now();
+                    assert_eq!(owner.get().phase(), SectionPhase::Preparing);
+                    assert!(SectionSynchronization::try_prepare(&owner)?.is_none());
+                    if attempt % 2 == 0 {
+                        let _permit = preparation.seal()?;
+                        std::thread::yield_now();
+                        assert_eq!(owner.get().phase(), SectionPhase::Sealed);
+                    }
+                }
+                Ok(())
+            };
+            let workers = core::array::from_fn::<_, 4, _>(|_| scope.spawn(contender));
+            for worker in workers {
+                worker
+                    .join()
+                    .map_err(|_| DriverError::InternalInvariantViolation)??;
+            }
+            assert!(owner.get().idle());
             Ok(())
         })
     }

@@ -2,22 +2,26 @@
 
 use super::*;
 
-/// Cancel-routine destination that publishes one fixed-slot event and wakes the reactor.
+/// Signals the destination selected by one atomic cancellation handoff.
 /// # Safety
-///
-/// `context` must identify the live final-address reactor owning `index`'s cancel envelope.
-#[cfg(not(test))]
+/// The final-address reactor must survive until cancel registration rundown.
 #[expect(
     unsafe_code,
-    reason = "the cancel destination callback receives the type-erased raw reactor context bound at initialization"
+    reason = "the native callback receives the stable reactor address captured before device publication"
 )]
-pub(super) unsafe fn publish_active_cancel(context: NonNull<c_void>, index: usize) {
+pub(super) unsafe fn publish_cancel(context: NonNull<c_void>, target: CancelTarget) {
     let reactor = unsafe {
-        // SAFETY: Active top-level IRP ownership retains the reactor through token removal.
+        // SAFETY: Queued or active ownership pins the device until cancellation is withdrawn.
         context.cast::<CompletionReactor>().as_ref()
     };
-    let mask = slot_bit(index);
-    reactor.cancel_ready.fetch_or(mask, Ordering::AcqRel);
+    match target {
+        CancelTarget::Pending => reactor.pending_cancel_ready.store(true, Ordering::Release),
+        CancelTarget::Active(index) => {
+            reactor
+                .cancel_ready
+                .fetch_or(slot_bit(index), Ordering::Release);
+        }
+    }
     reactor.wake();
 }
 
@@ -73,7 +77,7 @@ impl CompletionReactor {
         None
     }
 
-    /// Atomically linearizes cancellation before the first effect-bearing write or flush.
+    /// Closes cancellation before consuming a commit grant or issuing an independent effect.
     ///
     /// A callback publication observed by the atomic exchange wins the boundary. A publication
     /// after that exchange is ordered after effect authority was consumed and is retired later.

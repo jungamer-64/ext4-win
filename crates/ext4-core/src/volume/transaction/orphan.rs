@@ -4,7 +4,7 @@ use crate::disk::block::BlockAddress;
 use crate::disk::endian::{DiskOffset, le_u32};
 use crate::disk_format::inode::record::INODE_DTIME_OFFSET;
 use crate::disk_format::inode::{Ext4Owner, InodeId, InodeStorage};
-use crate::disk_format::journal::{CleanJournal, Journal, JournalBlock, PreparedCleanJournal};
+use crate::disk_format::journal::{Checkpointed, Journal, JournalBlock, PreparedCleanJournal};
 use crate::disk_format::superblock::{LegacyOrphanHeadAdvance, Superblock};
 use crate::error::{Error, Result};
 use crate::memory::FallibleVec;
@@ -69,7 +69,7 @@ impl OrphanBatchCompletion {
 pub(in crate::volume) fn prepare_orphan_batch(
     volume: EpochReadView<'_, '_>,
     target: &OrphanRecoveryTarget,
-    journal: Option<&Journal<CleanJournal>>,
+    journal: Option<&Journal<Checkpointed>>,
 ) -> Result<(
     StorageRequestSequence<OrphanBatchCompletion>,
     OrphanProgress,

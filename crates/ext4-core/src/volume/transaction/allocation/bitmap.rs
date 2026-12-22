@@ -23,7 +23,7 @@ impl MetadataMutation<'_, '_> {
             return Ok(index);
         }
         let bytes = match descriptor.block_bitmap_initialization() {
-            AllocationBitmapInitialization::Initialized => descriptor.read_mutation_bitmap(
+            AllocationBitmapInitialization::Initialized => descriptor.read_bitmap(
                 &mut self.volume.device,
                 &self.volume.superblock,
                 AllocationBitmapKind::Block,
@@ -70,7 +70,7 @@ impl MetadataMutation<'_, '_> {
             return Ok(index);
         }
         let bytes = match descriptor.inode_bitmap_initialization() {
-            AllocationBitmapInitialization::Initialized => descriptor.read_mutation_bitmap(
+            AllocationBitmapInitialization::Initialized => descriptor.read_bitmap(
                 &mut self.volume.device,
                 &self.volume.superblock,
                 AllocationBitmapKind::Inode,

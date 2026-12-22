@@ -27,35 +27,23 @@ pub(crate) fn try_box<T>(value: T) -> Result<Box<T>> {
     Box::try_new(value).map_err(|_| Error::OutOfMemory)
 }
 
-/// Builds a vector filled with `len` copies after reserving its allocation.
+/// Allocates the entire image before initializing it. The closure copies the value
+/// without invoking a possibly nontrivial `Clone` implementation.
 /// # Errors
-///
-/// Reservation failure, including a byte capacity the vector cannot represent, maps to
-/// [`Error::OutOfMemory`]. The checked pushes grow from zero to the given `usize` length.
+/// Returns [`Error::OutOfMemory`] for layout overflow or reservation failure.
 pub(crate) fn repeated_vec<T: Copy>(value: T, len: usize) -> Result<Vec<T>> {
-    let mut output = Vec::new();
-    output.try_reserve_exact(len).map_err(allocation_failed)?;
-    for _index in 0..len {
-        output
-            .push_within_capacity(value)
-            .map_err(|_value| Error::OutOfMemory)?;
-    }
+    let mut output = Vec::try_with_capacity(len).map_err(allocation_failed)?;
+    output.resize_with(len, || value);
     Ok(output)
 }
 
-/// Copies one slice into a newly allocated vector.
+/// Copies an exact-size iterator into its full reservation. Slice iteration and
+/// `copied` keep the length fixed and never invoke element code during extension.
 /// # Errors
-///
-/// Returns [`Error::OutOfMemory`] if the destination cannot reserve `source.len()`
-/// elements. No push extends the vector beyond that length.
+/// Returns [`Error::OutOfMemory`] if the destination cannot be reserved.
 pub(crate) fn copied_slice<T: Copy>(source: &[T]) -> Result<Vec<T>> {
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(source.len())
-        .map_err(allocation_failed)?;
-    for value in source.iter().copied() {
-        output.try_push(value)?;
-    }
+    let mut output = Vec::try_with_capacity(source.len()).map_err(allocation_failed)?;
+    output.extend(source.iter().copied());
     Ok(output)
 }
 
@@ -161,9 +149,8 @@ impl<T> FallibleVec<T> for Vec<T> {
             .checked_add(source.len())
             .ok_or(Error::ArithmeticOverflow)?;
         self.try_reserve(source.len()).map_err(allocation_failed)?;
-        for value in source.iter().copied() {
-            self.try_push(value)?;
-        }
+        // The exact-size iterator cannot consume more slots than the reservation.
+        self.extend(source.iter().copied());
         Ok(())
     }
 }
@@ -178,6 +165,28 @@ mod tests {
 
     use super::FallibleVec;
     use crate::order::{heap_sort_by, reverse_checked};
+
+    #[test]
+    fn bulk_copy_keeps_partial_edges_and_reports_capacity_failure() {
+        let page = vec![0xa5_u8; 4096];
+        assert_eq!(
+            super::repeated_vec(0xa5_u8, page.len()).as_deref(),
+            Ok(page.as_slice())
+        );
+        assert_eq!(super::copied_slice(&page).as_deref(), Ok(page.as_slice()));
+
+        let mut output = vec![b'a', b'b'];
+        assert_eq!(output.try_extend_from_slice(&page), Ok(()));
+        assert_eq!(output.try_extend_from_slice(&[]), Ok(()));
+        assert_eq!(output.try_extend_from_slice(b"z"), Ok(()));
+        assert_eq!(output.get(..2), Some(b"ab".as_slice()));
+        assert_eq!(output.get(2..4098), Some(page.as_slice()));
+        assert_eq!(output.get(4098..), Some(b"z".as_slice()));
+        assert_eq!(
+            super::repeated_vec(0_u64, usize::MAX),
+            Err(crate::Error::OutOfMemory)
+        );
+    }
 
     #[test]
     fn checked_insert_preserves_order_at_every_boundary() {

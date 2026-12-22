@@ -2,6 +2,7 @@
 
 use super::record::starts_with_jbd2_magic;
 use super::*;
+use crate::disk::storage::{RangeWrite, append_write_runs};
 
 #[cfg(test)]
 mod tests;
@@ -43,61 +44,97 @@ impl JournalData {
     /// Prepares the commit, any published overlay, and the checkpoint before the first write.
     /// # Errors
     ///
-    /// Returns an error when the journal is not clean, the transaction does not fit, serialization
+    /// Returns an error when the tail is invalid, the transaction does not fit, serialization
     /// fails, or any required owned image cannot be allocated.
     pub(super) fn prepare_full_commit(
         &self,
         block_size: BlockSize,
         journal_blocks: Vec<JournalBlock>,
         tail_publication: JournalTailPublication,
-        overlay_policy: JournalOverlayPolicy,
+        overlay_policy: JournalOverlayPolicy<'_>,
     ) -> Result<PreparedJournalCommit> {
         if block_size != self.geometry.block_size {
             return Err(Error::InvalidWriteRange);
         }
-        if self.superblock.start() != 0 {
-            return Err(Error::JournalCorrupt);
-        }
         let prepared = self.prepare_transaction(block_size, &journal_blocks)?;
         let journal_target = self.location.storage_target();
-        let dirty_superblock =
-            self.superblock
-                .encode_dirty(block_size, prepared.descriptor, prepared.sequence)?;
-
-        let tail_requests = match tail_publication {
-            JournalTailPublication::ActivateCleanLog => 1,
-            JournalTailPublication::RelocateRecoveryTail => 2,
-        };
-        let precommit_count = prepared
-            .log_blocks
-            .len()
-            .checked_add(tail_requests)
-            .ok_or(Error::ArithmeticOverflow)?;
         let mut precommit = Vec::new();
-        precommit
-            .try_reserve_exact(precommit_count)
-            .map_err(|_| Error::OutOfMemory)?;
-        precommit.try_push(StorageRequest::Write {
-            target: journal_target,
-            offset: self.location.superblock_offset(block_size)?,
-            buffer: dirty_superblock,
-        })?;
-        if tail_publication == JournalTailPublication::RelocateRecoveryTail {
-            // The full prefix is durable at home. Publish the fast-commit TID in the tail
-            // before any ring write can remove the old path to that TID.
-            precommit.try_push(StorageRequest::Flush {
-                target: journal_target,
-            })?;
-        }
+        let retirement = match overlay_policy {
+            JournalOverlayPolicy::Extend(_) => {
+                // The first dirty marker is already durable. Publishing a newer
+                // start here would strand the uncheckpointed predecessor.
+                JournalRetirement::Retain(PreparedReplayableJournal(Self {
+                    cursor: prepared.next_cursor,
+                    ..self.try_clone()?
+                }))
+            }
+            JournalOverlayPolicy::Publish | JournalOverlayPolicy::CheckpointOnly => {
+                let dirty = self.superblock.encode_dirty(
+                    block_size,
+                    prepared.descriptor,
+                    prepared.sequence,
+                )?;
+                let retirement = if overlay_policy == JournalOverlayPolicy::Publish
+                    && journal_target == StorageTarget::Filesystem
+                {
+                    JournalRetirement::Retain(PreparedReplayableJournal(Self {
+                        location: self.location.try_clone()?,
+                        superblock: self
+                            .superblock
+                            .replayable(self.cursor, memory::copied_slice(&dirty)?),
+                        cursor: prepared.next_cursor,
+                        ..*self
+                    }))
+                } else {
+                    let (bytes, successor) = self.prepare_clean(prepared.next_cursor)?;
+                    JournalRetirement::Clear {
+                        write: PlannedStorageWrite::new(
+                            journal_target,
+                            self.location.superblock_offset(block_size)?,
+                            bytes,
+                        ),
+                        successor,
+                    }
+                };
+                precommit.try_push(StorageRequest::Write {
+                    target: journal_target,
+                    offset: self.location.superblock_offset(block_size)?,
+                    buffer: dirty,
+                })?;
+                if tail_publication == JournalTailPublication::RelocateRecoveryTail
+                    || self.overwrites_replay_interval(&prepared)?
+                {
+                    // Move the replay origin durably before reusing any referenced block.
+                    precommit.try_push(StorageRequest::Flush {
+                        target: journal_target,
+                    })?;
+                }
+                retirement
+            }
+        };
+        // Only finalized descriptor and escaped payload images share a transfer.
+        // Logical ring wrap also ends the batch for a physically adjacent internal mapping.
         let mut cursor = prepared.descriptor;
-        for block in prepared.log_blocks {
-            precommit.try_push(StorageRequest::Write {
-                target: journal_target,
+        let mut log = Vec::new();
+        log.try_reserve_exact(prepared.log_blocks.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        for bytes in prepared.log_blocks {
+            log.try_push(RangeWrite {
                 offset: self.offset_of(cursor, block_size)?,
-                buffer: block,
+                bytes,
             })?;
-            cursor = self.next_logical(cursor)?;
+            let next = self.next_logical(cursor)?;
+            if next < cursor {
+                append_write_runs(
+                    &mut precommit,
+                    journal_target,
+                    block_size,
+                    core::mem::take(&mut log),
+                )?;
+            }
+            cursor = next;
         }
+        append_write_runs(&mut precommit, journal_target, block_size, log)?;
         if cursor != prepared.commit {
             return Err(Error::JournalCorrupt);
         }
@@ -107,41 +144,55 @@ impl JournalData {
             prepared.commit_block,
         );
 
-        let (clean_bytes, clean_journal) = self.prepare_clean(prepared.next_cursor)?;
-        let clean_write = PlannedStorageWrite::new(
-            journal_target,
-            self.location.superblock_offset(block_size)?,
-            clean_bytes,
-        );
-
-        let mut home_writes = Vec::new();
-        home_writes
+        let mut journal_blocks = journal_blocks;
+        if let JournalOverlayPolicy::Extend(previous) = overlay_policy {
+            for image in previous {
+                if !journal_blocks.iter().any(|new| new.block == image.block) {
+                    journal_blocks.try_push(JournalBlock::new(
+                        image.block,
+                        memory::copied_slice(&image.bytes)?,
+                    ))?;
+                }
+            }
+        }
+        let mut homes = Vec::new();
+        homes
             .try_reserve_exact(journal_blocks.len())
             .map_err(|_| Error::OutOfMemory)?;
         // The log already owns its escaped payloads. Only a visible intermediate epoch
         // needs a second owner of each unescaped image alongside the home write.
         let overlay = match overlay_policy {
-            JournalOverlayPolicy::Publish => {
+            JournalOverlayPolicy::Publish | JournalOverlayPolicy::Extend(_) => {
                 for metadata in &journal_blocks {
-                    home_writes.try_push(StorageRequest::Write {
-                        target: StorageTarget::Filesystem,
+                    homes.try_push(RangeWrite {
                         offset: block_size.offset_of(metadata.block())?,
-                        buffer: memory::copied_slice(metadata.bytes())?,
+                        bytes: memory::copied_slice(metadata.bytes())?,
                     })?;
                 }
                 journal_blocks
             }
             JournalOverlayPolicy::CheckpointOnly => {
                 for metadata in journal_blocks {
-                    home_writes.try_push(StorageRequest::Write {
-                        target: StorageTarget::Filesystem,
+                    homes.try_push(RangeWrite {
                         offset: block_size.offset_of(metadata.block())?,
-                        buffer: metadata.into_bytes(),
+                        bytes: metadata.into_bytes(),
                     })?;
                 }
                 Vec::new()
             }
         };
+
+        // prepare_transaction verified distinct full-block destinations. Only home
+        // writes can be reordered here: the durable log covers every partial checkpoint
+        // until the filesystem flush succeeds and the new cursor can be published.
+        crate::order::heap_sort_by(&mut homes, |left, right| left.offset.cmp(&right.offset))?;
+        let mut home_writes = Vec::new();
+        append_write_runs(
+            &mut home_writes,
+            StorageTarget::Filesystem,
+            block_size,
+            homes,
+        )?;
 
         Ok(PreparedJournalCommit {
             precommit,
@@ -150,10 +201,44 @@ impl JournalData {
             overlay,
             checkpoint: PreparedJournalCheckpoint {
                 home_writes,
-                clean_write,
-                clean_journal,
+                retirement,
             },
         })
+    }
+
+    /// The prior committed interval occupies [start, head) modulo the ring. Equal
+    /// endpoints with a live start mean the whole ring is still reachable.
+    /// # Errors
+    /// Returns corruption for an invalid tail or head and overflow for an
+    /// unrepresentable descriptor and payload span.
+    fn overwrites_replay_interval(&self, transaction: &PreparedJournalTransaction) -> Result<bool> {
+        if self.superblock.start() == 0 {
+            return Ok(false);
+        }
+        let free = self.free_before_tail(transaction.descriptor)?;
+        // The commit block is submitted only after the new tail is durable.
+        let before_flush =
+            u32::try_from(transaction.log_blocks.len()).map_err(|_| Error::ArithmeticOverflow)?;
+        Ok(before_flush > free)
+    }
+
+    /// Free circular distance excluding every still-reachable record.
+    /// # Errors
+    /// Rejects a cursor outside the ordinary log or invalid ring geometry.
+    fn free_before_tail(&self, head: u32) -> Result<u32> {
+        let start = self.superblock.start();
+        let ring = self.geometry.ring;
+        if !(ring.first..ring.maxlen).contains(&start) || !(ring.first..ring.maxlen).contains(&head)
+        {
+            return Err(Error::JournalCorrupt);
+        }
+        if let Some(distance) = start.checked_sub(head) {
+            return Ok(distance);
+        }
+        ring.maxlen
+            .checked_sub(head)
+            .and_then(|end| end.checked_add(start.checked_sub(ring.first)?))
+            .ok_or(Error::ArithmeticOverflow)
     }
 
     /// Builds descriptor, escaped data blocks, and commit block for a transaction.
@@ -357,4 +442,106 @@ pub(super) struct JournalCredits {
     payloads: usize,
     /// Descriptor, payload, and final commit blocks combined.
     total: u32,
+}
+
+impl AppendWindow {
+    /// Bound recovery work even when repeated changes to the same destinations
+    /// keep the pending home image small. This includes descriptors and commits.
+    const REPLAY_BYTES: u32 = 1024 * 1024;
+    /// Limit on the union of uncheckpointed logical postimages per mount.
+    const IMAGE_BYTES: usize = 256 * 1024;
+
+    /// Only the live ring interval counts toward replay. A full ring has equal
+    /// endpoints, and an append must leave one unused block after its commit.
+    /// # Errors
+    /// Rejects inconsistent cursor geometry or an invalid block width.
+    fn remaining_log_blocks(journal: &JournalData) -> Result<u32> {
+        let free = journal.free_before_tail(journal.cursor.head)?;
+        let used = journal
+            .usable_log_blocks()?
+            .checked_sub(free)
+            .ok_or(Error::JournalCorrupt)?;
+        let limit = Self::REPLAY_BYTES
+            .checked_div(journal.geometry.block_size.bytes())
+            .ok_or(Error::InvalidSuperblock)?;
+        // A single transaction may exceed the grouping budget and proceed
+        // straight to checkpoint. It never receives additional append credits.
+        Ok(free.saturating_sub(1).min(limit.saturating_sub(used)))
+    }
+
+    /// # Errors
+    /// Rejects an unrepresentable or zero block width.
+    fn image_limit(size: BlockSize) -> Result<usize> {
+        let bytes = usize::try_from(size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+        Self::IMAGE_BYTES
+            .checked_div(bytes)
+            .ok_or(Error::InvalidSuperblock)
+    }
+
+    /// Reserves append authority before the incoming transaction has any effects.
+    /// # Errors
+    /// Invalid ring geometry or an unrepresentable block size prevents preparation.
+    pub(crate) fn prepare(
+        retirement: &JournalRetirement,
+        images: usize,
+    ) -> Result<Option<alloc::boxed::Box<Self>>> {
+        let JournalRetirement::Retain(next) = retirement else {
+            return Ok(None);
+        };
+        let size = next.0.geometry.block_size;
+        if next.0.geometry.fast_commits()?.is_some()
+            || images > Self::image_limit(size)?
+            || Self::remaining_log_blocks(&next.0)? < next.0.journal_credits(1, size)?.total
+        {
+            return Ok(None);
+        }
+        // Failure of this optional reserve selects immediate checkpointing.
+        Ok(next
+            .0
+            .try_clone()
+            .and_then(|journal| memory::try_box(Self { journal }))
+            .ok())
+    }
+
+    /// The next commit must fit without retiring any record, including its
+    /// commit block. Leave a gap so recovery can observe the end of the log.
+    pub(crate) fn fits(&self, previous: &[JournalBlock], incoming: &[JournalBlock]) -> bool {
+        let size = self.journal.geometry.block_size;
+        let Ok(limit) = Self::image_limit(size) else {
+            return false;
+        };
+        if incoming.len() > limit {
+            return false;
+        }
+        let unchanged = previous
+            .iter()
+            .filter(|old| !incoming.iter().any(|new| new.block == old.block))
+            .count();
+        if unchanged.saturating_add(incoming.len()) > limit {
+            return false;
+        }
+        let Ok(credits) = self.journal.journal_credits(incoming.len(), size) else {
+            return false;
+        };
+        Self::remaining_log_blocks(&self.journal).is_ok_and(|remaining| credits.total <= remaining)
+    }
+
+    /// Serializes only the incoming delta while preparing the full home checkpoint.
+    /// # Errors
+    /// Rejects insufficient protected ring space or failed image preparation.
+    pub(crate) fn extend(
+        &self,
+        previous: &[JournalBlock],
+        incoming: Vec<JournalBlock>,
+    ) -> Result<PreparedJournalCommit> {
+        if !self.fits(previous, &incoming) {
+            return Err(Error::TransactionTooLarge);
+        }
+        self.journal.prepare_full_commit(
+            self.journal.geometry.block_size,
+            incoming,
+            JournalTailPublication::AdvanceCheckpoint,
+            JournalOverlayPolicy::Extend(previous),
+        )
+    }
 }

@@ -1,8 +1,8 @@
 //! Multiple-mount record encoding. These bytes bypass journal and metadata caches.
 
-use crate::disk::checksum::ext4_crc32c;
 use crate::disk::endian::{DiskOffset, le_u16, le_u32, put_fixed, put_le_u16, put_le_u32};
 use crate::{Error, Result};
+use ext4_checksum::crc32c;
 
 /// Immutable physical placement and checksum domain selected by primary metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,7 +52,7 @@ impl MmpRecord {
             return Err(Error::MmpCorrupt);
         }
         if let Some(seed) = seed
-            && ext4_crc32c(seed, record.get(..1020).ok_or(Error::MmpCorrupt)?) != word(1020)?
+            && crc32c(seed, record.get(..1020).ok_or(Error::MmpCorrupt)?) != word(1020)?
         {
             return Err(Error::MmpCorrupt);
         }
@@ -98,7 +98,7 @@ impl MmpRecord {
         put_fixed(record, DiskOffset::new(80), b"ext4-win")?;
         put_le_u16(record, DiskOffset::new(112), interval)?;
         if let Some(seed) = seed {
-            let checksum = ext4_crc32c(seed, record.get(..1020).ok_or(Error::MmpCorrupt)?);
+            let checksum = crc32c(seed, record.get(..1020).ok_or(Error::MmpCorrupt)?);
             put_le_u32(record, DiskOffset::new(1020), checksum)?;
         }
         Ok(())

@@ -471,10 +471,7 @@ impl OpenedLocations {
     /// Publishes the one holder's preallocated retained intent on an unclaimed named link.
     /// # Errors
     /// A different issuer cannot revoke the selected link's pending disposition.
-    pub(super) fn arm_retained_file_delete(
-        &self,
-        pending: PendingFileDeletion,
-    ) -> DriverResult<()> {
+    pub(super) fn arm_retained_delete(&self, pending: PendingFileDeletion) -> DriverResult<()> {
         let table = self.table.as_ref().ok_or(DriverError::CannotDelete)?;
         let mut table = borrow_mut(table.get());
         let index = table

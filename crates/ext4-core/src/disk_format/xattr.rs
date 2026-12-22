@@ -4,12 +4,12 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::disk::block::BlockAddress;
-use crate::disk::checksum::ext4_crc32c;
 use crate::disk::endian::{DiskOffset, le_u16, le_u32, put_le_u16, put_le_u32};
 use crate::disk_format::inode::{FileAllocationSize, InodeId};
 use crate::disk_format::superblock::{MetadataChecksum, Superblock};
 use crate::error::{Error, Result};
 use crate::memory::{self, FallibleVec};
+use ext4_checksum::crc32c;
 
 /// ext4 xattr header magic.
 const EXT4_XATTR_MAGIC: u32 = 0xEA02_0000;
@@ -674,7 +674,7 @@ impl AttributeValueReference {
         if header.data().size().to_usize()? != self.size || bytes.len() != self.size {
             return Err(Error::InvalidXattr);
         }
-        let checksum = ext4_crc32c(seed, &bytes);
+        let checksum = crc32c(seed, &bytes);
         if checksum != header.value_checksum() {
             return Err(Error::ChecksumMismatch);
         }
@@ -1867,13 +1867,13 @@ fn validate_external_xattr_block(
         let expected = le_u32(bytes, disk_offset(16))?;
         let prefix = bytes.get(..16).ok_or(Error::InvalidXattr)?;
         let suffix = bytes.get(20..).ok_or(Error::InvalidXattr)?;
-        let seed = ext4_crc32c(
+        let seed = crc32c(
             superblock.checksum_seed().as_u32(),
             &block.get().to_le_bytes(),
         );
-        let checksum = ext4_crc32c(seed, prefix);
-        let checksum = ext4_crc32c(checksum, &[0; 4]);
-        if ext4_crc32c(checksum, suffix) != expected {
+        let checksum = crc32c(seed, prefix);
+        let checksum = crc32c(checksum, &[0; 4]);
+        if crc32c(checksum, suffix) != expected {
             return Err(Error::ChecksumMismatch);
         }
     }
@@ -1891,11 +1891,11 @@ fn refresh_external_xattr_checksum(
 ) -> Result<()> {
     put_le_u32(bytes, disk_offset(16), 0)?;
     if superblock.metadata_checksum() == MetadataChecksum::Crc32c {
-        let seed = ext4_crc32c(
+        let seed = crc32c(
             superblock.checksum_seed().as_u32(),
             &block.get().to_le_bytes(),
         );
-        let checksum = ext4_crc32c(seed, bytes);
+        let checksum = crc32c(seed, bytes);
         put_le_u32(bytes, disk_offset(16), checksum)?;
     }
     Ok(())
@@ -2437,8 +2437,8 @@ mod tests {
         use super::XattrValuePlacement::{ExternalBlock, InInode};
         use super::{AttributeValueLocation, POSIX_ACL_ACCESS_NAME, XattrStoragePlan};
         use crate::Error;
-        use crate::disk::checksum::ext4_crc32c;
         use crate::disk_format::inode::InodeId;
+        use ext4_checksum::crc32c;
 
         let first = [0x35; 20];
         let unicode = [0xa6; 20];
@@ -2483,7 +2483,7 @@ mod tests {
                     Ok(AttributeValueLocation {
                         inode: InodeId::try_from(id)?,
                         size: value.len(),
-                        checksum: ext4_crc32c(0x1234, value),
+                        checksum: crc32c(0x1234, value),
                     })
                 })?;
             assert_eq!(to_bind.next(), None);
@@ -2496,7 +2496,7 @@ mod tests {
                     let (id, expected) = to_resolve.next().ok_or(Error::InvalidXattr)?;
                     assert_eq!(reference.inode.as_u32(), id);
                     assert_eq!(reference.size, expected.len());
-                    reference.verify_checksum(ext4_crc32c(0x1234, expected))?;
+                    reference.verify_checksum(crc32c(0x1234, expected))?;
                     XattrValue::new(expected)
                 })?,
                 set
@@ -2915,7 +2915,7 @@ mod tests {
         let location = AttributeValueLocation {
             inode: InodeId::try_from(42)?,
             size: large.len(),
-            checksum: super::ext4_crc32c(0, large),
+            checksum: super::crc32c(0, large),
         };
 
         let plan = XattrStoragePlan::for_inode(&set, 128, 4096, AttributeValueStorage::Inodes)?;

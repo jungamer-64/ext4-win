@@ -136,17 +136,17 @@ fn dx_tail_checksum(
                 .ok_or(Error::ArithmeticOverflow)?,
         )
         .ok_or(Error::ArithmeticOverflow)?;
-    let mut checksum = ext4_crc32c(
+    let mut checksum = crc32c(
         inode_seed,
         bytes.get(..table_end).ok_or(Error::InvalidDirectoryEntry)?,
     );
-    checksum = ext4_crc32c(
+    checksum = crc32c(
         checksum,
         bytes
             .get(tail_offset..checksum_offset)
             .ok_or(Error::InvalidDirectoryEntry)?,
     );
-    Ok(ext4_crc32c(checksum, &0_u32.to_le_bytes()))
+    Ok(crc32c(checksum, &0_u32.to_le_bytes()))
 }
 
 /// Calculates how many dx entries fit in one root or node block.

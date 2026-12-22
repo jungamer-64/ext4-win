@@ -33,8 +33,10 @@ fn write_availability_preserves_status_and_continuation() -> DriverResult<()> {
         ),
     ] {
         let completed = CompletedLowerIrp {
-            suspended: DeviceControlCommand::WriteAccess { suspended: 73 },
-            transfer: AlignedTransferBuffer::try_zeroed(0, 8)?,
+            suspended: ControlTransfer {
+                command: DeviceControlCommand::WriteAccess { suspended: 73 },
+                transfer: AlignedTransferBuffer::try_zeroed(0, 8)?,
+            },
             status,
             information: 0,
         }
@@ -281,11 +283,13 @@ fn native_discard_outcomes_return_the_exact_physical_owner() {
                     .map(|range| (range.offset(), range.length_bytes())),
             )?;
             let completed = CompletedLowerIrp {
-                suspended: DeviceControlCommand::Trim {
-                    request,
-                    suspended: 77,
+                suspended: ControlTransfer {
+                    command: DeviceControlCommand::Trim {
+                        request,
+                        suspended: 77,
+                    },
+                    transfer,
                 },
-                transfer,
                 status,
                 information,
             }
@@ -360,8 +364,10 @@ fn snapshot_completion_preserves_native_result_without_retry() -> DriverResult<(
         ),
     ] {
         let completed = CompletedLowerIrp {
-            suspended: DeviceControlCommand::SnapshotHold { suspended: 41 },
-            transfer: AlignedTransferBuffer::try_zeroed(0, 8)?,
+            suspended: ControlTransfer {
+                command: DeviceControlCommand::SnapshotHold { suspended: 41 },
+                transfer: AlignedTransferBuffer::try_zeroed(0, 8)?,
+            },
             status,
             information,
         }

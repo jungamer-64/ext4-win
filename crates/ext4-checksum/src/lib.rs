@@ -4,6 +4,15 @@
 //! and byte ranges. Feature-specific seed construction stays with the parser that
 //! understands that structure.
 
+#![no_std]
+#![deny(unsafe_code)]
+
+#[cfg(test)]
+extern crate alloc;
+
+#[cfg(all(target_arch = "x86_64", not(target_env = "sgx"), not(miri)))]
+mod x86_64;
+
 /// Reversed Castagnoli polynomial used by ext4 metadata checksums.
 const CRC32C_POLY_REVERSED: u32 = 0x82F6_3B78;
 /// Reversed CRC16 polynomial used by legacy group descriptor checksums.
@@ -93,7 +102,19 @@ impl Crc32cTables {
 /// Linux's CRC32C interface and ext4 checksum fields carry the uncomplemented running state.
 /// Callers select the domain's initial state explicitly and may feed the result into the next
 /// segment without an inversion at either boundary.
-pub(crate) fn ext4_crc32c(seed: u32, bytes: &[u8]) -> u32 {
+pub fn crc32c(seed: u32, bytes: &[u8]) -> u32 {
+    #[cfg(all(target_arch = "x86_64", not(target_env = "sgx"), not(miri)))]
+    {
+        x86_64::update(seed, bytes)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(target_env = "sgx"), not(miri))))]
+    {
+        portable(seed, bytes)
+    }
+}
+
+/// Folds arbitrary byte ranges without requiring any optional processor feature.
+fn portable(seed: u32, bytes: &[u8]) -> u32 {
     let tables = &CRC32C_TABLES;
     let (strides, tail) = bytes.as_chunks::<CRC32C_STRIDE>();
     let crc = strides
@@ -103,7 +124,7 @@ pub(crate) fn ext4_crc32c(seed: u32, bytes: &[u8]) -> u32 {
 }
 
 /// Computes ext4's legacy CRC16 value with the supplied seed.
-pub(crate) fn crc16(seed: u16, bytes: &[u8]) -> u16 {
+pub fn crc16(seed: u16, bytes: &[u8]) -> u16 {
     let mut crc = seed;
     for byte in bytes {
         crc ^= u16::from(*byte);
@@ -121,10 +142,10 @@ pub(crate) fn crc16(seed: u16, bytes: &[u8]) -> u16 {
     reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
 )]
 mod tests {
-    use super::{CRC32C_POLY_REVERSED, ext4_crc32c};
+    use super::{CRC32C_POLY_REVERSED, crc16, crc32c, portable};
     use alloc::vec::Vec;
 
-    /// Bit-serial definition retained as an independent oracle for the table-driven form.
+    /// Bit-serial definition independent of both optimized backends.
     fn bitwise(seed: u32, bytes: &[u8]) -> u32 {
         let mut crc = seed;
         for byte in bytes {
@@ -138,12 +159,14 @@ mod tests {
     }
 
     #[test]
-    fn table_driven_crc32c_matches_the_standard_check_value() {
-        assert_eq!(ext4_crc32c(u32::MAX, b"123456789") ^ u32::MAX, 0xE306_9283);
+    fn standard_check_values() {
+        assert_eq!(crc16(0, b"123456789"), 0xBB3D);
+        assert_eq!(portable(u32::MAX, b"123456789") ^ u32::MAX, 0xE306_9283);
+        assert_eq!(crc32c(u32::MAX, b"123456789") ^ u32::MAX, 0xE306_9283);
     }
 
     #[test]
-    fn table_driven_crc32c_matches_the_bitwise_definition_at_every_alignment() {
+    fn crc32c_matches_bitwise_for_unaligned_chunks_and_all_tails() {
         let mut state = 0x9E37_79B9_u32;
         let bytes: Vec<u8> = (0..4133)
             .map(|_| {
@@ -157,6 +180,11 @@ mod tests {
             for end in [
                 start,
                 start + 1,
+                start + 2,
+                start + 3,
+                start + 4,
+                start + 5,
+                start + 6,
                 start + 7,
                 start + 8,
                 start + 63,
@@ -166,7 +194,12 @@ mod tests {
             ] {
                 let range = bytes.get(start..end).unwrap_or_default();
                 for seed in [0, u32::MAX, 0x1234_5678] {
-                    assert_eq!(ext4_crc32c(seed, range), bitwise(seed, range));
+                    let expected = bitwise(seed, range);
+                    assert_eq!(portable(seed, range), expected);
+                    assert_eq!(crc32c(seed, range), expected);
+                    let (chunks, last) = range.as_chunks::<13>();
+                    let prefix = chunks.iter().fold(seed, |crc, bytes| crc32c(crc, bytes));
+                    assert_eq!(crc32c(prefix, last), expected);
                 }
             }
         }

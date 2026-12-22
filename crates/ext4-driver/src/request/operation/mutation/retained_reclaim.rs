@@ -6,7 +6,7 @@ use crate::kernel::fatal::KernelWideInconsistency;
 use crate::state::{
     PreparedStreamPublication, StreamMetadataUpdates, StreamPublicationPreparation,
 };
-use ext4_core::{Ext4Timestamp, MutationResolution, RetainedFileReclaim, StorageCompletion};
+use ext4_core::{Ext4Timestamp, MutationResolution, RetainedNodeReclaim, StorageCompletion};
 
 /// Only these phases still have a reclaim authority that may rebuild an unstarted mutation.
 #[derive(Debug)]
@@ -16,7 +16,7 @@ enum BeforeEffect {
         epoch: EpochLease,
         resolve: MutationResolveOperation,
     },
-    Intent(ResolvedMutation, Option<RetainedFileReclaim>),
+    Intent(ResolvedMutation, Option<RetainedNodeReclaim>),
     Commit {
         /// Distinguishes a normal stale reservation from an error at an unchanged epoch.
         reserved_epoch: EpochLease,
@@ -30,14 +30,14 @@ enum BeforeEffect {
 struct ReclaimPublication {
     slots: EpochPublicationSlots,
     streams: PreparedStreamPublication,
-    next: Option<RetainedFileReclaim>,
+    next: Option<RetainedNodeReclaim>,
 }
 
 /// Taking Ready transfers responsibility to exactly one live Device slot until checkpoint.
 #[derive(Debug)]
 enum ReclaimState {
     BeforeEffect {
-        owner: RetainedFileReclaim,
+        owner: RetainedNodeReclaim,
         phase: BeforeEffect,
     },
     CommitIo {
@@ -124,7 +124,7 @@ impl RetainedReclaimOperation {
 
     /// Repeated healthy epoch churn only delays exact reclamation; it cannot fault the volume.
     /// The actor returns any unused grants and yields before rebuilding the next transcript.
-    fn retry(mut self: Box<Self>, owner: RetainedFileReclaim) -> OperationTransition {
+    fn retry(mut self: Box<Self>, owner: RetainedNodeReclaim) -> OperationTransition {
         self.state = ReclaimState::BeforeEffect {
             owner,
             phase: BeforeEffect::Fresh,
@@ -143,7 +143,7 @@ impl RetainedReclaimOperation {
     #[inline(never)]
     fn resolve(
         mut self: Box<Self>,
-        owner: RetainedFileReclaim,
+        owner: RetainedNodeReclaim,
         epoch: EpochLease,
         resolve: MutationResolveOperation,
         event: DispatchEvent,
@@ -159,7 +159,7 @@ impl RetainedReclaimOperation {
         let result = access.with_metadata_cache(|cache, actor| {
             let context = actor.mutation_context(cache.access(epoch.epoch()))?;
             let mut pass = ready.begin_pass(context, self.now, &mut self.crypto)?;
-            let result = pass.reclaim_retained_file(&owner).and_then(|successor| {
+            let result = pass.reclaim_retained_node(&owner).and_then(|successor| {
                 let resolved = actor.resolve_mutation(pass, self.ticket)?;
                 next = successor;
                 Ok(resolved)
@@ -213,7 +213,7 @@ impl RetainedReclaimOperation {
     fn prepare_publication(
         access: &mut MountedVolumeAccess<'_>,
         reserved: &mut ReservedMutation,
-        next: Option<RetainedFileReclaim>,
+        next: Option<RetainedNodeReclaim>,
     ) -> DriverResult<ReclaimPublication> {
         let metadata = StreamMetadataUpdates::try_new(
             reserved.node_metadata_updates(),
@@ -236,7 +236,7 @@ impl RetainedReclaimOperation {
     #[inline(never)]
     fn advance_before_effect(
         mut self: Box<Self>,
-        owner: RetainedFileReclaim,
+        owner: RetainedNodeReclaim,
         phase: BeforeEffect,
         event: CompletionEvent,
         access: &mut MountedVolumeAccess<'_>,
@@ -307,7 +307,7 @@ impl RetainedReclaimOperation {
                 // No retry can reconstruct this exact reclaim authority beyond the first
                 // issued commit request, even if its lower status later reports failure.
                 let _consumed_reclaim = owner;
-                let (request, phase) = CommitIoPhase::ordered(prepared.start());
+                let (request, phase) = CommitIoPhase::precommit(prepared.start());
                 self.state = ReclaimState::CommitIo { phase, publication };
                 self.submit(request)
             }

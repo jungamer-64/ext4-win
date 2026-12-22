@@ -834,12 +834,12 @@ pub(crate) enum OpenedNodeMode {
     ReparsePoint,
 }
 
-/// Whether the attached FILE_OBJECT routes data through the regular stream ledger.
+/// Whether the attached FILE_OBJECT can keep its node through the stream ledger after unlink.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RetainedShareClass {
     /// This open uses ordinary linked paths, or its profile was not proved retainable.
     LinkedOnly,
-    /// Cached, direct and paging transfers all use this FCB.
+    /// Metadata, cached, direct and paging access all use this FCB.
     Stream,
 }
 
@@ -1153,10 +1153,7 @@ pub(super) enum OpenedHandleKind {
 impl OpenedHandle {
     /// Captures the eligibility of this create before the prepared CCB can become visible.
     pub(crate) fn with_retained_share(mut self, file_mode: crate::irp::CreateFileMode) -> Self {
-        if matches!(self.kind, OpenedHandleKind::File { .. })
-            && file_mode == crate::irp::CreateFileMode::Ordinary
-            && self.state.node_mode() == OpenedNodeMode::Direct
-        {
+        if file_mode == crate::irp::CreateFileMode::Ordinary {
             self.state.retained_share = RetainedShareClass::Stream;
         }
         self
@@ -1534,14 +1531,11 @@ impl<'owner> OpenedObject<'owner> {
         readonly: DeleteReadonlyPolicy,
     ) -> DriverResult<PendingFileDeletion> {
         self.require_delete_access()?;
-        let NodeId::File(file) = self.node() else {
-            return Err(DriverError::NotSupported);
-        };
         let stream = self.file_control_block();
         if self.retained_share() != RetainedShareClass::Stream || stream.is_paging_file() {
             return Err(DriverError::NotSupported);
         }
-        if !origin.matches_allocation(file, stream.allocation_generation()) {
+        if !origin.matches_allocation(self.node(), stream.allocation_generation()) {
             return Err(DriverError::CannotDelete);
         }
         PendingFileDeletion::try_from_retained_disposition(
@@ -1550,6 +1544,19 @@ impl<'owner> OpenedObject<'owner> {
             origin,
             readonly,
         )
+    }
+
+    /// Requires a node that a committed final unlink has not left to its open handles.
+    /// # Errors
+    /// Returns delete-pending for namespace work through an unlinked node.
+    #[expect(
+        unsafe_code,
+        reason = "the unlinked-owner rows live in the ledger reached from the FILE_OBJECT's raw FCB pointer"
+    )]
+    pub(crate) fn require_linked(&self) -> DriverResult<()> {
+        let owner = file_control_block_owner(self.fcb);
+        // SAFETY: This opened FILE_OBJECT keeps the FCB and its ledger owner live.
+        unsafe { owner.as_ref() }.require_linked(self.fcb)
     }
 
     /// Checks whether ordinary disposition may still change this FILE_OBJECT's original link.
@@ -2483,6 +2490,8 @@ pub(crate) unsafe extern "C" fn driver_unload(driver: PDRIVER_OBJECT) {
         KernelWideInconsistency::driver_device_teardown_corruption().bugcheck();
     }
     crate::kernel::operational_trace::unregister_published();
+    #[cfg(not(test))]
+    crate::GLOBAL_ALLOCATOR.drain();
 }
 
 /// Decodes the immutable device kind independently of the actor's lifetime.

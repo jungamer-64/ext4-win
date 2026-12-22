@@ -466,7 +466,7 @@ pub(crate) fn stage_cleanup_deletion(
     }))
 }
 
-/// Stages the issuer's final regular link and one actual parent notification. The ext4
+/// Stages the issuer's link removal and one actual parent notification. The ext4
 /// owner keeps allocation/data accessible until the existing stream rundown, not until this
 /// cleanup or the remaining link counters reach zero.
 /// # Errors
@@ -501,14 +501,22 @@ fn stage_retained_link_cleanup(
         .map_err(|failure| failure.into_parts().0)?;
     let parent = mutation.directory(target.parent())?;
     let metadata = crate::metadata::staged_node_metadata(mutation, plan.node)?;
-    if metadata.links_count() == Ext4LinkCount::ONE {
-        let archive = WindowsOverlay::retained_archive_attribute(metadata.windows_attributes())?;
-        mutation.retain_final_file_link(parent, target.name(), origin, Some(archive))?;
-    } else {
-        if crate::short_name::has_stored_linkset(&mutation.staged_xattrs(plan.node)?) {
-            crate::short_name::forget(mutation, target.parent(), target.name(), plan.node)?;
+    let is_final =
+        matches!(plan.node, NodeId::Directory(_)) || metadata.links_count() == Ext4LinkCount::ONE;
+    if !is_final && crate::short_name::has_stored_linkset(&mutation.staged_xattrs(plan.node)?) {
+        crate::short_name::forget(mutation, target.parent(), target.name(), plan.node)?;
+    }
+    match plan.node {
+        NodeId::File(_) if is_final => {
+            let archive =
+                WindowsOverlay::retained_archive_attribute(metadata.windows_attributes())?;
+            mutation.retain_final_link(parent, target.name(), origin, Some(archive))?;
         }
-        mutation.unlink_file(parent, target.name())?;
+        NodeId::Symlink(_) if !is_final => mutation.remove_symlink(parent, target.name())?,
+        NodeId::Directory(_) | NodeId::Symlink(_) => {
+            mutation.retain_final_link(parent, target.name(), origin, None)?;
+        }
+        NodeId::File(_) => mutation.unlink_file(parent, target.name())?,
     }
     Ok(PreparedCleanupPublication {
         fcb: plan.fcb,

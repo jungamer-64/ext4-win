@@ -31,9 +31,7 @@ fn read_only_recovery_preserves_media_and_mount_local_keys() -> Result<()> {
             &fixture.epoch,
             &mut fixture.cache,
         )?;
-    let ordered = fixture.disk.sequence(prepared.start())?;
-    let payloads = fixture.disk.transfer(ordered.submit())?;
-    let payload = fixture.disk.sequence(payloads)?;
+    let payload = fixture.disk.sequence(prepared.start())?;
     let commit = fixture.disk.transfer(payload.submit())?;
     let durability = fixture.disk.transfer(commit.submit())?;
     let (request, pending) = durability.submit();
@@ -1086,7 +1084,7 @@ fn orphan_file_cleanup_preserves_a_linked_extent_without_a_tail() -> Result<()> 
 /// Publishes an ordinary final-link removal but leaves its home checkpoint to the test.
 fn publish_test_retained_file(
     fixture: &mut Fixture,
-) -> Result<(RetainedFile, CheckpointOperation, [usize; 2])> {
+) -> Result<(RetainedNode, CheckpointOperation, [usize; 2])> {
     let offsets = prepare_writable_retention_fixture(fixture)?;
     let parent = DirectoryNodeId::ROOT;
     let name = Ext4Name::new(b"concurrent-b")?;
@@ -1121,10 +1119,10 @@ fn publish_test_retention(
     parent: DirectoryNodeId,
     name: &Ext4Name,
     origin: &RetainedLinkIdentity,
-) -> Result<(RetainedFile, CheckpointOperation)> {
+) -> Result<(RetainedNode, CheckpointOperation)> {
     publish_with_retention(fixture, |pass| {
         let directory = pass.directory(parent)?;
-        pass.retain_final_file_link(directory, name, origin, None)
+        pass.retain_final_link(directory, name, origin, None)
     })
 }
 
@@ -1132,7 +1130,7 @@ fn publish_test_retention(
 fn publish_with_retention(
     fixture: &mut Fixture,
     change: impl FnMut(&mut MutationResolvePass<'_, '_, '_>) -> Result<()>,
-) -> Result<(RetainedFile, CheckpointOperation)> {
+) -> Result<(RetainedNode, CheckpointOperation)> {
     let ticket = fixture.coordinator.admit_mutation()?;
     let (resolved, ()) = fixture.disk.resolve_change(
         &fixture.profile,
@@ -1241,7 +1239,7 @@ fn ordinary_receiver_refuses_retention_before_writes_and_releases_commit_grant()
     assert_eq!(
         fixture.mutate(|pass| {
             let directory = pass.directory(parent)?;
-            pass.retain_final_file_link(directory, &name, &origin, None)
+            pass.retain_final_link(directory, &name, &origin, None)
         }),
         Err(Error::UnsupportedWriteFeature)
     );
@@ -1358,7 +1356,7 @@ fn retained_final_link_allows_owned_overwrite_before_reclaim() -> Result<()> {
     assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
     assert_eq!(fixture_u32(&fixture.disk.filesystem, tracker)?, 0);
     assert!(matches!(
-        fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim)),
+        fixture.mutate(|pass| pass.reclaim_retained_node(&reclaim)),
         Err(Error::StaleReadContext | Error::InvalidInode),
     ));
     observe_orphan_tracker_close(&mut fixture, |_| Ok(()))?;
@@ -1378,7 +1376,7 @@ fn retained_final_link_allows_owned_overwrite_before_reclaim() -> Result<()> {
 /// Reads a short exact payload while the caller still owns the retained stream.
 fn require_retained_tail(
     fixture: &mut Fixture,
-    file: &RetainedFile,
+    file: &RetainedNode,
     offset: u64,
     expected: [u8; 3],
 ) -> Result<()> {
@@ -1394,10 +1392,10 @@ fn require_retained_tail(
 }
 
 /// Each continuation is usable only after the preceding checkpoint.
-fn finish_reclaim(fixture: &mut Fixture, first: &RetainedFileReclaim) -> Result<()> {
-    let mut next = fixture.mutate(|pass| pass.reclaim_retained_file(first))?;
+fn finish_reclaim(fixture: &mut Fixture, first: &RetainedNodeReclaim) -> Result<()> {
+    let mut next = fixture.mutate(|pass| pass.reclaim_retained_node(first))?;
     while let Some(batch) = next {
-        next = fixture.mutate(|pass| pass.reclaim_retained_file(&batch))?;
+        next = fixture.mutate(|pass| pass.reclaim_retained_node(&batch))?;
     }
     Ok(())
 }
@@ -1405,7 +1403,7 @@ fn finish_reclaim(fixture: &mut Fixture, first: &RetainedFileReclaim) -> Result<
 /// Resolves one retained retirement while preserving a caller's stable event clock across reads.
 fn resolve_retained_retirement_at(
     fixture: &mut Fixture,
-    reclaim: &RetainedFileReclaim,
+    reclaim: &RetainedNodeReclaim,
     ticket: u64,
     clock: Ext4Timestamp,
 ) -> Result<ResolvedMutation> {
@@ -1422,7 +1420,7 @@ fn resolve_retained_retirement_at(
                 clock,
                 fixture.crypto.as_mut(),
             )?;
-            pass.reclaim_retained_file(reclaim).and_then(|next| {
+            pass.reclaim_retained_node(reclaim).and_then(|next| {
                 assert!(next.is_none());
                 pass.resolve(ticket, &fixture.coordinator)
             })
@@ -1623,6 +1621,59 @@ fn retained_reclaim_records_its_later_retirement_time() -> Result<()> {
 }
 
 #[test]
+fn repeated_retention_scan_reuses_only_committed_tracker_blocks() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let tracker = prepare_writable_retention_fixture(&mut fixture)?;
+    let root = DirectoryNodeId::ROOT;
+    let name = Ext4Name::new(b"concurrent-b")?;
+    let identity = fixture.read(|pass| pass.open_retained_link_identity(root, &name))?;
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let mut cache = MetadataCache::try_new(&fixture.epoch)?;
+    // Discard the first proposed slot insertion before reservation. A second resolution
+    // must still find the same vacant slot, with no additional tracker I/O.
+    for expected in [tracker.as_slice(), &[]] {
+        let mut reads = Vec::new();
+        let mut operation = MutationResolveOperation::new(&fixture.profile);
+        let mut event = StorageEvent::Admitted;
+        loop {
+            let mut ready = operation.accept(event)?;
+            let result = (|| {
+                let mut pass = ready.begin_pass(
+                    fixture
+                        .coordinator
+                        .mutation_context(cache.access(&fixture.epoch))?,
+                    Ext4Timestamp::from_seconds(2),
+                    fixture.crypto.as_mut(),
+                )?;
+                let parent = pass.directory(root)?;
+                pass.retain_final_link(parent, &name, &identity, None)?;
+                pass.resolve(ticket, &fixture.coordinator)
+            })();
+            match ready.finish(result) {
+                MutationResolveTransition::SubmitLower { request, suspended } => {
+                    let StorageRequest::Read { offset, buffer, .. } = &request else {
+                        return Err(Error::DeviceIo);
+                    };
+                    let at = usize::try_from(offset.get()).map_err(|_| Error::DeviceRange)?;
+                    if tracker.contains(&at) {
+                        assert_eq!(buffer.len(), 4096);
+                        reads.push(at);
+                    }
+                    event = StorageEvent::StorageCompleted(fixture.disk.complete(request)?);
+                    operation = suspended;
+                }
+                MutationResolveTransition::Complete(result) => {
+                    assert!(matches!(result?, MutationResolution::Changed(_)));
+                    break;
+                }
+            }
+        }
+        assert_eq!(reads.as_slice(), expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn reclaim_authority_survives_another_owner_in_the_same_tracker_block() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let first_id = fixture.b;
@@ -1715,7 +1766,7 @@ fn reclaim_authority_survives_another_owner_in_the_same_tracker_block() -> Resul
     require_retained_tail(&mut fixture, &second, 0, *b"two")?;
     let before = fixture.disk.storage_effects;
     assert!(matches!(
-        fixture.mutate(|pass| pass.reclaim_retained_file(&reclaim_first)),
+        fixture.mutate(|pass| pass.reclaim_retained_node(&reclaim_first)),
         Err(Error::StaleReadContext | Error::InvalidInode),
     ));
     assert_eq!(fixture.disk.storage_effects, before);
@@ -1788,7 +1839,7 @@ fn reclaim_refuses_a_resolved_write_that_publishes_for_its_own_inode() -> Result
     )?;
     let before = fixture.disk.storage_effects;
     assert!(matches!(
-        fixture.mutate(|pass| pass.reclaim_retained_file(&stale)),
+        fixture.mutate(|pass| pass.reclaim_retained_node(&stale)),
         Err(Error::StaleReadContext),
     ));
     assert_eq!(fixture.disk.storage_effects, before);
@@ -1880,7 +1931,7 @@ fn original_retain_identity_survives_payload_write_and_cross_directory_rename() 
     assert_eq!(
         fixture.mutate(|pass| {
             let old_parent = pass.directory(root)?;
-            pass.retain_final_file_link(old_parent, &original_name, &origin, None)
+            pass.retain_final_link(old_parent, &original_name, &origin, None)
         }),
         Err(Error::DirectoryEntryNotFound),
     );
@@ -1955,7 +2006,7 @@ fn original_retain_identity_cannot_take_same_name_after_ordinary_inode_reuse() -
     assert_eq!(
         fixture.mutate(|pass| {
             let parent = pass.directory(root)?;
-            pass.retain_final_file_link(parent, &name, &old_origin, None)
+            pass.retain_final_link(parent, &name, &old_origin, None)
         }),
         Err(Error::StaleReadContext),
     );
@@ -2004,7 +2055,7 @@ fn chained_reclaim_splices_a_non_head_without_revoking_its_predecessor() -> Resu
         )?;
         owners.push(owner);
     }
-    let [a, b]: [RetainedFile; 2] = owners
+    let [a, b]: [RetainedNode; 2] = owners
         .try_into()
         .map_err(|_| Error::InvalidOrphanTracking)?;
     let link = fixture_inode_offset(&fixture.disk, NodeId::File(fixture.b))?
@@ -2029,6 +2080,125 @@ fn chained_reclaim_splices_a_non_head_without_revoking_its_predecessor() -> Resu
         free.checked_add(2).ok_or(Error::DeviceRange)?
     );
     fixture.remount()
+}
+
+/// Node shapes whose payloads differ in how reclaim releases them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UnlinkedShape {
+    Directory,
+    InodeSymlink,
+    BlockSymlink,
+}
+
+impl UnlinkedShape {
+    fn create(self, pass: &mut MutationResolvePass<'_, '_, '_>, name: &Ext4Name) -> Result<NodeId> {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let target = match self {
+            Self::Directory => {
+                let metadata =
+                    NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?);
+                let directory = pass.create_directory(root, name, metadata)?;
+                return Ok(NodeId::Directory(directory.id()));
+            }
+            Self::InodeSymlink => SymlinkTarget::new(b"target")?,
+            Self::BlockSymlink => SymlinkTarget::new(&[b't'; 200])?,
+        };
+        let metadata = NewSymlinkMetadata::new(namespace_owner(), Ext4Permissions::new(0o777)?);
+        let symlink = pass.create_symlink(root, name, &target, metadata)?;
+        Ok(NodeId::Symlink(symlink.id()))
+    }
+}
+
+/// The accounting that a complete retirement must return to its value before creation.
+fn root_accounting(fixture: &mut Fixture) -> Result<(u64, Ext4LinkCount)> {
+    let free = fixture.epoch.geometry().free_cluster_count().as_u64();
+    let links = fixture.read(|pass| {
+        pass.load_node_metadata(NodeId::Directory(DirectoryNodeId::ROOT))
+            .map(NodeMetadataSnapshot::links_count)
+    })?;
+    Ok((free, links))
+}
+
+#[test]
+fn unlinked_directories_and_symlinks_stay_readable_until_retirement() -> Result<()> {
+    let root = DirectoryNodeId::ROOT;
+    let name = Ext4Name::new(b"unlinked-node")?;
+    for shape in [
+        UnlinkedShape::Directory,
+        UnlinkedShape::InodeSymlink,
+        UnlinkedShape::BlockSymlink,
+    ] {
+        for restart in [false, true] {
+            let mut fixture = Fixture::new()?;
+            let before = root_accounting(&mut fixture)?;
+            let node = fixture.mutate(|pass| shape.create(pass, &name))?;
+            let origin = fixture.read(|pass| pass.open_retained_link_identity(root, &name))?;
+            assert_eq!(origin.node(), node);
+            let (owner, checkpoint) = publish_test_retention(&mut fixture, root, &name, &origin)?;
+            // The name and the parent's link disappear with the unlink, not with the reclaim.
+            assert_eq!(root_accounting(&mut fixture)?.1, before.1);
+            fixture.read(|pass| {
+                assert!(matches!(
+                    pass.lookup_child(root, &name)?,
+                    ChildLookup::NotFound
+                ));
+                let (metadata, _xattrs) = pass.observe_retained(&owner)?.into_parts();
+                assert_eq!(metadata.node(), node);
+                assert_eq!(metadata.links_count(), Ext4LinkCount::Unlinked);
+                assert_eq!(
+                    pass.read_retained_file(&owner, FileOffset::ZERO, &mut [0; 4]),
+                    Err(Error::WrongInodeKind)
+                );
+                Ok(())
+            })?;
+            if restart {
+                fixture.remount()?;
+            } else {
+                fixture.epoch = fixture.disk.checkpoint_mutation(
+                    &mut fixture.coordinator,
+                    &mut fixture.cache,
+                    fixture.epoch,
+                    checkpoint,
+                )?;
+                let reclaim = owner
+                    .into_reclaim(&fixture.coordinator)
+                    .map_err(|(error, _)| error)?;
+                finish_reclaim(&mut fixture, &reclaim)?;
+            }
+            assert_eq!(fixture_u32(&fixture.disk.filesystem, 1256)?, 0);
+            assert_eq!(root_accounting(&mut fixture)?, before, "{shape:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn retention_refuses_a_nonempty_directory_and_leaves_it_linked() -> Result<()> {
+    let root = DirectoryNodeId::ROOT;
+    let name = Ext4Name::new(b"unlinked-node")?;
+    let child = Ext4Name::new(b"child")?;
+    let mut fixture = Fixture::new()?;
+    let node = fixture.mutate(|pass| {
+        let node = UnlinkedShape::Directory.create(pass, &name)?;
+        let NodeId::Directory(directory) = node else {
+            return Err(Error::WrongInodeKind);
+        };
+        let parent = pass.directory(directory)?;
+        let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+        pass.create_file(parent, &child, metadata)?;
+        Ok(node)
+    })?;
+    let origin = fixture.read(|pass| pass.open_retained_link_identity(root, &name))?;
+    let refused = fixture.mutate(|pass| {
+        let parent = pass.directory(root)?;
+        pass.retain_final_link(parent, &name, &origin, None)
+    });
+    assert_eq!(refused, Err(Error::DirectoryNotEmpty));
+    fixture.read(|pass| {
+        assert!(matches!(pass.lookup_child(root, &name)?,
+            ChildLookup::Found(found) if *found.node() == node));
+        Ok(())
+    })
 }
 
 #[test]
@@ -2281,9 +2451,7 @@ fn read_only_recovery_failure_and_cancellation_preserve_effects() -> Result<()> 
                 &fixture.epoch,
                 &mut fixture.cache,
             )?;
-        let ordered = fixture.disk.sequence(prepared.start())?;
-        let payloads = fixture.disk.transfer(ordered.submit())?;
-        let payload = fixture.disk.sequence(payloads)?;
+        let payload = fixture.disk.sequence(prepared.start())?;
         let commit = fixture.disk.transfer(payload.submit())?;
         let durability = fixture.disk.transfer(commit.submit())?;
         let (request, pending) = durability.submit();
@@ -2553,11 +2721,11 @@ fn retained_quota_releases_each_extent_once_across_reclaim_restart() -> Result<(
             .into_reclaim(&fixture.coordinator)
             .map_err(|(error, _)| error)?;
         let next = fixture
-            .mutate(|pass| pass.reclaim_retained_file(&first))?
+            .mutate(|pass| pass.reclaim_retained_node(&first))?
             .ok_or(Error::InvalidOrphanTracking)?;
         assert_eq!(usage(&mut fixture)?, (4096, 1));
         assert!(matches!(
-            fixture.mutate(|pass| pass.reclaim_retained_file(&first)),
+            fixture.mutate(|pass| pass.reclaim_retained_node(&first)),
             Err(Error::StaleReadContext)
         ));
         if !restart {

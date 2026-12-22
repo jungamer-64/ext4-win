@@ -1,8 +1,8 @@
-//! Mount-local negative lookup filter and exact DOS collision set.
-use super::{Addition, NameKey, WindowsName};
+//! Mount-local name projections for sibling comparison and directory ancestry.
+use super::{Addition, DirectoryParent, NameKey, WindowsName};
 use crate::{kernel::name_expression::upcase, memory::DriverVec, short_name::ShortName};
 use core::cell::{RefCell, RefMut};
-use ext4_core::{DirectoryNodeId, Ext4Name, NodeId};
+use ext4_core::{CommittedReadPass, DirectoryNodeId, EpochReadPass, Ext4Name, NodeId};
 
 /// Independent buckets avoid evicting every hot parent on a single directory miss.
 const BUCKETS: usize = 8;
@@ -202,12 +202,41 @@ pub(crate) enum NameChange {
     Invalidate,
 }
 
+/// Limit retained UTF-16 storage per entry independently of the caller's path length.
+const LINK_UNITS: usize = 256;
+
+/// A completed observation applies to one child in this mounted namespace.
+/// Files do not qualify because multiple parent links may be visible.
+#[derive(Debug)]
+struct ParentLink {
+    /// Full identity checked even when directory numbers collide in the index.
+    child: DirectoryNodeId,
+    /// Result of a successful dot-dot lookup and complete parent scan.
+    parent: DirectoryParent,
+}
+
+impl DirectoryParent {
+    /// Detach the component so no bucket borrow spans another ancestor lookup.
+    /// # Errors
+    /// Propagates failure to allocate the owned UTF-16 component.
+    fn try_copy(&self) -> super::DriverResult<Self> {
+        Ok(Self {
+            directory: self.directory,
+            name: WindowsName {
+                utf16: DriverVec::try_copied_from_slice(self.name.utf16())?,
+            },
+        })
+    }
+}
+
 /// The volume actor alone builds and consumes this projection. No borrow survives a lower read.
 /// Only successful complete walks install a table, and publication has exclusive access.
 #[derive(Debug, Default)]
 pub(crate) struct NameIndex {
     /// Interior mutation is restricted to advisory reads in one synchronous actor turn.
     buckets: RefCell<[Option<Table>; BUCKETS]>,
+    /// The child and its containing directory use independent buckets.
+    parents: RefCell<[Option<ParentLink>; BUCKETS]>,
 }
 
 /// Dropping a partial or suspended walk releases its scratch table without publishing.
@@ -243,12 +272,52 @@ impl Walk<'_> {
 impl NameIndex {
     /// No passive or suspended operation can own a second scratch reservation.
     const fn bucket_budget(total: usize) -> usize {
-        total.saturating_sub(size_of::<Self>()) / BUCKETS
+        // Include one replacement while its predecessor is still reachable.
+        const OVERHEAD: usize =
+            size_of::<NameIndex>() + (BUCKETS + 1) * LINK_UNITS * size_of::<u16>();
+        total.saturating_sub(OVERHEAD) / BUCKETS
     }
 
     /// Distinct parent identities sharing a bucket can only evict each other.
     fn position(parent: DirectoryNodeId) -> usize {
         usize::try_from(NodeId::Directory(parent).inode().as_u32()).unwrap_or_default() % BUCKETS
+    }
+
+    /// Resolves one ancestor for a committed file-information query. Each
+    /// resumed pass starts its path from the leaf against the current index.
+    /// No cached link is used to authorize a namespace mutation or traversal.
+    /// # Errors
+    /// Propagates failed reads, ambiguous links and component projection errors.
+    pub(crate) fn query_parent(
+        &self,
+        read: &mut EpochReadPass<'_, '_, '_>,
+        child: DirectoryNodeId,
+    ) -> super::DriverResult<DirectoryParent> {
+        let position = Self::position(child);
+        if let Ok(parents) = self.parents.try_borrow()
+            && let Some(Some(link)) = parents.get(position)
+            && link.child == child
+        {
+            return link.parent.try_copy();
+        }
+
+        let parent = super::directory_parent(read, child)?;
+        // The containing directory determines whether this name is encrypted.
+        // Optional cache allocation must not reject the completed observation.
+        if parent.name.utf16().len() <= LINK_UNITS
+            && !read
+                .load_node_metadata(NodeId::Directory(parent.directory))?
+                .is_encrypted()
+            && let Ok(mut parents) = self.parents.try_borrow_mut()
+            && let Some(slot) = parents.get_mut(position)
+            && let Ok(copy) = parent.try_copy()
+        {
+            *slot = Some(ParentLink {
+                child,
+                parent: copy,
+            });
+        }
+        Ok(parent)
     }
 
     /// Reentrant or unavailable storage always selects ordinary traversal.
@@ -316,7 +385,10 @@ impl NameIndex {
         let buckets = self.buckets.get_mut();
         match change {
             NameChange::Unchanged => {}
-            NameChange::Invalidate => buckets.fill_with(|| None),
+            NameChange::Invalidate => {
+                buckets.fill_with(|| None);
+                self.parents.get_mut().fill_with(|| None);
+            }
             NameChange::Insert(link) => {
                 if let Some(slot) = buckets.get_mut(Self::position(link.parent))
                     && let Some(table) = slot.as_mut()

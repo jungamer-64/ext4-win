@@ -90,7 +90,7 @@ pub(crate) enum ReadCachePlan {
     },
     /// A direct handle must first flush and purge any shared cached state.
     PurgeBeforeDirect(PassiveWork),
-    /// Paging I/O already uses its independent stream authority and bypasses handle cache policy.
+    /// Paging I/O or a handle with an already coherent stream can proceed directly.
     Direct,
 }
 
@@ -110,7 +110,7 @@ pub(crate) enum WriteCachePlan {
     },
     /// Direct, write-through, append, or extending I/O first establishes cache coherency.
     PurgeBeforeDirect(PassiveWork),
-    /// Paging writeback uses its independent stream lease and journal path directly.
+    /// Paging writeback or a coherent handle can enter the journal path directly.
     Direct,
 }
 
@@ -161,10 +161,13 @@ pub(crate) fn prepare_read_cache_plan(
         let file_cache = access.acquire_file_object_cache_lease(file_object)?;
         let mode = transfer_mode(opened.data_transfer_mode(), cache_policy, active.device())?;
         if matches!(mode, DataTransferMode::Direct(_)) {
-            return Ok(ReadCachePlan::PurgeBeforeDirect(PassiveWork::purge(
-                file_cache.into_stream(),
-                active.purge_failure_policy()?,
-            )));
+            let policy = active.purge_failure_policy()?;
+            return Ok(match file_cache.into_stream().pending_direct_purge()? {
+                Some(stream) => {
+                    ReadCachePlan::PurgeBeforeDirect(PassiveWork::purge(stream, policy))
+                }
+                None => ReadCachePlan::Direct,
+            });
         }
         if !stack.length().is_empty()
             && !opened.file_control_block().permits_byte_range_read(
@@ -278,10 +281,13 @@ pub(crate) fn prepare_write_cache_plan(
             || !opened.file_control_block().cached_write_ready()
             || end > eof
         {
-            return Ok(WriteCachePlan::PurgeBeforeDirect(PassiveWork::purge(
-                file_cache.into_stream(),
-                active.purge_failure_policy()?,
-            )));
+            let policy = active.purge_failure_policy()?;
+            return Ok(match file_cache.into_stream().pending_direct_purge()? {
+                Some(stream) => {
+                    WriteCachePlan::PurgeBeforeDirect(PassiveWork::purge(stream, policy))
+                }
+                None => WriteCachePlan::Direct,
+            });
         }
         let offset =
             i64::try_from(range.start().bytes()).map_err(|_| DriverError::InvalidParameter)?;

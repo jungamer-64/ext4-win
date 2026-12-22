@@ -609,7 +609,7 @@ impl Drop for CapturedAuxiliaryInput {
     }
 }
 
-/// Request identity captured before the IRP enters the cancel-safe queue.
+/// Request identity captured before the IRP enters the pending queue.
 #[derive(Debug)]
 pub(super) struct QueueContext {
     /// One physical verify attempt per original captured request, independent from read retries.
@@ -1886,7 +1886,7 @@ impl QueueCancellationKey {
         })
     }
 
-    /// Compares this captured identity with an `IoCsqRemoveNextIrp` context.
+    /// Compares this captured identity with the pending selection key.
     fn matches(self, context: PVOID) -> bool {
         match self {
             Self::File(file_object) => file_object.matches(context),
@@ -1910,7 +1910,7 @@ impl From<KernelFileObject> for QueueFileObjectAddress {
 }
 
 impl QueueFileObjectAddress {
-    /// Returns whether a CSQ cleanup context names this captured FILE_OBJECT.
+    /// Returns whether a pending cleanup selection names this captured FILE_OBJECT.
     fn matches(self, context: PVOID) -> bool {
         NonZeroUsize::new(context.expose_provenance()) == Some(self.0)
     }

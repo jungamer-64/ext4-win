@@ -7,7 +7,6 @@
 use alloc::vec::Vec;
 
 use crate::disk::block::{BlockAddress, BlockSize, ByteOffset};
-use crate::disk::checksum::{crc16, ext4_crc32c};
 use crate::disk::endian::{DiskOffset, le_u16, le_u32, put_le_u16};
 use crate::disk::storage::OperationDevice;
 use crate::disk_format::superblock::{
@@ -16,6 +15,7 @@ use crate::disk_format::superblock::{
 };
 use crate::error::{Error, Result};
 use crate::memory;
+use ext4_checksum::{crc16, crc32c};
 
 // Low 32-bit descriptor fields are present in both 32-byte and 64-byte layouts.
 /// Offset of `bg_block_bitmap_lo` in a block group descriptor.
@@ -133,7 +133,7 @@ impl BlockGroupDescriptor {
     ) -> Result<Vec<u8>> {
         self.read_bitmap_with(superblock, kind, |block, length| {
             let mut bytes = memory::repeated_vec(0_u8, length)?;
-            reader.read_exact_at(superblock.block_size().offset_of(block)?, &mut bytes)?;
+            reader.read_metadata_exact_at(superblock.block_size().offset_of(block)?, &mut bytes)?;
             Ok(bytes)
         })
     }
@@ -153,21 +153,6 @@ impl BlockGroupDescriptor {
             reader.read_exact_for_inspection(length, || superblock.block_size().offset_of(block))
         })?;
         inspect(bytes.as_ref())
-    }
-
-    /// Reads a complete initialized bitmap for mutation resolution or its free-run scan.
-    /// The unstamped read leaves the transcript intact and still verifies the private bitmap.
-    /// # Errors
-    /// Returns bitmap admission, storage, suspension, allocation, or checksum failures.
-    pub(crate) fn read_mutation_bitmap(
-        &self,
-        reader: &mut OperationDevice<'_>,
-        superblock: &Superblock,
-        kind: AllocationBitmapKind,
-    ) -> Result<Vec<u8>> {
-        self.read_bitmap_with(superblock, kind, |block, length| {
-            reader.read_copied_exact_unstamped(length, || superblock.block_size().offset_of(block))
-        })
     }
 
     /// Fills one full allocation bitmap in scratch usable only after successful verification.
@@ -748,16 +733,16 @@ fn metadata_checksum(superblock: &Superblock, group: BlockGroupId, bytes: &[u8])
         .ok_or(Error::ArithmeticOverflow)?;
     let group_bytes = group.as_u32().to_le_bytes();
     let zero_checksum = [0_u8; BG_CHECKSUM_SIZE];
-    let mut checksum = ext4_crc32c(superblock.checksum_seed().as_u32(), &group_bytes);
-    checksum = ext4_crc32c(
+    let mut checksum = crc32c(superblock.checksum_seed().as_u32(), &group_bytes);
+    checksum = crc32c(
         checksum,
         bytes
             .get(..BG_CHECKSUM_OFFSET)
             .ok_or(Error::TruncatedStructure)?,
     );
-    checksum = ext4_crc32c(checksum, &zero_checksum);
+    checksum = crc32c(checksum, &zero_checksum);
     if checksum_end < bytes.len() {
-        checksum = ext4_crc32c(
+        checksum = crc32c(
             checksum,
             bytes.get(checksum_end..).ok_or(Error::TruncatedStructure)?,
         );
@@ -885,7 +870,7 @@ fn apply_u32_delta(current: u32, delta: i64) -> Result<u32> {
 /// that payload is not included in the CRC32C.
 fn bitmap_checksum(superblock: &Superblock, bitmap: &[u8], bitmap_bits: u32) -> Result<u32> {
     let payload = bitmap_payload(bitmap, bitmap_bits)?;
-    Ok(ext4_crc32c(superblock.checksum_seed().as_u32(), payload))
+    Ok(crc32c(superblock.checksum_seed().as_u32(), payload))
 }
 
 /// Returns the authoritative bytes for one allocation bitmap's semantic bit domain.

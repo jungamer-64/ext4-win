@@ -541,6 +541,53 @@ impl Disk {
         pending.complete(self.complete(request)?)
     }
 
+    /// With the external fixture the first filesystem fence ends ordered data.
+    /// Check the exact boundary when the preceding writes are known.
+    pub(super) fn filesystem_fence<N>(
+        &mut self,
+        sequence: StorageRequestSequence<N>,
+    ) -> Result<StorageRequestSequence<N>> {
+        let StorageRequestSequenceStep::Submit {
+            request:
+                request @ StorageRequest::Flush {
+                    target: StorageTarget::Filesystem,
+                },
+            suspended,
+        } = sequence.advance()
+        else {
+            return Err(Error::DeviceIo);
+        };
+        suspended.complete(self.complete(request)?)
+    }
+
+    /// Complete only filesystem writes and their barrier, leaving all external
+    /// journal transfers unissued for a crash cut or for separate validation.
+    pub(super) fn ordered_data<N>(
+        &mut self,
+        mut sequence: StorageRequestSequence<N>,
+        mut observe: impl FnMut(ByteOffset, &[u8]) -> Result<()>,
+    ) -> Result<StorageRequestSequence<N>> {
+        while let StorageRequestSequenceStep::Submit { request, suspended } = sequence.advance() {
+            match &request {
+                StorageRequest::Write {
+                    target: StorageTarget::Filesystem,
+                    offset,
+                    buffer,
+                } => {
+                    observe(*offset, buffer)?;
+                }
+                StorageRequest::Flush {
+                    target: StorageTarget::Filesystem,
+                } => {
+                    return suspended.complete(self.complete(request)?);
+                }
+                _ => return Err(Error::DeviceIo),
+            }
+            sequence = suspended.complete(self.complete(request)?)?;
+        }
+        Err(Error::DeviceIo)
+    }
+
     /// Drives a request sequence in submission order until it yields the next protocol state.
     ///
     /// # Errors
@@ -588,7 +635,7 @@ impl Disk {
         coordinator: &mut MutationCoordinatorState,
         ticket: u64,
         prepared: CommitReadyMutation,
-    ) -> Result<(PublishedMutation, Option<RetainedFile>)> {
+    ) -> Result<(PublishedMutation, Option<RetainedNode>)> {
         self.finish_mutation_commit(prepared)?
             .publish_retaining(
                 coordinator
@@ -601,9 +648,7 @@ impl Disk {
 
     /// Completes the commit record and durability barrier, without granting visibility.
     fn finish_mutation_commit(&mut self, prepared: CommitReadyMutation) -> Result<DurableMutation> {
-        let ordered = self.sequence(prepared.start())?;
-        let payload_sequence = self.transfer(ordered.submit())?;
-        let payload = self.sequence(payload_sequence)?;
+        let payload = self.sequence(prepared.start())?;
         let commit_record = self.transfer(payload.submit())?;
         let durability = self.transfer(commit_record.submit())?;
         let (request, pending) = durability.submit();
@@ -629,7 +674,10 @@ impl Disk {
                 )
                 .map_err(|(error, _checkpoint)| error)?,
         )?;
-        let clean_record = self.transfer(home.submit())?;
+        let ext4_core::HomeBlockCompletion::Retire(clean_record) = self.transfer(home.submit())?
+        else {
+            return Err(Error::JournalCorrupt);
+        };
         let clean_durability = self.transfer(clean_record.submit())?;
         let (request, pending) = clean_durability.submit();
         let clean = pending.complete(self.complete(request)?)?;

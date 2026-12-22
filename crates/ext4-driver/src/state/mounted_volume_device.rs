@@ -913,7 +913,7 @@ impl MountedVolumeDevice {
     }
 
     /// Delegates an original volume IOCTL under dispatch lifetime and storage admission. The
-    /// submission resource is released when IoCallDriver returns, including STATUS_PENDING.
+    /// submission lease ends when IoCallDriver returns, including STATUS_PENDING.
     #[expect(
         unsafe_code,
         reason = "the received mounted-device IRP retains this initialized extension"

@@ -179,6 +179,10 @@ pub(super) fn verify_linux_generated_journal_case(
     drive_core_mount_and_clean_close(&image)?;
     verify_pattern_block(&image, case.block_size, free_block, 0xB2)?;
 
+    if case.block_size == 1024 && case.checksum_version == 3 {
+        super::crash::verify_internal_checkpoint_cuts(linux, &case_root, &image)?;
+    }
+
     let core_label = b"CORE-JBD2";
     drive_core_commit_without_checkpoint(&image, core_label)?;
     let mut journal_only = linux.command("e2fsck");

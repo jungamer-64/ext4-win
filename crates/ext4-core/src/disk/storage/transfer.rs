@@ -252,6 +252,29 @@ enum TransferKind {
 }
 
 impl StorageRequestIdentity {
+    /// Independent writes must never share a sector, including the bytes
+    /// covered by a lower read-modify-write. Keep unaligned ranges serial.
+    pub(crate) fn independent(self, other: Self, sector_bytes: u32) -> bool {
+        let sector = u64::from(sector_bytes);
+        let range = |request: Self| {
+            let start = request.offset?.get();
+            let bytes = u64::try_from(request.byte_count).ok()?;
+            (request.kind == TransferKind::Write
+                && request.target == StorageTarget::Filesystem
+                && bytes != 0
+                && start.is_multiple_of(sector)
+                && bytes.is_multiple_of(sector))
+            .then_some((start, start.checked_add(bytes)?))
+        };
+        if !sector.is_power_of_two() {
+            return false;
+        }
+        let (Some((a, b)), Some((c, d))) = (range(self), range(other)) else {
+            return false;
+        };
+        b <= c || d <= a
+    }
+
     /// Captures the fields required to validate the matching completion.
     pub fn from_request(request: &StorageRequest) -> Self {
         Self {
@@ -347,6 +370,12 @@ impl<Next> PendingStorageTransfer<Next> {
     pub(crate) fn submit(request: StorageRequest, next: Next) -> (StorageRequest, Self) {
         let expected = StorageRequestIdentity::from_request(&request);
         (request, Self { expected, next })
+    }
+
+    /// Transfers both obligations to a group that validates every member
+    /// before making its continuation available.
+    pub(crate) fn into_obligation(self) -> (StorageRequestIdentity, Next) {
+        (self.expected, self.next)
     }
 
     /// Consumes one exact successful completion before exposing the successor.

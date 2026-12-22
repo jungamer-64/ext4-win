@@ -877,7 +877,9 @@ impl DirectoryQuery {
         let stack = query.stack();
         let expression_supplied = matches!(query.pattern(), PreparedDirectoryPattern::Name(_));
         let (plan, directory) = request.with_active(|active| {
-            let opened = OpenedDirectory::decode(active.current_stack()?.file_object()?)?;
+            let file_object = active.current_stack()?.file_object()?;
+            let opened = OpenedDirectory::decode(file_object)?;
+            OpenedObject::decode(file_object)?.require_linked()?;
             let plan = opened
                 .search()
                 .plan(stack.cursor_position(), expression_supplied)?;

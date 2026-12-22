@@ -89,7 +89,7 @@ impl QueryRemoveOperation {
             barrier,
         };
         OperationTransition::Wait {
-            condition: WaitCondition::Barrier(Barrier::JournalClean),
+            condition: WaitCondition::Barrier(Barrier::CheckpointDrain),
             suspended: self,
         }
     }
@@ -185,7 +185,7 @@ impl MountedVolumeOperation for QueryRemoveOperation {
                 },
                 CompletionEvent::BarrierReleased(permit),
             ) => {
-                if permit.into_barrier() != Barrier::JournalClean {
+                if permit.into_barrier() != Barrier::CheckpointDrain {
                     crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
                 }
                 match barrier {

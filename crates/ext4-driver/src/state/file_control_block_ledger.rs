@@ -39,6 +39,41 @@ pub(super) struct FileControlBlockLedger {
     wake: ext4_shared::Shared<crate::irp::reactor::ReactorWake>,
     /// Lock-published hint; the sparse row remains the sole reclaim authority.
     retained_ready: core::sync::atomic::AtomicBool,
+    /// Timer demand derived from handle and deferred-lease transitions under the ledger lock.
+    native_residents: NativeResidentCount,
+}
+
+/// Only the ledger resource serializes writers. The actor reads the projection without
+/// borrowing any FCB. Recheck and reclamation still require the actual locked stream state.
+#[derive(Default)]
+struct NativeResidentCount(core::sync::atomic::AtomicUsize);
+
+impl NativeResidentCount {
+    /// Insertions start with a handle and removals require a reclaimable stream.
+    /// Reopening and both lease releases are the only edges across the resident set.
+    fn publish(&self, current: &mut StreamLifetimeState, next: StreamLifetimeState) {
+        let was_resident = current.native_residency_recheck_pending();
+        *current = next;
+        let resident = next.native_residency_recheck_pending();
+        if was_resident == resident {
+            return;
+        }
+        let count = self.0.load(Ordering::Relaxed);
+        let updated = if resident {
+            count.checked_add(1)
+        } else {
+            count.checked_sub(1)
+        }
+        .unwrap_or_else(|| {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck()
+        });
+        self.0.store(updated, Ordering::Release);
+    }
+
+    /// The shared timer is needed until the last handle-free native stream leaves the set.
+    fn pending(&self) -> bool {
+        self.0.load(Ordering::Acquire) != 0
+    }
 }
 
 /// Ledger collections reachable only through a guard of the ledger resource.
@@ -594,6 +629,17 @@ impl StreamCacheLease {
         self.stream().stream_context.close_cache_writeback()
     }
 
+    /// Retains the deferred lease only when a worker must establish direct I/O coherency.
+    /// # Errors
+    /// A revoked volume or malformed stream terminates the request before worker submission.
+    pub(crate) fn pending_direct_purge(self) -> DriverResult<Option<Self>> {
+        if self.stream().stream_context.try_complete_empty_purge()? {
+            Ok(None)
+        } else {
+            Ok(Some(self))
+        }
+    }
+
     /// Flushes and purges the shared cache before direct or size-changing I/O.
     /// # Errors
     ///
@@ -894,12 +940,12 @@ impl FileControlBlockLedger {
     ) -> DriverResult<Option<PreparedFileReplacement>> {
         let mut tables = self.lock.acquire();
         let table = &mut tables.table;
-        let file = origin.file();
-        let Some(fcb) = find_file_control_block_in_table(table, NodeId::File(file)) else {
+        let node = origin.node();
+        let Some(fcb) = find_file_control_block_in_table(table, node) else {
             return Ok(None);
         };
         let stream = table.resident(fcb);
-        if !origin.matches_allocation(file, stream.allocation_generation())
+        if !origin.matches_allocation(node, stream.allocation_generation())
             || stream.is_paging_file()
         {
             return Err(DriverError::CannotDelete);
@@ -957,6 +1003,7 @@ impl FileControlBlockLedger {
             })?,
             wake: crate::irp::reactor::ReactorWake::try_new()?,
             retained_ready: core::sync::atomic::AtomicBool::new(false),
+            native_residents: NativeResidentCount::default(),
         })
     }
 
@@ -1041,7 +1088,12 @@ impl FileControlBlockLedger {
                             Ok(NewFileControlBlockAdmission { fcb, open_count })
                         }
                         Err(error) => {
-                            removed = release_file_object_lease_in_table(table, fcb, false);
+                            removed = release_file_object_lease_in_table(
+                                &self.native_residents,
+                                table,
+                                fcb,
+                                false,
+                            );
                             Err(error)
                         }
                     },
@@ -1113,6 +1165,7 @@ impl FileControlBlockLedger {
                 Some(Ok(fcb)) => {
                     discarded = Some(candidate);
                     record_reused_file_control_block_open(
+                        &self.native_residents,
                         table,
                         fcb,
                         file_object,
@@ -1143,7 +1196,12 @@ impl FileControlBlockLedger {
                                 open_count,
                             }),
                             Err(error) => {
-                                removed = release_file_object_lease_in_table(table, fcb, false);
+                                removed = release_file_object_lease_in_table(
+                                    &self.native_residents,
+                                    table,
+                                    fcb,
+                                    false,
+                                );
                                 Err(error)
                             }
                         },
@@ -1241,6 +1299,7 @@ impl FileControlBlockLedger {
         };
         Some(
             record_reused_file_control_block_open(
+                &self.native_residents,
                 table,
                 fcb,
                 file_object,
@@ -1320,7 +1379,7 @@ impl FileControlBlockLedger {
     /// Arms the exact private link only if the cohort and its idle stream still qualify.
     /// # Errors
     /// An incomplete share or a conflicting disposition on the selected link prevents arming.
-    pub(super) fn arm_retained_file_delete(
+    pub(super) fn arm_retained_delete(
         &self,
         fcb: NonNull<FileControlBlock>,
         pending: PendingFileDeletion,
@@ -1329,7 +1388,7 @@ impl FileControlBlockLedger {
             if !state.retained_cohort_ready() || !state.has_active_handle() {
                 return Err(DriverError::NotSupported);
             }
-            state.locations.arm_retained_file_delete(pending)
+            state.locations.arm_retained_delete(pending)
         })
     }
 
@@ -1468,7 +1527,7 @@ impl FileControlBlockLedger {
                 HandleRelease::Retained,
                 retained_share,
             );
-            release_file_object_lease_in_table(table, fcb, native_resident)
+            release_file_object_lease_in_table(&self.native_residents, table, fcb, native_resident)
         };
         self.finish_detached_stream(removed);
     }
@@ -1490,7 +1549,7 @@ impl FileControlBlockLedger {
         let removed = {
             let mut tables = self.lock.acquire();
             let table = &mut tables.table;
-            release_file_object_lease_in_table(table, fcb, native_resident)
+            release_file_object_lease_in_table(&self.native_residents, table, fcb, native_resident)
         };
         self.finish_detached_stream(removed);
     }
@@ -1648,13 +1707,8 @@ impl FileControlBlockLedger {
     }
 
     /// Returns whether the driver-owned delayed-close set is nonempty.
-    #[cfg(not(test))]
     pub(super) fn native_residency_recheck_pending(&self) -> bool {
-        let tables = self.lock.acquire();
-        let table = &tables.table;
-        table
-            .open_states()
-            .any(|(_, state)| state.native_residency_recheck_pending())
+        self.native_residents.pending()
     }
 
     /// Retains one due FCB before its native section pointers are inspected without the resource.
@@ -2084,10 +2138,10 @@ impl FileControlBlockLedger {
             let Some(index) = table.pointer_index(fcb) else {
                 KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
             };
-            let reclaimable = table
-                .open_state_mut(fcb)
-                .release_deferred_lease(native_resident);
-            if reclaimable {
+            let lifetime = &mut table.open_state_mut(fcb).lifetime;
+            let next = lifetime.without_deferred_lease(native_resident);
+            self.native_residents.publish(lifetime, next);
+            if next == StreamLifetimeState::Reclaimable {
                 table.detach_reclaimable(index)
             } else {
                 None
@@ -2112,7 +2166,7 @@ impl FileControlBlockLedger {
             };
             // Ready may let another thread retire the ledger now. This local owner retains
             // only the event, and signaling neither borrows the ledger nor reenters its lock.
-            wake.get().signal();
+            wake.get().notify();
         }
     }
 
@@ -2169,6 +2223,7 @@ impl FileControlBlockLedger {
         let Some(fcb) = find_file_control_block_in_table(table, node) else {
             return Ok(());
         };
+        table.retained.require_linked(fcb)?;
         table.open_state(fcb).locations.ensure_openable(location)
     }
 
@@ -2264,6 +2319,7 @@ impl VolumeControlBlock {
 /// A resident paging file requires paging mode and a published length. Failure of that
 /// check, reference growth or share admission leaves the reference count unchanged.
 fn record_reused_file_control_block_open(
+    native_residents: &NativeResidentCount,
     table: &mut FcbRegistry,
     fcb: NonNull<FileControlBlock>,
     file_object: KernelFileObject,
@@ -2283,7 +2339,7 @@ fn record_reused_file_control_block_open(
     let references = state.next_file_object_reference()?;
     let open_count =
         state.record_share_access(file_object, desired_access, share_access, share_check)?;
-    state.lifetime = references;
+    native_residents.publish(&mut state.lifetime, references);
     Ok(open_count)
 }
 
@@ -2306,6 +2362,7 @@ fn record_file_control_block_share(
 
 /// Consumes one handle lease and removes the FCB only after the stream becomes reclaimable.
 fn release_file_object_lease_in_table(
+    native_residents: &NativeResidentCount,
     table: &mut FcbRegistry,
     fcb: NonNull<FileControlBlock>,
     native_resident: bool,
@@ -2313,10 +2370,10 @@ fn release_file_object_lease_in_table(
     let Some(index) = table.pointer_index(fcb) else {
         KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
     };
-    let reclaimable = table
-        .open_state_mut(fcb)
-        .release_file_object_reference(native_resident);
-    if !reclaimable {
+    let lifetime = &mut table.open_state_mut(fcb).lifetime;
+    let next = lifetime.without_handle(native_resident);
+    native_residents.publish(lifetime, next);
+    if next != StreamLifetimeState::Reclaimable {
         return None;
     }
     match table.detach_reclaimable(index) {
@@ -2464,4 +2521,40 @@ impl FcbRegistry {
             (fcb, state)
         })
     }
+}
+
+/// # Panics
+/// A missing or extra timer obligation after closing two streams would strand a
+/// native resident or keep polling after both streams have been reopened.
+#[test]
+fn delayed_close_tracks_distinct_streams_through_reopen_and_deferred_release() {
+    let residents = NativeResidentCount::default();
+    let open = StreamLifetimeState::OpenHandles {
+        handles: NonZeroU32::MIN,
+        deferred_leases: 1,
+    };
+    let mut first = open;
+    let mut second = open;
+    let closed = first.without_handle(true);
+    residents.publish(&mut first, closed);
+    residents.publish(&mut second, closed);
+    residents.publish(&mut first, open);
+    assert!(residents.pending());
+    let waiting = second.without_deferred_lease(true);
+    residents.publish(&mut second, waiting);
+    assert!(residents.pending());
+    residents.publish(
+        &mut second,
+        StreamLifetimeState::OpenHandles {
+            handles: NonZeroU32::MIN,
+            deferred_leases: 0,
+        },
+    );
+    assert!(!residents.pending());
+    let deferred = first.without_handle(false);
+    residents.publish(&mut first, deferred);
+    assert!(!residents.pending());
+    let resident = first.without_deferred_lease(true);
+    residents.publish(&mut first, resident);
+    assert!(residents.pending());
 }

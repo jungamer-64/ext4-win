@@ -535,7 +535,7 @@ impl VolumeCloseOperation {
                 close,
             };
             OperationTransition::WaitForClosingDrain {
-                condition: WaitCondition::Barrier(Barrier::JournalClean),
+                condition: WaitCondition::Barrier(Barrier::CheckpointDrain),
                 suspended: self,
             }
         }
@@ -782,7 +782,7 @@ impl MountedVolumeOperation for VolumeCloseOperation {
                 },
                 CompletionEvent::BarrierReleased(permit),
             ) => {
-                if permit.into_barrier() != Barrier::JournalClean {
+                if permit.into_barrier() != Barrier::CheckpointDrain {
                     return self.fail(
                         owned,
                         transition,

@@ -6,7 +6,6 @@
 use alloc::boxed::Box;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Sender};
 
@@ -23,8 +22,7 @@ use crate::state::{KernelDevice, KernelFileObject};
 use super::{
     ActorTimerState, AdmittedOperation, CompletionEvent, CompletionOperation, CompletionReactor,
     ExecutionClass, HandleOperationLane, MAX_OPERATIONS, OperationAdmission, OperationTransition,
-    PendingIrpSelection, SlotPayload, SuspendedOperation, driver_error_to_core,
-    initialize_list_head, insert_tail_list, list_is_empty, remove_head_list, slot_bit,
+    PendingIrpSelection, SlotPayload, SuspendedOperation, driver_error_to_core, slot_bit,
 };
 
 #[test]
@@ -103,6 +101,115 @@ unsafe fn queue_request(
         super::ReceivedIrp::decode(reactor.device.as_ptr(), core::ptr::from_mut(irp))
     }?;
     Ok(reactor.receive(received, major))
+}
+
+/// # Errors
+/// Propagates fixture initialization and request decoding failures.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "the host actor borrows the distinct IRPs, their stacks and one file until cancellation or teardown"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "an omitted release or write cancellation and a prematurely cancelled flush are cleanup contract failures"
+)]
+fn cleanup_cancels_release_and_write_without_ordinary_backlog() -> Result<(), DriverError> {
+    use super::DispatchMajor;
+    let mut file = wdk_sys::FILE_OBJECT::default();
+    let mut irps = [wdk_sys::IRP::default(); 3];
+    let mut stacks = [wdk_sys::IO_STACK_LOCATION::default(); 3];
+    with_actor(|reactor| {
+        let opened = unsafe {
+            // SAFETY: The file stays at this address through the actor's final drain.
+            KernelFileObject::from_raw(&raw mut file)
+        }
+        .ok_or(DriverError::InvalidParameter)?;
+        reactor.cancel_pending_ordinary(opened);
+        for ((irp, stack), (major, minor)) in irps.iter_mut().zip(&mut stacks).zip([
+            (DispatchMajor::LockControl, 2),
+            (DispatchMajor::Write, 0),
+            (DispatchMajor::FlushBuffers, 0),
+        ]) {
+            stack.MinorFunction = minor;
+            let status = unsafe {
+                // SAFETY: Each queued fixture owns independent storage until actor teardown.
+                queue_request(reactor, irp, stack, opened.as_ptr(), major)
+            }?;
+            assert_eq!(status, wdk_sys::STATUS_PENDING);
+            reactor.cancel_pending_ordinary(opened);
+        }
+        assert_eq!(reactor.release_pending.load(Ordering::Acquire), 0);
+        assert_eq!(reactor.writeback_pending.load(Ordering::Acquire), 1);
+        let [release, write, _flush] = &irps;
+        assert_eq!(irp_status(release), wdk_sys::STATUS_CANCELLED);
+        assert_eq!(irp_status(write), wdk_sys::STATUS_CANCELLED);
+        Ok(())
+    })
+}
+
+/// # Errors
+/// Propagates failure to initialize the actor or capture a pending create.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "the pending creates borrow separate stable request stacks and files through reactor drain"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "slot exhaustion, cancellation and the surviving FIFO order are the assertions of this scenario"
+)]
+fn cancelled_create_retires_between_fifo_batches_without_a_free_slot() -> Result<(), DriverError> {
+    let mut irps = [wdk_sys::IRP::default(); 3];
+    let mut files = [wdk_sys::FILE_OBJECT::default(); 3];
+    let mut stacks = [wdk_sys::IO_STACK_LOCATION::default(); 3];
+    let addresses = irps.each_mut().map(core::ptr::from_mut);
+    let [first, _, last] = addresses;
+    with_actor(|reactor| {
+        reactor.with_scheduler(|scheduler| {
+            for _ in ExecutionClass::Ordinary.slots() {
+                assert!(scheduler.reserve(ExecutionClass::Ordinary).is_some());
+            }
+            assert!(!scheduler.available(ExecutionClass::Ordinary));
+        });
+        for (index, ((irp, stack), file)) in
+            irps.iter_mut().zip(&mut stacks).zip(&mut files).enumerate()
+        {
+            irp.Cancel = u8::from(index == 1);
+            // SAFETY: These fixtures outlive the actor and no queued IRP is reused.
+            let status =
+                unsafe { queue_request(reactor, irp, stack, file, super::DispatchMajor::Create) }?;
+            assert_eq!(status, wdk_sys::STATUS_PENDING);
+            if index == 1 {
+                // The sweep must run even though neither request can be admitted.
+                reactor.admit_pending_requests();
+                assert_eq!(reactor.ordinary_pending.load(Ordering::Acquire), 1);
+                assert_eq!(irp_status(irp), wdk_sys::STATUS_CANCELLED);
+            }
+        }
+        assert_eq!(reactor.ordinary_pending.load(Ordering::Acquire), 2);
+        for expected in [first, last] {
+            let raw = reactor.remove_for_execution(ExecutionClass::Ordinary);
+            assert_eq!(raw, expected);
+            // SAFETY: Removal uniquely transfers this fixture's queued capture.
+            let owned = unsafe { super::OwnedIrp::from_queued_raw(reactor.device, raw) };
+            super::release_operation_reservation(reactor.pending_budget(owned.execution_class()));
+            assert_eq!(
+                owned.prepare_cancelled().notify(),
+                wdk_sys::STATUS_CANCELLED
+            );
+        }
+        reactor.with_scheduler(|scheduler| {
+            for index in ExecutionClass::Ordinary.slots() {
+                assert!(
+                    scheduler
+                        .identity(index)
+                        .is_some_and(|id| scheduler.complete(id))
+                );
+            }
+        });
+        Ok(())
+    })
 }
 
 /// # Errors
@@ -199,9 +306,9 @@ fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation()
                 wdk_sys::STATUS_SUCCESS,
             ]
         );
-        assert!(reactor.remove_terminal_irp().is_null());
+        assert!(reactor.finalization_queue.pop().is_none());
         let selection = PendingIrpSelection::Execution(ExecutionClass::Paging);
-        assert!(reactor.remove_next_irp(Some(&selection)).is_null());
+        assert!(reactor.remove_next_irp(selection).is_null());
         Ok(())
     })?;
     assert!(
@@ -255,7 +362,7 @@ fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
         &*storage.get().cast::<CompletionReactor>()
     };
     for condition in [
-        WaitCondition::Barrier(Barrier::JournalClean),
+        WaitCondition::Barrier(Barrier::CheckpointDrain),
         WaitCondition::Barrier(Barrier::SessionDrain),
     ] {
         let major = super::DispatchMajor::SetVolumeInformation;
@@ -353,7 +460,7 @@ fn ordered_mutation_keeps_only_its_capture_through_volume_drain_and_snapshot() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "the local CSQ and scheduler jointly retain all native fixtures through cancellation and retirement"
+    reason = "the local FIFO and scheduler jointly retain all native fixtures through cancellation and retirement"
 )]
 #[expect(
     clippy::expect_used,
@@ -513,7 +620,7 @@ fn durability_wait_distinguishes_pending_grant_and_volume_failure() {
     let error = DriverError::CacheManagerFailure(wdk_sys::STATUS_IO_DEVICE_ERROR);
     for barrier in [
         Barrier::VolumeDurability,
-        Barrier::JournalClean,
+        Barrier::CheckpointDrain,
         Barrier::SnapshotDrain,
     ] {
         assert!(BarrierPermit::resolve(barrier, Ok(false)).is_none());
@@ -531,6 +638,7 @@ fn durability_wait_distinguishes_pending_grant_and_volume_failure() {
 #[derive(Debug, Eq, PartialEq)]
 enum Observed {
     Admitted,
+    Commit,
     Cancelled,
     Finalized(FinalizationRequest),
     Failure(StorageFailureClass),
@@ -572,6 +680,9 @@ impl CompletionOperation for ObservingOperation {
                     suspended: self,
                 };
             }
+            CompletionEvent::Dispatch(DispatchEvent::CommitGranted(_)) => {
+                self.observe(Observed::Commit);
+            }
             CompletionEvent::HandleDrained(kind) => self.observe(Observed::Finalized(kind)),
             CompletionEvent::Dispatch(DispatchEvent::CancelRequested) => {
                 self.observe(Observed::Cancelled)
@@ -601,6 +712,46 @@ impl CompletionOperation for ObservingOperation {
     ) {
         self.observe(Observed::Failure(failure));
     }
+}
+
+/// # Errors
+/// Propagates reactor initialization or failure to create the flush capture.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "the exclusive flush fixture outlives the actor and its synchronous completion"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "the admission and retirement of a lone flush are the properties under test"
+)]
+fn ordinary_fifo_admits_a_lone_writeback_without_oplock_pressure() -> Result<(), DriverError> {
+    let mut file = wdk_sys::FILE_OBJECT::default();
+    let mut irp = wdk_sys::IRP::default();
+    let mut stack = wdk_sys::IO_STACK_LOCATION::default();
+    with_actor(|reactor| {
+        assert!(!reactor.admit_pending_requests());
+        let status = unsafe {
+            // SAFETY: These distinct fixtures remain in place through actor teardown.
+            queue_request(
+                reactor,
+                &mut irp,
+                &mut stack,
+                &raw mut file,
+                super::DispatchMajor::FlushBuffers,
+            )
+        }?;
+        assert_eq!(status, wdk_sys::STATUS_PENDING);
+        assert_eq!(reactor.ordinary_pending.load(Ordering::Acquire), 0);
+        assert_eq!(reactor.writeback_pending.load(Ordering::Acquire), 1);
+        assert!(reactor.admit_pending_requests());
+        assert_eq!(reactor.writeback_pending.load(Ordering::Acquire), 0);
+        assert!(!reactor.admit_pending_requests());
+        if reactor.has_active() {
+            assert!(reactor.drive_ready_operations());
+        }
+        Ok(())
+    })
 }
 
 /// Initializes the real scheduler and an empty host control catalog.
@@ -878,6 +1029,55 @@ fn active_cancel_is_consumed_by_one_exact_slot() -> Result<(), DriverError> {
 }
 
 /// # Errors
+/// Requires an uncontended commit lease and an actor slot for each cancellation ordering.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "the observed event and the first lower submission must agree on which side of commit preparation won"
+)]
+fn cancellation_arbitrates_before_commit_preparation() -> Result<(), DriverError> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/xtask/fixtures/journal/external-4k-v3-64.filesystem.img");
+    let image = std::fs::read(path).map_err(|_| DriverError::InvalidParameter)?;
+    let (_, _, mut coordinator, _) = crate::mount_fixture::mount_fixture(&image)?.into_parts();
+    with_actor(|reactor| {
+        for (ticket, expected) in [(1, Observed::Commit), (2, Observed::Cancelled)] {
+            let grant = coordinator
+                .acquire_commit(ticket)?
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            let acquisition = grant.acquisition();
+            let (events, observed) = mpsc::channel();
+            let operation = ObservingOperation::boxed(&events)?;
+            let index = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
+            reactor.set_ready_operation_event(
+                index,
+                operation,
+                CompletionEvent::Dispatch(DispatchEvent::CommitGranted(grant)),
+            );
+            let cancel = || {
+                reactor
+                    .cancel_ready
+                    .fetch_or(slot_bit(index), Ordering::Release);
+            };
+            if expected == Observed::Cancelled {
+                cancel();
+            }
+            assert!(reactor.dispatch_ready_operations(|slot, transition| {
+                assert_eq!(observed.try_recv().as_ref(), Ok(&expected));
+                if expected == Observed::Commit {
+                    // The operation already received the lease but has not submitted its first write.
+                    cancel();
+                    assert!(!reactor.consume_cancellation_before_effect(slot));
+                }
+                reactor.apply_transition(slot, transition);
+            }));
+            coordinator.revoke_unprepared_commit(acquisition);
+        }
+        Ok(())
+    })
+}
+
+/// # Errors
 /// Returns preparation failures before the terminal write completion can be delivered.
 #[test]
 #[expect(
@@ -911,47 +1111,7 @@ fn failed_write_reports_progress_before_returning_the_buffer() -> Result<(), Dri
 }
 
 #[test]
-#[expect(
-    unsafe_code,
-    reason = "the test drives the intrusive LIST_ENTRY inbox primitives on stack-local nodes"
-)]
-fn intrusive_inbox_and_error_mapping_are_exact() {
-    let mut head = wdk_sys::LIST_ENTRY::default();
-    let mut first = wdk_sys::LIST_ENTRY::default();
-    let mut second = wdk_sys::LIST_ENTRY::default();
-    unsafe {
-        // SAFETY: This test exclusively owns the live head before any insertion.
-        initialize_list_head(core::ptr::addr_of_mut!(head));
-    }
-    unsafe {
-        // SAFETY: This test exclusively owns the initialized head and unlinked first node.
-        insert_tail_list(
-            core::ptr::addr_of_mut!(head),
-            core::ptr::addr_of_mut!(first),
-        );
-    }
-    unsafe {
-        // SAFETY: This test exclusively owns the initialized head and unlinked second node.
-        insert_tail_list(
-            core::ptr::addr_of_mut!(head),
-            core::ptr::addr_of_mut!(second),
-        );
-    }
-    let removed = unsafe {
-        // SAFETY: The test exclusively owns the initialized nonempty list.
-        remove_head_list(core::ptr::addr_of_mut!(head))
-    };
-    assert_eq!(removed, NonNull::new(core::ptr::addr_of_mut!(first)));
-    let removed = unsafe {
-        // SAFETY: The test still exclusively owns the initialized nonempty list.
-        remove_head_list(core::ptr::addr_of_mut!(head))
-    };
-    assert_eq!(removed, NonNull::new(core::ptr::addr_of_mut!(second)));
-    assert!(unsafe {
-        // SAFETY: The test exclusively owns the initialized list head.
-        list_is_empty(core::ptr::addr_of_mut!(head))
-    });
-
+fn driver_failures_and_high_slot_are_exact() {
     assert_eq!(
         driver_error_to_core(DriverError::InsufficientResources),
         ext4_core::Error::OutOfMemory
@@ -985,22 +1145,15 @@ impl MountedHostActor<'_> {
     ) -> Result<(), DriverError> {
         let reactor = self.0;
         let timestamp = || Ok(ext4_core::Ext4Timestamp::from_seconds(10));
-        if reactor.has_active()
-            || reactor.maintain_retained_reclaim(timestamp)
-            || reactor.wake_event.get().wait(core::time::Duration::ZERO)
-        {
+        let wake = reactor.wake_event.get();
+        let scan = wake.begin_scan();
+        if reactor.has_active() || reactor.maintain_retained_reclaim(timestamp) {
             return Err(DriverError::InternalInvariantViolation);
         }
-        // The actor is idle and both Ready publications finish before it waits. The auto-reset
-        // event must retain just one signal; no foreground request or timer helps this path.
+        // Releases race the end of the idle scan. No foreground request or
+        // timer can restart reclamation on this path.
         let released = std::thread::scope(|scope| scope.spawn(release).join()).is_ok();
-        if !released
-            || !reactor
-                .wake_event
-                .get()
-                .wait(core::time::Duration::from_secs(5))
-            || reactor.wake_event.get().wait(core::time::Duration::ZERO)
-        {
+        if !released || !scan.wait_if_idle(Some(0)) || wake.begin_scan().wait_if_idle(Some(0)) {
             return Err(DriverError::InternalInvariantViolation);
         }
         Ok(())

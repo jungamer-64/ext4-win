@@ -45,13 +45,6 @@ pub(crate) enum OperationalPath {
     )]
     CacheFlush,
     /// Cache coherency flush and purge, including the volume-lock section drain.
-    #[cfg_attr(
-        test,
-        expect(
-            dead_code,
-            reason = "host stream builds omit native Cache Manager purges"
-        )
-    )]
     CacheCoherency,
     /// Terminal-close writeback that retains mapped views.
     #[cfg_attr(

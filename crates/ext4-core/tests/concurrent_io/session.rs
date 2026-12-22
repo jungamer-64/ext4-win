@@ -64,9 +64,7 @@ fn uncommitted_dirty_marker_does_not_publish_health() -> Result<()> {
             &fixture.epoch,
             &mut fixture.cache,
         )?;
-    let ordered = fixture.disk.sequence(prepared.start())?;
-    let payload = fixture.disk.transfer(ordered.submit())?;
-    let before_commit = fixture.disk.sequence(payload)?;
+    let before_commit = fixture.disk.sequence(prepared.start())?;
     assert_eq!(health_word(&fixture.disk)? & 2, 0);
     drop(before_commit);
     fixture.remount()?;

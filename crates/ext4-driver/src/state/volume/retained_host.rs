@@ -133,10 +133,7 @@ fn sequence<T>(disk: &mut Device, mut writes: StorageRequestSequence<T>) -> Driv
 }
 
 fn commit(disk: &mut Device, prepared: CommitReadyMutation) -> DriverResult<DurableMutation> {
-    let ordered = sequence(disk, prepared.start())?;
-    let (request, pending) = ordered.submit();
-    let payload_writes = pending.complete(disk.complete(request)?)?;
-    let payloads = sequence(disk, payload_writes)?;
+    let payloads = sequence(disk, prepared.start())?;
     let (request, pending) = payloads.submit();
     let record = pending.complete(disk.complete(request)?)?;
     let (request, pending) = record.submit();
@@ -159,7 +156,12 @@ fn checkpoint(
         .map_err(|(error, _operation)| error)?;
     let home = sequence(disk, writes)?;
     let (request, pending) = home.submit();
-    let clean_record = pending.complete(disk.complete(request)?)?;
+    let clean_record = match pending.complete(disk.complete(request)?)? {
+        ext4_core::HomeBlockCompletion::Checkpointed(done) => {
+            return access.publish_checkpoint(done, publication);
+        }
+        ext4_core::HomeBlockCompletion::Retire(record) => record,
+    };
     let (request, pending) = clean_record.submit();
     let clean_barrier = pending.complete(disk.complete(request)?)?;
     let (request, pending) = clean_barrier.submit();
@@ -251,14 +253,18 @@ fn ordinary<R>(
     let reserved = access.reserve_mutation(resolved, intent)?;
     let streams = streams_for(access, &reserved, reserved.retained_origin())?;
     let claim = access
-        .acquire_commit(ticket)?
+        .acquire_commit(ticket, None)?
         .ok_or(DriverError::InternalInvariantViolation)?;
     let durable = commit(
         disk,
         access.prepare_mutation_commit(reserved, claim, &streams)?,
     )?;
     let pending = publish(access, ticket, durable, slots, streams)?;
+    assert!(!access.flush_ready()?);
     checkpoint(access, disk, pending)?;
+    // This provisional activity still owns the session, but has no more media effects.
+    assert!(access.flush_ready()?);
+    assert!(!access.publication_is_idle());
     Ok(output)
 }
 
@@ -307,9 +313,8 @@ impl Drop for HostOpenedFcb<'_> {
 fn open_recipient<'mount>(
     access: &mut MountedVolumeAccess<'mount>,
     disk: &mut Device,
-    file: FileNodeId,
+    node: NodeId,
 ) -> DriverResult<HostOpenedFcb<'mount>> {
-    let node = NodeId::File(file);
     let (metadata, xattrs) = read(access, disk, |pass, _actor| {
         Ok((pass.load_node_metadata(node)?, pass.read_xattrs(node)?))
     })?;
@@ -366,14 +371,14 @@ fn prepare_retention(
 ) -> DriverResult<(CommitReadyMutation, PreparedStreamPublication)> {
     let (resolved, ()) = resolve(access, disk, ticket, |pass, _actor| {
         let root = pass.directory(DirectoryNodeId::ROOT)?;
-        pass.retain_final_file_link(root, name, origin, attribute()?)
+        pass.retain_final_link(root, name, origin, attribute()?)
     })?;
     let intent = access.grant_intent(ticket);
     let reserved = access.reserve_mutation(resolved, intent)?;
     let selected = different_receiver.or_else(|| reserved.retained_origin());
     let streams = streams_for(access, &reserved, selected)?;
     let claim = access
-        .acquire_commit(ticket)?
+        .acquire_commit(ticket, None)?
         .ok_or(DriverError::InternalInvariantViolation)?;
     Ok((
         access.prepare_mutation_commit(reserved, claim, &streams)?,
@@ -453,7 +458,7 @@ fn read_live_after_unlink(
     );
     let replacement = create(access, disk, name, b"new stream")?;
     assert_ne!(original, replacement);
-    let new_open = open_recipient(access, disk, replacement)?;
+    let new_open = open_recipient(access, disk, NodeId::File(replacement))?;
     let (new_count, new_bytes, _) =
         direct_actor_window(access, disk, &new_open, FileOffset::ZERO, false)?;
     let (old_count, old_bytes, _) =
@@ -487,8 +492,8 @@ fn exact_actor_handoff(
     let other_origin = read(access, disk, |pass, _actor| {
         pass.open_retained_link_identity(DirectoryNodeId::ROOT, other_name)
     })?;
-    let opened = open_recipient(access, disk, original)?;
-    let unrelated = open_recipient(access, disk, other_file)?;
+    let opened = open_recipient(access, disk, NodeId::File(original))?;
+    let unrelated = open_recipient(access, disk, NodeId::File(other_file))?;
     let ledger = opened.ledger;
     let former = access.acquire_epoch()?;
     let (ticket, activity) = access.admit_mutation()?;
@@ -634,7 +639,7 @@ fn retain_second_owner(
     name: &Ext4Name,
     file: FileNodeId,
 ) -> DriverResult<StreamCacheLease> {
-    let opened = open_recipient(access, disk, file)?;
+    let opened = open_recipient(access, disk, NodeId::File(file))?;
     let origin = read(access, disk, |pass, _actor| {
         pass.open_retained_link_identity(DirectoryNodeId::ROOT, name)
     })?;
@@ -829,7 +834,7 @@ fn retained_direct_overwrite_uses_the_windows_archive_profile() -> DriverResult<
             let origin = read(access, &mut disk, |pass, _actor| {
                 pass.open_retained_link_identity(DirectoryNodeId::ROOT, &name)
             })?;
-            let opened = open_recipient(access, &mut disk, original)?;
+            let opened = open_recipient(access, &mut disk, NodeId::File(original))?;
             let (ticket, activity) = access.admit_mutation()?;
             let slots = access.reserve_epoch_publication()?;
             let (prepared, streams) = prepare_retention(
@@ -1014,7 +1019,7 @@ fn claim_retained_host_unlink(
             origin,
             crate::state::DeleteReadonlyPolicy::Enforce,
         )?;
-        access.arm_retained_file_delete(opened.fcb, pending, exclusion)
+        access.arm_retained_delete(opened.fcb, pending, exclusion)
     };
     let arm = |access: &mut MountedVolumeAccess<'_>, disk: &mut Device| {
         // Model the grant barrier retained by a handle SET_INFORMATION after FsRtl has
@@ -1066,7 +1071,8 @@ fn claim_retained_host_unlink(
     drop(cached);
 
     // A deferred stream pin extends ownership beyond the issuing cleanup.
-    let worker = ledger.retain_regular_stream(fcb, opened.stream().node())?;
+    let (worker_barrier, worker) = access.acquire_node_oplock_mutation(opened.stream().node())?;
+    drop(worker_barrier);
     arm(access, disk)?;
     ledger.clear_delete_pending(opened.fcb, &a, issuer, crate::irp::CreateDeletion::Retain);
     drop(worker);
@@ -1177,16 +1183,14 @@ fn claim_retained_host_unlink(
     let slots = access.reserve_epoch_publication()?;
     let intent = access.grant_intent(ticket);
     let reserved = access.reserve_mutation(resolved, intent)?;
-    let NodeId::File(file) = opened.stream().node() else {
-        return Err(DriverError::InternalInvariantViolation);
-    };
+    let node = opened.stream().node();
     let retained = reserved.retained_origin();
     assert!(retained.as_ref().is_some_and(|origin| {
-        origin.matches_allocation(file, opened.stream().allocation_generation())
+        origin.matches_allocation(node, opened.stream().allocation_generation())
     }));
     let streams = streams_for(access, &reserved, retained)?;
     let grant = access
-        .acquire_commit(ticket)?
+        .acquire_commit(ticket, None)?
         .ok_or(DriverError::InternalInvariantViolation)?;
     cleanup.require_retained_profile(access)?;
     let ready = access.prepare_mutation_commit(reserved, grant, &streams)?;
@@ -1255,7 +1259,7 @@ fn retained_cleanup_redeems_only_the_issuing_file_object() -> DriverResult<()> {
                 .epoch()
                 .geometry()
                 .free_cluster_count();
-            let opened = open_recipient(access, &mut disk, original)?;
+            let opened = open_recipient(access, &mut disk, NodeId::File(original))?;
             let survivor =
                 claim_retained_host_unlink(access, &mut disk, &name, &opened, [a, c, b, d])?;
             // The old stream is still usable; its independent uncleaned share forbids a drain.
@@ -1291,7 +1295,7 @@ fn retained_cleanup_redeems_only_the_issuing_file_object() -> DriverResult<()> {
                 super::super::FileCleanupDisposition::Retained
             );
             drop(survivor);
-            let linked = open_recipient(access, &mut disk, replacement)?;
+            let linked = open_recipient(access, &mut disk, NodeId::File(replacement))?;
             linked.ledger.host_admit_share(linked.fcb)?;
             let (_permit, streams) = access
                 .prepare_retained_dismount(c)?
@@ -1348,6 +1352,148 @@ fn retained_cleanup_redeems_only_the_issuing_file_object() -> DriverResult<()> {
             Ok(())
         })
     })
+}
+
+/// Creates an empty directory or a native symbolic link in the root.
+fn create_dataless(
+    access: &mut MountedVolumeAccess<'_>,
+    disk: &mut Device,
+    name: &Ext4Name,
+    is_directory: bool,
+) -> DriverResult<NodeId> {
+    ordinary(access, disk, |pass, _actor| {
+        let root = pass.directory(DirectoryNodeId::ROOT)?;
+        let owner = Ext4Owner::new(Ext4Uid::from_u32(1000), Ext4Gid::from_u32(1000));
+        let permissions = Ext4Permissions::new(0o755)?;
+        if is_directory {
+            let metadata = ext4_core::NewDirectoryMetadata::new(owner, permissions);
+            let directory = pass.create_directory(root, name, metadata)?;
+            return Ok(NodeId::Directory(directory.id()));
+        }
+        let metadata = ext4_core::NewSymlinkMetadata::new(owner, permissions);
+        let target = ext4_core::SymlinkTarget::new(b"target")?;
+        let symlink = pass.create_symlink(root, name, &target, metadata)?;
+        Ok(NodeId::Symlink(symlink.id()))
+    })
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "the four identities are only compared while their stack FILE_OBJECTs stay live"
+)]
+fn posix_cleanup_unlinks_directories_and_symlinks_before_other_handles_close() -> DriverResult<()> {
+    for is_directory in [true, false] {
+        let mut disk = Device::retained_fixture()?;
+        let mut native = wdk_sys::DEVICE_OBJECT {
+            SectorSize: 512,
+            Flags: wdk_sys::DO_DIRECT_IO,
+            ..Default::default()
+        };
+        let mut files = [(); 4].map(|()| wdk_sys::FILE_OBJECT::default());
+        let [issuer, unrelated, survivor, cached] = files.each_mut().map(|file| {
+            // SAFETY: Each distinct stack object outlives the mounted actor below.
+            unsafe { KernelFileObject::from_raw(core::ptr::from_mut(file)) }
+        });
+        let missing = DriverError::InvalidParameter;
+        let survivor = survivor.ok_or(missing)?;
+        let objects = [
+            issuer.ok_or(missing)?,
+            unrelated.ok_or(missing)?,
+            survivor,
+            cached.ok_or(missing)?,
+        ];
+        let mounted = binding(&mut disk, &mut native)?;
+        let name = Ext4Name::new(b"driver-retained-dataless")?;
+        crate::irp::reactor::with_mounted_host_actor(mounted, |actor| {
+            let (deferred, free) = actor.with_access(|access| {
+                let free = access
+                    .acquire_epoch()?
+                    .epoch()
+                    .geometry()
+                    .free_cluster_count();
+                let node = create_dataless(access, &mut disk, &name, is_directory)?;
+                let opened = open_recipient(access, &mut disk, node)?;
+                assert!(access.retained_node(opened.stream())?.is_none());
+                opened.ledger.require_linked(opened.fcb)?;
+                let location =
+                    claim_retained_host_unlink(access, &mut disk, &name, &opened, objects)?;
+
+                // The surviving handle still observes the node, but no longer as a namespace member.
+                let metadata = read(access, &mut disk, |pass, actor| {
+                    let loan = actor
+                        .retained_node(opened.stream())
+                        .map_err(core_from_driver)?
+                        .ok_or(Error::StaleReadContext)?;
+                    Ok(pass.observe_retained(loan.owner())?.into_parts().0)
+                })?;
+                assert_eq!(metadata.node(), node);
+                assert_eq!(
+                    opened.ledger.require_linked(opened.fcb),
+                    Err(DriverError::DeletePending)
+                );
+                if let NodeId::Directory(directory) = node {
+                    assert_eq!(
+                        access.ensure_directory_openable(directory),
+                        Err(DriverError::DeletePending)
+                    );
+                }
+                // The name is free at once, and the held allocation is not handed out again.
+                let successor = create_dataless(access, &mut disk, &name, is_directory)?;
+                assert_ne!(successor, node);
+                ordinary(access, &mut disk, |pass, _actor| {
+                    let root = pass.directory(DirectoryNodeId::ROOT)?;
+                    if is_directory {
+                        pass.remove_empty_directory(root, &name)
+                    } else {
+                        pass.remove_symlink(root, &name)
+                    }
+                })?;
+                assert_eq!(
+                    opened.ledger.host_cleanup_link(
+                        opened.fcb,
+                        &location,
+                        survivor,
+                        RetainedShareClass::Stream
+                    ),
+                    super::super::FileCleanupDisposition::Retained
+                );
+                drop(location);
+                let (_permit, deferred) = access
+                    .prepare_retained_dismount(survivor)?
+                    .ok_or(DriverError::InternalInvariantViolation)?;
+                assert_eq!(
+                    deferred
+                        .as_slice()
+                        .first()
+                        .map(|lease| lease.stream().node()),
+                    Some(node)
+                );
+                drop(opened);
+                assert!(!access.volume.file_control_blocks.retained_reclaim_ready());
+                Ok::<_, DriverError>((deferred, free))
+            })?;
+            actor.await_retained_release(move || drop(deferred))?;
+            actor.reclaim_ready(|request| disk.complete(request))?;
+            actor.with_access(|access| {
+                assert!(!access.volume.file_control_blocks.has_retained_owners());
+                assert_eq!(
+                    access
+                        .acquire_epoch()?
+                        .epoch()
+                        .geometry()
+                        .free_cluster_count(),
+                    free
+                );
+                let close = disk.close(access.mounted_profile(), access.runtime.coordinator())?;
+                access.runtime.request_mmp_close(close)?;
+                assert!(access.runtime.mmp_close_ready()?);
+                assert!(access.runtime.finish_mmp_close()?.is_none());
+                Ok(())
+            })
+        })?;
+    }
+    Ok(())
 }
 
 /// Uses a fresh index for an independent traversal or the mounted actor's persistent index.
@@ -1464,6 +1610,146 @@ fn mounted_name_lookup_preserves_collisions_ambiguity_and_exact_precedence() -> 
             assert_eq!(
                 lookup_spelling(access, &mut disk, parent, b"MISSING", true)?,
                 Some(NodeId::File(added))
+            );
+            Ok(())
+        })
+    })
+}
+
+/// Unmapped growth must be able to consume its original reservation. Neither native
+/// EOF nor data becomes visible when section exclusion is granted.
+#[test]
+fn unmapped_growth_commits_with_one_reservation_and_publishes_after_durability() -> DriverResult<()>
+{
+    let mut disk = Device::retained_fixture()?;
+    let mut native = wdk_sys::DEVICE_OBJECT {
+        SectorSize: 512,
+        Flags: wdk_sys::DO_DIRECT_IO,
+        ..Default::default()
+    };
+    let mounted = binding(&mut disk, &mut native)?;
+    crate::irp::reactor::with_mounted_host_actor(mounted, |actor| {
+        actor.with_access(|access| {
+            let file = create(access, &mut disk, &Ext4Name::new(b"growth")?, b"abc")?;
+            let opened = open_recipient(access, &mut disk, NodeId::File(file))?;
+            let (ticket, _activity) = access.admit_mutation()?;
+            let (resolved, ()) = resolve(access, &mut disk, ticket, |pass, _actor| {
+                let target = pass.file(file)?;
+                pass.write_file_range(target, FileOffset::from_bytes(3), b"def")?;
+                Ok(())
+            })?;
+            let slots = access.reserve_epoch_publication()?;
+            let intent = access.grant_intent(ticket);
+            let reserved = access.reserve_mutation(resolved, intent)?;
+            let updates = StreamMetadataUpdates::try_new(
+                reserved.node_metadata_updates(),
+                access.volume_geometry().cluster_size(),
+            )?;
+            let StreamPublicationPreparation::Ready(streams) =
+                access.prepare_stream_publication(updates, None, None, None, None, || Ok(None))?
+            else {
+                return Err(DriverError::InternalInvariantViolation);
+            };
+            assert_eq!(opened.stream().stream_sizes()?.file_size(), 3);
+            let claim = access
+                .acquire_commit(ticket, None)?
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            let durable = commit(
+                &mut disk,
+                access.prepare_mutation_commit(reserved, claim, &streams)?,
+            )?;
+            assert_eq!(opened.stream().stream_sizes()?.file_size(), 3);
+            let pending = publish(access, ticket, durable, slots, streams)?;
+            assert_eq!(opened.stream().stream_sizes()?.file_size(), 6);
+            checkpoint(access, &mut disk, pending)?;
+            read(access, &mut disk, |pass, _actor| {
+                let mut data = [0_u8; 6];
+                pass.read_file(file, FileOffset::ZERO, &mut data)?;
+                assert_eq!(&data, b"abcdef");
+                Ok(())
+            })
+        })
+    })
+}
+
+/// A completed link can satisfy a fresh query without any disk metadata.
+/// Moving it to another directory must revoke both the spelling and parent.
+#[test]
+fn committed_directory_queries_reuse_only_live_parent_links() -> DriverResult<()> {
+    use ext4_core::{NamespaceDestination, NewDirectoryMetadata};
+    let mut disk = Device::retained_fixture()?;
+    let mut native = wdk_sys::DEVICE_OBJECT {
+        SectorSize: 512,
+        Flags: wdk_sys::DO_DIRECT_IO,
+        ..Default::default()
+    };
+    let mounted = binding(&mut disk, &mut native)?;
+    crate::irp::reactor::with_mounted_host_actor(mounted, |actor| {
+        actor.with_access(|access| {
+            let root = DirectoryNodeId::ROOT;
+            let before = Ext4Name::new(b"build")?;
+            let after = Ext4Name::new(b"Output")?;
+            let create_dir = |pass: &mut MutationResolvePass<'_, '_, '_>, name: &Ext4Name| {
+                let parent = pass.directory(root)?;
+                Ok(pass
+                    .create_directory(
+                        parent,
+                        name,
+                        NewDirectoryMetadata::new(
+                            Ext4Owner::new(Ext4Uid::from_u32(1000), Ext4Gid::from_u32(1000)),
+                            Ext4Permissions::new(0o755)?,
+                        ),
+                    )?
+                    .id())
+            };
+            let child = ordinary(access, &mut disk, |pass, _| create_dir(pass, &before))?;
+            let target = ordinary(access, &mut disk, |pass, _| {
+                create_dir(pass, &Ext4Name::new(b"bin")?)
+            })?;
+            let query = |pass: &mut EpochReadPass<'_, '_, '_>, actor: &MountedVolumeAccess<'_>| {
+                actor
+                    .names()
+                    .query_parent(pass, child)
+                    .map_err(core_from_driver)
+            };
+            let initial = read(access, &mut disk, query)?;
+            assert_eq!(initial.directory, root);
+            assert!(
+                initial
+                    .name
+                    .utf16()
+                    .iter()
+                    .copied()
+                    .eq("build".encode_utf16())
+            );
+            let mut cold = ext4_core::MetadataCache::default();
+            let mut crypto = access.new_crypto_operation()?;
+            let result = EpochReadOperation::new(access.mounted_profile()).run(
+                StorageEvent::Admitted,
+                access.committed_read(&mut cold)?,
+                &mut crypto,
+                |pass| query(pass, access),
+            );
+            let ReadTransition::Complete(hit) = result else {
+                return Err(DriverError::InternalInvariantViolation);
+            };
+            let hit = hit?;
+            assert_eq!(hit.directory, initial.directory);
+            assert_eq!(hit.name, initial.name);
+            ordinary(access, &mut disk, |pass, _| {
+                let from = pass.directory(root)?;
+                let to = pass.directory(target)?;
+                pass.rename_child(from, &before, to, &after, NamespaceDestination::Vacant)
+            })?;
+            let moved = read(access, &mut disk, query)?;
+            assert_eq!(moved.directory, target);
+            assert!(
+                moved
+                    .name
+                    .utf16()
+                    .iter()
+                    .copied()
+                    .eq("Output".encode_utf16())
             );
             Ok(())
         })

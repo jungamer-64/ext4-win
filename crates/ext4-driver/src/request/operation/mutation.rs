@@ -316,23 +316,18 @@ struct ResolutionAttempt {
     deletion: Option<crate::state::PreparedStreamDeletion>,
 }
 
-/// One outstanding transfer before publication. Only its matching completion can advance
-/// the commit; a successful commit flush still leaves the visibility grant outstanding.
+/// The next publication step stays sealed until all issued transfers return.
+/// A successful commit flush still leaves the visibility grant outstanding.
 #[derive(Debug)]
 enum CommitIoPhase {
-    /// Ordered file data is being written to the filesystem.
-    OrderedWrite {
-        /// Remaining data writes, followed by the filesystem flush.
-        pending: PendingStorageTransfer<StorageRequestSequence<OrderedDataDurability>>,
+    /// Ordered data or journal bytes before the payload barrier.
+    PrecommitWrite {
+        /// Both lower owners must return before continuing to any intervening fence.
+        pending: ext4_core::PendingWrites<JournalPayloadDurability>,
     },
-    /// The filesystem must make ordered data durable before the journal payload is sent.
-    OrderedFlush {
-        /// Journal payload sequence and its pre-commit barrier.
-        pending: PendingStorageTransfer<StorageRequestSequence<JournalPayloadDurability>>,
-    },
-    /// A journal payload write is in flight, not the commit record.
-    JournalWrite {
-        /// Remaining journal writes and their pre-commit flush.
+    /// Fences the filesystem before an external log or protects a relocated replay tail.
+    PrecommitFlush {
+        /// Transfers admitted only once this fence is durable.
         pending: PendingStorageTransfer<StorageRequestSequence<JournalPayloadDurability>>,
     },
     /// The journal payload must be durable before the commit record is written.
@@ -359,12 +354,12 @@ enum CheckpointIoPhase {
     /// A journaled block is being copied to its home location.
     HomeWrite {
         /// Remaining home writes and the filesystem barrier that follows them.
-        pending: PendingStorageTransfer<StorageRequestSequence<HomeBlockDurability>>,
+        pending: ext4_core::PendingWrites<HomeBlockDurability>,
     },
     /// The filesystem must make all home writes durable before the journal can be cleared.
     HomeFlush {
-        /// Clean journal-superblock write held back until the home flush succeeds.
-        pending: PendingStorageTransfer<CleanJournalRecordPhase>,
+        /// Publication or retirement is sealed until the filesystem confirms home writes.
+        pending: PendingStorageTransfer<HomeBlockCompletion>,
     },
     /// The clean journal superblock is being written.
     CleanWrite {
@@ -742,10 +737,10 @@ enum MutationOperationState {
         /// Visible overlay epoch being checkpointed.
         epoch: ext4_core::EpochSequence,
     },
-    /// Holds the clean journal and overlay-free epoch for publication after checkpoint I/O.
+    /// Holds the checkpointed journal and overlay-free epoch for publication after checkpoint I/O.
     /// Rejection prevents a pending success acknowledgment.
     PublishingCheckpoint {
-        /// Core clean-journal durability state.
+        /// Core home durability and journal tail state.
         durability: CheckpointPublication,
         /// Pre-reserved overlay-free epoch storage.
         publication: EpochPublicationSlot,
@@ -1494,11 +1489,14 @@ impl MutationRequestOperation {
                 self.fail_commit_path(context, error, access)
             }
             MutationOperationState::AwaitingCheckpoint(pending) => {
-                // The upper request already acknowledged its durable commit. The pending
-                // checkpoint owns no new effect; foreign media ownership requires recovery.
+                // Write-through and paging requests can still own their upper completion.
                 drop(pending);
                 access.record_durability_unknown();
-                OperationTransition::Retired
+                if let Some(acknowledgment) = self.checkpoint_acknowledgment.take() {
+                    self.fail_acknowledgment(acknowledgment, error)
+                } else {
+                    OperationTransition::Retired
+                }
             }
             _ => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
@@ -1830,6 +1828,31 @@ impl MutationRequestOperation {
 }
 
 impl MountedVolumeOperation for MutationRequestOperation {
+    fn mounted_writes(&mut self) -> Option<&mut dyn ext4_core::WritePartner> {
+        match &mut self.state {
+            MutationOperationState::CheckpointIo {
+                phase: CheckpointIoPhase::HomeWrite { pending },
+                ..
+            } => Some(pending),
+            MutationOperationState::CommitIo {
+                phase: CommitIoPhase::PrecommitWrite { pending },
+                ..
+            } => Some(pending),
+            _ => None,
+        }
+    }
+
+    fn append_reservation(&self) -> Option<&ReservedMutation> {
+        if let MutationOperationState::AwaitingCommit { reserved, .. } = &self.state
+            && self.completion_durability == ext4_core::MutationCompletionDurability::JournalCommit
+            && self.paging.is_none()
+            && self.paging_create.is_none()
+        {
+            return Some(reserved);
+        }
+        None
+    }
+
     fn advance_mounted(
         self: Box<Self>,
         event: CompletionEvent,

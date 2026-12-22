@@ -28,7 +28,7 @@ mod administration_control;
 pub(crate) enum OpenedInode<'pass> {
     /// Requires the normal namespace and link-count checks.
     Linked(ext4_core::NodeId),
-    /// Lends the exact displaced file until the operation returns or suspends.
+    /// Lends the exact unlinked node until the operation returns or suspends.
     Retained(crate::state::RetainedStreamLoan<'pass>),
 }
 
@@ -40,20 +40,15 @@ impl<'pass> OpenedInode<'pass> {
         opened: &crate::state::OpenedObject<'_>,
         volume: &'pass crate::state::MountedVolumeAccess<'_>,
     ) -> crate::kernel::status::DriverResult<Self> {
-        use crate::state::RegularFileBacking;
-        if let ext4_core::NodeId::File(_) = opened.node()
-            && let RegularFileBacking::Retained(loan) =
-                volume.regular_file_backing(opened.file_control_block())?
-        {
-            return Ok(Self::Retained(loan));
-        }
-        Ok(Self::Linked(opened.node()))
+        Ok(volume
+            .retained_node(opened.file_control_block())?
+            .map_or(Self::Linked(opened.node()), Self::Retained))
     }
 
     fn id(&self) -> ext4_core::NodeId {
         match self {
             Self::Linked(node) => *node,
-            Self::Retained(loan) => ext4_core::NodeId::File(loan.owner().file()),
+            Self::Retained(loan) => loan.owner().node(),
         }
     }
 

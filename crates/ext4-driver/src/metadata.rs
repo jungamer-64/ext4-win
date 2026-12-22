@@ -369,7 +369,7 @@ impl WindowsOverlay {
     /// Requires the owner to keep exactly the ordinary persisted archive overlay on writes.
     /// # Errors
     /// Refuses a portable no-attribute owner or an overlay without the archive bit.
-    pub(crate) fn require_retained_archive(owner: &ext4_core::RetainedFile) -> DriverResult<()> {
+    pub(crate) fn require_retained_archive(owner: &ext4_core::RetainedNode) -> DriverResult<()> {
         let value = owner
             .write_attribute(Self::LOCAL_XATTR_NAME)
             .ok_or(DriverError::NotSupported)?;
@@ -827,10 +827,17 @@ impl KnownFolder {
     /// # Errors
     /// An unreadable or out-of-range directory classification prevents inheritance.
     pub(crate) fn load(read: &mut impl CommittedReadPass, node: NodeId) -> DriverResult<Self> {
-        if !matches!(node, NodeId::Directory(_)) {
-            return Ok(Self(0));
+        match node {
+            NodeId::Directory(_) => Self::from_xattrs(&read.read_xattrs(node)?),
+            NodeId::File(_) | NodeId::Symlink(_) => Ok(Self(0)),
         }
-        let value = private_word(&read.read_xattrs(node)?, &Self::key()?)?;
+    }
+
+    /// Decodes a directory's classification from its already observed attributes.
+    /// # Errors
+    /// An unreadable or out-of-range classification is invalid stored metadata.
+    pub(crate) fn from_xattrs(xattrs: &XattrSet) -> DriverResult<Self> {
+        let value = private_word(xattrs, &Self::key()?)?;
         Self::decode(value).map_err(|_| DriverError::InvalidWindowsMetadata)
     }
 

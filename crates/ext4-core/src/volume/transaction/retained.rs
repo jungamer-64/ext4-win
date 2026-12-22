@@ -1,4 +1,4 @@
-//! Mount-bound I/O and journaled retirement of open, unlinked files.
+//! Mount-bound access and journaled retirement of open, unlinked nodes.
 
 use super::*;
 use crate::disk_format::inode::{Ext4LinkCount, FileDataPersistence, FileOffset, InodeGeneration};
@@ -9,7 +9,7 @@ use crate::volume::inode_record::{RawInodeRecord, RecoverableOrphanInode, Staged
 use crate::volume::orphan::{InodeAllocation, OrphanFileLayout, orphan_block_entries};
 use crate::volume::session::MountIdentity;
 
-/// The regular-file incarnation observed by a named lookup in this mount.
+/// The node incarnation observed by a named lookup in this mount.
 /// The receipt follows the allocation across rename, not a saved pathname. A later retain
 /// must resolve the supplied current link to this exact number and persisted generation.
 /// This receipt supplies no native open, DELETE access, or share authorization.
@@ -17,37 +17,37 @@ use crate::volume::session::MountIdentity;
 pub struct RetainedLinkIdentity {
     /// The mount in which the original named lookup was committed.
     mount: MountIdentity,
-    /// Regular-file identity observed through that name.
-    file: FileNodeId,
+    /// Typed node identity observed through that name.
+    node: NodeId,
     /// Persisted allocation generation captured before a later namespace change.
     generation: InodeGeneration,
 }
 
 impl RetainedLinkIdentity {
-    /// Regular-file allocation identified by this authenticated mount-scoped receipt.
+    /// Node allocation identified by this authenticated mount-scoped receipt.
     #[must_use]
-    pub const fn file(&self) -> FileNodeId {
-        self.file
+    pub const fn node(&self) -> NodeId {
+        self.node
     }
 
-    /// Tests whether this receipt names the supplied regular allocation incarnation.
+    /// Tests whether this receipt names the supplied allocation incarnation.
     ///
     /// This compares typed node and persisted generation only. The core still checks mount
     /// authority when staging a retain or binding the resulting owner to this receipt.
     #[must_use]
-    pub fn matches_allocation(&self, file: FileNodeId, generation: InodeGeneration) -> bool {
-        self.file == file && self.generation == generation
+    pub fn matches_allocation(&self, node: NodeId, generation: InodeGeneration) -> bool {
+        self.node == node && self.generation == generation
     }
 
-    /// Captures the named lookup's authenticated regular inode in its current mount.
+    /// Captures the named lookup's authenticated inode in its current mount.
     pub(in crate::volume) const fn new(
         mount: MountIdentity,
-        file: FileNodeId,
+        node: NodeId,
         generation: InodeGeneration,
     ) -> Self {
         Self {
             mount,
-            file,
+            node,
             generation,
         }
     }
@@ -100,16 +100,17 @@ pub enum RetainedTimeUpdate {
     Automatic,
 }
 
-/// Exclusive host ownership of an allocated regular file whose final name was removed.
+/// Exclusive host ownership of an allocated node whose final name was removed.
 /// The journal has already made the unlinked inode and its tracker visible together.
-/// The host may lend the owner for data I/O, then give it up for reclaim after rundown.
+/// The host may lend the owner for metadata and regular-file data I/O, then give it up for
+/// reclaim after rundown.
 /// Dropping this value does not reclaim storage; mount recovery can finish a durable orphan.
 #[derive(Debug)]
-pub struct RetainedFile {
+pub struct RetainedNode {
     /// Exact mount; a restart retires the host's old I/O authority.
     mount: MountIdentity,
-    /// Allocated inode and persisted allocation generation.
-    inode: InodeId,
+    /// Allocated inode and the kind admitted with the last link.
+    node: NodeId,
     /// The exact incarnation originally admitted with the last link.
     generation: InodeGeneration,
     /// Authenticated tracker location made durable as part of final unlink.
@@ -121,20 +122,20 @@ pub struct RetainedFile {
 /// Reclaim-only ownership after the host has removed access from every stream user.
 /// Bound to the surrendered inode's mount-local version; it cannot resume reads or writes.
 #[derive(Debug)]
-pub struct RetainedFileReclaim {
+pub struct RetainedNodeReclaim {
     /// Retains inode and slot identity, not a callable I/O surface.
-    file: RetainedFile,
+    owner: RetainedNode,
     /// Legitimate changes to this inode, including reclaim, advance this checked version.
     version: ResourceVersion,
     /// Exact per-inode cluster charges carried forward across a bounded release.
     allocation: Option<Box<InodeAllocation>>,
 }
 
-impl RetainedFileReclaim {
+impl RetainedNodeReclaim {
     /// Identifies the ledger fence which survives until the final retirement.
     #[must_use]
-    pub const fn file(&self) -> FileNodeId {
-        self.file.file()
+    pub const fn node(&self) -> NodeId {
+        self.owner.node()
     }
 }
 
@@ -168,7 +169,7 @@ pub(super) enum RetainedPublication {
     /// Not lent out until the matching journal transaction is durable and visible.
     Owner {
         /// Stream ownership for the exact unlinked inode.
-        file: RetainedFile,
+        owner: RetainedNode,
         /// Existing pre-commit node projections, dropped before commit I/O.
         node_updates: Vec<NodeMetadataUpdate>,
     },
@@ -199,9 +200,9 @@ impl RetainedPublication {
     }
 
     /// A reclaim transaction cannot emit another usable stream owner.
-    pub(super) fn into_owner(self) -> Option<RetainedFile> {
+    pub(super) fn into_owner(self) -> Option<RetainedNode> {
         match self {
-            Self::Owner { file, .. } => Some(file),
+            Self::Owner { owner, .. } => Some(owner),
             Self::Reclaim { .. } => None,
         }
     }
@@ -267,11 +268,11 @@ impl MutationOutputs {
     }
 }
 
-impl RetainedFile {
+impl RetainedNode {
     /// Identity of the held allocation, not an authorization to reopen its retired name.
     #[must_use]
-    pub const fn file(&self) -> FileNodeId {
-        FileNodeId::new(self.inode)
+    pub const fn node(&self) -> NodeId {
+        self.node
     }
 
     /// Retrieves the bound user value for validation by the mounted host.
@@ -283,14 +284,12 @@ impl RetainedFile {
 
     /// Preserves the mount and allocation identity through receiver selection.
     pub(super) const fn origin(&self) -> RetainedLinkIdentity {
-        RetainedLinkIdentity::new(self.mount, self.file(), self.generation)
+        RetainedLinkIdentity::new(self.mount, self.node, self.generation)
     }
 
     /// Tests all persisted allocation and mount identities before moving the unique owner.
     pub(super) fn matches_origin(&self, origin: &RetainedLinkIdentity) -> bool {
-        self.mount == origin.mount
-            && self.inode == origin.file.inode()
-            && self.generation == origin.generation
+        self.mount == origin.mount && origin.matches_allocation(self.node, self.generation)
     }
 
     /// Surrenders stream I/O once the host has drained borrowers and their outstanding work.
@@ -300,16 +299,16 @@ impl RetainedFile {
     pub fn into_reclaim(
         self,
         coordinator: &MutationCoordinatorState,
-    ) -> core::result::Result<RetainedFileReclaim, (Error, Self)> {
+    ) -> core::result::Result<RetainedNodeReclaim, (Error, Self)> {
         if self.mount != coordinator.mount() {
             return Err((Error::StaleReadContext, self));
         }
         if let Err(error) = coordinator.require_session_authority() {
             return Err((error, self));
         }
-        let version = coordinator.resource_version(MutationResource::inode(self.inode));
-        Ok(RetainedFileReclaim {
-            file: self,
+        let version = coordinator.resource_version(MutationResource::inode(self.node.inode()));
+        Ok(RetainedNodeReclaim {
+            owner: self,
             version,
             allocation: None,
         })
@@ -317,7 +316,8 @@ impl RetainedFile {
 
     /// Reads the retained payload up to EOF without resolving a namespace name or file ID.
     /// # Errors
-    /// Rejects obsolete mount or allocation authority, an invalid mapped range, or storage failure.
+    /// Rejects a node without a regular-file payload, obsolete mount or allocation authority,
+    /// an invalid mapped range, or storage failure.
     pub(in crate::volume) fn read(
         &self,
         volume: &mut EpochReadView<'_, '_>,
@@ -325,8 +325,11 @@ impl RetainedFile {
         out: &mut [u8],
         crypto: &mut dyn crate::protection::crypto::CryptographicOperation,
     ) -> Result<crate::ReadBytes> {
+        let NodeId::File(id) = self.node else {
+            return Err(Error::WrongInodeKind);
+        };
         let inode = self.load(volume)?.parse()?;
-        let file = crate::volume::node::FileNode::from_file_inode(self.file(), inode)?;
+        let file = crate::volume::node::FileNode::from_file_inode(id, inode)?;
         volume.read_file(&file, offset, out, crypto)
     }
 
@@ -342,7 +345,7 @@ impl RetainedFile {
             return Err(Error::StaleReadContext);
         }
         let raw = volume
-            .read_allocated_inode_record(self.inode)?
+            .read_allocated_inode_record(self.node.inode())?
             .ok_or(Error::InvalidInode)?;
         if raw.generation()? != self.generation {
             return Err(Error::InvalidInode);
@@ -350,7 +353,7 @@ impl RetainedFile {
         if let RetainedTracking::File(slot) = &self.tracking {
             let bytes = slot.read_image(volume)?;
             slot.context
-                .require_inode(&bytes, slot.block, slot.index, self.inode)?;
+                .require_inode(&bytes, slot.block, slot.index, self.node.inode())?;
         }
         LiveInodeRecord::retained(raw)
     }
@@ -383,10 +386,14 @@ impl RetainedSlot {
     /// Propagates a coordinate, allocation or lower read failure.
     fn read_image(&self, volume: &mut EpochReadView<'_, '_>) -> Result<Vec<u8>> {
         let width = volume.superblock.block_size();
-        volume.device.read_copied_mount_window(
-            width.offset_of(self.block)?,
+        let mut bytes = memory::repeated_vec(
+            0_u8,
             usize::try_from(width.bytes()).map_err(|_| Error::DeviceRange)?,
-        )
+        )?;
+        volume
+            .device
+            .read_metadata_exact_at(width.offset_of(self.block)?, &mut bytes)?;
+        Ok(bytes)
     }
 }
 
@@ -411,12 +418,22 @@ fn vacant_slot(
     let context = layout.context();
     let width = superblock.block_size();
     let mut result = None;
+    let mut scratch = memory::repeated_vec(
+        0_u8,
+        usize::try_from(width.bytes()).map_err(|_| Error::DeviceRange)?,
+    )?;
     layout.visit_blocks(volume, |volume, block| {
-        let bytes = volume.device.read_copied_mount_window(
-            width.offset_of(block)?,
-            usize::try_from(width.bytes()).map_err(|_| Error::DeviceRange)?,
-        )?;
-        let entries = orphan_block_entries(context, &bytes, block)?;
+        // Tracker edits journal a complete metadata block. Only the epoch's committed
+        // bytes can be reused; check every slot, including blocks after the first vacancy.
+        let bytes = if let Some(resident) = volume.device.resident_metadata_block(block, width) {
+            resident
+        } else {
+            volume
+                .device
+                .read_metadata_exact_at(width.offset_of(block)?, &mut scratch)?;
+            scratch.as_slice()
+        };
+        let entries = orphan_block_entries(context, bytes, block)?;
         let mut empty = None;
         for (index, entry) in entries.iter().enumerate() {
             let value = u32::from_le_bytes(*entry);
@@ -436,7 +453,7 @@ fn vacant_slot(
                     index,
                     context,
                 },
-                bytes,
+                bytes: memory::copied_slice(bytes)?,
             });
         }
         Ok(())
@@ -445,15 +462,16 @@ fn vacant_slot(
 }
 
 impl MutationResolvePass<'_, '_, '_> {
-    /// Removes the sole name of a regular file while retaining it.
+    /// Removes the sole name of a file, symbolic link or empty directory while retaining it.
     /// The supplied current name must still denote the previously opened allocation.
-    /// Only publishing the resulting durable mutation yields a RetainedFile.
+    /// Only publishing the resulting durable mutation yields a RetainedNode.
     /// An active orphan file takes priority over the fallback chain. A single journal
     /// commit publishes the directory edit, zero link count and recovery pointer.
     /// # Errors
-    /// Rejects an unsupported file, foreign mount, changed incarnation or name, non-final link,
+    /// Rejects the root, a nonempty directory, a write attribute for a node without file data,
+    /// an unsupported inode, foreign mount, changed incarnation or name, non-final link,
     /// invalid tracker or failure staging the inode, directory or recovery metadata.
-    pub fn retain_final_file_link(
+    pub fn retain_final_link(
         &mut self,
         parent: TransactionDirectory,
         name: &Ext4Name,
@@ -470,8 +488,14 @@ impl MutationResolvePass<'_, '_, '_> {
             if mount != expected.mount {
                 return Err(Error::StaleReadContext);
             }
-            let inode = expected.file.inode();
-            if pass.mutation.retained_file.is_some()
+            let inode = expected.node.inode();
+            if inode == InodeId::ROOT {
+                return Err(Error::CannotRemoveRoot);
+            }
+            if write_attribute.is_some() && !matches!(expected.node, NodeId::File(_)) {
+                return Err(Error::UnsupportedInodeMutation);
+            }
+            if pass.mutation.retained_node.is_some()
                 || pass.mutation.inode_updates.find(inode).is_some()
             {
                 return Err(Error::InvalidInode);
@@ -483,7 +507,12 @@ impl MutationResolvePass<'_, '_, '_> {
                 return Err(Error::StaleReadContext);
             }
             let _namespace = linked.namespace_mutation()?;
-            if linked.links_count() != Ext4LinkCount::ONE {
+            let is_directory = linked.kind() == InodeKind::Directory;
+            if is_directory {
+                if !pass.mutation.directory_is_empty(&linked)? {
+                    return Err(Error::DirectoryNotEmpty);
+                }
+            } else if linked.links_count() != Ext4LinkCount::ONE {
                 return Err(Error::UnsupportedInodeMutation);
             }
             let attribute = write_attribute
@@ -520,11 +549,15 @@ impl MutationResolvePass<'_, '_, '_> {
             pass.mutation
                 .inode_updates
                 .finish_retained_edit(edit, record)?;
-            pass.mutation.retained_file = Some(
+            if is_directory {
+                pass.mutation
+                    .decrement_directory_links(parent.inode(), pass.now)?;
+            }
+            pass.mutation.retained_node = Some(
                 Box::try_new(RetainedPublication::Owner {
-                    file: RetainedFile {
+                    owner: RetainedNode {
                         mount,
-                        inode,
+                        node: expected.node,
                         generation,
                         tracking,
                         attribute,
@@ -539,17 +572,21 @@ impl MutationResolvePass<'_, '_, '_> {
 
     /// Journals data, EOF, privilege retirement and any bound host attribute together.
     /// # Errors
-    /// Rejects a stale or multiply edited owner and propagates storage, policy,
-    /// quota, allocation and attribute failures before the change can be published.
+    /// Rejects a node without a regular-file payload or a stale or multiply edited owner, and
+    /// propagates storage, policy, quota, allocation and attribute failures before the change
+    /// can be published.
     pub fn write_retained_file(
         &mut self,
-        file: &RetainedFile,
+        file: &RetainedNode,
         offset: FileOffset,
         bytes: &[u8],
         times: RetainedWriteTimes,
     ) -> Result<()> {
+        let NodeId::File(id) = file.node else {
+            return Err(Error::WrongInodeKind);
+        };
         self.edit(|pass| {
-            if pass.mutation.inode_updates.find(file.inode).is_none() {
+            if pass.mutation.inode_updates.find(id.inode()).is_none() {
                 let record = file.load(&mut pass.mutation.volume)?;
                 if bytes.is_empty() {
                     return Ok(());
@@ -586,31 +623,32 @@ impl MutationResolvePass<'_, '_, '_> {
         })
     }
 
-    /// Stages one retirement batch after all stream I/O has drained. A continuation
+    /// Stages one retirement batch after all stream use has drained. A continuation
     /// belongs to the successor inode version and may run only after this batch publishes.
     /// None means the batch removes the tracker and retires the inode together.
     /// If durability is uncertain, discard the continuation and let mount recovery resume.
     /// # Errors
     /// Rejects stale ownership, malformed allocation or tracker data and staging failures.
-    pub fn reclaim_retained_file(
+    pub fn reclaim_retained_node(
         &mut self,
-        reclaim: &RetainedFileReclaim,
-    ) -> Result<Option<RetainedFileReclaim>> {
+        reclaim: &RetainedNodeReclaim,
+    ) -> Result<Option<RetainedNodeReclaim>> {
         self.edit(|pass| {
-            let file = &reclaim.file;
-            if pass.mutation.retained_file.is_some()
-                || pass.mutation.inode_updates.find(file.inode).is_some()
+            let owner = &reclaim.owner;
+            let inode = owner.node.inode();
+            if pass.mutation.retained_node.is_some()
+                || pass.mutation.inode_updates.find(inode).is_some()
             {
                 return Err(Error::StaleReadContext);
             }
-            pass.mutation.retained_file = Some(
+            pass.mutation.retained_node = Some(
                 Box::try_new(RetainedPublication::Reclaim {
-                    inode: file.inode,
+                    inode,
                     version: reclaim.version,
                 })
                 .map_err(|_| Error::OutOfMemory)?,
             );
-            let mut payload = file.load(&mut pass.mutation.volume)?;
+            let mut payload = owner.load(&mut pass.mutation.volume)?;
             let superblock = pass.mutation.volume.superblock;
             // A single block cannot span groups or require pruning a separate extent node.
             // Larger trees use the same group, depth and secure-erasure credits as replay.
@@ -635,12 +673,12 @@ impl MutationResolvePass<'_, '_, '_> {
                     pass.mutation
                         .inode_updates
                         .insert(StagedInodeRecord::Recovering(orphan))?;
-                    return Ok(Some(RetainedFileReclaim {
-                        file: RetainedFile {
-                            mount: file.mount,
-                            inode: file.inode,
-                            generation: file.generation,
-                            tracking: file.tracking,
+                    return Ok(Some(RetainedNodeReclaim {
+                        owner: RetainedNode {
+                            mount: owner.mount,
+                            node: owner.node,
+                            generation: owner.generation,
+                            tracking: owner.tracking,
                             attribute: None,
                         },
                         version: reclaim.version.next()?,
@@ -653,11 +691,11 @@ impl MutationResolvePass<'_, '_, '_> {
                 };
                 payload = LiveInodeRecord::retained(raw)?;
             }
-            match &file.tracking {
+            match &owner.tracking {
                 RetainedTracking::File(slot) => {
                     let mut bytes = slot.read_image(&mut pass.mutation.volume)?;
                     slot.context
-                        .remove(&mut bytes, slot.block, slot.index, file.inode)?;
+                        .remove(&mut bytes, slot.block, slot.index, inode)?;
                     pass.mutation.stage_retained_tracker_write(slot, bytes)?;
                 }
                 RetainedTracking::Chain => pass.mutation.splice_chain(payload.raw())?,

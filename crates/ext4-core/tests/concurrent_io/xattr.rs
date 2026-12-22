@@ -161,9 +161,7 @@ fn check_committed_single_extent_attribute(name: &[u8], length: usize) -> Result
             &fixture.epoch,
             &mut fixture.cache,
         )?;
-    let ordered = fixture.disk.sequence(ready.start())?;
-    let payloads = fixture.disk.transfer(ordered.submit())?;
-    let payloads = fixture.disk.sequence(payloads)?;
+    let payloads = fixture.disk.sequence(ready.start())?;
     let commit = fixture.disk.transfer(payloads.submit())?;
     let durability = fixture.disk.transfer(commit.submit())?;
     let (request, pending) = durability.submit();
@@ -555,37 +553,35 @@ fn attribute_value_initializers_write_each_block_once_and_zero_the_tail() -> Res
             &mut fixture.cache,
         )?;
 
-    let mut sequence = prepared.start();
-    let mut offsets = Vec::new();
-    for index in 0..3 {
-        let StorageRequestSequenceStep::Submit { request, suspended } = sequence.advance() else {
-            return Err(Error::DeviceIo);
-        };
-        let StorageRequest::Write { offset, buffer, .. } = &request else {
-            return Err(Error::DeviceIo);
-        };
-        assert_eq!(request.target(), StorageTarget::Filesystem);
-        assert!(!offsets.contains(offset));
-        offsets.push(*offset);
-        assert_eq!(buffer.len(), width);
-        let start = index * width;
-        let end = (start + width).min(value.len());
-        let expected = value.get(start..end).ok_or(Error::DeviceRange)?;
-        assert_eq!(buffer.get(..expected.len()), Some(expected));
-        assert!(
-            buffer
-                .get(expected.len()..)
-                .ok_or(Error::DeviceRange)?
-                .iter()
-                .all(|&byte| byte == 0)
-        );
-        sequence = suspended.complete(fixture.disk.complete(request)?)?;
-    }
-    let StorageRequestSequenceStep::Finished(ordered) = sequence.advance() else {
+    let StorageRequestSequenceStep::Submit { request, suspended } = prepared.start().advance()
+    else {
         return Err(Error::DeviceIo);
     };
-    let payloads = fixture.disk.transfer(ordered.submit())?;
-    let payloads = fixture.disk.sequence(payloads)?;
+    let StorageRequest::Write {
+        target: StorageTarget::Filesystem,
+        offset,
+        buffer,
+    } = &request
+    else {
+        return Err(Error::DeviceIo);
+    };
+    assert!(
+        offset
+            .get()
+            .is_multiple_of(u64::from(fixture.epoch.geometry().block_size().bytes()))
+    );
+    assert_eq!(buffer.len(), 3 * width);
+    assert_eq!(buffer.get(..value.len()), Some(value.as_slice()));
+    assert!(
+        buffer
+            .get(value.len()..)
+            .ok_or(Error::DeviceRange)?
+            .iter()
+            .all(|&byte| byte == 0)
+    );
+    let sequence = suspended.complete(fixture.disk.complete(request)?)?;
+    let journal = fixture.disk.filesystem_fence(sequence)?;
+    let payloads = fixture.disk.sequence(journal)?;
     let commit = fixture.disk.transfer(payloads.submit())?;
     let durability = fixture.disk.transfer(commit.submit())?;
     let (flush, pending) = durability.submit();
@@ -672,11 +668,8 @@ fn absent_removal_keeps_the_large_value_inode_without_ordered_writes() -> Result
             &mut fixture.cache,
         )?;
     // The status-time edit still commits, but no value payload needs an ordered write.
-    let prior_effects = fixture.disk.storage_effects;
-    let ordered = fixture.disk.sequence(prepared.start())?;
-    assert_eq!(fixture.disk.storage_effects, prior_effects);
-    let payloads = fixture.disk.transfer(ordered.submit())?;
-    let payloads = fixture.disk.sequence(payloads)?;
+    let journal = fixture.disk.filesystem_fence(prepared.start())?;
+    let payloads = fixture.disk.sequence(journal)?;
     let commit = fixture.disk.transfer(payloads.submit())?;
     let durability = fixture.disk.transfer(commit.submit())?;
     let (flush, pending) = durability.submit();

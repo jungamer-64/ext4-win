@@ -4,7 +4,7 @@
 //! authenticates its preceding records with CRC32C seeded at zero. Its checksum and trailing
 //! padding are excluded. CRC accumulation restarts after each tail. Bytes beyond the last valid
 //! tail have no recovery authority; consumers must authenticate their reread before using data.
-use super::{BlockSize, JournalSequence, disk_offset, ext4_crc32c, le_u16, le_u32};
+use super::{BlockSize, JournalSequence, crc32c, disk_offset, le_u16, le_u32};
 use crate::disk_format::{
     extent::{Extent, LogicalBlock, parse_extent},
     inode::InodeId,
@@ -450,7 +450,7 @@ impl FrameAuthenticator {
                 }
             }
             if tag == Tag::Tail {
-                crc = ext4_crc32c(crc, record.encoded.get(..8).ok_or(Error::JournalCorrupt)?);
+                crc = crc32c(crc, record.encoded.get(..8).ok_or(Error::JournalCorrupt)?);
                 if le_u32(value, disk_offset(0))? != self.expected.get()
                     || le_u32(value, disk_offset(4))? != crc
                 {
@@ -468,7 +468,7 @@ impl FrameAuthenticator {
                 });
                 self.framing = Framing::Records(0);
             } else {
-                crc = ext4_crc32c(crc, record.encoded);
+                crc = crc32c(crc, record.encoded);
                 self.framing = Framing::Records(crc);
                 if tag.is_delta() {
                     self.records = self

@@ -503,10 +503,11 @@ fn replace_open_target(source: &Path, target: &Path, action: Detach) -> io::Resu
     )
 }
 
-/// Submits the disposition through one of two handles for the same file object.
+/// Submits the disposition through one of two handles for the same file object. Directories
+/// open only with `FILE_FLAG_BACKUP_SEMANTICS` in `open_flags`.
 /// # Errors
 /// Reports a failed native operation, premature name reuse, or missing unlink at Cleanup.
-fn unlink_open_target(path: &Path) -> io::Result<()> {
+fn unlink_open_target(path: &Path, open_flags: u32) -> io::Result<()> {
     use std::os::windows::{fs::OpenOptionsExt, io::IntoRawHandle};
     use windows_sys::{
         Wdk::Storage::FileSystem::{
@@ -514,7 +515,10 @@ fn unlink_open_target(path: &Path) -> io::Result<()> {
         },
         Win32::Storage::FileSystem::DELETE,
     };
-    let issuer = OpenOptions::new().access_mode(DELETE).open(path)?;
+    let issuer = OpenOptions::new()
+        .access_mode(DELETE)
+        .custom_flags(open_flags)
+        .open(path)?;
     let result = (|| {
         let duplicate = super::FileHandle {
             raw: Some(issuer.try_clone()?.into_raw_handle()),
@@ -583,7 +587,7 @@ fn detach_mapped_file(target: &Path, source: &Path, action: Detach) -> io::Resul
     let edit = (|| {
         match action {
             Detach::Unlink => {
-                unlink_open_target(target)?;
+                unlink_open_target(target, 0)?;
                 create_peer(target)?;
             }
             Detach::Rename | Detach::Link => {
@@ -621,6 +625,44 @@ fn detach_mapped_file(target: &Path, source: &Path, action: Detach) -> io::Resul
     super::remove_namespace_link(target)
 }
 
+/// Checks that a directory's name is reusable once the issuer closes, while another handle
+/// still observes the unlinked directory rather than its successor.
+/// # Errors
+/// Returns native failures, a name held by the surviving handle, or a changed identity.
+fn detach_open_directory(target: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    };
+    const FILE_INTERNAL_INFORMATION: i32 = 6;
+    let identity = |file: &super::FileHandle| {
+        super::file_information_query(file, FILE_INTERNAL_INFORMATION, 8, 0)
+    };
+    fs::create_dir(target)?;
+    let survivor =
+        super::FileHandle::open(target, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)?;
+    let result = (|| {
+        let original = identity(&survivor)?;
+        unlink_open_target(target, FILE_FLAG_BACKUP_SEMANTICS)?;
+        if target.try_exists()? {
+            return Err(io::Error::other(
+                "surviving directory handle kept the deleted name",
+            ));
+        }
+        fs::create_dir(target)?;
+        let successor =
+            super::FileHandle::open(target, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)?;
+        let replaced = completed(identity(&successor), successor.close())?;
+        if identity(&survivor)? != original || replaced == original {
+            return Err(io::Error::other(
+                "unlinked directory handle lost its original identity",
+            ));
+        }
+        Ok(())
+    })();
+    completed(result, survivor.close())?;
+    fs::remove_dir(target)
+}
+
 /// Exercises POSIX namespace operations without backup intent on a disposable writable directory.
 /// # Errors
 /// Returns missing volume capability, native I/O, mapping, replacement or cleanup failure.
@@ -643,5 +685,6 @@ pub fn verify_posix_namespace(directory: &Path) -> io::Result<()> {
         detach_mapped_file(&target, &source, action)
             .map_err(|error| io::Error::other(format!("{action:?} failed with {error}")))?;
     }
-    Ok(())
+    detach_open_directory(&directory.join("posix-directory"))
+        .map_err(|error| io::Error::other(format!("directory unlink failed with {error}")))
 }

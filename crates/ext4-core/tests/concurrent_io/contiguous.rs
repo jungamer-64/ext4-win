@@ -692,7 +692,7 @@ fn fresh_contiguous_blocks_are_zeroed_in_order_before_the_flush() -> Result<()> 
                 (0, 65_536)
             }
         );
-        for relative in (start..end).step_by(4096) {
+        {
             let StorageRequestSequenceStep::Submit { request, suspended } = writes.advance() else {
                 return Err(Error::DeviceIo);
             };
@@ -705,24 +705,14 @@ fn fresh_contiguous_blocks_are_zeroed_in_order_before_the_flush() -> Result<()> 
                 return Err(Error::DeviceIo);
             };
             assert_eq!(
-                storage.physical().get().checked_add(relative),
+                storage.physical().get().checked_add(start),
                 Some(offset.get())
             );
-            assert_eq!(buffer.len(), 4096);
+            assert_eq!(u64::try_from(buffer.len()).ok(), end.checked_sub(start));
             assert!(buffer.iter().all(|byte| *byte == 0));
             writes = suspended.complete(fixture.disk.complete(request)?)?;
         }
-        let StorageRequestSequenceStep::Finished(ordered) = writes.advance() else {
-            return Err(Error::DeviceIo);
-        };
-        let (flush, pending) = ordered.submit();
-        assert!(matches!(
-            flush,
-            StorageRequest::Flush {
-                target: StorageTarget::Filesystem
-            }
-        ));
-        let _payloads = pending.complete(fixture.disk.complete(flush)?)?;
+        let _payloads = fixture.disk.filesystem_fence(writes)?;
     }
     Ok(())
 }

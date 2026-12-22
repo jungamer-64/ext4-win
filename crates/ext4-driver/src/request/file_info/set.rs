@@ -324,7 +324,7 @@ impl PendingDispositionDeletion {
     ) -> DriverResult<()> {
         if self.pending.target_ref().retained_origin().is_some() {
             let exclusion = exclusion.ok_or(DriverError::InternalInvariantViolation)?;
-            return operations.arm_retained_file_delete(self.open.fcb, self.pending, exclusion);
+            return operations.arm_retained_delete(self.open.fcb, self.pending, exclusion);
         }
         operations.set_file_delete_pending(self.open.fcb, self.pending);
         Ok(())
@@ -462,6 +462,20 @@ fn decode_set_file_plan(
                 | SetFileOperation::DispositionEx => {}
                 _ => return Err(DriverError::NotSupported),
             }
+        }
+        // These edit the inode through its namespace identity. Paging extension reaches a
+        // stream independently of the handle's lifetime.
+        if active.data_io_kind() == DataIoKind::Handle
+            && matches!(
+                stack.operation(),
+                SetFileOperation::Basic
+                    | SetFileOperation::KnownFolder
+                    | SetFileOperation::CaseSensitive
+                    | SetFileOperation::Resize
+                    | SetFileOperation::Allocation
+            )
+        {
+            opened_file.require_linked()?;
         }
         let plan = match stack.operation() {
             SetFileOperation::Basic => {
@@ -877,16 +891,15 @@ fn apply_set_file_plan(
                 *continuation.pending_disposition = Some(pending);
                 SetFileResolution::PrepareDeletion { fcb, node, check }
             } else {
-                let directory = pending.with_origin(request, |opened| {
-                    if let NodeId::Directory(directory) = node {
-                        opened.mark_directory_watch_deleted();
-                        Some(directory)
-                    } else {
-                        None
-                    }
-                })?;
+                pending.with_origin(request, |_opened| ())?;
+                // An early unlink can still be refused here, which must not end any watch.
                 pending.publish(operations, continuation.oplock_mutation)?;
-                if let Some(directory) = directory {
+                if let NodeId::Directory(directory) = node {
+                    request.with_active(|active| {
+                        OpenedObject::decode(active.current_stack()?.file_object()?)?
+                            .mark_directory_watch_deleted();
+                        Ok::<_, DriverError>(())
+                    })?;
                     operations.directory_disposition_accepted(directory);
                 }
                 SetFileResolution::Complete(IrpCompletion::EMPTY)
@@ -1410,17 +1423,19 @@ fn disposition_plan(
                 return Err(DriverError::NotSupported);
             }
             let readonly = readonly.bind(opened.file_attributes_write_access());
-            let (pending, check) = match (opened.node(), request.action) {
-                (NodeId::File(_), FileDispositionAction::Posix { force_image, .. }) => {
+            let is_file = matches!(opened.node(), NodeId::File(_));
+            let (pending, check) = match request.action {
+                FileDispositionAction::Posix { force_image, .. } => {
                     let location = opened.location();
                     let OpenedLocation::DirectoryEntry { parent, name } = &*location else {
                         return Err(DriverError::CannotDelete);
                     };
                     let origin = read.open_retained_link_identity(*parent, name)?;
                     let pending = opened.prepare_posix_deletion(origin, readonly)?;
-                    (pending, force_image.then_some(DeletionCheck::Image))
+                    let check = (force_image && is_file).then_some(DeletionCheck::Image);
+                    (pending, check)
                 }
-                (node, _) => {
+                FileDispositionAction::Keep | FileDispositionAction::Delete(_) => {
                     let pending = match request.target {
                         FileDispositionTarget::Mutable => {
                             PendingFileDeletion::try_from_disposition(&opened.location())?
@@ -1429,10 +1444,7 @@ fn disposition_plan(
                             PendingFileDeletion::try_from_delete_on_close(&opened.location())?
                         }
                     };
-                    (
-                        pending,
-                        matches!(node, NodeId::File(_)).then_some(DeletionCheck::Full),
-                    )
+                    (pending, is_file.then_some(DeletionCheck::Full))
                 }
             };
             Ok(OrdinarySetFilePlan::Disposition(
@@ -1722,7 +1734,7 @@ impl PreparedNamespaceDestination {
         let mut publication = None;
         if *policy == OpenTargetPolicy::PreserveStream {
             let origin = mutation.open_retained_link_identity(parent, existing_name)?;
-            if !origin.matches_allocation(*file, metadata.allocation_generation()) {
+            if !origin.matches_allocation(node, metadata.allocation_generation()) {
                 return Err(DriverError::CannotDelete);
             }
             let location = OpenedLocation::try_directory_entry(parent, existing_name)?;
@@ -2993,6 +3005,7 @@ fn namespace_target_parent(
             if target.volume() != source.volume() {
                 return Err(DriverError::NotSameDevice);
             }
+            OpenedObject::decode(file_object)?.require_linked()?;
             Ok(Some(target.id()))
         }
     }

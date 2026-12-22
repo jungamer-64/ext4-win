@@ -117,9 +117,9 @@ impl StagedInodes {
     /// Rejects a different allocation, non-orphan predecessor or overlapping edit.
     pub(super) fn edit_retained(
         &mut self,
-        owner: &super::RetainedFile,
+        owner: &super::RetainedNode,
     ) -> Result<(InodeEdit, LiveInodeRecord)> {
-        let id = owner.file().inode();
+        let id = owner.node().inode();
         let (position, slot) = self
             .records
             .iter_mut()
@@ -135,7 +135,7 @@ impl StagedInodes {
         if !matches!(slot.admission, InodeEditAdmission::Available)
             || !owner
                 .origin()
-                .matches_allocation(owner.file(), raw.generation()?)
+                .matches_allocation(owner.node(), raw.generation()?)
         {
             return Err(Error::InvalidInode);
         }

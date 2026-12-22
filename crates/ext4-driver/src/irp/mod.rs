@@ -61,9 +61,8 @@ pub(crate) use stack::*;
 #[cfg(not(test))]
 pub(crate) use notification::{FileLockCompletion, ext4win_complete_file_lock};
 
-#[cfg(not(test))]
-pub(crate) use cancel::ActiveCancelDestination;
-pub(crate) use cancel::ActiveCancelEnvelope;
+pub(crate) use cancel::CancelEnvelope;
+use cancel::{CancelDestination, CancelTarget, PendingInbox};
 
 #[cfg(test)]
 use create::{

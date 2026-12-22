@@ -156,7 +156,10 @@ pub(super) fn query_file_information(
             }
             QueryFileInformationClass::CaseSensitive => {
                 let directory = match opened_file.node() {
-                    NodeId::Directory(_) => Some(OpenedDirectory::decode(file_object)?.id()),
+                    NodeId::Directory(_) => {
+                        opened_file.require_linked()?;
+                        Some(OpenedDirectory::decode(file_object)?.id())
+                    }
                     NodeId::File(_) | NodeId::Symlink(_) => None,
                 };
                 return Ok(QueryFilePlan::CaseSensitive { length, directory });
@@ -244,7 +247,7 @@ pub(super) fn query_file_information(
                     pack_alternate_name(active.buffered_output(length)?, units)
                 });
             }
-            let name = volume_relative_name(read, &node, &location)?;
+            let name = volume_relative_name(read, volume.names(), &node, &location)?;
             return request.with_active(|active| {
                 let buffer = active.buffered_output(length)?;
                 pack_name_information(buffer, name.as_slice())?.completion()
@@ -264,7 +267,7 @@ pub(super) fn query_file_information(
                 let ea_size = crate::request::ea::information_size_from_xattrs(&xattrs)?;
                 (metadata, ea_size)
             };
-            let name = volume_relative_name(read, &node, &location)?;
+            let name = volume_relative_name(read, volume.names(), &node, &location)?;
             let snapshot = AllFileInformation {
                 metadata,
                 deletion,
@@ -285,7 +288,13 @@ pub(super) fn query_file_information(
         }
     };
     if information_class == QueryFileInformationClass::KnownFolder {
-        let folder = crate::metadata::KnownFolder::load(read, node.id())?;
+        let folder = match &node {
+            OpenedInode::Linked(node) => crate::metadata::KnownFolder::load(read, *node)?,
+            // Only directories store a classification; other nodes decode its absence.
+            OpenedInode::Retained(_) => {
+                crate::metadata::KnownFolder::from_xattrs(node.observe(read)?.parts().1)?
+            }
+        };
         return request.with_active(|active| {
             fixed_record_writer(active.buffered_output(length)?, 4)?
                 .write_u32(WireOffset::new(0), folder.raw())?;
@@ -411,6 +420,9 @@ fn query_hard_link_information(
     read: &mut impl CommittedReadPass,
 ) -> DriverResult<IrpCompletion> {
     let links = match target {
+        OpenedInode::Retained(loan) if matches!(loan.owner().node(), NodeId::Directory(_)) => {
+            return Err(DriverError::FileIsDirectory);
+        }
         OpenedInode::Retained(_) => WindowsHardLinks {
             entries: DriverVec::new(),
         },
@@ -1344,7 +1356,8 @@ fn pack_attribute_tag_information(
 /// Returns namespace corruption, storage, projection, or allocation errors. An inode without a
 /// reachable Windows name cannot supply a path.
 fn volume_relative_name(
-    read: &mut impl CommittedReadPass,
+    read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
+    names: &crate::namespace::NameIndex,
     source: &OpenedInode<'_>,
     location: &OpenedLocation,
 ) -> DriverResult<DriverVec<u16>> {
@@ -1359,7 +1372,7 @@ fn volume_relative_name(
                 components
                     .try_push_owned(WindowsName::from_ext4(name)?)
                     .map_err(|error| error.into_parts().0)?;
-                return directory_relative_name(read, *parent, components);
+                return directory_relative_name(read, names, *parent, components);
             }
             // Admit the parent before name projection without retaining its parsed storage.
             let parent_id = read.load_directory(*parent)?.id();
@@ -1367,7 +1380,7 @@ fn volume_relative_name(
             let child = match read.lookup_child(parent_id, name)? {
                 ChildLookup::Found(child) if *child.node() == node => child,
                 ChildLookup::Found(_) | ChildLookup::Special(_) | ChildLookup::NotFound => {
-                    return node_relative_name(read, node);
+                    return node_relative_name(read, names, node);
                 }
             };
             let child_name = if child.name() == name {
@@ -1382,9 +1395,9 @@ fn volume_relative_name(
             components
                 .try_push_owned(child_name)
                 .map_err(|error| error.into_parts().0)?;
-            directory_relative_name(read, *parent, components)
+            directory_relative_name(read, names, *parent, components)
         }
-        OpenedLocation::FileReference(_) => node_relative_name(read, node),
+        OpenedLocation::FileReference(_) => node_relative_name(read, names, node),
     }
 }
 
@@ -1393,11 +1406,14 @@ fn volume_relative_name(
 /// Returns namespace, storage, projection, or allocation errors, or not-supported when no link
 /// has a Windows-representable path.
 fn node_relative_name(
-    read: &mut impl CommittedReadPass,
+    read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
+    names: &crate::namespace::NameIndex,
     node: NodeId,
 ) -> DriverResult<DriverVec<u16>> {
     match node {
-        NodeId::Directory(directory) => directory_relative_name(read, directory, DriverVec::new()),
+        NodeId::Directory(directory) => {
+            directory_relative_name(read, names, directory, DriverVec::new())
+        }
         NodeId::File(_) | NodeId::Symlink(_) => {
             let target = HardLinkNodeId::try_from(node)
                 .map_err(|_| DriverError::InternalInvariantViolation)?;
@@ -1407,7 +1423,7 @@ fn node_relative_name(
                     .entries()
                     .iter()
                     .map(|link| (link.parent(), link.name())),
-                |parent, components| directory_relative_name(read, parent, components),
+                |parent, components| directory_relative_name(read, names, parent, components),
             )
         }
     }
@@ -1445,7 +1461,8 @@ fn first_reachable_link<'a, Parent>(
 /// Returns an error for cyclic ancestry, a malformed parent relation, unavailable storage,
 /// unrepresentable names, or allocation failure.
 fn directory_relative_name(
-    read: &mut impl CommittedReadPass,
+    read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
+    names: &crate::namespace::NameIndex,
     mut directory: DirectoryNodeId,
     mut components: DriverVec<WindowsName>,
 ) -> DriverResult<DriverVec<u16>> {
@@ -1455,7 +1472,7 @@ fn directory_relative_name(
             return Err(ext4_core::Error::InvalidDirectoryEntry.into());
         }
         visited.try_push(directory)?;
-        let parent = crate::namespace::directory_parent(read, directory)?;
+        let parent = names.query_parent(read, directory)?;
         components
             .try_push_owned(parent.name)
             .map_err(|error| error.into_parts().0)?;

@@ -49,24 +49,24 @@ impl AdmissionNotification {
         }
     }
 
-    /// Projects one admission predicate while its phase transition lock is held.
+    /// Sets or resets the event while the owner holds its notification lock.
     #[cfg_attr(
         not(test),
         expect(
             unsafe_code,
-            reason = "the retaining owner serializes event projection with phase transitions"
+            reason = "the retaining owner serializes event resets with all wakeups"
         )
     )]
     pub(super) fn publish(&self, signaled: bool) {
         #[cfg(not(test))]
         if signaled {
             unsafe {
-                // SAFETY: The shared owner retains this initialized event under its transition lock.
+                // SAFETY: The shared owner retains this initialized event under its notification lock.
                 super::ffi::KeSetEvent(self.event.get(), 0, 0);
             }
         } else {
             unsafe {
-                // SAFETY: The same transition lock serializes reset against notification publication.
+                // SAFETY: The same notification lock serializes reset against notification publication.
                 wdk_sys::ntddk::KeClearEvent(self.event.get());
             }
         }

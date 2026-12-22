@@ -861,7 +861,7 @@ impl ReceivedIrp {
         }
         #[cfg(not(test))]
         unsafe {
-            // SAFETY: No CSQ capture or cancel routine is installed. The caller retains the
+            // SAFETY: No pending capture or cancel routine is installed. The caller retains the
             // lower route through this consuming call; the I/O Manager then owns the IRP.
             forward_unpended_irp(_lower.as_ptr(), self.target.into_raw_irp())
         }
@@ -966,7 +966,7 @@ unsafe extern "system" {
     fn ext4win_stream_mdl_queue(file: *mut wdk_sys::FILE_OBJECT) -> *mut c_void;
 }
 
-/// Prepared IRP ready to transfer into the cancel-safe queue.
+/// Prepared IRP ready to transfer into the pending queue.
 #[derive(Debug)]
 #[must_use]
 pub(super) struct PendingIrp {
@@ -1032,9 +1032,9 @@ pub(crate) struct OwnedIrp {
     target: DispatchTarget,
     /// Request capture removed exactly once from `DriverContext[0]` with queue ownership.
     context: QueueContextOwnership,
-    /// Active cancel-routine ownership after exclusive CSQ removal.
+    /// Cancel-routine ownership until native delegation or terminal completion.
     #[cfg(not(test))]
-    active_cancellation: Option<cancel::ActiveCancellation>,
+    cancel_registration: Option<cancel::CancelRegistration>,
 }
 
 /// Top-level IRP context retained while an external FsRtl package owns completion routing.
@@ -1066,7 +1066,7 @@ impl DelegatedIrp {
             target: self.target,
             notification: self.notification,
             context: self.context,
-            active_cancellation: None,
+            cancel_registration: None,
         }
     }
 }
@@ -1423,10 +1423,10 @@ impl OwnedIrp {
             #[cfg(not(test))]
             notification,
             #[cfg(not(test))]
-            active_cancellation,
+            cancel_registration,
         } = self;
         #[cfg(not(test))]
-        drop(active_cancellation);
+        drop(cancel_registration);
         drop(context);
         target.irp.write_status_block(IrpCompletion::EMPTY);
         PreparedPnpForward {
@@ -1442,11 +1442,11 @@ impl OwnedIrp {
     /// Takes queue context and terminal completion authority from one exclusively removed IRP.
     /// # Safety
     ///
-    /// `irp` must be a live IRP exclusively removed from this device's CSQ with its queue context
+    /// `irp` must be a live IRP exclusively removed from this device's FIFO with its queue context
     /// still published.
     #[expect(
         unsafe_code,
-        reason = "an IRP removed from the cancel-safe queue arrives as a raw pointer whose exclusive ownership only the caller can attest"
+        reason = "an IRP removed from the pending queue arrives as a raw pointer whose exclusive ownership only the caller can attest"
     )]
     pub(super) unsafe fn from_queued_raw(
         device: KernelDevice,
@@ -1461,13 +1461,27 @@ impl OwnedIrp {
                 .bugcheck();
         };
         let context = irp.take_queue_context();
+        #[cfg(not(test))]
+        let cancel_registration = match &context {
+            QueueContextOwnership::Captured(_) => {
+                // SAFETY: Only dispatch can publish a nonterminal capture, always
+                // with a registration. Actor selection transfers it exactly once.
+                Some(unsafe { cancel::CancelRegistration::from_queue(irp) })
+            }
+            QueueContextOwnership::Finalize(_) => None,
+        };
+        #[cfg(not(test))]
+        let notification = match &context {
+            QueueContextOwnership::Captured(captured) => notification.bind(captured.prepared()),
+            QueueContextOwnership::Finalize(_) => notification,
+        };
         Self {
             target: DispatchTarget { device, irp },
             context,
             #[cfg(not(test))]
             notification,
             #[cfg(not(test))]
-            active_cancellation: None,
+            cancel_registration,
         }
     }
 
@@ -1496,21 +1510,21 @@ impl OwnedIrp {
         PendingIrpLease { owner: self }
     }
 
-    /// Installs the active cancellation token after this IRP leaves the CSQ.
+    /// Restores cancellation when native delegation returns its IRP.
     #[cfg(not(test))]
     #[expect(
         unsafe_code,
-        reason = "installing a cancel routine writes the IRP's native cancellation fields, which exclusive CSQ removal hands to this owner"
+        reason = "installing a cancel routine writes the IRP's native cancellation fields, after a delegate returns exclusive authority"
     )]
-    pub(crate) fn install_active_cancellation(&mut self, envelope: NonNull<ActiveCancelEnvelope>) {
-        if self.active_cancellation.is_some() {
+    pub(crate) fn restore_cancel_registration(&mut self, envelope: NonNull<CancelEnvelope>) {
+        if self.cancel_registration.is_some() {
             crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                 .bugcheck();
         }
-        self.active_cancellation = Some(unsafe {
-            // SAFETY: Exclusive CSQ removal grants this owner the sole right to install a cancel
+        self.cancel_registration = Some(unsafe {
+            // SAFETY: Return from native delegation grants this owner the sole right to install a cancel
             // routine, and the selected envelope is stable until this token is dropped.
-            cancel::ActiveCancellation::install(self.target.irp.as_ptr(), envelope)
+            cancel::CancelRegistration::install(self.target.irp.as_ptr(), envelope)
         });
     }
 
@@ -1525,7 +1539,7 @@ impl OwnedIrp {
 
     /// Removes driver cancel authority and transfers the raw IRP to an external FsRtl package.
     ///
-    /// The cancel spin lock in `ActiveCancellation::drop` linearizes this handoff after any
+    /// The cancel spin lock in `CancelRegistration::drop` linearizes this handoff after any
     /// already-selected callback has finished. The returned value retains request capture but has
     /// no terminal completion authority until its matching external callback reclaims it.
     #[cfg(not(test))]
@@ -1535,9 +1549,9 @@ impl OwnedIrp {
             context,
             #[cfg(not(test))]
             notification,
-            active_cancellation,
+            cancel_registration,
         } = self;
-        drop(active_cancellation);
+        drop(cancel_registration);
         DelegatedIrp {
             target,
             context,
@@ -1561,10 +1575,10 @@ impl OwnedIrp {
             #[cfg(not(test))]
             notification,
             #[cfg(not(test))]
-            active_cancellation,
+            cancel_registration,
         } = self;
         #[cfg(not(test))]
-        drop(active_cancellation);
+        drop(cancel_registration);
         drop(context);
         target.irp.write_status_block(completion);
         PreparedIrpCompletion {
@@ -1601,10 +1615,10 @@ impl OwnedIrp {
             #[cfg(not(test))]
             notification,
             #[cfg(not(test))]
-            active_cancellation,
+            cancel_registration,
         } = self;
         #[cfg(not(test))]
-        drop(active_cancellation);
+        drop(cancel_registration);
         drop(context);
         if let Ok(
             CreateCompletion::Handle(_, grant) | CreateCompletion::OplockBreakInProgress(_, grant),
@@ -1668,10 +1682,10 @@ impl OwnedIrp {
             #[cfg(not(test))]
             notification,
             #[cfg(not(test))]
-            active_cancellation,
+            cancel_registration,
         } = self;
         #[cfg(not(test))]
-        drop(active_cancellation);
+        drop(cancel_registration);
         let notifier = unsafe {
             // SAFETY: Registration decoded the notifier from the mounted VCB kept live by this
             // consumed pending IRP.
@@ -1728,10 +1742,10 @@ impl OwnedIrp {
                 #[cfg(not(test))]
                 notification,
                 #[cfg(not(test))]
-                active_cancellation,
+                cancel_registration,
             } = owned;
             #[cfg(not(test))]
-            drop(active_cancellation);
+            drop(cancel_registration);
             drop(context);
             #[cfg(not(test))]
             let completion = notification.for_file_lock();
@@ -1768,10 +1782,10 @@ impl OwnedIrp {
                 #[cfg(not(test))]
                 notification,
                 #[cfg(not(test))]
-                active_cancellation,
+                cancel_registration,
             } = owned;
             #[cfg(not(test))]
-            drop(active_cancellation);
+            drop(cancel_registration);
             drop(context);
             #[cfg(not(test))]
             drop(notification);
@@ -1789,7 +1803,7 @@ impl OwnedIrp {
     unsafe_code,
     reason = "the owner wraps a raw IRP pointer, so moving unique completion authority across reactor and worker threads needs an explicit Send assertion"
 )]
-// SAFETY: After CSQ removal, this unique completion authority moves between the reactor and
+// SAFETY: After actor selection, this unique completion authority moves between the reactor and
 // driver-owned completion or cache-worker envelopes. Capture converts requestor-context inputs
 // before queueing; cache workers borrow only captured system mappings while retaining this owner.
 unsafe impl Send for OwnedIrp {}
@@ -1803,7 +1817,7 @@ unsafe impl Send for OwnedIrp {}
 pub(crate) struct PreparedIrpCompletion {
     /// Advisory volume event delivered by the terminal worker before it releases the IRP.
     volume_event: Option<crate::kernel::volume_event::VolumeNotification>,
-    /// Pre-admitted worker slot retained through upper completion callbacks.
+    /// Pre-admitted notification slot retained through publication.
     #[cfg(not(test))]
     notification: super::notification::IrpNotification,
     /// Live IRP whose status and auxiliary buffer have already been published.
@@ -1818,7 +1832,7 @@ pub(crate) struct PreparedIrpCompletion {
 pub(crate) struct PreparedPnpForward {
     /// Captured original IRP and retained route transferred together to the native worker.
     submission: PnpSubmission,
-    /// Sole terminal worker reservation, acquired before CSQ admission.
+    /// Sole terminal worker reservation, acquired before actor admission.
     #[cfg(not(test))]
     notification: super::notification::IrpNotification,
 }
@@ -1897,7 +1911,7 @@ impl PreparedIrpCompletion {
         ));
         self
     }
-    /// Transfers terminal notification to the preallocated PASSIVE_LEVEL worker.
+    /// Transfers prepared status to the reserved callback outside the actor.
     ///
     /// The reactor has already released actor borrows and the top-level handle lane. Upper
     /// completion callbacks may now query the filesystem without preventing actor progress.
@@ -1970,7 +1984,7 @@ impl KernelIrp {
         NonNull::new(irp).map(|irp| Self { irp })
     }
 
-    /// Marks pending before publication to the CSQ or terminal FIFO.
+    /// Marks pending before publication to the inbox or terminal FIFO.
     #[expect(
         unsafe_code,
         reason = "queue publication uniquely owns the live IRP pending transition"
@@ -1990,19 +2004,16 @@ impl KernelIrp {
     /// Publishes one queue context into the sole driver-owned IRP context slot.
     #[expect(
         unsafe_code,
-        reason = "queue context is published into the IRP's driver-context slots, which are raw fields shared with the cancel-safe queue"
+        reason = "queue context is published into the IRP's driver-context slots, which are raw fields shared with the pending queue"
     )]
     fn publish_queue_context(self, context: QueueContextOwnership) {
         let mut slots = self.driver_context_slots();
         let driver_context = unsafe {
-            // SAFETY: Before CSQ insertion, queue preparation uniquely owns these driver slots.
+            // SAFETY: Before publication, queue preparation uniquely owns these driver slots.
             // This borrow excludes unrelated IRP fields and independent tail list linkage.
             slots.as_mut()
         };
-        if !driver_context[0].is_null() {
-            crate::kernel::fatal::KernelWideInconsistency::async_executor_state_corruption()
-                .bugcheck();
-        }
+        // Drivers above may leave values here; the slot has no defined content on arrival.
         driver_context[0] = match context {
             QueueContextOwnership::Captured(context) => {
                 into_device_actor_mailbox(context).cast::<c_void>()
@@ -2016,23 +2027,20 @@ impl KernelIrp {
         };
     }
 
-    /// Takes the context after CSQ removal or cancellation transferred exclusive IRP ownership.
+    /// Takes the actor-selected capture without borrowing the callback route.
     #[expect(
         unsafe_code,
         reason = "queue context is taken back from the IRP's driver-context slots, rebuilding the Box that publication converted to a raw pointer"
     )]
     fn take_queue_context(self) -> QueueContextOwnership {
-        let mut slots = self.driver_context_slots();
-        let driver_context = unsafe {
-            // SAFETY: Atomic CSQ removal transferred these driver slots to the completion owner;
-            // active cancellation has not yet been installed. Other IRP fields remain unborrowed.
-            slots.as_mut()
-        };
-        let Some(context) = NonNull::new(driver_context[0]) else {
+        let slot = self.driver_context_slots().cast::<*mut c_void>();
+        // SAFETY: Removal transfers slot zero exclusively. A concurrent cancellation
+        // still owns its independent atomic route in slot one.
+        let context = unsafe { slot.as_ptr().replace(core::ptr::null_mut()) };
+        let Some(context) = NonNull::new(context) else {
             crate::kernel::fatal::KernelWideInconsistency::async_executor_state_corruption()
                 .bugcheck();
         };
-        driver_context[0] = core::ptr::null_mut();
         if core::ptr::eq(
             context.as_ptr().cast_const(),
             queue_context_marker(CLEANUP_QUEUE_CONTEXT_MARKER).cast_const(),
@@ -2048,19 +2056,19 @@ impl KernelIrp {
         let context = context.cast::<QueueContext>();
         unsafe {
             // SAFETY: The slot received this pointer from exactly one `Box::into_raw`, exclusive
-            // CSQ removal grants the sole take right, and the slot was cleared before rebuilding.
+            // Actor removal grants the sole take right, and the slot was cleared before rebuilding.
             QueueContextOwnership::Captured(Box::from_raw(context.as_ptr()))
         }
     }
 
-    /// Tests the published queue context without allowing its reference to escape the CSQ lock.
+    /// Tests the published queue context without allowing its reference to escape the actor turn.
     ///
     /// # Safety
-    /// The caller must hold the owning cancel-safe queue lock so removal cannot take or free the
+    /// The caller must own the pending queue so removal cannot take or free the
     /// context until this method returns.
     #[expect(
         unsafe_code,
-        reason = "the queued context is compared through the IRP's raw driver-context slot while the caller holds the CSQ lock"
+        reason = "the queued context is compared through the IRP's raw driver-context slot while the actor retains the queued IRP"
     )]
     pub(super) unsafe fn published_queue_context_matches(
         self,
@@ -2073,7 +2081,7 @@ impl KernelIrp {
     ) -> bool {
         let slots = self.driver_context_slots().cast::<*mut c_void>();
         let context = unsafe {
-            // SAFETY: The caller's CSQ lock retains this published context slot and allocation.
+            // SAFETY: The actor retains this published context slot and allocation.
             slots.as_ptr().read()
         };
         let Some(context) = NonNull::new(context) else {
@@ -2093,7 +2101,7 @@ impl KernelIrp {
         }
         let context = context.cast::<QueueContext>();
         let context = unsafe {
-            // SAFETY: The CSQ lock keeps this published Box allocation live for the call.
+            // SAFETY: Actor ownership keeps this published Box allocation live for the call.
             context.as_ref()
         };
         context.matches_cancellation_context(cancellation)

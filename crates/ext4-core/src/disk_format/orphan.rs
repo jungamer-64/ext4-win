@@ -1,11 +1,11 @@
 //! Orphan-file block validation and checksum-preserving slot removal.
 
 use crate::disk::block::BlockAddress;
-use crate::disk::checksum::ext4_crc32c;
 use crate::disk::endian::{DiskOffset, le_u32, put_le_u32};
 use crate::disk_format::inode::{InodeGeneration, InodeId};
 use crate::disk_format::superblock::{MetadataChecksum, Superblock};
 use crate::{Error, Result};
+use ext4_checksum::crc32c;
 
 /// Tail signature distinguishing orphan entries from ordinary file payload.
 const ORPHAN_MAGIC: u32 = 0x0b10_ca04;
@@ -21,11 +21,11 @@ impl OrphanBlockContext {
     /// Binds each block checksum to filesystem, special inode, generation, and physical position.
     pub(crate) fn new(superblock: Superblock, inode: InodeId, generation: InodeGeneration) -> Self {
         let seed = (superblock.metadata_checksum() == MetadataChecksum::Crc32c).then(|| {
-            let seed = ext4_crc32c(
+            let seed = crc32c(
                 superblock.checksum_seed().as_u32(),
                 &inode.as_u32().to_le_bytes(),
             );
-            ext4_crc32c(seed, &generation.as_u32().to_le_bytes())
+            crc32c(seed, &generation.as_u32().to_le_bytes())
         });
         Self { seed }
     }
@@ -43,7 +43,7 @@ impl OrphanBlockContext {
         }
         let entries = bytes.get(..tail).ok_or(Error::InvalidOrphanTracking)?;
         if let Some(seed) = self.seed {
-            let checksum = ext4_crc32c(ext4_crc32c(seed, &block.get().to_le_bytes()), entries);
+            let checksum = crc32c(crc32c(seed, &block.get().to_le_bytes()), entries);
             let checksum_offset = tail.checked_add(4).ok_or(Error::ArithmeticOverflow)?;
             if le_u32(bytes, DiskOffset::new(checksum_offset))? != checksum {
                 return Err(Error::ChecksumMismatch);
@@ -115,8 +115,8 @@ impl OrphanBlockContext {
         let tail = entries.len();
         put_le_u32(bytes, DiskOffset::new(offset), next)?;
         let checksum = match self.seed {
-            Some(seed) => ext4_crc32c(
-                ext4_crc32c(seed, &block.get().to_le_bytes()),
+            Some(seed) => crc32c(
+                crc32c(seed, &block.get().to_le_bytes()),
                 bytes.get(..tail).ok_or(Error::InvalidOrphanTracking)?,
             ),
             None => 0,

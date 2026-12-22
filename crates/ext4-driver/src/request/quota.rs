@@ -68,6 +68,15 @@ struct NativeAccounting {
     limit: i64,
 }
 
+impl NativeAccounting {
+    /// An explicitly requested SID without a ledger record is reported with zero fields.
+    const ABSENT: Self = Self {
+        used: 0,
+        threshold: 0,
+        limit: 0,
+    };
+}
+
 impl TryFrom<QuotaRecord> for NativeAccounting {
     type Error = DriverError;
 
@@ -206,8 +215,14 @@ pub(crate) fn query(
         ),
         QuotaSelection::Start(sid) => {
             require_sid(prepared.authority, *sid)?;
-            let minimum = mapping.uid(*sid).ok();
-            let (completion, next) = scan(prepared, minimum, mapping, read, &mut reply)?;
+            // The start identity must itself name a ledger entry, not just a position.
+            let start = mapping
+                .uid(*sid)
+                .map_err(|_| DriverError::InvalidParameter)?;
+            if read.quota_record(QuotaSubject::User(start))?.is_none() {
+                return Err(DriverError::InvalidParameter);
+            }
+            let (completion, next) = scan(prepared, Some(start), mapping, read, &mut reply)?;
             (completion, Some(next))
         }
         QuotaSelection::Scan { restart } => {
@@ -245,7 +260,18 @@ fn require_sid(authority: QuotaQueryAuthority, sid: Sid) -> DriverResult<()> {
     }
 }
 
+/// Selects the requested SIDs. A single-entry query covers only the first, whether or not it
+/// has a quota record.
+fn requested_sids(sids: &[Sid], single: bool) -> &[Sid] {
+    if single {
+        sids.get(..1).unwrap_or(sids)
+    } else {
+        sids
+    }
+}
+
 /// Reads an explicit list in caller order without inspecting or advancing the scan cursor.
+/// Every selected SID yields one entry, with zero accounting if the ledger has no record.
 ///
 /// # Errors
 /// Rejects any unauthorized target before reading the list; propagates quota and wire failures.
@@ -256,21 +282,18 @@ fn query_list(
     read: &mut EpochReadPass<'_, '_, '_>,
     reply: &mut Reply,
 ) -> DriverResult<IrpCompletion> {
+    let sids = requested_sids(sids, prepared.single);
     for &sid in sids {
         require_sid(prepared.authority, sid)?;
     }
     for &sid in sids {
-        let Ok(uid) = mapping.uid(sid) else {
-            continue;
+        let record = match mapping.uid(sid) {
+            Ok(uid) => read.quota_record(QuotaSubject::User(uid))?,
+            Err(_) => None,
         };
-        let Some(record) = read.quota_record(QuotaSubject::User(uid))? else {
-            continue;
-        };
-        if let Some(required) = reply.append(sid, record.try_into()?)? {
+        let accounting = record.map_or(Ok(NativeAccounting::ABSENT), TryInto::try_into)?;
+        if let Some(required) = reply.append(sid, accounting)? {
             return reply.completion(Some(required), wdk_sys::STATUS_NO_QUOTAS_FOR_ACCOUNT);
-        }
-        if prepared.single {
-            break;
         }
     }
     reply.completion(None, wdk_sys::STATUS_NO_QUOTAS_FOR_ACCOUNT)
@@ -469,6 +492,24 @@ mod tests {
             };
             assert_eq!(wire.get(LENGTH..), Some(padding));
         }
+        Ok(())
+    }
+
+    /// A single-entry list query never falls through to a later SID.
+    /// # Errors
+    /// Propagates invalid SID fixture construction.
+    /// # Panics
+    /// Panics if the selection skips the first SID or truncates a multi-entry query.
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "a wrong selection must fail the test separately from SID fixture setup"
+    )]
+    #[test]
+    fn single_entry_list_selects_only_the_first_sid() -> DriverResult<()> {
+        let sids: [Sid; 2] = ["S-1-5-18".parse()?, "S-1-5-19".parse()?];
+        assert_eq!(requested_sids(&sids, true), &sids[..1]);
+        assert_eq!(requested_sids(&sids, false), &sids);
+        assert!(requested_sids(&[], true).is_empty());
         Ok(())
     }
 

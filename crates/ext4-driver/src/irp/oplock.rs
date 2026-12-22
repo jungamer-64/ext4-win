@@ -8,8 +8,6 @@ use core::num::NonZeroU32;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use ext4_core::{DirectoryNodeId, HardLinkNodeId, NodeId};
-#[cfg(not(test))]
-use wdk_sys::LIST_ENTRY;
 use wdk_sys::{NTSTATUS, STATUS_PENDING};
 
 use crate::state::OplockStreamLease;
@@ -677,8 +675,6 @@ impl PublishedOplockRequest {
 #[cfg(not(test))]
 #[repr(C)]
 pub(super) struct OplockEnvelope {
-    /// First-field intrusive node used only after wait completion.
-    node: core::cell::UnsafeCell<LIST_ENTRY>,
     /// Reactor retained by `rundown` until inbox reclamation.
     reactor: NonNull<CompletionReactor>,
     /// Exact bounded slot generation that submitted this check.
@@ -731,7 +727,6 @@ impl OplockEnvelope {
         memory::boxed_try_map(
             (check, owned, suspended, rundown),
             |(check, owned, suspended, rundown)| Self {
-                node: core::cell::UnsafeCell::new(LIST_ENTRY::default()),
                 reactor,
                 identity,
                 rundown,
@@ -755,6 +750,10 @@ impl OplockEnvelope {
     }
 
     /// Reclaims a fully allocated envelope before its oplock-break effect boundary.
+    #[expect(
+        clippy::boxed_local,
+        reason = "return the captured IRP and check directly from the nonpaged allocation without staging another oplock envelope on the dispatch stack"
+    )]
     pub(super) fn cancel_before_submit(
         mut envelope: Box<Self>,
     ) -> (OplockCheck, OwnedIrp, Box<dyn OplockContinuation>) {
@@ -785,13 +784,13 @@ impl OplockEnvelope {
     }
 
     /// Restores driver cancellation while a pre-effect admission timer owns this envelope.
-    pub(super) fn restore_cancellation(&mut self, cancel: NonNull<super::ActiveCancelEnvelope>) {
+    pub(super) fn restore_cancellation(&mut self, cancel: NonNull<super::CancelEnvelope>) {
         self.owned
             .as_mut()
             .unwrap_or_else(|| {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
             })
-            .install_active_cancellation(cancel);
+            .restore_cancel_registration(cancel);
     }
 
     /// Removes driver cancel authority, transfers the stable allocation, and calls FsRtl once.
@@ -860,24 +859,6 @@ impl OplockEnvelope {
         OplockSubmission::Immediate { envelope, status }
     }
 
-    /// Projects the first-field inbox node while preserving access to the complete allocation.
-    pub(super) fn node_ptr(envelope: NonNull<Self>) -> *mut LIST_ENTRY {
-        envelope.as_ptr().cast()
-    }
-
-    /// Recovers an envelope from its first-field intrusive node.
-    /// # Safety
-    ///
-    /// `node` must have been removed exactly once from the oplock-completion inbox and retain
-    /// complete-allocation provenance established by [`Self::node_ptr`].
-    #[expect(
-        unsafe_code,
-        reason = "the oplock completion inbox is intrusive, so the envelope is recovered from its embedded list node by pointer conversion"
-    )]
-    pub(super) unsafe fn from_node(node: NonNull<LIST_ENTRY>) -> NonNull<Self> {
-        node.cast()
-    }
-
     /// Returns the exact scheduler identity retained across FsRtl ownership.
     pub(super) const fn identity(&self) -> SlotId {
         self.identity
@@ -902,6 +883,10 @@ impl OplockEnvelope {
     }
 
     /// Consumes one callback state and returns the exact driver-owned IRP continuation.
+    #[expect(
+        clippy::boxed_local,
+        reason = "immediate and callback returns surrender the original FsRtl context allocation after extracting the delegated IRP in place"
+    )]
     fn reclaim(
         mut envelope: Box<Self>,
         expected_state: u8,

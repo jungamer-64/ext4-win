@@ -1,8 +1,10 @@
 //! Consume preallocated storage phases in barrier order. Only a confirmed
-//! journal flush can produce a publication, and only a confirmed clean
-//! checkpoint can return the journal to admission.
+//! journal flush can produce a publication. A durable home checkpoint
+//! leaves either a protected replay interval or a fully retired log.
 
 use super::*;
+
+use crate::volume::ordered_tail::OrderedTail;
 
 mod prepare;
 
@@ -11,10 +13,8 @@ mod prepare;
 pub struct CommitReadyMutation {
     /// Scheduler ticket whose commit and visibility grants protect this publication.
     claim: CommitAcquisition,
-    /// Ordered data writes before journal descriptor/data records.
-    ordered_data_writes: Vec<crate::StorageRequest>,
-    /// Dirty-superblock, descriptor, and journal payload writes.
-    journal_writes: Vec<crate::StorageRequest>,
+    /// Ordered data and journal payloads, including any intervening device fences.
+    precommit: Vec<crate::StorageRequest>,
     /// Commit record written after the first journal durability flush.
     commit_write: crate::StorageRequest,
     /// Journal device whose flush establishes commit durability.
@@ -26,7 +26,7 @@ pub struct CommitReadyMutation {
     /// Complete next resource-version table.
     version_publication: ResourceVersionPublication,
     /// Orphan ownership is not yet valid for stream I/O.
-    retained_file: Option<Box<RetainedPublication>>,
+    retained_node: Option<Box<RetainedPublication>>,
 }
 
 /// Commit whose record and required flush are durable but not yet visible to readers.
@@ -39,7 +39,7 @@ struct PreparedMutationPublication {
     /// Epoch authority independent of the output receiver.
     epoch: PreparedEpochPublication,
     /// Orphan ownership waits for this exact durable mutation's visibility.
-    retained_file: Option<Box<RetainedPublication>>,
+    retained_node: Option<Box<RetainedPublication>>,
 }
 
 /// Durable successor and detached checkpoint shared by independent output receivers.
@@ -61,7 +61,7 @@ pub struct DurableRetainedMutation {
     /// Independently prepared epoch and checkpoint authority.
     epoch: PreparedEpochPublication,
     /// Matched unique owner, not available for I/O until this epoch is visible.
-    file: RetainedFile,
+    owner: RetainedNode,
 }
 
 /// Internal output of the visibility transition before delivery to its receiver.
@@ -89,15 +89,17 @@ impl PublishedMutation {
     }
 }
 
-/// Home-block checkpoint and clean-journal publication prepared before the commit started.
+/// Home-block checkpoint and tail disposition prepared before the commit started.
 #[derive(Debug)]
 pub struct CheckpointOperation {
+    /// Issued to the coordinator only at durable publication.
+    window: Option<Box<crate::disk_format::journal::AppendWindow>>,
+    /// Available to the next append only after successful durable publication.
+    ordered_tail: Option<OrderedTail>,
     /// Preallocated filesystem home writes.
     home_writes: Vec<crate::StorageRequest>,
-    /// Preallocated clean journal-superblock write.
-    clean_write: crate::StorageRequest,
-    /// Clean journal state installed after the final flush.
-    clean_journal: PreparedCleanJournal,
+    /// The remaining journal obligation follows home durability.
+    retirement: JournalRetirement,
     /// Overlay-free epoch installed after the final flush.
     checkpointed_epoch: CommittedEpoch,
 }
@@ -174,7 +176,14 @@ impl<Next> StorageRequestSequence<Next> {
         next: impl FnOnce(PreparedCleanJournal) -> Next,
     ) -> Result<Self> {
         let (precommit, commit, target, _overlay, checkpoint) = prepared.into_parts();
-        let (homes, clean, journal) = checkpoint.into_parts();
+        let (homes, retirement) = checkpoint.into_parts();
+        let JournalRetirement::Clear {
+            write: clean,
+            successor: journal,
+        } = retirement
+        else {
+            return Err(Error::JournalCorrupt);
+        };
         let capacity = precommit
             .len()
             .checked_add(homes.len())
@@ -222,35 +231,132 @@ impl<Next> StorageRequestSequence<Next> {
     }
 }
 
-/// Continuation that requires filesystem durability after ordered data writes.
+/// Disjoint writes on the filesystem device may share a precommit or home
+/// barrier. A commit record has a separate continuation and cannot join.
 #[derive(Debug)]
-pub struct OrderedDataDurability {
-    /// Journal payload requests submitted after the filesystem flush.
-    journal_writes: Vec<crate::StorageRequest>,
-    /// State following journal payload writes.
-    next: JournalPayloadDurability,
+pub struct PendingWrites<Next> {
+    /// First lower request awaiting its own exact completion.
+    first: crate::StorageRequestIdentity,
+    /// Only the optional second write may leave the queue before the first returns.
+    partner: Partner,
+    /// Held until both issued transfers finish successfully.
+    sequence: StorageRequestSequence<Next>,
 }
 
-impl OrderedDataDurability {
-    /// Issues the filesystem durability barrier before any journal payload write.
-    #[must_use]
-    pub fn submit(
-        self,
-    ) -> (
-        crate::StorageRequest,
-        crate::PendingStorageTransfer<StorageRequestSequence<JournalPayloadDurability>>,
-    ) {
-        let request = crate::StorageRequest::Flush {
-            target: crate::StorageTarget::Filesystem,
-        };
-        crate::PendingStorageTransfer::submit(
-            request,
-            StorageRequestSequence::new(self.journal_writes, self.next),
-        )
+/// Joining a second transfer consumes its identity even when the device failed.
+#[derive(Debug)]
+enum Partner {
+    /// The next request still belongs to the sequence.
+    Unissued,
+    /// The lower stack owns the second buffer.
+    InFlight(crate::StorageRequestIdentity),
+    /// Its result cannot be overwritten by a later completion.
+    Joined(Result<()>),
+}
+
+impl From<crate::PendingStorageTransfer<StorageRequestSequence<HomeBlockDurability>>>
+    for PendingWrites<HomeBlockDurability>
+{
+    fn from(
+        pending: crate::PendingStorageTransfer<StorageRequestSequence<HomeBlockDurability>>,
+    ) -> Self {
+        Self::new(pending)
     }
 }
 
-/// Continuation that requires journal durability after descriptor and payload writes.
+impl From<crate::PendingStorageTransfer<StorageRequestSequence<JournalPayloadDurability>>>
+    for PendingWrites<JournalPayloadDurability>
+{
+    fn from(
+        pending: crate::PendingStorageTransfer<StorageRequestSequence<JournalPayloadDurability>>,
+    ) -> Self {
+        Self::new(pending)
+    }
+}
+
+/// Admission and completion of one neighboring request, independent of
+/// which durability phase resumes when both transfers succeed.
+pub trait WritePartner {
+    /// Whether the next write is disjoint and both cover whole device sectors.
+    #[must_use]
+    fn can_pair(&self, sector_bytes: u32) -> bool;
+    /// Moves a validated request only after the host has reserved its lower owner.
+    fn issue_partner(&mut self, sector_bytes: u32) -> Option<crate::StorageRequest>;
+    /// Consumes the partner's result. An invalid return poisons this group.
+    fn join_partner(&mut self, completion: crate::StorageCompletion);
+}
+
+impl<Next> WritePartner for PendingWrites<Next> {
+    /// A caller may reserve lower owners without changing the sequence.
+    fn can_pair(&self, sector_bytes: u32) -> bool {
+        matches!(self.partner, Partner::Unissued)
+            && self
+                .sequence
+                .remaining
+                .as_slice()
+                .first()
+                .is_some_and(|request| {
+                    self.first.independent(
+                        crate::StorageRequestIdentity::from_request(request),
+                        sector_bytes,
+                    )
+                })
+    }
+
+    /// Removes one independently transferable write after both owners are available.
+    fn issue_partner(&mut self, sector_bytes: u32) -> Option<crate::StorageRequest> {
+        if !self.can_pair(sector_bytes) {
+            return None;
+        }
+        let request = self.sequence.remaining.next()?;
+        self.partner = Partner::InFlight(crate::StorageRequestIdentity::from_request(&request));
+        Some(request)
+    }
+
+    /// Records the second result while the first is still owed. Duplicate
+    /// and unissued completions invalidate the entire continuation.
+    fn join_partner(&mut self, completion: crate::StorageCompletion) {
+        self.partner = Partner::Joined(match self.partner {
+            Partner::InFlight(expected) => expected.complete(completion),
+            _ => Err(Error::DeviceIo),
+        });
+    }
+}
+
+impl<Next> PendingWrites<Next> {
+    fn new(pending: crate::PendingStorageTransfer<StorageRequestSequence<Next>>) -> Self {
+        let (first, sequence) = pending.into_obligation();
+        Self {
+            first,
+            sequence,
+            partner: Partner::Unissued,
+        }
+    }
+
+    /// A single failure no longer implies that no data could have reached storage.
+    #[must_use]
+    pub fn partner_issued(&self) -> bool {
+        !matches!(self.partner, Partner::Unissued)
+    }
+
+    /// # Errors
+    /// A missing, short, foreign or failed completion consumes the continuation
+    /// without authorizing the next write or durability barrier.
+    pub fn complete(
+        self,
+        completion: crate::StorageCompletion,
+    ) -> Result<StorageRequestSequence<Next>> {
+        self.first.complete(completion)?;
+        match self.partner {
+            Partner::Unissued => {}
+            Partner::InFlight(_) => return Err(Error::DeviceIo),
+            Partner::Joined(result) => result?,
+        }
+        Ok(self.sequence)
+    }
+}
+
+/// The journal barrier also persists ordered data when the log shares its device.
 #[derive(Debug)]
 pub struct JournalPayloadDurability {
     /// Journal device flushed before the commit record is issued.
@@ -344,38 +450,56 @@ impl PendingCommitDurability {
     }
 }
 
-/// Continuation requiring a filesystem flush after all home blocks complete.
+/// Only the filesystem flush can make home blocks replace the published overlay.
 #[derive(Debug)]
 pub struct HomeBlockDurability {
-    /// Clean journal-superblock request issued after home-block durability.
-    clean_write: crate::StorageRequest,
-    /// Journal target flushed after the clean write.
-    journal_target: crate::StorageTarget,
-    /// Clean publication state.
-    clean_journal: PreparedCleanJournal,
-    /// Overlay-free epoch publication state.
+    /// The log cannot be retired or reused before this barrier.
+    retirement: JournalRetirement,
+    /// Overlay-free successor of the published mutation.
     checkpointed_epoch: CommittedEpoch,
 }
 
+/// Outcomes released by a successful home barrier.
+#[derive(Debug)]
+pub enum HomeBlockCompletion {
+    /// One checkpointed transaction remains reachable until the next tail publication.
+    Checkpointed(CheckpointPublication),
+    /// Clearing this journal still requires a write and final flush.
+    Retire(CleanJournalRecordPhase),
+}
+
 impl HomeBlockDurability {
-    /// Issues the home-block durability barrier before the clean journal record.
+    /// Both outcomes remain sealed until the filesystem confirms all home writes.
     #[must_use]
     pub fn submit(
         self,
     ) -> (
         crate::StorageRequest,
-        crate::PendingStorageTransfer<CleanJournalRecordPhase>,
+        crate::PendingStorageTransfer<HomeBlockCompletion>,
     ) {
-        let request = crate::StorageRequest::Flush {
-            target: crate::StorageTarget::Filesystem,
+        let next = match self.retirement {
+            JournalRetirement::Retain(prepared) => {
+                HomeBlockCompletion::Checkpointed(CheckpointPublication {
+                    journal: prepared.into_checkpointed(),
+                    checkpointed_epoch: self.checkpointed_epoch,
+                })
+            }
+            JournalRetirement::Clear { write, successor } => {
+                let request = write.into_request();
+                HomeBlockCompletion::Retire(CleanJournalRecordPhase {
+                    journal_target: request.target(),
+                    request,
+                    clean_journal: successor,
+                    checkpointed_epoch: self.checkpointed_epoch,
+                })
+            }
         };
-        let next = CleanJournalRecordPhase {
-            request: self.clean_write,
-            journal_target: self.journal_target,
-            clean_journal: self.clean_journal,
-            checkpointed_epoch: self.checkpointed_epoch,
-        };
-        crate::PendingStorageTransfer::submit(request, next)
+        crate::PendingStorageTransfer::submit(
+            crate::StorageRequest::Flush {
+                target: crate::StorageTarget::Filesystem,
+            },
+            next,
+        )
     }
 }
 
@@ -444,17 +568,17 @@ impl PendingCleanJournalDurability {
     pub fn complete(self, completion: crate::StorageCompletion) -> Result<CheckpointPublication> {
         let prepared = self.0.complete(completion)?;
         Ok(CheckpointPublication {
-            clean_journal: prepared.clean_journal.into_clean(),
+            journal: prepared.clean_journal.into_clean(),
             checkpointed_epoch: prepared.checkpointed_epoch,
         })
     }
 }
 
-/// Checkpoint whose home blocks and clean journal record have completed all durability barriers.
+/// All home writes and any required journal retirement have reached storage.
 #[derive(Debug)]
 pub struct CheckpointPublication {
-    /// Journal space released only by publication into its owning coordinator.
-    clean_journal: Journal<CleanJournal>,
+    /// The cursor retains any interval still reachable from the durable tail.
+    journal: Journal<Checkpointed>,
     /// Overlay-free epoch corresponding to the completed home-block checkpoint.
     checkpointed_epoch: CommittedEpoch,
 }
@@ -481,11 +605,11 @@ impl CommitReadyMutation {
         Ok(())
     }
 
-    /// Starts ordered data I/O while sealing all later commit and publication states.
+    /// Begins the transfers required before the journal payload barrier.
     /// Transfer failure or abandoned continuation retains the acquisition: the mount owner must
     /// retire mutation admission and recover the journal before admitting another commit.
     #[must_use]
-    pub fn start(self) -> StorageRequestSequence<OrderedDataDurability> {
+    pub fn start(self) -> StorageRequestSequence<JournalPayloadDurability> {
         let durable = PreparedMutationPublication {
             epoch: PreparedEpochPublication {
                 claim: self.claim,
@@ -493,17 +617,14 @@ impl CommitReadyMutation {
                 checkpoint: self.checkpoint,
                 version_publication: self.version_publication,
             },
-            retained_file: self.retained_file,
+            retained_node: self.retained_node,
         };
         StorageRequestSequence::new(
-            self.ordered_data_writes,
-            OrderedDataDurability {
-                journal_writes: self.journal_writes,
-                next: JournalPayloadDurability {
-                    journal_target: self.journal_target,
-                    commit_write: self.commit_write,
-                    durable,
-                },
+            self.precommit,
+            JournalPayloadDurability {
+                journal_target: self.journal_target,
+                commit_write: self.commit_write,
+                durable,
             },
         )
     }
@@ -524,16 +645,16 @@ impl DurableMutation {
         visibility: super::super::VisibilityLease,
         coordinator: &mut MutationCoordinatorState,
     ) -> core::result::Result<PublishedMutation, (Error, Self)> {
-        if self.0.retained_file.is_some() {
+        if self.0.retained_node.is_some() {
             return Err((Error::UnsupportedWriteFeature, self));
         }
         self.publish_output(visibility, coordinator)
             .map(|output| output.published)
     }
 
-    /// Publishes using a receiver capable of accepting the sole retained file, when present.
+    /// Publishes using a receiver capable of accepting the sole retained node, when present.
     /// The owner is moved out exactly once and only after the matching epoch becomes visible.
-    /// A mutation that does not retain a new file returns no owner, including a reclaim.
+    /// A mutation that does not retain a new node returns no owner, including a reclaim.
     /// # Errors
     /// Revoked authority, an invalid visibility lease or an unexpected successor leave the
     /// still-owned durable mutation available for the caller's recovery policy.
@@ -545,7 +666,7 @@ impl DurableMutation {
         self,
         visibility: super::super::VisibilityLease,
         coordinator: &mut MutationCoordinatorState,
-    ) -> core::result::Result<(PublishedMutation, Option<RetainedFile>), (Error, Self)> {
+    ) -> core::result::Result<(PublishedMutation, Option<RetainedNode>), (Error, Self)> {
         self.publish_output(visibility, coordinator).map(|output| {
             let retained = output
                 .owner
@@ -569,26 +690,26 @@ impl DurableMutation {
     ) -> core::result::Result<DurableRetainedMutation, (Error, Self)> {
         let PreparedMutationPublication {
             epoch,
-            retained_file,
+            retained_node,
         } = self.0;
-        let Some(publication) = retained_file else {
+        let Some(publication) = retained_node else {
             return Err((
                 Error::UnsupportedWriteFeature,
                 Self(PreparedMutationPublication {
                     epoch,
-                    retained_file: None,
+                    retained_node: None,
                 }),
             ));
         };
         match *publication {
-            RetainedPublication::Owner { file, .. } if file.matches_origin(origin) => {
-                Ok(DurableRetainedMutation { epoch, file })
+            RetainedPublication::Owner { owner, .. } if owner.matches_origin(origin) => {
+                Ok(DurableRetainedMutation { epoch, owner })
             }
             _ => Err((
                 Error::StaleReadContext,
                 Self(PreparedMutationPublication {
                     epoch,
-                    retained_file: Some(publication),
+                    retained_node: Some(publication),
                 }),
             )),
         }
@@ -608,18 +729,18 @@ impl DurableMutation {
     ) -> core::result::Result<DurablePublicationOutput, (Error, Self)> {
         let PreparedMutationPublication {
             epoch,
-            retained_file,
+            retained_node,
         } = self.0;
         match epoch.publish(visibility, coordinator) {
             Ok(published) => Ok(DurablePublicationOutput {
                 published,
-                owner: retained_file,
+                owner: retained_node,
             }),
             Err((error, epoch)) => Err((
                 error,
                 Self(PreparedMutationPublication {
                     epoch,
-                    retained_file,
+                    retained_node,
                 }),
             )),
         }
@@ -639,11 +760,11 @@ impl DurableRetainedMutation {
         self,
         visibility: super::super::VisibilityLease,
         coordinator: &mut MutationCoordinatorState,
-    ) -> core::result::Result<(PublishedMutation, RetainedFile), (Error, Self)> {
-        let Self { epoch, file } = self;
+    ) -> core::result::Result<(PublishedMutation, RetainedNode), (Error, Self)> {
+        let Self { epoch, owner } = self;
         match epoch.publish(visibility, coordinator) {
-            Ok(published) => Ok((published, file)),
-            Err((error, epoch)) => Err((error, Self { epoch, file })),
+            Ok(published) => Ok((published, owner)),
+            Err((error, epoch)) => Err((error, Self { epoch, owner })),
         }
     }
 }
@@ -657,7 +778,7 @@ impl PreparedEpochPublication {
         reason = "an unaccepted epoch must be returned without a later allocation"
     )]
     fn publish(
-        self,
+        mut self,
         visibility: super::super::VisibilityLease,
         coordinator: &mut MutationCoordinatorState,
     ) -> core::result::Result<PublishedMutation, (Error, Self)> {
@@ -666,6 +787,8 @@ impl PreparedEpochPublication {
             self.claim,
             &self.durable_epoch,
             self.version_publication,
+            &mut self.checkpoint.window,
+            &mut self.checkpoint.ordered_tail,
         ) {
             return Err((
                 error,
@@ -683,7 +806,7 @@ impl PreparedEpochPublication {
 }
 
 impl CheckpointOperation {
-    /// Starts checkpoint home-block I/O while sealing clean publication state.
+    /// Starts checkpoint home-block I/O while sealing the successor cursor.
     /// # Errors
     /// Consumes the supplied lease on either outcome. Rejection returns the checkpoint, which can
     /// start only if its matching acquisition still has unissued checkpoint authority; otherwise
@@ -700,13 +823,10 @@ impl CheckpointOperation {
         if let Err(error) = coordinator.authorize_checkpoint(checkpoint, &self.checkpointed_epoch) {
             return Err((error, self));
         }
-        let journal_target = self.clean_write.target();
         Ok(StorageRequestSequence::new(
             self.home_writes,
             HomeBlockDurability {
-                clean_write: self.clean_write,
-                journal_target,
-                clean_journal: self.clean_journal,
+                retirement: self.retirement,
                 checkpointed_epoch: self.checkpointed_epoch,
             },
         ))
@@ -714,12 +834,12 @@ impl CheckpointOperation {
 }
 
 impl CheckpointPublication {
-    /// Publishes prebuilt clean journal and overlay-free epoch after the final flush.
+    /// Publishes the checkpointed cursor and overlay-free epoch after the final flush.
     ///
     /// This transition performs no allocation. Rejection retains the completed checkpoint proof.
     /// # Errors
     /// Revoked authority or an unmatched checkpoint returns the error with the completed
-    /// publication, including the clean journal.
+    /// publication, including the journal cursor.
     #[expect(
         clippy::result_large_err,
         reason = "rejection preserves completed checkpoint state without allocating after durability"
@@ -728,16 +848,10 @@ impl CheckpointPublication {
         self,
         coordinator: &mut MutationCoordinatorState,
     ) -> core::result::Result<CommittedEpoch, (Error, Self)> {
-        if let Err((error, clean_journal)) =
-            coordinator.publish_checkpoint(&self.checkpointed_epoch, self.clean_journal)
+        if let Err((error, journal)) =
+            coordinator.publish_checkpoint(&self.checkpointed_epoch, self.journal)
         {
-            return Err((
-                error,
-                Self {
-                    clean_journal,
-                    ..self
-                },
-            ));
+            return Err((error, Self { journal, ..self }));
         }
         Ok(self.checkpointed_epoch)
     }
@@ -755,6 +869,133 @@ mod storage_request_sequence_tests {
         StorageTarget,
     };
     use alloc::vec;
+
+    /// # Errors
+    /// Rejects a missing first request or loss of the expected second buffer.
+    /// # Panics
+    /// The next phase must remain sealed on missing, short or foreign completions.
+    #[test]
+    fn disjoint_writes_join_before_a_barrier() -> Result<()> {
+        use super::{PendingWrites, WritePartner};
+        let write = |offset| StorageRequest::Write {
+            target: StorageTarget::Filesystem,
+            offset: ByteOffset::new(offset),
+            buffer: vec![0_u8; 1024],
+        };
+        let success = |request| {
+            StorageCompletion::success(CompletedStorageTransfer::from_request(request), 1024)
+        };
+        let pair = |offset| {
+            let sequence = StorageRequestSequence::new(
+                vec![
+                    write(0),
+                    write(offset),
+                    StorageRequest::Flush {
+                        target: StorageTarget::Filesystem,
+                    },
+                ],
+                (),
+            );
+            let StorageRequestSequenceStep::Submit { request, suspended } = sequence.advance()
+            else {
+                return Err(Error::DeviceIo);
+            };
+            Ok((request, PendingWrites::new(suspended)))
+        };
+        for offset in [0, 512, 1025, u64::MAX] {
+            let (_, mut group) = pair(offset)?;
+            assert!(group.issue_partner(512).is_none());
+        }
+        let (request, mut group) = pair(2048)?;
+        assert!(!group.can_pair(4096));
+        let partner = group.issue_partner(512).ok_or(Error::DeviceIo)?;
+        assert!(!group.can_pair(512));
+        group.join_partner(success(partner));
+        assert!(matches!(
+            group.complete(success(request))?.advance(),
+            StorageRequestSequenceStep::Submit {
+                request: StorageRequest::Flush { .. },
+                ..
+            }
+        ));
+        let (request, mut group) = pair(2048)?;
+        let partner = group.issue_partner(512).ok_or(Error::DeviceIo)?;
+        group.join_partner(success(partner));
+        assert!(
+            group
+                .complete(StorageCompletion::failure(
+                    CompletedStorageTransfer::from_request(request),
+                    Error::DeviceIo,
+                ))
+                .is_err()
+        );
+        for result in [
+            None,
+            Some(success(write(0))),
+            Some(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(write(2048)),
+                512,
+            )),
+            Some(StorageCompletion::failure(
+                CompletedStorageTransfer::from_request(write(2048)),
+                Error::DeviceIo,
+            )),
+        ] {
+            let (request, mut group) = pair(2048)?;
+            let _partner = group.issue_partner(512).ok_or(Error::DeviceIo)?;
+            if let Some(result) = result {
+                group.join_partner(result);
+            }
+            assert!(group.complete(success(request)).is_err());
+        }
+        Ok(())
+    }
+
+    /// A disjoint payload beyond a replay-tail fence may reuse live log bytes.
+    /// Even a sector-aligned write cannot bypass the intervening flush.
+    /// # Errors
+    /// Propagates a missing initial transfer or rejection of its exact completion.
+    /// # Panics
+    /// Fails if a peer crosses a device boundary or the fence disappears on refusal.
+    #[test]
+    fn precommit_pair_stops_at_fences_and_device_changes() -> Result<()> {
+        use super::{PendingWrites, WritePartner};
+        let write = |target, offset| StorageRequest::Write {
+            target,
+            offset: ByteOffset::new(offset),
+            buffer: vec![0_u8; 4096],
+        };
+        let fs = StorageTarget::Filesystem;
+        for next in [
+            StorageRequest::Flush { target: fs },
+            write(StorageTarget::ExternalJournal, 4096),
+        ] {
+            let sequence =
+                StorageRequestSequence::new(vec![write(fs, 0), next, write(fs, 8192)], ());
+            let StorageRequestSequenceStep::Submit { request, suspended } = sequence.advance()
+            else {
+                return Err(Error::DeviceIo);
+            };
+            let mut group = PendingWrites::new(suspended);
+            assert!(group.issue_partner(512).is_none());
+            let next = group.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                4096,
+            ))?;
+            assert!(matches!(
+                next.advance(),
+                StorageRequestSequenceStep::Submit {
+                    request: StorageRequest::Flush { .. }
+                        | StorageRequest::Write {
+                            target: StorageTarget::ExternalJournal,
+                            ..
+                        },
+                    ..
+                }
+            ));
+        }
+        Ok(())
+    }
 
     /// Drives the same journal write with and without a preceding filesystem barrier.
     /// # Errors

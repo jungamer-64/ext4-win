@@ -8,8 +8,6 @@ use alloc::boxed::Box;
 use core::ffi::c_void;
 #[cfg(not(test))]
 use core::fmt;
-#[cfg(not(test))]
-use wdk_sys::LIST_ENTRY;
 
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::state::{
@@ -656,8 +654,6 @@ unsafe impl Send for PassiveWork {}
 #[cfg(not(test))]
 #[repr(C)]
 pub(super) struct PassiveWorkEnvelope {
-    /// First-field node, linked only after native work is complete.
-    node: core::cell::UnsafeCell<LIST_ENTRY>,
     /// I/O Manager callback device, retained through the worker lifetime.
     device: KernelDevice,
     /// Reuse policy and completion-destination lifetime are a single ownership fact.
@@ -767,7 +763,6 @@ impl PassiveWorkEnvelope {
         .ok_or(DriverError::InsufficientResources)?;
         memory::boxed_try_with(|| {
             Ok(Self {
-                node: core::cell::UnsafeCell::new(LIST_ENTRY::default()),
                 device,
                 lifetime: lifetime(work_item, lease),
                 state: PassiveState::Dormant,
@@ -818,6 +813,10 @@ impl PassiveWorkEnvelope {
     }
 
     /// Consumes ordinary work before submission; finalization reserves are non-cancellable.
+    #[expect(
+        clippy::boxed_local,
+        reason = "consume the prepared work allocation in place so its worker lifetime is released without copying the entire envelope onto the kernel stack"
+    )]
     pub(super) fn cancel_before_queue(
         mut envelope: Box<Self>,
     ) -> (PassiveWork, PassiveContinuation) {
@@ -867,7 +866,6 @@ impl PassiveWorkEnvelope {
         suspended: PassiveContinuation,
     ) -> Result<Box<Self>, (DriverError, PassiveContinuation)> {
         memory::boxed_try_map(suspended, |suspended| Self {
-            node: core::cell::UnsafeCell::new(LIST_ENTRY::default()),
             device,
             lifetime: PassiveLifetime::Verification(rundown),
             state: PassiveState::Verifying(
@@ -910,21 +908,6 @@ impl PassiveWorkEnvelope {
         }
     }
 
-    /// Projects the first-field inbox node while preserving access to the complete allocation.
-    pub(super) fn node_ptr(envelope: NonNull<Self>) -> *mut LIST_ENTRY {
-        envelope.as_ptr().cast()
-    }
-    /// Recovers stable storage after exclusive inbox removal.
-    /// # Safety
-    /// The node must have been removed exactly once from this reactor's native-work inbox and
-    /// retain complete-allocation provenance established by [`Self::node_ptr`].
-    #[expect(
-        unsafe_code,
-        reason = "the passive completion inbox is intrusive, so the envelope is recovered from its embedded list node by pointer conversion"
-    )]
-    pub(super) unsafe fn from_node(node: NonNull<LIST_ENTRY>) -> NonNull<Self> {
-        node.cast()
-    }
     /// Completed payload carries the exact active-slot generation through worker transfer.
     pub(super) fn identity(&self) -> SlotId {
         let PassiveState::Completed(job, _) = &self.state else {
@@ -1013,7 +996,7 @@ unsafe extern "C" fn passive_work_item(device: wdk_sys::PDEVICE_OBJECT, context:
     envelope.state = PassiveState::Completed(job, work.execute());
     unsafe {
         // SAFETY: The completed envelope retains this destination until publication takes its
-        // own lease, then transfers the unique unlinked node without borrowing its payload.
+        // own lease, then transfers the unique envelope without borrowing its payload.
         CompletionReactor::enqueue_passive_completion(reactor, address);
     }
     // The actor may reclaim or reuse storage immediately; no envelope access is permitted here.

@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use super::block::{ByteOffset, DeviceLength};
+use super::block::{BlockSize, ByteOffset, DeviceLength};
 use super::block_cache::CacheReadStamp;
 use crate::memory::{self, FallibleVec};
 use crate::{Error, Result};
@@ -15,6 +15,64 @@ pub use transfer::{
     CompletedStorageTransfer, PendingStorageTransfer, StorageCompletion, StorageReadScope,
     StorageRequest, StorageRequestIdentity, StorageTarget,
 };
+
+/// Owned device range before its storage target and durability phase are assigned.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RangeWrite {
+    /// Absolute device byte offset.
+    pub(crate) offset: ByteOffset,
+    /// Complete replacement bytes for this range.
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Bound the extra contiguous allocation for a lower write, independently of transaction size.
+const WRITE_TRANSFER_BYTES: usize = 64 * 1024;
+
+/// Append one device and durability phase in issue order. Never extend a preceding
+/// phase's final transfer, even if the next byte is physically adjacent.
+/// # Errors
+/// Returns coordinate or allocation failures during preparation. Discard the entire
+/// unpublished request list on failure.
+pub(crate) fn append_write_runs(
+    requests: &mut Vec<StorageRequest>,
+    target: StorageTarget,
+    block_size: BlockSize,
+    writes: Vec<RangeWrite>,
+) -> Result<()> {
+    let width = usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+    let mut writes = writes.into_iter();
+    while let Some(RangeWrite { offset, mut bytes }) = writes.next() {
+        if bytes.len() == width && offset.get().is_multiple_of(u64::from(block_size.bytes())) {
+            let mut length = width;
+            for next in writes.as_slice() {
+                if length >= WRITE_TRANSFER_BYTES || next.bytes.len() != width {
+                    break;
+                }
+                let delta = u64::try_from(length).map_err(|_| Error::ArithmeticOverflow)?;
+                if offset.get().checked_add(delta) != Some(next.offset.get()) {
+                    break;
+                }
+                length = length.checked_add(width).ok_or(Error::ArithmeticOverflow)?;
+            }
+            if length > width {
+                let extra = length.checked_sub(width).ok_or(Error::ArithmeticOverflow)?;
+                bytes
+                    .try_reserve_exact(extra)
+                    .map_err(|_| Error::OutOfMemory)?;
+                while bytes.len() < length {
+                    let next = writes.next().ok_or(Error::InvalidWriteRange)?;
+                    bytes.try_extend_from_slice(&next.bytes)?;
+                }
+            }
+        }
+        requests.try_push(StorageRequest::Write {
+            target,
+            offset,
+            buffer: bytes,
+        })?;
+    }
+    Ok(())
+}
 
 /// One exact completed read retained by a restartable operation resolve pass.
 #[derive(Debug)]

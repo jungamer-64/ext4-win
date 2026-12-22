@@ -12,7 +12,7 @@ use ext4_core::{
     ChildLookup, CommittedEpoch, CommittedReadPass, DeviceWriteAccess, DirectoryNodeId,
     EpochReadPass, Ext4Name, FileNodeId, FileOffset, MountAccess, MountedProfile,
     MutationCoordinatorState, MutationResolvePass, NodeId, PublishedMutation, ReadBytes,
-    RetainedFile, RetainedLinkIdentity, RetainedTimeUpdate, RetainedWriteAttribute,
+    RetainedLinkIdentity, RetainedNode, RetainedTimeUpdate, RetainedWriteAttribute,
     RetainedWriteTimes, XattrName, XattrNamespace, XattrValue,
 };
 use std::{
@@ -171,7 +171,7 @@ fn verify_image(
         .map_err(|(error, _owner)| core_task_error(error))?;
     let mut next = Some(reclaim);
     while let Some(batch) = next {
-        next = mounted.change(|pass| pass.reclaim_retained_file(&batch))?;
+        next = mounted.change(|pass| pass.reclaim_retained_node(&batch))?;
     }
     if mounted.epoch.geometry().free_cluster_count() != free_with_one_file {
         return Err(io::Error::other("retained allocation was not fully reclaimed").into());
@@ -494,7 +494,7 @@ impl RetainedImageMount {
         name: &Ext4Name,
         origin: &RetainedLinkIdentity,
         archive: bool,
-    ) -> TaskResult<RetainedFile> {
+    ) -> TaskResult<RetainedNode> {
         let (published, owner) = self.publish_retention(name, origin, archive)?;
         self.epoch =
             complete_published_checkpoint(&mut self.storage, &mut self.coordinator, published)?;
@@ -509,7 +509,7 @@ impl RetainedImageMount {
         name: &Ext4Name,
         origin: &RetainedLinkIdentity,
         archive: bool,
-    ) -> TaskResult<(PublishedMutation, RetainedFile)> {
+    ) -> TaskResult<(PublishedMutation, RetainedNode)> {
         let ticket = self.coordinator.admit_mutation().map_err(core_task_error)?;
         let (prepared, ()) = prepare_core_mutation_with_receiver(
             &mut self.storage,
@@ -528,7 +528,7 @@ impl RetainedImageMount {
                         )
                     })
                     .transpose()?;
-                pass.retain_final_file_link(root, name, origin, attribute)
+                pass.retain_final_link(root, name, origin, attribute)
             },
         )?;
         let prepared = prepared
@@ -548,7 +548,7 @@ impl RetainedImageMount {
     /// Returns the durable overwrite before the connector can run any home I/O.
     /// # Errors
     /// Propagates exact owner, staging, commit or visibility failure.
-    fn publish_archive_overwrite(&mut self, owner: &RetainedFile) -> TaskResult<PublishedMutation> {
+    fn publish_archive_overwrite(&mut self, owner: &RetainedNode) -> TaskResult<PublishedMutation> {
         let ticket = self.coordinator.admit_mutation().map_err(core_task_error)?;
         let (plan, ()) = prepare_core_mutation(
             &mut self.storage,
@@ -585,7 +585,7 @@ impl RetainedImageMount {
     /// Propagates retained or adapter failures, unexpected EOF and wrong file bytes.
     fn require_retained_payload<const N: usize>(
         &mut self,
-        owner: &RetainedFile,
+        owner: &RetainedNode,
         offset: FileOffset,
         expected: &[u8; N],
     ) -> TaskResult<()> {

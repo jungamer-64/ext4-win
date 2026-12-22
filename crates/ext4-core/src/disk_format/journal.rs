@@ -10,7 +10,6 @@ use alloc::vec::Vec;
 use core::{marker::PhantomData, num::NonZeroU32};
 
 use crate::disk::block::{BlockAddress, BlockSize, ByteOffset};
-use crate::disk::checksum::ext4_crc32c;
 use crate::disk::endian::{
     DiskOffset, be_u16, be_u32, be_u64, le_u16, le_u32, put_be_u16, put_be_u32,
 };
@@ -23,6 +22,7 @@ use crate::disk_format::inode::Inode;
 use crate::disk_format::superblock::{FilesystemUuid, JournalUuid, RecoveryState, Superblock};
 use crate::error::{Error, Result};
 use crate::memory::{self, FallibleVec};
+use ext4_checksum::crc32c;
 
 mod backing;
 mod commit;
@@ -162,27 +162,57 @@ impl PlannedStorageWrite {
     }
 }
 
-/// Home-block and clean-superblock work detached from the commit visibility gate.
+/// The last home barrier either leaves one replayable transaction on disk or
+/// releases the clean-marker write for explicit journal retirement.
+#[derive(Debug)]
+pub(crate) enum JournalRetirement {
+    /// Only a session-owned internal journal can carry a durable tail forward.
+    Retain(PreparedReplayableJournal),
+    /// External logs and session finalization require the durable empty marker.
+    Clear {
+        /// Owned write that removes the replay starting point.
+        write: PlannedStorageWrite,
+        /// Successor available after that write and its device barrier.
+        successor: PreparedCleanJournal,
+    },
+}
+
+/// A preallocated cursor for appending after visibility, never proof of a home flush.
+#[derive(Debug)]
+pub(crate) struct AppendWindow {
+    /// The encoded start still names the first committed transaction.
+    journal: JournalData,
+}
+
+/// Prepared internal cursor. The descriptor it still references must survive
+/// until a successor tail has reached storage.
+#[derive(Debug)]
+pub(crate) struct PreparedReplayableJournal(JournalData);
+
+impl PreparedReplayableJournal {
+    /// Sealed inside the home flush continuation until its matching completion.
+    pub(crate) fn into_checkpointed(self) -> Journal<Checkpointed> {
+        Journal {
+            data: self.0,
+            state: PhantomData,
+        }
+    }
+}
+
+/// Home writes are independent of the visibility gate. Their completion
+/// determines when the journal tail may be replaced.
 #[derive(Debug)]
 pub(crate) struct PreparedJournalCheckpoint {
     /// Preallocated filesystem home-block writes.
     home_writes: Vec<StorageRequest>,
-    /// Preallocated journal superblock write that marks the checkpoint clean.
-    clean_write: PlannedStorageWrite,
-    /// Clean coordinator journal state published after the clean write is durable.
-    clean_journal: PreparedCleanJournal,
+    /// Journal obligation sealed behind the home barrier.
+    retirement: JournalRetirement,
 }
 
 impl PreparedJournalCheckpoint {
     /// Consumes the checkpoint into its preallocated parts.
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        Vec<StorageRequest>,
-        PlannedStorageWrite,
-        PreparedCleanJournal,
-    ) {
-        (self.home_writes, self.clean_write, self.clean_journal)
+    pub(crate) fn into_parts(self) -> (Vec<StorageRequest>, JournalRetirement) {
+        (self.home_writes, self.retirement)
     }
 }
 
@@ -203,7 +233,10 @@ pub(crate) struct PreparedJournalCommit {
 
 /// Whether readers can observe the durable commit before home writes complete.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum JournalOverlayPolicy {
+enum JournalOverlayPolicy<'a> {
+    /// Append without moving the first replayable descriptor. The predecessor
+    /// contributes home images only; they must not be logged again.
+    Extend(&'a [JournalBlock]),
     /// Publish an immutable overlay independent of the owned home requests.
     Publish,
     /// No intermediate epoch: transfer the original images to the home requests.
@@ -213,8 +246,8 @@ enum JournalOverlayPolicy {
 /// Publication of the tail that locates a pending full commit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum JournalTailPublication {
-    /// The previous durable tail is clean and does not reference occupied ring blocks.
-    ActivateCleanLog,
+    /// Only a checkpointed interval can remain reachable from the previous durable tail.
+    AdvanceCheckpoint,
     /// The previous durable tail still reaches the full prefix that selects the fast-commit TID.
     RelocateRecoveryTail,
 }
@@ -415,7 +448,7 @@ impl JournalGeometry {
     }
 }
 
-/// Next sequence and clean-log head used by all Journal typestates.
+/// Next sequence and append position used by all Journal typestates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct JournalCursor {
     /// Sequence expected for the next committed transaction.
@@ -515,7 +548,7 @@ impl FilesystemHomeSpace {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// JBD2 journal with typestate-tracked replay and commit phases.
-pub(crate) struct Journal<State = CleanJournal> {
+pub(crate) struct Journal<State = Checkpointed> {
     /// Encoding and cursor shared by the distinct journal protocol states.
     data: JournalData,
     /// Distinguishes the operations permitted by this journal.
@@ -533,7 +566,7 @@ struct JournalData {
     profile: JournalProfile,
     /// Validated block and circular-log geometry.
     geometry: JournalGeometry,
-    /// Next sequence and clean head.
+    /// Append position after the most recent commit, independent of the replay tail.
     cursor: JournalCursor,
     /// Authoritative geometry and independent protocol exclusions for every home write.
     home_space: FilesystemHomeSpace,
@@ -556,9 +589,10 @@ pub(crate) enum ExternalJournalLoad {
     Match(Journal<LoadedJournal>),
 }
 
-/// Journal whose committed transactions have been checkpointed.
+/// All referenced transactions have durable homes. A nonzero replay tail
+/// still protects the interval up to the append cursor against premature reuse.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CleanJournal;
+pub(crate) struct Checkpointed;
 
 /// Journal encoding prepared for the successor cursor, before its final flush.
 #[derive(Debug)]
@@ -566,7 +600,7 @@ pub(crate) struct PreparedCleanJournal(JournalData);
 
 impl PreparedCleanJournal {
     /// Transfers the prepared cursor after the checkpoint's final flush succeeds.
-    pub(crate) fn into_clean(self) -> Journal<CleanJournal> {
+    pub(crate) fn into_clean(self) -> Journal<Checkpointed> {
         Journal {
             data: self.0,
             state: PhantomData,
@@ -613,7 +647,7 @@ impl<State> Journal<State> {
     }
 }
 
-impl Journal<CleanJournal> {
+impl Journal<Checkpointed> {
     /// Copies encoding state for finalization after the host has drained all journal users.
     /// The snapshot supplies no independent admission or media ownership authority.
     /// # Errors
@@ -627,7 +661,7 @@ impl Journal<CleanJournal> {
 
     /// Prepares a full JBD2 transaction, including the postimage overlay for publication.
     /// # Errors
-    /// Checks block width, clean journal state, target identity and log capacity. Serializing
+    /// Checks block width, replay interval, target identity and log capacity. Serializing
     /// the requests and allocating the publication and checkpoint images can fail before I/O.
     pub(crate) fn prepare_commit(
         &self,
@@ -637,7 +671,7 @@ impl Journal<CleanJournal> {
         self.data.prepare_full_commit(
             block_size,
             blocks,
-            JournalTailPublication::ActivateCleanLog,
+            JournalTailPublication::AdvanceCheckpoint,
             JournalOverlayPolicy::Publish,
         )
     }
@@ -654,7 +688,7 @@ impl Journal<CleanJournal> {
         self.data.prepare_full_commit(
             block_size,
             blocks,
-            JournalTailPublication::ActivateCleanLog,
+            JournalTailPublication::AdvanceCheckpoint,
             JournalOverlayPolicy::CheckpointOnly,
         )
     }

@@ -31,6 +31,7 @@ pub use mmp::{
 };
 mod node;
 mod operation;
+mod ordered_tail;
 mod orphan;
 mod quota;
 mod read;
@@ -74,11 +75,11 @@ pub use session::{
 pub use transaction::{
     CheckpointOperation, CheckpointPublication, CleanJournalDurability, CleanJournalRecordPhase,
     CommitDurability, CommitReadyMutation, CommitRecordPhase, DurableMutation,
-    DurableRetainedMutation, HomeBlockDurability, JournalPayloadDurability,
+    DurableRetainedMutation, HomeBlockCompletion, HomeBlockDurability, JournalPayloadDurability,
     MutationCompletionDurability, MutationResolution, MutationResolvePass, NamespaceDestination,
-    OrderedDataDurability, PendingCleanJournalDurability, PendingCommitDurability,
-    PublishedMutation, ReservedMutation, ResolvedMutation, RetainedFile, RetainedFileReclaim,
-    RetainedLinkIdentity, RetainedTimeUpdate, RetainedWriteAttribute, RetainedWriteTimes,
-    StorageRequestSequence, StorageRequestSequenceStep, TransactionDirectory, TransactionFile,
-    TransactionHardLinkSource, TransactionNode, TransactionSymlink, ZeroRangeAllocation,
+    PendingCleanJournalDurability, PendingCommitDurability, PendingWrites, PublishedMutation,
+    ReservedMutation, ResolvedMutation, RetainedLinkIdentity, RetainedNode, RetainedNodeReclaim,
+    RetainedTimeUpdate, RetainedWriteAttribute, RetainedWriteTimes, StorageRequestSequence,
+    StorageRequestSequenceStep, TransactionDirectory, TransactionFile, TransactionHardLinkSource,
+    TransactionNode, TransactionSymlink, WritePartner, ZeroRangeAllocation,
 };

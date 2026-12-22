@@ -3,7 +3,10 @@
 //! This module owns only bounded identities and scheduling facts. Kernel objects, IRPs, lower
 //! completion envelopes, callbacks, and mounted-volume authority remain in the reactor shell.
 
+mod slots;
+
 use ext4_core::{EpochSequence, MutationResource};
+use slots::SlotTable;
 
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::memory::DriverVec;
@@ -47,11 +50,6 @@ impl ExecutionClass {
     /// writeback, so independent writes can still run in parallel across ordinary slots.
     pub(super) fn accepts(self, request: Self) -> bool {
         self == request || (self == Self::Ordinary && request == Self::Writeback)
-    }
-
-    /// These classes return a status-only IRP without requiring a PASSIVE_LEVEL worker.
-    pub(super) const fn completes_at_dispatch_level(self) -> bool {
-        matches!(self, Self::Paging | Self::Verification)
     }
 }
 
@@ -255,8 +253,8 @@ pub(crate) enum Barrier {
     SessionDrain,
     /// Snapshot exclusion must yield if an outstanding break can require ordinary writes.
     SnapshotDrain,
-    /// Clean close waits until journal space is clean.
-    JournalClean,
+    /// All outstanding home writes and required journal retirement must finish.
+    CheckpointDrain,
     /// Filesystem close is complete and its independent MMP release must acknowledge next.
     MmpRelease,
     /// A checkpointed current epoch and no existing discard owner can admit a bounded batch.
@@ -271,8 +269,6 @@ pub(crate) enum Barrier {
 /// Scheduler phase independent from shell-owned operation payloads.
 #[derive(Debug)]
 pub(crate) enum Phase {
-    /// Slot is available.
-    Vacant,
     /// Sole actor temporarily owns the payload while selecting the next phase.
     Actor,
     /// One concrete event is ready for delivery.
@@ -290,6 +286,8 @@ pub(crate) enum Phase {
     Waiting(WaitCondition),
     /// One retry timer is armed.
     Retry,
+    /// The actor retains the logical operation until both lower owners return.
+    JoiningWrites,
     /// Lower IRP registration/call is executing.
     Registering,
     /// A completion envelope owns the lower lifetime.
@@ -335,8 +333,14 @@ struct Slot {
 }
 
 impl Slot {
-    /// Creates one vacant slot.
-    const fn vacant() -> Self {
+    /// After detaching, only a handle admission can have surviving dependents.
+    fn detach_handle(&mut self) -> Option<HandleId> {
+        self.handle_dependencies = 0;
+        self.admission.take().and_then(Admission::handle)
+    }
+
+    /// Initializes backing storage before its first reservation.
+    const fn initial() -> Self {
         Self {
             generation: 0,
             intent: None,
@@ -345,7 +349,7 @@ impl Slot {
             cancel_enabled: false,
             admission: None,
             handle_dependencies: 0,
-            phase: Phase::Vacant,
+            phase: Phase::Actor,
         }
     }
 }
@@ -391,7 +395,7 @@ pub(crate) enum IntentDisposition {
 #[derive(Debug)]
 pub(crate) struct Scheduler {
     /// Fixed bounded slot registry.
-    slots: [Slot; MAX_OPERATIONS],
+    slots: SlotTable,
     /// Terminal drain closes further model admission.
     draining: bool,
     /// One no-IRP reclaim may borrow ordinary capacity until its checkpoint retires.
@@ -407,16 +411,14 @@ impl Scheduler {
     pub(crate) fn initialize(storage: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
         let scheduler = storage.as_mut_ptr();
         let slots = unsafe {
-            // SAFETY: Raw projection into exclusively borrowed, aligned uninitialized storage.
+            // SAFETY: Project the slot table from the exclusively owned scheduler allocation.
             core::ptr::addr_of_mut!((*scheduler).slots)
         };
         let slots = unsafe {
-            // SAFETY: MaybeUninit preserves each Slot's layout and accepts uninitialized bytes.
-            &mut *slots.cast::<[core::mem::MaybeUninit<Slot>; MAX_OPERATIONS]>()
+            // SAFETY: The slot table field is aligned, disjoint and still uninitialized.
+            &mut *slots.cast::<core::mem::MaybeUninit<SlotTable>>()
         };
-        for slot in slots {
-            slot.write(Slot::vacant());
-        }
+        SlotTable::initialize(slots);
         let draining = unsafe {
             // SAFETY: This disjoint scalar field also belongs to the borrowed storage.
             core::ptr::addr_of_mut!((*scheduler).draining)
@@ -455,10 +457,7 @@ impl Scheduler {
     pub(crate) fn drain_cancel_mask(&self) -> u64 {
         self.slots
             .iter()
-            .enumerate()
-            .filter(|(_, slot)| {
-                !matches!(slot.phase, Phase::Vacant) && slot.cancel_enabled && !slot.cancel_pending
-            })
+            .filter(|(_, slot)| slot.cancel_enabled && !slot.cancel_pending)
             .fold(0_u64, |mask, (index, _)| mask | (1_u64 << index))
     }
 
@@ -467,7 +466,7 @@ impl Scheduler {
         if self.draining {
             return None;
         }
-        self.reserve_range(ExecutionClass::Ordinary.slots(), false)
+        self.slots.reserve(ExecutionClass::Ordinary.slots(), false)
     }
 
     /// Reserves one vacant slot with a fresh generation.
@@ -475,7 +474,27 @@ impl Scheduler {
         if self.draining && class != ExecutionClass::Finalization {
             return None;
         }
-        self.reserve_range(class.slots(), class != ExecutionClass::Finalization)
+        self.slots
+            .reserve(class.slots(), class != ExecutionClass::Finalization)
+    }
+
+    /// Reserve both physical owners or neither. They have no handle or cancellation
+    /// authority. Only ordinary capacity may be used, including on the paging path.
+    pub(super) fn reserve_write_pair(&mut self) -> Option<(SlotId, SlotId)> {
+        if self.draining {
+            return None;
+        }
+        let first = self
+            .slots
+            .reserve(ExecutionClass::Ordinary.slots(), false)?;
+        if let Some(second) = self.slots.reserve(ExecutionClass::Ordinary.slots(), false) {
+            return Some((first, second));
+        }
+        if !self.complete(first) {
+            crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
+                .bugcheck();
+        }
+        None
     }
 
     /// Reserves at most one ordinary slot without a top-level cancellation authority.
@@ -484,7 +503,9 @@ impl Scheduler {
         if self.draining || self.retained_reclaim.is_some() {
             return None;
         }
-        let slot = self.reserve_range(ExecutionClass::Ordinary.slots(), false)?;
+        let slot = self
+            .slots
+            .reserve(ExecutionClass::Ordinary.slots(), false)?;
         self.retained_reclaim = Some(slot);
         Some(slot)
     }
@@ -494,7 +515,7 @@ impl Scheduler {
         if self.draining {
             return None;
         }
-        self.reserve_range(OWNERSHIP_SLOTS, true)
+        self.slots.reserve(OWNERSHIP_SLOTS, true)
     }
 
     /// Whether maintenance can progress while every request class is occupied.
@@ -504,45 +525,19 @@ impl Scheduler {
 
     /// Closing joins existing physical ownership I/O even after admission has stopped.
     pub(crate) fn ownership_idle(&self) -> bool {
-        self.slots
-            .get(OWNERSHIP_SLOTS)
-            .is_some_and(|slots| slots.iter().all(|slot| matches!(slot.phase, Phase::Vacant)))
-    }
-
-    /// Establishes generation and actor ownership once for either request or maintenance admission.
-    fn reserve_range(
-        &mut self,
-        range: core::ops::Range<usize>,
-        cancel_enabled: bool,
-    ) -> Option<SlotId> {
-        let (index, slot) =
-            self.slots.iter_mut().enumerate().find(|(index, slot)| {
-                range.contains(index) && matches!(slot.phase, Phase::Vacant)
-            })?;
-        slot.generation = slot.generation.checked_add(1)?;
-        slot.cancel_pending = false;
-        slot.cancel_enabled = cancel_enabled;
-        slot.admission = None;
-        slot.handle_dependencies = 0;
-        slot.phase = Phase::Actor;
-        Some(SlotId {
-            index,
-            generation: slot.generation,
-        })
+        self.slots.first_free(OWNERSHIP_SLOTS).is_some()
     }
 
     /// Reports whether this class can execute without consuming another class's progress capacity.
     pub(crate) fn available(&self, class: ExecutionClass) -> bool {
         (!self.draining || class == ExecutionClass::Finalization)
-            && self.slots.iter().enumerate().any(|(index, slot)| {
-                class.slots().contains(&index) && matches!(slot.phase, Phase::Vacant)
-            })
+            && self.slots.first_free(class.slots()).is_some()
     }
 
     /// Returns the current identity at a fixed index.
     pub(crate) fn identity(&self, index: usize) -> Option<SlotId> {
         let slot = self.slots.get(index)?;
-        (!matches!(slot.phase, Phase::Vacant)).then_some(SlotId {
+        Some(SlotId {
             index,
             generation: slot.generation,
         })
@@ -586,7 +581,6 @@ impl Scheduler {
         let dependencies = self
             .slots
             .iter()
-            .enumerate()
             .filter(|(index, slot)| {
                 *index != identity.index
                     && slot
@@ -635,7 +629,7 @@ impl Scheduler {
 
     /// Moves one ready slot to the actor; physical ownership cannot wait behind user continuations.
     pub(crate) fn take_ready(&mut self) -> Option<SlotId> {
-        let index = OWNERSHIP_SLOTS.chain(0..MAX_OPERATIONS).find(|index| {
+        let index = OWNERSHIP_SLOTS.chain(self.slots.indices()).find(|index| {
             self.slots
                 .get(*index)
                 .is_some_and(|slot| matches!(slot.phase, Phase::Ready))
@@ -713,29 +707,23 @@ impl Scheduler {
 
     /// Completes and vacates one actor-owned slot.
     pub(crate) fn complete(&mut self, identity: SlotId) -> bool {
-        let Some(slot) = self.slot_mut(identity) else {
-            return false;
-        };
-        if !matches!(slot.phase, Phase::Actor) || slot.intent.is_some() || slot.commit.is_some() {
+        if !self.slots.retire(identity) {
             return false;
         }
-        slot.admission = None;
-        slot.handle_dependencies = 0;
-        slot.cancel_pending = false;
-        slot.cancel_enabled = false;
-        slot.phase = Phase::Vacant;
         if self.retained_reclaim == Some(identity) {
             self.retained_reclaim = None;
         }
-        self.clear_handle_dependency(identity.index);
         true
     }
 
     /// Returns whether any slot retains active scheduling state.
     pub(crate) fn has_active(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|slot| !matches!(slot.phase, Phase::Vacant))
+        !self.slots.is_empty()
+    }
+
+    /// The actor's wait sweep can grant existing slots but never reserves or retires one.
+    pub(super) fn active_indices(&self) -> impl Iterator<Item = usize> + use<> {
+        self.slots.indices()
     }
 
     /// Detaches a handle lane while post-publication work continues.
@@ -743,9 +731,9 @@ impl Scheduler {
         let Some(slot) = self.slot_mut(identity) else {
             return false;
         };
-        slot.admission = None;
-        slot.handle_dependencies = 0;
-        self.clear_handle_dependency(identity.index);
+        if slot.detach_handle().is_some() {
+            self.slots.clear_handle_dependency(identity.index);
+        }
         true
     }
 
@@ -753,7 +741,6 @@ impl Scheduler {
     pub(crate) fn handle_cleanup_cancel_mask(&self, excluded: usize, handle: HandleId) -> u64 {
         self.slots
             .iter()
-            .enumerate()
             .filter(|(index, slot)| {
                 *index != excluded
                     && slot.admission.is_some_and(|admission| {
@@ -827,7 +814,7 @@ impl Scheduler {
             Phase::Oplock => CancelDisposition::CancelOplock,
             Phase::Retry => CancelDisposition::AwaitRetry,
             Phase::Registering | Phase::Actor => CancelDisposition::AwaitRegistration,
-            Phase::Passive | Phase::Verifying | Phase::Vacant => CancelDisposition::Ignored,
+            Phase::Passive | Phase::Verifying | Phase::JoiningWrites => CancelDisposition::Ignored,
         }
     }
 
@@ -860,7 +847,7 @@ impl Scheduler {
         // probing younger requests, including their overlap with blocked predecessors.
         let mut oldest = None;
         let mut held = false;
-        for (index, slot) in self.slots.iter().enumerate() {
+        for (index, slot) in self.slots.iter() {
             held |= slot.intent.is_some();
             if let Phase::Intent(request) = &slot.phase
                 && oldest.is_none_or(|(ticket, _)| request.ticket() < ticket)
@@ -874,7 +861,7 @@ impl Scheduler {
             && intent_conflicts_with_held(&self.slots, request)
         {
             let mut eligible = None;
-            for (other, slot) in self.slots.iter().enumerate() {
+            for (other, slot) in self.slots.iter() {
                 let Phase::Intent(queued) = &slot.phase else {
                     continue;
                 };
@@ -930,7 +917,6 @@ impl Scheduler {
     ) -> Option<(SlotId, u64)> {
         self.slots
             .iter()
-            .enumerate()
             .filter_map(|(index, slot)| {
                 let attempted = attempted.get(index).copied()?;
                 if attempted {
@@ -997,7 +983,7 @@ impl Scheduler {
     pub(crate) fn has_commit_work(&self) -> bool {
         self.slots
             .iter()
-            .any(|slot| slot.commit.is_some() || matches!(slot.phase, Phase::Commit { .. }))
+            .any(|(_, slot)| slot.commit.is_some() || matches!(slot.phase, Phase::Commit { .. }))
     }
 
     /// Overflow writeback cannot park behind a handle whose owner still needs this capacity.
@@ -1006,7 +992,7 @@ impl Scheduler {
             handle,
             lane: HandleOperationLane::Ordinary,
         };
-        !self.slots.iter().any(|slot| {
+        !self.slots.iter().any(|(_, slot)| {
             slot.admission
                 .is_some_and(|earlier| admission.waits_for(earlier))
         })
@@ -1016,16 +1002,17 @@ impl Scheduler {
     pub(super) fn has_oplock_wait(&self) -> bool {
         self.slots
             .iter()
-            .any(|slot| matches!(slot.phase, Phase::Oplock))
+            .any(|(_, slot)| matches!(slot.phase, Phase::Oplock))
     }
 
     /// At most the unique snapshot lease holder can be draining the journal.
     pub(super) fn snapshot_waiter(&self) -> Option<usize> {
-        self.slots.iter().position(|slot| {
+        self.slots.iter().find_map(|(index, slot)| {
             matches!(
                 slot.phase,
                 Phase::Waiting(WaitCondition::Barrier(Barrier::SnapshotDrain))
             )
+            .then_some(index)
         })
     }
 
@@ -1087,7 +1074,6 @@ impl Scheduler {
     pub(crate) fn ready_handle_turns(&self) -> u64 {
         self.slots
             .iter()
-            .enumerate()
             .filter(|(_, slot)| {
                 matches!(slot.phase, Phase::HandleTurn) && slot.handle_dependencies == 0
             })
@@ -1132,13 +1118,6 @@ impl Scheduler {
             .get_mut(identity.index)
             .filter(|slot| slot.generation == identity.generation)
     }
-
-    /// Retires all references to one admission before its storage may be reused for another handle.
-    fn clear_handle_dependency(&mut self, index: usize) {
-        for slot in &mut self.slots {
-            slot.handle_dependencies &= !(1_u64 << index);
-        }
-    }
 }
 
 /// Whether two complete resource sets overlap.
@@ -1147,8 +1126,8 @@ fn resource_sets_overlap(left: &[MutationResource], right: &[MutationResource]) 
 }
 
 /// Tests a queued request against every currently held set.
-fn intent_conflicts_with_held(slots: &[Slot; MAX_OPERATIONS], request: &IntentRequest) -> bool {
-    slots.iter().any(|slot| {
+fn intent_conflicts_with_held(slots: &SlotTable, request: &IntentRequest) -> bool {
+    slots.iter().any(|(_, slot)| {
         slot.intent.as_ref().is_some_and(|held| {
             resource_sets_overlap(held.resources.as_slice(), request.resources())
         })
@@ -1169,11 +1148,8 @@ fn mutation_resource_sets_equal(left: &[MutationResource], right: &[MutationReso
 }
 
 /// Prevents a later ticket from bypassing an earlier overlapping request.
-fn earlier_queued_intent_conflicts(
-    slots: &[Slot; MAX_OPERATIONS],
-    request: &IntentRequest,
-) -> bool {
-    slots.iter().any(|slot| {
+fn earlier_queued_intent_conflicts(slots: &SlotTable, request: &IntentRequest) -> bool {
+    slots.iter().any(|(_, slot)| {
         let Phase::Intent(earlier) = &slot.phase else {
             return false;
         };
@@ -1274,6 +1250,31 @@ mod tests {
     }
 
     #[test]
+    fn write_pair_admission_is_atomic_and_preserves_reserved_capacity() {
+        let mut scheduler = initialized_scheduler();
+        let first = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
+        let second = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
+        while scheduler.reserve(ExecutionClass::Ordinary).is_some() {}
+        assert!(scheduler.complete(first));
+        assert!(scheduler.reserve_write_pair().is_none());
+        assert!(scheduler.available(ExecutionClass::Ordinary));
+        assert!(scheduler.complete(second));
+        let (a, b) = require_some!(scheduler.reserve_write_pair());
+        assert!(!scheduler.available(ExecutionClass::Ordinary));
+        assert!(scheduler.ownership_available());
+        assert!(scheduler.available(ExecutionClass::Finalization));
+        for child in [a, b] {
+            assert!(matches!(
+                scheduler.request_cancel(child.index()),
+                CancelDisposition::Ignored
+            ));
+            assert!(scheduler.complete(child));
+        }
+        scheduler.begin_drain();
+        assert!(scheduler.reserve_write_pair().is_none());
+    }
+
+    #[test]
     fn retained_reclaim_borrows_only_one_new_ordinary_vacancy() {
         let mut scheduler = initialized_scheduler();
         let first = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
@@ -1344,12 +1345,40 @@ mod tests {
         assert!(scheduler.complete(ownership));
         assert_eq!(scheduler.take_ready(), Some(first));
         assert!(scheduler.complete(first));
+        assert_eq!(scheduler.identity(first.index()), None);
+        assert!(!scheduler.complete(first));
+        assert!(!scheduler.release_intent(first));
         let reused = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         assert_eq!(reused.index(), first.index());
         assert_eq!(reused.generation(), first.generation() + 1);
+        assert!(!scheduler.complete(first));
+        assert_eq!(scheduler.identity(first.index()), Some(reused));
         scheduler.begin_drain();
         assert!(!scheduler.ownership_available());
         assert!(scheduler.reserve_ownership().is_none());
+    }
+
+    #[test]
+    fn sparse_waits_keep_physical_indices_and_retire_the_last_lane() {
+        let mut scheduler = initialized_scheduler();
+        let ordinary = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
+        let paging = require_some!(scheduler.reserve(ExecutionClass::Paging));
+        let terminal = require_some!(scheduler.reserve(ExecutionClass::Finalization));
+        assert!(scheduler.complete(ordinary));
+        assert!(scheduler.request_wait(terminal, WaitCondition::Barrier(Barrier::SnapshotDrain)));
+        assert!(scheduler.request_wait(paging, WaitCondition::SnapshotOpen));
+        assert_eq!(scheduler.snapshot_waiter(), Some(terminal.index()));
+        assert_eq!(scheduler.drain_cancel_mask(), 1_u64 << paging.index());
+        let mut granted = 0;
+        for index in scheduler.active_indices() {
+            let identity = require_some!(scheduler.grant_wait(index));
+            assert!(scheduler.complete(identity));
+            granted += 1;
+        }
+        assert_eq!(granted, 2);
+        assert!(!scheduler.has_active());
+        assert_eq!(scheduler.snapshot_waiter(), None);
+        assert!(scheduler.available(ExecutionClass::Finalization));
     }
 
     /// Verifies conflict-aware FIFO intent admission without head-of-line blocking.
@@ -1600,7 +1629,7 @@ mod tests {
                 },
             },
             WaitCondition::Barrier(Barrier::VolumeDurability),
-            WaitCondition::Barrier(Barrier::JournalClean),
+            WaitCondition::Barrier(Barrier::CheckpointDrain),
         ] {
             let waiting = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
             assert!(scheduler.request_wait(waiting, condition));
@@ -1638,7 +1667,7 @@ mod tests {
             scheduler.request_cancel(slot.index()),
             CancelDisposition::AwaitRegistration
         );
-        let condition = WaitCondition::Barrier(Barrier::JournalClean);
+        let condition = WaitCondition::Barrier(Barrier::CheckpointDrain);
         assert!(scheduler.request_closing_wait(slot, condition));
         assert_eq!(scheduler.wait_condition(slot.index()), Some(condition));
         assert!(!scheduler.cancellation_is_pending(slot.index(), true));
@@ -1688,7 +1717,7 @@ mod tests {
         let mut scheduler = initialized_scheduler();
         let close = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         assert!(
-            scheduler.request_closing_wait(close, WaitCondition::Barrier(Barrier::JournalClean))
+            scheduler.request_closing_wait(close, WaitCondition::Barrier(Barrier::CheckpointDrain))
         );
         assert_eq!(scheduler.grant_wait(close.index()), Some(close));
         assert!(scheduler.set_phase(close, Phase::Lower));

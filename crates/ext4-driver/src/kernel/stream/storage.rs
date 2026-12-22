@@ -1,4 +1,4 @@
-//! Volume admission capabilities paired with the native stream submission resource.
+//! Volume admission and lower call rundown during media publication.
 
 use super::VolumeStream;
 use crate::kernel::fatal::KernelWideInconsistency;
@@ -52,7 +52,7 @@ impl StorageRevocation {
 pub(crate) struct VolumeStorageAccess {
     /// The sole Rust admission authority, retained by actor/dispatch/worker lifetime.
     state: NonNull<StorageAdmission>,
-    /// Native resource identity; held only through same-thread IoCallDriver submission.
+    /// Pinned volume header owning the current submission interval.
     #[cfg(not(test))]
     header: NonNull<c_void>,
 }
@@ -60,7 +60,7 @@ pub(crate) struct VolumeStorageAccess {
 /// PnP-only revocation authority, separate from observation and lower submission.
 #[derive(Debug)]
 pub(crate) struct StorageRemovalPublisher {
-    /// Retained volume state and its native submission resource.
+    /// Retained volume state and publication exclusion.
     access: VolumeStorageAccess,
 }
 
@@ -165,32 +165,14 @@ impl StorageRemovalPublisher {
         status
     }
 
-    /// Revokes media under exclusive submission exclusion; never waits for lower completion.
-    #[cfg_attr(
-        not(test),
-        expect(
-            unsafe_code,
-            reason = "mounted dispatch retains the native submission resource and admission allocation"
-        )
-    )]
+    /// Revoke after lower calls have returned. Their pending completions retain separate owners.
     pub(crate) fn publish(&self, notification: StorageRemovalNotification) {
-        #[cfg(not(test))]
-        if unsafe {
-            // SAFETY: PnP dispatch retains the native volume and waits only for submission scopes.
-            ext4win_stream_acquire_submissions(self.access.header.as_ptr(), 1)
-        } == 0
-        {
-            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
-        }
-        self.access.state().remove(match notification {
-            StorageRemovalNotification::Surprise => MediaState::SurpriseRemoved,
-            StorageRemovalNotification::Final => MediaState::Removed,
+        self.access.with_media_publication(|| {
+            self.access.state().remove(match notification {
+                StorageRemovalNotification::Surprise => MediaState::SurpriseRemoved,
+                StorageRemovalNotification::Final => MediaState::Removed,
+            });
         });
-        #[cfg(not(test))]
-        unsafe {
-            // SAFETY: This same thread holds the exclusive resource and its APC scope.
-            ext4win_stream_release_submissions(self.access.header.as_ptr());
-        }
     }
 }
 
@@ -210,7 +192,7 @@ pub(crate) struct SnapshotLease {
 unsafe impl Send for SnapshotLease {}
 
 impl SnapshotLease {
-    /// Excludes new actor paging mutations after the clean-journal grant in the same actor turn.
+    /// Excludes new actor paging mutations after the checkpoint drain grant in the same actor turn.
     pub(crate) fn seal(&mut self) {
         self.storage.state().seal_snapshot();
     }
@@ -351,6 +333,33 @@ impl VolumeStorageAccess {
         )
     }
 
+    /// Serialize PnP and verified replacement while all lower calls are out
+    /// of their submission scopes. The callback must not submit storage I/O.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "the mounted actor or PnP dispatcher retains the header through publication and the paired APC scope"
+        )
+    )]
+    fn with_media_publication<T>(self, publish: impl FnOnce() -> T) -> T {
+        #[cfg(not(test))]
+        if unsafe {
+            // SAFETY: The caller holds no submission lease and retains the pinned VCB.
+            ext4win_stream_begin_media_publication(self.header.as_ptr())
+        } == 0
+        {
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
+        }
+        let result = publish();
+        #[cfg(not(test))]
+        unsafe {
+            // SAFETY: The same thread still owns the drained interval through callback return.
+            ext4win_stream_end_media_publication(self.header.as_ptr());
+        }
+        result
+    }
+
     /// Holds media admission through the return of IoCallDriver on the acquiring thread.
     /// # Errors
     /// Reports `DeviceRemoved` if native acquisition fails. After acquisition, the media check
@@ -359,14 +368,14 @@ impl VolumeStorageAccess {
         not(test),
         expect(
             unsafe_code,
-            reason = "native resource retention is balanced by the same-thread lease"
+            reason = "the lease retains submission rundown and the acquiring thread's APC scope until the lower call returns"
         )
     )]
     pub(crate) fn acquire_submission(self) -> DriverResult<StorageSubmissionLease> {
         #[cfg(not(test))]
         if unsafe {
-            // SAFETY: Actor/dispatch rundown retains this volume through the resource acquisition.
-            ext4win_stream_acquire_submissions(self.header.as_ptr(), 0)
+            // SAFETY: Actor or dispatch lifetime retains the volume through rundown acquisition.
+            ext4win_stream_begin_submission(self.header.as_ptr())
         } == 0
         {
             return Err(DriverError::DeviceRemoved);
@@ -379,7 +388,7 @@ impl VolumeStorageAccess {
 
 /// Authority to revoke the verified volume while lower submissions are exclusively excluded.
 pub(crate) struct MediaReplacement<'a> {
-    /// Admission of the volume whose submission resource this scope holds.
+    /// Admission of the volume whose lower submissions are drained.
     admission: &'a StorageAdmission,
 }
 
@@ -392,11 +401,11 @@ impl MediaReplacement<'_> {
     }
 }
 
-/// Same-thread native resource acquisition consumed immediately after lower submission.
+/// Same-thread APC scope and rundown reference through lower submission.
 /// This value must never be deferred or moved to another thread.
 #[derive(Debug)]
 pub(crate) struct StorageSubmissionLease {
-    /// Exact volume admission whose shared resource is held.
+    /// Exact volume admission whose submission reference is held.
     access: VolumeStorageAccess,
 }
 
@@ -405,14 +414,14 @@ impl Drop for StorageSubmissionLease {
         not(test),
         expect(
             unsafe_code,
-            reason = "the same-thread lease balances its sole native shared-resource acquisition"
+            reason = "the lease must release submission rundown before leaving its thread's critical region"
         )
     )]
     fn drop(&mut self) {
         #[cfg(not(test))]
         unsafe {
-            // SAFETY: Construction acquired this resource on the current thread; no Send impl exists.
-            ext4win_stream_release_submissions(self.access.header.as_ptr());
+            // SAFETY: Construction entered the critical region on this thread. The lease cannot migrate.
+            ext4win_stream_end_submission(self.access.header.as_ptr());
         }
         #[cfg(test)]
         let _access = self.access;
@@ -427,7 +436,7 @@ impl VolumeStream {
     /// The caller must retain this volume at its current address through every capability use.
     #[expect(
         unsafe_code,
-        reason = "storage access borrows the pinned volume's native submission resource, which only the caller can keep live"
+        reason = "the caller retains the native volume header and admission allocation for all uses of the captured pointers"
     )]
     pub(crate) unsafe fn storage_access(&self) -> VolumeStorageAccess {
         VolumeStorageAccess {
@@ -485,7 +494,7 @@ impl VolumeStream {
     /// Returns a storage revocation or the failure to commit the verified association.
     #[expect(
         unsafe_code,
-        reason = "media replacement takes the native submission resource exclusively inside a critical region on the pinned volume"
+        reason = "the sole actor retains the pinned VCB while borrowing storage access for media replacement"
     )]
     pub(crate) unsafe fn with_media_replacement(
         &self,
@@ -495,34 +504,23 @@ impl VolumeStream {
             // SAFETY: The caller retains this pinned volume through the publication.
             self.storage_access()
         };
-        #[cfg(not(test))]
-        if unsafe {
-            // SAFETY: The actor holds no submission lease and the volume header is retained.
-            ext4win_stream_acquire_submissions(access.header.as_ptr(), 1)
-        } == 0
-        {
-            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
-        }
-        let result = access.authorize().and_then(|()| {
+        access.with_media_publication(|| {
+            access.authorize()?;
             publish(MediaReplacement {
                 admission: access.state(),
             })
-        });
-        #[cfg(not(test))]
-        unsafe {
-            // SAFETY: This same thread holds the exclusive resource and its APC scope.
-            ext4win_stream_release_submissions(access.header.as_ptr());
-        }
-        result
+        })
     }
 }
 
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "native stream resource operations are paired by the volume submission protocol"
+    reason = "the volume header pins submission rundown and the publisher resource in native nonpaged storage"
 )]
 unsafe extern "C" {
-    fn ext4win_stream_acquire_submissions(volume_header: *mut c_void, exclusive: u8) -> u8;
-    fn ext4win_stream_release_submissions(volume_header: *mut c_void);
+    fn ext4win_stream_begin_submission(volume_header: *mut c_void) -> u8;
+    fn ext4win_stream_end_submission(volume_header: *mut c_void);
+    fn ext4win_stream_begin_media_publication(volume_header: *mut c_void) -> u8;
+    fn ext4win_stream_end_media_publication(volume_header: *mut c_void);
 }

@@ -1230,16 +1230,7 @@ fn run_prepared_mutation_until_boundary(
 ) -> TaskResult<EffectBoundaryRun> {
     let mut controller = EffectBoundaryController::new(cut)?;
 
-    let ordered = match complete_boundary_sequence(storage, &mut controller, prepared.start())? {
-        BoundarySequence::Stopped => return Ok(controller.stopped()),
-        BoundarySequence::Finished(ordered) => ordered,
-    };
-    let Some(payload_sequence) =
-        complete_boundary_transfer(storage, &mut controller, ordered.submit())?
-    else {
-        return Ok(controller.stopped());
-    };
-    let payloads = match complete_boundary_sequence(storage, &mut controller, payload_sequence)? {
+    let payloads = match complete_boundary_sequence(storage, &mut controller, prepared.start())? {
         BoundarySequence::Stopped => return Ok(controller.stopped()),
         BoundarySequence::Finished(payloads) => payloads,
     };
@@ -1279,21 +1270,27 @@ fn run_prepared_mutation_until_boundary(
         BoundarySequence::Stopped => return Ok(controller.stopped()),
         BoundarySequence::Finished(home) => home,
     };
-    let Some(clean_record) = complete_boundary_transfer(storage, &mut controller, home.submit())?
+    let Some(home_completion) =
+        complete_boundary_transfer(storage, &mut controller, home.submit())?
     else {
         return Ok(controller.stopped());
     };
-    let Some(clean_durability) =
-        complete_boundary_transfer(storage, &mut controller, clean_record.submit())?
-    else {
-        return Ok(controller.stopped());
-    };
-    let (request, pending) = clean_durability.submit();
-    let Some(completion) = controller.complete(storage, request)? else {
-        return Ok(controller.stopped());
+    let publication = match home_completion {
+        ext4_core::HomeBlockCompletion::Checkpointed(publication) => publication,
+        ext4_core::HomeBlockCompletion::Retire(clean_record) => {
+            let Some(clean_durability) =
+                complete_boundary_transfer(storage, &mut controller, clean_record.submit())?
+            else {
+                return Ok(controller.stopped());
+            };
+            let (request, pending) = clean_durability.submit();
+            let Some(completion) = controller.complete(storage, request)? else {
+                return Ok(controller.stopped());
+            };
+            pending.complete(completion).map_err(core_task_error)?
+        }
     };
 
-    let publication = pending.complete(completion).map_err(core_task_error)?;
     let _checkpointed_epoch = publication
         .publish(coordinator)
         .map_err(|(error, _publication)| core_task_error(error))?;
@@ -1541,11 +1538,14 @@ where
     let reserved = resolved
         .reserve(coordinator.grant_intent(ticket), coordinator)
         .map_err(core_task_error)?;
-    let claim = coordinator
-        .acquire_commit(ticket)
-        .map_err(core_task_error)?
-        .ok_or(ext4_core::Error::ClusterReferenceConflict)
-        .map_err(core_task_error)?;
+    let claim = if coordinator.checkpoint_can_extend(epoch) {
+        reserved.acquire_append(coordinator, epoch)
+    } else {
+        coordinator.acquire_commit(ticket)
+    }
+    .map_err(core_task_error)?
+    .ok_or(ext4_core::Error::ClusterReferenceConflict)
+    .map_err(core_task_error)?;
     let prepared = match receiver {
         CoreMutationReceiver::Ordinary => {
             reserved.prepare_ordinary_commit(claim, coordinator, epoch, &mut cache)
@@ -1593,7 +1593,7 @@ fn prepare_volume_label_commit<S: HostStorage>(
     Ok((prepared, coordinator, ticket))
 }
 
-/// Completes a fully preallocated mutation through commit publication and clean checkpoint.
+/// Completes a fully preallocated mutation through commit publication and home checkpoint.
 ///
 /// # Errors
 ///
@@ -1624,9 +1624,7 @@ fn finish_core_commit<S: HostStorage>(
     storage: &mut S,
     prepared: ext4_core::CommitReadyMutation,
 ) -> TaskResult<ext4_core::DurableMutation> {
-    let ordered = complete_storage_sequence(storage, prepared.start())?;
-    let payload_sequence = complete_file_transfer(storage, ordered.submit())?;
-    let payloads = complete_storage_sequence(storage, payload_sequence)?;
+    let payloads = complete_storage_sequence(storage, prepared.start())?;
     let commit_record = complete_file_transfer(storage, payloads.submit())?;
     let commit_durability = complete_file_transfer(storage, commit_record.submit())?;
     let (request, pending) = commit_durability.submit();
@@ -1636,7 +1634,7 @@ fn finish_core_commit<S: HostStorage>(
     Ok(durable)
 }
 
-/// Checkpoints an already visible epoch and returns its clean successor.
+/// Checkpoints an already visible epoch and returns its overlay-free successor.
 /// # Errors
 /// Propagates checkpoint admission, storage and clean-publication failures.
 fn complete_published_checkpoint<S: HostStorage>(
@@ -1655,12 +1653,16 @@ fn complete_published_checkpoint<S: HostStorage>(
         )
         .map_err(|(error, _checkpoint)| core_task_error(error))?;
     let home = complete_storage_sequence(storage, sequence)?;
-    let clean_record = complete_file_transfer(storage, home.submit())?;
-    let clean_durability = complete_file_transfer(storage, clean_record.submit())?;
-    let (request, pending) = clean_durability.submit();
-    let publication = pending
-        .complete(complete_file_request(storage, request)?)
-        .map_err(core_task_error)?;
+    let publication = match complete_file_transfer(storage, home.submit())? {
+        ext4_core::HomeBlockCompletion::Checkpointed(publication) => publication,
+        ext4_core::HomeBlockCompletion::Retire(clean_record) => {
+            let clean_durability = complete_file_transfer(storage, clean_record.submit())?;
+            let (request, pending) = clean_durability.submit();
+            pending
+                .complete(complete_file_request(storage, request)?)
+                .map_err(core_task_error)?
+        }
+    };
     Ok(publication
         .publish(coordinator)
         .map_err(|(error, _publication)| core_task_error(error))?)
@@ -1854,6 +1856,8 @@ where
 ///
 /// Returns an error for mount/resolve/commit typestate failure or host image I/O failure.
 fn drive_core_commit_without_checkpoint(image: &Path, label: &[u8]) -> TaskResult<()> {
+    use ext4_core::WritePartner as _;
+
     let mut storage = FileStorageAdapter::open_internal(image)?;
     let completed = mount_internal_core(
         &mut storage,
@@ -1862,10 +1866,52 @@ fn drive_core_commit_without_checkpoint(image: &Path, label: &[u8]) -> TaskResul
     )?;
     let (prepared, _coordinator, _ticket) =
         prepare_volume_label_commit(&mut storage, completed, label)?;
-    let ordered = complete_storage_sequence(&mut storage, prepared.start())?;
-    let payload_sequence = complete_file_transfer(&mut storage, ordered.submit())?;
-    let payloads = complete_storage_sequence(&mut storage, payload_sequence)?;
-    let commit_record = complete_file_transfer(&mut storage, payloads.submit())?;
+    // On this fresh internal log all writes preceding the commit share one
+    // persistence domain. Fail the fixture on either an early or a missing fence.
+    let mut sequence = prepared.start();
+    let mut reversed_pair = false;
+    let payloads = loop {
+        match sequence.advance() {
+            ext4_core::StorageRequestSequenceStep::Submit { request, suspended } => {
+                if !matches!(
+                    request,
+                    ext4_core::StorageRequest::Write {
+                        target: ext4_core::StorageTarget::Filesystem,
+                        ..
+                    }
+                ) {
+                    return Err(io::Error::other(
+                        "unexpected internal log transfer before payload flush",
+                    )
+                    .into());
+                }
+                // Exercise a real dirty superblock and log payload in reverse completion
+                // order. Independent replay must still find the committed label.
+                let mut group = ext4_core::PendingWrites::from(suspended);
+                if let Some(peer) = group.issue_partner(512) {
+                    group.join_partner(complete_file_request(&mut storage, peer)?);
+                    reversed_pair = true;
+                }
+                sequence = group
+                    .complete(complete_file_request(&mut storage, request)?)
+                    .map_err(core_task_error)?;
+            }
+            ext4_core::StorageRequestSequenceStep::Finished(payloads) => break payloads,
+        }
+    };
+    if !reversed_pair {
+        return Err(io::Error::other("fresh internal log has no disjoint write pair").into());
+    }
+    let barrier = payloads.submit();
+    if !matches!(
+        barrier.0,
+        ext4_core::StorageRequest::Flush {
+            target: ext4_core::StorageTarget::Filesystem
+        }
+    ) {
+        return Err(io::Error::other("internal commit record lacks a filesystem barrier").into());
+    }
+    let commit_record = complete_file_transfer(&mut storage, barrier)?;
     let commit_durability = complete_file_transfer(&mut storage, commit_record.submit())?;
     let (request, pending) = commit_durability.submit();
     let _durable_uncheckpointed = pending

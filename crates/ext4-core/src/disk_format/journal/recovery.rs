@@ -10,7 +10,7 @@ mod tests;
 #[derive(Debug)]
 pub(crate) enum JournalRecoveryCompletion {
     /// No remaining semantic replay obligation exists.
-    Clean(Journal<CleanJournal>),
+    Clean(Journal<Checkpointed>),
     /// The original delta area remains durable until conversion into a complete full commit.
     Deltas(DeltaRecoverySeed),
 }

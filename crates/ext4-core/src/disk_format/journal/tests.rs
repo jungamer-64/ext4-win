@@ -16,6 +16,26 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 
+/// Supplies a recovery read from the exact byte range already written to the fixture journal.
+pub(super) fn persisted_bytes(
+    writes: &[StorageRequest],
+    offset: ByteOffset,
+    length: usize,
+) -> Option<&[u8]> {
+    writes.iter().find_map(|request| {
+        let StorageRequest::Write {
+            target: StorageTarget::ExternalJournal,
+            offset: start,
+            buffer,
+        } = request
+        else {
+            return None;
+        };
+        let relative = usize::try_from(offset.get().checked_sub(start.get())?).ok()?;
+        buffer.get(relative..)?.get(..length)
+    })
+}
+
 /// Stable UUID used by private JBD2 wire fixtures.
 pub(super) const TEST_UUID: [u8; 16] = [
     0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F,
@@ -103,11 +123,66 @@ fn semantic_recovery_obligation_survives_the_consuming_read_handoff() {
                     vec![JournalBlock::new(BlockAddress::new(10), vec![0x44; 4096])],
                 )?;
                 assert!(full.overlay.is_empty());
-                assert_eq!(
-                    full.checkpoint.clean_journal.0.cursor.sequence,
-                    JournalSequence::new(9)
-                );
+                let JournalRetirement::Clear { successor, .. } = full.checkpoint.retirement else {
+                    return Err(Error::JournalCorrupt);
+                };
+                assert_eq!(successor.0.cursor.sequence, JournalSequence::new(9));
             }
+        }
+        Ok(())
+    })();
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn checkpoint_batches_adjacent_unescaped_homes_without_touching_gaps() {
+    let result = (|| -> Result<()> {
+        let journal = test_external_journal::<Checkpointed>(
+            2,
+            JBD2_FEATURE_INCOMPAT_CSUM_V3,
+            512,
+            7,
+            0,
+            2,
+            1000,
+        )?;
+        let size = journal.data.geometry.block_size;
+        let mut magic = vec![0x22; 4096];
+        put_be_u32(&mut magic, disk_offset(0), JBD2_MAGIC)?;
+        let source = vec![
+            JournalBlock::new(BlockAddress::new(11), magic),
+            JournalBlock::new(BlockAddress::new(13), vec![0x33; 4096]),
+            JournalBlock::new(BlockAddress::new(10), vec![0x11; 4096]),
+        ];
+        let published = journal.prepare_commit(size, source.clone())?;
+        assert_eq!(published.overlay, source);
+        for plan in [
+            published,
+            journal.prepare_checkpoint_commit(size, source.clone())?,
+        ] {
+            let [
+                StorageRequest::Write {
+                    target: StorageTarget::Filesystem,
+                    offset: pair,
+                    buffer,
+                },
+                StorageRequest::Write {
+                    target: StorageTarget::Filesystem,
+                    offset: last,
+                    buffer: tail,
+                },
+            ] = plan.checkpoint.home_writes.as_slice()
+            else {
+                return Err(Error::DeviceIo);
+            };
+            let [second, separated, first] = source.as_slice() else {
+                return Err(Error::DeviceIo);
+            };
+            assert_eq!(*pair, size.offset_of(first.block())?);
+            assert_eq!(buffer.get(..4096), Some(first.bytes()));
+            assert_eq!(buffer.get(4096..), Some(second.bytes()));
+            assert_eq!(*last, size.offset_of(separated.block())?);
+            assert_eq!(tail.as_slice(), separated.bytes());
         }
         Ok(())
     })();
@@ -128,7 +203,7 @@ fn checkpoint_only_plans_move_unescaped_images_and_preserve_requests() {
     }
 
     let result = (|| -> Result<()> {
-        let journal = test_external_journal::<CleanJournal>(
+        let journal = test_external_journal::<Checkpointed>(
             2,
             JBD2_FEATURE_INCOMPAT_CSUM_V3 | JBD2_FEATURE_INCOMPAT_FAST_COMMIT,
             512,
@@ -148,18 +223,21 @@ fn checkpoint_only_plans_move_unescaped_images_and_preserve_requests() {
         assert_eq!(published.overlay, source);
         let [
             _,
-            _,
             StorageRequest::Write {
-                buffer: escaped, ..
+                target: StorageTarget::ExternalJournal,
+                offset,
+                buffer,
             },
-            _,
         ] = published.precommit.as_slice()
         else {
             return Err(Error::DeviceIo);
         };
-        assert_eq!(be_u32(escaped, disk_offset(0))?, 0);
+        assert_eq!(offset.get(), 2 * 4096);
+        assert_eq!(buffer.len(), 3 * 4096);
+        assert_eq!(be_u32(buffer, disk_offset(4096))?, 0);
+        assert_eq!(buffer.get(8192..), Some(&[0x55; 4096][..]));
         for tail in [
-            JournalTailPublication::ActivateCleanLog,
+            JournalTailPublication::AdvanceCheckpoint,
             JournalTailPublication::RelocateRecoveryTail,
         ] {
             let images = source.clone();
@@ -168,7 +246,7 @@ fn checkpoint_only_plans_move_unescaped_images_and_preserve_requests() {
             };
             let originals = [magic.bytes().as_ptr(), plain.bytes().as_ptr()];
             let plan = match tail {
-                JournalTailPublication::ActivateCleanLog => {
+                JournalTailPublication::AdvanceCheckpoint => {
                     journal.prepare_checkpoint_commit(size, images)?
                 }
                 JournalTailPublication::RelocateRecoveryTail => journal.data.prepare_full_commit(
@@ -221,9 +299,23 @@ fn checkpoint_only_plans_move_unescaped_images_and_preserve_requests() {
                 assert_eq!(buffer.as_slice(), image.bytes());
                 assert_eq!(buffer.as_ptr(), original);
             }
-            assert_eq!(write(&home.clean_write), write(&reference.clean_write));
-            assert_eq!(home.clean_write.bytes, reference.clean_write.bytes);
-            assert_eq!(home.clean_journal.0, reference.clean_journal.0);
+            let JournalRetirement::Clear {
+                write: clean,
+                successor,
+            } = &home.retirement
+            else {
+                return Err(Error::JournalCorrupt);
+            };
+            let JournalRetirement::Clear {
+                write: expected,
+                successor: expected_journal,
+            } = &reference.retirement
+            else {
+                return Err(Error::JournalCorrupt);
+            };
+            assert_eq!(write(clean), write(expected));
+            assert_eq!(clean.bytes, expected.bytes);
+            assert_eq!(successor.0, expected_journal.0);
         }
         Ok(())
     })();
@@ -233,9 +325,9 @@ fn checkpoint_only_plans_move_unescaped_images_and_preserve_requests() {
 #[test]
 fn committed_full_transaction_invalidates_the_earlier_delta_tid() {
     let result = (|| -> Result<()> {
-        use super::{CleanJournal, JournalRecoveryCompletion};
+        use super::{Checkpointed, JournalRecoveryCompletion};
         use crate::{CompletedStorageTransfer, StorageCompletion, StorageRequest, StorageTarget};
-        let journal = test_external_journal::<CleanJournal>(
+        let journal = test_external_journal::<Checkpointed>(
             2,
             JBD2_FEATURE_INCOMPAT_FAST_COMMIT,
             512,
@@ -276,14 +368,7 @@ fn committed_full_transaction_invalidates_the_earlier_delta_tid() {
                     } else if *offset == full.commit_write.offset {
                         crate::memory::copy_exact(buffer, &full.commit_write.bytes)?;
                     } else if let Some(bytes) =
-                        full.precommit.iter().find_map(|request| match request {
-                            StorageRequest::Write {
-                                offset: write_offset,
-                                buffer,
-                                ..
-                            } if *write_offset == *offset => Some(buffer),
-                            _ => None,
-                        })
+                        persisted_bytes(&full.precommit, *offset, buffer.len())
                     {
                         crate::memory::copy_exact(buffer, bytes)?;
                     }
@@ -389,6 +474,75 @@ pub(super) fn test_superblock(
         nr_users: 1,
         first_user: TEST_UUID,
     })
+}
+
+/// A five-block ring leaves exactly two free blocks after one descriptor,
+/// one payload and a commit. A successor commit may reuse the tail only
+/// after its payload fence. Larger precommit transfers need an earlier fence.
+#[test]
+fn internal_checkpoint_protects_the_reachable_ring_until_tail_publication() {
+    let result =
+        (|| -> Result<()> {
+            for start in [2, 5, 6] {
+                let mut journal = test_external_journal::<Checkpointed>(
+                    2,
+                    JBD2_FEATURE_INCOMPAT_CSUM_V3,
+                    7,
+                    u32::MAX,
+                    0,
+                    start,
+                    100,
+                )?;
+                journal.data.location = JournalLocation::Internal(
+                    backing::InternalJournalLayout::new(&[test_extent(0, 7, 20)?], 7, 100)?,
+                );
+                let size = journal.data.geometry.block_size;
+                let image = || JournalBlock::new(BlockAddress::new(10), vec![0x37; 4096]);
+                let prior = journal.prepare_commit(size, vec![image()])?;
+                let JournalRetirement::Retain(successor) = prior.checkpoint.retirement else {
+                    return Err(Error::JournalCorrupt);
+                };
+                let next = successor.into_checkpointed();
+                let fits = next.prepare_commit(size, vec![image()])?;
+                assert!(fits.precommit.iter().all(|request| matches!(
+                    request,
+                    StorageRequest::Write {
+                        target: StorageTarget::Filesystem,
+                        ..
+                    }
+                )));
+                assert_eq!(
+                    fits.commit_write.offset,
+                    journal.data.offset_of(start, size)?
+                );
+                let larger = next.prepare_commit(
+                    size,
+                    vec![
+                        image(),
+                        JournalBlock::new(BlockAddress::new(11), vec![0xb1; 4096]),
+                    ],
+                )?;
+                let [
+                    StorageRequest::Write { offset, .. },
+                    StorageRequest::Flush {
+                        target: StorageTarget::Filesystem,
+                    },
+                    StorageRequest::Write { .. },
+                    ..,
+                ] = larger.precommit.as_slice()
+                else {
+                    return Err(Error::JournalCorrupt);
+                };
+                assert_eq!(*offset, size.offset_of(BlockAddress::new(20))?);
+                let close = next.prepare_checkpoint_commit(size, vec![image()])?;
+                assert!(matches!(
+                    close.checkpoint.retirement,
+                    JournalRetirement::Clear { .. }
+                ));
+            }
+            Ok(())
+        })();
+    assert_eq!(result, Ok(()));
 }
 
 /// Builds an identity-mapped external journal with a selected typestate.

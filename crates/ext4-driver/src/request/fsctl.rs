@@ -167,12 +167,12 @@ pub(crate) fn prepare_directory_casefold(
     request.with_active(|active| {
         let stack = active.current_stack()?;
         let file = stack.file_object()?;
-        if OpenedObject::decode(file)?.file_attributes_write_access()
-            != crate::irp::FileAttributesWriteAccess::Granted
-        {
+        let opened = OpenedObject::decode(file)?;
+        if opened.file_attributes_write_access() != crate::irp::FileAttributesWriteAccess::Granted {
             return Err(DriverError::AccessDenied);
         }
         let directory = crate::state::OpenedDirectory::decode(file)?.id();
+        opened.require_linked()?;
         let control = stack.file_system_control()?;
         if !control.output_buffer_length().is_empty() {
             return Err(DriverError::InvalidBufferSize);
@@ -196,7 +196,9 @@ pub(crate) fn query_directory_casefold(
         if !control.input_buffer_length().is_empty() {
             return Err(DriverError::InvalidParameter);
         }
-        let directory = crate::state::OpenedDirectory::decode(stack.file_object()?)?.id();
+        let file = stack.file_object()?;
+        let directory = crate::state::OpenedDirectory::decode(file)?.id();
+        OpenedObject::decode(file)?.require_linked()?;
         let state = read.load_directory(directory)?.casefold();
         let output = active.buffered_output(
             control

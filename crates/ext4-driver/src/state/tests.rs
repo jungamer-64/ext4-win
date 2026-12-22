@@ -1955,6 +1955,10 @@ fn private_cache_teardown_requires_the_retained_file_object() -> Result<(), Driv
 }
 
 #[test]
+#[expect(
+    unsafe_code,
+    reason = "the host FCB owns the section pointers used to model a live cache section during close"
+)]
 fn oplock_stream_lease_retains_fcb_until_continuation_releases() -> Result<(), DriverError> {
     let volume_stream = crate::kernel::stream::VolumeStream::try_new_volume(
         crate::kernel::stream::StreamSizes::EMPTY,
@@ -1991,9 +1995,21 @@ fn oplock_stream_lease_retains_fcb_until_continuation_releases() -> Result<(), D
         ledger.acquire_oplock_stream_lease(active, volume)
     })?;
     assert!(lease.identifies(fcb_pointer));
+    assert!(!ledger.native_residency_recheck_pending());
+    unsafe {
+        // SAFETY: This single-threaded fixture holds both the handle and the oplock lease.
+        // Host residency observes only the nullness of this section pointer.
+        (*file_object.SectionObjectPointer).DataSectionObject = NonNull::dangling().as_ptr();
+    }
     ledger.close(fcb_pointer);
     assert!(!ledger.is_empty());
+    assert!(ledger.native_residency_recheck_pending());
+    unsafe {
+        // SAFETY: The oplock lease still pins the stream and its section pointers.
+        (*file_object.SectionObjectPointer).DataSectionObject = core::ptr::null_mut();
+    }
     drop(lease);
+    assert!(!ledger.native_residency_recheck_pending());
     assert!(ledger.is_empty());
     Ok(())
 }

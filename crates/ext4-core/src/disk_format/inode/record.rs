@@ -1,10 +1,10 @@
 //! Inode wire fields shared by parsing, replay and mutation.
 
 use super::{Ext4Timestamp, InodeId, InodeRecordLayout};
-use crate::disk::checksum::ext4_crc32c;
 use crate::disk::endian::{DiskOffset, le_u16, le_u32, put_le_u16, put_le_u32};
 use crate::disk_format::superblock::{MetadataChecksum, Superblock};
 use crate::{Error, Result};
+use ext4_checksum::crc32c;
 
 /// Offset of `i_mode` in an inode record.
 pub(crate) const INODE_MODE_OFFSET: usize = 0;
@@ -129,34 +129,34 @@ impl TimestampField {
 /// Returns an error for a truncated or out-of-range extra-inode layout.
 fn checksum(raw: &[u8], id: InodeId, superblock: &Superblock) -> Result<(u32, bool)> {
     let high = InodeRecordLayout::parse(raw)?.contains(INODE_CHECKSUM_HI_OFFSET, 2);
-    let seed = ext4_crc32c(
+    let seed = crc32c(
         superblock.checksum_seed().as_u32(),
         &id.as_u32().to_le_bytes(),
     );
-    let seed = ext4_crc32c(
+    let seed = crc32c(
         seed,
         &le_u32(raw, DiskOffset::new(INODE_GENERATION_OFFSET))?.to_le_bytes(),
     );
-    let mut checksum = ext4_crc32c(
+    let mut checksum = crc32c(
         seed,
         raw.get(..INODE_CHECKSUM_LO_OFFSET)
             .ok_or(Error::TruncatedStructure)?,
     );
-    checksum = ext4_crc32c(checksum, &[0, 0]);
+    checksum = crc32c(checksum, &[0, 0]);
     if high {
-        checksum = ext4_crc32c(
+        checksum = crc32c(
             checksum,
             raw.get(INODE_CHECKSUM_LO_OFFSET + 2..INODE_CHECKSUM_HI_OFFSET)
                 .ok_or(Error::TruncatedStructure)?,
         );
-        checksum = ext4_crc32c(checksum, &[0, 0]);
-        checksum = ext4_crc32c(
+        checksum = crc32c(checksum, &[0, 0]);
+        checksum = crc32c(
             checksum,
             raw.get(INODE_CHECKSUM_HI_OFFSET + 2..)
                 .ok_or(Error::TruncatedStructure)?,
         );
     } else {
-        checksum = ext4_crc32c(
+        checksum = crc32c(
             checksum,
             raw.get(INODE_CHECKSUM_LO_OFFSET + 2..)
                 .ok_or(Error::TruncatedStructure)?,

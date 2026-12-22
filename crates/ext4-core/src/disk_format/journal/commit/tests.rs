@@ -100,6 +100,40 @@ fn descriptor_capacity_drives_multi_descriptor_credits() {
             assert_eq!(payloads.next(), None);
         }
         assert_eq!(original.next(), None);
+        let plan = journal.data.prepare_full_commit(
+            journal.data.geometry.block_size,
+            metadata,
+            JournalTailPublication::AdvanceCheckpoint,
+            JournalOverlayPolicy::CheckpointOnly,
+        )?;
+        let [
+            _,
+            StorageRequest::Write {
+                offset: last,
+                buffer: before_wrap,
+                ..
+            },
+            StorageRequest::Write {
+                offset: start,
+                buffer: after_wrap,
+                ..
+            },
+        ] = plan.precommit.as_slice()
+        else {
+            return Err(Error::DeviceIo);
+        };
+        assert_eq!((last.get(), before_wrap.len()), (1023 * 1024, 1024));
+        assert_eq!((start.get(), after_wrap.len()), (3 * 1024, 64 * 1024));
+        assert_eq!(plan.commit_write.offset.get(), 67 * 1024);
+        assert!(
+            before_wrap
+                .as_chunks::<1024>()
+                .0
+                .iter()
+                .chain(after_wrap.as_chunks::<1024>().0)
+                .map(|block| block.as_slice())
+                .eq(prepared.log_blocks.iter().map(Vec::as_slice))
+        );
         assert_eq!(
             super::Jbd2Header::parse(&prepared.commit_block)?.block_type(),
             super::JBD2_COMMIT_BLOCK
@@ -182,36 +216,125 @@ fn commit_rejects_invalid_home_block_sets_before_serialization() {
             Err(Error::JournalCorrupt)
         );
 
-        let block_size = BlockSize::from_superblock_log(0)?;
-        let superblock = test_superblock(block_size, 0, 16, 1, 7, 0, 1)?;
-        let profile = JournalProfile::from_superblock(&superblock)?;
-        let geometry = JournalGeometry::from_superblock(&superblock, block_size, 16, 1)?;
-        let ring = geometry.ring;
-        let internal = Journal::<LoadedJournal> {
-            data: JournalData {
-                location: JournalLocation::Internal(InternalJournalLayout::new(
-                    &[test_extent(0, 16, 40)?],
-                    16,
-                    100,
-                )?),
-                cursor: JournalCursor::from_superblock(&superblock, ring)?,
-                superblock,
-                profile,
-                geometry,
-                home_space: super::FilesystemHomeSpace {
-                    uuid: crate::FilesystemUuid::from_bytes(TEST_UUID),
-                    block_size,
-                    block_count: 100,
-                    mmp: None,
-                },
-            },
-            state: PhantomData,
-        };
+        let internal = internal_journal(1, 16)?;
+        let block_size = internal.data.geometry.block_size;
         let collision = [JournalBlock::new(BlockAddress::new(45), vec![0; 1024])];
         assert_eq!(
             internal.data.prepare_transaction(block_size, &collision),
             Err(Error::JournalCorrupt)
         );
+        Ok(())
+    })();
+    assert_eq!(outcome, Ok(()));
+}
+
+/// # Errors
+/// Propagates invalid ring geometry or extent mapping in the fixture.
+fn internal_journal(head: u32, blocks: u16) -> Result<Journal<LoadedJournal>> {
+    let block_size = BlockSize::from_superblock_log(0)?;
+    let length = u32::from(blocks);
+    let superblock = test_superblock(block_size, 0, length, 1, 7, 0, head)?;
+    let profile = JournalProfile::from_superblock(&superblock)?;
+    let geometry = JournalGeometry::from_superblock(&superblock, block_size, length, 1)?;
+    let ring = geometry.ring;
+    Ok(Journal::<LoadedJournal> {
+        data: JournalData {
+            location: JournalLocation::Internal(InternalJournalLayout::new(
+                &[test_extent(0, blocks, 40)?],
+                length,
+                4096,
+            )?),
+            cursor: JournalCursor::from_superblock(&superblock, ring)?,
+            superblock,
+            profile,
+            geometry,
+            home_space: super::FilesystemHomeSpace {
+                uuid: crate::FilesystemUuid::from_bytes(TEST_UUID),
+                block_size,
+                block_count: 4096,
+                mmp: None,
+            },
+        },
+        state: PhantomData,
+    })
+}
+
+#[test]
+fn append_protects_replay_across_wrap_and_checkpoints_only_latest_images() {
+    let outcome = (|| -> Result<()> {
+        let journal = internal_journal(14, 16)?;
+        let image = |block, byte| JournalBlock::new(BlockAddress::new(block), vec![byte; 1024]);
+        let prepared = journal.data.prepare_full_commit(
+            journal.data.geometry.block_size,
+            vec![image(5, 1), image(6, 2)],
+            JournalTailPublication::AdvanceCheckpoint,
+            JournalOverlayPolicy::Publish,
+        )?;
+        let (_, _, _, overlay, checkpoint) = prepared.into_parts();
+        let (_, retirement) = checkpoint.into_parts();
+        let window =
+            AppendWindow::prepare(&retirement, overlay.len())?.ok_or(Error::JournalCorrupt)?;
+        let full = (1..=9).map(|block| image(block, 3)).collect::<Vec<_>>();
+        assert!(!window.fits(&overlay, &full));
+        let appended = window.extend(&overlay, vec![image(5, 3)])?;
+        let (payloads, _, _, overlay, checkpoint) = appended.into_parts();
+        // Only a descriptor and one payload enter the ring. The original
+        // replay origin remains the only path to the block at offset 6144.
+        assert_eq!(
+            payloads
+                .iter()
+                .map(StorageRequest::byte_count)
+                .sum::<usize>(),
+            2048
+        );
+        let (homes, retirement) = checkpoint.into_parts();
+        let JournalRetirement::Retain(next) = retirement else {
+            return Err(Error::JournalCorrupt);
+        };
+        assert_eq!(next.0.superblock.start(), 14);
+        assert_eq!(overlay.len(), 2);
+        let [StorageRequest::Write { offset, buffer, .. }] = homes.as_slice() else {
+            return Err(Error::DeviceIo);
+        };
+        assert_eq!(offset.get(), 5120);
+        assert_eq!(buffer.get(..1024), Some([3_u8; 1024].as_slice()));
+        assert_eq!(buffer.get(1024..), Some([2_u8; 1024].as_slice()));
+        Ok(())
+    })();
+    assert_eq!(outcome, Ok(()));
+}
+
+#[test]
+fn repeated_home_updates_consume_the_full_replay_interval_across_wrap() {
+    let outcome = (|| -> Result<()> {
+        let journal = internal_journal(2046, 2048)?;
+        let image = |block, byte| JournalBlock::new(BlockAddress::new(block), vec![byte; 1024]);
+        let mut prepared = journal.data.prepare_full_commit(
+            journal.data.geometry.block_size,
+            vec![image(5, 1), image(6, 2)],
+            JournalTailPublication::AdvanceCheckpoint,
+            JournalOverlayPolicy::Publish,
+        )?;
+        // Four blocks for the first transaction, then 340 three-block transactions.
+        // Only two destinations need home images throughout the entire 1 MiB log.
+        for index in 0..340 {
+            let (_, _, _, overlay, checkpoint) = prepared.into_parts();
+            let (_, retirement) = checkpoint.into_parts();
+            let window =
+                AppendWindow::prepare(&retirement, overlay.len())?.ok_or(Error::JournalCorrupt)?;
+            if index == 339 {
+                assert!(!window.fits(&overlay, &[image(5, 3), image(6, 4)]));
+            }
+            prepared = window.extend(&overlay, vec![image(5, if index == 339 { 7 } else { 3 })])?;
+        }
+        let (_, _, _, overlay, checkpoint) = prepared.into_parts();
+        let (homes, retirement) = checkpoint.into_parts();
+        assert!(AppendWindow::prepare(&retirement, overlay.len())?.is_none());
+        let [StorageRequest::Write { buffer, .. }] = homes.as_slice() else {
+            return Err(Error::DeviceIo);
+        };
+        assert_eq!(buffer.get(..1024), Some([7; 1024].as_slice()));
+        assert_eq!(buffer.get(1024..), Some([2; 1024].as_slice()));
         Ok(())
     })();
     assert_eq!(outcome, Ok(()));

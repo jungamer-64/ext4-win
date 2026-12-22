@@ -62,7 +62,7 @@ static EXT4WIN_PRODUCTION_ARTIFACT_ID: [u8; EXT4WIN_PRODUCTION_ARTIFACT_RECORD_L
 #[cfg(not(test))]
 #[global_allocator]
 /// Kernel allocator used by WDK-backed driver builds.
-static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
+static GLOBAL_ALLOCATOR: memory::Pool<WdkAllocator> = memory::Pool::new(WdkAllocator);
 
 /// Driver entry point called by the Windows kernel loader.
 ///
@@ -79,6 +79,24 @@ pub unsafe extern "system" fn driver_entry(
     driver: PDRIVER_OBJECT,
     registry_path: PCUNICODE_STRING,
 ) -> NTSTATUS {
+    // SAFETY: The loader keeps the exclusive driver and counted path live until
+    // initialization and any failure cleanup have returned.
+    let status = unsafe { initialize_driver(driver, registry_path) };
+    #[cfg(not(test))]
+    if status != STATUS_SUCCESS {
+        GLOBAL_ALLOCATOR.drain();
+    }
+    status
+}
+
+/// A failed load drops the catalog, tracing and device owners before pool rundown.
+/// # Safety
+/// The driver and registry path must satisfy the loader contract of [`driver_entry`].
+#[expect(
+    unsafe_code,
+    reason = "dispatch installation and catalog loading borrow the loader's exclusive driver and counted service path"
+)]
+unsafe fn initialize_driver(driver: PDRIVER_OBJECT, registry_path: PCUNICODE_STRING) -> NTSTATUS {
     let Some(driver_object) = (unsafe {
         // SAFETY: The kernel contract for DriverEntry provides a valid pointer
         // when loading the driver. Null is still handled defensively.

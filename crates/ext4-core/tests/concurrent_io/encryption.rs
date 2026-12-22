@@ -804,36 +804,17 @@ fn checkpoint_encrypted_writes(
     prepared: CommitReadyMutation,
 ) -> Result<Vec<(usize, Vec<u8>)>> {
     let mut writes = Vec::new();
-    let mut sequence = prepared.start();
-    let ordered = loop {
-        match sequence.advance() {
-            StorageRequestSequenceStep::Submit { request, suspended } => {
-                let StorageRequest::Write {
-                    target: StorageTarget::Filesystem,
-                    offset,
-                    buffer,
-                } = &request
-                else {
-                    return Err(Error::DeviceIo);
-                };
-                assert_eq!(buffer.len(), 4096);
-                writes.push((
-                    usize::try_from(offset.get()).map_err(|_| Error::DeviceRange)?,
-                    buffer.to_vec(),
-                ));
-                sequence = suspended.complete(fixture.disk.complete(request)?)?;
+    let next = fixture
+        .disk
+        .ordered_data(prepared.start(), |offset, buffer| {
+            assert!(!buffer.is_empty() && buffer.len().is_multiple_of(4096));
+            let mut position = usize::try_from(offset.get()).map_err(|_| Error::DeviceRange)?;
+            for unit in buffer.as_chunks::<4096>().0 {
+                writes.push((position, unit.to_vec()));
+                position = position.checked_add(4096).ok_or(Error::DeviceRange)?;
             }
-            StorageRequestSequenceStep::Finished(ordered) => break ordered,
-        }
-    };
-    let (flush, pending) = ordered.submit();
-    assert!(matches!(
-        flush,
-        StorageRequest::Flush {
-            target: StorageTarget::Filesystem
-        }
-    ));
-    let next = pending.complete(fixture.disk.complete(flush)?)?;
+            Ok(())
+        })?;
     let payload = fixture.disk.sequence(next)?;
     let commit = fixture.disk.transfer(payload.submit())?;
     let durability = fixture.disk.transfer(commit.submit())?;
@@ -861,7 +842,10 @@ fn checkpoint_encrypted_writes(
             )
             .map_err(|(error, _)| error)?,
     )?;
-    let record = fixture.disk.transfer(home.submit())?;
+    let ext4_core::HomeBlockCompletion::Retire(record) = fixture.disk.transfer(home.submit())?
+    else {
+        return Err(Error::JournalCorrupt);
+    };
     let durability = fixture.disk.transfer(record.submit())?;
     let (flush, pending) = durability.submit();
     let clean = pending.complete(fixture.disk.complete(flush)?)?;

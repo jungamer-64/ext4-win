@@ -109,8 +109,8 @@ impl OperationStackPhase {
     }
 }
 
-/// Required active top-level IRP cancellation callback.
-const ACTIVE_CANCEL_CALLBACK: &str = "ext4win::irp::cancel::active_irp_cancelled";
+/// Top-level IRP cancel routine shared by pending requests and active slots.
+const IRP_CANCEL_CALLBACK: &str = "ext4win::irp::cancel::irp_cancelled";
 
 /// Required per-operation retry and observation timer callback.
 const OPERATION_TIMER_CALLBACK: &str = "ext4win::irp::reactor::timers::operation_timer_dpc";
@@ -122,7 +122,7 @@ const ACTOR_TIMER_CALLBACK: &str = "ext4win::irp::reactor::timers::actor_timer_d
 /// Discovery ownership is observed at its native channel lifecycle boundary; internal
 /// transport helpers may be inlined into the required recognition/query entry points.
 const REQUIRED_LINKED_SYMBOLS: &[(&str, &str)] = &[
-    ("active cancellation callback", "active_irp_cancelled"),
+    ("IRP cancellation callback", "irp_cancelled"),
     ("operation timer callback", "operation_timer_dpc"),
     ("actor timer callback", "actor_timer_dpc"),
     ("lower completion routine", "lower_request_completed"),
@@ -1809,8 +1809,8 @@ impl IrModule {
         }
     }
 
-    /// Rejects allocation and blocking waits reachable from lower completion, active cancel, or
-    /// reactor timer callbacks.
+    /// Rejects allocation and blocking waits reachable from lower completion, IRP cancellation, or
+    /// reactor callbacks.
     ///
     /// # Errors
     ///
@@ -1824,7 +1824,7 @@ impl IrModule {
             })
             .collect();
         for required in [
-            ACTIVE_CANCEL_CALLBACK,
+            IRP_CANCEL_CALLBACK,
             OPERATION_TIMER_CALLBACK,
             ACTOR_TIMER_CALLBACK,
         ] {
@@ -2424,7 +2424,7 @@ fn is_publication_allocation_sink(symbol: &str, display: &str) -> bool {
 /// Selects callbacks whose IRQL contract permits neither allocation nor blocking.
 fn is_nonallocating_callback(display: &str) -> bool {
     display.starts_with("ext4win::irp::lower::lower_request_completed::<")
-        || display == ACTIVE_CANCEL_CALLBACK
+        || display == IRP_CANCEL_CALLBACK
         || display == OPERATION_TIMER_CALLBACK
         || display == ACTOR_TIMER_CALLBACK
 }
@@ -2715,7 +2715,7 @@ fn display_path<Symbol: Borrow<str> + Deref<Target = str> + Ord>(
 )]
 mod tests {
     use super::{
-        ACTIVE_CANCEL_CALLBACK, AnalysisReport, DURABLE_PUBLISH_ROOT, GateError, IrModule, LinkMap,
+        AnalysisReport, DURABLE_PUBLISH_ROOT, GateError, IRP_CANCEL_CALLBACK, IrModule, LinkMap,
         PeImage, Sink, classify_sink, sole_artifact_identity,
     };
     use artifact_identity::{ArtifactIdentity, BuildIdentity, RECORD_LENGTH};
@@ -2743,8 +2743,8 @@ mod tests {
              define internal void @submit() {{\n{submit_body}\n}}\n\
              ; ext4win::irp::lower::lower_request_completed::<fixture>\n\
              define internal i32 @complete(ptr %device, ptr %irp, ptr %context) {{\n  {completion_return}\n}}\n\
-             ; ext4win::irp::cancel::active_irp_cancelled\n\
-             define internal void @active_cancel(ptr %device, ptr %irp) {{\n  ret void\n}}\n\
+             ; ext4win::irp::cancel::irp_cancelled\n\
+             define internal void @cancel(ptr %device, ptr %irp) {{\n  ret void\n}}\n\
              ; ext4win::irp::reactor::timers::operation_timer_dpc\n\
              define internal void @operation_timer(ptr %dpc, ptr %context, ptr %arg1, ptr %arg2) {{\n  ret void\n}}\n\
              ; ext4win::irp::reactor::timers::actor_timer_dpc\n\
@@ -2912,7 +2912,7 @@ entry:
              Preferred load address is {image_base:016x}\n\
              0001:00001000 DriverEntry {driver_entry:016x} f ext4win.o\n\
              0002:00000000 EXT4WIN_PRODUCTION_ARTIFACT_ID {artifact_identity:016x} f ext4win.o\n\
-             active_irp_cancelled\n\
+             irp_cancelled\n\
              operation_timer_dpc\n\
              actor_timer_dpc\n\
              lower_request_completed\n\
@@ -3156,10 +3156,10 @@ entry:
             0x0000_0001_8000_1000,
             0x0000_0001_8000_2000,
         );
-        for symbol in ["active_irp_cancelled", "ext4win_discovery_channel_close"] {
+        for symbol in ["lower_request_completed", "ext4win_discovery_channel_close"] {
             require(
                 LinkMap::parse(&map.replace(symbol, "missing_required_boundary")).is_err(),
-                "link map without a required cancellation boundary was accepted",
+                "link map without a required production boundary was accepted",
             )?;
         }
         Ok(())
@@ -3775,9 +3775,9 @@ define void @DriverEntry() {
         )
     }
 
-    /// Both reactor timer callbacks are mandatory allocation-free, nonblocking release roots.
+    /// IRP cancellation and timer callbacks must remain nonblocking and allocation-free.
     #[test]
-    fn reactor_timer_callbacks_are_artifact_checked() -> Result<(), GateError> {
+    fn cancellation_and_timers_are_artifact_checked() -> Result<(), GateError> {
         let fixture =
             release_contract_fixture(successful_lower_submission(), "ret i32 -1073741802", "");
         let map = link_map_fixture(1, 0x0001_8000_0000, 0x0001_8000_1000, 0x0001_8000_2000);
@@ -3786,17 +3786,28 @@ define void @DriverEntry() {
                 .analyze_release()?
                 .violations
                 .is_empty(),
-            "valid reactor timer callbacks were rejected",
+            "valid reactor callbacks were rejected",
         )?;
         LinkMap::parse(&map)?;
-        for (display, symbol) in [
+        let timer_args = "ptr %dpc, ptr %context, ptr %arg1, ptr %arg2";
+        for (display, linked, symbol, arguments) in [
+            (
+                IRP_CANCEL_CALLBACK,
+                "irp_cancelled",
+                "cancel",
+                "ptr %device, ptr %irp",
+            ),
             (
                 "ext4win::irp::reactor::timers::operation_timer_dpc",
+                "operation_timer_dpc",
                 "operation_timer",
+                timer_args,
             ),
             (
                 "ext4win::irp::reactor::timers::actor_timer_dpc",
+                "actor_timer_dpc",
                 "actor_timer",
+                timer_args,
             ),
         ] {
             let missing = fixture.replace(display, "fixture::unrelated_callback");
@@ -3806,11 +3817,11 @@ define void @DriverEntry() {
                     violation.category == "callback protocol"
                         && violation.path.iter().any(|step| step.contains(display))
                 }),
-                "missing reactor timer callback was accepted in IR",
+                "missing reactor callback was accepted in IR",
             )?;
             require(
-                LinkMap::parse(&map.replace(&format!("{symbol}_dpc"), "")).is_err(),
-                "missing reactor timer callback was accepted in the link map",
+                LinkMap::parse(&map.replace(linked, "")).is_err(),
+                "missing reactor callback was accepted in the link map",
             )?;
             for (call, declaration) in [
                 (
@@ -3822,16 +3833,15 @@ define void @DriverEntry() {
                     "declare void @KeWaitForSingleObject()\n",
                 ),
             ] {
-                let callback = format!(
-                    "define internal void @{symbol}(ptr %dpc, ptr %context, ptr %arg1, ptr %arg2) {{\n  ret void\n}}"
-                );
+                let callback =
+                    format!("define internal void @{symbol}({arguments}) {{\n  ret void\n}}");
                 let mut forbidden = fixture.replace(
                     &callback,
-                    &callback.replace("  ret void", "  call void @timer_work()\n  ret void"),
+                    &callback.replace("  ret void", "  call void @callback_work()\n  ret void"),
                 );
                 forbidden.push_str(&format!(
-                    "; fixture::timer_work\n\
-                     define internal void @timer_work() {{\n  {call}\n  ret void\n}}\n\
+                    "; fixture::callback_work\n\
+                     define internal void @callback_work() {{\n  {call}\n  ret void\n}}\n\
                      {declaration}"
                 ));
                 let report = IrModule::parse(&forbidden)?.analyze_release()?;
@@ -3840,7 +3850,7 @@ define void @DriverEntry() {
                         violation.category == "callback allocation/blocking"
                             && violation.path.first().is_some_and(|root| root == display)
                     }),
-                    "reactor timer callback reached forbidden work without rejection",
+                    "reactor callback reached forbidden work without rejection",
                 )?;
             }
         }
@@ -3863,21 +3873,11 @@ define void @DriverEntry() {
         )
     }
 
-    /// Required callback and durable-publication roots are part of the release artifact contract.
+    /// A missing publication root would make the allocation audit vacuous.
     #[test]
-    fn release_contracts_require_specialized_roots() -> Result<(), super::GateError> {
+    fn release_contract_requires_durable_publication() -> Result<(), super::GateError> {
         let fixture =
             release_contract_fixture(successful_lower_submission(), "ret i32 -1073741802", "");
-        let missing_cancel = fixture.replace(ACTIVE_CANCEL_CALLBACK, "fixture::missing_cancel");
-        let missing_cancel = IrModule::parse(&missing_cancel)?.analyze_release()?;
-        require(
-            missing_cancel
-                .violations
-                .iter()
-                .any(|violation| violation.category == "callback protocol"),
-            "missing active-cancel callback root was accepted",
-        )?;
-
         let missing_publish = fixture.replace(DURABLE_PUBLISH_ROOT, "fixture::missing_publish");
         let missing_publish = IrModule::parse(&missing_publish)?.analyze_release()?;
         require(

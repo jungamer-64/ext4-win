@@ -86,7 +86,8 @@ typedef struct _EXT4WIN_STREAM_CONTEXT {
     PDEVICE_OBJECT VolumeControlDevice;
     /* The VCB outlives all ledger-owned node streams, including mapped sections. */
     struct _EXT4WIN_STREAM_CONTEXT *VolumeStream;
-    ERESOURCE Submissions;
+    ERESOURCE MediaPublication;
+    EX_RUNDOWN_REF Submissions;
     PFILE_LOCK ByteRangeLocks;
     REGHANDLE TraceRegistrationHandle;
     const VOID *SectionState;
@@ -421,7 +422,7 @@ ext4win_stream_create(
 
 
     if (kind == 2) {
-        status = ExInitializeResourceLite(&stream->Submissions);
+        status = ExInitializeResourceLite(&stream->MediaPublication);
         if (!NT_SUCCESS(status)) {
             (VOID)ExDeleteResourceLite(&stream->PagingIoResource);
             (VOID)ExDeleteResourceLite(&stream->MainResource);
@@ -445,12 +446,13 @@ ext4win_stream_create(
         &stream->Header, &stream->HeaderMutex,
         &stream->FileContextSupport, EXT4WIN_STREAM_POOL_TAG);
     if (!NT_SUCCESS(status)) {
-        if (kind == 2) { (VOID)ExDeleteResourceLite(&stream->Submissions); }
+        if (kind == 2) { (VOID)ExDeleteResourceLite(&stream->MediaPublication); }
         (VOID)ExDeleteResourceLite(&stream->PagingIoResource);
         (VOID)ExDeleteResourceLite(&stream->MainResource);
         ExFreePoolWithTag(stream, EXT4WIN_STREAM_POOL_TAG);
         return status;
     }
+    if (kind == 2) { ExInitializeRundownProtection(&stream->Submissions); }
     FsRtlInitializeOplock(&stream->Header.Oplock);
     stream->Signature = EXT4WIN_STREAM_SIGNATURE;
     stream->Kind = kind;
@@ -1161,6 +1163,8 @@ ext4win_stream_destroy(_In_ PVOID stream_header)
         return STATUS_DEVICE_BUSY;
     }
 
+    /* Dispatch teardown and reactor join exclude publishers and new submissions. */
+    if (stream->Kind == 2) { ExWaitForRundownProtectionRelease(&stream->Submissions); }
     stream->Signature = 0;
     stream->Owner = NULL;
     wdk_sys_uninitialize_oplock(&stream->Header.Oplock);
@@ -1173,7 +1177,7 @@ ext4win_stream_destroy(_In_ PVOID stream_header)
 
     storage_status = STATUS_SUCCESS;
     if (stream->Kind == 2) {
-        storage_status = ExDeleteResourceLite(&stream->Submissions);
+        storage_status = ExDeleteResourceLite(&stream->MediaPublication);
     }
     paging_status = ExDeleteResourceLite(&stream->PagingIoResource);
     main_status = ExDeleteResourceLite(&stream->MainResource);
@@ -1184,22 +1188,7 @@ ext4win_stream_destroy(_In_ PVOID stream_header)
     return NT_SUCCESS(storage_status) ? main_status : storage_status;
 }
 
-/* Resource-only boundaries: Rust owns admission and checks it while the shared scope is held. */
-_IRQL_requires_max_(APC_LEVEL)
-BOOLEAN NTAPI ext4win_stream_acquire_submissions(_In_ PVOID header, _In_ BOOLEAN exclusive)
-{
-    PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(header);
-    if ((stream == NULL) || (stream->Kind != 2)) { return FALSE; }
-    return exclusive ? wdk_sys_acquire_resource_exclusive(&stream->Submissions, TRUE)
-        : wdk_sys_acquire_resource_shared(&stream->Submissions, FALSE);
-}
-
-_IRQL_requires_max_(APC_LEVEL)
-VOID NTAPI ext4win_stream_release_submissions(_In_ PVOID header)
-{
-    PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(header);
-    wdk_sys_release_resource(&stream->Submissions);
-}
+#include "storage_submission.h"
 
 PVOID NTAPI ext4win_stream_mdl_queue(_In_ PFILE_OBJECT file)
 {

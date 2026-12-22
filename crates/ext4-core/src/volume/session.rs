@@ -5,10 +5,11 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::block_group::ClusterReferenceIndex;
 use super::node::{DirectoryNodeId, NodeId};
+use super::ordered_tail::OrderedTail;
 use crate::disk::block::{BlockAddress, BlockSize, ByteOffset, DeviceLength};
 use crate::disk::storage::{StorageReadOverlay, StorageTarget};
 use crate::disk_format::inode::InodeId;
-use crate::disk_format::journal::{CleanJournal, Journal, JournalBlock};
+use crate::disk_format::journal::{Checkpointed, Journal, JournalBlock};
 use crate::disk_format::superblock::{
     BlockGroupId, Ext4VolumeLabel, FilesystemUuid, FreeClusterCount, Superblock,
 };
@@ -753,21 +754,24 @@ enum CommitAdmission {
     Publishing(CommitAcquisition),
 }
 
-/// Checkpoint admission cannot be reconstructed after its lease is issued.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The current checkpoint and a successor preparation are mutually exclusive.
+#[derive(Debug)]
 enum CheckpointAdmission {
-    /// The durable mutation has handed off its dirty journal to checkpoint work.
-    Available,
-    /// The checkpoint operation owns its only grant through clean publication.
+    /// The overlay is visible and may still be extended before home I/O.
+    Waiting {
+        /// Only an internal log with protected free space can be extended.
+        window: Option<alloc::boxed::Box<crate::disk_format::journal::AppendWindow>>,
+        /// One ordered block from the same publication, discarded on checkpoint admission.
+        ordered_tail: Option<OrderedTail>,
+        /// At most one new transaction can claim that space.
+        commit: CommitAdmission,
+    },
+    /// The home images are frozen until the barrier publishes the new cursor.
     Granted,
 }
 
 /// Publication serialization and optional media journal. Key publication needs no journal.
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the bounded inline journal moves between coordinator and checkpoint without allocating at publication"
-)]
 enum PublicationState {
     /// Media ownership has been revoked; neither issued grants nor cached reads can restore it.
     Fenced {
@@ -776,9 +780,9 @@ enum PublicationState {
     },
     /// Serialized publication lane, including mount-local key changes without a journal.
     Ready {
-        /// Clean log available for media mutation; absent for read-only published sessions.
-        journal: Option<Journal<CleanJournal>>,
-        /// Sole acquisition and consumption state for this clean journal.
+        /// Checkpointed log available for media mutation; absent for read-only published sessions.
+        journal: Option<Journal<Checkpointed>>,
+        /// Sole acquisition and consumption state for this checkpointed journal.
         admission: CommitAdmission,
         /// Published identity paired with the version table while no checkpoint is pending.
         epoch: PublishedEpochId,
@@ -793,6 +797,43 @@ enum PublicationState {
 }
 
 impl PublicationState {
+    /// A granted home checkpoint and an append never share admission.
+    fn lane(&mut self) -> Option<&mut CommitAdmission> {
+        match self {
+            Self::Ready { admission, .. }
+            | Self::CheckpointPending {
+                admission:
+                    CheckpointAdmission::Waiting {
+                        commit: admission, ..
+                    },
+                ..
+            } => Some(admission),
+            Self::Fenced { .. }
+            | Self::CheckpointPending {
+                admission: CheckpointAdmission::Granted,
+                ..
+            } => None,
+        }
+    }
+
+    fn holds(&self, expected: CommitAdmission) -> bool {
+        match self {
+            Self::Ready { admission, .. }
+            | Self::CheckpointPending {
+                admission:
+                    CheckpointAdmission::Waiting {
+                        commit: admission, ..
+                    },
+                ..
+            } => *admission == expected,
+            Self::Fenced { .. }
+            | Self::CheckpointPending {
+                admission: CheckpointAdmission::Granted,
+                ..
+            } => false,
+        }
+    }
+
     /// Identity published by the transition that owns this journal phase.
     const fn epoch(&self) -> PublishedEpochId {
         match self {
@@ -978,7 +1019,7 @@ impl MutationCoordinatorState {
     }
 
     /// Pairs publication authority with the admitted media journal, when one exists.
-    pub(super) fn new(journal: Option<Journal<CleanJournal>>, current: &CommittedEpoch) -> Self {
+    pub(super) fn new(journal: Option<Journal<Checkpointed>>, current: &CommittedEpoch) -> Self {
         Self {
             trims: super::trim::TrimReservations::new(),
             access: current.access,
@@ -1082,31 +1123,77 @@ impl MutationCoordinatorState {
         Ok(())
     }
 
-    /// Acquires the sole commit lane without bypassing a pending checkpoint.
+    /// Acquires the clean lane for work that cannot extend a visible journal.
     /// `Ok(None)` denotes contention and leaves the existing owner unchanged.
     /// # Errors
     /// Rejects revoked session authority or an exhausted acquisition counter. Contention
     /// is not an error and does not consume a generation.
     pub fn acquire_commit(&mut self, ticket: u64) -> Result<Option<CommitLease>> {
         self.require_session_authority()?;
-        let PublicationState::Ready {
-            admission: CommitAdmission::Available,
-            ..
-        } = self.journal
-        else {
+        if !matches!(self.journal, PublicationState::Ready { .. }) {
+            return Ok(None);
+        }
+        self.issue_commit(ticket)
+    }
+
+    /// Claims the serialized lane after the caller has selected a journal protocol.
+    /// # Errors
+    /// A fenced mount or exhausted identity cannot grant another preparation.
+    pub(super) fn issue_commit(&mut self, ticket: u64) -> Result<Option<CommitLease>> {
+        self.require_session_authority()?;
+        let mount = self.mount();
+        let Some(admission) = self.journal.lane() else {
             return Ok(None);
         };
-        let claim = self.next_claim.issue(self.mount(), ticket)?;
-        if let PublicationState::Ready { admission, .. } = &mut self.journal {
-            *admission = CommitAdmission::Granted(claim);
+        if *admission != CommitAdmission::Available {
+            return Ok(None);
         }
+        let claim = self.next_claim.issue(mount, ticket)?;
+        *admission = CommitAdmission::Granted(claim);
         Ok(Some(CommitLease::new(claim)))
+    }
+
+    /// The pending cursor is usable exclusively against its published overlay.
+    pub(super) fn append_window(
+        &self,
+        current: &CommittedEpoch,
+    ) -> Option<&crate::disk_format::journal::AppendWindow> {
+        match &self.journal {
+            PublicationState::CheckpointPending {
+                epoch,
+                admission: CheckpointAdmission::Waiting { window, .. },
+            } if *epoch == current.publication_id() => window.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Only the current append can reuse the preceding ordered block. Checkpoint
+    /// admission, a replacement commit or a mount change revokes that opportunity.
+    pub(super) fn ordered_tail(&self, current: &CommittedEpoch) -> Option<&OrderedTail> {
+        match &self.journal {
+            PublicationState::CheckpointPending {
+                epoch,
+                admission:
+                    CheckpointAdmission::Waiting {
+                        window: Some(_),
+                        ordered_tail,
+                        ..
+                    },
+            } if *epoch == current.publication_id() => ordered_tail.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Whether this visible checkpoint can remain pending for another commit.
+    #[must_use]
+    pub fn checkpoint_can_extend(&self, current: &CommittedEpoch) -> bool {
+        self.append_window(current).is_some()
     }
 
     /// Revokes an unprepared grant; a stale lease stays invalid after reacquisition.
     /// Prepared, durable, and checkpoint authority can only be retired by their owning values.
     pub fn revoke_unprepared_commit(&mut self, acquisition: CommitAcquisition) {
-        if let PublicationState::Ready { admission, .. } = &mut self.journal
+        if let Some(admission) = self.journal.lane()
             && matches!(admission, CommitAdmission::Granted(claim) if *claim == acquisition)
         {
             *admission = CommitAdmission::Available;
@@ -1118,9 +1205,7 @@ impl MutationCoordinatorState {
     /// aborted through its owning value, while a started commit requires mount recovery.
     #[must_use]
     pub fn acquire_visibility(&mut self, ticket: u64) -> Option<VisibilityLease> {
-        let PublicationState::Ready { admission, .. } = &mut self.journal else {
-            return None;
-        };
+        let admission = self.journal.lane()?;
         let CommitAdmission::Prepared(claim) = *admission else {
             return None;
         };
@@ -1138,7 +1223,15 @@ impl MutationCoordinatorState {
         let PublicationState::CheckpointPending { epoch, admission } = &mut self.journal else {
             return None;
         };
-        if epoch.sequence != requested || *admission != CheckpointAdmission::Available {
+        if epoch.sequence != requested
+            || !matches!(
+                admission,
+                CheckpointAdmission::Waiting {
+                    commit: CommitAdmission::Available,
+                    ..
+                }
+            )
+        {
             return None;
         }
         *admission = CheckpointAdmission::Granted;
@@ -1163,9 +1256,7 @@ impl MutationCoordinatorState {
     fn accept_commit(&self, lease: CommitLease, ticket: u64) -> Result<CommitAcquisition> {
         self.require_session_authority()?;
         let claim = lease.consume(&self.mount())?;
-        if claim.ticket() != ticket
-            || !matches!(self.journal, PublicationState::Ready { admission: CommitAdmission::Granted(current), .. } if current == claim)
-        {
+        if claim.ticket() != ticket || !self.journal.holds(CommitAdmission::Granted(claim)) {
             return Err(Error::ClusterReferenceConflict);
         }
         Ok(claim)
@@ -1182,7 +1273,7 @@ impl MutationCoordinatorState {
     ) -> Result<T> {
         let claim = self.accept_commit(lease, ticket)?;
         let result = prepare(self, claim);
-        if let PublicationState::Ready { admission, .. } = &mut self.journal {
+        if let Some(admission) = self.journal.lane() {
             *admission = match &result {
                 Ok(_) => CommitAdmission::Prepared(claim),
                 Err(_) => CommitAdmission::Available,
@@ -1197,7 +1288,7 @@ impl MutationCoordinatorState {
     fn validate_visibility(&self, lease: VisibilityLease, claim: CommitAcquisition) -> Result<()> {
         self.require_session_authority()?;
         if lease.consume(&self.mount())? != claim
-            || !matches!(self.journal, PublicationState::Ready { admission: CommitAdmission::Publishing(current), .. } if current == claim)
+            || !self.journal.holds(CommitAdmission::Publishing(claim))
         {
             return Err(Error::ClusterReferenceConflict);
         }
@@ -1216,7 +1307,7 @@ impl MutationCoordinatorState {
         if self.mount() != mount {
             return Err(Error::ClusterReferenceConflict);
         }
-        let PublicationState::Ready { admission, .. } = &mut self.journal else {
+        let Some(admission) = self.journal.lane() else {
             return Err(Error::ClusterReferenceConflict);
         };
         if !matches!(admission, CommitAdmission::Prepared(current) | CommitAdmission::Publishing(current) if *current == claim)
@@ -1266,14 +1357,14 @@ impl MutationCoordinatorState {
         Ok(ResourceVersionPublication { delta })
     }
 
-    /// Supplies the clean journal under a commit acquisition during effect-free preparation.
+    /// Supplies the checkpointed journal under a commit acquisition during effect-free preparation.
     /// # Errors
-    /// Returns `JournalCorrupt` if there is no clean journal in the ready state and
+    /// Returns `JournalCorrupt` if there is no checkpointed journal in the ready state and
     /// `ClusterReferenceConflict` if the supplied epoch is not the published one.
     pub(super) fn journal_for_commit(
         &self,
         current: &CommittedEpoch,
-    ) -> Result<&Journal<CleanJournal>> {
+    ) -> Result<&Journal<Checkpointed>> {
         let PublicationState::Ready {
             journal: Some(journal),
             epoch,
@@ -1291,7 +1382,7 @@ impl MutationCoordinatorState {
     /// Snapshots the idle journal for an operation whose host has drained the session.
     /// # Errors
     /// Returns revoked ownership, a busy or absent journal, or snapshot allocation failure.
-    pub(super) fn drained_journal(&self) -> Result<Journal<CleanJournal>> {
+    pub(super) fn drained_journal(&self) -> Result<Journal<Checkpointed>> {
         self.require_session_authority()?;
         let PublicationState::Ready {
             journal: Some(journal),
@@ -1361,6 +1452,8 @@ impl MutationCoordinatorState {
         claim: CommitAcquisition,
         successor: &CommittedEpoch,
         versions: ResourceVersionPublication,
+        window: &mut Option<alloc::boxed::Box<crate::disk_format::journal::AppendWindow>>,
+        ordered_tail: &mut Option<OrderedTail>,
     ) -> core::result::Result<(), (Error, ResourceVersionPublication)> {
         if let Err(error) = self.validate_visibility(visibility, claim) {
             return Err((error, versions));
@@ -1369,7 +1462,11 @@ impl MutationCoordinatorState {
             return Err((Error::ClusterReferenceConflict, versions));
         }
         self.journal = PublicationState::CheckpointPending {
-            admission: CheckpointAdmission::Available,
+            admission: CheckpointAdmission::Waiting {
+                window: window.take(),
+                ordered_tail: ordered_tail.take(),
+                commit: CommitAdmission::Available,
+            },
             epoch: successor.publication_id(),
         };
         self.resource_versions.publish(versions);
@@ -1398,28 +1495,28 @@ impl MutationCoordinatorState {
         Ok(())
     }
 
-    /// Installs only the checkpoint successor whose home blocks and clean record are durable.
+    /// Installs only the checkpoint successor whose home writes and required retirement are durable.
     /// # Errors
-    /// When ownership was revoked or the checkpoint no longer matches, returns the clean journal
+    /// When ownership was revoked or the checkpoint no longer matches, returns the checkpointed journal
     /// so the caller retains its completion.
     #[expect(
         clippy::result_large_err,
-        reason = "a rejected checkpoint returns its clean cursor without allocating"
+        reason = "a rejected checkpoint returns its checkpointed cursor without allocating"
     )]
     pub(super) fn publish_checkpoint(
         &mut self,
         successor: &CommittedEpoch,
-        clean_journal: Journal<CleanJournal>,
-    ) -> core::result::Result<(), (Error, Journal<CleanJournal>)> {
+        journal: Journal<Checkpointed>,
+    ) -> core::result::Result<(), (Error, Journal<Checkpointed>)> {
         if let Err(error) = self.require_session_authority() {
-            return Err((error, clean_journal));
+            return Err((error, journal));
         }
         if !self.is_next_epoch(successor) || !self.checkpoint_is_granted() {
-            return Err((Error::ClusterReferenceConflict, clean_journal));
+            return Err((Error::ClusterReferenceConflict, journal));
         }
         self.journal = PublicationState::Ready {
             admission: CommitAdmission::Available,
-            journal: Some(clean_journal),
+            journal: Some(journal),
             epoch: successor.publication_id(),
         };
         Ok(())

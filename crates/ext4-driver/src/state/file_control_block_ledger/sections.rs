@@ -89,8 +89,8 @@ impl StreamSizeChangeKind {
 /// How a selected size gate establishes its exclusion before commit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SizeGatePreparation {
-    /// A passive worker acquires the stream resources, runs Cc/MM checks and seals the section.
-    Passive,
+    /// The driver must seal the section, using passive work for waits or Cc/MM calls.
+    Driver,
     /// The paging end-of-file requester's own main-resource ownership is the exclusion. A
     /// passive worker would wait for that resource while the requester waits for this request.
     Requester,
@@ -112,7 +112,7 @@ fn select_size_gate(
         return Ok(None);
     };
     if requester != Some(node) {
-        return Ok(Some((kind, SizeGatePreparation::Passive)));
+        return Ok(Some((kind, SizeGatePreparation::Driver)));
     }
     if kind != StreamSizeChangeKind::Resize || target.file_size() < current.file_size() {
         return Err(DriverError::InternalInvariantViolation);
@@ -149,13 +149,21 @@ impl StreamSizeChangeLease {
             .stream()
             .stream_context
             .prepare_section_mutation(self.kind.operation(self.target_sizes), policy)?;
-        Ok(PreparedStreamSizeChange {
+        Ok(self.sealed(section))
+    }
+
+    /// Bind the exclusion to the stream lease and final projection before either can escape.
+    fn sealed(
+        self,
+        section: crate::kernel::section::SealedSectionMutation,
+    ) -> PreparedStreamSizeChange {
+        PreparedStreamSizeChange {
             exclusion: SizeChangeExclusion::Sealed { _permit: section },
             stream: self.stream,
             node: self.node,
             target_sizes: self.target_sizes,
             kind: self.kind,
-        })
+        }
     }
 }
 
@@ -295,7 +303,7 @@ pub(crate) enum StreamPublicationPreparation {
 /// Exclusion that keeps other main-resource owners out of one stream's size change.
 #[derive(Debug)]
 enum SizeChangeExclusion {
-    /// Unique section release authority acquired by passive preparation.
+    /// Unique section release authority retained through size publication.
     Sealed {
         /// Released when the gate ends, before the stream retention lease.
         _permit: crate::kernel::section::SealedSectionMutation,
@@ -641,9 +649,18 @@ impl FileControlBlockLedger {
         if sizes.is_none() {
             let mut plan =
                 self.prepare_stream_size_changes(&updates, deletion_node, reset, requester()?)?;
-            if let Some(stream) = plan.next() {
+            // The ledger lock has been released. Preserve the plan's acquisition order
+            // even if a later stream needs worker reentry and a fresh resolution.
+            while let Some(lease) = plan.next() {
+                let context = &lease.stream.stream().stream_context;
+                if lease.kind == StreamSizeChangeKind::Resize
+                    && let Some(section) = context.try_seal_unmapped_growth(lease.target_sizes)?
+                {
+                    plan.record_completion(lease.sealed(section))?;
+                    continue;
+                }
                 return Ok(StreamPublicationPreparation::SizeChange {
-                    stream,
+                    stream: lease,
                     plan,
                     deletion,
                 });
@@ -945,14 +962,14 @@ mod size_gate_tests {
             assert_eq!(
                 select_size_gate(node, large, target, None, None),
                 Ok((target != large)
-                    .then_some((StreamSizeChangeKind::Resize, SizeGatePreparation::Passive)))
+                    .then_some((StreamSizeChangeKind::Resize, SizeGatePreparation::Driver)))
             );
         }
         assert_eq!(
             select_size_gate(node, small, small, Some(node), None),
             Ok(Some((
                 StreamSizeChangeKind::Reset,
-                SizeGatePreparation::Passive
+                SizeGatePreparation::Driver
             )))
         );
         Ok(())

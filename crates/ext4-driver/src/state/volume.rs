@@ -771,7 +771,7 @@ impl MountedVolumeAccess<'_> {
     /// # Errors
     /// Returns finite reference-budget exhaustion.
     pub(crate) fn identity_snapshot(&self) -> DriverResult<crate::identity::IdentitySnapshot> {
-        self.runtime.identity.get().capture()
+        self.runtime.identity.capture()
     }
     /// Lends the cache to one synchronous pass while retaining independent driver authorities.
     /// The sole reactor actor cannot admit another pass while this closure runs. The owner is
@@ -1639,10 +1639,7 @@ impl MountedVolumeAccess<'_> {
         if stream.volume() != NonNull::from(self.volume) {
             return Err(DriverError::InvalidDeviceRequest);
         }
-        let NodeId::File(file) = stream.node() else {
-            return Err(DriverError::NotSupported);
-        };
-        if !origin.matches_allocation(file, stream.allocation_generation()) {
+        if !origin.matches_allocation(stream.node(), stream.allocation_generation()) {
             return Err(DriverError::CannotDelete);
         }
         if stream.is_paging_file() {
@@ -1664,6 +1661,21 @@ impl MountedVolumeAccess<'_> {
             return Err(DriverError::InvalidDeviceRequest);
         }
         self.volume.file_control_blocks.loan_file_backing(stream)
+    }
+
+    /// Lends the owner of an unlinked node for one synchronous actor pass, or returns nothing
+    /// while the node still has a name.
+    /// # Errors
+    ///
+    /// Preserves mount and lifetime refusal and refuses concurrent owner loans.
+    pub(crate) fn retained_node(
+        &self,
+        stream: &FileControlBlock,
+    ) -> DriverResult<Option<RetainedStreamLoan<'_>>> {
+        if stream.volume() != NonNull::from(self.volume) {
+            return Err(DriverError::InvalidDeviceRequest);
+        }
+        self.volume.file_control_blocks.loan_retained_node(stream)
     }
 
     /// Retains one regular-file stream for paging I/O without consulting handle-local CCB state.
@@ -2108,7 +2120,7 @@ impl MountedVolumeAccess<'_> {
         unsafe_code,
         reason = "the disposition request pins the exact acquiring FCB"
     )]
-    pub(crate) fn arm_retained_file_delete(
+    pub(crate) fn arm_retained_delete(
         &mut self,
         fcb: NonNull<FileControlBlock>,
         pending: PendingFileDeletion,
@@ -2126,7 +2138,7 @@ impl MountedVolumeAccess<'_> {
         }
         self.volume
             .file_control_blocks
-            .arm_retained_file_delete(fcb, pending)
+            .arm_retained_delete(fcb, pending)
     }
 
     /// Publishes a validated ordinary delete-pending target into one live FCB.
@@ -2179,10 +2191,10 @@ impl MountedVolumeAccess<'_> {
         self.runtime.storage()
     }
 
-    /// Allocates operation-local cryptographic state from the mounted providers.
+    /// Retains the mounted algorithms across operation suspension.
     /// # Errors
     ///
-    /// Returns an error when CNG operation state cannot be allocated or initialized.
+    /// Returns a resource failure if the provider reference count is exhausted.
     pub(crate) fn new_crypto_operation(&self) -> DriverResult<CngOperation> {
         self.runtime.crypto().try_new_operation()
     }
@@ -2279,7 +2291,7 @@ impl MountedVolumeAccess<'_> {
     /// # Errors
     /// Returns removed storage or stale runtime authority without making any new disk effect.
     /// Once dispatched, an unsuccessful conversion keeps the inode fenced until session replay.
-    pub(crate) fn take_retained_reclaim(&self) -> DriverResult<ext4_core::RetainedFileReclaim> {
+    pub(crate) fn take_retained_reclaim(&self) -> DriverResult<ext4_core::RetainedNodeReclaim> {
         self.authorize_storage()?;
         let owner = self
             .volume
@@ -2290,7 +2302,7 @@ impl MountedVolumeAccess<'_> {
     }
 
     /// Only a durably published tail removal is eligible for another dispatch.
-    pub(crate) fn resume_retained_reclaim(&self, next: ext4_core::RetainedFileReclaim) {
+    pub(crate) fn resume_retained_reclaim(&self, next: ext4_core::RetainedNodeReclaim) {
         self.volume.file_control_blocks.resume_reclaim(next);
     }
 
@@ -2454,9 +2466,29 @@ impl MountedVolumeAccess<'_> {
     ///
     /// Propagates storage, ownership, mutation and coordinator admission failures. Contention
     /// returns `Ok(None)`, not a terminal error.
-    pub(crate) fn acquire_commit(&mut self, ticket: u64) -> DriverResult<Option<CommitLease>> {
+    pub(crate) fn acquire_commit(
+        &mut self,
+        ticket: u64,
+        candidate: Option<&ext4_core::ReservedMutation>,
+    ) -> DriverResult<Option<CommitLease>> {
         self.authorize_storage()?;
-        self.runtime.acquire_commit(ticket)
+        self.runtime.acquire_commit(ticket, candidate)
+    }
+
+    /// Opens bounded collection only after the visible mutation releases its IRP.
+    pub(crate) fn offer_checkpoint(&mut self) {
+        self.runtime.offer_checkpoint();
+    }
+
+    /// A durability barrier closes admission across any outstanding append.
+    pub(crate) fn seal_checkpoint(&mut self) {
+        self.runtime.seal_checkpoint();
+    }
+
+    /// Remaining actor sleep in milliseconds, or zero for a pending drain rescan.
+    #[cfg(not(test))]
+    pub(crate) fn checkpoint_wait(&mut self) -> Option<u64> {
+        self.runtime.checkpoint_wait()
     }
 
     /// Returns an unused pre-write commit grant to the runtime.
@@ -2594,6 +2626,14 @@ impl MountedVolumeAccess<'_> {
             } => SessionEndRouting::Remount,
             _ => KernelWideInconsistency::mounted_volume_state_corruption().bugcheck(),
         }
+    }
+
+    /// A flush may finish once every granted commit has reached its home barrier.
+    /// # Errors
+    /// Revocation and failed prior writes preclude a successful volume flush.
+    pub(crate) fn flush_ready(&self) -> DriverResult<bool> {
+        self.authorize_durability()?;
+        Ok(self.runtime.journal_is_idle())
     }
 
     /// Reports whether no mutation or checkpoint owns journal space.

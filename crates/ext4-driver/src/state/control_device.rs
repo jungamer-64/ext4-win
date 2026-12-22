@@ -43,7 +43,7 @@ impl DriverDeviceKind {
     }
 }
 
-/// Keeps the reactor borrow alive across capture and CSQ insertion; closure excludes even late
+/// Keeps the reactor borrow alive across capture and queue publication; closure excludes even late
 /// dispatch on handles that outlive reactor retirement.
 struct DeviceDispatchRundown {
     /// Native executive rundown state.

@@ -86,6 +86,7 @@ impl MetadataMutation<'_, '_> {
         &mut self,
         cluster: ClusterAddress,
     ) -> Result<()> {
+        self.released_storage = true;
         let position = ClusterBitmapPosition::from_cluster(&self.volume.superblock, cluster)?;
         let group = position.group();
         let descriptor = BlockGroupDescriptor::read_from(
@@ -100,6 +101,7 @@ impl MetadataMutation<'_, '_> {
             .ok_or(Error::InvalidSuperblock)?;
         if cluster_bitmap_bit_state(bitmap.bytes.as_slice(), position)? == BitmapBitState::Used {
             set_cluster_bitmap_bit(bitmap.bytes.as_mut_slice(), position, BitmapBitState::Free)?;
+            self.allocation_cursor = None;
             self.record_group_free_clusters_delta(group, FreeClusterDelta::from_i64(1))?;
 
             self.zero_retired_cluster(cluster)?;

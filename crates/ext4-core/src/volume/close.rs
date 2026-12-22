@@ -10,7 +10,7 @@ use super::view::EpochReadView;
 use crate::disk::block::BlockSize;
 use crate::disk::storage::{OperationDevice, StorageTarget, StorageTranscript};
 use crate::disk_format::inode::Ext4Timestamp;
-use crate::disk_format::journal::{CleanJournal, Journal, PreparedCleanJournal};
+use crate::disk_format::journal::{Checkpointed, Journal, PreparedCleanJournal};
 use crate::disk_format::superblock::{Superblock, WriteSessionState};
 use crate::{Error, Result};
 
@@ -57,7 +57,7 @@ pub struct CleanCloseOperation {
 #[derive(Debug)]
 struct CleanClosePreparation {
     /// Exact drained cursor; no later mutation may advance it during close.
-    journal: Journal<CleanJournal>,
+    journal: Journal<Checkpointed>,
     /// One close event clock, retained unchanged across suspended source reads.
     unix_seconds: u64,
 }

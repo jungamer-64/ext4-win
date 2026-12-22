@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use super::transaction::StorageRequestSequence;
 use crate::disk::block::BlockSize;
 use crate::disk::storage::{OperationDevice, StorageTarget};
-use crate::disk_format::journal::{CleanJournal, Journal, JournalBlock, PreparedCleanJournal};
+use crate::disk_format::journal::{Checkpointed, Journal, JournalBlock, PreparedCleanJournal};
 use crate::disk_format::superblock::Superblock;
 use crate::memory::{self, FallibleVec};
 use crate::{Error, Result};
@@ -22,7 +22,7 @@ pub(super) fn prepare_session_checkpoint(
     device: &mut OperationDevice<'_>,
     raw: &[u8; crate::ExtVolumeSignature::BYTE_LEN],
     block_size: BlockSize,
-    journal: &Journal<CleanJournal>,
+    journal: &Journal<Checkpointed>,
     flush_before: &[StorageTarget],
 ) -> Result<StorageRequestSequence<PreparedCleanJournal>> {
     let blocks = prepare_primary_images(device, raw, block_size)?;

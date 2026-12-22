@@ -5,10 +5,7 @@ use crate::kernel::operational_trace::{OperationalOutcome, OperationalPath};
 use crate::memory::InPlaceInitialization;
 
 #[cfg(not(test))]
-use super::pending_irps::{
-    csq_acquire_lock, csq_complete_canceled_irp, csq_insert_irp, csq_peek_next_irp,
-    csq_release_lock, csq_remove_irp, initialize_list_head,
-};
+use super::pending_irps::initialize_list_head;
 
 /// Stack bytes guaranteed to every reactor actor turn.
 ///
@@ -114,7 +111,7 @@ impl CompletionReactor {
     /// and drain every dispatch borrow before beginning release.
     /// # Errors
     ///
-    /// Returns an error when native queue, event, timer, cancel, or worker-thread initialization
+    /// Returns an error when notification, event, timer or worker-thread initialization
     /// cannot be completed.
     #[expect(
         unsafe_code,
@@ -131,30 +128,6 @@ impl CompletionReactor {
             // SAFETY: The caller supplies exclusive, uninitialized storage at its final address.
             Self::initialize_storage(reactor_storage, device, target, trace)?
         };
-        #[cfg(not(test))]
-        {
-            let csq = unsafe {
-                // SAFETY: Initialization exclusively owns this field before any shared reactor
-                // reference or native callback is published.
-                core::ptr::addr_of_mut!((*reactor_storage.as_ptr()).csq)
-            };
-            let status = unsafe {
-                // SAFETY: The CSQ field is exclusively writable. Registration installs callbacks
-                // without invoking them; no request can reach this unpublished device yet.
-                ffi::IoCsqInitialize(
-                    csq,
-                    Some(csq_insert_irp),
-                    Some(csq_remove_irp),
-                    Some(csq_peek_next_irp),
-                    Some(csq_acquire_lock),
-                    Some(csq_release_lock),
-                    Some(csq_complete_canceled_irp),
-                )
-            };
-            if status < STATUS_SUCCESS {
-                return Err(DriverError::InsufficientResources);
-            }
-        }
         let reactor = unsafe {
             // SAFETY: Initialization is complete for every non-interior-mutable field. From this
             // point native setup and callbacks share the original allocation pointer; no exclusive
@@ -164,20 +137,27 @@ impl CompletionReactor {
         };
         // Keep this check exhaustive: new fields need an explicit initialization proof above.
         let Self {
-            csq: _,
-            lock: _,
+            incoming: _,
+            pending_cancel: _,
+            pending_cancel_ready: _,
             pending_head: _,
-            completion_head: _,
-            control_completion_head: _,
-            passive_completion_head: _,
-            oplock_completion_head: _,
+            #[cfg(not(test))]
+                storage_irps: _,
+            #[cfg(not(test))]
+                storage_inbox: _,
+            #[cfg(not(test))]
+                control_inbox: _,
+            #[cfg(not(test))]
+                passive_inbox: _,
+            #[cfg(not(test))]
+                oplock_inbox: _,
             ordinary_pending: _,
             writeback_pending: _,
             release_pending: _,
             verification_pending: _,
             paging_pending: _,
+            finalization_queue: _,
             terminal_pending: _,
-            terminal_head: _,
             deferred_notification_head: _,
             finalization: _,
             #[cfg(not(test))]
@@ -211,28 +191,8 @@ impl CompletionReactor {
             initialize_list_head(reactor.pending_head.get());
         }
         unsafe {
-            // SAFETY: Exclusive final-address initialization owns the terminal FIFO head.
-            initialize_list_head(reactor.terminal_head.get());
-        }
-        unsafe {
             // SAFETY: Exclusive final-address initialization owns the completion backlog head.
             initialize_list_head(reactor.deferred_notification_head.get());
-        }
-        unsafe {
-            // SAFETY: This is an exclusive, final-address list head before reactor publication.
-            initialize_list_head(reactor.completion_head.get());
-        }
-        unsafe {
-            // SAFETY: This is an exclusive, final-address list head before reactor publication.
-            initialize_list_head(reactor.control_completion_head.get());
-        }
-        unsafe {
-            // SAFETY: This is an exclusive, final-address list head before reactor publication.
-            initialize_list_head(reactor.passive_completion_head.get());
-        }
-        unsafe {
-            // SAFETY: This is an exclusive, final-address list head before reactor publication.
-            initialize_list_head(reactor.oplock_completion_head.get());
         }
         #[cfg(not(test))]
         for timer in &reactor.operation_timers {
@@ -251,14 +211,10 @@ impl CompletionReactor {
             // SAFETY: This independently routed timer shares the same final-address owner lifetime.
             reactor.ownership_timer.initialize(reactor_storage);
         }
-        #[cfg(not(test))]
-        for envelope in &reactor.cancel_envelopes {
+        for envelope in core::iter::once(&reactor.pending_cancel).chain(&reactor.cancel_envelopes) {
             let destination = unsafe {
                 // SAFETY: Reactor storage is now final-address and remains live through drain.
-                ActiveCancelDestination::new(
-                    reactor_storage.cast::<c_void>(),
-                    publish_active_cancel,
-                )
+                CancelDestination::new(reactor_storage.cast::<c_void>(), publish_cancel)
             };
             unsafe {
                 // SAFETY: Each fixed envelope is initialized exactly once before device exposure.
@@ -351,21 +307,28 @@ impl CompletionReactor {
         }
         initialize_fields! {
             paging_pending: AtomicUsize::new(0),
+            finalization_queue: FinalizationQueue::default(),
             terminal_pending: AtomicUsize::new(0),
             deferred_notification_head: UnsafeCell::new(LIST_ENTRY::default()),
-            terminal_head: UnsafeCell::new(LIST_ENTRY::default()),
             finalization: UnsafeCell::new(finalization),
             #[cfg(not(test))]
             finalization_work: UnsafeCell::new(Some(finalization_work)),
             #[cfg(not(test))]
             journal_close_work: UnsafeCell::new(journal_close_work),
-            csq: wdk_sys::IO_CSQ::default(),
-            lock: UnsafeCell::new(0),
+            incoming: PendingInbox::default(),
+            pending_cancel: CancelEnvelope::inert(CancelTarget::Pending),
+            pending_cancel_ready: core::sync::atomic::AtomicBool::new(false),
             pending_head: UnsafeCell::new(LIST_ENTRY::default()),
-            completion_head: UnsafeCell::new(LIST_ENTRY::default()),
-            control_completion_head: UnsafeCell::new(LIST_ENTRY::default()),
-            passive_completion_head: UnsafeCell::new(LIST_ENTRY::default()),
-            oplock_completion_head: UnsafeCell::new(LIST_ENTRY::default()),
+            #[cfg(not(test))]
+            storage_irps: Default::default(),
+            #[cfg(not(test))]
+            storage_inbox: CompletionInbox::default(),
+            #[cfg(not(test))]
+            control_inbox: CompletionInbox::default(),
+            #[cfg(not(test))]
+            passive_inbox: CompletionInbox::default(),
+            #[cfg(not(test))]
+            oplock_inbox: CompletionInbox::default(),
             ordinary_pending: AtomicUsize::new(0),
             writeback_pending: AtomicUsize::new(0),
             release_pending: AtomicUsize::new(0),
@@ -421,11 +384,10 @@ impl CompletionReactor {
         };
         let slots = unsafe {
             // SAFETY: MaybeUninit preserve layout; every slot is exclusively owned.
-            &mut *destination
-                .cast::<[core::mem::MaybeUninit<ActiveCancelEnvelope>; MAX_OPERATIONS]>()
+            &mut *destination.cast::<[core::mem::MaybeUninit<CancelEnvelope>; MAX_OPERATIONS]>()
         };
         for (index, slot) in slots.iter_mut().enumerate() {
-            slot.write(ActiveCancelEnvelope::inert(index));
+            slot.write(CancelEnvelope::inert(CancelTarget::Active(index)));
         }
         let scheduler = unsafe {
             // SAFETY: The scheduler field is still uninitialized and exclusively owned.
@@ -464,10 +426,6 @@ impl CompletionReactor {
         reason = "native startup borrows the stable reactor until successful handoff or synchronous join"
     )]
     unsafe fn start_worker(&self, reactor_storage: NonNull<Self>) -> DriverResult<()> {
-        unsafe {
-            // SAFETY: Stable reactor-owned spin-lock storage.
-            ffi::KeInitializeSpinLock(self.lock.get());
-        }
         unsafe {
             // SAFETY: Stable event storage initialized before thread publication.
             ffi::KeInitializeEvent(
@@ -635,23 +593,10 @@ impl CompletionReactor {
             OperationalOutcome::Selected,
         );
         reactor.begin_drain();
-        loop {
-            let irp = reactor.remove_next_irp(None);
-            if irp.is_null() {
-                break;
-            }
-            let owned = unsafe {
-                // SAFETY: Drain removed this live IRP exclusively from the CSQ.
-                OwnedIrp::from_queued_raw(
-                    reactor.device,
-                    irp,
-                    #[cfg(not(test))]
-                    crate::irp::notification::IrpNotification::Dispatch,
-                )
-            };
-            release_operation_reservation(reactor.pending_budget(owned.execution_class()));
-            let _status = owned.prepare_cancelled().notify();
-        }
+        // Production teardown only signals the actor. Host fixtures own that
+        // actor synchronously, including its final pending cancellation pass.
+        #[cfg(test)]
+        reactor.cancel_waiting(pending_irps::PendingIrpSelection::Drain);
         reactor.wake();
 
         #[cfg(not(test))]
@@ -702,22 +647,10 @@ impl CompletionReactor {
             // SAFETY: The thread is joined and every completion can still reach this empty inbox.
             reactor.completion_rundown.close_and_wait();
         }
-        let completion_list_empty = unsafe {
-            // SAFETY: The worker is joined and teardown exclusively owns this initialized list.
-            list_is_empty(reactor.completion_head.get())
-        };
-        let length_completion_list_empty = unsafe {
-            // SAFETY: The worker is joined and teardown exclusively owns this initialized list.
-            list_is_empty(reactor.control_completion_head.get())
-        };
-        let passive_completion_list_empty = unsafe {
-            // SAFETY: The worker is joined and teardown exclusively owns this initialized list.
-            list_is_empty(reactor.passive_completion_head.get())
-        };
-        let oplock_completion_list_empty = unsafe {
-            // SAFETY: Rundown is closed and teardown exclusively owns this initialized list.
-            list_is_empty(reactor.oplock_completion_head.get())
-        };
+        #[cfg(not(test))]
+        if !reactor.completion_inboxes_empty() {
+            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
+        }
         if reactor.state() != ReactorState::Stopped
             || reactor.ordinary_pending.load(Ordering::Acquire) != 0
             || reactor.writeback_pending.load(Ordering::Acquire) != 0
@@ -730,10 +663,6 @@ impl CompletionReactor {
             || reactor.delayed_close_ready.load(Ordering::Acquire) != 0
             || reactor.ownership_timer_state() != ActorTimerState::Idle
             || reactor.ownership_timer_ready.load(Ordering::Acquire) != 0
-            || !completion_list_empty
-            || !length_completion_list_empty
-            || !passive_completion_list_empty
-            || !oplock_completion_list_empty
         {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
         }

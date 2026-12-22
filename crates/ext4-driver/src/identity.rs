@@ -6,6 +6,8 @@ use crate::kernel::configuration_registry::{
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::memory::{DriverVec, ShortLock};
 use alloc::vec::Vec;
+use core::cell::Cell;
+use core::sync::atomic::{AtomicPtr, Ordering};
 use ext4_core::FilesystemUuid;
 use ext4_security::{IdentityMap, MappingReply, MappingSnapshot, PublicationOutcome, Replacement};
 use ext4_shared::Shared;
@@ -15,8 +17,6 @@ const READ_CAPACITY: usize =
 
 /// Operation-owned table; acquired access remains independent of later slot publication.
 pub(crate) type IdentitySnapshot = Shared<MappingSnapshot>;
-/// Mount-owned access to exactly one filesystem's identity slot.
-pub(crate) type IdentityBinding = Shared<IdentitySlot>;
 
 /// Effective creator identity captured once even when the create ultimately opens an existing inode.
 #[derive(Clone, Copy, Debug)]
@@ -64,9 +64,11 @@ struct SlotState {
 
 /// Shared UUID slot whose critical sections never allocate or perform registry I/O.
 #[derive(Debug)]
-pub(crate) struct IdentitySlot {
+struct IdentitySlot {
     /// Shared immutable ownership and commit facts protected by one short native lock.
     state: ShortLock<SlotState>,
+    /// Equality witness for mount-owned pins. Never dereferenced or used to acquire ownership.
+    published: AtomicPtr<MappingSnapshot>,
 }
 impl IdentitySlot {
     /// Allocates all snapshot storage before a mount or replacement can publish it.
@@ -74,9 +76,11 @@ impl IdentitySlot {
     /// Returns a recoverable pool allocation failure.
     fn new(snapshot: MappingSnapshot) -> DriverResult<Self> {
         let saved = snapshot.generation;
+        let active = Shared::try_new(snapshot)?;
         Ok(Self {
+            published: AtomicPtr::new(core::ptr::from_ref(active.get()).cast_mut()),
             state: ShortLock::new(SlotState {
-                active: Shared::try_new(snapshot)?,
+                active,
                 saved,
                 outcome: PublicationOutcome::Applied,
                 status: 0,
@@ -85,14 +89,6 @@ impl IdentitySlot {
         })
     }
 
-    /// Pins the snapshot once for an open/traverse/query/set operation.
-    /// # Errors
-    /// Returns finite reference-budget exhaustion.
-    pub(crate) fn capture(&self) -> DriverResult<IdentitySnapshot> {
-        self.state
-            .with(|state| state.active.try_acquire())
-            .map_err(Into::into)
-    }
     /// Captures independent persistence and application facts together with immutable ownership.
     /// # Errors
     /// Returns finite reference-budget exhaustion.
@@ -112,7 +108,14 @@ impl IdentitySlot {
             state.saved = next.get().generation;
             state.outcome = PublicationOutcome::Applied;
             state.status = 0;
-            core::mem::replace(&mut state.active, next)
+            let old = core::mem::replace(&mut state.active, next);
+            // Publish while holding the slot lock so a refresh cannot observe the
+            // successor before fast readers can identify it.
+            self.published.store(
+                core::ptr::from_ref(state.active.get()).cast_mut(),
+                Ordering::Release,
+            );
+            old
         });
         drop(old);
     }
@@ -124,6 +127,41 @@ impl IdentitySlot {
         });
     }
 }
+/// One immutable table retained by the sole mounted actor between admissions.
+/// Control workers publish independently and never access this actor's local pin.
+pub(crate) struct MountedIdentity {
+    /// The UUID slot outlives all captures from this mount.
+    slot: Shared<IdentitySlot>,
+    /// Empty until the first request needs a mapping.
+    pinned: Cell<Option<IdentitySnapshot>>,
+}
+
+impl core::fmt::Debug for MountedIdentity {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MountedIdentity").finish_non_exhaustive()
+    }
+}
+
+impl MountedIdentity {
+    /// A hit linearizes at the acquire load. The local owner prevents address reuse
+    /// throughout comparison and retention, even if a concurrent replacement retires
+    /// the table. Reconciliation can replace a table without advancing its generation.
+    /// # Errors
+    /// Returns reference-budget exhaustion before admitting the operation.
+    pub(crate) fn capture(&self) -> DriverResult<IdentitySnapshot> {
+        let slot = self.slot.get();
+        let pinned = match self.pinned.take() {
+            Some(table) if core::ptr::eq(slot.published.load(Ordering::Acquire), table.get()) => {
+                table
+            }
+            _ => slot.state.with(|state| state.active.try_acquire())?,
+        };
+        let operation = pinned.try_acquire();
+        self.pinned.set(Some(pinned));
+        operation.map_err(Into::into)
+    }
+}
+
 /// Consistent query observation, owned independently of subsequent publication.
 #[derive(Debug)]
 pub(crate) struct IdentityObservation {
@@ -188,11 +226,20 @@ impl IdentityDirectory {
             .try_push_owned(CatalogEntry { uuid, slot })
             .map_err(|error| error.into_parts().0)
     }
-    /// Acquires a UUID-specific mount/control capability, creating an unconfigured slot if absent.
+    /// # Errors
+    /// Registration can exhaust catalog storage or the UUID slot's reference limit.
+    pub(crate) fn mount(&mut self, uuid: FilesystemUuid) -> DriverResult<MountedIdentity> {
+        Ok(MountedIdentity {
+            slot: self.binding(uuid)?,
+            pinned: Cell::new(None),
+        })
+    }
+
+    /// Acquires the unique publication slot, creating an unconfigured slot if absent.
     /// # Errors
     /// Allocating a default slot or acquiring a reference can fail. An inserted slot must
     /// be discoverable before its binding can be returned.
-    pub(crate) fn binding(&mut self, uuid: FilesystemUuid) -> DriverResult<IdentityBinding> {
+    fn binding(&mut self, uuid: FilesystemUuid) -> DriverResult<Shared<IdentitySlot>> {
         if let Some(entry) = self.entries.iter().find(|entry| entry.uuid == uuid) {
             return entry.slot.try_acquire().map_err(Into::into);
         }
@@ -396,13 +443,13 @@ pub(crate) enum PreparedIdentityAction {
 #[derive(Debug)]
 struct UpdateReservation {
     /// Keeps the same slot alive through completion and acknowledgement loss.
-    binding: IdentityBinding,
+    binding: Shared<IdentitySlot>,
 }
 impl UpdateReservation {
     /// Acquires one worker's authority without holding a spin lock across I/O.
     /// # Errors
     /// Rejects concurrent replacement or reconciliation on this UUID.
-    fn acquire(binding: IdentityBinding) -> DriverResult<Self> {
+    fn acquire(binding: Shared<IdentitySlot>) -> DriverResult<Self> {
         binding.get().state.with(|state| {
             if state.busy {
                 return Err(DriverError::DeviceBusy);
@@ -628,7 +675,10 @@ mod tests {
         assert_eq!(state.active.generation, 0);
         let catalog = &mut target.control_catalog().identities;
         let binding = catalog.directory.binding(uuid)?;
-        assert_eq!(binding.get().capture()?.get().generation, 0);
+        assert_eq!(
+            catalog.directory.mount(uuid)?.capture()?.get().generation,
+            0
+        );
 
         binding
             .get()
@@ -658,7 +708,8 @@ mod tests {
         let uuid = FilesystemUuid::from_bytes([7; 16]);
         let mut catalog = IdentityCatalog::empty();
         let binding = catalog.directory.binding(uuid)?;
-        let old = binding.get().capture()?;
+        let mounted = catalog.directory.mount(uuid)?;
+        let old = mounted.capture()?;
         let reservation = UpdateReservation::acquire(binding)?;
         assert!(matches!(
             UpdateReservation::acquire(catalog.directory.binding(uuid)?),
@@ -671,16 +722,7 @@ mod tests {
         })?;
         reservation.binding.get().publish(next);
         assert_eq!(old.get().generation, 0);
-        assert_eq!(
-            catalog
-                .directory
-                .binding(uuid)?
-                .get()
-                .capture()?
-                .get()
-                .generation,
-            1
-        );
+        assert_eq!(mounted.capture()?.get().generation, 1);
         drop(reservation);
         let binding = catalog.directory.binding(uuid)?;
         binding.get().record_failure(
@@ -709,6 +751,44 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn reconciliation_refreshes_each_mount_without_revoking_admitted_requests() -> DriverResult<()>
+    {
+        use ext4_security::{Sid, UserMapping};
+
+        let uuid = FilesystemUuid::from_bytes([3; 16]);
+        let sid: Sid = "S-1-5-21-1-2-3-1002".parse()?;
+        let mut catalog = IdentityCatalog::empty();
+        let first = catalog.directory.mount(uuid)?;
+        let second = catalog.directory.mount(uuid)?;
+        let reservation = UpdateReservation::acquire(catalog.directory.binding(uuid)?)?;
+        let table = |id| -> DriverResult<_> {
+            let users = alloc::vec![UserMapping {
+                sid,
+                uid: ext4_core::Ext4Uid::from_u32(id),
+            }];
+            Ok(Shared::try_new(MappingSnapshot {
+                uuid,
+                generation: 1,
+                map: IdentityMap::new(users, Vec::new())?,
+            })?)
+        };
+        reservation.binding.get().publish(table(1001)?);
+        let admitted = first.capture()?;
+        let other = second.capture()?;
+        let successor = table(1002)?;
+        std::thread::scope(|scope| {
+            scope.spawn(|| reservation.binding.get().publish(successor));
+        });
+        for pin in [first.capture()?, second.capture()?, first.capture()?] {
+            assert_eq!(pin.get().map.uid(sid)?, ext4_core::Ext4Uid::from_u32(1002));
+        }
+        for pin in [admitted, other] {
+            assert_eq!(pin.get().map.uid(sid)?, ext4_core::Ext4Uid::from_u32(1001));
+        }
+        Ok(())
+    }
+
     #[test]
     fn pre_effect_failure_and_cancellation_keep_the_active_table() -> DriverResult<()> {
         let mut catalog = IdentityCatalog::empty();
@@ -746,7 +826,8 @@ mod tests {
         drop(work);
         let binding = catalog.directory.binding(uuid)?;
         let reservation = UpdateReservation::acquire(binding)?;
-        assert_eq!(reservation.binding.get().capture()?.get().generation, 0);
+        let mounted = catalog.directory.mount(uuid)?;
+        assert_eq!(mounted.capture()?.get().generation, 0);
         reservation.binding.get().state.with(|state| {
             state.saved = 1;
             state.outcome = PublicationOutcome::SavedNotApplied;
@@ -759,6 +840,7 @@ mod tests {
         let observed = ext4_security::MappingState::decode(&bytes)?;
         assert_eq!(observed.outcome, PublicationOutcome::SavedNotApplied);
         assert_eq!(observed.saved_generation, 1);
+        assert_eq!(mounted.capture()?.get().generation, 0);
         assert_eq!(observed.active.generation, 0);
         Ok(())
     }

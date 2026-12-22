@@ -1494,7 +1494,7 @@ mod tests {
                 buffer: memory::repeated_vec(2_u8, 1024)?,
             },
         ];
-        cache.begin_mutation(writes.iter())?;
+        cache.begin_mutation(writes.iter(), &[])?;
         assert_eq!(
             cached_metadata_read(
                 &mut transcript(),
@@ -1586,6 +1586,32 @@ mod tests {
             ),
             Vec::new(),
         )?;
+        // A consumer that missed the durable overlay cannot keep predecessor homes.
+        let mut skipped = crate::MetadataCache::try_new(&initial)?;
+        assert_eq!(
+            cached_metadata_read(
+                &mut transcript(),
+                &initial,
+                &mut skipped,
+                ByteOffset::new(3100),
+                &mut out,
+                1
+            )?,
+            1
+        );
+        skipped.publish(&checkpoint);
+        assert_eq!(
+            cached_metadata_read(
+                &mut transcript(),
+                &checkpoint,
+                &mut skipped,
+                ByteOffset::new(3100),
+                &mut out,
+                2
+            )?,
+            1
+        );
+        assert_eq!(out, [2; 64]);
         cache.publish(&checkpoint);
         assert_eq!(
             cached_metadata_read(
@@ -1605,7 +1631,7 @@ mod tests {
             offset: ByteOffset::new(3072),
             buffer: memory::repeated_vec(5_u8, 1024)?,
         }];
-        cache.begin_mutation(reuse.iter())?;
+        cache.begin_mutation(reuse.iter(), &[])?;
         cache.abandon_mutation();
         assert_eq!(
             cached_metadata_read(

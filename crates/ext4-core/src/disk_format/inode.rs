@@ -2040,9 +2040,9 @@ impl Inode {
         Self::parse_allocated(id, raw, encoding, Ext4LinkCount::new(count)?)
     }
 
-    /// Only the owner path may interpret an orphan as a stream.
+    /// Only the owner path may interpret an orphan as an open node.
     /// # Errors
-    /// Rejects linked, non-regular or malformed allocations.
+    /// Rejects linked or malformed allocations.
     pub(crate) fn parse_retained(
         id: InodeId,
         raw: &[u8],
@@ -2051,11 +2051,7 @@ impl Inode {
         if le_u16(raw, disk_offset(INODE_LINKS_COUNT_OFFSET))? != 0 {
             return Err(Error::InvalidInode);
         }
-        let inode = Self::parse_allocated(id, raw, encoding, Ext4LinkCount::Unlinked)?;
-        if inode.kind() != InodeKind::File {
-            return Err(Error::InvalidInode);
-        }
-        Ok(inode)
+        Self::parse_allocated(id, raw, encoding, Ext4LinkCount::Unlinked)
     }
 
     /// # Errors

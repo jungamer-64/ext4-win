@@ -5,7 +5,7 @@ use super::*;
 /// Volume lifecycle semantics selected from one payload-free standard FSCTL.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum VolumeControlRequestKind {
-    /// Flushes a clean journal before publishing an exclusive volume lock.
+    /// Flushes the checkpointed filesystem before publishing an exclusive volume lock.
     Lock,
     /// Releases a lock already owned by this direct-volume handle.
     Unlock,
@@ -33,14 +33,14 @@ enum VolumeControlOperationState {
         /// Remaining preallocated shared-stream cache leases.
         drain: crate::state::PreparedStreamCacheDrain,
     },
-    /// A prevalidated state transition waits until checkpointing leaves a clean journal.
+    /// A prevalidated state transition waits until pending checkpoints have drained.
     Waiting {
         owned: OwnedIrp,
         target: crate::request::file_system_control::DirectVolumeTarget,
         transition: VolumeLockTransition,
         devices: MountedStorageRoute,
     },
-    /// The clean-journal barrier released and one lower device flush is in flight.
+    /// The checkpoint barrier released and one lower device flush is in flight.
     Flushing {
         owned: OwnedIrp,
         target: crate::request::file_system_control::DirectVolumeTarget,
@@ -173,7 +173,7 @@ impl VolumeControlOperation {
             devices,
         };
         OperationTransition::Wait {
-            condition: WaitCondition::Barrier(Barrier::JournalClean),
+            condition: WaitCondition::Barrier(Barrier::CheckpointDrain),
             suspended: self,
         }
     }
@@ -235,7 +235,7 @@ impl MountedVolumeOperation for VolumeControlOperation {
                     crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
                 };
 
-                if permit.into_barrier() != Barrier::JournalClean {
+                if permit.into_barrier() != Barrier::CheckpointDrain {
                     return Self::fail_transition(
                         owned,
                         transition,

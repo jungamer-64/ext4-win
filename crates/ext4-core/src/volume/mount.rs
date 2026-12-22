@@ -24,7 +24,7 @@ use super::transaction::{
 };
 use crate::disk::storage::{OperationDevice, StorageTarget, StorageTranscript};
 use crate::disk_format::journal::{
-    CleanJournal, ExternalJournalLoad, FilesystemHomeSpace, Journal, JournalRecoveryCompletion,
+    Checkpointed, ExternalJournalLoad, FilesystemHomeSpace, Journal, JournalRecoveryCompletion,
     JournalRecoveryOperation, LoadedJournal, PreparedCleanJournal,
 };
 use crate::disk_format::superblock::{
@@ -415,7 +415,7 @@ struct MountPublicationSeed {
     /// Validated primary superblock state.
     superblock: Superblock,
     /// Admitted clean journal, absent when journal loading was suppressed or unnecessary.
-    journal: Option<Journal<CleanJournal>>,
+    journal: Option<Journal<Checkpointed>>,
 }
 
 /// Validated orphan membership and resumable allocation ownership awaiting indexing.
@@ -437,7 +437,7 @@ struct IndexedMount {
     /// Prospective queue state remains behind each pending orphan checkpoint.
     orphans: OrphanRecoveryQueue,
     /// Admitted journal for checkpointing and mutation.
-    journal: Option<Journal<CleanJournal>>,
+    journal: Option<Journal<Checkpointed>>,
     /// Fully validated committed allocation ownership.
     clusters: Option<ClusterReferenceIndex>,
 }
@@ -470,7 +470,7 @@ enum MountPublication {
     /// Writable recovery has completed both journal and allocation admission.
     ReadWrite {
         /// Journal usable for ordinary commits after session marker and orphan checkpointing.
-        journal: Journal<CleanJournal>,
+        journal: Journal<Checkpointed>,
         /// Allocation ownership corresponding to the final recovered metadata.
         clusters: ext4_shared::Shared<ClusterReferenceIndex>,
     },

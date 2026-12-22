@@ -860,10 +860,10 @@ impl MutationResolvePass<'_, '_, '_> {
         write_attribute: Option<RetainedWriteAttribute>,
     ) -> Result<()> {
         let target = self.find_replacement(parent.inode(), existing_name, requested)?;
-        if source == target.inode() || target.inode() != origin.file().inode() {
+        if source == target.inode() || target.inode() != origin.node().inode() {
             return Err(Error::StaleReadContext);
         }
-        self.retain_final_file_link(parent, existing_name, &origin, write_attribute)
+        self.retain_final_link(parent, existing_name, &origin, write_attribute)
     }
 
     /// A caller can select a different spelling under its own case rules. If ext4

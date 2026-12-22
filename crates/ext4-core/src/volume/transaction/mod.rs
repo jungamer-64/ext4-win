@@ -7,7 +7,7 @@ use crate::disk::endian::DiskOffset;
 use crate::disk::endian::put_le_u16;
 #[cfg(test)]
 use crate::disk::endian::put_le_u32;
-use crate::disk::storage::OperationDevice;
+use crate::disk::storage::{OperationDevice, RangeWrite};
 use crate::disk_format::acl::AclKind;
 use crate::disk_format::dir::DirectoryEntryKind;
 #[cfg(test)]
@@ -21,7 +21,9 @@ use crate::disk_format::inode::{
     DirectoryEntryMutationCapability, Ext4Security, Ext4Times, Ext4Timestamp, FileAllocationSize,
     Inode, InodeId, InodeKind,
 };
-use crate::disk_format::journal::{CleanJournal, Journal, JournalBlock, PreparedCleanJournal};
+use crate::disk_format::journal::{
+    Checkpointed, Journal, JournalBlock, JournalRetirement, PreparedCleanJournal,
+};
 use crate::disk_format::name::Ext4Name;
 use crate::disk_format::superblock::{
     ClusterAddress, Ext4VolumeLabel, Superblock, SuperblockUpdate,
@@ -59,7 +61,7 @@ mod retained;
 pub use file_data::ZeroRangeAllocation;
 use retained::{MutationOutputs, RetainedPublication};
 pub use retained::{
-    RetainedFile, RetainedFileReclaim, RetainedLinkIdentity, RetainedTimeUpdate,
+    RetainedLinkIdentity, RetainedNode, RetainedNodeReclaim, RetainedTimeUpdate,
     RetainedWriteAttribute, RetainedWriteTimes,
 };
 mod fscrypt;
@@ -80,14 +82,14 @@ mod durability;
 pub use durability::{
     CheckpointOperation, CheckpointPublication, CleanJournalDurability, CleanJournalRecordPhase,
     CommitDurability, CommitReadyMutation, CommitRecordPhase, DurableMutation,
-    DurableRetainedMutation, HomeBlockDurability, JournalPayloadDurability, OrderedDataDurability,
-    PendingCleanJournalDurability, PendingCommitDurability, PublishedMutation,
-    StorageRequestSequence, StorageRequestSequenceStep,
+    DurableRetainedMutation, HomeBlockCompletion, HomeBlockDurability, JournalPayloadDurability,
+    PendingCleanJournalDurability, PendingCommitDurability, PendingWrites, PublishedMutation,
+    StorageRequestSequence, StorageRequestSequenceStep, WritePartner,
 };
 mod images;
 use staging::{
-    BitmapInitializationTransition, BlockImage, EncryptedBlockBase, GroupDelta, RangeWrite,
-    StagedBlocks, StagedFileWrite,
+    BitmapInitializationTransition, BlockImage, EncryptedBlockBase, GroupDelta, StagedBlocks,
+    StagedFileWrite,
 };
 
 /// Extent-tree reader that overlays this transaction's staged metadata blocks on the device.
@@ -432,6 +434,8 @@ struct MetadataMutation<'storage, 'epoch> {
     inode_updates: inodes::StagedInodes,
     /// Block bitmap images staged for allocation changes.
     block_bitmap_updates: Vec<BlockImage>,
+    /// First-fit progress belongs only to this resolution pass and its fixed exclusions.
+    allocation_cursor: Option<allocation::AllocationCursor>,
     /// Initialized block bitmaps examined by allocation without staging an update.
     unchanged_block_bitmap_dependencies: Vec<BlockAddress>,
     /// Inode bitmap images staged for allocation changes.
@@ -447,13 +451,15 @@ struct MetadataMutation<'storage, 'epoch> {
     /// File data with an explicit ordered or journaled persistence protocol.
     file_writes: Vec<StagedFileWrite>,
     /// Issued only after durable visibility of the matching namespace and tracker edit.
-    retained_file: Option<Box<RetainedPublication>>,
+    retained_node: Option<Box<RetainedPublication>>,
     /// Staged cluster-reference changes to apply after journal commit.
     cluster_deltas: Vec<ClusterReferenceDelta>,
     /// Inode-owned ranges whose final retirement requires journaled zero images.
     zero_retirement_ranges: Vec<InodeAllocationClusterRange>,
     /// Completion cannot acknowledge physical zeroes before their home checkpoint.
     completion_durability: MutationCompletionDurability,
+    /// Physical ownership changes survive cancellation of a net cluster delta.
+    released_storage: bool,
     /// Updated with the group descriptors before reservation.
     primary: SuperblockUpdate,
     /// Committed directory relations used by this mutation and its post-commit publications.
@@ -494,6 +500,8 @@ pub struct ResolvedMutation {
     primary: SuperblockUpdate,
     /// Observable durability required before the mutation can be acknowledged.
     completion_durability: MutationCompletionDurability,
+    /// Physical ownership changes survive cancellation of a net cluster delta.
+    released_storage: bool,
     /// Resource set and versions observed by this resolve pass.
     observed: ObservedResourceVersionSet,
     /// Read dependency, revalidated at reservation and commit without serializing disjoint files.
@@ -567,7 +575,7 @@ impl ReservedMutation {
     pub fn retained_origin(&self) -> Option<RetainedLinkIdentity> {
         match &self.resolved.outputs {
             MutationOutputs::Retained(output) => match output.as_ref() {
-                RetainedPublication::Owner { file, .. } => Some(file.origin()),
+                RetainedPublication::Owner { owner, .. } => Some(owner.origin()),
                 RetainedPublication::Reclaim { .. } => None,
             },
             MutationOutputs::Ordinary(_) => None,
@@ -1111,6 +1119,7 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             volume,
             inode_updates: inodes::StagedInodes::default(),
             block_bitmap_updates: Vec::new(),
+            allocation_cursor: None,
             unchanged_block_bitmap_dependencies: Vec::new(),
             inode_bitmap_updates: Vec::new(),
             directory_updates: StagedBlocks::default(),
@@ -1118,10 +1127,11 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             xattr_updates: StagedBlocks::default(),
             group_deltas: Vec::new(),
             file_writes: Vec::new(),
-            retained_file: None,
+            retained_node: None,
             cluster_deltas: Vec::new(),
             zero_retirement_ranges: Vec::new(),
             completion_durability: MutationCompletionDurability::JournalCommit,
+            released_storage: false,
             primary: SuperblockUpdate::EMPTY,
             directory_dependencies: Vec::new(),
             quota_limits: Vec::new(),

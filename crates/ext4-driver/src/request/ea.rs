@@ -146,6 +146,7 @@ impl SetEaRequest {
             let file_object = current.file_object()?;
             let stack = current.set_ea()?;
             let opened_file = OpenedObject::decode(file_object)?;
+            opened_file.require_linked()?;
             Ok::<_, DriverError>((parse_set_ea_entries(active, stack)?, opened_file.node()))
         })?;
         Ok(Self { entries, node })

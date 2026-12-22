@@ -1435,6 +1435,109 @@ fn contiguous_storage_requires_initialized_payload_and_matches_inode_vector() ->
 }
 
 #[test]
+fn consecutive_creates_use_the_published_allocation_metadata() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    // Group zero of the external 4 KiB journal fixture already contains both
+    // one-byte files. Their checkpoint populated the two bitmaps and the primary.
+    let block_bitmap = u64::from(fixture_u32(&fixture.disk.filesystem, 4096)?) * 4096;
+    let inode_bitmap = u64::from(fixture_u32(&fixture.disk.filesystem, 4100)?) * 4096;
+    let ticket = fixture.coordinator.admit_mutation()?;
+    let name = Ext4Name::new(b"after-checkpoint")?;
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &name))?,
+        ChildLookup::NotFound
+    ));
+    let mut operation = MutationResolveOperation::new(&fixture.profile);
+    let mut event = StorageEvent::Admitted;
+    let (resolved, file) = loop {
+        let mut ready = operation.accept(event)?;
+        let mut created = None;
+        let result = (|| {
+            let mut pass = ready.begin_pass(
+                fixture
+                    .coordinator
+                    .mutation_context(fixture.cache.access(&fixture.epoch))?,
+                Ext4Timestamp::from_seconds(3),
+                fixture.crypto.as_mut(),
+            )?;
+            let root = pass.directory(DirectoryNodeId::ROOT)?;
+            let metadata = NewFileMetadata::new(
+                Ext4Owner::new(Ext4Uid::from_u32(1000), Ext4Gid::from_u32(1000)),
+                Ext4Permissions::new(0o644)?,
+            );
+            let file = pass.create_file(root, &name, metadata)?;
+            created = Some(file.id());
+            pass.write_file_range(file, FileOffset::ZERO, b"c")?;
+            pass.resolve(ticket, &fixture.coordinator)
+        })();
+        match ready.finish(result) {
+            MutationResolveTransition::SubmitLower { request, suspended } => {
+                let StorageRequest::Read { offset, .. } = &request else {
+                    return Err(Error::DeviceIo);
+                };
+                assert!(offset.get() >= 4096);
+                assert_ne!(offset.get(), block_bitmap);
+                assert_ne!(offset.get(), inode_bitmap);
+                event = StorageEvent::StorageCompleted(fixture.disk.complete(request)?);
+                operation = suspended;
+            }
+            MutationResolveTransition::Complete(result) => {
+                let MutationResolution::Changed(change) = result? else {
+                    return Err(Error::DeviceIo);
+                };
+                break (change, created.ok_or(Error::DeviceIo)?);
+            }
+        }
+    };
+    let ready = resolved
+        .reserve(
+            fixture.coordinator.grant_intent(ticket),
+            &fixture.coordinator,
+        )?
+        .prepare_ordinary_commit(
+            fixture
+                .coordinator
+                .acquire_commit(ticket)?
+                .ok_or(Error::DeviceIo)?,
+            &mut fixture.coordinator,
+            &fixture.epoch,
+            &mut fixture.cache,
+        )?;
+    // Until publication the checkpoint has no authority to overwrite these homes.
+    // An overlapping lookup should see the cached old directory without lower I/O.
+    let lookup = EpochReadOperation::new(&fixture.profile).run(
+        StorageEvent::Admitted,
+        fixture
+            .coordinator
+            .read_context(fixture.cache.access(&fixture.epoch))?,
+        fixture.crypto.as_mut(),
+        |pass| pass.lookup_child(DirectoryNodeId::ROOT, &name),
+    );
+    assert!(matches!(
+        lookup,
+        ReadTransition::Complete(Ok(ChildLookup::NotFound))
+    ));
+    fixture.epoch =
+        fixture
+            .disk
+            .commit(&mut fixture.coordinator, &mut fixture.cache, ticket, ready)?;
+    assert!(matches!(
+        fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &name))?,
+        ChildLookup::Found(child) if *child.node() == NodeId::File(file)
+    ));
+    fixture.remount()?;
+    for (id, expected) in [(fixture.a, b'a'), (fixture.b, b'b'), (file, b'c')] {
+        let mut byte = [0];
+        assert_eq!(
+            fixture.read(|pass| pass.read_file(id, FileOffset::ZERO, &mut byte))?,
+            ReadBytes::from_usize(1)
+        );
+        assert_eq!(byte, [expected]);
+    }
+    Ok(())
+}
+
+#[test]
 fn committed_allocation_bitmap_matches_independent_descriptor_bytes() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let source = &fixture.disk.filesystem;
@@ -1543,9 +1646,7 @@ fn allocation_preserves_committed_owners_until_the_retirement_commit() -> Result
             &fixture.epoch,
             &mut fixture.cache,
         )?;
-    let ordered = fixture.disk.sequence(prepared.start())?;
-    let payload_sequence = fixture.disk.transfer(ordered.submit())?;
-    drop(payload_sequence);
+    drop(fixture.disk.ordered_data(prepared.start(), |_, _| Ok(()))?);
     fixture.remount()?;
     for (file, expected) in [(a, b'a'), (b, b'b')] {
         let mut output = [0; 1];

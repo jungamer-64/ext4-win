@@ -90,15 +90,18 @@ impl MetadataCache {
         }
     }
 
-    /// Seals affected physical ranges before the first lower write. No admission ledger grows.
+    /// Invalidate every range that can change before publication. Checkpoint homes
+    /// remain immutable until the matching durable overlay replaces them in publish.
+    /// An overlapping ordered write still invalidates its home immediately.
     /// # Errors
     /// Returns range arithmetic failure before any lower effect can occur.
     pub(super) fn begin_mutation<'write>(
         &mut self,
         writes: impl Iterator<Item = &'write StorageRequest> + Clone,
+        checkpoint_homes: &'write [StorageRequest],
     ) -> Result<()> {
         // Validate the complete physical write set before changing registration state.
-        for request in writes.clone() {
+        for request in writes.clone().chain(checkpoint_homes) {
             if let StorageRequest::Write {
                 target: StorageTarget::Filesystem,
                 offset,
@@ -144,17 +147,19 @@ impl MetadataCache {
     /// Durable publication installs overlay images at the same serialized boundary as the epoch
     /// swap. A checkpoint changes the epoch identity but preserves every raw logical image.
     pub fn publish(&mut self, epoch: &CommittedEpoch) {
-        if self
-            .epoch
-            .as_ref()
-            .is_some_and(|(mount, _)| mount != &epoch.mount)
-        {
+        // Skipping the overlay epoch would carry predecessor home bytes across
+        // the checkpoint. A discontinuous publication cannot reuse this storage.
+        if self.epoch.is_some_and(|(mount, sequence)| {
+            mount != epoch.mount
+                || (sequence != epoch.sequence() && sequence.next() != Ok(epoch.sequence()))
+        }) {
             self.storage = None;
         }
         self.epoch = Some((epoch.mount, epoch.sequence()));
         self.admission = Admission::Open;
         if let Some(storage) = &mut self.storage {
             for image in &epoch.overlay {
+                storage.invalidate_block(image.block());
                 storage.insert(image.block(), image.bytes());
             }
         }

@@ -154,9 +154,16 @@ fn torn_session_primary_is_authenticated_before_physical_ownership() -> Result<(
             offset,
             buffer,
         }) = boundary
-            && buffer.get(1080..1082) == Some([0x53, 0xef].as_slice())
         {
-            logged_primary = Some(usize::try_from(offset.get()).map_err(|_| Error::DeviceRange)?);
+            let (blocks, tail) = buffer.as_chunks::<4096>();
+            assert!(tail.is_empty());
+            let mut at = usize::try_from(offset.get()).map_err(|_| Error::DeviceRange)?;
+            for block in blocks {
+                if block.get(1080..1082) == Some([0x53, 0xef].as_slice()) {
+                    assert!(logged_primary.replace(at).is_none());
+                }
+                at = at.checked_add(block.len()).ok_or(Error::DeviceRange)?;
+            }
         }
         if let MountBoundary::Lower(StorageRequest::Write {
             target: StorageTarget::Filesystem,

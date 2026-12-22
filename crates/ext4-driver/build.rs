@@ -64,6 +64,7 @@ const NATIVE_HEADERS: &[&str] = &[
     "native/directory_notification.h",
     "native/notification_access.h",
     "native/stream_metadata.h",
+    "native/storage_submission.h",
     "native/cache_close.h",
     "native/fs_filter_callbacks.h",
     "native/operational_trace.h",

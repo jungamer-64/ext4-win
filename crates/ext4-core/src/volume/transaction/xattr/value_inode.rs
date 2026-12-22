@@ -21,10 +21,8 @@ impl MetadataMutation<'_, '_> {
         let size = FileSize::from_bytes(
             u64::try_from(value.len()).map_err(|_| Error::ArithmeticOverflow)?,
         );
-        let checksum = crate::disk::checksum::ext4_crc32c(
-            self.volume.superblock.checksum_seed().as_u32(),
-            value,
-        );
+        let checksum =
+            ext4_checksum::crc32c(self.volume.superblock.checksum_seed().as_u32(), value);
         let mut raw = self.allocate_inode()?.initialize_attribute_value(
             size,
             checksum,

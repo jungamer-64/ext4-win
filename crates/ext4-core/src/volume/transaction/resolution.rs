@@ -51,7 +51,7 @@ impl MetadataMutation<'_, '_> {
         if self.volume.published_epoch() != Some(coordinator.published_epoch()) {
             return Err(Error::ClusterReferenceConflict);
         }
-        if let Some(publication) = &self.retained_file {
+        if let Some(publication) = &self.retained_node {
             publication.require_reclaim_predecessor(coordinator)?;
         }
         self.stage_quota_usage(now)?;
@@ -161,9 +161,10 @@ impl MetadataMutation<'_, '_> {
         Ok(MutationResolution::Changed(ResolvedMutation {
             primary: self.primary,
             completion_durability: self.completion_durability,
+            released_storage: self.released_storage,
             observed,
             key_version,
-            outputs: MutationOutputs::resolved(node_metadata_updates, self.retained_file),
+            outputs: MutationOutputs::resolved(node_metadata_updates, self.retained_node),
             data_writes,
             journal_blocks,
             cluster_deltas: core::mem::take(&mut self.cluster_deltas),
