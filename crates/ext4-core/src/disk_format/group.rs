@@ -339,8 +339,8 @@ impl BlockGroupDescriptor {
             free_inodes_count,
             used_dirs_count,
             itable_unused_count,
-            block_bitmap_initialization: bitmap_initialization(flags, BG_BLOCK_UNINIT),
-            inode_bitmap_initialization: bitmap_initialization(flags, BG_INODE_UNINIT),
+            block_bitmap_initialization: bitmap_initialization(superblock, flags, BG_BLOCK_UNINIT),
+            inode_bitmap_initialization: bitmap_initialization(superblock, flags, BG_INODE_UNINIT),
         })
     }
 
@@ -622,12 +622,17 @@ impl BlockGroupDescriptor {
     }
 }
 
-/// Decodes one bitmap's initialization state from the shared descriptor flags.
-const fn bitmap_initialization(
+/// Decodes one bitmap's initialization state from the shared descriptor flags. The flags are defined
+/// only alongside descriptor checksums; without them the stored bitmap is the sole record of which
+/// slots are in use.
+fn bitmap_initialization(
+    superblock: &Superblock,
     flags: u16,
     uninitialized_flag: u16,
 ) -> AllocationBitmapInitialization {
-    if flags & uninitialized_flag == 0 {
+    if flags & uninitialized_flag == 0
+        || superblock.descriptor_checksum() == BlockGroupDescriptorChecksum::None
+    {
         AllocationBitmapInitialization::Initialized
     } else {
         AllocationBitmapInitialization::Uninitialized
@@ -938,39 +943,96 @@ fn trailing_unused_inode_count(bitmap: &[u8], bitmap_bits: u32) -> Result<u32> {
     reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
 )]
 mod tests {
-    use super::{AllocationBitmapInitialization, BG_ITABLE_UNUSED_LO_OFFSET, BlockGroupDescriptor};
+    use super::{
+        AllocationBitmapInitialization, BG_BLOCK_UNINIT, BG_FLAGS_OFFSET, BG_INODE_UNINIT,
+        BG_ITABLE_UNUSED_LO_OFFSET, BlockGroupDescriptor, write_block_group_descriptor_checksum,
+    };
     use super::{
         BG_FREE_INODES_HI_OFFSET, BG_FREE_INODES_LO_OFFSET, BlockGroupDescriptorLayout,
         descriptor_count, write_descriptor_count,
     };
-    use crate::disk::block::{BlockAddress, ByteOffset};
+    use crate::disk::block::{BlockAddress, ByteOffset, DeviceLength};
     use crate::disk::endian::{DiskOffset, le_u16, put_le_u16, put_le_u32};
+    use crate::disk::storage::{OperationDevice, StorageTranscript};
     use crate::disk_format::superblock::{BlockGroupId, Superblock};
     use crate::error::{Error, Result};
+    use crate::{CompletedStorageTransfer, StorageCompletion, StorageRequest, StorageTarget};
+
+    /// Two 8 MiB groups of 1 KiB blocks, each with 128 inodes, whose descriptors start at byte 2048.
+    /// # Errors
+    /// Propagates field encoding and superblock admission failures.
+    fn two_group_superblock(read_only_compatible: u32) -> Result<Superblock> {
+        let mut primary = [0_u8; 1024];
+        for (offset, value) in [
+            (0, 256),
+            (4, 16385),
+            (20, 1),
+            (32, 8192),
+            (36, 8192),
+            (40, 128),
+            (76, 1),
+            (84, 11),
+            (96, 0x42),
+            (100, read_only_compatible),
+        ] {
+            put_le_u32(&mut primary, DiskOffset::new(offset), value)?;
+        }
+        for (offset, value) in [(56, 0xef53), (58, 1), (88, 256)] {
+            put_le_u16(&mut primary, DiskOffset::new(offset), value)?;
+        }
+        Superblock::parse_read_only(&primary)
+    }
+
+    #[test]
+    fn stored_bitmaps_are_authoritative_without_descriptor_checksums() -> Result<()> {
+        const TABLE: u64 = 2048;
+        let group = BlockGroupId::from_u32(1);
+        for (read_only_compatible, expected) in [
+            (0, AllocationBitmapInitialization::Initialized),
+            (0x10, AllocationBitmapInitialization::Uninitialized),
+        ] {
+            let superblock = two_group_superblock(read_only_compatible)?;
+            let mut transcript = StorageTranscript::new(
+                StorageTarget::Filesystem,
+                DeviceLength::from_bytes(16385 * 1024),
+            );
+            let read = |transcript: &mut StorageTranscript| {
+                BlockGroupDescriptor::read_from(
+                    &mut OperationDevice::new(transcript),
+                    &superblock,
+                    group,
+                )
+            };
+            assert_eq!(read(&mut transcript), Err(Error::OperationSuspended));
+            let mut request = transcript.take_pending_request()?;
+            let StorageRequest::Read { offset, buffer, .. } = &mut request else {
+                return Err(Error::DeviceIo);
+            };
+            assert_eq!(offset.get(), TABLE);
+            let entry = buffer.get_mut(32..64).ok_or(Error::DeviceRange)?;
+            put_le_u16(
+                entry,
+                DiskOffset::new(BG_FLAGS_OFFSET),
+                BG_INODE_UNINIT | BG_BLOCK_UNINIT,
+            )?;
+            write_block_group_descriptor_checksum(&superblock, group, entry)?;
+            let size = request.byte_count();
+            transcript.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                size,
+            ))?;
+            let descriptor = read(&mut transcript)?;
+            assert_eq!(descriptor.block_bitmap_initialization(), expected);
+            assert_eq!(descriptor.inode_bitmap_initialization(), expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn unused_inode_tails_are_recorded_only_alongside_descriptor_checksums() -> Result<()> {
         // 128 inodes per group with the first eleven allocated leave a tail of 117.
         for (read_only_compatible, tail) in [(0, 0), (0x10, 117)] {
-            let mut primary = [0_u8; 1024];
-            for (offset, value) in [
-                (0, 128),
-                (4, 8193),
-                (20, 1),
-                (32, 8192),
-                (36, 8192),
-                (40, 128),
-                (76, 1),
-                (84, 11),
-                (96, 0x42),
-                (100, read_only_compatible),
-            ] {
-                put_le_u32(&mut primary, DiskOffset::new(offset), value)?;
-            }
-            for (offset, value) in [(56, 0xef53), (58, 1), (88, 256)] {
-                put_le_u16(&mut primary, DiskOffset::new(offset), value)?;
-            }
-            let superblock = Superblock::parse_read_only(&primary)?;
+            let superblock = two_group_superblock(read_only_compatible)?;
             let mut bitmap = [0xff_u8; 1024];
             for (byte, bits) in bitmap
                 .iter_mut()
