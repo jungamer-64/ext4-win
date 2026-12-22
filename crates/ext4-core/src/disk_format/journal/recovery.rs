@@ -794,7 +794,7 @@ impl JournalRecoveryOperation {
     /// Performs the allocation-free committed-prefix scan pass.
     /// # Errors
     ///
-    /// Returns an error for corrupt commits, unsupported revoke structure or arithmetic overflow.
+    /// Returns an error for corrupt commits, malformed control blocks or arithmetic overflow.
     fn scan_control_block(&mut self, block: &[u8]) -> Result<()> {
         let Ok(header) = Jbd2Header::parse(block) else {
             return self.finish_scan();
@@ -821,9 +821,8 @@ impl JournalRecoveryOperation {
                 )?;
             }
             JBD2_REVOKE_BLOCK => {
-                if !self.journal.data.profile.has_revokes() {
-                    return Err(Error::JournalCorrupt);
-                }
+                // Linux can log revokes before the superblock on disk declares the revoke
+                // feature, so the block itself is the only evidence that they exist.
                 let revoke_count = match self.journal.data.revoke_count_for_scan(block) {
                     Ok(count) => count,
                     Err(error) => return self.scan_after_damaged_control(error),
@@ -1041,11 +1040,8 @@ impl JournalRecoveryOperation {
     /// Validates revoke structure and builds the latest-sequence table during pass two.
     /// # Errors
     ///
-    /// Returns an error for unsupported revokes, invalid targets, checksums, or reserved capacity.
+    /// Returns an error for a malformed revoke block, checksum mismatch, invalid target, or exhausted reservation.
     fn process_revoke(&mut self, block: &[u8]) -> Result<()> {
-        if !self.journal.data.profile.has_revokes() {
-            return Err(Error::JournalCorrupt);
-        }
         let validating = matches!(self.phase, RecoveryPhase::Validate);
         let sequence = self.walk.sequence;
         let journal = &self.journal;

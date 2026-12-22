@@ -9,7 +9,7 @@ impl JournalData {
     /// Visits and counts fully validated descriptor tags without retaining a descriptor-owned vector.
     /// # Errors
     ///
-    /// Returns an error for checksum, UUID, flag, layout, or visitor rejection.
+    /// Returns an error for checksum, flag, layout, or visitor rejection.
     pub(super) fn for_each_descriptor_tag(
         &self,
         block: &[u8],
@@ -39,10 +39,12 @@ impl JournalData {
     /// JBD2 leaves the checksum field zero without checksum features, so a first tag for
     /// filesystem block 0, which holds the primary superblock at block sizes above 1024 bytes,
     /// carries zero address, flags and checksum.
+    ///
+    /// The UUID after a tag without `SAME_UUID` only occupies space. Linux writes zeroes there
+    /// even when the journal superblock has a UUID, so its value cannot identify the journal.
     /// # Errors
     ///
-    /// Returns an error when tag fields exceed the descriptor payload, tag flags are unsupported, or
-    /// an embedded UUID does not match the journal superblock.
+    /// Returns an error when tag fields exceed the descriptor payload or tag flags are unsupported.
     pub(super) fn parse_tag(
         &self,
         block: &[u8],
@@ -81,18 +83,6 @@ impl JournalData {
                 .ok_or(Error::ArithmeticOverflow)?;
             if next > limit {
                 return Err(Error::JournalCorrupt);
-            }
-            if uuid_size == 16 {
-                let uuid = block
-                    .get(
-                        offset
-                            .checked_add(base_size)
-                            .ok_or(Error::ArithmeticOverflow)?..next,
-                    )
-                    .ok_or(Error::TruncatedStructure)?;
-                if uuid != self.superblock.uuid() {
-                    return Err(Error::JournalCorrupt);
-                }
             }
             return Ok(Some((
                 JournalTag {
@@ -137,17 +127,6 @@ impl JournalData {
             .ok_or(Error::ArithmeticOverflow)?;
         if next > limit {
             return Err(Error::JournalCorrupt);
-        }
-        if uuid_size == 16 {
-            let uuid_start = offset
-                .checked_add(tag_size)
-                .ok_or(Error::ArithmeticOverflow)?;
-            let uuid = block
-                .get(uuid_start..next)
-                .ok_or(Error::TruncatedStructure)?;
-            if uuid != self.superblock.uuid() {
-                return Err(Error::JournalCorrupt);
-            }
         }
         Ok(Some((
             JournalTag {

@@ -270,8 +270,6 @@ struct JournalProfile {
     checksum: JournalChecksumProfile,
     /// Whether tags and revoke records carry 64-bit filesystem block addresses.
     block_numbers_64bit: bool,
-    /// Whether revoke control blocks are part of the selected profile.
-    revokes: bool,
 }
 
 impl JournalProfile {
@@ -305,7 +303,6 @@ impl JournalProfile {
         Ok(Self {
             checksum,
             block_numbers_64bit: superblock.incompat & JBD2_FEATURE_INCOMPAT_64BIT != 0,
-            revokes: superblock.incompat & JBD2_FEATURE_INCOMPAT_REVOKE != 0,
         })
     }
 
@@ -322,11 +319,6 @@ impl JournalProfile {
     /// Returns whether block addresses carry a high 32-bit word.
     const fn has_64bit(self) -> bool {
         self.block_numbers_64bit
-    }
-
-    /// Returns whether revoke control blocks are valid in this profile.
-    const fn has_revokes(self) -> bool {
-        self.revokes
     }
 }
 

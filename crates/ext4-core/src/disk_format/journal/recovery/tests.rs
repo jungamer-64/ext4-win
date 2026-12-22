@@ -27,15 +27,8 @@ use super::super::tests::{TEST_UUID, partial_commit_block_fixture, test_external
 fn mmp_home_block_is_excluded_from_commit_and_recovery() {
     let outcome = (|| -> Result<()> {
         for block_log in [0, 2] {
-            let mut journal = test_external_journal::<LoadedJournal>(
-                block_log,
-                JBD2_FEATURE_INCOMPAT_REVOKE,
-                64,
-                7,
-                3,
-                3,
-                100,
-            )?;
+            let mut journal =
+                test_external_journal::<LoadedJournal>(block_log, 0, 64, 7, 3, 3, 100)?;
             journal.data.home_space.mmp = Some(BlockAddress::new(10));
             let block_size = journal.data.geometry.block_size;
             let width =
@@ -52,17 +45,11 @@ fn mmp_home_block_is_excluded_from_commit_and_recovery() {
                     prepared?;
                 }
             }
-            // Independent JBD2 32-bit descriptor: one explicit UUID and one LAST_TAG entry.
+            // Independent JBD2 32-bit descriptor: one LAST_TAG entry and the zero UUID after it.
             let mut descriptor = vec![0_u8; width];
             for (offset, value) in [(0, 0xc03b_3998), (4, 1), (8, 7), (12, 10), (16, 8)] {
                 put_be_u32(&mut descriptor, DiskOffset::new(offset), value)?;
             }
-            crate::memory::copy_exact(
-                descriptor
-                    .get_mut(20..36)
-                    .ok_or(Error::TruncatedStructure)?,
-                &TEST_UUID,
-            )?;
             let mut commit = vec![0_u8; width];
             for (offset, value) in [(0, 0xc03b_3998), (4, 2), (8, 7)] {
                 put_be_u32(&mut commit, DiskOffset::new(offset), value)?;
@@ -94,15 +81,7 @@ fn mmp_home_block_is_excluded_from_commit_and_recovery() {
 #[test]
 fn revoke_decisions_use_same_or_later_transaction_sequence() {
     let outcome = (|| -> Result<()> {
-        let journal = test_external_journal::<LoadedJournal>(
-            0,
-            JBD2_FEATURE_INCOMPAT_REVOKE,
-            64,
-            7,
-            3,
-            3,
-            100,
-        )?;
+        let journal = test_external_journal::<LoadedJournal>(0, 0, 64, 7, 3, 3, 100)?;
         let mut operation = JournalRecoveryOperation::new(journal, RecoveryState::NeedsRecovery)?;
         operation.revokes = vec![
             RecoveryRevoke {
@@ -316,6 +295,78 @@ fn recovery_replays_a_zero_valued_first_tag_for_block_zero() -> Result<()> {
             [BlockAddress::new(0), BlockAddress::new(20)],
             "incompat {incompat:#x}"
         );
+    }
+    Ok(())
+}
+
+/// Linux leaves the UUID after the first tag zero although the journal superblock has one, and a
+/// first mount after formatting can crash before the revoke feature reaches the superblock.
+#[test]
+fn recovery_applies_linux_tags_and_revokes_without_superblock_evidence() -> Result<()> {
+    for incompat in [
+        0,
+        JBD2_FEATURE_INCOMPAT_64BIT,
+        JBD2_FEATURE_INCOMPAT_CSUM_V2,
+        JBD2_FEATURE_INCOMPAT_CSUM_V2 | JBD2_FEATURE_INCOMPAT_64BIT,
+        JBD2_FEATURE_INCOMPAT_CSUM_V3,
+        JBD2_FEATURE_INCOMPAT_CSUM_V3 | JBD2_FEATURE_INCOMPAT_64BIT,
+    ] {
+        let journal = test_external_journal::<LoadedJournal>(0, incompat, 64, 17, 3, 3, 100)?;
+        let block_size = journal.data.geometry.block_size;
+        let sequence = JournalSequence::new(17);
+        let metadata = [
+            JournalBlock::new(BlockAddress::new(20), vec![0x11; 1024]),
+            JournalBlock::new(BlockAddress::new(21), vec![0x22; 1024]),
+        ];
+        let data = [vec![0x11; 1024], vec![0x22; 1024]];
+        let mut descriptor = journal
+            .data
+            .encode_descriptor_block(sequence, &metadata, &data, block_size)?;
+        let uuid_start = JOURNAL_HEADER_BYTES
+            .checked_add(journal.data.descriptor_tag_size())
+            .ok_or(Error::ArithmeticOverflow)?;
+        let uuid = descriptor
+            .get_mut(uuid_start..)
+            .and_then(|rest| rest.get_mut(..TEST_UUID.len()))
+            .ok_or(Error::TruncatedStructure)?;
+        assert_eq!(uuid, TEST_UUID);
+        uuid.fill(0);
+        journal.data.write_block_tail_checksum(&mut descriptor)?;
+
+        let mut revoke = vec![0_u8; 1024];
+        let (used, target_offset) = if journal.data.profile.has_64bit() {
+            (24, 20)
+        } else {
+            (20, 16)
+        };
+        for (offset, value) in [
+            (0, 0xc03b_3998),
+            (4, 5),
+            (8, 17),
+            (12, used),
+            (target_offset, 20),
+        ] {
+            put_be_u32(&mut revoke, DiskOffset::new(offset), value)?;
+        }
+        journal.data.write_block_tail_checksum(&mut revoke)?;
+        let commit = journal.data.encode_commit_block(sequence, block_size)?;
+
+        let mut recovery = JournalRecoveryOperation::new(journal, RecoveryState::NeedsRecovery)?;
+        for block in [&revoke, &descriptor, &commit] {
+            recovery.scan_control_block(block)?;
+        }
+        recovery.finish_scan()?;
+        assert_eq!(recovery.summary.transactions, 1, "incompat {incompat:#x}");
+        recovery.validate_or_replay_control_block(&revoke)?;
+        recovery.validate_or_replay_control_block(&descriptor)?;
+        let homes: Vec<BlockAddress> = recovery.tags.iter().map(|tag| tag.home).collect();
+        assert_eq!(
+            homes,
+            [BlockAddress::new(20), BlockAddress::new(21)],
+            "incompat {incompat:#x}"
+        );
+        assert!(recovery.is_revoked(BlockAddress::new(20), sequence));
+        assert!(!recovery.is_revoked(BlockAddress::new(21), sequence));
     }
     Ok(())
 }

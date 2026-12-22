@@ -170,14 +170,9 @@ fn metadata_checksum_commit_accepts_only_authenticated_zero_filled_tail() {
 fn revoke_count_excludes_the_independent_checksum_tail() {
     let outcome = (|| -> Result<()> {
         for (incompat, address) in [
+            (JBD2_FEATURE_INCOMPAT_CSUM_V2, 0x1234_u64),
             (
-                JBD2_FEATURE_INCOMPAT_REVOKE | JBD2_FEATURE_INCOMPAT_CSUM_V2,
-                0x1234_u64,
-            ),
-            (
-                JBD2_FEATURE_INCOMPAT_REVOKE
-                    | JBD2_FEATURE_INCOMPAT_CSUM_V3
-                    | JBD2_FEATURE_INCOMPAT_64BIT,
+                JBD2_FEATURE_INCOMPAT_CSUM_V3 | JBD2_FEATURE_INCOMPAT_64BIT,
                 0x1234_5678_9ABC_DEF0,
             ),
         ] {
