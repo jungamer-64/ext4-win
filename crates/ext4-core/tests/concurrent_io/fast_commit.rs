@@ -226,6 +226,44 @@ fn overlapping_add_records_keep_the_same_mapping_and_cluster_charge() -> Result<
     Ok(())
 }
 
+/// The replayed allocation is charged to the descriptor totals, not to stale superblock fields.
+#[test]
+fn mapping_replay_ignores_stale_superblock_free_totals() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let free = fixture.epoch.geometry().free_cluster_count();
+    put(&mut fixture.disk.filesystem, 1036, &[0; 8])?;
+    let crc = fixture_crc32c(
+        u32::MAX,
+        fixture
+            .disk
+            .filesystem
+            .get(1024..2044)
+            .ok_or(Error::DeviceRange)?,
+    );
+    put(&mut fixture.disk.filesystem, 2044, &crc.to_le_bytes())?;
+    let inode = NodeId::File(fixture.a).inode().as_u32();
+    // A second block for the file, keeping its first one.
+    let mut add = [0; 16];
+    put(&mut add, 0, &inode.to_le_bytes())?;
+    put(&mut add, 4, &1_u32.to_le_bytes())?;
+    put(&mut add, 8, &1_u16.to_le_bytes())?;
+    put(&mut add, 12, &1000_u32.to_le_bytes())?;
+    let image = inode_operand(&fixture.disk, NodeId::File(fixture.a))?;
+    install_delta(&mut fixture, &[(1, &add), (6, &image)])?;
+    fixture.remount()?;
+    assert!(allocated(&fixture.disk, 1000)?);
+    assert_eq!(
+        fixture
+            .epoch
+            .geometry()
+            .free_cluster_count()
+            .as_u64()
+            .checked_add(1),
+        Some(free.as_u64())
+    );
+    Ok(())
+}
+
 #[test]
 fn read_only_mapping_replay_has_zero_backing_effects() -> Result<()> {
     let mut fixture = Fixture::new()?;

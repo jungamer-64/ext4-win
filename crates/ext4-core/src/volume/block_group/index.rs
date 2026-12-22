@@ -25,7 +25,7 @@ use crate::disk_format::inode::FileOffset;
 use crate::disk_format::inode::Inode;
 use crate::disk_format::inode::{InodeId, InodeStorage};
 use crate::disk_format::superblock::{
-    BlockGroupDescriptorChecksum, BlockGroupId, ClusterAddress, Superblock,
+    BlockGroupDescriptorChecksum, BlockGroupId, ClusterAddress, FreeSpace, Superblock,
 };
 use crate::disk_format::xattr as xattr_storage;
 use crate::error::{Error, Result};
@@ -65,6 +65,15 @@ use crate::disk_format::inode::{AttributeInode, InodeData};
 use crate::disk_format::xattr::{AttributeValueReference, AttributeValueStorage};
 use crate::volume::orphan::ValidatedOrphanInventory;
 
+/// Complete result of one validated allocation scan.
+#[derive(Debug)]
+pub(in crate::volume) struct AllocationCensus {
+    /// Owners of every allocated cluster.
+    pub(in crate::volume) clusters: ClusterReferenceIndex,
+    /// Totals of all block-group descriptors.
+    pub(in crate::volume) free: FreeSpace,
+}
+
 /// Allocation evidence stays private until every owner and bitmap has been checked.
 /// Each successful step retains decoded state, so only an unfinished read can be retried.
 #[derive(Debug)]
@@ -73,6 +82,8 @@ pub(in crate::volume) struct AllocationIndexBuild {
     phase: IndexPhase,
     /// Only a plain mount may take inode-table windows or inspect retained bitmap and xattr bytes.
     plain_mount: bool,
+    /// Free totals of the descriptors decoded so far.
+    free: FreeSpace,
     /// Physical ranges gathered once; sorting and conflict checking precede publication.
     ranges: Vec<AllocationRange>,
     /// One fact for each allocated, non-orphan value inode.
@@ -448,6 +459,7 @@ impl AllocationIndexBuild {
                 layouts: Vec::new(),
             },
             plain_mount: false,
+            free: FreeSpace::NONE,
             ranges: Vec::new(),
             attributes: Vec::new(),
             attribute_references: Vec::new(),
@@ -473,15 +485,15 @@ impl AllocationIndexBuild {
         transcript: &mut StorageTranscript,
         superblock: &Superblock,
         orphans: &ValidatedOrphanInventory,
-    ) -> Result<ClusterReferenceIndex> {
+    ) -> Result<AllocationCensus> {
         loop {
             let result = self.step(&mut OperationDevice::new(transcript), superblock, orphans)?;
             // A successful step never retains a pending request or borrows transcript bytes.
             // The recovered filesystem is immutable throughout this builder. Keep only the
             // latest completed block so adjacent descriptors share one lower transfer.
             transcript.retire_decoded_stage(1)?;
-            if let Some(index) = result {
-                return Ok(index);
+            if let Some(census) = result {
+                return Ok(census);
             }
         }
     }
@@ -494,7 +506,7 @@ impl AllocationIndexBuild {
         reader: &mut OperationDevice<'_>,
         superblock: &Superblock,
         orphans: &ValidatedOrphanInventory,
-    ) -> Result<Option<ClusterReferenceIndex>> {
+    ) -> Result<Option<AllocationCensus>> {
         match &mut self.phase {
             IndexPhase::Descriptors {
                 descriptors,
@@ -512,6 +524,10 @@ impl AllocationIndexBuild {
                 } else {
                     let group = BlockGroupId::from_u32(group);
                     let descriptor = BlockGroupDescriptor::read_from(reader, superblock, group)?;
+                    self.free = self.free.including(
+                        descriptor.free_clusters_count(),
+                        descriptor.free_inodes_count(),
+                    )?;
                     layouts.try_push(GroupMetadataLayout::from_descriptor(group, &descriptor))?;
                     descriptors.try_push((group, descriptor))?;
                 }
@@ -724,7 +740,10 @@ impl AllocationIndexBuild {
                     let index =
                         core::mem::replace(&mut inventory.clusters, ClusterReferenceIndex::new());
                     self.phase = IndexPhase::Finished;
-                    return Ok(Some(index));
+                    return Ok(Some(AllocationCensus {
+                        clusters: index,
+                        free: self.free,
+                    }));
                 }
             }
             IndexPhase::Finished => return Err(Error::DeviceIo),
@@ -2402,7 +2421,7 @@ mod tests {
         let mut lower_block_bitmap = None;
         let index = loop {
             match build.advance(&mut transcript, &superblock, &orphans) {
-                Ok(index) => break index,
+                Ok(census) => break census.clusters,
                 Err(Error::OperationSuspended) => {}
                 Err(error) => return Err(error),
             }
@@ -2570,7 +2589,9 @@ mod tests {
                 count,
             ))?;
         }
-        let index = build.advance(&mut transcript, &superblock, &orphans)?;
+        let index = build
+            .advance(&mut transcript, &superblock, &orphans)?
+            .clusters;
         assert!(matches!(build.phase, IndexPhase::Finished));
         assert_eq!(index.count(ClusterAddress::new(49)), 1);
         assert_eq!(index.count(ClusterAddress::new(50)), 2);
@@ -2609,7 +2630,7 @@ mod tests {
         let mut initial_descriptors = None;
         let index = loop {
             match build.advance(&mut transcript, &superblock, &orphans) {
-                Ok(index) => break index,
+                Ok(census) => break census.clusters,
                 Err(Error::OperationSuspended) => {}
                 Err(error) => return Err(error),
             }
@@ -2779,7 +2800,7 @@ mod tests {
         let mut inode_bitmap_reads = 0;
         let index = loop {
             match build.advance(&mut transcript, &superblock, &orphans) {
-                Ok(index) => break index,
+                Ok(census) => break census.clusters,
                 Err(Error::OperationSuspended) => {}
                 Err(error) => return Err(error),
             }

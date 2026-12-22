@@ -403,6 +403,11 @@ impl BlockGroupDescriptor {
         self.inode_bitmap_initialization
     }
 
+    /// Returns the decoded free cluster count.
+    pub(crate) const fn free_clusters_count(&self) -> u32 {
+        self.free_clusters_count
+    }
+
     /// Returns the decoded free inode count.
     pub(crate) const fn free_inodes_count(&self) -> u32 {
         self.free_inodes_count

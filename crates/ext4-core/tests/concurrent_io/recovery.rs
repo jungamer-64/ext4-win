@@ -1,5 +1,6 @@
 //! Read-only recovery policies and orphan cleanup before mount publication.
 
+use super::journal::put;
 use super::*;
 
 #[test]
@@ -409,6 +410,111 @@ fn legacy_orphan_chain_preserves_linked_attribute_values() -> Result<()> {
             .ok_or(Error::InvalidOrphanTracking)?;
         assert_eq!(attribute.bytes(), &[value; 4097]);
     }
+    Ok(())
+}
+
+/// Overwrites the superblock free totals, leaving the descriptors that own them unchanged.
+/// # Errors
+/// Returns fixture superblock offset or checksum image failures.
+fn stale_free_totals(disk: &mut Disk, blocks: u32, inodes: u32) -> Result<()> {
+    put(&mut disk.filesystem, 1036, &blocks.to_le_bytes())?;
+    put(&mut disk.filesystem, 1040, &inodes.to_le_bytes())?;
+    let crc = fixture_crc32c(
+        u32::MAX,
+        disk.filesystem.get(1024..2044).ok_or(Error::DeviceRange)?,
+    );
+    put(&mut disk.filesystem, 2044, &crc.to_le_bytes())
+}
+
+/// Linux journals descriptor changes without the superblock, so a crash leaves its totals behind.
+#[test]
+fn writable_mount_accounts_free_space_from_group_descriptors() -> Result<()> {
+    for (blocks, inodes) in [(0, 0), (4096, 1024)] {
+        let mut fixture = Fixture::new()?;
+        let free = fixture.epoch.geometry().free_cluster_count();
+        let free_blocks = fixture_u32(&fixture.disk.filesystem, 1036)?;
+        let free_inodes = fixture_u32(&fixture.disk.filesystem, 1040)?;
+        assert_eq!(u64::from(free_blocks), free.as_u64());
+        stale_free_totals(&mut fixture.disk, blocks, inodes)?;
+
+        fixture.remount()?;
+        assert_eq!(fixture.epoch.geometry().free_cluster_count(), free);
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, 1036)?, free_blocks);
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, 1040)?, free_inodes);
+        fixture.mutate(|pass| {
+            let directory = pass.directory(DirectoryNodeId::ROOT)?;
+            let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+            let file = pass.create_file(directory, &Ext4Name::new(b"counted")?, metadata)?;
+            pass.write_file_range(file, FileOffset::ZERO, b"c")
+        })?;
+        assert_eq!(
+            fixture_u32(&fixture.disk.filesystem, 1036)?.checked_add(1),
+            Some(free_blocks)
+        );
+        assert_eq!(
+            fixture_u32(&fixture.disk.filesystem, 1040)?.checked_add(1),
+            Some(free_inodes)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn read_only_mounts_report_the_free_space_of_group_descriptors() -> Result<()> {
+    for recovery in [
+        ext4_core::ReadOnlyRecovery::NoLoad,
+        ext4_core::ReadOnlyRecovery::Memory {
+            limit: RecoveryMemoryLimit::DEFAULT,
+        },
+        ext4_core::ReadOnlyRecovery::Replay,
+    ] {
+        let mut fixture = Fixture::new()?;
+        let free = fixture.epoch.geometry().free_cluster_count();
+        let free_blocks = fixture_u32(&fixture.disk.filesystem, 1036)?;
+        stale_free_totals(&mut fixture.disk, 0, 0)?;
+        let (_, epoch, _, _) = fixture
+            .disk
+            .mount(MountAccess::ReadOnly { recovery })?
+            .into_parts();
+        assert_eq!(epoch.geometry().free_cluster_count(), free);
+        // Only physical replay completes the interrupted session on the media.
+        let persisted = if recovery == ext4_core::ReadOnlyRecovery::Replay {
+            free_blocks
+        } else {
+            0
+        };
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, 1036)?, persisted);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_damaged_group_descriptor_only_blocks_writable_mounts() -> Result<()> {
+    let mut disk = Disk {
+        filesystem: include_bytes!(
+            "../../../../tools/xtask/fixtures/journal/external-1k-v2-32.filesystem.img"
+        )
+        .to_vec(),
+        journal: include_bytes!(
+            "../../../../tools/xtask/fixtures/journal/external-1k-v2-32.journal.img"
+        )
+        .to_vec(),
+        ..Disk::fixture()
+    };
+    // The second 32-byte descriptor follows the first in the block after the superblock.
+    let unused_directories = 2048 + 32 + 16;
+    put(&mut disk.filesystem, unused_directories, &[0xff])?;
+    let advertised = u64::from(fixture_u32(&disk.filesystem, 1036)?);
+    let (_, epoch, _, _) = disk
+        .mount(MountAccess::ReadOnly {
+            recovery: ext4_core::ReadOnlyRecovery::NoLoad,
+        })?
+        .into_parts();
+    assert_eq!(epoch.geometry().free_cluster_count().as_u64(), advertised);
+    assert!(matches!(
+        disk.mount(MountAccess::ReadWrite),
+        Err(Error::ChecksumMismatch)
+    ));
     Ok(())
 }
 

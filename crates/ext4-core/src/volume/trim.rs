@@ -775,7 +775,7 @@ mod tests {
                     source.complete(done)?;
                 }
                 Err(error) => return Err(error),
-                Ok(index) => break index,
+                Ok(census) => break census.clusters,
             }
         };
         Ok(CommittedEpoch::initial(

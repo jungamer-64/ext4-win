@@ -15,7 +15,7 @@ use crate::volume::view::EpochReadView;
 use alloc::boxed::Box;
 use core::mem::MaybeUninit;
 
-use super::block_group::AllocationIndexBuild;
+use super::block_group::{AllocationIndexBuild, FreeSpaceCount};
 use super::orphan::{OrphanRecoveryQueue, ValidatedOrphanInventory, orphan_metadata_budget};
 
 use super::session_marker::prepare_session_checkpoint;
@@ -373,6 +373,13 @@ enum MountState {
     ScanningOrphans(MountPublicationSeed),
     /// Build allocation ownership with validated admission for zero-link orphans.
     Indexing(ValidatedMountSeed),
+    /// Count the recovered descriptors for a read-only view without orphans to recover.
+    CountingFreeSpace {
+        /// Primary view and optional journal awaiting the counted totals.
+        publication: MountPublicationSeed,
+        /// Groups counted before the latest lower read.
+        count: FreeSpaceCount,
+    },
     /// Prepare the marker image and all publication allocations before its first write.
     PreparingMarker(Box<IndexedMount>),
     /// The primary marker is journaled and checkpointed before publication.
@@ -771,6 +778,10 @@ impl MountOperation {
                 self.filesystem.complete(completion)?;
                 self.state = MountState::Indexing(publication);
             }
+            MountState::CountingFreeSpace { publication, count } => {
+                self.filesystem.complete(completion)?;
+                self.state = MountState::CountingFreeSpace { publication, count };
+            }
             MountState::PreparingMarker(indexed) => {
                 self.filesystem.complete(completion)?;
                 self.state = MountState::PreparingMarker(indexed);
@@ -1065,6 +1076,9 @@ impl MountOperation {
                 MountState::Indexing(validated) => {
                     return self.index_allocations(validated);
                 }
+                MountState::CountingFreeSpace { publication, count } => {
+                    return self.count_free_space(publication, count);
+                }
                 MountState::PreparingMarker(indexed) => {
                     return MountStep::PrepareMarker {
                         mount: self,
@@ -1250,7 +1264,11 @@ impl MountOperation {
                 return Err(Error::InvalidOrphanTracking);
             }
             let mut device = OperationDevice::new(&mut self.filesystem);
-            let Some(raw) = Superblock::prepare_read_only_completion(&mut device)? else {
+            let Some(raw) = Superblock::prepare_read_only_completion(
+                &mut device,
+                recovered.image.superblock.free_space(),
+            )?
+            else {
                 return Ok(None);
             };
             let superblock = Superblock::parse_read_only(&raw)?;
@@ -1452,7 +1470,11 @@ impl MountOperation {
                 if self.policy.access().media_access() == super::MediaAccess::ReadOnly
                     && orphans.is_empty()
                 {
-                    return self.begin_marker_preparation(publication, orphans, None);
+                    self.state = MountState::CountingFreeSpace {
+                        publication,
+                        count: FreeSpaceCount::new(),
+                    };
+                    return MountStep::Continue(self);
                 }
                 let builder =
                     if orphans.is_empty() && self.media_outcome == MountMediaOutcome::Unchanged {
@@ -1482,23 +1504,60 @@ impl MountOperation {
     /// Builds allocation ownership from the validated orphan inventory.
     #[inline(never)]
     fn index_allocations(mut self: Box<Self>, mut validated: ValidatedMountSeed) -> MountStep {
-        let clusters = validated.index.advance(
+        let census = validated.index.advance(
             &mut self.filesystem,
             &validated.publication.superblock,
             &validated.orphans,
         );
-        match clusters {
-            Ok(clusters) => self.begin_marker_preparation(
-                validated.publication,
-                validated.orphans,
-                Some(clusters),
-            ),
+        match census.and_then(|census| {
+            Ok((
+                validated
+                    .publication
+                    .superblock
+                    .with_free_space(census.free)?,
+                census.clusters,
+            ))
+        }) {
+            Ok((superblock, clusters)) => {
+                validated.publication.superblock = superblock;
+                self.begin_marker_preparation(
+                    validated.publication,
+                    validated.orphans,
+                    Some(clusters),
+                )
+            }
             Err(Error::OperationSuspended) => {
                 self.state = MountState::Indexing(validated);
                 self.submit_pending_read()
             }
             Err(error) => MountStep::Yield(self.fail(error)),
         }
+    }
+
+    /// Counts the free totals that a mount without an allocation index only reports.
+    #[inline(never)]
+    fn count_free_space(
+        mut self: Box<Self>,
+        mut publication: MountPublicationSeed,
+        mut count: FreeSpaceCount,
+    ) -> MountStep {
+        match count
+            .advance(&mut self.filesystem, &publication.superblock)
+            .and_then(|free| publication.superblock.with_free_space(free))
+        {
+            Ok(superblock) => publication.superblock = superblock,
+            Err(Error::OperationSuspended) => {
+                self.state = MountState::CountingFreeSpace { publication, count };
+                return self.submit_pending_read();
+            }
+            // Damage in one group must not hide files stored in the others. The superblock
+            // fields remain the reported totals; nothing allocates against them.
+            Err(
+                Error::ChecksumMismatch | Error::InvalidSuperblock | Error::InvalidClusterGeometry,
+            ) => {}
+            Err(error) => return MountStep::Yield(self.fail(error)),
+        }
+        self.begin_marker_preparation(publication, ValidatedOrphanInventory::empty(), None)
     }
 
     /// Retains only the inputs needed after indexing. The preparation and any read suspension
@@ -1531,7 +1590,7 @@ impl MountOperation {
             match self.policy.access() {
                 super::MountAccess::ReadWrite => Superblock::prepare_write_session(
                     &mut filesystem,
-                    WriteSessionState::Active,
+                    WriteSessionState::Active(indexed.superblock.free_space()),
                     self.now.unix_seconds(),
                 ),
                 super::MountAccess::ReadOnly { .. } => {
@@ -1556,7 +1615,10 @@ impl MountOperation {
                         if marked.mmp() == self.mmp_parameters
                             && marked.uuid() == self.primary_uuid =>
                     {
-                        marked
+                        match marked.with_free_space(indexed.superblock.free_space()) {
+                            Ok(marked) => marked,
+                            Err(error) => return MountStep::Yield(self.fail(error)),
+                        }
                     }
                     Ok(_) => return MountStep::Yield(self.fail(Error::MmpCorrupt)),
                     Err(error) => return MountStep::Yield(self.fail(error)),

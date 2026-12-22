@@ -49,7 +49,8 @@ enum DeltaReplayPhase {
     },
     /// Reconstruct complete range and metadata postconditions under the original ownership graph.
     Resolve {
-        /// The accounting baseline is unchanged throughout all provisional resolution passes.
+        /// The accounting baseline, counted from the checkpointed descriptors, is unchanged
+        /// throughout all provisional resolution passes.
         superblock: Superblock,
         /// Its immutable ADD operands reserve future data before any metadata allocation.
         seed: DeltaRecoverySeed,
@@ -164,11 +165,11 @@ impl DeltaReplayOperation {
                     orphans,
                     mut index,
                 } => match index.advance(&mut self.transcript, &superblock, &orphans) {
-                    Ok(clusters) => {
+                    Ok(census) => {
                         self.phase = DeltaReplayPhase::Resolve {
-                            superblock,
+                            superblock: superblock.with_free_space(census.free)?,
                             seed,
-                            clusters,
+                            clusters: census.clusters,
                             orphans,
                         };
                         Ok(())

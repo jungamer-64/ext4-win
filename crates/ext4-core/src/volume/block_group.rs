@@ -2,11 +2,11 @@
 
 use crate::disk::block::{BlockAddress, ByteOffset};
 use crate::disk::endian::{DiskOffset, le_u32};
-use crate::disk::storage::OperationDevice;
+use crate::disk::storage::{OperationDevice, StorageTranscript};
 use crate::disk_format::group::BlockGroupDescriptor;
 use crate::disk_format::inode::InodeId;
 use crate::disk_format::superblock::{
-    BlockGroupId, ClusterAddress, SparseSuperblockLayout, Superblock,
+    BlockGroupId, ClusterAddress, FreeSpace, SparseSuperblockLayout, Superblock,
 };
 use crate::error::{Error, Result};
 use crate::memory;
@@ -15,6 +15,51 @@ use alloc::vec::Vec;
 
 mod index;
 pub(super) use index::AllocationIndexBuild;
+
+/// Resumable free-space count for a mount that needs no allocation index.
+#[derive(Debug)]
+pub(super) struct FreeSpaceCount {
+    /// First group whose descriptor has not been counted.
+    next: u32,
+    /// Totals of all earlier groups.
+    free: FreeSpace,
+}
+
+impl FreeSpaceCount {
+    /// Begins before the first group.
+    pub(super) const fn new() -> Self {
+        Self {
+            next: 0,
+            free: FreeSpace::NONE,
+        }
+    }
+
+    /// Counts the remaining descriptors of one immutable recovered filesystem.
+    /// # Errors
+    /// Returns suspended I/O with all earlier groups retained, or a descriptor or total that
+    /// cannot be valid.
+    pub(super) fn advance(
+        &mut self,
+        transcript: &mut StorageTranscript,
+        superblock: &Superblock,
+    ) -> Result<FreeSpace> {
+        while self.next < superblock.block_group_count().as_u32() {
+            let descriptor = BlockGroupDescriptor::read_from(
+                &mut OperationDevice::new(transcript),
+                superblock,
+                BlockGroupId::from_u32(self.next),
+            )?;
+            self.free = self.free.including(
+                descriptor.free_clusters_count(),
+                descriptor.free_inodes_count(),
+            )?;
+            self.next = self.next.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+            // Adjacent descriptors share the latest completed block.
+            transcript.retire_decoded_stage(1)?;
+        }
+        Ok(self.free)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Static metadata locations selected by one block-group descriptor.

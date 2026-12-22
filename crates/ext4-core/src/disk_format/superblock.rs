@@ -479,33 +479,20 @@ impl OnDiskFreeBlockCount {
         Ok(FreeClusterCount::new(clusters))
     }
 
-    /// Applies a cluster-domain delta while preserving the superblock's block unit.
+    /// Converts an allocation-domain count into the superblock's block unit.
     /// # Errors
     ///
-    /// Returns an error when the converted block delta overflows, underflows the current count, or
-    /// produces a count outside the mounted cluster geometry.
-    fn apply_cluster_delta(
-        self,
-        delta: FreeClusterDelta,
+    /// Returns an error when the block count does not fit its on-disk width.
+    fn from_free_clusters(
+        clusters: FreeClusterCount,
         blocks_per_cluster: BlocksPerCluster,
-        cluster_count: ClusterCount,
     ) -> Result<Self> {
-        let block_delta = delta
-            .as_i64()
-            .checked_mul(i64::from(blocks_per_cluster.as_u32()))
-            .ok_or(Error::ArithmeticOverflow)?;
-        let updated = if block_delta.is_negative() {
-            self.0
-                .checked_sub(block_delta.unsigned_abs())
-                .ok_or(Error::InvalidClusterGeometry)?
-        } else {
-            self.0
-                .checked_add(u64::try_from(block_delta).map_err(|_| Error::ArithmeticOverflow)?)
-                .ok_or(Error::ArithmeticOverflow)?
-        };
-        let updated = Self(updated);
-        updated.into_free_cluster_count(blocks_per_cluster, cluster_count)?;
-        Ok(updated)
+        Ok(Self(
+            clusters
+                .as_u64()
+                .checked_mul(u64::from(blocks_per_cluster.as_u32()))
+                .ok_or(Error::ArithmeticOverflow)?,
+        ))
     }
 
     /// Writes the low and optional high free-block fields.
@@ -582,6 +569,48 @@ impl FreeInodeCount {
     #[must_use]
     pub const fn as_u32(self) -> u32 {
         self.0
+    }
+}
+
+/// Free totals of the whole filesystem.
+///
+/// The block-group descriptors are the authority. Linux transactions change only descriptors and
+/// refresh the superblock fields when it is next written, so those fields can be stale on any
+/// volume that was not cleanly unmounted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FreeSpace {
+    /// Unallocated clusters.
+    clusters: FreeClusterCount,
+    /// Unallocated inode slots.
+    inodes: FreeInodeCount,
+}
+
+impl FreeSpace {
+    /// Total before any group has been counted.
+    pub(crate) const NONE: Self = Self {
+        clusters: FreeClusterCount::new(0),
+        inodes: FreeInodeCount::new(0),
+    };
+
+    /// Adds one block group's descriptor counts.
+    /// # Errors
+    ///
+    /// Returns an error when the inode or cluster total exceeds every representable geometry.
+    pub(crate) fn including(self, clusters: u32, inodes: u32) -> Result<Self> {
+        Ok(Self {
+            clusters: FreeClusterCount::new(
+                self.clusters
+                    .as_u64()
+                    .checked_add(u64::from(clusters))
+                    .ok_or(Error::InvalidClusterGeometry)?,
+            ),
+            inodes: FreeInodeCount::new(
+                self.inodes
+                    .as_u32()
+                    .checked_add(inodes)
+                    .ok_or(Error::InvalidSuperblock)?,
+            ),
+        })
     }
 }
 
@@ -1021,8 +1050,9 @@ pub enum RecoveryState {
 pub(crate) enum WriteSessionState {
     /// The journal and every orphan cleanup have completed before the final filesystem flush.
     Closed,
-    /// Recovery may be required until an explicit clean close completes.
-    Active,
+    /// Recovery may be required until an explicit clean close completes. Opening publishes the
+    /// free totals counted from the recovered descriptors.
+    Active(FreeSpace),
 }
 
 /// Special inode and validity marker of the on-disk orphan file.
@@ -1769,12 +1799,10 @@ pub struct Superblock {
     cluster_count: ClusterCount,
     /// Block groups covering the cluster domain.
     block_group_count: BlockGroupCount,
-    /// Total free cluster count advertised by the superblock.
-    free_clusters_count: FreeClusterCount,
+    /// Superblock fields until recovery counts the descriptors, then the accounted totals.
+    free: FreeSpace,
     /// Mount-fixed reservation in the allocation domain; it is not allocated bitmap space.
     reserved_clusters_count: ReservedClusterCount,
-    /// Total free inode count advertised by the superblock.
-    free_inodes_count: FreeInodeCount,
     /// First block that can contain filesystem data.
     first_data_block: BlockAddress,
     /// Blocks assigned to each block group.
@@ -2246,20 +2274,26 @@ impl Superblock {
             .is_ok()
     }
 
-    /// Clears recovery markers after ordinary RO recovery without recording a writable mount.
+    /// Clears recovery markers and publishes the recovered free totals after ordinary RO recovery,
+    /// without recording a writable mount.
     /// # Errors
-    /// Returns source-read suspension, checksum or field-encoding failure before publication.
+    /// Returns source-read suspension, invalid totals, checksum or field-encoding failure before
+    /// publication.
     pub(crate) fn prepare_read_only_completion(
         device: &mut OperationDevice<'_>,
+        free: FreeSpace,
     ) -> Result<Option<[u8; SUPERBLOCK_SIZE]>> {
         let mut raw = [0; SUPERBLOCK_SIZE];
         device.read_exact_at(ByteOffset::new(SUPERBLOCK_OFFSET), &mut raw)?;
-        Self::parse_read_only(&raw)?;
+        let superblock = Self::parse_read_only(&raw)?;
         let incompat = le_u32(&raw, disk_offset(96))?;
         let ro = le_u32(&raw, disk_offset(100))?;
         if incompat & INCOMPAT_RECOVER == 0 && ro & RO_COMPAT_ORPHAN_PRESENT == 0 {
             return Ok(None);
         }
+        superblock
+            .with_free_space(free)?
+            .write_free_space(&mut raw)?;
         put_le_u32(&mut raw, disk_offset(96), incompat & !INCOMPAT_RECOVER)?;
         put_le_u32(&mut raw, disk_offset(100), ro & !RO_COMPAT_ORPHAN_PRESENT)?;
         Self::refresh_checksum(&mut raw)?;
@@ -2400,9 +2434,11 @@ impl Superblock {
             blocks_per_cluster: geometry.blocks_per_cluster,
             cluster_count: geometry.cluster_count,
             block_group_count: geometry.group_count,
-            free_clusters_count,
+            free: FreeSpace {
+                clusters: free_clusters_count,
+                inodes: free_inodes_count,
+            },
             reserved_clusters_count,
-            free_inodes_count,
             first_data_block,
             blocks_per_group,
             reserved_gdt_blocks,
@@ -2536,15 +2572,19 @@ impl Superblock {
     /// Total free allocation cluster count.
     #[must_use]
     pub const fn free_cluster_count(self) -> FreeClusterCount {
-        self.free_clusters_count
+        self.free.clusters
+    }
+
+    /// Free totals this view accounts against.
+    pub(crate) const fn free_space(self) -> FreeSpace {
+        self.free
     }
 
     /// Free whole clusters available without authority to consume reserved blocks.
     /// The reservation may exceed current free space; that leaves zero available clusters.
     #[must_use]
     pub const fn available_cluster_count(self) -> FreeClusterCount {
-        self.reserved_clusters_count
-            .available(self.free_clusters_count)
+        self.reserved_clusters_count.available(self.free.clusters)
     }
 
     /// First data block.
@@ -2795,7 +2835,10 @@ impl Superblock {
         let mut incompat = le_u32(&raw, disk_offset(96))? & !INCOMPAT_RECOVER;
         let mut ro_compat = le_u32(&raw, disk_offset(100))? & !RO_COMPAT_ORPHAN_PRESENT;
         Self::update_write_time(&mut raw, unix_seconds)?;
-        if state == WriteSessionState::Active {
+        if let WriteSessionState::Active(free) = state {
+            superblock
+                .with_free_space(free)?
+                .write_free_space(&mut raw)?;
             let count = le_u16(&raw, disk_offset(0x34))?.wrapping_add(1);
             put_le_u16(&mut raw, disk_offset(0x34), count)?;
             Self::write_timestamp(&mut raw, 0x2c, 0x275, unix_seconds)?;
@@ -2995,12 +3038,14 @@ impl Superblock {
     pub(crate) fn apply_free_cluster_delta(&mut self, delta: FreeClusterDelta) -> Result<()> {
         let raw_delta = delta.as_i64();
         let updated = if raw_delta.is_negative() {
-            self.free_clusters_count
+            self.free
+                .clusters
                 .as_u64()
                 .checked_sub(raw_delta.unsigned_abs())
                 .ok_or(Error::InvalidClusterGeometry)?
         } else {
-            self.free_clusters_count
+            self.free
+                .clusters
                 .as_u64()
                 .checked_add(u64::try_from(raw_delta).map_err(|_| Error::ArithmeticOverflow)?)
                 .ok_or(Error::ArithmeticOverflow)?
@@ -3008,7 +3053,7 @@ impl Superblock {
         if updated > self.cluster_count.as_u64() {
             return Err(Error::InvalidClusterGeometry);
         }
-        self.free_clusters_count = FreeClusterCount::new(updated);
+        self.free.clusters = FreeClusterCount::new(updated);
         Ok(())
     }
 
@@ -3017,7 +3062,7 @@ impl Superblock {
     ///
     /// Returns an error when the delta underflows, overflows, or exceeds total inode count.
     pub(crate) fn apply_free_inode_delta(&mut self, delta: i64) -> Result<()> {
-        let current = u64::from(self.free_inodes_count.as_u32());
+        let current = u64::from(self.free.inodes.as_u32());
         let updated = if delta.is_negative() {
             current
                 .checked_sub(delta.unsigned_abs())
@@ -3030,7 +3075,7 @@ impl Superblock {
         if updated > u64::from(self.inode_count.as_u32()) {
             return Err(Error::InvalidSuperblock);
         }
-        self.free_inodes_count =
+        self.free.inodes =
             FreeInodeCount::new(u32::try_from(updated).map_err(|_| Error::ArithmeticOverflow)?);
         Ok(())
     }
@@ -3040,20 +3085,33 @@ impl Superblock {
         self.volume_label = label;
     }
 
-    /// Applies an allocation-cluster delta to the block-based superblock free-space fields.
+    /// Selects the totals this view accounts against and publishes.
     /// # Errors
     ///
-    /// Returns an error when the raw count is not cluster-aligned, the converted delta overflows,
-    /// or the updated count exceeds the mounted allocation geometry.
-    pub(crate) fn apply_free_cluster_delta_to_raw(
-        self,
-        raw: &mut [u8],
-        delta: FreeClusterDelta,
-    ) -> Result<()> {
-        let current = OnDiskFreeBlockCount::parse(raw, self.descriptor_layout().has_high_fields())?;
-        let updated =
-            current.apply_cluster_delta(delta, self.blocks_per_cluster, self.cluster_count)?;
-        updated.write_to(raw, self.descriptor_layout().has_high_fields())
+    /// Returns an error when either total exceeds the mounted geometry.
+    pub(crate) fn with_free_space(mut self, free: FreeSpace) -> Result<Self> {
+        if free.clusters.as_u64() > self.cluster_count.as_u64() {
+            return Err(Error::InvalidClusterGeometry);
+        }
+        if free.inodes.as_u32() > self.inode_count.as_u32() {
+            return Err(Error::InvalidSuperblock);
+        }
+        self.free = free;
+        Ok(self)
+    }
+
+    /// Projects the accounted totals into a primary image; callers refresh its checksum.
+    /// # Errors
+    ///
+    /// Returns an error when a total does not fit its on-disk field or the image is truncated.
+    fn write_free_space(self, raw: &mut [u8]) -> Result<()> {
+        OnDiskFreeBlockCount::from_free_clusters(self.free.clusters, self.blocks_per_cluster)?
+            .write_to(raw, self.descriptor_layout().has_high_fields())?;
+        put_le_u32(
+            raw,
+            disk_offset(FREE_INODES_OFFSET),
+            self.free.inodes.as_u32(),
+        )
     }
 }
 
@@ -3073,8 +3131,8 @@ impl LegacyOrphanHeadAdvance {
         Self { expected, next }
     }
 
-    /// Advances the chain in the caller's coalesced primary image; no other field changes except
-    /// the checksum. The returned primary is derived from those exact bytes.
+    /// Advances the chain in the caller's coalesced primary image, which also receives the
+    /// accounted free totals and a new checksum. The returned primary is derived from those exact bytes.
     /// # Errors
     /// Rejects changed mounted or serialized head state, an invalid successor, or a primary
     /// image that cannot be encoded, checksummed and reparsed under the recovery policy.
@@ -3084,6 +3142,7 @@ impl LegacyOrphanHeadAdvance {
             next: self.next,
         };
         change.encode(&mut base, raw)?;
+        base.write_free_space(raw)?;
         Superblock::refresh_checksum(raw)?;
         Superblock::parse_orphan_cleanup(raw)
     }
@@ -3179,7 +3238,8 @@ impl SuperblockUpdate {
         Ok(base)
     }
 
-    /// Recovery preserves the original write clock. Unowned fields remain those of the loaded image.
+    /// Recovery preserves the original write clock. Free totals come from the accounted base, never
+    /// from the loaded image; unowned fields remain those of that image.
     /// # Errors
     /// Rejects truncated fields, invalid counters, or an unencodable time before journal assembly.
     pub(crate) fn encode(
@@ -3191,17 +3251,9 @@ impl SuperblockUpdate {
         if let Some(change) = self.orphan_head {
             change.encode(&mut base, raw)?;
         }
-        base.apply_free_cluster_delta_to_raw(raw, self.clusters)?;
-        if self.inodes != 0 {
-            base.free_inodes_count =
-                FreeInodeCount::new(le_u32(raw, disk_offset(FREE_INODES_OFFSET))?);
-            base.apply_free_inode_delta(self.inodes)?;
-            put_le_u32(
-                raw,
-                disk_offset(FREE_INODES_OFFSET),
-                base.free_inodes_count.as_u32(),
-            )?;
-        }
+        base.apply_free_cluster_delta(self.clusters)?;
+        base.apply_free_inode_delta(self.inodes)?;
+        base.write_free_space(raw)?;
         if let Some(label) = self.label {
             label.write_to(raw)?;
         }
@@ -3293,8 +3345,10 @@ mod tests {
             Err(Error::InvalidOrphanTracking)
         ));
         assert_eq!(advanced, raw);
-        let end = LegacyOrphanHeadAdvance::new(successor, None).stage(next, &mut raw)?;
+        let counted = next.with_free_space(FreeSpace::NONE.including(7, 5)?)?;
+        let end = LegacyOrphanHeadAdvance::new(successor, None).stage(counted, &mut raw)?;
         assert_eq!(end.last_orphan(), None);
+        assert_eq!(end.free_space(), counted.free_space());
         Ok(())
     }
 
