@@ -269,6 +269,37 @@ fn final_object_start(births: &[FinalBirth], inode: InodeId) -> usize {
         .map_or(0, |birth| birth.first)
 }
 
+/// Drops links whose own name is removed again later in the log.
+///
+/// An inode that lost its last name and was closed is no longer logged, so such a link may have no
+/// inode image to go with it. The removal stays as evidence that the inode lost a name.
+/// # Errors
+/// Returns an error when a scanned position no longer addresses a record.
+fn retain_final_links(records: &mut Vec<ParsedDelta>) -> Result<()> {
+    let mut position = 0_usize;
+    while let Some(record) = records.get(position) {
+        let undone = if let ParsedDelta::Namespace {
+            change: NamespaceChange::Link,
+            parent,
+            inode,
+            name,
+        } = record
+        {
+            records.iter().skip(position).any(|later| {
+                matches!(later, ParsedDelta::Namespace { change: NamespaceChange::Unlink, parent: from, inode: removed, name: old } if from == parent && removed == inode && old.bytes() == name.bytes())
+            })
+        } else {
+            false
+        };
+        if undone {
+            let _undone = records.try_remove_at(position)?;
+        } else {
+            position = position.saturating_add(1);
+        }
+    }
+    Ok(())
+}
+
 /// Reduces the log to the objects that own each inode number at its end.
 ///
 /// Records carry inode numbers without generations. A number is allocated again only after its last
@@ -363,6 +394,13 @@ impl DeltaProgram {
         self.records
             .iter()
             .any(|record| record.removed() == Some(inode))
+    }
+
+    /// Whether the inode gained a name that it still has at the end of the log.
+    pub(crate) fn names(&self, target: InodeId) -> bool {
+        self.records.iter().any(|record| {
+            matches!(record, ParsedDelta::Namespace { change: NamespaceChange::Create | NamespaceChange::Link, inode, .. } if *inode == target)
+        })
     }
 
     /// Whether the log retired an earlier object before creating the one that now owns the number.
@@ -474,6 +512,7 @@ impl ProgramDecoder {
         {
             return Err(Error::JournalCorrupt);
         }
+        retain_final_links(&mut self.records)?;
         retain_final_objects(&mut self.records)?;
         Ok(DeltaProgram {
             records: self.records,
@@ -670,7 +709,7 @@ mod tests {
             let del = [2, 0, 12, 0, 12, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0];
             let names = [
                 3, 0, 9, 0, 2, 0, 0, 0, 12, 0, 0, 0, b'x', 4, 0, 9, 0, 2, 0, 0, 0, 12, 0, 0, 0,
-                b'x', 5, 0, 9, 0, 2, 0, 0, 0, 12, 0, 0, 0, b'x',
+                b'x', 5, 0, 9, 0, 2, 0, 0, 0, 12, 0, 0, 0, b'y',
             ];
             let inode = [6, 0, 132, 0, 12, 0, 0, 0];
             for (start, bytes) in [
@@ -680,7 +719,7 @@ mod tests {
                 (48, names.as_slice()),
                 (87, inode.as_slice()),
                 (223, [8, 0, 0x1d, 3, 0x78, 0x56, 0x34, 0x12].as_slice()),
-                (231, &0xb916d604_u32.to_le_bytes()),
+                (231, &0x72ca03f7_u32.to_le_bytes()),
             ] {
                 let end = start
                     .checked_add(bytes.len())

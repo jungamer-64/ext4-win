@@ -80,6 +80,13 @@ impl<'a> DeltaInodeImage<'a> {
         le_u32(self.bytes, DiskOffset::new(INODE_GENERATION_OFFSET))
     }
 
+    /// Whether the inode had no name when it was recorded.
+    /// # Errors
+    /// Rejects a truncated link count.
+    pub(in crate::volume) fn is_unlinked(&self) -> Result<bool> {
+        Ok(le_u16(self.bytes, DiskOffset::new(INODE_LINKS_COUNT_OFFSET))? == 0)
+    }
+
     /// Restores metadata and resident file bytes without changing mapping or attribute ownership.
     /// Directory namespace bodies are reconstructed from bindings and retain their current layout.
     /// # Errors
@@ -97,7 +104,7 @@ impl<'a> DeltaInodeImage<'a> {
         let original = base.raw.bytes();
         let original_layout = InodeRecordLayout::parse(original)?;
         if self.layout.xattr_offset() != original_layout.xattr_offset()
-            || le_u16(self.bytes, DiskOffset::new(INODE_LINKS_COUNT_OFFSET))? == 0
+            || self.is_unlinked()?
             || inode.kind()
                 != InodeMode::from_disk(le_u16(self.bytes, DiskOffset::new(INODE_MODE_OFFSET))?)?
                     .kind()

@@ -109,6 +109,11 @@ impl MetadataImages {
         self.patch(volume, offset, &bytes)
     }
 
+    /// Whether no block has a postimage yet.
+    pub(super) const fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
     /// Transfers the sole postimages to a journal planner after resolution has completed.
     pub(super) fn into_blocks(self) -> Vec<JournalBlock> {
         self.blocks

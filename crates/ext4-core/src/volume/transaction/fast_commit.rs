@@ -7,9 +7,9 @@ use crate::volume::fast_commit::ResolvedDeltaImages;
 use crate::volume::inode_record::DeltaInodeImage;
 use crate::volume::orphan::{OrphanSource, ValidatedOrphanInventory};
 
-use crate::disk::block::BlockAddress;
 #[cfg(test)]
 use crate::disk::block::DeviceLength;
+use crate::disk::block::{BlockAddress, ByteOffset};
 #[cfg(test)]
 use crate::disk::endian::le_u16;
 #[cfg(test)]
@@ -100,16 +100,16 @@ pub(super) enum SupersededInode {
     Special(RawInodeRecord<Vec<u8>>),
 }
 
-/// Objects that end during replay, and the tracker entries that end with them.
+/// Objects that end during replay, and the tracker entries that end with the log.
 ///
 /// The tracker describes the last full commit. Closing the last handle of an unlinked inode frees
 /// its number without a log record, so a creation under that number is the evidence that the
-/// tracked object is gone.
+/// tracked object is gone. A link without a creation gives the tracked object itself a name.
 #[derive(Debug)]
 pub(super) struct ReplayRetirement<'a> {
     /// Tracker state that the log starts from.
     orphans: &'a ValidatedOrphanInventory,
-    /// Tracked inodes whose numbers now belong to created objects.
+    /// Tracked inodes that were named, or whose numbers now belong to created objects.
     untracked: Vec<InodeId>,
     /// Storage to release once every successor mapping is counted.
     superseded: Vec<SupersededInode>,
@@ -130,10 +130,28 @@ impl<'a> ReplayRetirement<'a> {
         self.orphans.contains(inode) && !self.untracked.contains(&inode)
     }
 
-    /// Whether the number still belongs to an object that lost its last name before the log began.
-    /// Names in the log then belong to objects that came and went without being logged themselves.
+    /// Whether the number still belongs to an object that had no name when the log began. Removals in
+    /// the log then concern names that it, or an unlogged object with its number, had in between.
     pub(super) fn awaits_reclaim(&self, inode: InodeId) -> bool {
         self.orphans.is_unlinked(inode) && self.tracks(inode)
+    }
+
+    /// Turns a tracked object that the log gave a name into an ordinary one.
+    /// # Errors
+    /// Rejects an image of another object, special inodes and malformed records, and propagates
+    /// allocation failure.
+    fn name_orphan(
+        &mut self,
+        raw: RawInodeRecord<Vec<u8>>,
+        image: DeltaInodeImage<'_>,
+    ) -> Result<LiveInodeRecord> {
+        let id = raw.id();
+        let RecoverableOrphanInode::Unlinked(raw) = RecoverableOrphanInode::parse(raw)? else {
+            return Err(Error::UnsupportedJournal);
+        };
+        let named = image.restore(LiveInodeRecord::retained(raw)?)?;
+        self.untracked.try_push(id)?;
+        Ok(named)
     }
 
     /// Ends a tracked object in favor of the creation that reused its number.
@@ -316,8 +334,15 @@ pub(in crate::volume) fn resolve_delta_postconditions(
         .committed_clusters()?
         .validate_deltas(&mutation.cluster_deltas)?;
     let superblock = mutation.committed_superblock()?;
-    let images =
+    let mut images =
         mutation.metadata_images(crate::volume::transaction::images::ImagePurpose::Recovery)?;
+    if images.is_empty() {
+        // Only a commit with content can retire a log that left nothing to change.
+        let offset = ByteOffset::new(crate::ExtVolumeSignature::BYTE_OFFSET);
+        let mut primary = memory::repeated_vec(0_u8, crate::ExtVolumeSignature::BYTE_LEN)?;
+        mutation.volume.device.read_exact_at(offset, &mut primary)?;
+        images.patch(&mut mutation.volume, offset, &primary)?;
+    }
     Ok(ResolvedDeltaImages { superblock, images })
 }
 
@@ -340,14 +365,27 @@ fn prepare_inode(
             return Err(Error::CannotRemoveRoot);
         }
     }
-    let encoded = program
+    let image = program
         .records()
         .iter()
         .rev()
         .find_map(|record| match record {
             ParsedDelta::Inode { inode, encoded } if *inode == id => Some(encoded.as_slice()),
             _ => None,
-        });
+        })
+        .map(|encoded| {
+            DeltaInodeImage::parse(
+                encoded,
+                usize::from(mutation.volume.superblock.inode_size().as_u16()),
+            )
+        })
+        .transpose()?;
+    let unlinked = program.removes(id)
+        || image
+            .as_ref()
+            .map(DeltaInodeImage::is_unlinked)
+            .transpose()?
+            .unwrap_or(false);
     if let Some(parent) = program.records().iter().find_map(|record| match record {
         ParsedDelta::Namespace {
             change: NamespaceChange::Create,
@@ -360,24 +398,31 @@ fn prepare_inode(
         inodes.try_push(mutation.recover_created_inode(
             id,
             parent,
-            encoded.ok_or(Error::UnsupportedJournal)?,
+            image.ok_or(Error::UnsupportedJournal)?,
             program,
             retirement,
         )?)?;
-    } else if program.removes(id)
-        && (retirement.awaits_reclaim(id) || mutation.replay_inode_bit(id)? == BitmapBitState::Free)
+    } else if unlinked && retirement.awaits_reclaim(id) && !program.names(id)
+        || program.removes(id) && mutation.replay_inode_bit(id)? == BitmapBitState::Free
     {
+        // Orphan recovery reclaims a tracked object from its last full commit; blocks that the log
+        // assigned to it afterwards were never marked in use.
         mutation.volume.superblock.require_namespace_inode(id)?;
         inodes.try_push(ReplayInode::Absent(id))?;
     } else {
-        let mut raw = mutation.volume.read_live_inode_record(id)?;
-        if let Some(encoded) = encoded {
-            raw = DeltaInodeImage::parse(
-                encoded,
-                usize::from(mutation.volume.superblock.inode_size().as_u16()),
-            )?
-            .restore(raw)?;
-        }
+        let raw = if retirement.awaits_reclaim(id) && program.names(id) {
+            let raw = mutation
+                .volume
+                .read_allocated_inode_record(id)?
+                .ok_or(Error::InvalidOrphanTracking)?;
+            retirement.name_orphan(raw, image.ok_or(Error::UnsupportedJournal)?)?
+        } else {
+            let raw = mutation.volume.read_live_inode_record(id)?;
+            match image {
+                Some(image) => image.restore(raw)?,
+                None => raw,
+            }
+        };
         let inode = raw.parse()?;
         let tree = if matches!(inode.storage(), InodeStorage::Extents(_)) {
             Some(mutation.mutable_extent_tree(&inode)?)
@@ -522,14 +567,10 @@ impl MetadataMutation<'_, '_> {
         &mut self,
         id: InodeId,
         parent: InodeId,
-        encoded: &[u8],
+        image: DeltaInodeImage<'_>,
         program: &DeltaProgram,
         retirement: &mut ReplayRetirement<'_>,
     ) -> Result<ReplayInode> {
-        let image = DeltaInodeImage::parse(
-            encoded,
-            usize::from(self.volume.superblock.inode_size().as_u16()),
-        )?;
         self.volume.superblock.require_namespace_inode(id)?;
         if id == InodeId::ROOT {
             return Err(Error::CannotRemoveRoot);
@@ -773,8 +814,8 @@ impl MetadataMutation<'_, '_> {
         Ok(())
     }
 
-    /// Removes replaced objects from both tracker encodings. Every remaining chain member keeps its
-    /// link to the next one, also where a logged image rewrote the inode that stores it.
+    /// Removes named and replaced objects from both tracker encodings. Every remaining chain member
+    /// keeps its link to the next one, also where a logged image rewrote the inode that stores it.
     /// # Errors
     /// Rejects a tracker slot or chain member that no longer matches the inventory, and propagates
     /// reads, checksum updates and staging failures.

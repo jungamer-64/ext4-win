@@ -1241,6 +1241,207 @@ fn removals_of_unlogged_objects_leave_closed_orphans_to_reclamation() -> Result<
     Ok(())
 }
 
+/// Builds the image that a later commit logs for an inode that is unlinked on disk.
+/// # Errors
+/// Returns malformed coordinates or field bounds.
+fn later_image(disk: &Disk, inode: u32, links: u16, size: u32) -> Result<Vec<u8>> {
+    let at = usize::try_from(inode.checked_sub(1).ok_or(Error::InvalidInode)?)
+        .ok()
+        .and_then(|index| index.checked_mul(256))
+        .and_then(|offset| offset.checked_add(35 * 4096))
+        .ok_or(Error::DeviceRange)?;
+    let mut value = inode.to_le_bytes().to_vec();
+    value.extend_from_slice(
+        disk.filesystem
+            .get(at..)
+            .and_then(|raw| raw.get(..160))
+            .ok_or(Error::DeviceRange)?,
+    );
+    put(&mut value, 8, &size.to_le_bytes())?;
+    put(&mut value, 24, &[0; 4])?;
+    put(&mut value, 30, &links.to_le_bytes())?;
+    Ok(value)
+}
+
+/// Encodes one initialized block at a logical position.
+/// # Errors
+/// Returns field bounds.
+fn added_block(inode: u32, logical: u32, physical: u32) -> Result<[u8; 16]> {
+    let mut add = [0; 16];
+    put(&mut add, 0, &inode.to_le_bytes())?;
+    put(&mut add, 4, &logical.to_le_bytes())?;
+    put(&mut add, 8, &1_u16.to_le_bytes())?;
+    put(&mut add, 12, &physical.to_le_bytes())?;
+    Ok(add)
+}
+
+/// A file can be created without a name and receive its first one after a full commit.
+#[test]
+fn a_link_gives_an_unnamed_file_its_first_name() -> Result<()> {
+    for tracker in [OrphanTracker::Chain, OrphanTracker::File] {
+        // The first name can already have been replaced by another one.
+        for renamed in [false, true] {
+            for link_first in [false, true] {
+                let mut fixture = Fixture::new()?;
+                let orphans = open_orphans(&mut fixture, tracker)?;
+                assert!(!allocated(&fixture.disk, 1000)?);
+                put(&mut fixture.disk.filesystem, 1000 * 4096, b"tail")?;
+                let image = later_image(&fixture.disk, orphans.file, 1, 4100)?;
+                let add = added_block(orphans.file, 1, 1000)?;
+                let first = birth_binding(2, orphans.file, b"first");
+                let linked = birth_binding(2, orphans.file, b"linked");
+                let names: &[(u16, &[u8])] = if renamed {
+                    &[(4, &first), (4, &linked), (5, &first)]
+                } else {
+                    &[(4, &linked)]
+                };
+                let state: &[(u16, &[u8])] = &[(1, &add), (6, &image)];
+                let records = if link_first {
+                    [names, state].concat()
+                } else {
+                    [state, names].concat()
+                };
+                install_delta(&mut fixture, &records)?;
+                for _ in 0..2 {
+                    fixture.remount()?;
+                    orphans.assert_untracked(&fixture.disk)?;
+                    assert!(inode_allocated(&fixture.disk, orphans.file)?);
+                    assert!(!inode_allocated(&fixture.disk, orphans.directory)?);
+                    assert!(!inode_allocated(&fixture.disk, orphans.pipe)?);
+                    assert_eq!(
+                        fixture_u32(&fixture.disk.filesystem, 1040)?.checked_add(1),
+                        Some(orphans.free_inodes)
+                    );
+                    // Two payload blocks and the attribute block stay with the file.
+                    assert_eq!(
+                        fixture_u32(&fixture.disk.filesystem, 1036)?.checked_add(3),
+                        Some(orphans.free_blocks)
+                    );
+                    let (absent, found) = fixture.read(|pass| {
+                        let root = DirectoryNodeId::ROOT;
+                        Ok((
+                            pass.lookup_child(root, &Ext4Name::new(b"first")?)?,
+                            pass.lookup_child(root, &Ext4Name::new(b"linked")?)?,
+                        ))
+                    })?;
+                    assert!(matches!(absent, ChildLookup::NotFound));
+                    let ChildLookup::Found(child) = found else {
+                        return Err(Error::InvalidDirectoryEntry);
+                    };
+                    let NodeId::File(file) = *child.node() else {
+                        return Err(Error::WrongInodeKind);
+                    };
+                    assert_eq!(child.node().inode().as_u32(), orphans.file);
+                    let mut bytes = [0; 4100];
+                    fixture.read(|pass| {
+                        assert_eq!(
+                            pass.load_node_metadata(NodeId::File(file))?.links_count(),
+                            Ext4LinkCount::new(1)?
+                        );
+                        pass.read_file(file, FileOffset::ZERO, &mut bytes)
+                    })?;
+                    assert_eq!(bytes.get(..5), Some(b"stale".as_slice()));
+                    assert_eq!(bytes.get(4096..), Some(b"tail".as_slice()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Without a remaining name the file goes the way of every other closed orphan, whether or not the
+/// log still describes it.
+#[test]
+fn an_unnamed_file_without_a_lasting_name_is_reclaimed() -> Result<()> {
+    for tracker in [OrphanTracker::Chain, OrphanTracker::File] {
+        for case in 0..3 {
+            let mut fixture = Fixture::new()?;
+            let orphans = open_orphans(&mut fixture, tracker)?;
+            let add = added_block(orphans.file, 1, 1000)?;
+            let open = later_image(&fixture.disk, orphans.file, 0, 4100)?;
+            let named = later_image(&fixture.disk, orphans.file, 1, 4100)?;
+            let binding = birth_binding(2, orphans.file, b"short-lived");
+            let records: &[(u16, &[u8])] = match case {
+                0 => &[(1, &add), (6, &open)],
+                1 => &[(4, &binding), (5, &binding)],
+                _ => &[(4, &binding), (1, &add), (6, &named), (5, &binding)],
+            };
+            install_delta(&mut fixture, records)?;
+            fixture.remount()?;
+            orphans.assert_untracked(&fixture.disk)?;
+            assert!(!allocated(&fixture.disk, 1000)?);
+            assert!(!inode_allocated(&fixture.disk, orphans.file)?);
+            assert_eq!(
+                fixture_u32(&fixture.disk.filesystem, 1040)?,
+                orphans.free_inodes
+            );
+            assert_eq!(
+                fixture_u32(&fixture.disk.filesystem, 1036)?,
+                orphans.free_blocks
+            );
+            assert!(matches!(
+                fixture.read(|pass| {
+                    pass.lookup_child(DirectoryNodeId::ROOT, &Ext4Name::new(b"short-lived")?)
+                })?,
+                ChildLookup::NotFound
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A name for another object under the same number, or one that no image confirms, is refused before
+/// the log changes anything.
+#[test]
+fn a_first_name_requires_the_image_of_the_tracked_object() -> Result<()> {
+    for case in 0..3 {
+        let mut fixture = Fixture::new()?;
+        let orphans = open_orphans(&mut fixture, OrphanTracker::Chain)?;
+        let mut image = later_image(&fixture.disk, orphans.file, u16::from(case != 1), 5)?;
+        if case == 0 {
+            put(&mut image, 104, &0x0bad_u32.to_le_bytes())?;
+        }
+        let binding = birth_binding(2, orphans.file, b"linked");
+        let records: [(u16, &[u8]); 2] = [(6, &image), (4, &binding)];
+        install_delta(
+            &mut fixture,
+            records
+                .get(usize::from(case == 2)..)
+                .ok_or(Error::DeviceRange)?,
+        )?;
+        let home = fixture.disk.filesystem.clone();
+        assert_eq!(fixture.remount(), Err(Error::UnsupportedJournal));
+        assert!(fixture.disk.filesystem == home);
+    }
+    Ok(())
+}
+
+/// Renaming and then deleting a closed file logs its names without an inode image.
+#[test]
+fn a_short_lived_name_needs_no_inode_image() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let node = NodeId::File(fixture.b);
+    let id = node.inode().as_u32();
+    let free_inodes = fixture_u32(&fixture.disk.filesystem, 1040)?;
+    let old = birth_binding(2, id, b"concurrent-b");
+    let new = birth_binding(2, id, b"renamed");
+    install_delta(&mut fixture, &[(4, &new), (5, &old), (5, &new)])?;
+    fixture.remount()?;
+    assert!(!inode_allocated(&fixture.disk, id)?);
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, 1040)?,
+        free_inodes.checked_add(1).ok_or(Error::InvalidSuperblock)?
+    );
+    for name in [b"concurrent-b".as_slice(), b"renamed"] {
+        assert!(matches!(
+            fixture
+                .read(|pass| { pass.lookup_child(DirectoryNodeId::ROOT, &Ext4Name::new(name)?) })?,
+            ChildLookup::NotFound
+        ));
+    }
+    Ok(())
+}
+
 /// A logged inode image carries the deletion-time field of its own moment, which is not a link of
 /// the chain that the last full commit recorded.
 #[test]
