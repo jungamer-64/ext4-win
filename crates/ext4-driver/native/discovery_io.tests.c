@@ -107,6 +107,8 @@ static NTSTATUS IoCallDriver(PDEVICE_OBJECT device, PIRP irp);
 static BOOLEAN IoCancelIrp(PIRP irp);
 static NTSTATUS KeWaitForMultipleObjects(ULONG count, PVOID *objects, unsigned wait_type,
     unsigned reason, unsigned mode, BOOLEAN alertable, LARGE_INTEGER *timeout, PVOID blocks);
+static NTSTATUS KeWaitForSingleObject(PKEVENT event, unsigned reason, unsigned mode,
+    BOOLEAN alertable, LARGE_INTEGER *timeout);
 
 #include "discovery_io.h"
 
@@ -250,6 +252,13 @@ static NTSTATUS KeWaitForMultipleObjects(ULONG count, PVOID *objects, unsigned w
     return STATUS_TIMEOUT;
 }
 
+static NTSTATUS KeWaitForSingleObject(PKEVENT event, unsigned reason, unsigned mode,
+    BOOLEAN alertable, LARGE_INTEGER *timeout) {
+    assert(event == &channel->Stopping && reason == Executive && mode == KernelMode && !alertable);
+    assert(timeout != NULL && timeout->QuadPart == -500000);
+    return event->signaled ? STATUS_SUCCESS : STATUS_TIMEOUT;
+}
+
 static VOID begin(enum SCHEDULE selected) {
     assert(live_allocations == 0 && target.references == 0);
     submissions = cancellations = 0;
@@ -379,6 +388,13 @@ static VOID closed_and_invalid_requests_have_no_effect(VOID) {
     assert(submissions == 0 && cancellations == 0 && live_allocations == 1);
     finish();
 }
+static VOID pause_ends_with_channel_closure(VOID) {
+    begin(Inline);
+    assert(ext4win_discovery_pause(channel, 50) == STATUS_SUCCESS);
+    ext4win_discovery_channel_close(channel);
+    assert(ext4win_discovery_pause(channel, 50) == STATUS_CANCELLED);
+    finish();
+}
 int main(VOID) {
     completed_exchanges();
     late_completion_owns_every_lower_resource();
@@ -387,5 +403,6 @@ int main(VOID) {
     preparation_failures_release_unsubmitted_ownership();
     optional_input_requires_storage_for_nonzero_length();
     closed_and_invalid_requests_have_no_effect();
+    pause_ends_with_channel_closure();
     return 0;
 }

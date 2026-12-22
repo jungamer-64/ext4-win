@@ -298,6 +298,18 @@ static NTSTATUS ext4win_discovery_ioctl(
         input, input_length, output, output_length, 0, transferred);
 }
 
+/* Lets the worker pace a repeated query without outliving channel closure. */
+NTSTATUS NTAPI ext4win_discovery_pause(
+    _In_ EXT4WIN_DISCOVERY_CHANNEL *channel, _In_ ULONG milliseconds)
+{
+    LARGE_INTEGER interval;
+    NTSTATUS status;
+    interval.QuadPart = -10000LL * milliseconds;
+    status = KeWaitForSingleObject(&channel->Stopping, Executive, KernelMode, FALSE, &interval);
+    if (status == STATUS_TIMEOUT) { return STATUS_SUCCESS; }
+    return NT_SUCCESS(status) ? STATUS_CANCELLED : status;
+}
+
 NTSTATUS NTAPI ext4win_read_volume_prefix(
     EXT4WIN_DISCOVERY_CHANNEL *channel, PDEVICE_OBJECT device, PVOID buffer, ULONG length,
     ULONG sector_size)

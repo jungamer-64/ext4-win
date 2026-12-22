@@ -218,10 +218,6 @@ const NATIVE_ORACLES: &[(&str, &str)] = &[
         "issued physical bytes and original-requestor direct I/O accounting",
     ),
     (
-        "drive_letter.tests.c",
-        "native Mount Manager registration and per-volume drive-letter assignment",
-    ),
-    (
         "fast_io_lock.tests.c",
         "native Fast I/O lock oplock admission and resource ownership contract",
     ),
@@ -248,6 +244,10 @@ const NATIVE_ORACLES: &[(&str, &str)] = &[
     (
         "io_manager_input.tests.c",
         "native captured-input bounds, descriptor validity, and SEH ownership contract",
+    ),
+    (
+        "mount_manager.tests.c",
+        "native Mount Manager request framing and uninterpreted reply contract",
     ),
     (
         "notification_access.tests.c",

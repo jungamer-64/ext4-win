@@ -417,7 +417,7 @@ impl DiscoveryContext {
             STATUS_SUCCESS,
             OperationalOutcome::Selected,
         );
-        let opened = ReferencedVolume::open(path);
+        let opened = ReferencedDevice::open(path);
         self.trace.record_status(
             OperationalPath::DiscoveryOpen,
             opened.as_ref().err().copied().unwrap_or(STATUS_SUCCESS),
@@ -519,11 +519,10 @@ impl DiscoveryContext {
         let status = match crate::kernel::device_interface::publish_volume_interface(volume.device)
         {
             Err(status) => status,
-            Ok(()) => unsafe {
-                // SAFETY: The worker holds the probed volume open through registration and
-                // assignment. The channel owns any IRP still outstanding at timeout or stop.
-                ext4win_assign_drive_letter(self.io.as_ptr(), volume.device.as_ptr())
-            },
+            // The worker holds the probed volume open through registration and assignment.
+            Ok(()) => super::mount_manager::assign_volume_drive_letter(&self.io, volume.device)
+                .err()
+                .unwrap_or(STATUS_SUCCESS),
         };
         self.trace
             .record_status(OperationalPath::DiscoveryAnnouncement, status);
@@ -543,22 +542,21 @@ impl DiscoveryContext {
     }
 }
 
-/// Lower stack lease retained only across a synchronous probe and publication exchange.
-struct ReferencedVolume {
+/// Opened device stack, retained only across synchronous discovery exchanges.
+pub(super) struct ReferencedDevice {
     /// One FILE_OBJECT reference transferred by IoGetDeviceObjectPointer.
     file: NonNull<wdk_sys::FILE_OBJECT>,
     /// Related lower device retained by `file`.
     device: KernelDevice,
 }
 
-impl ReferencedVolume {
+impl ReferencedDevice {
     /// Opens for attributes so recognition does not itself cause a filesystem mount.
     /// # Errors
-    /// Rejects an invalid counted path and preserves a failed native open. Missing file or device
-    /// output returns `STATUS_INVALID_DEVICE_STATE`; a file returned alone is released.
+    /// Rejects an invalid counted path and preserves a failed or incomplete native open.
     #[expect(
         unsafe_code,
-        reason = "the native open transfers a file reference that must stay live with its related device or be released on incomplete success"
+        reason = "the native open borrows the counted path and transfers one file reference"
     )]
     fn open(path: &[u16]) -> Result<Self, NTSTATUS> {
         let mut name = unicode_string(path)?;
@@ -573,6 +571,28 @@ impl ReferencedVolume {
                 &raw mut device,
             )
         };
+        unsafe {
+            // SAFETY: These are the unmodified results of the open immediately above.
+            Self::from_open(status, file, device)
+        }
+    }
+
+    /// Adopts the results of one `IoGetDeviceObjectPointer` call.
+    /// # Errors
+    /// Preserves a failed open. A success without a file or device returns
+    /// `STATUS_INVALID_DEVICE_STATE`; a file returned alone is released.
+    /// # Safety
+    /// When `status` is a success, `file` must be null or carry one reference that the caller
+    /// transfers, and `device` must be null or a device retained by that file.
+    #[expect(
+        unsafe_code,
+        reason = "adoption releases the transferred file reference when its device is missing"
+    )]
+    pub(super) unsafe fn from_open(
+        status: NTSTATUS,
+        file: wdk_sys::PFILE_OBJECT,
+        device: wdk_sys::PDEVICE_OBJECT,
+    ) -> Result<Self, NTSTATUS> {
         native_success(status)?;
         let file = NonNull::new(file).ok_or(wdk_sys::STATUS_INVALID_DEVICE_STATE)?;
         let device = unsafe {
@@ -590,9 +610,14 @@ impl ReferencedVolume {
             }
         }
     }
+
+    /// The device retained by this open.
+    pub(super) const fn device(&self) -> KernelDevice {
+        self.device
+    }
 }
 
-impl Drop for ReferencedVolume {
+impl Drop for ReferencedDevice {
     #[expect(
         unsafe_code,
         reason = "the scan is the sole owner of this shared file reference"
@@ -608,7 +633,7 @@ impl Drop for ReferencedVolume {
 /// Keeps NTSTATUS failure identity at this native orchestration boundary.
 /// # Errors
 /// Returns the original failing status without mapping transport errors to absence.
-fn native_success(status: NTSTATUS) -> Result<(), NTSTATUS> {
+pub(super) fn native_success(status: NTSTATUS) -> Result<(), NTSTATUS> {
     if status < STATUS_SUCCESS {
         Err(status)
     } else {
@@ -679,11 +704,6 @@ unsafe extern "system" {
         buffer: *mut c_void,
         length: u32,
         sector_size: u32,
-    ) -> NTSTATUS;
-    /// After interface enablement, submits letter requests only for this referenced volume.
-    fn ext4win_assign_drive_letter(
-        channel: *mut c_void,
-        device: wdk_sys::PDEVICE_OBJECT,
     ) -> NTSTATUS;
     /// Sends asynchronous discovery failure to the system error log.
     fn ext4win_report_volume_discovery_failure(owner: wdk_sys::PDEVICE_OBJECT, status: NTSTATUS);

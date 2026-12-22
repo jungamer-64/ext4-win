@@ -5,7 +5,7 @@
 
 #include "discovery_io.h"
 #include "volume_publication.h"
-#include "drive_letter.h"
+#include "mount_manager.h"
 #include "volume_event.h"
 
 _IRQL_requires_(PASSIVE_LEVEL)

@@ -48,6 +48,21 @@ impl DiscoveryIo {
         }
     }
 
+    /// Waits between repeated queries, ending early when the channel closes.
+    /// # Errors
+    /// Returns `STATUS_CANCELLED` after closure and preserves a failed native wait.
+    #[expect(
+        unsafe_code,
+        reason = "the native wait observes the stop event owned by this retained channel"
+    )]
+    pub(super) fn pause(&self, milliseconds: u32) -> Result<(), NTSTATUS> {
+        let status = unsafe {
+            // SAFETY: Only the discovery worker waits, at PASSIVE_LEVEL, and is joined before drop.
+            ext4win_discovery_pause(self.channel.as_ptr(), milliseconds)
+        };
+        super::native::native_success(status)
+    }
+
     /// Reclaims completed exchanges only after caller, callback and cancel access all end.
     #[expect(
         unsafe_code,
@@ -88,6 +103,8 @@ unsafe extern "system" {
     fn ext4win_discovery_channel_create(owner: wdk_sys::PDEVICE_OBJECT) -> *mut c_void;
     /// Closes admission and requests cancellation without joining lower I/O.
     fn ext4win_discovery_channel_close(channel: *mut c_void);
+    /// Waits for the interval or for channel closure, whichever comes first.
+    fn ext4win_discovery_pause(channel: *mut c_void, milliseconds: u32) -> NTSTATUS;
     /// Reports absence only after every observer of the pending request has retired.
     fn ext4win_discovery_channel_idle(channel: *mut c_void) -> u8;
     /// Consumes the channel only after explicit closure and observed quiescence.

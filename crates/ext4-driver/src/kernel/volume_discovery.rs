@@ -1,7 +1,10 @@
 //! Linux data partition admission, separate from ext superblock and mount validation.
 
+mod drive_letter;
 #[cfg(not(test))]
 mod io;
+#[cfg(not(test))]
+mod mount_manager;
 #[cfg(not(test))]
 mod native;
 #[cfg(not(test))]
