@@ -1,7 +1,7 @@
 #pragma once
 
 VOID NTAPI ext4win_account_lower_io(PIRP irp);
-VOID NTAPI ext4win_account_paging_io(PIRP irp, ULONGLONG read, ULONGLONG written, ULONG flush);
+extern VOID NTAPI ext4win_account_paging_io(PIRP irp, ULONGLONG read, ULONGLONG written);
 __declspec(noreturn) VOID NTAPI ext4win_paging_ownership_corruption(VOID);
 extern UCHAR NTAPI ext4win_paging_begin(const VOID *state, LONGLONG offset, ULONG length,
     BOOLEAN request_valid, BOOLEAN available, NTSTATUS *status, PDEVICE_OBJECT *lower, LONGLONG *physical);
@@ -116,7 +116,7 @@ ext4win_paging_dispatch(PVOID state, PIRP irp, BOOLEAN available, NTSTATUS *stat
     next->Parameters.Read.ByteOffset.QuadPart = physical;
     ext4win_account_paging_io(irp,
         current->MajorFunction == IRP_MJ_READ ? length : 0,
-        current->MajorFunction == IRP_MJ_WRITE ? length : 0, 0);
+        current->MajorFunction == IRP_MJ_WRITE ? length : 0);
     ext4win_account_lower_io(irp);
     *status_out = STATUS_PENDING;
     (VOID)IoCallDriver(lower, irp);

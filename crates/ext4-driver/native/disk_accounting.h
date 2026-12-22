@@ -12,53 +12,41 @@ VOID NTAPI ext4win_account_lower_io(PIRP irp)
     }
 }
 
-/* Capture runs on the issuing thread. Cc owns nested paging charges; mapped faults and
- * modified-page writes retain a separate process reference across actor transfer. */
-PVOID NTAPI ext4win_capture_disk_process(PIRP irp)
+#define EXT4WIN_DISK_ISSUER_DIRECT 0UL
+#define EXT4WIN_DISK_ISSUER_MODIFIED_WRITER 1UL
+#define EXT4WIN_DISK_ISSUER_NESTED 2UL
+
+/* Facts from which Rust selects the charged process; mirrored by DiskOrigin. Process
+ * pointers are borrowed for the dispatch that retains the IRP and its issuing thread. */
+typedef struct _EXT4WIN_DISK_ORIGIN {
+    PEPROCESS Requestor;
+    PEPROCESS RequestUser;  /* NULL without a request thread or for a system thread. */
+    PEPROCESS Issuing;
+    PEPROCESS IssuingUser;  /* NULL for a system thread. */
+    ULONG Issuer;
+    BOOLEAN Paging;
+    BOOLEAN Read;
+} EXT4WIN_DISK_ORIGIN;
+C_ASSERT(sizeof(EXT4WIN_DISK_ORIGIN) == 40 && FIELD_OFFSET(EXT4WIN_DISK_ORIGIN, Issuer) == 32);
+
+VOID NTAPI ext4win_observe_disk_origin(PIRP irp, EXT4WIN_DISK_ORIGIN *origin)
 {
     PIRP top = IoGetTopLevelIrp();
     PETHREAD issuing = PsGetCurrentThread();
     PETHREAD request = irp->Tail.Overlay.Thread;
-    BOOLEAN nested = top != NULL && top != irp && top != (PIRP)FSRTL_MOD_WRITE_TOP_LEVEL_IRP;
-    PEPROCESS process;
-    process = IoGetRequestorProcess(irp);
-    if ((irp->Flags & IRP_PAGING_IO) != 0) {
-        /* Inline page faults retain their user origin even inside a nested cache read.
-         * Background nested paging is accounted by Cc; modified-page writes are independent. */
-        if (IoGetCurrentIrpStackLocation(irp)->MajorFunction == IRP_MJ_READ &&
-            request != NULL && !IoIsSystemThread(request)) {
-            process = PsGetThreadProcess(request);
-        } else if (IoGetCurrentIrpStackLocation(irp)->MajorFunction == IRP_MJ_READ &&
-                   !IoIsSystemThread(issuing)) {
-            process = PsGetThreadProcess(issuing);
-        } else if (nested) { return NULL; }
-    }
-    if (process == NULL) { process = PsGetThreadProcess(issuing); }
-    ObReferenceObject(process);
-    return process;
+    origin->Requestor = IoGetRequestorProcess(irp);
+    origin->RequestUser = request != NULL && !IoIsSystemThread(request)
+        ? PsGetThreadProcess(request) : NULL;
+    origin->Issuing = PsGetThreadProcess(issuing);
+    origin->IssuingUser = IoIsSystemThread(issuing) ? NULL : origin->Issuing;
+    origin->Issuer = top == (PIRP)FSRTL_MOD_WRITE_TOP_LEVEL_IRP ? EXT4WIN_DISK_ISSUER_MODIFIED_WRITER :
+        top == NULL || top == irp ? EXT4WIN_DISK_ISSUER_DIRECT : EXT4WIN_DISK_ISSUER_NESTED;
+    origin->Paging = (irp->Flags & IRP_PAGING_IO) != 0;
+    origin->Read = IoGetCurrentIrpStackLocation(irp)->MajorFunction == IRP_MJ_READ;
 }
 
-/* Lifecycle queue markers have no allocated capture. Observe only their retained IRP
- * requestor; substituting the current actor thread would attribute I/O to the worker. */
-PVOID NTAPI ext4win_capture_lifecycle_disk_process(PIRP irp)
-{
-    PEPROCESS process = IoGetRequestorProcess(irp);
-    if (process != NULL) { ObReferenceObject(process); }
-    return process;
-}
-
-VOID NTAPI ext4win_account_process_io(PVOID origin, ULONG64 read, ULONG64 written, ULONG flush)
+VOID NTAPI ext4win_account_process_io(PVOID process, ULONG64 read, ULONG64 written, ULONG flush)
 {
     if (!PsIsDiskCountersEnabled()) { return; }
-    PsUpdateDiskCounters((PEPROCESS)origin, read, written, read != 0, written != 0, flush);
-}
-
-/* Paging-file forwarding executes entirely in the original dispatch ownership scope. */
-VOID NTAPI ext4win_account_paging_io(PIRP irp, ULONG64 read, ULONG64 written, ULONG flush)
-{
-    PEPROCESS process;
-    if (!PsIsDiskCountersEnabled()) { return; }
-    process = IoGetRequestorProcess(irp);
-    if (process == NULL) { process = PsGetThreadProcess(PsGetCurrentThread()); }
-    ext4win_account_process_io(process, read, written, flush);
+    PsUpdateDiskCounters((PEPROCESS)process, read, written, read != 0, written != 0, flush);
 }

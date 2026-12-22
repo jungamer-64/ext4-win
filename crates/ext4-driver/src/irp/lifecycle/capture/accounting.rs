@@ -1,6 +1,7 @@
 //! Requestor attribution is captured before queueing; a reactor slot retains it through all I/O.
 
 use super::super::ActiveIrp;
+use super::disk_origin::DiskOrigin;
 use crate::irp::lower::PhysicalIo;
 use core::{ffi::c_void, ptr::NonNull};
 
@@ -12,33 +13,31 @@ pub(crate) struct DiskAccounting {
 }
 
 impl DiskAccounting {
-    /// Resolves the charge before queueing; Cc-owned paging returns no process.
-    #[expect(
-        unsafe_code,
-        reason = "the native helper borrows the dispatch IRP and transfers one process reference only for a non-null result"
-    )]
+    /// Resolves the charge before queueing; Cc-owned paging retains no process.
     pub(super) fn capture(target: &ActiveIrp<'_>) -> Self {
-        let process = unsafe {
-            // SAFETY: Capture runs in the issuing thread before any queue/actor transfer.
-            ext4win_capture_disk_process(target.irp.as_ptr())
-        };
-        Self {
-            process: NonNull::new(process).map(ReferencedProcess),
-        }
+        Self::retain(observe(target.irp).charged_process())
     }
 
-    /// Uses only the CLEANUP/CLOSE requestor. A missing requestor never falls back to the worker.
+    /// Uses only the CLEANUP/CLOSE requestor. Lifecycle markers have no dispatch capture, so
+    /// falling back to the current thread would charge the actor that drains them.
+    pub(super) fn capture_lifecycle(target: &ActiveIrp<'_>) -> Self {
+        Self::retain(target.requestor_process_object())
+    }
+
+    /// Takes one reference on a process that the live IRP or its issuing thread still retains.
     #[expect(
         unsafe_code,
-        reason = "the retained lifecycle IRP can yield a null requestor or transfer a reference independent of the worker thread"
+        reason = "the charge outlives dispatch, so the borrowed process needs its own Object Manager reference"
     )]
-    pub(super) fn capture_lifecycle(target: &ActiveIrp<'_>) -> Self {
-        let process = unsafe {
-            // SAFETY: This helper never substitutes the current actor or its thread.
-            ext4win_capture_lifecycle_disk_process(target.irp.as_ptr())
-        };
+    fn retain(process: Option<NonNull<c_void>>) -> Self {
         Self {
-            process: NonNull::new(process).map(ReferencedProcess),
+            process: process.map(|process| {
+                unsafe {
+                    // SAFETY: The caller obtained this process from an IRP that is still live.
+                    let _references = crate::kernel::ffi::ObfReferenceObject(process.as_ptr());
+                }
+                ReferencedProcess(process)
+            }),
         }
     }
 
@@ -88,12 +87,46 @@ impl Drop for ReferencedProcess {
     }
 }
 
+/// Observes the process candidates for a live IRP on its issuing thread.
 #[expect(
     unsafe_code,
-    reason = "both capture helpers return nullable owned process references; accounting only borrows a live reference"
+    reason = "the native observation borrows the live IRP and fills one mirrored output record"
+)]
+fn observe(irp: NonNull<wdk_sys::IRP>) -> DiskOrigin {
+    let mut origin = DiskOrigin::default();
+    unsafe {
+        // SAFETY: The caller's dispatch retains the IRP; the output record is local.
+        ext4win_observe_disk_origin(irp.as_ptr(), &raw mut origin);
+    }
+    origin
+}
+
+/// Charges one forwarded paging-file transfer inside its original dispatch, without allocating
+/// or retaining a process.
+/// # Safety
+/// `irp` must be live, on its issuing thread, and not yet passed to the lower driver.
+#[expect(
+    unsafe_code,
+    reason = "native paging-file forwarding calls this export with the original IRP it still owns"
+)]
+#[unsafe(no_mangle)]
+unsafe extern "system" fn ext4win_account_paging_io(irp: wdk_sys::PIRP, read: u64, written: u64) {
+    let Some(process) = NonNull::new(irp).and_then(|irp| observe(irp).paging_file_process()) else {
+        return;
+    };
+    unsafe {
+        // SAFETY: The live IRP or the current thread retains the process for this call.
+        ext4win_account_process_io(process.as_ptr(), read, written, 0);
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "the native observation borrows a live IRP and accounting borrows a live process"
 )]
 unsafe extern "system" {
-    fn ext4win_capture_disk_process(irp: wdk_sys::PIRP) -> *mut c_void;
-    fn ext4win_capture_lifecycle_disk_process(irp: wdk_sys::PIRP) -> *mut c_void;
+    /// Reports process candidates without selecting or retaining one.
+    fn ext4win_observe_disk_origin(irp: wdk_sys::PIRP, origin: *mut DiskOrigin);
+    /// Charges a live process if disk counters are enabled.
     fn ext4win_account_process_io(process: *mut c_void, read: u64, written: u64, flush: u32);
 }

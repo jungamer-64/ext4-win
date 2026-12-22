@@ -168,27 +168,31 @@ impl ActiveIrp<'_> {
             .create_access_state(requestor_mode, policy)
     }
 
+    /// The requestor's process object, borrowed while this IRP stays live; absent when the I/O
+    /// Manager associates none.
+    #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "IoGetRequestorProcess queries the live IRP held by this active view through the native boundary"
+    )]
+    fn requestor_process_object(&self) -> Option<NonNull<c_void>> {
+        NonNull::new(unsafe {
+            // SAFETY: This active view keeps the IRP live for the duration of the native query.
+            ffi::IoGetRequestorProcess(self.irp.as_ptr()).cast::<c_void>()
+        })
+    }
+
     /// Returns the kernel process identity used by FsRtl byte-range lock ownership.
     /// # Errors
     ///
     /// Returns an invariant error when the I/O Manager does not expose a requestor process for
     /// this live IRP.
-    #[cfg_attr(
-        not(test),
-        expect(
-            unsafe_code,
-            reason = "IoGetRequestorProcess queries the live IRP held by this active view through the native boundary"
-        )
-    )]
     pub(crate) fn requestor_process(&self) -> DriverResult<RequestorProcess> {
         #[cfg(not(test))]
-        let process = unsafe {
-            // SAFETY: This active view keeps the IRP live for the duration of the native query.
-            ffi::IoGetRequestorProcess(self.irp.as_ptr()).cast::<c_void>()
-        };
+        let process = self.requestor_process_object();
         #[cfg(test)]
-        let process = NonNull::<c_void>::dangling().as_ptr();
-        NonNull::new(process)
+        let process = Some(NonNull::<c_void>::dangling());
+        process
             .map(RequestorProcess)
             .ok_or(DriverError::InternalInvariantViolation)
     }

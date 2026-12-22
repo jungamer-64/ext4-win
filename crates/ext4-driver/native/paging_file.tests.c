@@ -99,8 +99,7 @@ static void *ExAllocatePool2(unsigned flags, size_t length, ULONG tag) {
 }
 static void ExFreePool(void *value) { assert(value == pool); ++frees; }
 static VOID NTAPI ext4win_account_lower_io(PIRP irp) { assert(irp->Stack[1].FileObject == NULL); ++physical_charges; }
-static VOID NTAPI ext4win_account_paging_io(PIRP irp, ULONGLONG read, ULONGLONG written, ULONG flush) {
-    assert(flush == 0);
+static VOID NTAPI ext4win_account_paging_io(PIRP irp, ULONGLONG read, ULONGLONG written) {
     assert(read == (irp->Stack[0].MajorFunction == IRP_MJ_READ ? 4096 : 0));
     assert(written == (irp->Stack[0].MajorFunction == IRP_MJ_WRITE ? 4096 : 0));
     ++request_charges;

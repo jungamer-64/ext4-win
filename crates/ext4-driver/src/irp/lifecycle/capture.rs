@@ -32,6 +32,7 @@ pub(crate) use cluster_control::{MarkHandleEffect, PreparedClusterControl};
 mod accounting;
 #[cfg(not(test))]
 pub(crate) use accounting::DiskAccounting;
+mod disk_origin;
 
 /// Maximum owned snapshot of an I/O Manager-captured self-relative descriptor.
 #[cfg(not(test))]

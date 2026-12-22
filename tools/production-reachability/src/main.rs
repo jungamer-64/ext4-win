@@ -230,10 +230,9 @@ const REQUIRED_LINKED_SYMBOLS: &[(&str, &str)] = &[
     ("native full-EA admission", "IoCheckEaBufferValidity"),
     ("physical disk I/O accounting", "FsRtlUpdateDiskCounters"),
     ("process disk I/O accounting", "PsUpdateDiskCounters"),
-    ("requestor process capture", "ext4win_capture_disk_process"),
     (
-        "lifecycle process capture",
-        "ext4win_capture_lifecycle_disk_process",
+        "disk charge origin observation",
+        "ext4win_observe_disk_origin",
     ),
     ("physical process disk charge", "ext4win_account_process_io"),
     ("disk counter enablement", "PsIsDiskCountersEnabled"),
@@ -2971,8 +2970,7 @@ entry:
              IoCheckEaBufferValidity\n\
              FsRtlUpdateDiskCounters\n\
              PsUpdateDiskCounters\n\
-             ext4win_capture_disk_process\n\
-             ext4win_capture_lifecycle_disk_process\n\
+             ext4win_observe_disk_origin\n\
              ext4win_account_process_io\n\
              PsIsDiskCountersEnabled\n\
              CcSetAdditionalCacheAttributesEx\n\
