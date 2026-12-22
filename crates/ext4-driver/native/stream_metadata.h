@@ -5,14 +5,17 @@
  * every other reference meanwhile, and deleting the object on this thread would send a
  * synchronous IRP_MJ_CLOSE that the reactor must process, possibly from the reactor itself. */
 
-/* Header sizes that Cc has not observed yet. Lowering its end of file makes Cc purge, and zero
- * the rest of a partial last page through a view that faults the purged page back in, so only a
- * thread that may wait for paging I/O can project a shrink. */
-enum {
-    EXT4WIN_CACHE_PROJECTION_NONE = 0,
-    EXT4WIN_CACHE_PROJECTION_GROWTH = 1,
-    EXT4WIN_CACHE_PROJECTION_SHRINK = 2
-};
+/* The only pending value that this boundary interprets: Cc has observed the header sizes.
+ * Rust selects every other value and the owners that may project it. */
+#define EXT4WIN_CACHE_PROJECTION_NONE 0L
+
+/* Coherent for the caller only while some thread owns MainResource exclusively. */
+static LONG
+ext4win_stream_pending_projection(_In_ PEXT4WIN_STREAM_CONTEXT stream)
+{
+    return InterlockedCompareExchange(&stream->CacheProjectionPending,
+        EXT4WIN_CACHE_PROJECTION_NONE, EXT4WIN_CACHE_PROJECTION_NONE);
+}
 
 /* Cc must observe the header sizes before any later Cc entry. Only an exclusive owner of
  * MainResource that can wait for the reactor to serve a paging read may call this; a failure
@@ -26,9 +29,7 @@ ext4win_stream_project_cache_sizes(_In_ PEXT4WIN_STREAM_CONTEXT stream)
     PFILE_OBJECT file_object;
     NTSTATUS status;
 
-    if (InterlockedCompareExchange(&stream->CacheProjectionPending,
-            EXT4WIN_CACHE_PROJECTION_NONE, EXT4WIN_CACHE_PROJECTION_NONE) ==
-        EXT4WIN_CACHE_PROJECTION_NONE) {
+    if (ext4win_stream_pending_projection(stream) == EXT4WIN_CACHE_PROJECTION_NONE) {
         return STATUS_SUCCESS;
     }
     if (stream->SectionObjects.SharedCacheMap == NULL) {
@@ -57,17 +58,14 @@ ext4win_stream_project_cache_sizes(_In_ PEXT4WIN_STREAM_CONTEXT stream)
     return status;
 }
 
-/* For an exclusive owner of MainResource that must not wait for paging I/O: the reactor, which
- * alone serves it, and a section release inside MM. A shrink stays pending for the next cache
- * initialization, which precedes every cached transfer; Fast I/O refuses the stream until then. */
+/* A section release inside MM owns MainResource exclusively; Rust selects whether that owner
+ * projects the pending sizes or leaves them to the next cache initialization. */
 _IRQL_requires_max_(APC_LEVEL)
 _Must_inspect_result_
 static NTSTATUS
-ext4win_stream_project_cache_growth(_In_ PEXT4WIN_STREAM_CONTEXT stream)
+ext4win_stream_project_released_sizes(_In_ PEXT4WIN_STREAM_CONTEXT stream)
 {
-    if (InterlockedCompareExchange(&stream->CacheProjectionPending,
-            EXT4WIN_CACHE_PROJECTION_NONE, EXT4WIN_CACHE_PROJECTION_NONE) ==
-        EXT4WIN_CACHE_PROJECTION_SHRINK) {
+    if (!ext4win_cache_projection_on_release(ext4win_stream_pending_projection(stream))) {
         return STATUS_SUCCESS;
     }
     return ext4win_stream_project_cache_sizes(stream);
@@ -105,10 +103,9 @@ ext4win_stream_observe_publication(
 }
 
 /* Commits one Rust-selected projection only while the header still carries the observed
- * publication identity; a mismatch means a concurrent publisher and commits nothing. A new
- * size tuple leaves Cc projection pending for an exclusive owner of MainResource: either the
- * caller itself or a requester that retains it, which Rust selected from the size gate. A
- * pending shrink outlasts later growth, because Cc may still hold an end of file above it. */
+ * publication identity; a mismatch means a concurrent publisher and commits nothing. A
+ * projection other than NONE also commits the size tuple and, when Cc maps the stream, leaves
+ * that value pending; some thread must then own MainResource exclusively. */
 _IRQL_requires_max_(APC_LEVEL)
 _Must_inspect_result_
 NTSTATUS
@@ -117,7 +114,7 @@ ext4win_stream_commit_publication(
     _In_ PVOID stream_header,
     _In_ BOOLEAN observed_published,
     _In_ ULONGLONG observed_epoch,
-    _In_ BOOLEAN resize,
+    _In_ LONG projection,
     _In_ LONGLONG allocation_size,
     _In_ LONGLONG file_size,
     _In_ LONGLONG valid_data_length,
@@ -135,17 +132,12 @@ ext4win_stream_commit_publication(
         ExReleaseFastMutex(&stream->HeaderMutex);
         return STATUS_INVALID_PARAMETER;
     }
-    if (resize != FALSE) {
-        const BOOLEAN shrink = (file_size < stream->Header.FileSize.QuadPart) ||
-            (InterlockedCompareExchange(&stream->CacheProjectionPending,
-                EXT4WIN_CACHE_PROJECTION_NONE, EXT4WIN_CACHE_PROJECTION_NONE) ==
-             EXT4WIN_CACHE_PROJECTION_SHRINK);
+    if (projection != EXT4WIN_CACHE_PROJECTION_NONE) {
         stream->Header.AllocationSize.QuadPart = allocation_size;
         stream->Header.FileSize.QuadPart = file_size;
         stream->Header.ValidDataLength.QuadPart = valid_data_length;
         if (stream->SectionObjects.SharedCacheMap != NULL) {
-            (VOID)InterlockedExchange(&stream->CacheProjectionPending,
-                shrink ? EXT4WIN_CACHE_PROJECTION_SHRINK : EXT4WIN_CACHE_PROJECTION_GROWTH);
+            (VOID)InterlockedExchange(&stream->CacheProjectionPending, projection);
         }
     }
     stream->AllocationCharge = allocation_charge;
@@ -155,19 +147,35 @@ ext4win_stream_commit_publication(
     return STATUS_SUCCESS;
 }
 
-/* The reactor, owning MainResource exclusively, brings Cc to committed growth. */
+/* Observes the pending value for an owner that selects its successor. */
 _IRQL_requires_max_(APC_LEVEL)
 _Must_inspect_result_
 NTSTATUS
 NTAPI
-ext4win_stream_cc_project_growth(_In_ PVOID stream_header)
+ext4win_stream_observe_projection(_In_ PVOID stream_header, _Out_ LONG *pending_out)
 {
     PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(stream_header);
 
     if ((stream == NULL) || (stream->Kind != 1)) {
         return STATUS_INVALID_PARAMETER;
     }
-    return ext4win_stream_project_cache_growth(stream);
+    *pending_out = ext4win_stream_pending_projection(stream);
+    return STATUS_SUCCESS;
+}
+
+/* Rust selected this projection and owns MainResource exclusively. */
+_IRQL_requires_max_(APC_LEVEL)
+_Must_inspect_result_
+NTSTATUS
+NTAPI
+ext4win_stream_cc_project_sizes(_In_ PVOID stream_header)
+{
+    PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(stream_header);
+
+    if ((stream == NULL) || (stream->Kind != 1)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return ext4win_stream_project_cache_sizes(stream);
 }
 
 #endif

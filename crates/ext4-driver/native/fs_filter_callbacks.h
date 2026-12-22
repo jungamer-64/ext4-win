@@ -64,9 +64,9 @@ ext4win_pre_release_section(_In_ PFS_FILTER_CALLBACK_DATA data, _Out_opt_ PVOID 
         return STATUS_SUCCESS;
     }
     /* A paging end-of-file request served under this exclusion left Cc behind the header.
-     * This owner projects it before any other thread can enter Cc; cache initialization
-     * takes over a failure or an earlier pending shrink under its own exclusive ownership. */
-    (VOID)ext4win_stream_project_cache_growth(stream);
+     * This owner projects what Rust lets it before any other thread can enter Cc; cache
+     * initialization takes over the rest, or a failure, under its own exclusive ownership. */
+    (VOID)ext4win_stream_project_released_sizes(stream);
     wdk_sys_release_resource(&stream->MainResource);
     return STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY;
 }

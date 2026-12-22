@@ -24,6 +24,7 @@ extern BOOLEAN NTAPI ext4win_section_acquire_main(const VOID *state, PERESOURCE 
     BOOLEAN exclusive, BOOLEAN wait, PBOOLEAN waited);
 extern BOOLEAN NTAPI ext4win_section_acquire_paging(const VOID *state, PERESOURCE resource,
     BOOLEAN exclusive, BOOLEAN wait);
+extern BOOLEAN NTAPI ext4win_cache_projection_on_release(LONG pending);
 extern UCHAR NTAPI ext4win_storage_media_state(_In_ const VOID *state);
 extern UCHAR NTAPI ext4win_storage_close_phase(_In_ const VOID *state);
 extern UCHAR NTAPI ext4win_storage_io_policy(_In_ const VOID *state);
@@ -55,6 +56,7 @@ typedef struct _EXT4WIN_FAST_IO_TRANSFER_OBSERVATION {
     LONGLONG Eof;
     ULONG Flags;
     ULONG FileAttributes;
+    LONG Projection;
     UCHAR Cached, Media, Close, Mutation, ReadAccess, WriteAccess, Policy, CachedWritableData;
 } EXT4WIN_FAST_IO_TRANSFER_OBSERVATION;
 
@@ -65,9 +67,9 @@ extern BOOLEAN NTAPI ext4win_fast_io_check_if_possible(PFILE_OBJECT file, PLARGE
 extern VOID NTAPI ext4win_fast_io_basic_record(const EXT4WIN_FAST_IO_QUERY_SNAPSHOT *snapshot, PFILE_BASIC_INFORMATION output);
 extern VOID NTAPI ext4win_fast_io_standard_record(const EXT4WIN_FAST_IO_QUERY_SNAPSHOT *snapshot, PFILE_STANDARD_INFORMATION output);
 extern VOID NTAPI ext4win_fast_io_network_record(const EXT4WIN_FAST_IO_QUERY_SNAPSHOT *snapshot, PFILE_NETWORK_OPEN_INFORMATION output);
-C_ASSERT(sizeof(EXT4WIN_FAST_IO_TRANSFER_OBSERVATION) == 24);
+C_ASSERT(sizeof(EXT4WIN_FAST_IO_TRANSFER_OBSERVATION) == 32);
 C_ASSERT(FIELD_OFFSET(EXT4WIN_FAST_IO_TRANSFER_OBSERVATION, FileAttributes) == 12);
-C_ASSERT(FIELD_OFFSET(EXT4WIN_FAST_IO_TRANSFER_OBSERVATION, CachedWritableData) == 23);
+C_ASSERT(FIELD_OFFSET(EXT4WIN_FAST_IO_TRANSFER_OBSERVATION, CachedWritableData) == 27);
 C_ASSERT(sizeof(EXT4WIN_FAST_IO_QUERY_SNAPSHOT) == 72);
 
 typedef struct _EXT4WIN_STREAM_CONTEXT {
@@ -94,7 +96,7 @@ typedef struct _EXT4WIN_STREAM_CONTEXT {
     const VOID *SectionState;
     volatile LONG MetadataValid;
     volatile LONG NamespaceQueryFallback;
-    /* EXT4WIN_CACHE_PROJECTION value for header sizes that Cc has not yet observed.
+    /* Rust-selected state of header sizes that Cc has not yet observed; zero when it has.
      * Set and cleared only while some thread owns MainResource exclusively. */
     volatile LONG CacheProjectionPending;
     ULONG Signature;
@@ -1221,11 +1223,6 @@ BOOLEAN NTAPI ext4win_fast_io_observe(PFILE_OBJECT file, EXT4WIN_FAST_IO_TRANSFE
     if (!ext4win_stream_fast_io_stream(file, &stream) || (output == NULL)) { return FALSE; }
     volume = stream->VolumeStream;
     if (volume == NULL) { return FALSE; }
-    if (InterlockedCompareExchange(&stream->CacheProjectionPending,
-            EXT4WIN_CACHE_PROJECTION_NONE, EXT4WIN_CACHE_PROJECTION_NONE) !=
-        EXT4WIN_CACHE_PROJECTION_NONE) {
-        return FALSE;
-    }
     RtlZeroMemory(output, sizeof(*output));
     ExAcquireFastMutex(&stream->HeaderMutex);
     output->Eof = stream->Header.FileSize.QuadPart;
@@ -1233,6 +1230,7 @@ BOOLEAN NTAPI ext4win_fast_io_observe(PFILE_OBJECT file, EXT4WIN_FAST_IO_TRANSFE
         output->CachedWritableData = stream->PublishedMetadata.CachedWritableData != 0;
         output->FileAttributes = stream->PublishedMetadata.FileAttributes;
     }
+    output->Projection = ext4win_stream_pending_projection(stream);
     ExReleaseFastMutex(&stream->HeaderMutex);
     output->Flags = ext4win_file_flags(file);
     output->Cached = file->PrivateCacheMap != NULL;

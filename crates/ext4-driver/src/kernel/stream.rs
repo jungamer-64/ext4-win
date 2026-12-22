@@ -10,6 +10,8 @@ use storage::StorageRevocation;
 use storage::{SnapshotPhase, StorageRemovalNotification};
 
 #[cfg(not(test))]
+use super::cache_projection::CacheProjection;
+#[cfg(not(test))]
 use super::ffi::ext4win_stream_get_sizes;
 use super::paging_file::PagingFileReservation;
 use super::section::{
@@ -211,9 +213,8 @@ pub(super) const fn cached_write_ready(cached_writable_data: u32, attributes: u3
 pub(crate) enum SizeProjection {
     /// The reactor briefly owns the main resource while the sizes commit. Every size change
     /// projected this way is covered by a sealed section permit, so no other owner of that
-    /// resource can be waiting for the reactor. The reactor projects growth itself, but leaves a
-    /// shrink to the next cached transfer: Cc may fault in the partial last page, and only the
-    /// reactor can serve that read.
+    /// resource can be waiting for the reactor. The reactor projects only the sizes that need no
+    /// paging read, which it alone could serve.
     Reactor,
     /// The synchronous paging end-of-file requester owns the main resource until its IRP
     /// completes. The header commits without that resource, and the owner projects Cc before
@@ -240,8 +241,7 @@ struct PublishedProjection {
 enum HeaderCommit {
     /// Cache dimensions are unchanged; no thread brings Cc to new sizes.
     Metadata,
-    /// New sizes commit under the reactor's own exclusive MainResource, which then projects
-    /// growth and leaves a shrink pending for the next cached transfer.
+    /// New sizes commit under the reactor's own exclusive MainResource.
     ResizeByReactor,
     /// New sizes commit without MainResource; the requester retaining it projects them.
     ResizeByRequester,
@@ -320,7 +320,8 @@ impl RequesterSectionExclusion {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StreamMetadataPublication {
     /// The native header accepted the projection. A present Cache Manager map accepted it too,
-    /// unless its sizes remain pending for the owner that [`SizeProjection`] assigns.
+    /// unless its sizes remain pending for the requester that [`SizeProjection`] assigns or, after
+    /// a shrink, for the next cache initialization.
     Complete,
     /// Native header committed, but Cache Manager failed or raised after that commit point. The
     /// projection remains pending for the next exclusive owner of the main resource.
@@ -1223,6 +1224,14 @@ impl NodeStream {
             } else {
                 None
             };
+            let pending = if commit.resizes() {
+                // The main-resource owner excludes every other transition of this state: this
+                // reactor, or the requester that retains the resource until its IRP completes.
+                self.pending_projection()?
+                    .after_resize(current.sizes, sizes)
+            } else {
+                CacheProjection::Settled
+            };
             let status = unsafe {
                 // SAFETY: `self` owns the live node header; native code borrows the complete
                 // fixed projection and commits only while the observed identity is current.
@@ -1230,7 +1239,7 @@ impl NodeStream {
                     self.header.as_ptr(),
                     u8::from(current.epoch.is_some()),
                     current.epoch.unwrap_or(0),
-                    u8::from(commit.resizes()),
+                    pending.raw(),
                     sizes.allocation_size,
                     sizes.file_size,
                     sizes.valid_data_length,
@@ -1242,9 +1251,12 @@ impl NodeStream {
             let Some(main) = main else {
                 return Ok(StreamMetadataPublication::Complete);
             };
+            if !pending.projects_without_paging() {
+                return Ok(StreamMetadataPublication::Complete);
+            }
             let cache_status = unsafe {
                 // SAFETY: This thread owns MainResource exclusively; the stream retains the header.
-                ext4win_stream_cc_project_growth(self.header.as_ptr())
+                ext4win_stream_cc_project_sizes(self.header.as_ptr())
             };
             drop(main);
             if cache_status >= STATUS_SUCCESS {
@@ -1269,6 +1281,25 @@ impl NodeStream {
                 .map_err(|_| DriverError::InternalInvariantViolation)? = Some(metadata);
             Ok(StreamMetadataPublication::Complete)
         }
+    }
+
+    /// Observes the sizes that the Cache Manager still has to accept. The result stays current
+    /// only while this thread, or a requester awaiting it, owns the main resource exclusively.
+    /// # Errors
+    /// Returns an invariant violation when this is not a live node stream.
+    #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "the pending projection is stored in the opaque native stream beside its sizes"
+    )]
+    fn pending_projection(&self) -> DriverResult<CacheProjection> {
+        let mut pending = CacheProjection::Shrink.raw();
+        let status = unsafe {
+            // SAFETY: `self` owns the live node header, and the output is exclusive local storage.
+            ext4win_stream_observe_projection(self.header.as_ptr(), &mut pending)
+        };
+        native_status(status)?;
+        Ok(CacheProjection::from_raw(pending))
     }
 
     /// Observes the committed publication identity together with its header sizes.
@@ -2673,14 +2704,16 @@ unsafe extern "system" {
         stream_header: *mut c_void,
         observed_published: u8,
         observed_epoch: u64,
-        resize: u8,
+        projection: i32,
         allocation_size: i64,
         file_size: i64,
         valid_data_length: i64,
         allocation_charge: i64,
         metadata: *const StreamMetadata,
     ) -> NTSTATUS;
-    fn ext4win_stream_cc_project_growth(stream_header: *mut c_void) -> NTSTATUS;
+    fn ext4win_stream_observe_projection(stream_header: *mut c_void, pending: *mut i32)
+    -> NTSTATUS;
+    fn ext4win_stream_cc_project_sizes(stream_header: *mut c_void) -> NTSTATUS;
 
     fn ext4win_stream_set_namespace_query_fallback(
         stream_header: wdk_sys::PVOID,

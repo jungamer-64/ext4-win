@@ -1,5 +1,7 @@
 //! Fast I/O admission and fixed metadata records. Native code owns resource/SEH operations.
 
+#[cfg(not(test))]
+use super::cache_projection::CacheProjection;
 use super::io_reliability::NativeIoPolicy;
 
 #[cfg(not(test))]
@@ -16,6 +18,8 @@ struct TransferObservation {
     flags: u32,
     /// Committed Windows file attributes from the same metadata snapshot as EOF.
     attributes: u32,
+    /// Sizes that the Cache Manager has not observed, stored as a raw [`CacheProjection`].
+    projection: i32,
     /// Whether the shared cache map is available for this FILE_OBJECT.
     cached: u8,
     /// Volume media observation.
@@ -49,9 +53,9 @@ struct QuerySnapshot {
 
 #[cfg(not(test))]
 const _: () = {
-    assert!(core::mem::size_of::<TransferObservation>() == 24);
+    assert!(core::mem::size_of::<TransferObservation>() == 32);
     assert!(core::mem::offset_of!(TransferObservation, attributes) == 12);
-    assert!(core::mem::offset_of!(TransferObservation, cached_writable_data) == 23);
+    assert!(core::mem::offset_of!(TransferObservation, cached_writable_data) == 27);
     assert!(core::mem::size_of::<QuerySnapshot>() == 72);
 };
 
@@ -185,6 +189,7 @@ unsafe extern "system" fn ext4win_fast_io_check_if_possible(
         eof: 0,
         flags: 0,
         attributes: 0,
+        projection: CacheProjection::Shrink.raw(),
         cached: 0,
         media: 2,
         close: 2,
@@ -212,36 +217,40 @@ unsafe extern "system" fn ext4win_fast_io_check_if_possible(
     let Some(length) = admitted_range(offset, length, observation.eof) else {
         return 0;
     };
-    if !cached_transfer_admitted(
-        observation.flags,
-        observation.cached,
-        observation.media,
-        observation.close,
-        observation.mutation,
-        observation.policy,
-        read != 0,
-    ) || !data_transfer_admitted(
-        observation.policy,
-        observation.cached_writable_data,
-        observation.attributes,
-        read != 0,
-    ) || if read != 0 {
-        observation.read_access == 0
-    } else {
-        let context_address = unsafe {
-            // SAFETY: Successful native observation established a retained node FILE_OBJECT.
-            core::ptr::addr_of!((*file).FsContext2)
-        };
-        let context = unsafe {
-            // SAFETY: FsContext2 remains initialized while the I/O Manager retains this callback.
-            context_address.read()
-        };
-        observation.write_access == 0
-            || !unsafe {
-                // SAFETY: The retained node FILE_OBJECT keeps its driver-published CCB live.
-                crate::state::handle_allows_cached_write(context)
-            }
-    } {
+    if !CacheProjection::from_raw(observation.projection).admits_fast_transfer()
+        || !cached_transfer_admitted(
+            observation.flags,
+            observation.cached,
+            observation.media,
+            observation.close,
+            observation.mutation,
+            observation.policy,
+            read != 0,
+        )
+        || !data_transfer_admitted(
+            observation.policy,
+            observation.cached_writable_data,
+            observation.attributes,
+            read != 0,
+        )
+        || if read != 0 {
+            observation.read_access == 0
+        } else {
+            let context_address = unsafe {
+                // SAFETY: Successful native observation established a retained node FILE_OBJECT.
+                core::ptr::addr_of!((*file).FsContext2)
+            };
+            let context = unsafe {
+                // SAFETY: FsContext2 remains initialized while the I/O Manager retains this callback.
+                context_address.read()
+            };
+            observation.write_access == 0
+                || !unsafe {
+                    // SAFETY: The retained node FILE_OBJECT keeps its driver-published CCB live.
+                    crate::state::handle_allows_cached_write(context)
+                }
+        }
+    {
         return 0;
     }
     unsafe {
