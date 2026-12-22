@@ -168,15 +168,8 @@ impl RegistryStore {
             Err(DriverError::NotSupported)
         }
     }
-    /// Returns both persistence phase and status. An oversized record fails before the native
-    /// call with `NotSaved`; an unknown phase remains uncertain regardless of the status.
-    #[cfg_attr(
-        not(test),
-        expect(
-            unsafe_code,
-            reason = "the prepared complete record and retained key outlive this synchronous PASSIVE_LEVEL call"
-        )
-    )]
+    /// Replaces the whole record and reports its effect with the native status. A record that the
+    /// registry cannot address in one value has no effect.
     pub(crate) fn save(&self, uuid: &[u16; 36], record: &[u8]) -> (SaveOutcome, i32) {
         #[cfg(not(test))]
         {
@@ -186,44 +179,28 @@ impl RegistryStore {
                     DriverError::InvalidBufferSize.ntstatus(),
                 );
             };
-            let mut phase = 0;
-            let status = unsafe {
-                // SAFETY: All input buffers are prepared and retained; phase is writable native output.
-                crate::kernel::ffi::ext4win_configuration_save(
-                    self.handle.as_ptr(),
-                    uuid.as_ptr(),
-                    record.as_ptr(),
-                    length,
-                    &mut phase,
-                )
-            };
-            (save_outcome(phase), status)
+            persist(
+                || RecordKey::create(self, uuid),
+                |key| key.replace(record, length),
+                RecordKey::flush,
+            )
         }
         #[cfg(test)]
         {
             let _inputs = (uuid, record);
-            (save_outcome(0), DriverError::NotSupported.ntstatus())
+            (SaveOutcome::NotSaved, DriverError::NotSupported.ntstatus())
         }
     }
     /// Makes an observed table durable before it can replace live authority.
     /// # Errors
-    /// Preserves the native flush failure. The caller retains `Unknown` until reconciliation
-    /// succeeds.
-    #[cfg_attr(
-        not(test),
-        expect(
-            unsafe_code,
-            reason = "the retained root and fixed UUID remain live through the native flush"
-        )
-    )]
+    /// Preserves the native open or flush failure. The caller retains `Unknown` until
+    /// reconciliation succeeds.
     pub(crate) fn flush(&self, uuid: &[u16; 36]) -> DriverResult<()> {
         #[cfg(not(test))]
         {
-            let status = unsafe {
-                // SAFETY: The root remains retained through worker completion.
-                crate::kernel::ffi::ext4win_configuration_flush(self.handle.as_ptr(), uuid.as_ptr())
-            };
-            native_success(status)
+            RecordKey::open(self, uuid)
+                .and_then(|key| key.flush())
+                .map_err(DriverError::RegistryFailure)
         }
         #[cfg(test)]
         {
@@ -241,7 +218,7 @@ impl Drop for RegistryStore {
     fn drop(&mut self) {
         unsafe {
             // SAFETY: No call can retain a borrow after the final counted owner drops.
-            crate::kernel::ffi::ext4win_configuration_close(self.handle.as_ptr());
+            let _status = crate::kernel::ffi::ZwClose(self.handle.as_ptr());
         }
     }
 }
@@ -279,11 +256,245 @@ pub(crate) fn key_text(uuid: FilesystemUuid) -> [u16; 36] {
     units
 }
 
-/// Native persistence phase classification shared by both build modes.
-fn save_outcome(phase: u32) -> SaveOutcome {
-    match phase {
-        0 => SaveOutcome::NotSaved,
-        1 => SaveOutcome::Durable,
-        _ => SaveOutcome::Unknown,
+/// Runs the only sequence that may claim durability: open the key, replace its value, flush it.
+///
+/// Nothing reaches the registry until the replacement is attempted. From then on a failure cannot
+/// tell whether the new value will survive, so it is reported as `Unknown`, never as `NotSaved`.
+/// The key is released before the outcome is returned.
+fn persist<K>(
+    open: impl FnOnce() -> Result<K, i32>,
+    replace: impl FnOnce(&K) -> Result<(), i32>,
+    flush: impl FnOnce(&K) -> Result<(), i32>,
+) -> (SaveOutcome, i32) {
+    let key = match open() {
+        Ok(key) => key,
+        Err(status) => return (SaveOutcome::NotSaved, status),
+    };
+    match replace(&key).and_then(|()| flush(&key)) {
+        Ok(()) => (SaveOutcome::Durable, wdk_sys::STATUS_SUCCESS),
+        Err(status) => (SaveOutcome::Unknown, status),
+    }
+}
+
+/// One UUID record's kernel-only key, closed when the synchronous operation ends.
+#[cfg(not(test))]
+struct RecordKey(core::ptr::NonNull<core::ffi::c_void>);
+
+#[cfg(not(test))]
+impl RecordKey {
+    /// Opens the record for replacement, creating its key on first use.
+    /// # Errors
+    /// Returns the native creation status.
+    #[expect(
+        unsafe_code,
+        reason = "ZwCreateKey reads stack-built attributes and fills one local handle slot"
+    )]
+    fn create(store: &RegistryStore, uuid: &[u16; 36]) -> Result<Self, i32> {
+        Self::acquire(store, uuid, |handle, attributes| unsafe {
+            // SAFETY: Both pointers address storage that `acquire` keeps live for this call, and
+            // the root handle stays retained by the store.
+            crate::kernel::ffi::ZwCreateKey(
+                handle,
+                wdk_sys::KEY_SET_VALUE | wdk_sys::KEY_QUERY_VALUE,
+                attributes,
+                0,
+                core::ptr::null_mut(),
+                wdk_sys::REG_OPTION_NON_VOLATILE,
+                core::ptr::null_mut(),
+            )
+        })
+    }
+
+    /// Opens an existing record without write access.
+    /// # Errors
+    /// Returns the native open status, including a missing record.
+    #[expect(
+        unsafe_code,
+        reason = "ZwOpenKey reads stack-built attributes and fills one local handle slot"
+    )]
+    fn open(store: &RegistryStore, uuid: &[u16; 36]) -> Result<Self, i32> {
+        Self::acquire(store, uuid, |handle, attributes| unsafe {
+            // SAFETY: Both pointers address storage that `acquire` keeps live for this call, and
+            // the root handle stays retained by the store.
+            crate::kernel::ffi::ZwOpenKey(handle, wdk_sys::KEY_QUERY_VALUE, attributes)
+        })
+    }
+
+    /// Names the record below the store's root and takes ownership of the handle `native` opens.
+    /// # Errors
+    /// Returns the status from `native`; success without a handle violates the ownership contract.
+    fn acquire(
+        store: &RegistryStore,
+        uuid: &[u16; 36],
+        native: impl FnOnce(wdk_sys::PHANDLE, wdk_sys::POBJECT_ATTRIBUTES) -> i32,
+    ) -> Result<Self, i32> {
+        let mut name = counted_name(uuid)?;
+        let mut attributes = wdk_sys::OBJECT_ATTRIBUTES {
+            Length: u32::try_from(size_of::<wdk_sys::OBJECT_ATTRIBUTES>())
+                .map_err(|_| wdk_sys::STATUS_INVALID_BUFFER_SIZE)?,
+            RootDirectory: store.handle.as_ptr(),
+            ObjectName: &raw mut name,
+            Attributes: wdk_sys::OBJ_CASE_INSENSITIVE | wdk_sys::OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut handle = core::ptr::null_mut();
+        accepted(native(&raw mut handle, &raw mut attributes))?;
+        core::ptr::NonNull::new(handle)
+            .map(Self)
+            .ok_or(DriverError::InternalInvariantViolation.ntstatus())
+    }
+
+    /// Replaces the complete table value, whose byte count is `length`.
+    /// # Errors
+    /// Returns the native status; the value may have changed even then.
+    #[expect(
+        unsafe_code,
+        reason = "ZwSetValueKey copies the borrowed record synchronously into this owned key"
+    )]
+    fn replace(&self, record: &[u8], length: u32) -> Result<(), i32> {
+        let mut value = counted_name(&TABLE_VALUE)?;
+        accepted(unsafe {
+            // SAFETY: The key is open with set access, and the name and record outlive the call,
+            // which only reads the record's `length` bytes.
+            crate::kernel::ffi::ZwSetValueKey(
+                self.0.as_ptr(),
+                &raw mut value,
+                0,
+                wdk_sys::REG_BINARY,
+                record.as_ptr().cast_mut().cast(),
+                length,
+            )
+        })
+    }
+
+    /// Forces the key's accepted values to stable storage.
+    /// # Errors
+    /// Returns the native flush status.
+    #[expect(
+        unsafe_code,
+        reason = "ZwFlushKey borrows only the handle this value owns"
+    )]
+    fn flush(&self) -> Result<(), i32> {
+        accepted(unsafe {
+            // SAFETY: This owner keeps the kernel handle open through the synchronous flush.
+            crate::kernel::ffi::ZwFlushKey(self.0.as_ptr())
+        })
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for RecordKey {
+    #[expect(
+        unsafe_code,
+        reason = "this value is the only owner of the kernel handle it opened"
+    )]
+    fn drop(&mut self) {
+        unsafe {
+            // SAFETY: Every use borrowed this owner, so no registry call still holds the handle.
+            let _status = crate::kernel::ffi::ZwClose(self.0.as_ptr());
+        }
+    }
+}
+
+/// Registry value that holds the whole record, matching the name read by the native query.
+#[cfg(not(test))]
+const TABLE_VALUE: [u16; 5] = [0x54, 0x61, 0x62, 0x6c, 0x65];
+
+/// Borrows a fixed name as counted UTF-16; registry calls never write through it.
+/// # Errors
+/// Rejects a name whose byte length does not fit the native 16-bit count.
+#[cfg(not(test))]
+fn counted_name(units: &[u16]) -> Result<wdk_sys::UNICODE_STRING, i32> {
+    let bytes = u16::try_from(size_of_val(units)).map_err(|_| wdk_sys::STATUS_NAME_TOO_LONG)?;
+    Ok(wdk_sys::UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: units.as_ptr().cast_mut(),
+    })
+}
+
+/// Separates a failing status from success or informational completion.
+/// # Errors
+/// Returns the unchanged failing status.
+#[cfg(not(test))]
+const fn accepted(status: i32) -> Result<(), i32> {
+    if status < 0 { Err(status) } else { Ok(()) }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "a misreported persistence effect panics into the test harness that calls these scenarios"
+)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    /// Stand-in key that records when the sequence releases it.
+    struct Key<'a>(&'a Cell<u32>);
+
+    impl Drop for Key<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get().saturating_add(1));
+        }
+    }
+
+    #[test]
+    fn a_key_that_never_opened_has_no_effect() {
+        let attempted = Cell::new(false);
+        let outcome = persist(
+            || Err::<(), _>(-17),
+            |()| {
+                attempted.set(true);
+                Ok(())
+            },
+            |()| {
+                attempted.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, (SaveOutcome::NotSaved, -17));
+        assert!(!attempted.get(), "an unopened key was used");
+    }
+
+    #[test]
+    fn a_failure_after_replacement_starts_is_uncertain() {
+        let released = Cell::new(0);
+        let flushed = Cell::new(false);
+        let rejected = persist(
+            || Ok(Key(&released)),
+            |_| Err(-18),
+            |_| {
+                flushed.set(true);
+                Ok(())
+            },
+        );
+        assert!(!flushed.get(), "a rejected replacement was flushed");
+        assert_eq!((rejected, released.get()), ((SaveOutcome::Unknown, -18), 1));
+        let unflushed = persist(|| Ok(Key(&released)), |_| Ok(()), |_| Err(-19));
+        assert_eq!(
+            (unflushed, released.get()),
+            ((SaveOutcome::Unknown, -19), 2)
+        );
+    }
+
+    #[test]
+    fn only_a_flushed_replacement_is_durable() {
+        let replaced = Cell::new(false);
+        let released = Cell::new(0);
+        let outcome = persist(
+            || Ok(Key(&released)),
+            |_| {
+                replaced.set(true);
+                Ok(())
+            },
+            |_| {
+                assert!(replaced.get() && released.get() == 0, "flush order");
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, (SaveOutcome::Durable, wdk_sys::STATUS_SUCCESS));
+        assert_eq!(released.get(), 1);
     }
 }

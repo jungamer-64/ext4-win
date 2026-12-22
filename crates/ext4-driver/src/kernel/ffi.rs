@@ -361,7 +361,8 @@ pub(crate) use wdk_sys::IoFileObjectType;
 #[cfg(not(test))]
 pub(crate) use wdk_sys::ntddk::{
     ExFreePool, IoGetDeviceAttachmentBaseRef, IoGetDeviceInterfaces, IoGetDeviceObjectPointer,
-    IoGetRelatedDeviceObject, ObReferenceObjectByHandle, ZwCreateFile,
+    IoGetRelatedDeviceObject, ObReferenceObjectByHandle, ZwCreateFile, ZwCreateKey, ZwFlushKey,
+    ZwOpenKey, ZwSetValueKey,
 };
 
 #[cfg(not(test))]
@@ -547,20 +548,4 @@ unsafe extern "system" {
         capacity: u32,
         length: *mut u32,
     ) -> wdk_sys::NTSTATUS;
-    /// Saves and flushes a whole table, retaining the accepted-effect phase on failure.
-    pub(crate) fn ext4win_configuration_save(
-        root: wdk_sys::HANDLE,
-        uuid: *const u16,
-        record: *const u8,
-        length: u32,
-        phase: *mut u32,
-    ) -> wdk_sys::NTSTATUS;
-    /// Establishes durability of a record observed during reconciliation.
-    pub(crate) fn ext4win_configuration_flush(
-        root: wdk_sys::HANDLE,
-        uuid: *const u16,
-    ) -> wdk_sys::NTSTATUS;
-    /// Releases the kernel-only root after all worker and catalog ownership drains.
-    pub(crate) fn ext4win_configuration_close(root: wdk_sys::HANDLE);
-
 }

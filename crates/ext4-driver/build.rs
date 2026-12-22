@@ -47,7 +47,6 @@ const NATIVE_SOURCES: &[&str] = &[
 /// Repository-owned headers consumed by the native driver sources.
 const NATIVE_HEADERS: &[&str] = &[
     "native/requestor_subject.h",
-    "native/configuration_persistence.h",
     "native/cluster_control_capture.h",
     "native/requestor_access.h",
     "native/requestor_buffer.h",

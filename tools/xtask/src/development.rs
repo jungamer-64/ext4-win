@@ -198,10 +198,6 @@ const NATIVE_ORACLES: &[(&str, &str)] = &[
         "native cluster-control WOW64 ABI and requestor handle-reference ownership contract",
     ),
     (
-        "configuration_persistence.tests.c",
-        "native configuration persistence failure contract",
-    ),
-    (
         "device_object_flags.tests.c",
         "native atomic device flag observation without lifecycle mutation",
     ),

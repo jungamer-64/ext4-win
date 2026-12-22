@@ -93,26 +93,3 @@ NTSTATUS ext4win_configuration_read(HANDLE root, const WCHAR *uuid,
     ZwClose(key);
     return status;
 }
-
-#include "configuration_persistence.h"
-
-/* Successful reconciliation establishes durability for the observed whole record. */
-NTSTATUS ext4win_configuration_flush(HANDLE root, const WCHAR *uuid)
-{
-    HANDLE key = NULL;
-    UNICODE_STRING name = {72, 72, (PWCHAR)uuid};
-    NTSTATUS status;
-    PAGED_CODE();
-    status = configuration_key(root, &name, KEY_QUERY_VALUE, FALSE, &key);
-    if (NT_SUCCESS(status)) {
-        status = ZwFlushKey(key);
-        ZwClose(key);
-    }
-    return status;
-}
-
-void ext4win_configuration_close(HANDLE root)
-{
-    PAGED_CODE();
-    ZwClose(root);
-}
