@@ -21,8 +21,21 @@ use crate::disk_format::inode::InodeData;
 use crate::disk_format::orphan::OrphanBlockContext;
 use crate::disk_format::superblock::JournalMode;
 
-/// Supported orphan-file size, measured in filesystem blocks independently of allocator capacity.
-const MAX_ORPHAN_BLOCKS: u64 = 512;
+/// Every block size admits at least this many tracker blocks.
+const MIN_ORPHAN_BLOCK_LIMIT: u64 = 512;
+
+/// Formatting tools choose tracker files of this size without regard to the block size.
+const DEFAULT_ORPHAN_FILE_BYTES: u64 = 2 << 20;
+
+/// Largest supported orphan file in filesystem blocks. The bound keeps a corrupt size from
+/// consuming unbounded mount work and matches the largest tracker other implementations mount.
+fn orphan_block_limit(block_size: BlockSize) -> u64 {
+    DEFAULT_ORPHAN_FILE_BYTES
+        .checked_div(u64::from(block_size.bytes()))
+        .map_or(MIN_ORPHAN_BLOCK_LIMIT, |blocks| {
+            blocks.max(MIN_ORPHAN_BLOCK_LIMIT)
+        })
+}
 
 /// Conservative payload credits for group allocation metadata, extent pruning, inode tables,
 /// the primary superblock and terminal orphan/xattr/inode-bitmap updates.
@@ -689,7 +702,7 @@ impl OrphanFileLayout {
             .bytes()
             .checked_div(block_bytes)
             .ok_or(Error::ArithmeticOverflow)?;
-        if blocks > MAX_ORPHAN_BLOCKS {
+        if blocks > orphan_block_limit(block_size) {
             return Err(Error::OrphanRecoveryLimitExceeded);
         }
         let context = OrphanBlockContext::new(volume.superblock, id, inode.generation());
@@ -752,7 +765,7 @@ impl OrphanFileLayout {
                     .checked_add(1)
                     .ok_or(Error::ArithmeticOverflow)?;
                 if allocation_items
-                    > MAX_ORPHAN_BLOCKS
+                    > orphan_block_limit(block_size)
                         .checked_mul(2)
                         .ok_or(Error::ArithmeticOverflow)?
                 {
@@ -933,6 +946,24 @@ mod tests {
             _ => None,
         };
         Superblock::parse_orphan_cleanup(&PRIMARY.ok_or(Error::DeviceRange)?)
+    }
+
+    /// A 2 MiB tracker is admitted at every block size, and 512 blocks where that is larger.
+    ///
+    /// # Errors
+    /// Propagates rejected block sizes.
+    ///
+    /// # Panics
+    /// Fails if a limit differs from the independently computed count.
+    #[test]
+    fn default_sized_trackers_fit_every_block_size() -> Result<()> {
+        for (log_size, blocks) in [(0, 2048), (1, 1024), (2, 512), (6, 512)] {
+            assert_eq!(
+                orphan_block_limit(BlockSize::from_superblock_log(log_size)?),
+                blocks
+            );
+        }
+        Ok(())
     }
 
     /// Compares the compacted prefix with a general release, including an empty prefix.
