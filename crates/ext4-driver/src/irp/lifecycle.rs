@@ -78,13 +78,19 @@ impl ActiveIrp<'_> {
     /// Rejects a nonkernel requestor with `AccessDenied`. If the kernel-mode constant
     /// itself cannot be represented, returns `InternalInvariantViolation`.
     pub(crate) fn require_kernel_requestor(&self) -> DriverResult<()> {
-        let kernel = wdk_sys::KPROCESSOR_MODE::try_from(wdk_sys::_MODE::KernelMode)
-            .map_err(|_| DriverError::InternalInvariantViolation)?;
-        if self.requestor_mode() == kernel {
+        if self.is_kernel_requestor()? {
             Ok(())
         } else {
             Err(DriverError::AccessDenied)
         }
+    }
+    /// Whether a kernel component issued this request in kernel mode.
+    /// # Errors
+    /// Returns `InternalInvariantViolation` if the kernel-mode constant cannot be represented.
+    fn is_kernel_requestor(&self) -> DriverResult<bool> {
+        let kernel = wdk_sys::KPROCESSOR_MODE::try_from(wdk_sys::_MODE::KernelMode)
+            .map_err(|_| DriverError::InternalInvariantViolation)?;
+        Ok(self.requestor_mode() == kernel)
     }
     /// Copies the requestor mode retained unchanged through dispatch and capture.
     #[expect(

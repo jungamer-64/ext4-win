@@ -285,12 +285,6 @@ unsafe extern "system" {
     ) -> wdk_sys::NTSTATUS;
     /// Consumes the subject; raised-IRQL cancellation defers token retirement to its retained worker.
     pub(crate) fn ext4win_subject_release(subject: wdk_sys::PVOID);
-    /// Captures notification traversal authority from the active IRP.
-    pub(crate) fn ext4win_notification_subject_capture(
-        device: wdk_sys::PDEVICE_OBJECT,
-        irp: wdk_sys::PIRP,
-        output: *mut wdk_sys::PVOID,
-    ) -> wdk_sys::NTSTATUS;
     /// Consumes a captured subject and transfers its token/pool ownership to FsRtl.
     pub(crate) fn ext4win_subject_transfer_notification(
         subject: wdk_sys::PVOID,
@@ -414,12 +408,14 @@ unsafe extern "system" {
         descriptor: wdk_sys::PSECURITY_DESCRIPTOR,
     ) -> u8;
 
-    /// Copies effective user/primary-group SIDs while retaining and locking the captured subject.
-    pub(crate) fn ext4win_quota_query_subject(
+    /// Copies the effective user SID of the thread that issued the IRP.
+    /// # Safety
+    /// Call from the dispatch that retains the live IRP, with 68 writable bytes at `sid` and a
+    /// writable `length`. No pointer is retained.
+    pub(crate) fn ext4win_requestor_user_sid(
         irp: wdk_sys::PIRP,
         sid: *mut u8,
         length: *mut wdk_sys::ULONG,
-        require_sid: wdk_sys::BOOLEAN,
     ) -> wdk_sys::NTSTATUS;
     /// Snapshots the original quota-setting input before the IRP is queued.
     /// # Safety

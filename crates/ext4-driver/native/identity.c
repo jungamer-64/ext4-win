@@ -2,34 +2,31 @@
 
 #include "requestor_subject.h"
 
-/* Capture only the authority this request needs. A privileged request has no SID
- * restriction; every other user-mode enumeration is confined to its effective SID. */
+/* Copies the complete effective user SID of the thread that issued this IRP. Success always
+ * writes a SID; Rust decides which requestors are confined to one. */
 NTSTATUS NTAPI
-ext4win_quota_query_subject(PIRP irp, PUCHAR sid, PULONG length, BOOLEAN require_sid)
+ext4win_requestor_user_sid(PIRP irp, PUCHAR sid, PULONG length)
 {
     SECURITY_SUBJECT_CONTEXT subject;
     PTOKEN_USER user = NULL;
     NTSTATUS status;
     *length = 0;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) { return STATUS_INVALID_DEVICE_STATE; }
-    if (irp->RequestorMode == KernelMode) { return STATUS_SUCCESS; }
     status = ext4win_capture_irp_subject(irp, &subject);
     if (!NT_SUCCESS(status)) { return status; }
-    if (require_sid || !ext4win_subject_has_privilege(&subject, SE_MANAGE_VOLUME_PRIVILEGE)) {
-        SeLockSubjectContext(&subject);
-        status = SeQueryInformationToken(SeQuerySubjectContextToken(&subject),
-            TokenUser, (PVOID *)&user);
-        if (NT_SUCCESS(status)) {
-            if (!RtlValidSid(user->User.Sid) || RtlLengthSid(user->User.Sid) > 68) {
-                status = STATUS_INVALID_SID;
-            } else {
-                *length = RtlLengthSid(user->User.Sid);
-                RtlCopyMemory(sid, user->User.Sid, *length);
-            }
+    SeLockSubjectContext(&subject);
+    status = SeQueryInformationToken(SeQuerySubjectContextToken(&subject),
+        TokenUser, (PVOID *)&user);
+    if (NT_SUCCESS(status)) {
+        if (!RtlValidSid(user->User.Sid) || RtlLengthSid(user->User.Sid) > 68) {
+            status = STATUS_INVALID_SID;
+        } else {
+            *length = RtlLengthSid(user->User.Sid);
+            RtlCopyMemory(sid, user->User.Sid, *length);
         }
-        if (user != NULL) { ExFreePool(user); }
-        SeUnlockSubjectContext(&subject);
+        ExFreePool(user);
     }
+    SeUnlockSubjectContext(&subject);
     SeReleaseSubjectContext(&subject);
     return status;
 }

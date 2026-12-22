@@ -26,16 +26,16 @@ enum NotificationTraversalAuthority {
 }
 
 impl NotificationSubject {
-    /// Captures traversal authority before queueing. A successful null context means bypass,
-    /// not a missing or failed token capture.
+    /// Captures traversal authority before queueing. A requestor holding the change-notify
+    /// privilege, as every kernel requestor does, bypasses traversal; any other keeps its tokens.
     /// # Safety
     /// The active dispatch must retain the device and IRP through this call.
     /// # Errors
-    /// Preserves a failed native status in `SecurityCheckFailed`. Host tests cannot capture a
-    /// requestor and return `NotSupported`.
+    /// Preserves a failed native status in `SecurityCheckFailed`; a check that did not complete
+    /// never grants bypass. Host tests cannot capture a requestor and return `NotSupported`.
     #[expect(
         unsafe_code,
-        reason = "the native notification helper borrows the live IRP and device and returns either a token context or a null bypass marker"
+        reason = "the native privilege check and token capture borrow the live IRP and device"
     )]
     pub(crate) unsafe fn capture(
         device: KernelDevice,
@@ -43,26 +43,24 @@ impl NotificationSubject {
     ) -> DriverResult<Self> {
         #[cfg(not(test))]
         {
-            let mut native = core::ptr::null_mut();
             let status = unsafe {
-                // SAFETY: Active dispatch retains the device and IRP. The output is local.
-                super::ffi::ext4win_notification_subject_capture(
-                    device.as_ptr(),
+                // SAFETY: Active dispatch retains the IRP on its issuing thread.
+                super::ffi::ext4win_require_requestor_privilege(
                     irp.as_ptr(),
-                    &raw mut native,
+                    wdk_sys::SE_CHANGE_NOTIFY_PRIVILEGE,
                 )
             };
-            if status < 0 {
-                return Err(DriverError::SecurityCheckFailed(status));
-            }
-            Ok(Self {
-                authority: match NonNull::new(native) {
-                    Some(native) => {
-                        NotificationTraversalAuthority::Traverse(CapturedSubject { native })
-                    }
-                    None => NotificationTraversalAuthority::Bypass,
-                },
-            })
+            let authority = match status {
+                wdk_sys::STATUS_PRIVILEGE_NOT_HELD => {
+                    NotificationTraversalAuthority::Traverse(unsafe {
+                        // SAFETY: The caller retains the device and IRP through this call.
+                        CapturedSubject::capture(device, irp)
+                    }?)
+                }
+                status if status < 0 => return Err(DriverError::SecurityCheckFailed(status)),
+                _ => NotificationTraversalAuthority::Bypass,
+            };
+            Ok(Self { authority })
         }
         #[cfg(test)]
         {
@@ -104,6 +102,30 @@ struct CapturedSubject {
 
 #[cfg(not(test))]
 impl CapturedSubject {
+    /// Retains the effective tokens of the IRP's requestor.
+    /// # Safety
+    /// The active dispatch must retain the device and IRP through this call.
+    /// # Errors
+    /// Preserves a failed native status in `SecurityCheckFailed`. Success without a context is
+    /// an `InternalInvariantViolation`.
+    #[expect(
+        unsafe_code,
+        reason = "native capture retains tokens and a device-referenced release work item"
+    )]
+    unsafe fn capture(device: KernelDevice, irp: NonNull<wdk_sys::IRP>) -> DriverResult<Self> {
+        let mut native = core::ptr::null_mut();
+        let status = unsafe {
+            // SAFETY: Active dispatch retains the device and IRP. The output is local.
+            super::ffi::ext4win_subject_capture(device.as_ptr(), irp.as_ptr(), &raw mut native)
+        };
+        if status < 0 {
+            return Err(DriverError::SecurityCheckFailed(status));
+        }
+        Ok(Self {
+            native: NonNull::new(native).ok_or(DriverError::InternalInvariantViolation)?,
+        })
+    }
+
     /// Borrows the context prefix, which stays valid until this owner drops.
     const fn context(&self) -> *mut wdk_sys::SECURITY_SUBJECT_CONTEXT {
         self.native.as_ptr().cast()
@@ -136,11 +158,10 @@ impl RequestorSubject {
     /// # Safety
     /// The active dispatch must retain the device and IRP through this call.
     /// # Errors
-    /// A native failure becomes `SecurityCheckFailed`. Unlike notification bypass, a successful
-    /// null output violates this capture contract. The host stub returns `NotSupported`.
+    /// Propagates token capture failure. The host stub returns `NotSupported`.
     #[expect(
         unsafe_code,
-        reason = "native capture retains tokens and a device-referenced release work item"
+        reason = "token capture and the requestor-mode read both borrow the IRP retained by dispatch"
     )]
     pub(crate) unsafe fn capture(
         _device: KernelDevice,
@@ -148,21 +169,10 @@ impl RequestorSubject {
     ) -> DriverResult<Self> {
         #[cfg(not(test))]
         {
-            let mut native = core::ptr::null_mut();
-            let status = unsafe {
-                // SAFETY: Active dispatch retains the device and IRP. The output is local.
-                super::ffi::ext4win_subject_capture(
-                    _device.as_ptr(),
-                    _irp.as_ptr(),
-                    &raw mut native,
-                )
-            };
-            if status < 0 {
-                return Err(DriverError::SecurityCheckFailed(status));
-            }
-            let subject = CapturedSubject {
-                native: NonNull::new(native).ok_or(DriverError::InternalInvariantViolation)?,
-            };
+            let subject = unsafe {
+                // SAFETY: The caller retains the device and IRP through this call.
+                CapturedSubject::capture(_device, _irp)
+            }?;
             let kernel = wdk_sys::KPROCESSOR_MODE::try_from(wdk_sys::_MODE::KernelMode)
                 .map_err(|_| DriverError::InternalInvariantViolation)?;
             let mode = unsafe {

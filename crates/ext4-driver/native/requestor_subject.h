@@ -24,25 +24,22 @@ static NTSTATUS ext4win_capture_irp_subject(PIRP irp, PSECURITY_SUBJECT_CONTEXT 
     return STATUS_SUCCESS;
 }
 
-static BOOLEAN ext4win_subject_has_privilege(PSECURITY_SUBJECT_CONTEXT subject, ULONG privilege)
-{
-    PRIVILEGE_SET required = {0};
-    required.PrivilegeCount = 1;
-    required.Control = PRIVILEGE_SET_ALL_NECESSARY;
-    required.Privilege[0].Luid = RtlConvertUlongToLuid(privilege);
-    return SePrivilegeCheck(&required, subject, UserMode);
-}
-
+/* STATUS_PRIVILEGE_NOT_HELD alone reports a completed check that failed. A kernel requestor
+ * holds every privilege. */
 NTSTATUS NTAPI ext4win_require_requestor_privilege(PIRP irp, ULONG privilege)
 {
     SECURITY_SUBJECT_CONTEXT subject;
     NTSTATUS status;
     BOOLEAN allowed;
+    PRIVILEGE_SET required = {0};
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) { return STATUS_INVALID_DEVICE_STATE; }
     if (irp->RequestorMode == KernelMode) { return STATUS_SUCCESS; }
     status = ext4win_capture_irp_subject(irp, &subject);
     if (!NT_SUCCESS(status)) { return status; }
-    allowed = ext4win_subject_has_privilege(&subject, privilege);
+    required.PrivilegeCount = 1;
+    required.Control = PRIVILEGE_SET_ALL_NECESSARY;
+    required.Privilege[0].Luid = RtlConvertUlongToLuid(privilege);
+    allowed = SePrivilegeCheck(&required, &subject, UserMode);
     SeReleaseSubjectContext(&subject);
     return allowed ? STATUS_SUCCESS : STATUS_PRIVILEGE_NOT_HELD;
 }
@@ -65,36 +62,29 @@ static VOID ext4win_subject_release_worker(PDEVICE_OBJECT device, PVOID context)
     ext4win_subject_destroy((PEXT4WIN_REQUESTOR_SUBJECT)context);
 }
 
-/* Consumes the captured token references, transferring them to the pool context on success. */
-static NTSTATUS ext4win_subject_retain(PDEVICE_OBJECT device, PSECURITY_SUBJECT_CONTEXT captured,
-    PVOID *output)
-{
-    PEXT4WIN_REQUESTOR_SUBJECT subject;
-    subject = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*subject), 'sR4E');
-    if (subject == NULL) {
-        SeReleaseSubjectContext(captured);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    subject->ReleaseWork = IoAllocateWorkItem(device);
-    if (subject->ReleaseWork == NULL) {
-        ExFreePool(subject);
-        SeReleaseSubjectContext(captured);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    subject->Subject = *captured;
-    *output = subject;
-    return STATUS_SUCCESS;
-}
-
 NTSTATUS NTAPI ext4win_subject_capture(PDEVICE_OBJECT device, PIRP irp, PVOID *output)
 {
     SECURITY_SUBJECT_CONTEXT captured;
+    PEXT4WIN_REQUESTOR_SUBJECT subject;
     NTSTATUS status;
     *output = NULL;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) { return STATUS_INVALID_DEVICE_STATE; }
     status = ext4win_capture_irp_subject(irp, &captured);
     if (!NT_SUCCESS(status)) { return status; }
-    return ext4win_subject_retain(device, &captured, output);
+    subject = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*subject), 'sR4E');
+    if (subject == NULL) {
+        SeReleaseSubjectContext(&captured);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    subject->ReleaseWork = IoAllocateWorkItem(device);
+    if (subject->ReleaseWork == NULL) {
+        ExFreePool(subject);
+        SeReleaseSubjectContext(&captured);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    subject->Subject = captured;
+    *output = subject;
+    return STATUS_SUCCESS;
 }
 
 VOID ext4win_subject_release(PVOID context)
@@ -105,23 +95,6 @@ VOID ext4win_subject_release(PVOID context)
     } else {
         IoQueueWorkItem(subject->ReleaseWork, ext4win_subject_release_worker, DelayedWorkQueue, subject);
     }
-}
-
-/* NULL on success means the original requestor acquired traversal bypass authority. */
-NTSTATUS NTAPI ext4win_notification_subject_capture(PDEVICE_OBJECT device, PIRP irp, PVOID *output)
-{
-    SECURITY_SUBJECT_CONTEXT captured;
-    NTSTATUS status;
-    *output = NULL;
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) { return STATUS_INVALID_DEVICE_STATE; }
-    if (irp->RequestorMode == KernelMode) { return STATUS_SUCCESS; }
-    status = ext4win_capture_irp_subject(irp, &captured);
-    if (!NT_SUCCESS(status)) { return status; }
-    if (ext4win_subject_has_privilege(&captured, SE_CHANGE_NOTIFY_PRIVILEGE)) {
-        SeReleaseSubjectContext(&captured);
-        return STATUS_SUCCESS;
-    }
-    return ext4win_subject_retain(device, &captured, output);
 }
 
 /* Preparation/cancellation retain the work item. FsRtl takes only the pool allocation

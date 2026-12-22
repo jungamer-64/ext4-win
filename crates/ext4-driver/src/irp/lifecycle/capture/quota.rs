@@ -211,7 +211,7 @@ impl PreparedQueryQuota {
             .current_stack()
             .and_then(|stack| stack.query_quota())
             .map_err(IrpCompletion::from_error)?;
-        let authority = capture_subject(target, false)?;
+        let authority = query_authority(target)?;
         let selection = capture_selection(target, &stack)?;
         let reply_bound = match &selection {
             QuotaSelection::List(list) if !stack.single => list
@@ -237,21 +237,32 @@ impl PreparedQueryQuota {
     }
 }
 
-/// Reads the issuing thread's privilege or effective user SID before dispatch returns.
+/// Grants volume-wide visibility only to a requestor that holds the volume-management privilege,
+/// as every kernel requestor does. Anyone else sees the record of their own SID.
 ///
 /// # Errors
-/// Propagates native subject/identity failure, including a SID that could not be copied.
+/// Propagates a privilege check that could not complete and any failure to read the SID.
+fn query_authority(target: &ActiveIrp<'_>) -> Result<QuotaQueryAuthority, IrpCompletion> {
+    match requestor_privilege_status(target, wdk_sys::SE_MANAGE_VOLUME_PRIVILEGE) {
+        wdk_sys::STATUS_PRIVILEGE_NOT_HELD => {
+            requestor_user_sid(target).map(QuotaQueryAuthority::Own)
+        }
+        status => ensure_native_success(status).map(|()| QuotaQueryAuthority::Volume),
+    }
+}
+
+/// Reads the issuing thread's effective user SID before dispatch returns.
+///
+/// # Errors
+/// Propagates native token failure and rejects an incomplete SID, including an empty one.
 #[cfg_attr(
     not(test),
     expect(
         unsafe_code,
-        reason = "the issuing IRP and two output buffers remain owned until the native subject snapshot returns"
+        reason = "the issuing IRP and two output buffers remain owned until the native token snapshot returns"
     )
 )]
-fn capture_subject(
-    _target: &ActiveIrp<'_>,
-    _require_sid: bool,
-) -> Result<QuotaQueryAuthority, IrpCompletion> {
+fn requestor_user_sid(_target: &ActiveIrp<'_>) -> Result<Sid, IrpCompletion> {
     #[cfg(not(test))]
     {
         let mut sid = [0; MAX_SID];
@@ -259,28 +270,19 @@ fn capture_subject(
         let status = unsafe {
             // SAFETY: The active IRP retains the dispatch context, and the native routine
             // may write at most MAX_SID bytes and one ULONG to local driver storage.
-            ffi::ext4win_quota_query_subject(
-                _target.irp.as_ptr(),
-                sid.as_mut_ptr(),
-                &raw mut length,
-                u8::from(_require_sid),
-            )
+            ffi::ext4win_requestor_user_sid(_target.irp.as_ptr(), sid.as_mut_ptr(), &raw mut length)
         };
         ensure_native_success(status)?;
-        if length == 0 {
-            return Ok(QuotaQueryAuthority::Volume);
-        }
         let length = usize::try_from(length).map_err(|_| invalid_sid())?;
-        decode_sid(sid.get(..length).ok_or_else(invalid_sid)?).map(QuotaQueryAuthority::Own)
+        decode_sid(sid.get(..length).ok_or_else(invalid_sid)?)
     }
     #[cfg(test)]
-    Sid::unix(1, 1000)
-        .map(QuotaQueryAuthority::Own)
-        .map_err(|_| invalid_sid())
+    Sid::unix(1, 1000).map_err(|_| invalid_sid())
 }
 
 /// Retains the requestor SID only for capacity queries that use a per-user quota.
-/// Volume-wide authority and queries unrelated to space accounting need no SID.
+/// Kernel requestors and queries unrelated to space accounting need no SID. A user is held to their
+/// own quota here even with the volume-management privilege.
 ///
 /// # Errors
 /// Returns query class, volume dispatch or requestor token capture failures.
@@ -300,10 +302,13 @@ pub(super) fn capacity_subject(target: &ActiveIrp<'_>) -> Result<Option<Sid>, Ir
     {
         return Ok(None);
     }
-    match capture_subject(target, true)? {
-        QuotaQueryAuthority::Own(sid) => Ok(Some(sid)),
-        QuotaQueryAuthority::Volume => Ok(None),
+    if target
+        .is_kernel_requestor()
+        .map_err(IrpCompletion::from_error)?
+    {
+        return Ok(None);
     }
+    requestor_user_sid(target).map(Some)
 }
 
 /// Snapshots the selected I/O Manager-owned selector before it leaves the dispatch stack.

@@ -12,7 +12,6 @@
 #define STATUS_PRIVILEGE_NOT_HELD (-5)
 #define KernelMode 0
 #define UserMode 1
-#define SE_CHANGE_NOTIFY_PRIVILEGE 23
 #define SE_MANAGE_VOLUME_PRIVILEGE 28
 #define PRIVILEGE_SET_ALL_NECESSARY 1
 #define NT_SUCCESS(status) ((status) >= 0)
@@ -49,7 +48,7 @@ typedef struct { PIO_WORKITEM_ROUTINE routine; PVOID context; } IO_WORKITEM, *PI
 static DEVICE_OBJECT device;
 static int irql, pools, works, subjects, fail_pool, fail_work;
 static const unsigned caller_token = 99;
-static int traversal_privilege, management_privilege;
+static int management_privilege;
 static PETHREAD current_thread;
 static PEPROCESS current_process;
 static PIO_WORKITEM queued;
@@ -67,11 +66,8 @@ static BOOLEAN SePrivilegeCheck(PRIVILEGE_SET *required, PSECURITY_SUBJECT_CONTE
     assert(required->PrivilegeCount == 1 && required->Control == PRIVILEGE_SET_ALL_NECESSARY);
     if (subject->token == caller_token) { return TRUE; }
     assert(subject->token == 77);
-    switch (required->Privilege[0].Luid) {
-    case SE_CHANGE_NOTIFY_PRIVILEGE: return traversal_privilege;
-    case SE_MANAGE_VOLUME_PRIVILEGE: return management_privilege;
-    default: assert(0); return 0;
-    }
+    assert(required->Privilege[0].Luid == SE_MANAGE_VOLUME_PRIVILEGE);
+    return management_privilege;
 }
 static PVOID ExAllocatePool2(int flags, size_t bytes, unsigned tag)
 {
@@ -138,19 +134,19 @@ int main(void)
     assert(subjects == 0 && works == 0 && pools == 0);
 
     request.RequestorMode = 2;
-    assert(ext4win_notification_subject_capture(&device, &request, &subject) == STATUS_INVALID_PARAMETER);
+    assert(ext4win_subject_capture(&device, &request, &subject) == STATUS_INVALID_PARAMETER);
     assert(subject == NULL && subjects == 0 && pools == 0);
     request.RequestorMode = KernelMode;
-    assert(ext4win_notification_subject_capture(&device, &request, &subject) == STATUS_SUCCESS);
-    assert(subject == NULL && subjects == 0 && works == 0);
+    assert(ext4win_require_requestor_privilege(&request, SE_MANAGE_VOLUME_PRIVILEGE) == STATUS_SUCCESS);
+    assert(subjects == 0);
     request.RequestorMode = UserMode;
     request.Tail.Overlay.Thread = NULL;
-    assert(ext4win_notification_subject_capture(&device, &request, &subject) == STATUS_INVALID_DEVICE_STATE);
+    assert(ext4win_subject_capture(&device, &request, &subject) == STATUS_INVALID_DEVICE_STATE);
     assert(ext4win_require_requestor_privilege(&request, SE_MANAGE_VOLUME_PRIVILEGE)
         == STATUS_INVALID_DEVICE_STATE);
     request.Tail.Overlay.Thread = &thread;
     request.process = &unrelated;
-    assert(ext4win_notification_subject_capture(&device, &request, &subject) == STATUS_INVALID_DEVICE_STATE);
+    assert(ext4win_subject_capture(&device, &request, &subject) == STATUS_INVALID_DEVICE_STATE);
     assert(subject == NULL && subjects == 0);
     request.process = &process;
     assert(ext4win_require_requestor_privilege(&request, SE_MANAGE_VOLUME_PRIVILEGE)
@@ -162,22 +158,13 @@ int main(void)
     assert(ext4win_require_requestor_privilege(&request, SE_MANAGE_VOLUME_PRIVILEGE)
         == STATUS_INVALID_DEVICE_STATE);
     assert(ext4win_subject_capture(&device, &request, &subject) == STATUS_INVALID_DEVICE_STATE);
-    assert(ext4win_notification_subject_capture(&device, &request, &subject) == STATUS_INVALID_DEVICE_STATE);
     assert(subject == NULL && subjects == 0 && works == 0 && pools == 0);
     current_thread = &thread;
     thread.token = 77;
 
     management_privilege = 1;
     assert(ext4win_require_requestor_privilege(&request, SE_MANAGE_VOLUME_PRIVILEGE) == STATUS_SUCCESS);
-    traversal_privilege = 1;
-    assert(ext4win_notification_subject_capture(&device, &request, &subject) == STATUS_SUCCESS);
-    assert(subject == NULL && subjects == 0 && works == 0);
-    traversal_privilege = 0;
-    fail_pool = 1;
-    assert(ext4win_notification_subject_capture(&device, &request, &subject) == STATUS_INSUFFICIENT_RESOURCES);
-    assert(subject == NULL && subjects == 0 && works == 0);
-    fail_pool = 0;
-    assert(ext4win_notification_subject_capture(&device, &request, &subject) == STATUS_SUCCESS);
+    assert(ext4win_subject_capture(&device, &request, &subject) == STATUS_SUCCESS);
     {
         PSECURITY_SUBJECT_CONTEXT transferred = ext4win_subject_transfer_notification(subject);
         assert(transferred == (PSECURITY_SUBJECT_CONTEXT)pool && transferred->token == 77);
@@ -185,17 +172,6 @@ int main(void)
         /* FsRtl alone now consumes the context and the matching pool allocation. */
         SeReleaseSubjectContext(transferred);
         ExFreePool(transferred);
-    }
-    assert(subjects == 0 && works == 0 && pools == 0);
-    assert(ext4win_notification_subject_capture(&device, &request, &subject) == STATUS_SUCCESS);
-    irql = DISPATCH_LEVEL;
-    ext4win_subject_release(subject);
-    assert(subjects == 1 && works == 1 && pools == 1 && queued != NULL);
-    irql = PASSIVE_LEVEL;
-    {
-        PIO_WORKITEM owner = queued;
-        queued = NULL;
-        owner->routine(&device, owner->context);
     }
     assert(subjects == 0 && works == 0 && pools == 0);
     return 0;
