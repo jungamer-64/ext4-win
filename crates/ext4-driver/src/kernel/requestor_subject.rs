@@ -1,6 +1,8 @@
 //! Effective requestor tokens retained through queued authorization or FsRtl watch ownership.
 
 use crate::kernel::status::{DriverError, DriverResult};
+#[cfg(not(test))]
+use crate::security_descriptor::LockedSubject;
 use crate::security_descriptor::SecurityDescriptorRef;
 use crate::state::KernelDevice;
 use core::ptr::NonNull;
@@ -20,7 +22,7 @@ enum NotificationTraversalAuthority {
     /// The original subject has traversal bypass authority.
     Bypass,
     /// Tokens remain owned through cancellation or consuming FsRtl registration.
-    Traverse(RequestorSubject),
+    Traverse(CapturedSubject),
 }
 
 impl NotificationSubject {
@@ -56,7 +58,7 @@ impl NotificationSubject {
             Ok(Self {
                 authority: match NonNull::new(native) {
                     Some(native) => {
-                        NotificationTraversalAuthority::Traverse(RequestorSubject { native })
+                        NotificationTraversalAuthority::Traverse(CapturedSubject { native })
                     }
                     None => NotificationTraversalAuthority::Bypass,
                 },
@@ -91,13 +93,42 @@ impl NotificationSubject {
     }
 }
 
-/// The original requestor's token references, retained until authorization or cancellation.
+/// Unique owner of captured token references.
 /// Native release owns a device-referenced work item when cancellation runs above PASSIVE_LEVEL.
+#[cfg(not(test))]
+#[derive(Debug)]
+struct CapturedSubject {
+    /// Native allocation that begins with its `SECURITY_SUBJECT_CONTEXT`.
+    native: NonNull<core::ffi::c_void>,
+}
+
+#[cfg(not(test))]
+impl CapturedSubject {
+    /// Borrows the context prefix, which stays valid until this owner drops.
+    const fn context(&self) -> *mut wdk_sys::SECURITY_SUBJECT_CONTEXT {
+        self.native.as_ptr().cast()
+    }
+}
+
+/// Mode that issued the request, which decides whether replacing a target needs token rights.
+#[cfg(not(test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RequestorTrust {
+    /// A kernel component may replace any target that the namespace operation resolved.
+    Kernel,
+    /// The captured token must hold the rights to remove and modify the target.
+    User,
+}
+
+/// The original requestor's token references, retained until authorization or cancellation.
 #[derive(Debug)]
 pub(crate) struct RequestorSubject {
-    /// Unique native context for bounded namespace checks and consuming release.
+    /// Tokens for bounded namespace checks.
     #[cfg(not(test))]
-    native: core::ptr::NonNull<core::ffi::c_void>,
+    subject: CapturedSubject,
+    /// Mode of the IRP from which the tokens were captured.
+    #[cfg(not(test))]
+    trust: RequestorTrust,
 }
 
 impl RequestorSubject {
@@ -129,8 +160,22 @@ impl RequestorSubject {
             if status < 0 {
                 return Err(DriverError::SecurityCheckFailed(status));
             }
-            Ok(Self {
+            let subject = CapturedSubject {
                 native: NonNull::new(native).ok_or(DriverError::InternalInvariantViolation)?,
+            };
+            let kernel = wdk_sys::KPROCESSOR_MODE::try_from(wdk_sys::_MODE::KernelMode)
+                .map_err(|_| DriverError::InternalInvariantViolation)?;
+            let mode = unsafe {
+                // SAFETY: Active dispatch retains this IRP, and its requestor mode is stable.
+                (*_irp.as_ptr()).RequestorMode
+            };
+            Ok(Self {
+                subject,
+                trust: if mode == kernel {
+                    RequestorTrust::Kernel
+                } else {
+                    RequestorTrust::User
+                },
             })
         }
         #[cfg(test)]
@@ -160,76 +205,24 @@ impl RequestorSubject {
         }
         #[cfg(not(test))]
         {
-            use super::ffi;
             use ext4_security::AccessDecision;
-            let user = wdk_sys::KPROCESSOR_MODE::try_from(wdk_sys::_MODE::UserMode)
-                .map_err(|_| DriverError::InternalInvariantViolation)?;
-            let mapping = unsafe {
-                // SAFETY: The kernel owns this immutable file mapping throughout stat evaluation.
-                ffi::IoGetFileObjectGenericMapping()
-            };
-            let context = self
-                .native
-                .as_ptr()
-                .cast::<wdk_sys::SECURITY_SUBJECT_CONTEXT>();
             let link_rights = match _parent {
                 Some(parent) if self.permits_change(parent, Some(_descriptor))? => wdk_sys::DELETE,
                 _ => 0,
             };
-            unsafe {
-                // SAFETY: The native subject begins with this context, retained until this request drops.
-                ffi::SeLockSubjectContext(context);
-            }
-            let result = ext4_security::evaluate_access(
+            let locked = unsafe {
+                // SAFETY: This request retains the subject beyond the probe sequence, and the
+                // directory check above released its own lock.
+                LockedSubject::lock(self.subject.context())
+            };
+            let decision = ext4_security::evaluate_access(
                 ext4_security::MAXIMUM_ALLOWED,
                 link_rights,
                 |wanted, previous| {
-                    let prepared = _descriptor.prepare(wanted)?;
-                    let mut granted = 0;
-                    let mut status = wdk_sys::STATUS_ACCESS_DENIED;
-                    let mut privileges = core::ptr::null_mut();
-                    let allowed = unsafe {
-                        // SAFETY: The descriptor owner, locked subject and private outputs remain live for this probe.
-                        ffi::SeAccessCheck(
-                            prepared.as_ptr(),
-                            context,
-                            1,
-                            wanted,
-                            previous,
-                            &raw mut privileges,
-                            mapping,
-                            user,
-                            &raw mut granted,
-                            &raw mut status,
-                        )
-                    };
-                    if !privileges.is_null() {
-                        unsafe {
-                            // SAFETY: SeAccessCheck returned this set. A query never transfers privileges to a handle.
-                            ffi::SeFreePrivileges(privileges);
-                        }
-                    }
-                    if allowed != 0 && granted & wanted == wanted {
-                        Ok(AccessDecision::Granted(granted))
-                    } else if allowed == 0
-                        && matches!(
-                            status,
-                            wdk_sys::STATUS_ACCESS_DENIED | wdk_sys::STATUS_PRIVILEGE_NOT_HELD
-                        )
-                    {
-                        Ok(AccessDecision::Denied(status))
-                    } else if status < 0 {
-                        Err(DriverError::SecurityCheckFailed(status))
-                    } else {
-                        Err(DriverError::InternalInvariantViolation)
-                    }
+                    locked.check_user_access(&_descriptor.prepare(wanted)?, wanted, previous)
                 },
-            );
-            unsafe {
-                // SAFETY: All candidate paths converge here while the retained subject is still owned.
-                ffi::SeUnlockSubjectContext(context);
-            }
-            Ok(match result? {
+            )?;
+            Ok(match decision {
                 AccessDecision::Granted(mask) => mask,
                 AccessDecision::Denied(_) => 0,
             })
@@ -270,11 +263,12 @@ impl RequestorSubject {
     ) -> DriverResult<bool> {
         unsafe {
             // SAFETY: This synchronous actor turn owns the captured subject, with no native lock held.
-            parent.permits_directory_change(self.native.as_ptr().cast(), child)
+            parent.permits_directory_change(self.subject.context(), child)
         }
     }
 
-    /// Requires attribute-write access to the exact replacement descriptor using the captured subject.
+    /// Requires attribute-write access to the exact replacement descriptor using the captured
+    /// subject. A kernel requestor is not constrained.
     /// # Errors
     /// Propagates descriptor preparation or native access-check failure before namespace changes.
     /// Host fixtures return `NotSupported`.
@@ -291,82 +285,57 @@ impl RequestorSubject {
     ) -> DriverResult<()> {
         #[cfg(not(test))]
         {
+            use ext4_security::AccessDecision;
+            if self.trust == RequestorTrust::Kernel {
+                return Ok(());
+            }
             let prepared = _descriptor.prepare(wdk_sys::FILE_WRITE_ATTRIBUTES)?;
-            let status = unsafe {
-                // SAFETY: This owner retains its native subject; the descriptor owner retains all encoded bytes.
-                super::ffi::ext4win_subject_write_attributes(
-                    self.native.as_ptr(),
-                    prepared.as_ptr(),
-                )
-            };
-            if status < 0 {
-                Err(DriverError::SecurityCheckFailed(status))
-            } else {
-                Ok(())
+            let decision = unsafe {
+                // SAFETY: This request retains its unlocked subject beyond the statement-scoped lock.
+                LockedSubject::lock(self.subject.context())
+            }
+            .check_user_access(&prepared, wdk_sys::FILE_WRITE_ATTRIBUTES, 0)?;
+            match decision {
+                AccessDecision::Granted(_) => Ok(()),
+                AccessDecision::Denied(status) => Err(DriverError::SecurityCheckFailed(status)),
             }
         }
         #[cfg(test)]
         Err(DriverError::NotSupported)
     }
-}
 
-#[cfg(not(test))]
-impl RequestorSubject {
-    /// Requires deletion authority for the different inode selected for namespace replacement.
+    /// Requires authority to remove the different inode selected for namespace replacement.
     /// Same-inode link operations do not consume this authority.
+    ///
+    /// The ext4 parent directory alone decides removal for a user: projected descriptors never
+    /// carry `DELETE` or `FILE_DELETE_CHILD`, and such a right would bypass the sticky-directory
+    /// owner rule. A kernel requestor is not constrained.
     /// # Errors
-    /// Returns descriptor preparation failure or the captured subject's native denial.
-    #[expect(
-        unsafe_code,
-        reason = "the replacement check passes the retained native subject and raw security descriptors to the native access-check boundary"
-    )]
+    /// Denies a user without parent write and search rights, or without the owner match that a
+    /// sticky directory requires. Native failures propagate. Host fixtures return `NotSupported`.
     pub(crate) fn require_replacement(
         &self,
         target: SecurityDescriptorRef<'_>,
         parent: SecurityDescriptorRef<'_>,
     ) -> DriverResult<()> {
-        let target_image = target.prepare(wdk_sys::DELETE)?;
-        let parent_image = parent.prepare(wdk_sys::FILE_DELETE_CHILD)?;
-        let status = unsafe {
-            // SAFETY: This owner retains the original tokens and both immutable descriptor
-            // owners remain live through the synchronous native check.
-            super::ffi::ext4win_subject_replace(
-                self.native.as_ptr(),
-                target_image.as_ptr(),
-                parent_image.as_ptr(),
-            )
-        };
-        if matches!(
-            status,
-            wdk_sys::STATUS_ACCESS_DENIED | wdk_sys::STATUS_PRIVILEGE_NOT_HELD
-        ) && self.permits_change(parent, Some(target))?
+        #[cfg(not(test))]
         {
-            return Ok(());
+            if self.trust == RequestorTrust::Kernel || self.permits_change(parent, Some(target))? {
+                Ok(())
+            } else {
+                Err(DriverError::AccessDenied)
+            }
         }
-        if status < 0 {
-            Err(DriverError::SecurityCheckFailed(status))
-        } else {
-            Ok(())
+        #[cfg(test)]
+        {
+            core::hint::black_box((target, parent));
+            Err(DriverError::NotSupported)
         }
-    }
-}
-
-#[cfg(test)]
-impl RequestorSubject {
-    /// Host fixtures cannot grant kernel token authority.
-    /// # Errors
-    /// Always returns not-supported.
-    pub(crate) fn require_replacement(
-        &self,
-        _target: SecurityDescriptorRef<'_>,
-        _parent: SecurityDescriptorRef<'_>,
-    ) -> DriverResult<()> {
-        Err(DriverError::NotSupported)
     }
 }
 
 #[cfg(not(test))]
-impl Drop for RequestorSubject {
+impl Drop for CapturedSubject {
     #[expect(
         unsafe_code,
         reason = "the native subject context is released through the native boundary, which defers token retirement to its work item"
@@ -382,7 +351,7 @@ impl Drop for RequestorSubject {
 #[cfg(not(test))]
 #[expect(
     unsafe_code,
-    reason = "captured token references are locked by native checks and uniquely owned by the queued request"
+    reason = "captured token references are locked during checks and uniquely owned by the queued request"
 )]
 // SAFETY: Moves do not change token identity; every check runs at PASSIVE_LEVEL and release is IRQL-safe.
-unsafe impl Send for RequestorSubject {}
+unsafe impl Send for CapturedSubject {}

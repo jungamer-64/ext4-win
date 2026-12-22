@@ -1,6 +1,7 @@
 //! Domain types shared by the Windows security descriptor boundary and request execution.
 
 use crate::kernel::status::{DriverError, DriverResult};
+use ext4_security::AccessDecision;
 
 /// Immutable, owner-bound descriptor accepted by the native security reference monitor.
 #[derive(Clone, Copy, Debug)]
@@ -92,53 +93,15 @@ impl SecurityDescriptorRef<'_> {
         subject: *mut wdk_sys::SECURITY_SUBJECT_CONTEXT,
         removed: Option<SecurityDescriptorRef<'_>>,
     ) -> DriverResult<bool> {
-        use crate::kernel::ffi;
         const REQUIRED: u32 = wdk_sys::FILE_ADD_FILE | wdk_sys::FILE_TRAVERSE;
         let descriptor = self.prepare(REQUIRED)?;
-        let mode = wdk_sys::KPROCESSOR_MODE::try_from(wdk_sys::_MODE::UserMode)
-            .map_err(|_| DriverError::InternalInvariantViolation)?;
-        let mut privileges = core::ptr::null_mut();
-        let mut granted = 0;
-        let mut status = wdk_sys::STATUS_ACCESS_DENIED;
-        let mapping = unsafe {
-            // SAFETY: The I/O Manager owns the immutable file mapping at PASSIVE_LEVEL.
-            ffi::IoGetFileObjectGenericMapping()
-        };
-        let allowed = unsafe {
-            // SAFETY: The caller retains the unlocked subject, the projected descriptor owns
-            // its bytes and all outputs are private. SeAccessCheck acquires its own subject lock.
-            ffi::SeAccessCheck(
-                descriptor.as_ptr(),
-                subject,
-                0,
-                REQUIRED,
-                0,
-                &raw mut privileges,
-                mapping,
-                mode,
-                &raw mut granted,
-                &raw mut status,
-            )
-        };
-        if !privileges.is_null() {
-            unsafe {
-                // SAFETY: No directory permission here is a privilege grant to the target handle.
-                ffi::SeFreePrivileges(privileges);
-            }
+        let decision = unsafe {
+            // SAFETY: The caller retains the unlocked subject beyond this statement-scoped lock.
+            LockedSubject::lock(subject)
         }
-        if allowed == 0
-            && matches!(
-                status,
-                wdk_sys::STATUS_ACCESS_DENIED | wdk_sys::STATUS_PRIVILEGE_NOT_HELD
-            )
-        {
+        .check_user_access(&descriptor, REQUIRED, 0)?;
+        if matches!(decision, AccessDecision::Denied(_)) {
             return Ok(false);
-        }
-        if status < 0 {
-            return Err(DriverError::SecurityCheckFailed(status));
-        }
-        if allowed == 0 || granted & REQUIRED != REQUIRED {
-            return Err(DriverError::InternalInvariantViolation);
         }
         if let Some(child) = removed
             && self.access.security().permissions().as_u16() & 0o1000 != 0
@@ -153,6 +116,123 @@ impl SecurityDescriptorRef<'_> {
             );
         }
         Ok(true)
+    }
+}
+
+/// Shared lock on one captured subject, spanning checks that must observe the same token.
+#[cfg(not(test))]
+#[derive(Debug)]
+pub(crate) struct LockedSubject {
+    /// Subject whose owner outlives this lock.
+    subject: *mut wdk_sys::SECURITY_SUBJECT_CONTEXT,
+}
+
+#[cfg(not(test))]
+impl LockedSubject {
+    /// Locks a captured subject until this value drops.
+    /// # Safety
+    /// The subject must be captured, not locked by this thread, and retained at PASSIVE_LEVEL
+    /// until the returned lock drops.
+    #[expect(
+        unsafe_code,
+        reason = "SeLockSubjectContext takes the raw captured context that the caller retains"
+    )]
+    pub(crate) unsafe fn lock(subject: *mut wdk_sys::SECURITY_SUBJECT_CONTEXT) -> Self {
+        unsafe {
+            // SAFETY: The caller retains this unlocked subject; Drop balances the acquisition.
+            crate::kernel::ffi::SeLockSubjectContext(subject);
+        }
+        Self { subject }
+    }
+
+    /// Evaluates rights as a user-mode requestor, whatever mode issued the request.
+    /// `wanted` must exclude `MAXIMUM_ALLOWED`; `previous` is access that is already authorized.
+    /// # Errors
+    /// Returns monitor execution failures. An ordinary refusal is a denied decision.
+    #[expect(
+        unsafe_code,
+        reason = "SeAccessCheck reads the prepared descriptor and locked token and may return an owned privilege set"
+    )]
+    pub(crate) fn check_user_access(
+        &self,
+        descriptor: &PreparedDescriptor<'_>,
+        wanted: u32,
+        previous: u32,
+    ) -> DriverResult<AccessDecision> {
+        use crate::kernel::ffi;
+        let mode = wdk_sys::KPROCESSOR_MODE::try_from(wdk_sys::_MODE::UserMode)
+            .map_err(|_| DriverError::InternalInvariantViolation)?;
+        let mapping = unsafe {
+            // SAFETY: The I/O Manager owns the immutable file mapping at PASSIVE_LEVEL.
+            ffi::IoGetFileObjectGenericMapping()
+        };
+        let mut privileges = core::ptr::null_mut();
+        let mut granted = 0;
+        let mut status = wdk_sys::STATUS_ACCESS_DENIED;
+        let allowed = unsafe {
+            // SAFETY: This value holds the subject lock, the projected descriptor owns its bytes
+            // and all outputs are private.
+            ffi::SeAccessCheck(
+                descriptor.as_ptr(),
+                self.subject,
+                1,
+                wanted,
+                previous,
+                &raw mut privileges,
+                mapping,
+                mode,
+                &raw mut granted,
+                &raw mut status,
+            )
+        };
+        if !privileges.is_null() {
+            unsafe {
+                // SAFETY: SeAccessCheck returned this set. The check authorizes one operation and
+                // never transfers privileges to a handle.
+                ffi::SeFreePrivileges(privileges);
+            }
+        }
+        access_decision(allowed != 0, status, granted, wanted)
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for LockedSubject {
+    #[expect(
+        unsafe_code,
+        reason = "SeUnlockSubjectContext takes the raw context that construction locked"
+    )]
+    fn drop(&mut self) {
+        unsafe {
+            // SAFETY: Construction acquired this lock and its caller still retains the subject.
+            crate::kernel::ffi::SeUnlockSubjectContext(self.subject);
+        }
+    }
+}
+
+/// Separates an ordinary refusal, which permits an alternative rule, from a failed evaluation.
+/// # Errors
+/// Returns the monitor's failure status, or an invariant violation when the monitor reports
+/// neither a complete grant nor a failure.
+fn access_decision(
+    allowed: bool,
+    status: wdk_sys::NTSTATUS,
+    granted: u32,
+    wanted: u32,
+) -> DriverResult<AccessDecision> {
+    if allowed && granted & wanted == wanted {
+        Ok(AccessDecision::Granted(granted))
+    } else if !allowed
+        && matches!(
+            status,
+            wdk_sys::STATUS_ACCESS_DENIED | wdk_sys::STATUS_PRIVILEGE_NOT_HELD
+        )
+    {
+        Ok(AccessDecision::Denied(status))
+    } else if status < 0 {
+        Err(DriverError::SecurityCheckFailed(status))
+    } else {
+        Err(DriverError::InternalInvariantViolation)
     }
 }
 
@@ -310,7 +390,39 @@ const fn security_component(
     reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
 )]
 mod tests {
-    use super::SecuritySelection;
+    use super::{SecuritySelection, access_decision};
+    use crate::kernel::status::DriverError;
+    use ext4_security::AccessDecision;
+
+    #[test]
+    fn only_an_ordinary_refusal_is_a_denial() {
+        for refusal in [
+            wdk_sys::STATUS_ACCESS_DENIED,
+            wdk_sys::STATUS_PRIVILEGE_NOT_HELD,
+        ] {
+            assert_eq!(
+                access_decision(false, refusal, 0, 2),
+                Ok(AccessDecision::Denied(refusal))
+            );
+        }
+        let failure = wdk_sys::STATUS_INSUFFICIENT_RESOURCES;
+        assert_eq!(
+            access_decision(false, failure, 0, 2),
+            Err(DriverError::SecurityCheckFailed(failure))
+        );
+    }
+
+    #[test]
+    fn an_incomplete_grant_is_not_authority() {
+        assert_eq!(
+            access_decision(true, wdk_sys::STATUS_SUCCESS, 0x22, 0x22),
+            Ok(AccessDecision::Granted(0x22))
+        );
+        assert_eq!(
+            access_decision(true, wdk_sys::STATUS_SUCCESS, 0x20, 0x22),
+            Err(DriverError::InternalInvariantViolation)
+        );
+    }
 
     #[test]
     fn required_information_round_trips_supported_bits() {

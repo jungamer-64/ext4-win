@@ -5,7 +5,6 @@
 
 typedef struct _EXT4WIN_REQUESTOR_SUBJECT {
     SECURITY_SUBJECT_CONTEXT Subject;
-    KPROCESSOR_MODE Mode;
     PIO_WORKITEM ReleaseWork;
 } EXT4WIN_REQUESTOR_SUBJECT, *PEXT4WIN_REQUESTOR_SUBJECT;
 
@@ -67,8 +66,8 @@ static VOID ext4win_subject_release_worker(PDEVICE_OBJECT device, PVOID context)
 }
 
 /* Consumes the captured token references, transferring them to the pool context on success. */
-static NTSTATUS ext4win_subject_retain(PDEVICE_OBJECT device, KPROCESSOR_MODE mode,
-    PSECURITY_SUBJECT_CONTEXT captured, PVOID *output)
+static NTSTATUS ext4win_subject_retain(PDEVICE_OBJECT device, PSECURITY_SUBJECT_CONTEXT captured,
+    PVOID *output)
 {
     PEXT4WIN_REQUESTOR_SUBJECT subject;
     subject = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*subject), 'sR4E');
@@ -82,7 +81,6 @@ static NTSTATUS ext4win_subject_retain(PDEVICE_OBJECT device, KPROCESSOR_MODE mo
         SeReleaseSubjectContext(captured);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    subject->Mode = mode;
     subject->Subject = *captured;
     *output = subject;
     return STATUS_SUCCESS;
@@ -96,7 +94,7 @@ NTSTATUS NTAPI ext4win_subject_capture(PDEVICE_OBJECT device, PIRP irp, PVOID *o
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) { return STATUS_INVALID_DEVICE_STATE; }
     status = ext4win_capture_irp_subject(irp, &captured);
     if (!NT_SUCCESS(status)) { return status; }
-    return ext4win_subject_retain(device, irp->RequestorMode, &captured, output);
+    return ext4win_subject_retain(device, &captured, output);
 }
 
 VOID ext4win_subject_release(PVOID context)
@@ -123,7 +121,7 @@ NTSTATUS NTAPI ext4win_notification_subject_capture(PDEVICE_OBJECT device, PIRP 
         SeReleaseSubjectContext(&captured);
         return STATUS_SUCCESS;
     }
-    return ext4win_subject_retain(device, UserMode, &captured, output);
+    return ext4win_subject_retain(device, &captured, output);
 }
 
 /* Preparation/cancellation retain the work item. FsRtl takes only the pool allocation
@@ -135,39 +133,6 @@ PSECURITY_SUBJECT_CONTEXT ext4win_subject_transfer_notification(PVOID context)
     IoFreeWorkItem(subject->ReleaseWork);
     subject->ReleaseWork = NULL;
     return &subject->Subject;
-}
-
-static NTSTATUS ext4win_subject_check_access(PVOID context, PSECURITY_DESCRIPTOR descriptor,
-    ACCESS_MASK desired)
-{
-    PEXT4WIN_REQUESTOR_SUBJECT subject = context;
-    PPRIVILEGE_SET privileges = NULL;
-    ACCESS_MASK granted = 0;
-    NTSTATUS status = STATUS_ACCESS_DENIED;
-    BOOLEAN allowed;
-    PAGED_CODE();
-    SeLockSubjectContext(&subject->Subject);
-    allowed = SeAccessCheck(descriptor, &subject->Subject, TRUE, desired,
-        0, &privileges, IoGetFileObjectGenericMapping(), subject->Mode, &granted, &status);
-    SeUnlockSubjectContext(&subject->Subject);
-    if (privileges != NULL) { SeFreePrivileges(privileges); }
-    return allowed ? STATUS_SUCCESS : status;
-}
-
-NTSTATUS ext4win_subject_write_attributes(PVOID context, PSECURITY_DESCRIPTOR descriptor)
-{
-    return ext4win_subject_check_access(context, descriptor, FILE_WRITE_ATTRIBUTES);
-}
-
-/* Only an ordinary access refusal permits the alternate parent deletion check. */
-NTSTATUS ext4win_subject_replace(PVOID context, PSECURITY_DESCRIPTOR target,
-    PSECURITY_DESCRIPTOR parent)
-{
-    NTSTATUS status = ext4win_subject_check_access(context, target, DELETE);
-    if (status == STATUS_ACCESS_DENIED || status == STATUS_PRIVILEGE_NOT_HELD) {
-        return ext4win_subject_check_access(context, parent, FILE_DELETE_CHILD);
-    }
-    return status;
 }
 
 #endif
