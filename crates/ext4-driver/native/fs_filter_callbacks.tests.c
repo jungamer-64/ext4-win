@@ -125,7 +125,7 @@ static BOOLEAN ext4win_section_acquire_sync(const VOID *state, PERESOURCE resour
     resource->held++;
     return TRUE;
 }
-static NTSTATUS ext4win_stream_project_cache_sizes(PEXT4WIN_STREAM_CONTEXT object)
+static NTSTATUS ext4win_stream_project_cache_growth(PEXT4WIN_STREAM_CONTEXT object)
 {
     /* Cc observes requester-held sizes before this owner's exclusion ends. */
     assert(object == &stream && stream.MainResource.held != 0);

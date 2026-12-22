@@ -202,9 +202,11 @@ impl StreamMetadata {
 /// Thread that brings the Cache Manager to a changed native stream size.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SizeProjection {
-    /// The reactor briefly owns the main resource while Cc observes the sizes. Every size change
+    /// The reactor briefly owns the main resource while the sizes commit. Every size change
     /// projected this way is covered by a sealed section permit, so no other owner of that
-    /// resource can be waiting for the reactor.
+    /// resource can be waiting for the reactor. The reactor projects growth itself, but leaves a
+    /// shrink to the next cached transfer: Cc may fault in the partial last page, and only the
+    /// reactor can serve that read.
     Reactor,
     /// The synchronous paging end-of-file requester owns the main resource until its IRP
     /// completes. The header commits without that resource, and the owner projects Cc before
@@ -231,7 +233,8 @@ struct PublishedProjection {
 enum HeaderCommit {
     /// Cache dimensions are unchanged; no thread brings Cc to new sizes.
     Metadata,
-    /// New sizes commit under the reactor's own exclusive MainResource, which then projects them.
+    /// New sizes commit under the reactor's own exclusive MainResource, which then projects
+    /// growth and leaves a shrink pending for the next cached transfer.
     ResizeByReactor,
     /// New sizes commit without MainResource; the requester retaining it projects them.
     ResizeByRequester,
@@ -309,7 +312,8 @@ impl RequesterSectionExclusion {
 /// Result after the native header has committed one epoch-tagged metadata projection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StreamMetadataPublication {
-    /// Native header and any present Cache Manager map accepted the projection.
+    /// The native header accepted the projection. A present Cache Manager map accepted it too,
+    /// unless its sizes remain pending for the owner that [`SizeProjection`] assigns.
     Complete,
     /// Native header committed, but Cache Manager failed or raised after that commit point. The
     /// projection remains pending for the next exclusive owner of the main resource.
@@ -1222,7 +1226,7 @@ impl NodeStream {
             };
             let cache_status = unsafe {
                 // SAFETY: This thread owns MainResource exclusively; the stream retains the header.
-                ext4win_stream_cc_project_sizes(self.header.as_ptr())
+                ext4win_stream_cc_project_growth(self.header.as_ptr())
             };
             drop(main);
             if cache_status >= STATUS_SUCCESS {
@@ -1476,6 +1480,9 @@ impl NodeStream {
     }
 
     /// Establishes a private cache map before taking the ordinary transfer resource.
+    ///
+    /// Sizes that Cc has not observed are projected first. A pending shrink can wait here for a
+    /// paging read, so this must not run on the reactor.
     ///
     /// Admission is checked before and again under exclusive MainResource, so a refusal never
     /// enters the Cache Manager. A status raised after entry, including a verification status,
@@ -2655,7 +2662,7 @@ unsafe extern "system" {
         allocation_charge: i64,
         metadata: *const StreamMetadata,
     ) -> NTSTATUS;
-    fn ext4win_stream_cc_project_sizes(stream_header: *mut c_void) -> NTSTATUS;
+    fn ext4win_stream_cc_project_growth(stream_header: *mut c_void) -> NTSTATUS;
 
     fn ext4win_stream_set_namespace_query_fallback(
         stream_header: wdk_sys::PVOID,

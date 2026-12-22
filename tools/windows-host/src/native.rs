@@ -1185,6 +1185,10 @@ fn verify_allocation_lifetime(path: &Path) -> io::Result<()> {
 mod file_reset;
 pub use file_reset::verify_existing_file_reset;
 
+/// End-of-file changes observed through an established cache map.
+mod cached_resize;
+pub use cached_resize::verify_cached_resize;
+
 /// User-mapped data sections and their file-system size and paging requests.
 mod mapped_file;
 pub use mapped_file::{verify_mapped_file_lifecycle, verify_posix_namespace};
@@ -2719,6 +2723,26 @@ mod tests {
                 result,
                 completed(std::fs::remove_file(&path), std::fs::remove_dir(&directory)),
             )
+        })();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn native_cached_resize_contract() {
+        let result = (|| {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(io::Error::other)?
+                .as_nanos();
+            let path = std::env::temp_dir()
+                .join(format!("ext4win-resize-{}-{nonce}.bin", std::process::id()));
+            let result = verify_cached_resize(&path);
+            let removed = if path.exists() {
+                std::fs::remove_file(&path)
+            } else {
+                Ok(())
+            };
+            completed(result, removed)
         })();
         assert!(result.is_ok(), "{result:?}");
     }

@@ -1,8 +1,8 @@
 #pragma once
 
 /* Rust has selected cache admission and retains MainResource exclusively. Every Cc entry from
- * the IRP path follows that owner, including a stream whose requester-held size publication
- * could not be projected when that requester released. */
+ * the IRP path follows that owner on a passive worker, which may wait for the paging reads of a
+ * pending shrink, and also retries a growth that its publisher could not project. */
 _IRQL_requires_max_(APC_LEVEL)
 _Must_inspect_result_
 NTSTATUS

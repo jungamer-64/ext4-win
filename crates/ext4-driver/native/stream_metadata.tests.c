@@ -182,42 +182,67 @@ int main(void)
     assert(commit(TRUE, 2, TRUE, 3, 16384, 12288, 8192) == STATUS_SUCCESS);
     observe(TRUE, 3, 16384, 12288, 8192);
     assert(stream.CacheProjectionPending && cache_calls == 0);
-    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_SUCCESS);
+    assert(ext4win_stream_cc_project_growth(&stream.Header) == STATUS_SUCCESS);
     assert(!stream.CacheProjectionPending && cache_calls == 1 && cache_file.references == 0);
     assert(cache_sizes.AllocationSize.QuadPart == 16384 && cache_sizes.FileSize.QuadPart == 12288);
     assert(cache_sizes.ValidDataLength.QuadPart == 12288);
-    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_SUCCESS && cache_calls == 1);
+    assert(ext4win_stream_cc_project_growth(&stream.Header) == STATUS_SUCCESS && cache_calls == 1);
 
     /* Returned and raised Cc failures preserve the commit, release every reference and leave
      * the projection pending for the next exclusive owner. */
-    assert(commit(TRUE, 3, TRUE, 4, 16384, 4096, 4096) == STATUS_SUCCESS);
+    assert(commit(TRUE, 3, TRUE, 4, 20480, 16384, 4096) == STATUS_SUCCESS);
     cache_result = STATUS_UNSUCCESSFUL;
-    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_UNSUCCESSFUL);
+    assert(ext4win_stream_cc_project_growth(&stream.Header) == STATUS_UNSUCCESSFUL);
     assert(stream.CacheProjectionPending && cache_calls == 2 && cache_file.references == 0);
     cache_raises = TRUE;
-    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_UNSUCCESSFUL);
+    assert(ext4win_stream_cc_project_growth(&stream.Header) == STATUS_UNSUCCESSFUL);
     assert(stream.CacheProjectionPending && cache_calls == 3 && cache_file.references == 0);
     cache_raises = FALSE;
     reference_missing = TRUE;
-    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_INTERNAL_ERROR);
+    assert(ext4win_stream_cc_project_growth(&stream.Header) == STATUS_INTERNAL_ERROR);
     reference_missing = FALSE;
     reference_raises = TRUE;
-    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_UNSUCCESSFUL);
+    assert(ext4win_stream_cc_project_growth(&stream.Header) == STATUS_UNSUCCESSFUL);
     reference_raises = FALSE;
     assert(stream.CacheProjectionPending && cache_calls == 3 && reference_calls == 5);
     cache_result = STATUS_SUCCESS;
-    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_SUCCESS);
-    assert(!stream.CacheProjectionPending && cache_sizes.FileSize.QuadPart == 4096);
+    assert(ext4win_stream_cc_project_growth(&stream.Header) == STATUS_SUCCESS);
+    assert(!stream.CacheProjectionPending && cache_sizes.FileSize.QuadPart == 16384);
+    assert(cache_calls == 4 && reference_calls == 6);
+
+    /* A shrink never enters Cc on an owner that must not wait for paging I/O. Later growth
+     * cannot hide it, since Cc still holds the end of file above both. */
+    assert(commit(TRUE, 4, TRUE, 5, 8192, 5000, 4096) == STATUS_SUCCESS);
+    assert(ext4win_stream_cc_project_growth(&stream.Header) == STATUS_SUCCESS);
+    assert(stream.CacheProjectionPending && cache_calls == 4 && reference_calls == 6);
+    assert(commit(TRUE, 5, TRUE, 6, 12288, 12000, 4096) == STATUS_SUCCESS);
+    assert(ext4win_stream_cc_project_growth(&stream.Header) == STATUS_SUCCESS);
+    assert(stream.CacheProjectionPending && cache_calls == 4 && reference_calls == 6);
+    assert(cache_sizes.FileSize.QuadPart == 16384);
+
+    /* Cache initialization may wait: a failure keeps the shrink away from the other owners,
+     * and success brings Cc to the latest sizes, so growth projects directly again. */
+    cache_result = STATUS_UNSUCCESSFUL;
+    assert(ext4win_stream_project_cache_sizes(&stream) == STATUS_UNSUCCESSFUL);
+    cache_result = STATUS_SUCCESS;
+    assert(ext4win_stream_cc_project_growth(&stream.Header) == STATUS_SUCCESS);
+    assert(stream.CacheProjectionPending && cache_calls == 5 && cache_file.references == 0);
+    assert(ext4win_stream_project_cache_sizes(&stream) == STATUS_SUCCESS);
+    assert(!stream.CacheProjectionPending && cache_calls == 6);
+    assert(cache_sizes.FileSize.QuadPart == 12000);
+    assert(commit(TRUE, 6, TRUE, 7, 16384, 16000, 4096) == STATUS_SUCCESS);
+    assert(ext4win_stream_cc_project_growth(&stream.Header) == STATUS_SUCCESS);
+    assert(!stream.CacheProjectionPending && cache_calls == 7 && reference_calls == 9);
 
     /* Without a cache map there is no Cc observer to bring forward. */
     stream.SectionObjects.SharedCacheMap = NULL;
-    assert(commit(TRUE, 4, TRUE, 5, 32768, 24576, 8192) == STATUS_SUCCESS);
+    assert(commit(TRUE, 7, TRUE, 8, 32768, 24576, 8192) == STATUS_SUCCESS);
     assert(!stream.CacheProjectionPending);
-    assert(ext4win_stream_cc_project_sizes(&stream.Header) == STATUS_SUCCESS);
-    assert(cache_calls == 4 && reference_calls == 6);
-    observe(TRUE, 5, 32768, 24576, 8192);
+    assert(ext4win_stream_cc_project_growth(&stream.Header) == STATUS_SUCCESS);
+    assert(cache_calls == 7 && reference_calls == 9);
+    observe(TRUE, 8, 32768, 24576, 8192);
 
-    assert(ext4win_stream_cc_project_sizes(NULL) == STATUS_INVALID_PARAMETER);
+    assert(ext4win_stream_cc_project_growth(NULL) == STATUS_INVALID_PARAMETER);
     stream.MainResource.writer = 0;
     return 0;
 }

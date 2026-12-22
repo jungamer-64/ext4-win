@@ -93,7 +93,7 @@ typedef struct _EXT4WIN_STREAM_CONTEXT {
     const VOID *SectionState;
     volatile LONG MetadataValid;
     volatile LONG NamespaceQueryFallback;
-    /* Header sizes published under a requester's exclusion that Cc has not yet observed.
+    /* EXT4WIN_CACHE_PROJECTION value for header sizes that Cc has not yet observed.
      * Set and cleared only while some thread owns MainResource exclusively. */
     volatile LONG CacheProjectionPending;
     ULONG Signature;
@@ -1218,7 +1218,9 @@ BOOLEAN NTAPI ext4win_fast_io_observe(PFILE_OBJECT file, EXT4WIN_FAST_IO_TRANSFE
     if (!ext4win_stream_fast_io_stream(file, &stream) || (output == NULL)) { return FALSE; }
     volume = stream->VolumeStream;
     if (volume == NULL) { return FALSE; }
-    if (InterlockedCompareExchange(&stream->CacheProjectionPending, FALSE, FALSE) != FALSE) {
+    if (InterlockedCompareExchange(&stream->CacheProjectionPending,
+            EXT4WIN_CACHE_PROJECTION_NONE, EXT4WIN_CACHE_PROJECTION_NONE) !=
+        EXT4WIN_CACHE_PROJECTION_NONE) {
         return FALSE;
     }
     RtlZeroMemory(output, sizeof(*output));
