@@ -9,7 +9,8 @@ use crate::disk_format::inode::record::{
     INODE_FLAGS_OFFSET, INODE_GENERATION_OFFSET, INODE_LINKS_COUNT_OFFSET, INODE_MODE_OFFSET,
 };
 use crate::disk_format::inode::{
-    DirectorySize, FileAllocationSize, InodeFlags, InodeKind, InodeMode, InodeStorage,
+    DirectorySize, Ext4LinkCount, FileAllocationSize, InodeFlags, InodeKind, InodeMode,
+    InodeStorage,
 };
 use crate::disk_format::xattr as xattr_storage;
 use crate::error::{Error, Result};
@@ -199,6 +200,11 @@ impl<'a> DeltaInodeImage<'a> {
                 .ok_or(Error::InvalidInode)?,
             self.bytes,
         )?;
+        if self.is_unlinked()? {
+            // The names left in the directories decide whether the object lasts. Until they are
+            // counted, it is as complete as any other creation.
+            allocation.raw.set_links_count(Ext4LinkCount::TWO)?;
+        }
         let kind = InodeMode::from_disk(allocation.raw.mode()?)?.kind();
         if matches!(self.payload, DeltaPayload::Mapping) {
             if kind != InodeKind::Symlink || allocation.raw.flags()?.has_extent_tree() {

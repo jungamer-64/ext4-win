@@ -1416,6 +1416,288 @@ fn a_first_name_requires_the_image_of_the_tracked_object() -> Result<()> {
     Ok(())
 }
 
+/// A deleted file stays allocated while a handle is open, so a later commit can log it without any
+/// name. The handle is gone after the crash, and the file goes with it.
+#[test]
+fn a_file_deleted_while_open_is_retired_with_its_logged_state() -> Result<()> {
+    // The image carries the orphan link of its moment in the deletion-time field.
+    for successor in [0_u32, 13] {
+        for image_first in [false, true] {
+            let mut fixture = Fixture::new()?;
+            let node = NodeId::File(fixture.a);
+            let id = node.inode().as_u32();
+            let block = fixture_u32(
+                &fixture.disk.filesystem,
+                fixture_inode_offset(&fixture.disk, node)?
+                    .checked_add(60)
+                    .ok_or(Error::DeviceRange)?,
+            )?;
+            let free_inodes = fixture_u32(&fixture.disk.filesystem, 1040)?;
+            let free_blocks = fixture_u32(&fixture.disk.filesystem, 1036)?;
+            let mut image = later_image(&fixture.disk, id, 0, 4100)?;
+            put(&mut image, 24, &successor.to_le_bytes())?;
+            let add = added_block(id, 1, 1000)?;
+            let unlink = namespace_operand(DirectoryNodeId::ROOT, node, b"concurrent-a");
+            let records: &[(u16, &[u8])] = if image_first {
+                &[(6, &image), (1, &add), (5, &unlink)]
+            } else {
+                &[(5, &unlink), (6, &image), (1, &add)]
+            };
+            for _ in 0..2 {
+                install_delta(&mut fixture, records)?;
+                fixture.remount()?;
+                assert!(!inode_allocated(&fixture.disk, id)?);
+                assert!(!allocated(&fixture.disk, block)?);
+                assert!(!allocated(&fixture.disk, 1000)?);
+                assert_eq!(
+                    fixture_u32(&fixture.disk.filesystem, 1040)?,
+                    free_inodes.checked_add(1).ok_or(Error::InvalidSuperblock)?
+                );
+                assert_eq!(
+                    fixture_u32(&fixture.disk.filesystem, 1036)?,
+                    free_blocks.checked_add(1).ok_or(Error::InvalidSuperblock)?
+                );
+                assert!(matches!(
+                    fixture.read(|pass| {
+                        pass.lookup_child(DirectoryNodeId::ROOT, &Ext4Name::new(b"concurrent-a")?)
+                    })?,
+                    ChildLookup::NotFound
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Saving through a rename deletes the previous file, which another handle can keep open.
+#[test]
+fn a_rename_over_an_open_file_retires_only_the_replaced_file() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let target = NodeId::File(fixture.a);
+    let source = NodeId::File(fixture.b);
+    let free_inodes = fixture_u32(&fixture.disk.filesystem, 1040)?;
+    let replaced = namespace_operand(DirectoryNodeId::ROOT, target, b"concurrent-a");
+    let linked = namespace_operand(DirectoryNodeId::ROOT, source, b"concurrent-a");
+    let old = namespace_operand(DirectoryNodeId::ROOT, source, b"concurrent-b");
+    let open = later_image(&fixture.disk, target.inode().as_u32(), 0, 1)?;
+    let moved = inode_operand(&fixture.disk, source)?;
+    install_delta(
+        &mut fixture,
+        &[
+            (5, &replaced),
+            (4, &linked),
+            (5, &old),
+            (6, &open),
+            (6, &moved),
+        ],
+    )?;
+    fixture.remount()?;
+    assert!(!inode_allocated(&fixture.disk, target.inode().as_u32())?);
+    assert_eq!(
+        fixture_u32(&fixture.disk.filesystem, 1040)?,
+        free_inodes.checked_add(1).ok_or(Error::InvalidSuperblock)?
+    );
+    let mut lookup = |name: &[u8]| {
+        fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &Ext4Name::new(name)?))
+    };
+    assert!(matches!(lookup(b"concurrent-b")?, ChildLookup::NotFound));
+    let ChildLookup::Found(child) = lookup(b"concurrent-a")? else {
+        return Err(Error::DirectoryEntryNotFound);
+    };
+    assert_eq!(*child.node(), source);
+    Ok(())
+}
+
+/// An object can be created and deleted within one log while a handle keeps it open.
+#[test]
+fn a_creation_deleted_while_open_leaves_no_allocation() -> Result<()> {
+    for kind in [BirthKind::File, BirthKind::Directory, BirthKind::Symlink] {
+        // The number was free, or belonged to an orphan that was closed before.
+        for tracker in [None, Some(OrphanTracker::Chain), Some(OrphanTracker::File)] {
+            let mut fixture = Fixture::new()?;
+            let mut free_inodes = fixture_u32(&fixture.disk.filesystem, 1040)?;
+            let mut free_blocks = fixture_u32(&fixture.disk.filesystem, 1036)?;
+            let id = if let Some(tracker) = tracker {
+                let orphans = open_orphans(&mut fixture, tracker)?;
+                free_inodes = orphans.free_inodes;
+                free_blocks = orphans.free_blocks;
+                orphans.file
+            } else {
+                100
+            };
+            let image = birth_inode(&fixture, id, kind, 0)?;
+            let binding = birth_binding(2, id, b"short-lived");
+            let renamed = birth_binding(2, id, b"renamed");
+            let add = added_block(id, 0, 1000)?;
+            let mut records: Vec<(u16, &[u8])> = vec![(6, &image)];
+            if kind == BirthKind::File {
+                records.push((1, &add));
+            }
+            records.extend([(3, binding.as_slice())]);
+            if kind != BirthKind::Directory {
+                records.extend([(4, renamed.as_slice()), (5, renamed.as_slice())]);
+            }
+            records.extend([(5, binding.as_slice()), (6, image.as_slice())]);
+            for _ in 0..2 {
+                install_delta(&mut fixture, &records)?;
+                fixture.remount()?;
+                assert!(!inode_allocated(&fixture.disk, id)?);
+                assert!(!allocated(&fixture.disk, 1000)?);
+                assert_eq!(fixture_u32(&fixture.disk.filesystem, 1040)?, free_inodes);
+                assert_eq!(fixture_u32(&fixture.disk.filesystem, 1036)?, free_blocks);
+                assert!(matches!(
+                    fixture.read(|pass| {
+                        pass.lookup_child(DirectoryNodeId::ROOT, &Ext4Name::new(b"short-lived")?)
+                    })?,
+                    ChildLookup::NotFound
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Creating a file without a name is not logged, so its inode image can be the first record of a
+/// free number. Only a name makes the file last.
+#[test]
+fn an_unlogged_creation_lasts_only_with_a_name() -> Result<()> {
+    for names in 0..3_u16 {
+        let mut fixture = Fixture::new()?;
+        let id = 100_u32;
+        let free_inodes = fixture_u32(&fixture.disk.filesystem, 1040)?;
+        let free_blocks = fixture_u32(&fixture.disk.filesystem, 1036)?;
+        put(&mut fixture.disk.filesystem, 1000 * 4096, b"replayed")?;
+        let image = birth_inode(&fixture, id, BirthKind::File, names.min(1))?;
+        let add = added_block(id, 0, 1000)?;
+        let first = birth_binding(2, id, b"first");
+        let linked = birth_binding(2, id, b"linked");
+        let mut records: Vec<(u16, &[u8])> = Vec::new();
+        if names == 2 {
+            records.extend([(4, first.as_slice())]);
+        }
+        if names != 0 {
+            records.extend([(4, linked.as_slice())]);
+        }
+        if names == 2 {
+            records.extend([(5, first.as_slice())]);
+        }
+        records.extend([(6, image.as_slice()), (1, add.as_slice())]);
+        let kept = u32::from(names != 0);
+        for _ in 0..2 {
+            install_delta(&mut fixture, &records)?;
+            fixture.remount()?;
+            assert_eq!(inode_allocated(&fixture.disk, id)?, names != 0);
+            assert_eq!(allocated(&fixture.disk, 1000)?, names != 0);
+            assert_eq!(
+                fixture_u32(&fixture.disk.filesystem, 1040)?.checked_add(kept),
+                Some(free_inodes)
+            );
+            assert_eq!(
+                fixture_u32(&fixture.disk.filesystem, 1036)?.checked_add(kept),
+                Some(free_blocks)
+            );
+            let mut lookup = |name: &[u8]| {
+                fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &Ext4Name::new(name)?))
+            };
+            assert!(matches!(lookup(b"first")?, ChildLookup::NotFound));
+            let found = lookup(b"linked")?;
+            if names == 0 {
+                assert!(matches!(found, ChildLookup::NotFound));
+                continue;
+            }
+            let ChildLookup::Found(child) = found else {
+                return Err(Error::DirectoryEntryNotFound);
+            };
+            let NodeId::File(file) = *child.node() else {
+                return Err(Error::WrongInodeKind);
+            };
+            assert_eq!(child.node().inode().as_u32(), id);
+            let mut bytes = [0; 8];
+            fixture.read(|pass| {
+                assert_eq!(
+                    pass.load_node_metadata(NodeId::File(file))?.links_count(),
+                    Ext4LinkCount::new(1)?
+                );
+                pass.read_file(file, FileOffset::ZERO, &mut bytes)
+            })?;
+            assert_eq!(&bytes, b"replayed");
+        }
+    }
+    Ok(())
+}
+
+/// Two short-lived objects can share a number that was free at the last full commit.
+#[test]
+fn short_lived_objects_under_one_number_leave_no_allocation() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let free_inodes = fixture_u32(&fixture.disk.filesystem, 1040)?;
+    let free_blocks = fixture_u32(&fixture.disk.filesystem, 1036)?;
+    let created = birth_inode(&fixture, 100, BirthKind::File, 1)?;
+    let mut linked = created.clone();
+    put(&mut linked, 104, &0x0bad_u32.to_le_bytes())?;
+    let first = birth_binding(2, 100, b"first");
+    let second = birth_binding(2, 100, b"second");
+    let left = added_block(100, 0, 1000)?;
+    let right = added_block(100, 1, 1001)?;
+    install_delta(
+        &mut fixture,
+        &[
+            (6, &created),
+            (1, &left),
+            (3, &first),
+            (5, &first),
+            (4, &second),
+            (6, &linked),
+            (1, &right),
+            (5, &second),
+        ],
+    )?;
+    fixture.remount()?;
+    assert!(!inode_allocated(&fixture.disk, 100)?);
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, 1040)?, free_inodes);
+    assert_eq!(fixture_u32(&fixture.disk.filesystem, 1036)?, free_blocks);
+    Ok(())
+}
+
+/// An image without names has to agree with the names in the directories, and the records of one
+/// lasting object cannot come from two.
+#[test]
+fn contradictory_final_images_are_rejected_before_any_recovery_write() -> Result<()> {
+    for case in 0..5 {
+        let mut fixture = Fixture::new()?;
+        let node = NodeId::File(fixture.a);
+        let id = node.inode().as_u32();
+        let open = later_image(&fixture.disk, id, 0, 1)?;
+        let old = namespace_operand(DirectoryNodeId::ROOT, node, b"concurrent-a");
+        let kept = birth_binding(2, id, b"kept");
+        let born = birth_binding(2, 100, b"born");
+        let linked = birth_binding(2, 100, b"linked");
+        let unnamed = birth_inode(&fixture, 100, BirthKind::File, 0)?;
+        let first = birth_inode(&fixture, 100, BirthKind::File, 1)?;
+        let mut second = first.clone();
+        put(&mut second, 104, &0x0bad_u32.to_le_bytes())?;
+        let block = added_block(100, 0, 1000)?;
+        let records: &[(u16, &[u8])] = match case {
+            0 => &[(6, &open)],
+            1 => &[(4, &kept), (5, &old), (6, &open)],
+            2 => &[(6, &unnamed), (3, &born)],
+            3 => &[(6, &unnamed), (1, &block), (6, &second), (4, &linked)],
+            _ => &[
+                (6, &first),
+                (3, &born),
+                (5, &born),
+                (6, &second),
+                (4, &linked),
+            ],
+        };
+        install_delta(&mut fixture, records)?;
+        let home = fixture.disk.filesystem.clone();
+        assert_eq!(fixture.remount(), Err(Error::UnsupportedJournal));
+        assert!(fixture.disk.filesystem == home);
+    }
+    Ok(())
+}
+
 /// Renaming and then deleting a closed file logs its names without an inode image.
 #[test]
 fn a_short_lived_name_needs_no_inode_image() -> Result<()> {

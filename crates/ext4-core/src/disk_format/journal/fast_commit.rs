@@ -269,6 +269,22 @@ fn final_object_start(births: &[FinalBirth], inode: InodeId) -> usize {
         .map_or(0, |birth| birth.first)
 }
 
+/// Whether the name that the record at `position` gives an inode is still there at the end of the log.
+fn gives_lasting_name(records: &[ParsedDelta], position: usize) -> bool {
+    let Some(ParsedDelta::Namespace {
+        change: NamespaceChange::Create | NamespaceChange::Link,
+        parent,
+        inode,
+        name,
+    }) = records.get(position)
+    else {
+        return false;
+    };
+    !records.iter().skip(position).any(|later| {
+        matches!(later, ParsedDelta::Namespace { change: NamespaceChange::Unlink, parent: from, inode: removed, name: old } if from == parent && removed == inode && old.bytes() == name.bytes())
+    })
+}
+
 /// Drops links whose own name is removed again later in the log.
 ///
 /// An inode that lost its last name and was closed is no longer logged, so such a link may have no
@@ -278,20 +294,14 @@ fn final_object_start(births: &[FinalBirth], inode: InodeId) -> usize {
 fn retain_final_links(records: &mut Vec<ParsedDelta>) -> Result<()> {
     let mut position = 0_usize;
     while let Some(record) = records.get(position) {
-        let undone = if let ParsedDelta::Namespace {
-            change: NamespaceChange::Link,
-            parent,
-            inode,
-            name,
-        } = record
-        {
-            records.iter().skip(position).any(|later| {
-                matches!(later, ParsedDelta::Namespace { change: NamespaceChange::Unlink, parent: from, inode: removed, name: old } if from == parent && removed == inode && old.bytes() == name.bytes())
-            })
-        } else {
-            false
-        };
-        if undone {
+        let link = matches!(
+            record,
+            ParsedDelta::Namespace {
+                change: NamespaceChange::Link,
+                ..
+            }
+        );
+        if link && !gives_lasting_name(records, position) {
             let _undone = records.try_remove_at(position)?;
         } else {
             position = position.saturating_add(1);
@@ -398,9 +408,28 @@ impl DeltaProgram {
 
     /// Whether the inode gained a name that it still has at the end of the log.
     pub(crate) fn names(&self, target: InodeId) -> bool {
-        self.records.iter().any(|record| {
-            matches!(record, ParsedDelta::Namespace { change: NamespaceChange::Create | NamespaceChange::Link, inode, .. } if *inode == target)
+        self.records.iter().enumerate().any(|(position, record)| {
+            matches!(record, ParsedDelta::Namespace { inode, .. } if *inode == target)
+                && gives_lasting_name(&self.records, position)
         })
+    }
+
+    /// Directory of the name that brought an object into being: the one it was created with or, when
+    /// its number is still `free` on disk, the first one it was linked to.
+    pub(crate) fn first_parent(&self, target: InodeId, free: bool) -> Option<InodeId> {
+        let named = |wanted| {
+            self.records.iter().find_map(|record| match record {
+                ParsedDelta::Namespace {
+                    change,
+                    parent,
+                    inode,
+                    ..
+                } if *change == wanted && *inode == target => Some(*parent),
+                _ => None,
+            })
+        };
+        named(NamespaceChange::Create)
+            .or_else(|| free.then(|| named(NamespaceChange::Link)).flatten())
     }
 
     /// Whether the log retired an earlier object before creating the one that now owns the number.
