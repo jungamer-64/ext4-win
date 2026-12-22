@@ -199,6 +199,13 @@ impl StreamMetadata {
     }
 }
 
+/// Decides whether committed metadata lets a write stay entirely in the cache.
+/// Such a write needs no new storage charge, and the archive attribute it would set is already
+/// committed, so no journaled metadata change has to accompany the data.
+pub(super) const fn cached_write_ready(cached_writable_data: u32, attributes: u32) -> bool {
+    cached_writable_data != 0 && attributes & wdk_sys::FILE_ATTRIBUTE_ARCHIVE != 0
+}
+
 /// Thread that brings the Cache Manager to a changed native stream size.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SizeProjection {
@@ -548,28 +555,39 @@ impl StreamContext {
 }
 
 impl NodeStream {
-    /// Checks the archive and storage conditions under one coherent native metadata observation.
-    #[cfg_attr(
-        not(test),
-        expect(
-            unsafe_code,
-            reason = "the retained native header serializes this observation with its metadata mutex"
-        )
-    )]
+    /// Applies [`cached_write_ready`] to the metadata committed at this moment. A stream without
+    /// a committed projection is not ready.
     pub(crate) fn cached_write_ready(&self) -> bool {
-        #[cfg(not(test))]
-        unsafe {
-            // SAFETY: This owner retains the native header through its bounded metadata observation.
-            ext4win_stream_cached_write_ready(self.header.as_ptr()) != 0
-        }
-        #[cfg(test)]
-        self.metadata.lock().is_ok_and(|metadata| {
-            metadata.is_some_and(|metadata| {
-                metadata.cached_writable_data != 0
-                    && metadata.attributes & wdk_sys::FILE_ATTRIBUTE_ARCHIVE != 0
-            })
+        self.committed_metadata().is_some_and(|metadata| {
+            cached_write_ready(metadata.cached_writable_data, metadata.attributes)
         })
     }
+
+    /// Copies the committed projection coherently, or returns `None` before its publication.
+    #[cfg(not(test))]
+    #[expect(
+        unsafe_code,
+        reason = "the retained native header serializes this observation with its metadata mutex"
+    )]
+    fn committed_metadata(&self) -> Option<StreamMetadata> {
+        let mut metadata = core::mem::MaybeUninit::uninit();
+        let published = unsafe {
+            // SAFETY: This owner retains the native header, and the output is exclusive local storage
+            // with the layout that both sides assert.
+            ext4win_stream_observe_metadata(self.header.as_ptr(), metadata.as_mut_ptr())
+        } != 0;
+        published.then(|| unsafe {
+            // SAFETY: A published observation copied every integer field of the projection.
+            metadata.assume_init()
+        })
+    }
+
+    /// Copies the committed projection, or returns `None` before its publication.
+    #[cfg(test)]
+    fn committed_metadata(&self) -> Option<StreamMetadata> {
+        self.metadata.lock().ok().and_then(|metadata| *metadata)
+    }
+
     /// Allocates a node advanced header in an unbound construction state.
     ///
     /// The enclosing Rust owner must reach pinned storage and call [`Self::bind_node_owner`]
@@ -2639,8 +2657,8 @@ unsafe extern "system" {
         section_objects_out: *mut *mut wdk_sys::SECTION_OBJECT_POINTERS,
     ) -> NTSTATUS;
 
-    /// Observes the committed archive attribute under the native header mutex.
-    fn ext4win_stream_cached_write_ready(header: *mut c_void) -> u8;
+    /// Copies the committed metadata projection under the native header mutex.
+    fn ext4win_stream_observe_metadata(header: *mut c_void, output: *mut StreamMetadata) -> u8;
 
     fn ext4win_stream_observe_publication(
         stream_header: *mut c_void,

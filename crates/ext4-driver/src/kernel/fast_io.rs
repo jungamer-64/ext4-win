@@ -14,6 +14,8 @@ struct TransferObservation {
     eof: i64,
     /// Native FILE_OBJECT transfer flags.
     flags: u32,
+    /// Committed Windows file attributes from the same metadata snapshot as EOF.
+    attributes: u32,
     /// Whether the shared cache map is available for this FILE_OBJECT.
     cached: u8,
     /// Volume media observation.
@@ -30,8 +32,6 @@ struct TransferObservation {
     policy: u8,
     /// Inode protection from the same coherent metadata snapshot as EOF.
     cached_writable_data: u8,
-    /// Cached writes need no new archive-attribute transition.
-    archive: u8,
 }
 
 /// One coherent, allocation-free metadata observation; header storage remains authoritative.
@@ -50,8 +50,8 @@ struct QuerySnapshot {
 #[cfg(not(test))]
 const _: () = {
     assert!(core::mem::size_of::<TransferObservation>() == 24);
-    assert!(core::mem::offset_of!(TransferObservation, cached) == 12);
-    assert!(core::mem::offset_of!(TransferObservation, archive) == 20);
+    assert!(core::mem::offset_of!(TransferObservation, attributes) == 12);
+    assert!(core::mem::offset_of!(TransferObservation, cached_writable_data) == 23);
     assert!(core::mem::size_of::<QuerySnapshot>() == 72);
 };
 
@@ -124,11 +124,17 @@ extern "system" fn ext4win_fast_io_query_admit(
 }
 
 /// Independent inode and volume facts govern acceptance of cached data.
-fn data_transfer_admitted(policy: u8, cached_writable_data: u8, archive: u8, read: bool) -> bool {
+fn data_transfer_admitted(
+    policy: u8,
+    cached_writable_data: u8,
+    attributes: u32,
+    read: bool,
+) -> bool {
     if read {
         NativeIoPolicy::from_raw(policy).permits(false)
     } else {
-        NativeIoPolicy::from_raw(policy).permits(true) && cached_writable_data != 0 && archive != 0
+        NativeIoPolicy::from_raw(policy).permits(true)
+            && super::stream::cached_write_ready(u32::from(cached_writable_data), attributes)
     }
 }
 
@@ -178,6 +184,7 @@ unsafe extern "system" fn ext4win_fast_io_check_if_possible(
     let mut observation = TransferObservation {
         eof: 0,
         flags: 0,
+        attributes: 0,
         cached: 0,
         media: 2,
         close: 2,
@@ -186,7 +193,6 @@ unsafe extern "system" fn ext4win_fast_io_check_if_possible(
         write_access: 0,
         policy: 2,
         cached_writable_data: 0,
-        archive: 0,
     };
     if unsafe {
         // SAFETY: Native code borrows the retained FILE_OBJECT and fills one local observation.
@@ -217,7 +223,7 @@ unsafe extern "system" fn ext4win_fast_io_check_if_possible(
     ) || !data_transfer_admitted(
         observation.policy,
         observation.cached_writable_data,
-        observation.archive,
+        observation.attributes,
         read != 0,
     ) || if read != 0 {
         observation.read_access == 0
@@ -392,13 +398,19 @@ mod tests {
     use super::*;
     #[test]
     fn cached_data_respects_inode_and_volume_protection() {
-        assert!(data_transfer_admitted(0, 1, 1, false));
-        assert!(!data_transfer_admitted(0, 1, 0, false));
-        assert!(!data_transfer_admitted(0, 0, 1, false));
+        let archive = wdk_sys::FILE_ATTRIBUTE_ARCHIVE;
+        assert!(data_transfer_admitted(0, 1, archive, false));
+        assert!(!data_transfer_admitted(
+            0,
+            1,
+            wdk_sys::FILE_ATTRIBUTE_HIDDEN,
+            false
+        ));
+        assert!(!data_transfer_admitted(0, 0, archive, false));
         assert!(data_transfer_admitted(0, 0, 0, true));
-        assert!(!data_transfer_admitted(1, 1, 1, false));
+        assert!(!data_transfer_admitted(1, 1, archive, false));
         assert!(data_transfer_admitted(1, 0, 0, true));
-        assert!(!data_transfer_admitted(2, 1, 1, true));
+        assert!(!data_transfer_admitted(2, 1, archive, true));
     }
     #[test]
     fn transfer_requires_live_cached_in_eof_authority() {

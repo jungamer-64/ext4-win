@@ -54,7 +54,8 @@ typedef struct _EXT4WIN_FAST_IO_QUERY_SNAPSHOT {
 typedef struct _EXT4WIN_FAST_IO_TRANSFER_OBSERVATION {
     LONGLONG Eof;
     ULONG Flags;
-    UCHAR Cached, Media, Close, Mutation, ReadAccess, WriteAccess, Policy, CachedWritableData, Archive;
+    ULONG FileAttributes;
+    UCHAR Cached, Media, Close, Mutation, ReadAccess, WriteAccess, Policy, CachedWritableData;
 } EXT4WIN_FAST_IO_TRANSFER_OBSERVATION;
 
 extern BOOLEAN NTAPI ext4win_fast_io_query_admit(ULONG flags, UCHAR read_access, UCHAR possible,
@@ -65,8 +66,8 @@ extern VOID NTAPI ext4win_fast_io_basic_record(const EXT4WIN_FAST_IO_QUERY_SNAPS
 extern VOID NTAPI ext4win_fast_io_standard_record(const EXT4WIN_FAST_IO_QUERY_SNAPSHOT *snapshot, PFILE_STANDARD_INFORMATION output);
 extern VOID NTAPI ext4win_fast_io_network_record(const EXT4WIN_FAST_IO_QUERY_SNAPSHOT *snapshot, PFILE_NETWORK_OPEN_INFORMATION output);
 C_ASSERT(sizeof(EXT4WIN_FAST_IO_TRANSFER_OBSERVATION) == 24);
-C_ASSERT(FIELD_OFFSET(EXT4WIN_FAST_IO_TRANSFER_OBSERVATION, Cached) == 12);
-C_ASSERT(FIELD_OFFSET(EXT4WIN_FAST_IO_TRANSFER_OBSERVATION, Archive) == 20);
+C_ASSERT(FIELD_OFFSET(EXT4WIN_FAST_IO_TRANSFER_OBSERVATION, FileAttributes) == 12);
+C_ASSERT(FIELD_OFFSET(EXT4WIN_FAST_IO_TRANSFER_OBSERVATION, CachedWritableData) == 23);
 C_ASSERT(sizeof(EXT4WIN_FAST_IO_QUERY_SNAPSHOT) == 72);
 
 typedef struct _EXT4WIN_STREAM_CONTEXT {
@@ -1197,17 +1198,19 @@ PVOID NTAPI ext4win_stream_mdl_queue(_In_ PFILE_OBJECT file)
     return stream->RustState;
 }
 
-/* A cached write needs neither an archive transition nor a new storage charge. */
-BOOLEAN NTAPI ext4win_stream_cached_write_ready(PVOID stream_header)
+/* Copies one coherent committed projection; FALSE means none has been published. */
+_Success_(return != FALSE)
+BOOLEAN NTAPI ext4win_stream_observe_metadata(_In_ PVOID stream_header,
+    _Out_ PEXT4WIN_PUBLISHED_STREAM_METADATA output)
 {
     PEXT4WIN_STREAM_CONTEXT stream = ext4win_stream_from_header(stream_header);
-    BOOLEAN ready;
+    BOOLEAN valid;
     if (stream == NULL) { return FALSE; }
     ExAcquireFastMutex(&stream->HeaderMutex);
-    ready = stream->MetadataValid && (stream->PublishedMetadata.CachedWritableData != 0) &&
-        ((stream->PublishedMetadata.FileAttributes & FILE_ATTRIBUTE_ARCHIVE) != 0);
+    valid = stream->MetadataValid != 0;
+    if (valid) { *output = stream->PublishedMetadata; }
     ExReleaseFastMutex(&stream->HeaderMutex);
-    return ready;
+    return valid;
 }
 
 /* Fixed observation only; Rust decides whether this callback may select Fast I/O. */
@@ -1226,8 +1229,10 @@ BOOLEAN NTAPI ext4win_fast_io_observe(PFILE_OBJECT file, EXT4WIN_FAST_IO_TRANSFE
     RtlZeroMemory(output, sizeof(*output));
     ExAcquireFastMutex(&stream->HeaderMutex);
     output->Eof = stream->Header.FileSize.QuadPart;
-    output->CachedWritableData = (stream->MetadataValid != 0) && (stream->PublishedMetadata.CachedWritableData != 0);
-    output->Archive = (stream->MetadataValid != 0) && ((stream->PublishedMetadata.FileAttributes & FILE_ATTRIBUTE_ARCHIVE) != 0);
+    if (stream->MetadataValid != 0) {
+        output->CachedWritableData = stream->PublishedMetadata.CachedWritableData != 0;
+        output->FileAttributes = stream->PublishedMetadata.FileAttributes;
+    }
     ExReleaseFastMutex(&stream->HeaderMutex);
     output->Flags = ext4win_file_flags(file);
     output->Cached = file->PrivateCacheMap != NULL;
