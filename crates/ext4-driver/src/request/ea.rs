@@ -99,17 +99,39 @@ pub(crate) fn query(
     query_ea(request, read)
 }
 
-/// Decodes the active set-EA request and stages its changes to the Windows EA xattr.
+/// Stages the active set-EA request's changes to the Windows EA xattr.
+///
+/// Reparse exclusion precedes interpretation of the caller's list, so a reparse point
+/// reports `EasNotSupported` even when an EA name is invalid.
 /// # Errors
 ///
-/// Propagates stack, opened-object and input-list errors. Reparse policy can reject
-/// the edit; decoding and replacing the stored set can also fail.
+/// Propagates stack and opened-object failures. Rejects native symlinks and persisted
+/// Windows reparse points before input-list errors. Loading the canonical set, encoding
+/// its successor or staging the xattr edit can also fail.
 pub(crate) fn set(
     mut request_irp: PendingIrpLease<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
 ) -> DriverResult<IrpCompletion> {
-    let request = SetEaRequest::decode(&mut request_irp)?;
-    set_ea(request, mutation)
+    let node = request_irp.with_active(|active| {
+        let opened_file = OpenedObject::decode(active.current_stack()?.file_object()?)?;
+        opened_file.require_linked()?;
+        Ok::<_, DriverError>(opened_file.node())
+    })?;
+    if matches!(node, ext4_core::NodeId::Symlink(_)) {
+        return Err(DriverError::EasNotSupported);
+    }
+    let successor = {
+        let reparse_key = WindowsSymlinkReparsePoint::xattr_name()?;
+        let xattrs = mutation.read_xattrs(node)?;
+        successor_eas(&xattrs, &reparse_key, || {
+            request_irp.with_active(|active| {
+                let stack = active.current_stack()?.set_ea()?;
+                parse_set_ea_entries(active, stack)
+            })
+        })?
+    };
+    store_eas_with(mutation, node, || encode_ea_successor(successor))?;
+    Ok(IrpCompletion::EMPTY)
 }
 
 /// Decoded query-EA request.
@@ -124,33 +146,6 @@ struct QueryEaRequest<'a> {
     selection: WindowsEaSelection,
     /// ext4 node selected by the opened FILE_OBJECT.
     node: crate::request::OpenedInode<'a>,
-}
-
-/// Decoded set-EA request.
-struct SetEaRequest {
-    /// Parsed EA records owned independently of the IRP input buffer.
-    entries: DriverVec<WindowsEaRecord>,
-    /// ext4 node selected by the opened FILE_OBJECT.
-    node: ext4_core::NodeId,
-}
-
-impl SetEaRequest {
-    /// Decodes a set-EA request.
-    /// # Errors
-    ///
-    /// Propagates stack and opened-file failures, along with errors mapping, copying or
-    /// decoding the caller's EA list.
-    fn decode(request: &mut PendingIrpLease<'_>) -> Result<Self, DriverError> {
-        let (entries, node) = request.with_active(|active| {
-            let current = active.current_stack()?;
-            let file_object = current.file_object()?;
-            let stack = current.set_ea()?;
-            let opened_file = OpenedObject::decode(file_object)?;
-            opened_file.require_linked()?;
-            Ok::<_, DriverError>((parse_set_ea_entries(active, stack)?, opened_file.node()))
-        })?;
-        Ok(Self { entries, node })
-    }
 }
 
 /// Parsed create-time EA list.
@@ -585,28 +580,6 @@ fn full_enumeration_bytes(
     bytes.get(start..)
 }
 
-/// Applies set-EA records to the Windows-owned EA set.
-/// # Errors
-///
-/// Rejects native symlinks and persisted Windows reparse points. Loading the canonical
-/// set, applying decoded changes, encoding its successor or staging the xattr edit can fail.
-fn set_ea(
-    request: SetEaRequest,
-    mutation: &mut DriverMutationPass<'_, '_, '_>,
-) -> DriverResult<IrpCompletion> {
-    if matches!(request.node, ext4_core::NodeId::Symlink(_)) {
-        return Err(DriverError::EasNotSupported);
-    }
-    let current = {
-        let reparse_key = WindowsSymlinkReparsePoint::xattr_name()?;
-        let xattrs = mutation.read_xattrs(request.node)?;
-        stored_eas_for_set(&xattrs, &reparse_key)?
-    };
-    let successor = update_eas(current, request.entries)?;
-    store_eas_with(mutation, request.node, || encode_ea_successor(successor))?;
-    Ok(IrpCompletion::EMPTY)
-}
-
 /// Returns whether `node` carries any Windows EA.
 ///
 /// Windows EAs and reparse points are mutually exclusive because directory-enumeration records
@@ -891,6 +864,20 @@ fn update_eas(
         }
     }
     Ok(current)
+}
+
+/// Applies the caller's changes to the EAs of one snapshot. The changes are decoded only
+/// after that snapshot admits EAs.
+/// # Errors
+/// Returns EAs-not-supported for a reparse point before any `changes` failure. Propagates
+/// persisted metadata and allocation failures.
+fn successor_eas(
+    xattrs: &ext4_core::XattrSet,
+    reparse_key: &XattrName,
+    changes: impl FnOnce() -> DriverResult<DriverVec<WindowsEaRecord>>,
+) -> DriverResult<DriverVec<WindowsEaRecord>> {
+    let current = stored_eas_for_set(xattrs, reparse_key)?;
+    update_eas(current, changes()?)
 }
 
 /// Rejects a Windows reparse point before decoding current EAs from the same snapshot.
@@ -2051,6 +2038,17 @@ mod contracts {
                 stored_eas_for_set(&xattrs, &reparse_key)?.as_slice(),
                 records.as_slice()
             );
+            let invalid_name = || {
+                let mut changes = DriverVec::new();
+                changes
+                    .try_push_owned(WindowsEaRecord::from_wire(0, b"bad*name", b"value")?)
+                    .map_err(|error| error.into_parts().0)?;
+                Ok(changes)
+            };
+            assert_eq!(
+                successor_eas(&xattrs, &reparse_key, invalid_name),
+                Err(DriverError::InvalidEaName)
+            );
 
             let symlink = WindowsSymlinkReparsePoint::new(
                 ext4_core::SymlinkTarget::new(b"dir\\target")?,
@@ -2061,7 +2059,7 @@ mod contracts {
                 symlink.to_xattr_value()?,
             )?;
             assert_eq!(
-                stored_eas_for_set(&xattrs, &reparse_key),
+                successor_eas(&xattrs, &reparse_key, invalid_name),
                 Err(DriverError::EasNotSupported)
             );
             assert_eq!(stored_eas(&xattrs)?.as_slice(), records.as_slice());
