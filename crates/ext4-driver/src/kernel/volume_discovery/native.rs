@@ -404,9 +404,9 @@ impl DiscoveryContext {
     /// later scan reconciles the current assignment before requesting another.
     /// # Errors
     ///
-    /// Ineligible GPT entries and signature mismatches are skipped. Invalid sector geometry,
-    /// buffer sizing or allocation, unusable prefix data, native I/O, publication and
-    /// drive-letter exhaustion can fail.
+    /// Partitions outside GPT, ineligible GPT entries and signature mismatches are skipped.
+    /// Invalid sector geometry, buffer sizing or allocation, unusable prefix data, native I/O,
+    /// publication and drive-letter exhaustion can fail.
     #[expect(
         unsafe_code,
         reason = "referenced volume and owned buffers outlive each synchronous call"
@@ -423,6 +423,7 @@ impl DiscoveryContext {
             opened.as_ref().err().copied().unwrap_or(STATUS_SUCCESS),
         );
         let volume = opened?;
+        let mut gpt = 0_u8;
         let mut kind = wdk_sys::GUID::default();
         let mut attributes = 0_u64;
         self.trace.record(
@@ -435,17 +436,16 @@ impl DiscoveryContext {
             ext4win_query_volume_partition(
                 self.io.as_ptr(),
                 volume.device.as_ptr(),
+                &raw mut gpt,
                 &raw mut kind,
                 &raw mut attributes,
             )
         };
         self.trace
             .record_status(OperationalPath::DiscoveryPartition, status);
-        if status == wdk_sys::STATUS_NOT_SUPPORTED {
-            return Ok(());
-        }
         native_success(status)?;
-        if !super::admits_automatic_publication(&kind, attributes) {
+        // Only a GPT entry can carry the Linux data type that admits automatic publication.
+        if gpt == 0 || !super::admits_automatic_publication(&kind, attributes) {
             return Ok(());
         }
         let mut sector = 0_u32;
@@ -684,10 +684,12 @@ unsafe extern "C" fn discovery_thread(context: *mut c_void) {
     reason = "native routines own WDK wire layouts and completion-owned exchange storage"
 )]
 unsafe extern "system" {
-    /// Queries the real partition identity without modifying its table or attributes.
+    /// Queries the real partition identity without modifying its table or attributes. `kind` and
+    /// `attributes` are written only when `gpt` becomes nonzero.
     fn ext4win_query_volume_partition(
         channel: *mut c_void,
         device: wdk_sys::PDEVICE_OBJECT,
+        gpt: *mut u8,
         kind: *mut wdk_sys::GUID,
         attributes: *mut u64,
     ) -> NTSTATUS;

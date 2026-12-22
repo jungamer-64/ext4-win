@@ -8,26 +8,30 @@
 #include "mount_manager.h"
 #include "volume_event.h"
 
+/* The GPT fields are written only when *gpt is TRUE. */
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS NTAPI
 ext4win_query_volume_partition(
     _In_ EXT4WIN_DISCOVERY_CHANNEL *channel,
     _In_ PDEVICE_OBJECT device,
-    _Out_ GUID *partition_type,
-    _Out_ ULONGLONG *attributes)
+    _Out_ BOOLEAN *gpt,
+    _Inout_ GUID *partition_type,
+    _Inout_ ULONGLONG *attributes)
 {
     PARTITION_INFORMATION_EX partition = {0};
     ULONG_PTR transferred;
-    NTSTATUS status = ext4win_discovery_ioctl(
+    NTSTATUS status;
+    *gpt = FALSE;
+    status = ext4win_discovery_ioctl(
         channel, device, IOCTL_DISK_GET_PARTITION_INFO_EX, NULL, 0,
         &partition, sizeof(partition), &transferred);
     if (!NT_SUCCESS(status)) { return status; }
     if (transferred < sizeof(partition)) { return STATUS_INFO_LENGTH_MISMATCH; }
-    if (partition.PartitionStyle != PARTITION_STYLE_GPT) {
-        return STATUS_NOT_SUPPORTED;
+    if (partition.PartitionStyle == PARTITION_STYLE_GPT) {
+        *gpt = TRUE;
+        *partition_type = partition.Gpt.PartitionType;
+        *attributes = partition.Gpt.Attributes;
     }
-    *partition_type = partition.Gpt.PartitionType;
-    *attributes = partition.Gpt.Attributes;
     return STATUS_SUCCESS;
 }
 
