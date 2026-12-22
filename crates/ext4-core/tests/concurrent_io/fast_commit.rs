@@ -1,5 +1,9 @@
 //! Independent delta-log records driven through production mount and storage continuations.
 use super::journal::{JOURNAL_SUPER, be32, put};
+use super::recovery::{
+    fixture_put_tracker_block, fixture_tracker_slots, install_fixture_orphan_tracker,
+    prepare_tracker_extent, track_legacy_chain_head, track_truncation_to_zero,
+};
 use super::*;
 
 /// Encodes one complete TLV with its independently chosen wire opcode and field lengths.
@@ -899,6 +903,381 @@ fn a_reused_directory_number_starts_with_only_its_own_children() -> Result<()> {
                 assert_eq!(links == root_links, reborn == BirthKind::File);
             }
         }
+    }
+    Ok(())
+}
+
+/// The two persistent encodings that keep unlinked inodes allocated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OrphanTracker {
+    /// Links through the deletion-time field, starting in the superblock.
+    Chain,
+    /// Slots of a private file.
+    File,
+}
+
+/// Objects that were unlinked but still open at the last full commit, with the accounting that
+/// remains once they are all gone.
+struct OpenOrphans {
+    /// Regular file owning one payload block and one attribute block; last in the chain.
+    file: u32,
+    /// Emptied directory owning one block.
+    directory: u32,
+    /// Named pipe without storage; first in the chain.
+    pipe: u32,
+    /// Free inode total without the three objects.
+    free_inodes: u32,
+    /// Free block total without the three objects.
+    free_blocks: u32,
+    /// Directory total of the first group without the three objects.
+    directories: u16,
+    /// Physical tracker blocks, when a file tracks the objects.
+    slots: Option<[usize; 2]>,
+}
+
+/// Reads the used-directory field of the first group descriptor.
+/// # Errors
+/// Returns a truncated descriptor table.
+fn first_group_directories(disk: &Disk) -> Result<u16> {
+    let field = disk
+        .filesystem
+        .get(4112..)
+        .and_then(<[u8]>::first_chunk::<2>)
+        .ok_or(Error::DeviceRange)?;
+    Ok(u16::from_le_bytes(*field))
+}
+
+/// Edits raw inode fields and seals the record.
+/// # Errors
+/// Returns malformed coordinates or checksum update failures.
+fn edit_inode(
+    disk: &mut Disk,
+    inode: u32,
+    flags: Option<u32>,
+    fields: &[(usize, &[u8])],
+) -> Result<()> {
+    let at = usize::try_from(inode.checked_sub(1).ok_or(Error::InvalidInode)?)
+        .ok()
+        .and_then(|index| index.checked_mul(256))
+        .and_then(|offset| offset.checked_add(35 * 4096))
+        .ok_or(Error::DeviceRange)?;
+    let record = disk.filesystem.get_mut(at..).ok_or(Error::DeviceRange)?;
+    for (offset, value) in fields {
+        put(record, *offset, value)?;
+    }
+    let flags = flags.map_or_else(|| fixture_u32(record, 32), Ok)?;
+    disk.encode_inode_number(inode, flags, None)
+}
+
+/// Leaves a file, a directory and a pipe unlinked and tracked, as a crash with open handles does.
+/// # Errors
+/// Returns fixture mutation, geometry or checksum failures.
+fn open_orphans(fixture: &mut Fixture, tracker: OrphanTracker) -> Result<OpenOrphans> {
+    if tracker == OrphanTracker::File {
+        prepare_tracker_extent(fixture)?;
+    }
+    let root = NodeId::Directory(DirectoryNodeId::ROOT);
+    let names = fixture
+        .read(|pass| pass.node_data_allocation(root, FileOffset::ZERO))?
+        .and_then(|run| run.physical())
+        .ok_or(Error::InvalidExtentTree)?;
+    let names = usize::try_from(names.get()).map_err(|_| Error::DeviceRange)?;
+    let regions = [
+        (names, 4096),
+        (fixture_inode_offset(&fixture.disk, root)?, 256),
+    ];
+    let mut saved = Vec::new();
+    for (start, length) in regions {
+        let bytes = fixture
+            .disk
+            .filesystem
+            .get(start..)
+            .and_then(|bytes| bytes.get(..length))
+            .ok_or(Error::DeviceRange)?;
+        saved.push((start, bytes.to_vec()));
+    }
+    let free_inodes = fixture_u32(&fixture.disk.filesystem, 1040)?;
+    let free_blocks = fixture_u32(&fixture.disk.filesystem, 1036)?;
+    let directories = first_group_directories(&fixture.disk)?;
+    let [file, directory, pipe] = fixture
+        .mutate(|pass| {
+            let parent = pass.directory(DirectoryNodeId::ROOT)?;
+            let metadata = || {
+                Ok::<_, Error>(NewFileMetadata::new(
+                    namespace_owner(),
+                    Ext4Permissions::new(0o644)?,
+                ))
+            };
+            let file = pass.create_file(parent, &Ext4Name::new(b"open-file")?, metadata()?)?;
+            pass.write_file_range(file, FileOffset::ZERO, b"stale")?;
+            let node = pass.node(NodeId::File(file.id()))?;
+            pass.set_xattr(
+                node,
+                XattrName::new(XattrNamespace::User, b"label")?,
+                XattrValue::new(&[0x42; 1200])?,
+            )?;
+            let directory = pass.create_directory(
+                parent,
+                &Ext4Name::new(b"open-directory")?,
+                NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+            )?;
+            let pipe = pass.create_file(parent, &Ext4Name::new(b"open-pipe")?, metadata()?)?;
+            Ok([
+                NodeId::File(file.id()),
+                NodeId::Directory(directory.id()),
+                NodeId::File(pipe.id()),
+            ])
+        })?
+        .map(|node| node.inode().as_u32());
+    let disk = &mut fixture.disk;
+    for (start, bytes) in saved {
+        put(&mut disk.filesystem, start, &bytes)?;
+    }
+    let next = |inode: u32| match tracker {
+        OrphanTracker::Chain => inode.to_le_bytes(),
+        OrphanTracker::File => [0; 4],
+    };
+    edit_inode(disk, file, None, &[(26, &[0; 2]), (20, &[0; 4])])?;
+    edit_inode(
+        disk,
+        directory,
+        None,
+        &[(26, &[0; 2]), (4, &[0; 4]), (20, &next(file))],
+    )?;
+    edit_inode(
+        disk,
+        pipe,
+        Some(0),
+        &[
+            (0, &0x11a4_u16.to_le_bytes()),
+            (26, &[0; 2]),
+            (40, &[0; 60]),
+            (20, &next(directory)),
+        ],
+    )?;
+    let slots = match tracker {
+        OrphanTracker::Chain => {
+            put(&mut disk.filesystem, 1256, &pipe.to_le_bytes())?;
+            disk.enable_ro_compatible_feature(0)?;
+            None
+        }
+        OrphanTracker::File => {
+            let (offsets, seed) = install_fixture_orphan_tracker(disk, fixture.a)?;
+            let [first, second] = offsets;
+            for (offset, slots) in [(first, [file, 0, directory]), (second, [0, pipe, 0])] {
+                fixture_put_tracker_block(
+                    disk,
+                    offset,
+                    fixture_tracker_slots(offset, seed, &slots)?,
+                )?;
+            }
+            disk.enable_ro_compatible_feature(0x0001_0000)?;
+            Some(offsets)
+        }
+    };
+    Ok(OpenOrphans {
+        file,
+        directory,
+        pipe,
+        free_inodes,
+        free_blocks,
+        directories,
+        slots,
+    })
+}
+
+impl OpenOrphans {
+    /// Neither encoding still names an inode.
+    /// # Errors
+    /// Returns truncated tracker storage.
+    fn assert_untracked(&self, disk: &Disk) -> Result<()> {
+        assert_eq!(fixture_u32(&disk.filesystem, 1256)?, 0);
+        for offset in self.slots.into_iter().flatten() {
+            let entries = disk
+                .filesystem
+                .get(offset..)
+                .and_then(|bytes| bytes.get(..4088))
+                .ok_or(Error::DeviceRange)?;
+            assert!(entries.iter().all(|byte| *byte == 0));
+        }
+        Ok(())
+    }
+}
+
+/// Closing the last handle of an unlinked inode frees its number without a log record, so the next
+/// creation can carry that number while the last full commit still tracks the old object.
+#[test]
+fn a_creation_takes_over_the_number_of_a_closed_orphan() -> Result<()> {
+    for tracker in [OrphanTracker::Chain, OrphanTracker::File] {
+        for (file, directory, pipe) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            // The number can also have served a short-lived object whose removal alone was logged.
+            for transient in [false, true] {
+                let mut fixture = Fixture::new()?;
+                let orphans = open_orphans(&mut fixture, tracker)?;
+                assert!(!allocated(&fixture.disk, 1000)?);
+                put(&mut fixture.disk.filesystem, 1000 * 4096, b"replayed")?;
+                let mut records: Vec<(u16, Vec<u8>)> = Vec::new();
+                for (reused, id, kind, name) in [
+                    (file, orphans.file, BirthKind::File, b"new-file".as_slice()),
+                    (
+                        directory,
+                        orphans.directory,
+                        BirthKind::Symlink,
+                        b"new-link",
+                    ),
+                    (pipe, orphans.pipe, BirthKind::Directory, b"new-directory"),
+                ] {
+                    if !reused {
+                        continue;
+                    }
+                    if transient {
+                        records.push((5, birth_binding(2, id, b"transient")));
+                    }
+                    let links = if kind == BirthKind::Directory { 2 } else { 1 };
+                    records.push((6, birth_inode(&fixture, id, kind, links)?));
+                    if kind == BirthKind::File {
+                        let mut add = [0; 16];
+                        put(&mut add, 0, &id.to_le_bytes())?;
+                        put(&mut add, 8, &1_u16.to_le_bytes())?;
+                        put(&mut add, 12, &1000_u32.to_le_bytes())?;
+                        records.push((1, add.to_vec()));
+                    }
+                    records.push((3, birth_binding(2, id, name)));
+                }
+                let borrowed: Vec<_> = records
+                    .iter()
+                    .map(|(tag, value)| (*tag, value.as_slice()))
+                    .collect();
+                install_delta(&mut fixture, &borrowed)?;
+                fixture.remount()?;
+
+                let case = (tracker, file, directory, pipe, transient);
+                orphans.assert_untracked(&fixture.disk)?;
+                for (reused, id, name) in [
+                    (file, orphans.file, b"new-file".as_slice()),
+                    (directory, orphans.directory, b"new-link"),
+                    (pipe, orphans.pipe, b"new-directory"),
+                ] {
+                    assert_eq!(inode_allocated(&fixture.disk, id)?, reused, "{case:?}");
+                    let lookup = fixture.read(|pass| {
+                        pass.lookup_child(DirectoryNodeId::ROOT, &Ext4Name::new(name)?)
+                    })?;
+                    match lookup {
+                        ChildLookup::Found(child) => {
+                            assert!(reused, "{case:?}");
+                            assert_eq!(child.node().inode().as_u32(), id);
+                            if let NodeId::File(node) = *child.node() {
+                                let mut bytes = [0; 8];
+                                fixture.read(|pass| {
+                                    pass.read_file(node, FileOffset::ZERO, &mut bytes)
+                                })?;
+                                assert_eq!(&bytes, b"replayed");
+                            }
+                        }
+                        ChildLookup::NotFound => assert!(!reused, "{case:?}"),
+                        ChildLookup::Special(_) => return Err(Error::WrongInodeKind),
+                    }
+                }
+                let inodes = [file, directory, pipe].map(u32::from).iter().sum::<u32>();
+                let blocks = u32::from(file).saturating_add(u32::from(pipe));
+                assert_eq!(
+                    fixture_u32(&fixture.disk.filesystem, 1040)?.checked_add(inodes),
+                    Some(orphans.free_inodes),
+                    "{case:?}"
+                );
+                assert_eq!(
+                    fixture_u32(&fixture.disk.filesystem, 1036)?.checked_add(blocks),
+                    Some(orphans.free_blocks),
+                    "{case:?}"
+                );
+                assert_eq!(
+                    first_group_directories(&fixture.disk)?,
+                    orphans.directories.saturating_add(u16::from(pipe)),
+                    "{case:?}"
+                );
+                fixture.remount()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A number can be reused and freed again before anything but the removal reaches the log.
+#[test]
+fn removals_of_unlogged_objects_leave_closed_orphans_to_reclamation() -> Result<()> {
+    for tracker in [OrphanTracker::Chain, OrphanTracker::File] {
+        let mut fixture = Fixture::new()?;
+        let orphans = open_orphans(&mut fixture, tracker)?;
+        let inner = birth_binding(orphans.directory, orphans.file, b"inner");
+        let outer = birth_binding(2, orphans.directory, b"outer");
+        let pipe = birth_binding(2, orphans.pipe, b"concurrent-b");
+        install_delta(&mut fixture, &[(5, &inner), (5, &outer), (5, &pipe)])?;
+        fixture.remount()?;
+        orphans.assert_untracked(&fixture.disk)?;
+        for id in [orphans.file, orphans.directory, orphans.pipe] {
+            assert!(!inode_allocated(&fixture.disk, id)?);
+        }
+        assert_eq!(
+            fixture_u32(&fixture.disk.filesystem, 1040)?,
+            orphans.free_inodes
+        );
+        assert_eq!(
+            fixture_u32(&fixture.disk.filesystem, 1036)?,
+            orphans.free_blocks
+        );
+        assert_eq!(first_group_directories(&fixture.disk)?, orphans.directories);
+        // The surviving file keeps the name that a removal of another inode mentioned.
+        let mut bytes = [0; 1];
+        let retained = fixture.b;
+        fixture.read(|pass| pass.read_file(retained, FileOffset::ZERO, &mut bytes))?;
+        assert_eq!(&bytes, b"b");
+    }
+    Ok(())
+}
+
+/// A logged inode image carries the deletion-time field of its own moment, which is not a link of
+/// the chain that the last full commit recorded.
+#[test]
+fn logged_inode_images_keep_the_orphan_chain_connected() -> Result<()> {
+    for reused in [false, true] {
+        let mut fixture = Fixture::new()?;
+        let orphans = open_orphans(&mut fixture, OrphanTracker::Chain)?;
+        track_truncation_to_zero(&mut fixture)?;
+        let truncated = NodeId::File(fixture.b);
+        let image = inode_operand(&fixture.disk, truncated)?;
+        edit_inode(
+            &mut fixture.disk,
+            truncated.inode().as_u32(),
+            None,
+            &[(20, &orphans.pipe.to_le_bytes())],
+        )?;
+        track_legacy_chain_head(&mut fixture.disk, truncated)?;
+        let link = birth_inode(&fixture, orphans.pipe, BirthKind::Symlink, 1)?;
+        let create = birth_binding(2, orphans.pipe, b"new-link");
+        let records = [(6, image.as_slice()), (6, &link), (3, &create)];
+        let logged = if reused { 3 } else { 1 };
+        install_delta(
+            &mut fixture,
+            records.get(..logged).ok_or(Error::DeviceRange)?,
+        )?;
+        fixture.remount()?;
+        orphans.assert_untracked(&fixture.disk)?;
+        assert_eq!(inode_allocated(&fixture.disk, orphans.pipe)?, reused);
+        assert!(!inode_allocated(&fixture.disk, orphans.directory)?);
+        assert!(!inode_allocated(&fixture.disk, orphans.file)?);
+        assert_eq!(
+            fixture_u32(&fixture.disk.filesystem, 1036)?,
+            orphans
+                .free_blocks
+                .checked_add(1)
+                .ok_or(Error::InvalidSuperblock)?
+        );
     }
     Ok(())
 }

@@ -5,7 +5,7 @@ use crate::disk_format::journal::fast_commit::{
 };
 use crate::volume::fast_commit::ResolvedDeltaImages;
 use crate::volume::inode_record::DeltaInodeImage;
-use crate::volume::orphan::ValidatedOrphanInventory;
+use crate::volume::orphan::{OrphanSource, ValidatedOrphanInventory};
 
 use crate::disk::block::BlockAddress;
 #[cfg(test)]
@@ -24,10 +24,14 @@ use crate::disk_format::group::{
     AllocationBitmapInitialization, AllocationBitmapKind, BlockGroupDescriptor,
 };
 use crate::disk_format::inode::record::INODE_GENERATION_OFFSET;
-use crate::disk_format::inode::{DirectorySize, Ext4LinkCount, InodeId, InodeKind, InodeStorage};
+use crate::disk_format::inode::{
+    DirectorySize, Ext4LinkCount, FileDataPersistence, InodeId, InodeKind, InodeMode, InodeStorage,
+};
 #[cfg(test)]
 use crate::disk_format::superblock::Superblock;
-use crate::disk_format::superblock::{BlockGroupId, ClusterAddress, FreeClusterDelta};
+use crate::disk_format::superblock::{
+    BlockGroupId, ClusterAddress, FreeClusterDelta, OrphanHeadChange,
+};
 use crate::disk_format::xattr as xattr_storage;
 use crate::error::{Error, Result};
 use crate::memory;
@@ -40,7 +44,9 @@ use crate::volume::block_group::{
     BitmapBitState, ClusterBitmapPosition, InodeBitmapPosition, cluster_bitmap_bit_state,
     inode_bitmap_bit_state, set_cluster_bitmap_bit, set_inode_bitmap_bit,
 };
-use crate::volume::inode_record::{LiveInodeRecord, StagedInodeRecord};
+use crate::volume::inode_record::{
+    LiveInodeRecord, RawInodeRecord, RecoverableOrphanInode, StagedInodeRecord,
+};
 use crate::volume::view::EpochReadView;
 #[cfg(test)]
 use alloc::vec;
@@ -85,6 +91,67 @@ impl ReplayInode {
     }
 }
 
+/// An object that gave up its inode number during the log but still owns storage.
+#[derive(Debug)]
+pub(super) enum SupersededInode {
+    /// Files, directories and symbolic links may map blocks besides their attributes.
+    Stream(LiveInodeRecord),
+    /// Pipes, sockets and device nodes own attributes only.
+    Special(RawInodeRecord<Vec<u8>>),
+}
+
+/// Objects that end during replay, and the tracker entries that end with them.
+///
+/// The tracker describes the last full commit. Closing the last handle of an unlinked inode frees
+/// its number without a log record, so a creation under that number is the evidence that the
+/// tracked object is gone.
+#[derive(Debug)]
+pub(super) struct ReplayRetirement<'a> {
+    /// Tracker state that the log starts from.
+    orphans: &'a ValidatedOrphanInventory,
+    /// Tracked inodes whose numbers now belong to created objects.
+    untracked: Vec<InodeId>,
+    /// Storage to release once every successor mapping is counted.
+    superseded: Vec<SupersededInode>,
+}
+
+impl<'a> ReplayRetirement<'a> {
+    /// Starts from the tracker of the last full commit with nothing replaced.
+    const fn new(orphans: &'a ValidatedOrphanInventory) -> Self {
+        Self {
+            orphans,
+            untracked: Vec::new(),
+            superseded: Vec::new(),
+        }
+    }
+
+    /// Whether orphan recovery still has to finish this inode after replay.
+    fn tracks(&self, inode: InodeId) -> bool {
+        self.orphans.contains(inode) && !self.untracked.contains(&inode)
+    }
+
+    /// Whether the number still belongs to an object that lost its last name before the log began.
+    /// Names in the log then belong to objects that came and went without being logged themselves.
+    pub(super) fn awaits_reclaim(&self, inode: InodeId) -> bool {
+        self.orphans.is_unlinked(inode) && self.tracks(inode)
+    }
+
+    /// Ends a tracked object in favor of the creation that reused its number.
+    /// # Errors
+    /// Rejects a record that still has names or malformed storage, and propagates allocation failure.
+    fn replace_orphan(&mut self, raw: RawInodeRecord<Vec<u8>>) -> Result<()> {
+        self.untracked.try_push(raw.id())?;
+        self.superseded
+            .try_push(match RecoverableOrphanInode::parse(raw)? {
+                RecoverableOrphanInode::Unlinked(raw) => {
+                    SupersededInode::Stream(LiveInodeRecord::retained(raw)?)
+                }
+                RecoverableOrphanInode::UnlinkedSpecial(raw) => SupersededInode::Special(raw),
+                RecoverableOrphanInode::Truncating(_) => return Err(Error::InvalidOrphanTracking),
+            })
+    }
+}
+
 /// Applies complete, ordered mapping assignments while deriving bitmap changes from final ownership.
 /// # Errors
 /// Rejects unsupported metadata/tracker combinations, invalid allocation, namespace, capacity or source I/O.
@@ -108,18 +175,18 @@ pub(in crate::volume) fn resolve_delta_postconditions(
     let allocation = AllocationExclusionSource::recovery(volume.superblock, program)?;
     let mut mutation = MetadataMutation::begin(volume, allocation);
     let mut inodes: Vec<ReplayInode> = Vec::new();
-    let mut superseded = Vec::new();
+    let mut retirement = ReplayRetirement::new(orphans);
     for record in program.records() {
         match record {
             ParsedDelta::AddRange { inode, .. }
             | ParsedDelta::RemoveRange { inode, .. }
             | ParsedDelta::Inode { inode, .. }
             | ParsedDelta::Orphaned { inode } => {
-                prepare_inode(&mut mutation, &mut inodes, &mut superseded, program, *inode)?
+                prepare_inode(&mut mutation, &mut inodes, &mut retirement, program, *inode)?
             }
             ParsedDelta::Namespace { parent, inode, .. } => {
                 for id in [*parent, *inode] {
-                    prepare_inode(&mut mutation, &mut inodes, &mut superseded, program, id)?;
+                    prepare_inode(&mut mutation, &mut inodes, &mut retirement, program, id)?;
                 }
             }
         }
@@ -174,8 +241,9 @@ pub(in crate::volume) fn resolve_delta_postconditions(
     for record in program.records() {
         if let Some(inode) = record.removed()
             && !census.contains(&inode)
+            && !retirement.awaits_reclaim(inode)
         {
-            if orphans.contains(inode) {
+            if retirement.tracks(inode) {
                 return Err(Error::UnsupportedJournal);
             }
             census.try_push(inode)?;
@@ -229,15 +297,20 @@ pub(in crate::volume) fn resolve_delta_postconditions(
             name,
         } = record
         {
+            // The directory that held this name is gone; its number still names an older orphan.
+            if *change == NamespaceChange::Unlink && retirement.awaits_reclaim(*parent) {
+                continue;
+            }
             mutation.replay_directory_binding(*parent, *inode, name, *change)?;
         }
     }
-    mutation.recount_replayed_directory_links(program)?;
-    mutation.reconcile_unlinked_inodes(&census, orphans)?;
+    mutation.recount_replayed_directory_links(program, &retirement)?;
+    mutation.reconcile_unlinked_inodes(&census, &retirement)?;
     // Range replay already counted the successors, so blocks they took over stay allocated.
-    for record in &superseded {
-        mutation.release_superseded_inode(record)?;
+    for object in &retirement.superseded {
+        mutation.release_superseded_inode(object)?;
     }
+    mutation.stage_replayed_tracker(&retirement)?;
     mutation
         .volume
         .committed_clusters()?
@@ -254,7 +327,7 @@ pub(in crate::volume) fn resolve_delta_postconditions(
 fn prepare_inode(
     mutation: &mut MetadataMutation<'_, '_>,
     inodes: &mut Vec<ReplayInode>,
-    superseded: &mut Vec<LiveInodeRecord>,
+    retirement: &mut ReplayRetirement<'_>,
     program: &DeltaProgram,
     id: InodeId,
 ) -> Result<()> {
@@ -289,9 +362,11 @@ fn prepare_inode(
             parent,
             encoded.ok_or(Error::UnsupportedJournal)?,
             program,
-            superseded,
+            retirement,
         )?)?;
-    } else if program.removes(id) && mutation.replay_inode_bit(id)? == BitmapBitState::Free {
+    } else if program.removes(id)
+        && (retirement.awaits_reclaim(id) || mutation.replay_inode_bit(id)? == BitmapBitState::Free)
+    {
         mutation.volume.superblock.require_namespace_inode(id)?;
         inodes.try_push(ReplayInode::Absent(id))?;
     } else {
@@ -436,9 +511,10 @@ fn replace_range(
 }
 
 impl MetadataMutation<'_, '_> {
-    /// A recorded object claims its exact ordinary inode slot. An object of another generation gives
-    /// up the slot only when the log removed its names first; its record joins `superseded`, whose
-    /// storage is released once every successor mapping is counted.
+    /// A recorded object claims its exact ordinary inode slot. An earlier object gives up the slot
+    /// only when it was already unlinked at the last full commit, or when the log removed its names
+    /// first. It joins `retirement`, which releases its storage once every successor mapping is
+    /// counted.
     /// # Errors
     /// Returns reserved identities, conflicting generations, children left in a replaced directory,
     /// unsupported metadata or bitmap/I/O failure.
@@ -448,7 +524,7 @@ impl MetadataMutation<'_, '_> {
         parent: InodeId,
         encoded: &[u8],
         program: &DeltaProgram,
-        superseded: &mut Vec<LiveInodeRecord>,
+        retirement: &mut ReplayRetirement<'_>,
     ) -> Result<ReplayInode> {
         let image = DeltaInodeImage::parse(
             encoded,
@@ -473,6 +549,14 @@ impl MetadataMutation<'_, '_> {
         if inode_bitmap_bit_state(&bitmap.bytes, position)? == BitmapBitState::Free {
             set_inode_bitmap_bit(&mut bitmap.bytes, position, BitmapBitState::Used)?;
             self.record_group_free_inodes_delta(group, -1)?;
+        } else if retirement.awaits_reclaim(id) {
+            let raw = self
+                .volume
+                .read_raw_inode_record_with_table(id, Some(descriptor.inode_table()))?;
+            if InodeMode::selects_directory(raw.mode()?) {
+                self.record_group_used_dirs_delta(group, -1)?;
+            }
+            retirement.replace_orphan(raw)?;
         } else {
             let raw = self.volume.read_live_inode_record(id)?;
             if le_u32(raw.raw().bytes(), DiskOffset::new(INODE_GENERATION_OFFSET))?
@@ -510,7 +594,9 @@ impl MetadataMutation<'_, '_> {
                 }
                 self.record_group_used_dirs_delta(group, -1)?;
             }
-            superseded.try_push(raw)?;
+            retirement
+                .superseded
+                .try_push(SupersededInode::Stream(raw))?;
         }
         let block_size = self.volume.superblock.block_size();
         let allocation = self.empty_allocated_inode_record(id, position, &descriptor)?;
@@ -599,7 +685,7 @@ impl MetadataMutation<'_, '_> {
     fn reconcile_unlinked_inodes(
         &mut self,
         targets: &[InodeId],
-        orphans: &ValidatedOrphanInventory,
+        retirement: &ReplayRetirement<'_>,
     ) -> Result<()> {
         if targets.is_empty() {
             return Ok(());
@@ -614,7 +700,7 @@ impl MetadataMutation<'_, '_> {
             for bit in 0..superblock.inodes_per_group().as_u32() {
                 let position = InodeBitmapPosition::new(group, bit);
                 let id = position.inode_id(&superblock)?;
-                if superblock.require_namespace_inode(id).is_err() || orphans.contains(id) {
+                if superblock.require_namespace_inode(id).is_err() || retirement.tracks(id) {
                     continue;
                 }
                 let bytes = match &bitmap {
@@ -682,6 +768,79 @@ impl MetadataMutation<'_, '_> {
                 self.reclaim_inode(raw.raw())?;
                 let deleted = raw.retire_replayed(superblock.block_size())?;
                 self.inode_updates.finish_edit(edit, deleted.into())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes replaced objects from both tracker encodings. Every remaining chain member keeps its
+    /// link to the next one, also where a logged image rewrote the inode that stores it.
+    /// # Errors
+    /// Rejects a tracker slot or chain member that no longer matches the inventory, and propagates
+    /// reads, checksum updates and staging failures.
+    fn stage_replayed_tracker(&mut self, retirement: &ReplayRetirement<'_>) -> Result<()> {
+        let block_size = self.volume.superblock.block_size();
+        let mut images: Vec<BlockImage> = Vec::new();
+        for entry in retirement.orphans.tracked() {
+            let OrphanSource::File {
+                block,
+                slot,
+                context,
+            } = entry.source
+            else {
+                continue;
+            };
+            if retirement.tracks(entry.inode) {
+                continue;
+            }
+            let index = if let Some(index) = images.iter().position(|image| image.block == block) {
+                index
+            } else {
+                let mut bytes = memory::repeated_vec(
+                    0_u8,
+                    usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?,
+                )?;
+                self.volume
+                    .device
+                    .read_metadata_exact_at(block_size.offset_of(block)?, &mut bytes)?;
+                images.try_push(BlockImage { block, bytes })?;
+                images.len().saturating_sub(1)
+            };
+            let image = images.get_mut(index).ok_or(Error::InvalidOrphanTracking)?;
+            context.remove(&mut image.bytes, block, slot, entry.inode)?;
+        }
+        for BlockImage { block, bytes } in images {
+            let offset = block_size.offset_of(block)?;
+            self.stage_file_write(FileDataPersistence::Journaled, RangeWrite { offset, bytes })?;
+        }
+
+        let head = self.volume.superblock.last_orphan();
+        let mut remaining = retirement
+            .orphans
+            .chain()
+            .filter(|(inode, _)| retirement.tracks(*inode))
+            .peekable();
+        let first = remaining.peek().map(|(inode, _)| *inode);
+        if first != head {
+            self.primary.orphan_head = Some(OrphanHeadChange {
+                expected: head,
+                next: first,
+            });
+        }
+        while let Some((inode, recorded)) = remaining.next() {
+            let next = remaining.peek().map(|(inode, _)| *inode);
+            if self.inode_updates.find(inode).is_some() {
+                let (edit, mut raw) = self.edit_live_inode(inode)?;
+                raw.set_orphan_successor(next)?;
+                self.inode_updates.finish_edit(edit, raw.into())?;
+            } else if next != recorded {
+                let mut raw = self
+                    .volume
+                    .read_allocated_inode_record(inode)?
+                    .ok_or(Error::InvalidOrphanTracking)?;
+                raw.set_deletion_time(next.map_or(0, InodeId::as_u32))?;
+                self.inode_updates
+                    .insert(StagedInodeRecord::ChainLink(raw))?;
             }
         }
         Ok(())
@@ -916,7 +1075,8 @@ mod tests {
                 MetadataMutation::begin(view, AllocationExclusionSource::Recovery(Vec::new()));
             let target = InodeId::try_from(11_u32)?;
             assert_eq!(mutation.replay_inode_bit(target)?, BitmapBitState::Used);
-            mutation.reconcile_unlinked_inodes(&[target], &ValidatedOrphanInventory::empty())?;
+            let orphans = ValidatedOrphanInventory::empty();
+            mutation.reconcile_unlinked_inodes(&[target], &ReplayRetirement::new(&orphans))?;
             assert_eq!(mutation.replay_inode_bit(target)?, BitmapBitState::Free);
             assert_eq!(mutation.primary.inodes, 1);
             // Later block accounting can require either descriptor even without an inode change.

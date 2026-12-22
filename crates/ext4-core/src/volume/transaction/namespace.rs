@@ -2206,6 +2206,7 @@ impl MetadataMutation<'_, '_> {
     pub(super) fn recount_replayed_directory_links(
         &mut self,
         program: &crate::disk_format::journal::fast_commit::DeltaProgram,
+        retirement: &super::fast_commit::ReplayRetirement<'_>,
     ) -> Result<()> {
         for offset in 0..self.inode_updates.len() {
             let StagedInodeRecord::Live(predecessor) = self
@@ -2230,6 +2231,7 @@ impl MetadataMutation<'_, '_> {
                 } = record
                     && *parent == inode.id()
                     && (program.replaces(*child)
+                        || retirement.awaits_reclaim(*child)
                         || self.replay_inode_bit(*child)? == BitmapBitState::Free
                         || self.inode_for_policy(*child)?.kind() == InodeKind::Directory)
                 {

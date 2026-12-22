@@ -272,7 +272,7 @@ fn truncating_orphan_fixture() -> Result<Fixture> {
 /// Marks the fixture's second file for ordinary orphan cleanup, retaining its extent tree.
 /// # Errors
 /// Returns fixture offset or inode checksum update failures.
-fn track_truncation_to_zero(fixture: &mut Fixture) -> Result<()> {
+pub(super) fn track_truncation_to_zero(fixture: &mut Fixture) -> Result<()> {
     let node = NodeId::File(fixture.b);
     let inode = fixture_inode_offset(&fixture.disk, node)?;
     let disk = &mut fixture.disk;
@@ -293,7 +293,7 @@ fn track_truncation_to_zero(fixture: &mut Fixture) -> Result<()> {
 /// Adds a file with a terminal next pointer to the fixture's orphan chain.
 /// # Errors
 /// Returns fixture superblock offset or checksum image failures.
-fn track_legacy_chain_head(disk: &mut Disk, node: NodeId) -> Result<()> {
+pub(super) fn track_legacy_chain_head(disk: &mut Disk, node: NodeId) -> Result<()> {
     for (target, byte) in disk
         .filesystem
         .get_mut(1256..1260)
@@ -831,10 +831,17 @@ fn fixture_put_word(image: &mut [u8], offset: usize, value: u32) -> Result<()> {
 
 /// Builds one tracker block at its physical offset with its ordinary inode binding.
 fn fixture_tracker_block(offset: usize, seed: u32, inode: u32) -> Result<[u8; 4096]> {
+    fixture_tracker_slots(offset, seed, &[0, 0, 0, inode])
+}
+
+/// Builds one tracker block whose leading slots hold the given inode numbers.
+pub(super) fn fixture_tracker_slots(offset: usize, seed: u32, slots: &[u32]) -> Result<[u8; 4096]> {
     let block = u64::try_from(offset / 4096).map_err(|_| Error::DeviceRange)?;
     let seed = fixture_crc32c(seed, &block.to_le_bytes());
     let mut image = [0_u8; 4096];
-    fixture_put_word(&mut image, 12, inode)?;
+    for (target, inode) in image.as_chunks_mut::<4>().0.iter_mut().zip(slots) {
+        *target = inode.to_le_bytes();
+    }
     fixture_put_word(&mut image, 4088, 0x0b10_ca04)?;
     let crc = fixture_crc32c(seed, image.get(..4088).ok_or(Error::DeviceRange)?);
     fixture_put_word(&mut image, 4092, crc)?;
@@ -842,7 +849,11 @@ fn fixture_tracker_block(offset: usize, seed: u32, inode: u32) -> Result<[u8; 40
 }
 
 /// Installs one independently built block in the in-memory fixture.
-fn fixture_put_tracker_block(disk: &mut Disk, offset: usize, image: [u8; 4096]) -> Result<()> {
+pub(super) fn fixture_put_tracker_block(
+    disk: &mut Disk,
+    offset: usize,
+    image: [u8; 4096],
+) -> Result<()> {
     *disk
         .filesystem
         .get_mut(offset..)
@@ -909,7 +920,7 @@ fn check_clean_orphan_tracker(
 }
 
 /// Writes a two-block ordinary file that the fixture can designate as orphan tracking storage.
-fn prepare_tracker_extent(fixture: &mut Fixture) -> Result<()> {
+pub(super) fn prepare_tracker_extent(fixture: &mut Fixture) -> Result<()> {
     let tracker = fixture.a;
     fixture.mutate(|pass| {
         let tracker = pass.file(tracker)?;
@@ -919,7 +930,10 @@ fn prepare_tracker_extent(fixture: &mut Fixture) -> Result<()> {
 }
 
 /// Designates the two-block file as a private tracker and returns its physical offsets and seed.
-fn install_fixture_orphan_tracker(fs: &mut Disk, tracker: FileNodeId) -> Result<([usize; 2], u32)> {
+pub(super) fn install_fixture_orphan_tracker(
+    fs: &mut Disk,
+    tracker: FileNodeId,
+) -> Result<([usize; 2], u32)> {
     let root = DirectoryNodeId::ROOT;
     let seed = fixture_crc32c(
         u32::MAX,

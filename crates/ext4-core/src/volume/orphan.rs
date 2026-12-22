@@ -214,12 +214,14 @@ impl ValidatedOrphanInventory {
         }
         let generation = raw.generation()?;
         let recovery = RecoverableOrphanInode::parse(raw)?;
+        let unlinked = !matches!(recovery, RecoverableOrphanInode::Truncating(_));
         let allocation = InodeAllocation::load(volume, &recovery)?;
         self.entries.try_insert(
             insertion,
             OrphanRecoveryTarget {
                 tracking: entry,
                 generation,
+                unlinked,
                 allocation,
             },
         )
@@ -230,6 +232,38 @@ impl ValidatedOrphanInventory {
         self.entries
             .binary_search_by_key(&inode, |entry| entry.tracking.inode)
             .is_ok()
+    }
+
+    /// Whether the inode is tracked only until its last handle closes. A tracked inode that still
+    /// has names is waiting for a truncation instead.
+    pub(super) fn is_unlinked(&self, inode: InodeId) -> bool {
+        self.target(inode).is_some_and(|target| target.unlinked)
+    }
+
+    /// Finds one validated entry by its unique inode identity.
+    fn target(&self, inode: InodeId) -> Option<&OrphanRecoveryTarget> {
+        self.entries
+            .binary_search_by_key(&inode, |entry| entry.tracking.inode)
+            .ok()
+            .and_then(|index| self.entries.get(index))
+    }
+
+    /// Every validated relation, in inode order.
+    pub(super) fn tracked(&self) -> impl Iterator<Item = TrackedOrphan> {
+        self.entries.iter().map(|target| target.tracking)
+    }
+
+    /// Fallback-chain members with their persisted successors, starting at the head.
+    pub(super) fn chain(&self) -> impl Iterator<Item = (InodeId, Option<InodeId>)> {
+        let mut cursor = self.head;
+        core::iter::from_fn(move || {
+            let tracking = self.target(cursor?)?.tracking;
+            let OrphanSource::Chain { next } = tracking.source else {
+                return None;
+            };
+            cursor = next;
+            Some((tracking.inode, next))
+        })
     }
 
     /// Transfers the immutable validation inventory into its sole cleanup owner.
@@ -249,11 +283,7 @@ impl OrphanRecoveryQueue {
     /// Current chain head takes precedence; file entries can be processed in descending inode order.
     pub(super) fn current(&self) -> Option<&OrphanRecoveryTarget> {
         if let Some(head) = self.inventory.head {
-            self.inventory
-                .entries
-                .binary_search_by_key(&head, |entry| entry.tracking.inode)
-                .ok()
-                .and_then(|index| self.inventory.entries.get(index))
+            self.inventory.target(head)
         } else {
             self.inventory.entries.last()
         }
@@ -347,6 +377,8 @@ pub(super) struct OrphanRecoveryTarget {
     pub(super) tracking: TrackedOrphan,
     /// Persisted incarnation admitted from the allocated record, including generation zero.
     generation: InodeGeneration,
+    /// No name refers to the inode, so the tracker is all that keeps it allocated.
+    unlinked: bool,
     /// Derived per-inode charge; changes are sealed with the corresponding journal batch.
     pub(super) allocation: InodeAllocation,
 }
@@ -1061,6 +1093,7 @@ mod tests {
                     source: OrphanSource::Chain { next: None },
                 },
                 generation,
+                unlinked: true,
                 allocation,
             }],
             head: Some(inode),

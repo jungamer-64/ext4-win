@@ -529,6 +529,13 @@ impl LiveInodeRecord {
         self.raw.set_flags(flags)
     }
 
+    /// Links this inode to the next member of the fallback orphan chain.
+    /// # Errors
+    /// Returns an error when the field shared with the deletion time is not writable.
+    pub(super) fn set_orphan_successor(&mut self, next: Option<InodeId>) -> Result<()> {
+        self.raw.set_deletion_time(next.map_or(0, InodeId::as_u32))
+    }
+
     /// Storage facts passed to the final allocation release boundary without copying the record.
     pub(super) const fn raw(&self) -> &RawInodeRecord<Vec<u8>> {
         &self.raw

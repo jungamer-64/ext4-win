@@ -42,9 +42,10 @@ use crate::volume::block_group::{
     materialize_uninitialized_block_bitmap, materialize_uninitialized_inode_bitmap,
     read_group_metadata_layouts, set_cluster_bitmap_bit, set_inode_bitmap_bit,
 };
-use crate::volume::inode_record::{AllocatedInodeRecord, LiveInodeRecord, RawInodeRecord};
+use crate::volume::inode_record::{AllocatedInodeRecord, RawInodeRecord};
 #[cfg(test)]
 use crate::volume::session::CommittedEpoch;
+use crate::volume::transaction::fast_commit::SupersededInode;
 #[cfg(test)]
 use crate::volume::view::EpochReadView;
 use alloc::vec::Vec;
@@ -270,10 +271,15 @@ impl MetadataMutation<'_, '_> {
     /// The caller keeps the number allocated and owns the directory count.
     /// # Errors
     /// Rejects unsupported storage, invalid attribute ownership or inconsistent references.
-    pub(super) fn release_superseded_inode(&mut self, record: &LiveInodeRecord) -> Result<()> {
-        self.register_zero_on_deallocation_for_staging(record)?;
-        self.release_inode_storage(&record.parse()?, None)?;
-        self.release_inode_attributes(record.raw())
+    pub(super) fn release_superseded_inode(&mut self, object: &SupersededInode) -> Result<()> {
+        match object {
+            SupersededInode::Stream(record) => {
+                self.register_zero_on_deallocation_for_staging(record)?;
+                self.release_inode_storage(&record.parse()?, None)?;
+                self.release_inode_attributes(record.raw())
+            }
+            SupersededInode::Special(raw) => self.release_inode_attributes(raw),
+        }
     }
 
     /// Releases terminal inode ownership after all data and extent-node references are staged away.
