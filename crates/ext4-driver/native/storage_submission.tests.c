@@ -1,5 +1,6 @@
 /* Exercise the native submission boundary around a returning lower call.
- * The stubbed wait interleaves one new dispatch and the earlier caller's return. */
+ * The stubbed drain interleaves the earlier caller's return. The stubbed shared
+ * wait lets the running publisher finish before a new dispatch proceeds. */
 #define assert(condition) do { if (!(condition)) { __builtin_trap(); } } while (0)
 #define _Must_inspect_result_
 #define _IRQL_requires_max_(level)
@@ -11,7 +12,7 @@
 typedef void VOID, *PVOID;
 typedef unsigned char BOOLEAN;
 typedef struct { unsigned active, draining; } EX_RUNDOWN_REF;
-typedef struct { unsigned owned; } ERESOURCE;
+typedef struct { unsigned owned, shared; } ERESOURCE;
 typedef struct {
     unsigned Kind;
     ERESOURCE MediaPublication;
@@ -21,6 +22,7 @@ typedef struct {
 static EXT4WIN_STREAM_CONTEXT volume = { .Kind = 2 };
 static unsigned critical_depth;
 static unsigned publisher_denied;
+static unsigned publication_waits;
 
 static PEXT4WIN_STREAM_CONTEXT ext4win_stream_from_header(PVOID header) { return header; }
 static void KeEnterCriticalRegion(void) { ++critical_depth; }
@@ -39,14 +41,34 @@ static void ExReleaseRundownProtection(EX_RUNDOWN_REF *ref)
 }
 static BOOLEAN wdk_sys_acquire_resource_exclusive(ERESOURCE *owner, BOOLEAN wait)
 {
-    assert(wait && !owner->owned);
+    assert(wait && !owner->owned && !owner->shared);
     if (publisher_denied) { return FALSE; }
     KeEnterCriticalRegion();
     owner->owned = TRUE;
     return TRUE;
 }
+static void finish_publication(void);
+static BOOLEAN wdk_sys_acquire_resource_shared(ERESOURCE *owner, BOOLEAN wait)
+{
+    assert(wait);
+    if (owner->owned) {
+        ++publication_waits;
+        finish_publication();
+    }
+    assert(!owner->owned);
+    KeEnterCriticalRegion();
+    ++owner->shared;
+    return TRUE;
+}
 static void wdk_sys_release_resource(ERESOURCE *owner)
 {
+    if (owner->shared) {
+        /* The next publisher cannot drain before the waiter holds protection. */
+        assert(volume.Submissions.active);
+        --owner->shared;
+        KeLeaveCriticalRegion();
+        return;
+    }
     assert(owner->owned && !volume.Submissions.draining);
     owner->owned = FALSE;
     KeLeaveCriticalRegion();
@@ -60,13 +82,12 @@ static void ExWaitForRundownProtectionRelease(EX_RUNDOWN_REF *ref);
 
 #include "storage_submission.h"
 
+static void finish_publication(void) { ext4win_stream_end_media_publication(&volume); }
+
 static void ExWaitForRundownProtectionRelease(EX_RUNDOWN_REF *ref)
 {
-    unsigned depth = critical_depth;
     assert(volume.MediaPublication.owned && !ref->draining);
     ref->draining = TRUE;
-    assert(!ext4win_stream_begin_submission(&volume));
-    assert(critical_depth == depth);
     if (ref->active) {
         /* IoCallDriver returns pending. Completion still belongs to the IRP. */
         ext4win_stream_end_submission(&volume);
@@ -88,9 +109,15 @@ int main(void)
     assert(critical_depth == 1 && !volume.Submissions.draining);
     publisher_denied = FALSE;
     assert(ext4win_stream_begin_media_publication(&volume));
-    assert(!ext4win_stream_begin_submission(&volume));
     assert(critical_depth == 1 && !volume.Submissions.active);
-    ext4win_stream_end_media_publication(&volume);
+
+    /* A dispatch racing the publication waits for it and is then admitted, leaving
+     * the published media state to decide the request. */
+    assert(!publication_waits);
+    assert(ext4win_stream_begin_submission(&volume));
+    assert(publication_waits == 1 && !volume.MediaPublication.shared);
+    assert(critical_depth == 1 && volume.Submissions.active == 1);
+    ext4win_stream_end_submission(&volume);
     assert(!critical_depth);
 
     /* A failed media association leaves the owner free to submit again. */
@@ -98,6 +125,6 @@ int main(void)
     ext4win_stream_end_submission(&volume);
     assert(ext4win_stream_begin_media_publication(&volume));
     ext4win_stream_end_media_publication(&volume);
-    assert(!critical_depth && !volume.Submissions.active);
+    assert(!critical_depth && !volume.Submissions.active && publication_waits == 1);
     return 0;
 }

@@ -361,9 +361,11 @@ impl VolumeStorageAccess {
     }
 
     /// Holds media admission through the return of IoCallDriver on the acquiring thread.
+    /// Waits for a running media publication, so the caller must not already hold a lease or
+    /// be publishing.
     /// # Errors
-    /// Reports `DeviceRemoved` if native acquisition fails. After acquisition, the media check
-    /// preserves the revocation cause and drops the lease on failure.
+    /// The media check after acquisition preserves the revocation cause and drops the lease
+    /// on failure. A publication that leaves the medium present admits the submission.
     #[cfg_attr(
         not(test),
         expect(
@@ -378,7 +380,7 @@ impl VolumeStorageAccess {
             ext4win_stream_begin_submission(self.header.as_ptr())
         } == 0
         {
-            return Err(DriverError::DeviceRemoved);
+            KernelWideInconsistency::file_control_block_ownership_corruption().bugcheck();
         }
         let lease = StorageSubmissionLease { access: self };
         self.authorize()?;
