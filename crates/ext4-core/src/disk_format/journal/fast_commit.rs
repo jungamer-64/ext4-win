@@ -11,6 +11,7 @@ use crate::disk_format::{
     name::Ext4Name,
 };
 use crate::memory;
+use crate::memory::FallibleVec;
 
 use crate::{Error, Result};
 use alloc::vec::Vec;
@@ -187,8 +188,30 @@ pub(crate) enum ParsedDelta {
         /// At least the base inode width, bounded by its single TLV.
         encoded: Vec<u8>,
     },
+    /// A name was removed from a directory whose inode number now belongs to another object. Only
+    /// the target's remaining references are still in question.
+    Orphaned {
+        /// Identity that lost a name.
+        inode: InodeId,
+    },
 }
 impl ParsedDelta {
+    /// Inode that lost a name through this record.
+    pub(crate) const fn removed(&self) -> Option<InodeId> {
+        match self {
+            Self::Namespace {
+                change: NamespaceChange::Unlink,
+                inode,
+                ..
+            }
+            | Self::Orphaned { inode } => Some(*inode),
+            Self::Namespace { .. }
+            | Self::AddRange { .. }
+            | Self::RemoveRange { .. }
+            | Self::Inode { .. } => None,
+        }
+    }
+
     /// Decodes only semantic records after their complete TLV bounds have been established.
     /// # Errors
     /// Rejects zero inode identities, invalid extents/ranges and allocation failure.
@@ -226,6 +249,103 @@ impl ParsedDelta {
     }
 }
 
+/// The last logged creation of one inode number.
+struct FinalBirth {
+    /// Number that later records name without a generation.
+    inode: InodeId,
+    /// Directory that received the first name.
+    parent: InodeId,
+    /// Index of the creation record.
+    position: usize,
+    /// Records before this index describe earlier objects that used the same number.
+    first: usize,
+}
+
+/// Index from which records naming `inode` describe the object that finally owns the number.
+fn final_object_start(births: &[FinalBirth], inode: InodeId) -> usize {
+    births
+        .iter()
+        .find(|birth| birth.inode == inode)
+        .map_or(0, |birth| birth.first)
+}
+
+/// Reduces the log to the objects that own each inode number at its end.
+///
+/// Records carry inode numbers without generations. A number is allocated again only after its last
+/// name was removed, so a removal logged before the last creation separates two objects. An object
+/// created inside a superseded directory cannot have kept that name either. Removals always survive,
+/// since they are the evidence that an object already on disk was retired.
+/// # Errors
+/// Returns allocation failure for the creation table.
+fn retain_final_objects(records: &mut Vec<ParsedDelta>) -> Result<()> {
+    let mut births: Vec<FinalBirth> = Vec::new();
+    for (position, record) in records.iter().enumerate() {
+        let ParsedDelta::Namespace {
+            change: NamespaceChange::Create,
+            parent,
+            inode,
+            ..
+        } = record
+        else {
+            continue;
+        };
+        let first = records
+            .iter()
+            .take(position)
+            .rposition(|record| {
+                matches!(record, ParsedDelta::Namespace { change: NamespaceChange::Unlink, inode: removed, .. } if removed == inode)
+            })
+            .map_or(0, |removal| removal.saturating_add(1));
+        let birth = FinalBirth {
+            inode: *inode,
+            parent: *parent,
+            position,
+            first,
+        };
+        if let Some(previous) = births.iter_mut().find(|birth| birth.inode == *inode) {
+            *previous = birth;
+        } else {
+            births.try_push(birth)?;
+        }
+    }
+    // Superseding a directory can supersede the objects created inside it, at any depth.
+    while let Some(index) = births.iter().position(|birth| {
+        birth.first <= birth.position && birth.position < final_object_start(&births, birth.parent)
+    }) {
+        births.get_mut(index).ok_or(Error::JournalCorrupt)?.first = records.len();
+    }
+    if births.iter().all(|birth| birth.first == 0) {
+        return Ok(());
+    }
+    let mut next = 0_usize;
+    records.retain_mut(|record| {
+        let position = next;
+        next = next.saturating_add(1);
+        let superseded = |inode| position < final_object_start(&births, inode);
+        match record {
+            ParsedDelta::Namespace {
+                change: NamespaceChange::Unlink,
+                parent,
+                inode,
+                ..
+            } => {
+                if superseded(*parent) {
+                    *record = ParsedDelta::Orphaned { inode: *inode };
+                }
+                true
+            }
+            ParsedDelta::Namespace { parent, inode, .. } => {
+                !superseded(*parent) && !superseded(*inode)
+            }
+            ParsedDelta::AddRange { inode, .. }
+            | ParsedDelta::RemoveRange { inode, .. }
+            | ParsedDelta::Inode { inode, .. } => !superseded(*inode),
+            ParsedDelta::Orphaned { .. } => true,
+        }
+    });
+    Ok(())
+}
+
 /// All retained records have been decoded from the exact reread's authenticated complete prefix.
 #[derive(Debug)]
 pub(crate) struct DeltaProgram {
@@ -236,6 +356,28 @@ impl DeltaProgram {
     /// Borrows the exact authenticated operands while their unique recovery owner remains live.
     pub(crate) fn records(&self) -> &[ParsedDelta] {
         &self.records
+    }
+
+    /// Whether the log removed any name of this inode number.
+    pub(crate) fn removes(&self, inode: InodeId) -> bool {
+        self.records
+            .iter()
+            .any(|record| record.removed() == Some(inode))
+    }
+
+    /// Whether the log retired an earlier object before creating the one that now owns the number.
+    pub(crate) fn replaces(&self, inode: InodeId) -> bool {
+        self.records
+            .iter()
+            .position(|record| {
+                matches!(record, ParsedDelta::Namespace { change: NamespaceChange::Create, inode: created, .. } if *created == inode)
+            })
+            .and_then(|creation| self.records.get(..creation))
+            .is_some_and(|earlier| {
+                earlier
+                    .iter()
+                    .any(|record| record.removed() == Some(inode))
+            })
     }
 }
 
@@ -324,14 +466,15 @@ impl ProgramDecoder {
     }
     /// The complete immutable program exists only after reread authentication and bounded decoding.
     /// # Errors
-    /// Rejects partial input, changed commitment or a record-count mismatch.
-    pub(super) fn finish(self) -> Result<DeltaProgram> {
+    /// Rejects partial input, changed commitment, a record-count mismatch or allocation failure.
+    pub(super) fn finish(mut self) -> Result<DeltaProgram> {
         if self.authentication.consumed < self.expected.end
             || self.authentication.finish() != Some(self.expected)
             || self.records.len() != self.expected.records
         {
             return Err(Error::JournalCorrupt);
         }
+        retain_final_objects(&mut self.records)?;
         Ok(DeltaProgram {
             records: self.records,
         })

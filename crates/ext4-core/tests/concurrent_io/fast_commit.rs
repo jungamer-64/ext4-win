@@ -723,6 +723,186 @@ fn creation_rejects_root_and_unretired_occupied_generations() -> Result<()> {
     Ok(())
 }
 
+/// An allocator may hand out an inode number again before the next full commit.
+#[test]
+fn a_reused_inode_number_replaces_the_object_its_removal_retired() -> Result<()> {
+    for keeps_block in [false, true] {
+        let mut fixture = Fixture::new()?;
+        let node = NodeId::File(fixture.a);
+        let id = node.inode().as_u32();
+        let prior = fixture_u32(
+            &fixture.disk.filesystem,
+            fixture_inode_offset(&fixture.disk, node)?
+                .checked_add(60)
+                .ok_or(Error::DeviceRange)?,
+        )?;
+        let block = if keeps_block { prior } else { 1000 };
+        let free_inodes = fixture_u32(&fixture.disk.filesystem, 1040)?;
+        let free_blocks = fixture_u32(&fixture.disk.filesystem, 1036)?;
+        let start = usize::try_from(block)
+            .map_err(|_| Error::DeviceRange)?
+            .checked_mul(4096)
+            .ok_or(Error::DeviceRange)?;
+        put(&mut fixture.disk.filesystem, start, b"replayed")?;
+        let mapping = |logical: u32, physical: u32| -> Result<[u8; 16]> {
+            let mut add = [0; 16];
+            put(&mut add, 0, &id.to_le_bytes())?;
+            put(&mut add, 4, &logical.to_le_bytes())?;
+            put(&mut add, 8, &1_u16.to_le_bytes())?;
+            put(&mut add, 12, &physical.to_le_bytes())?;
+            Ok(add)
+        };
+        // The retired file grew before its removal; the new file must not inherit that block.
+        let grown = inode_operand(&fixture.disk, node)?;
+        let stale = mapping(1, 1001)?;
+        let unlink = namespace_operand(DirectoryNodeId::ROOT, node, b"concurrent-a");
+        let image = birth_inode(&fixture, id, BirthKind::File, 1)?;
+        let fresh = mapping(0, block)?;
+        let create = birth_binding(2, id, b"reborn");
+        for _ in 0..2 {
+            install_delta(
+                &mut fixture,
+                &[
+                    (1, &stale),
+                    (6, &grown),
+                    (5, &unlink),
+                    (6, &image),
+                    (1, &fresh),
+                    (3, &create),
+                ],
+            )?;
+            fixture.remount()?;
+            let mut lookup = |name: &[u8]| {
+                fixture.read(|pass| pass.lookup_child(DirectoryNodeId::ROOT, &Ext4Name::new(name)?))
+            };
+            assert!(matches!(lookup(b"concurrent-a")?, ChildLookup::NotFound));
+            let ChildLookup::Found(child) = lookup(b"reborn")? else {
+                return Err(Error::DirectoryEntryNotFound);
+            };
+            assert_eq!(child.node().inode().as_u32(), id);
+            let NodeId::File(file) = *child.node() else {
+                return Err(Error::WrongInodeKind);
+            };
+            let mut bytes = [0; 8];
+            fixture.read(|pass| pass.read_file(file, FileOffset::ZERO, &mut bytes))?;
+            assert_eq!(&bytes, b"replayed");
+            let metadata = fixture.read(|pass| pass.load_node_metadata(NodeId::File(file)))?;
+            assert_eq!(metadata.allocation_size().bytes(), 4096);
+            assert_eq!(allocated(&fixture.disk, prior)?, keeps_block);
+            assert_eq!(allocated(&fixture.disk, 1000)?, !keeps_block);
+            assert!(!allocated(&fixture.disk, 1001)?);
+            assert_eq!(fixture_u32(&fixture.disk.filesystem, 1040)?, free_inodes);
+            assert_eq!(fixture_u32(&fixture.disk.filesystem, 1036)?, free_blocks);
+        }
+    }
+    Ok(())
+}
+
+/// The replaced directory's children disappear with it, including one the log itself created.
+#[test]
+fn a_reused_directory_number_starts_with_only_its_own_children() -> Result<()> {
+    for reborn in [BirthKind::Directory, BirthKind::File] {
+        for complete in [true, false] {
+            let mut fixture = Fixture::new()?;
+            let free_inodes = fixture_u32(&fixture.disk.filesystem, 1040)?;
+            let root_links = fixture
+                .read(|pass| pass.load_node_metadata(NodeId::Directory(DirectoryNodeId::ROOT)))?
+                .links_count();
+            let (outer, inner) = fixture.mutate(|pass| {
+                let root = pass.directory(DirectoryNodeId::ROOT)?;
+                let outer = pass.create_directory(
+                    root,
+                    &Ext4Name::new(b"outer")?,
+                    NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
+                )?;
+                let inner = pass.create_file(
+                    outer,
+                    &Ext4Name::new(b"inner")?,
+                    NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?),
+                )?;
+                Ok((outer.id(), inner.id()))
+            })?;
+            let directory = NodeId::Directory(outer).inode().as_u32();
+            let child = NodeId::File(inner).inode().as_u32();
+            let transient = 64_u32;
+            let transient_image = birth_inode(&fixture, transient, BirthKind::Symlink, 1)?;
+            let transient_name = birth_binding(directory, transient, b"transient");
+            let unlink_inner = birth_binding(directory, child, b"inner");
+            let unlink_outer = birth_binding(2, directory, b"outer");
+            let links = if reborn == BirthKind::Directory { 2 } else { 1 };
+            let mut image = birth_inode(&fixture, directory, reborn, links)?;
+            if reborn == BirthKind::File {
+                put(&mut image, 8, &0_u32.to_le_bytes())?;
+            }
+            let create = birth_binding(2, directory, b"outer");
+            let link_image = birth_inode(&fixture, child, BirthKind::Symlink, 1)?;
+            let link_parent = if reborn == BirthKind::Directory {
+                directory
+            } else {
+                2
+            };
+            let link = birth_binding(link_parent, child, b"inner");
+            let mut records: Vec<(u16, &[u8])> = vec![
+                (6, &transient_image),
+                (3, &transient_name),
+                (5, &transient_name),
+            ];
+            if complete {
+                records.push((5, &unlink_inner));
+            }
+            records.extend_from_slice(&[(5, &unlink_outer), (6, &image), (3, &create)]);
+            if !complete {
+                install_delta(&mut fixture, &records)?;
+                fixture.disk.storage_effects = 0;
+                assert_eq!(
+                    fixture.disk.mount(MountAccess::ReadWrite).map(|_| ()),
+                    Err(Error::DirectoryNotEmpty)
+                );
+                assert_eq!(fixture.disk.storage_effects, 0);
+                continue;
+            }
+            records.extend_from_slice(&[(6, &link_image), (3, &link)]);
+            for _ in 0..2 {
+                install_delta(&mut fixture, &records)?;
+                fixture.remount()?;
+                let mut lookup = |parent, name: &[u8]| {
+                    fixture.read(|pass| pass.lookup_child(parent, &Ext4Name::new(name)?))
+                };
+                let ChildLookup::Found(found) = lookup(DirectoryNodeId::ROOT, b"outer")? else {
+                    return Err(Error::DirectoryEntryNotFound);
+                };
+                assert_eq!(found.node().inode().as_u32(), directory);
+                let holder = if let NodeId::Directory(parent) = *found.node() {
+                    assert_eq!(reborn, BirthKind::Directory);
+                    assert!(matches!(
+                        lookup(parent, b"transient")?,
+                        ChildLookup::NotFound
+                    ));
+                    parent
+                } else {
+                    assert_eq!(reborn, BirthKind::File);
+                    DirectoryNodeId::ROOT
+                };
+                let ChildLookup::Found(alias) = lookup(holder, b"inner")? else {
+                    return Err(Error::DirectoryEntryNotFound);
+                };
+                assert!(matches!(alias.node(), NodeId::Symlink(_)));
+                assert_eq!(alias.node().inode().as_u32(), child);
+                assert!(!inode_allocated(&fixture.disk, transient)?);
+                assert_eq!(
+                    fixture_u32(&fixture.disk.filesystem, 1040)?,
+                    free_inodes.checked_sub(2).ok_or(Error::InvalidSuperblock)?
+                );
+                let links = fixture
+                    .read(|pass| pass.load_node_metadata(NodeId::Directory(DirectoryNodeId::ROOT)))?
+                    .links_count();
+                assert_eq!(links == root_links, reborn == BirthKind::File);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Encodes the fixture's inode prefix independently of production inode serialization.
 /// # Errors
 /// Returns a malformed table coordinate, metadata width or vector allocation failure.
@@ -838,7 +1018,7 @@ fn birth_binding(parent: u32, inode: u32, name: &[u8]) -> Vec<u8> {
 }
 
 /// Independent mode/size vectors for namespace object births.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BirthKind {
     /// Mode type 0x8000 with one externally supplied payload block.
     File,

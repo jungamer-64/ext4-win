@@ -42,7 +42,7 @@ use crate::volume::block_group::{
     materialize_uninitialized_block_bitmap, materialize_uninitialized_inode_bitmap,
     read_group_metadata_layouts, set_cluster_bitmap_bit, set_inode_bitmap_bit,
 };
-use crate::volume::inode_record::{AllocatedInodeRecord, RawInodeRecord};
+use crate::volume::inode_record::{AllocatedInodeRecord, LiveInodeRecord, RawInodeRecord};
 #[cfg(test)]
 use crate::volume::session::CommittedEpoch;
 #[cfg(test)]
@@ -236,11 +236,22 @@ impl MetadataMutation<'_, '_> {
     /// Rejects unsupported storage and inconsistent allocation references.
     pub(super) fn release_inode_data(&mut self, inode: &Inode) -> Result<()> {
         let retirement_tree = self.register_zero_on_deallocation_tree(inode, true)?;
+        self.release_inode_storage(inode, retirement_tree)
+    }
+
+    /// Releases payload and extent-node references, reusing a tree the caller already loaded.
+    /// # Errors
+    /// Rejects unsupported storage and inconsistent allocation references.
+    fn release_inode_storage(
+        &mut self,
+        inode: &Inode,
+        loaded: Option<MutableExtentTree>,
+    ) -> Result<()> {
         match inode.storage() {
             InodeStorage::FastSymlink(_) | InodeStorage::InlineData(_) => Ok(()),
             InodeStorage::UnsupportedBlockMap => Err(Error::UnsupportedBlockMap),
             InodeStorage::Extents(_) => {
-                let tree = match retirement_tree {
+                let tree = match loaded {
                     Some(tree) => tree,
                     None => self.mutable_extent_tree(inode)?,
                 };
@@ -254,21 +265,40 @@ impl MetadataMutation<'_, '_> {
             }
         }
     }
+
+    /// Releases the storage of an object whose inode number already belongs to a staged successor.
+    /// The caller keeps the number allocated and owns the directory count.
+    /// # Errors
+    /// Rejects unsupported storage, invalid attribute ownership or inconsistent references.
+    pub(super) fn release_superseded_inode(&mut self, record: &LiveInodeRecord) -> Result<()> {
+        self.register_zero_on_deallocation_for_staging(record)?;
+        self.release_inode_storage(&record.parse()?, None)?;
+        self.release_inode_attributes(record.raw())
+    }
+
     /// Releases terminal inode ownership after all data and extent-node references are staged away.
     /// # Errors
     /// Returns an error for invalid xattr ownership, allocation bitmaps, or directory accounting.
     pub(super) fn reclaim_inode(&mut self, raw: &RawInodeRecord<Vec<u8>>) -> Result<()> {
+        self.release_inode_attributes(raw)?;
+        self.free_inode(raw.id())?;
+        if InodeMode::selects_directory(raw.mode()?) {
+            let group = InodeBitmapPosition::from_inode(&self.volume.superblock, raw.id())?.group();
+            self.record_group_used_dirs_delta(group, -1)?;
+        }
+        Ok(())
+    }
+
+    /// Releases inline attribute values and the shared external attribute block.
+    /// # Errors
+    /// Returns an error for malformed attributes or inconsistent value and block references.
+    fn release_inode_attributes(&mut self, raw: &RawInodeRecord<Vec<u8>>) -> Result<()> {
         self.release_inline_attribute_values(raw)?;
         if let Some(block) = raw.xattr_block()? {
             if raw.flags()?.zero_on_deallocation() {
                 self.protect_zero_retirement(block)?;
             }
             self.release_xattr_block_ref(block)?;
-        }
-        self.free_inode(raw.id())?;
-        if InodeMode::selects_directory(raw.mode()?) {
-            let group = InodeBitmapPosition::from_inode(&self.volume.superblock, raw.id())?.group();
-            self.record_group_used_dirs_delta(group, -1)?;
         }
         Ok(())
     }

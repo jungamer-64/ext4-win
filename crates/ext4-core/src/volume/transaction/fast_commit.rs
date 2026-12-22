@@ -108,16 +108,19 @@ pub(in crate::volume) fn resolve_delta_postconditions(
     let allocation = AllocationExclusionSource::recovery(volume.superblock, program)?;
     let mut mutation = MetadataMutation::begin(volume, allocation);
     let mut inodes: Vec<ReplayInode> = Vec::new();
+    let mut superseded = Vec::new();
     for record in program.records() {
         match record {
             ParsedDelta::AddRange { inode, .. }
             | ParsedDelta::RemoveRange { inode, .. }
-            | ParsedDelta::Inode { inode, .. } => {
-                prepare_inode(&mut mutation, &mut inodes, program, *inode)?
+            | ParsedDelta::Inode { inode, .. }
+            | ParsedDelta::Orphaned { inode } => {
+                prepare_inode(&mut mutation, &mut inodes, &mut superseded, program, *inode)?
             }
             ParsedDelta::Namespace { parent, inode, .. } => {
-                prepare_inode(&mut mutation, &mut inodes, program, *parent)?;
-                prepare_inode(&mut mutation, &mut inodes, program, *inode)?;
+                for id in [*parent, *inode] {
+                    prepare_inode(&mut mutation, &mut inodes, &mut superseded, program, id)?;
+                }
             }
         }
     }
@@ -169,17 +172,13 @@ pub(in crate::volume) fn resolve_delta_postconditions(
     }
     let mut census = Vec::new();
     for record in program.records() {
-        if let ParsedDelta::Namespace {
-            change: NamespaceChange::Unlink,
-            inode,
-            ..
-        } = record
-            && !census.contains(inode)
+        if let Some(inode) = record.removed()
+            && !census.contains(&inode)
         {
-            if orphans.contains(*inode) {
+            if orphans.contains(inode) {
                 return Err(Error::UnsupportedJournal);
             }
-            census.try_push(*inode)?;
+            census.try_push(inode)?;
         }
     }
     for inode in inodes {
@@ -235,6 +234,10 @@ pub(in crate::volume) fn resolve_delta_postconditions(
     }
     mutation.recount_replayed_directory_links(program)?;
     mutation.reconcile_unlinked_inodes(&census, orphans)?;
+    // Range replay already counted the successors, so blocks they took over stay allocated.
+    for record in &superseded {
+        mutation.release_superseded_inode(record)?;
+    }
     mutation
         .volume
         .committed_clusters()?
@@ -251,15 +254,14 @@ pub(in crate::volume) fn resolve_delta_postconditions(
 fn prepare_inode(
     mutation: &mut MetadataMutation<'_, '_>,
     inodes: &mut Vec<ReplayInode>,
+    superseded: &mut Vec<LiveInodeRecord>,
     program: &DeltaProgram,
     id: InodeId,
 ) -> Result<()> {
     if inodes.iter().any(|inode| inode.id() == id) {
         return Ok(());
     }
-    if program.records().iter().any(|record| matches!(
-        record, ParsedDelta::Namespace { change: NamespaceChange::Unlink, inode, .. } if *inode == id
-    )) {
+    if program.removes(id) {
         mutation.volume.superblock.require_namespace_inode(id)?;
         if id == InodeId::ROOT {
             return Err(Error::CannotRemoveRoot);
@@ -286,16 +288,20 @@ fn prepare_inode(
             id,
             parent,
             encoded.ok_or(Error::UnsupportedJournal)?,
+            program,
+            superseded,
         )?)?;
-    } else if program.records().iter().any(|record| matches!(
-        record, ParsedDelta::Namespace { change: NamespaceChange::Unlink, inode, .. } if *inode == id
-    )) && mutation.replay_inode_bit(id)? == BitmapBitState::Free {
+    } else if program.removes(id) && mutation.replay_inode_bit(id)? == BitmapBitState::Free {
         mutation.volume.superblock.require_namespace_inode(id)?;
         inodes.try_push(ReplayInode::Absent(id))?;
     } else {
         let mut raw = mutation.volume.read_live_inode_record(id)?;
         if let Some(encoded) = encoded {
-            raw = DeltaInodeImage::parse(encoded, usize::from(mutation.volume.superblock.inode_size().as_u16()))?.restore(raw)?;
+            raw = DeltaInodeImage::parse(
+                encoded,
+                usize::from(mutation.volume.superblock.inode_size().as_u16()),
+            )?
+            .restore(raw)?;
         }
         let inode = raw.parse()?;
         let tree = if matches!(inode.storage(), InodeStorage::Extents(_)) {
@@ -430,14 +436,19 @@ fn replace_range(
 }
 
 impl MetadataMutation<'_, '_> {
-    /// A recorded object claims its exact ordinary inode slot without replacing another generation.
+    /// A recorded object claims its exact ordinary inode slot. An object of another generation gives
+    /// up the slot only when the log removed its names first; its record joins `superseded`, whose
+    /// storage is released once every successor mapping is counted.
     /// # Errors
-    /// Returns reserved identities, conflicting generations, unsupported metadata or bitmap/I/O failure.
+    /// Returns reserved identities, conflicting generations, children left in a replaced directory,
+    /// unsupported metadata or bitmap/I/O failure.
     fn recover_created_inode(
         &mut self,
         id: InodeId,
         parent: InodeId,
         encoded: &[u8],
+        program: &DeltaProgram,
+        superseded: &mut Vec<LiveInodeRecord>,
     ) -> Result<ReplayInode> {
         let image = DeltaInodeImage::parse(
             encoded,
@@ -459,28 +470,48 @@ impl MetadataMutation<'_, '_> {
             .inode_bitmap_updates
             .get_mut(index)
             .ok_or(Error::InvalidInode)?;
-        if inode_bitmap_bit_state(&bitmap.bytes, position)? == BitmapBitState::Used {
+        if inode_bitmap_bit_state(&bitmap.bytes, position)? == BitmapBitState::Free {
+            set_inode_bitmap_bit(&mut bitmap.bytes, position, BitmapBitState::Used)?;
+            self.record_group_free_inodes_delta(group, -1)?;
+        } else {
             let raw = self.volume.read_live_inode_record(id)?;
             if le_u32(raw.raw().bytes(), DiskOffset::new(INODE_GENERATION_OFFSET))?
-                != image.generation()?
+                == image.generation()?
             {
+                let raw = image.restore(raw)?;
+                let tree = if matches!(raw.parse()?.storage(), InodeStorage::Extents(_)) {
+                    Some(self.mutable_extent_tree(&raw.parse()?)?)
+                } else {
+                    None
+                };
+                if raw.parse()?.kind() == InodeKind::Directory
+                    && tree.as_ref().is_some_and(|tree| tree.extents().is_empty())
+                {
+                    return Ok(ReplayInode::NewDirectory { raw, parent });
+                }
+                return Ok(ReplayInode::Live { raw, tree });
+            }
+            if !program.replaces(id) {
                 return Err(Error::UnsupportedJournal);
             }
-            let raw = image.restore(raw)?;
-            let tree = if matches!(raw.parse()?.storage(), InodeStorage::Extents(_)) {
-                Some(self.mutable_extent_tree(&raw.parse()?)?)
-            } else {
-                None
-            };
-            if raw.parse()?.kind() == InodeKind::Directory
-                && tree.as_ref().is_some_and(|tree| tree.extents().is_empty())
-            {
-                return Ok(ReplayInode::NewDirectory { raw, parent });
+            let earlier = raw.parse()?;
+            if earlier.kind() == InodeKind::Directory {
+                if self
+                    .visit_directory_children(&earlier, |_, child| {
+                        Ok(if program.removes(child) {
+                            core::ops::ControlFlow::Continue(())
+                        } else {
+                            core::ops::ControlFlow::Break(())
+                        })
+                    })?
+                    .is_break()
+                {
+                    return Err(Error::DirectoryNotEmpty);
+                }
+                self.record_group_used_dirs_delta(group, -1)?;
             }
-            return Ok(ReplayInode::Live { raw, tree });
+            superseded.try_push(raw)?;
         }
-        set_inode_bitmap_bit(&mut bitmap.bytes, position, BitmapBitState::Used)?;
-        self.record_group_free_inodes_delta(group, -1)?;
         let block_size = self.volume.superblock.block_size();
         let allocation = self.empty_allocated_inode_record(id, position, &descriptor)?;
         let raw = image.initialize(allocation, block_size)?;

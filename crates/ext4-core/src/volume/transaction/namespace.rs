@@ -2229,7 +2229,8 @@ impl MetadataMutation<'_, '_> {
                     ..
                 } = record
                     && *parent == inode.id()
-                    && (self.replay_inode_bit(*child)? == BitmapBitState::Free
+                    && (program.replaces(*child)
+                        || self.replay_inode_bit(*child)? == BitmapBitState::Free
                         || self.inode_for_policy(*child)?.kind() == InodeKind::Directory)
                 {
                     structural_change = true;
