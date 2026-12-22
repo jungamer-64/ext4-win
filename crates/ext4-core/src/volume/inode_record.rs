@@ -24,7 +24,7 @@ use crate::disk_format::inode::{
     Ext4Owner, Ext4Permissions, Ext4Times, Ext4Timestamp, FileAllocationSize, FileSize, Inode,
     InodeBlockCountUnit, InodeDataEncoding, InodeFlags, InodeGeneration, InodeId, InodeKind,
     InodeMode, InodeStorage, LinkCountAfterDecrement, NewDirectoryMetadata, NewFileMetadata,
-    NewSymlinkMetadata, SymlinkTarget,
+    NewSymlinkMetadata, SpecialInodeKind, SymlinkTarget,
 };
 use crate::disk_format::superblock::{InodeTimestampEncoding, Superblock};
 use crate::disk_format::xattr as xattr_storage;
@@ -1067,7 +1067,10 @@ impl StagedInodeRecord {
             Self::Attribute(record) => record.raw,
             Self::Deleted(record) => record.raw,
             Self::ChainLink(raw) => raw,
-            Self::Recovering(RecoverableOrphanInode::Unlinked(raw)) => raw,
+            Self::Recovering(
+                RecoverableOrphanInode::Unlinked(raw)
+                | RecoverableOrphanInode::UnlinkedSpecial(raw),
+            ) => raw,
             Self::Recovering(RecoverableOrphanInode::Truncating(record)) => record.raw,
         };
         (raw.offset(), raw.bytes)
@@ -1555,11 +1558,14 @@ impl RawInodeRecord<Vec<u8>> {
     }
 }
 
-/// Allocated recovery state; the unlinked variant never grants ordinary live-inode access.
+/// Allocated recovery state; the unlinked variants never grant ordinary live-inode access.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum RecoverableOrphanInode {
     /// All storage must be released before the inode bitmap can be cleared.
     Unlinked(RawInodeRecord<Vec<u8>>),
+    /// A pipe, socket or device node maps no payload, so only its attributes, quota charge and
+    /// inode slot remain to be released.
+    UnlinkedSpecial(RawInodeRecord<Vec<u8>>),
     /// Namespace links remain; only allocation beyond persisted EOF may be removed.
     Truncating(LiveInodeRecord),
 }
@@ -1569,11 +1575,19 @@ impl RecoverableOrphanInode {
     /// # Errors
     /// Returns an error for unsupported mappings, invalid linked kinds, or malformed records.
     pub(super) fn parse(raw: RawInodeRecord<Vec<u8>>) -> Result<Self> {
+        let unlinked = le_u16(&raw.bytes, DiskOffset::new(INODE_LINKS_COUNT_OFFSET))? == 0;
+        if SpecialInodeKind::of_record(&raw.bytes)?.is_some() {
+            return if unlinked {
+                Ok(Self::UnlinkedSpecial(raw))
+            } else {
+                Err(Error::InvalidOrphanTracking)
+            };
+        }
         let data = InodeData::parse(raw.id, &raw.bytes, raw.encoding)?;
         if matches!(data.storage(), InodeStorage::UnsupportedBlockMap) {
             return Err(Error::UnsupportedBlockMap);
         }
-        if le_u16(&raw.bytes, DiskOffset::new(INODE_LINKS_COUNT_OFFSET))? == 0 {
+        if unlinked {
             Ok(Self::Unlinked(raw))
         } else {
             if data.kind() != InodeKind::File || data.protection().is_verity() {
@@ -1593,7 +1607,7 @@ impl RecoverableOrphanInode {
     /// Current raw image, including the legacy next pointer while cleanup is incomplete.
     pub(super) const fn raw(&self) -> &RawInodeRecord<Vec<u8>> {
         match self {
-            Self::Unlinked(raw) => raw,
+            Self::Unlinked(raw) | Self::UnlinkedSpecial(raw) => raw,
             Self::Truncating(live) => &live.raw,
         }
     }
@@ -1601,7 +1615,7 @@ impl RecoverableOrphanInode {
     /// Mutation is confined to the owning recovery pass.
     pub(super) fn raw_mut(&mut self) -> &mut RawInodeRecord<Vec<u8>> {
         match self {
-            Self::Unlinked(raw) => raw,
+            Self::Unlinked(raw) | Self::UnlinkedSpecial(raw) => raw,
             Self::Truncating(live) => &mut live.raw,
         }
     }
@@ -1626,11 +1640,29 @@ impl RecoverableOrphanInode {
         Ok(())
     }
 
-    /// Reads current storage facts without creating live access for an unlinked inode.
+    /// Reads current payload facts without creating live access for an unlinked inode.
+    /// A special inode has no payload to describe.
     /// # Errors
     /// Returns an error if a staged field is malformed.
-    pub(super) fn data(&self) -> Result<InodeData> {
-        InodeData::parse(self.raw().id, &self.raw().bytes, self.raw().encoding)
+    pub(super) fn payload(&self) -> Result<Option<InodeData>> {
+        match self {
+            Self::UnlinkedSpecial(_) => Ok(None),
+            Self::Unlinked(raw) | Self::Truncating(LiveInodeRecord { raw, .. }) => {
+                InodeData::parse(raw.id, &raw.bytes, raw.encoding).map(Some)
+            }
+        }
+    }
+
+    /// Persisted allocation charge of the payload and any external attribute storage.
+    /// # Errors
+    /// Returns an error if the charge or flag fields are malformed.
+    pub(super) fn allocation_size(&self) -> Result<FileAllocationSize> {
+        let raw = self.raw();
+        raw.encoding.decode_allocation_size(
+            le_u32(&raw.bytes, DiskOffset::new(INODE_BLOCKS_LO_OFFSET))?,
+            le_u16(&raw.bytes, DiskOffset::new(INODE_BLOCKS_HIGH_OFFSET))?,
+            raw.flags()?,
+        )
     }
 
     /// Ends tracking only after the caller has removed the matching persistent entry atomically.
@@ -1642,7 +1674,7 @@ impl RecoverableOrphanInode {
                 live.raw.set_deletion_time(0)?;
                 Ok(StagedInodeRecord::Live(live))
             }
-            Self::Unlinked(raw) => {
+            Self::Unlinked(raw) | Self::UnlinkedSpecial(raw) => {
                 // Mount recovery has no retirement clock. Retain the last recorded ctime
                 // as the nonzero freed-inode marker, never the orphan-chain successor.
                 let recorded = le_u32(&raw.bytes, DiskOffset::new(INODE_CTIME_OFFSET))?.max(1);
@@ -1658,13 +1690,11 @@ impl RecoverableOrphanInode {
         deletion_time: u32,
     ) -> Result<StagedInodeRecord> {
         raw.set_deletion_time(deletion_time)?;
-        let size = match InodeData::parse(raw.id, &raw.bytes, raw.encoding)?.kind() {
-            InodeKind::Directory => raw
-                .encoding
-                .encode_directory_size(DirectorySize::from_bytes(0))?,
-            InodeKind::File | InodeKind::Symlink => {
-                raw.encoding.encode_file_size(FileSize::from_bytes(0))?
-            }
+        let size = if InodeMode::selects_directory(raw.mode()?) {
+            raw.encoding
+                .encode_directory_size(DirectorySize::from_bytes(0))?
+        } else {
+            raw.encoding.encode_file_size(FileSize::from_bytes(0))?
         };
         raw.set_encoded_size(size)?;
         raw.set_encoded_allocation_size(

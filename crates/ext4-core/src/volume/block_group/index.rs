@@ -61,7 +61,7 @@ use alloc::vec::Vec;
 use super::*;
 use crate::disk::storage::StorageTranscript;
 use crate::disk_format::extent::{ExtentAllocation, ExtentAllocationCursor};
-use crate::disk_format::inode::{AttributeInode, InodeData};
+use crate::disk_format::inode::{AttributeInode, InodeData, SpecialInodeKind};
 use crate::disk_format::xattr::{AttributeValueReference, AttributeValueStorage};
 use crate::volume::orphan::ValidatedOrphanInventory;
 
@@ -821,6 +821,9 @@ fn begin_inode_scan(
         }
         raw.parse()?.into_data()
     } else {
+        if SpecialInodeKind::of_record(raw.bytes)?.is_some() {
+            return Ok(InodeAllocationScan::Next);
+        }
         InodeData::parse(raw.id, raw.bytes, raw.encoding)?
     };
     match data.storage() {

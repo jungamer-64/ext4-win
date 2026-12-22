@@ -106,7 +106,7 @@ pub(in crate::volume) fn prepare_orphan_batch(
     let mut retired_inodes = QuotaInodes::from_count(0);
     let mut retired_space = 0;
     let progress = if released.is_empty() {
-        if let RecoverableOrphanInode::Unlinked(_) = inode {
+        if !matches!(inode, RecoverableOrphanInode::Truncating(_)) {
             if quotas {
                 retired_space = target.allocation.size(superblock)?.bytes();
                 retired_inodes = target.allocation.inode_charge();
@@ -214,9 +214,11 @@ pub(super) fn release_orphan_tail(
     } else {
         RELEASE_BLOCK_BUDGET
     };
-    let data = inode.data()?;
+    let Some(data) = inode.payload()? else {
+        return Ok(Vec::new());
+    };
     let cutoff = match inode {
-        RecoverableOrphanInode::Unlinked(_) => 0,
+        RecoverableOrphanInode::Unlinked(_) | RecoverableOrphanInode::UnlinkedSpecial(_) => 0,
         RecoverableOrphanInode::Truncating(_) => {
             round_up_div(data.size().bytes(), u64::from(block_size.bytes()))?
         }

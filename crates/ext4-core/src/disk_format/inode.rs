@@ -866,6 +866,11 @@ impl InodeMode {
         Ok(Self { kind, permissions })
     }
 
+    /// Whether raw `i_mode` bits select a directory, for records of any kind.
+    pub(crate) const fn selects_directory(value: u16) -> bool {
+        value & MODE_KIND_MASK == MODE_DIRECTORY
+    }
+
     /// Supported inode kind.
     #[must_use]
     pub const fn kind(self) -> InodeKind {
@@ -1242,22 +1247,18 @@ pub struct SpecialInode {
     times: Ext4Times,
 }
 
-impl SpecialInode {
-    /// Interprets the mode of a live namespace record before any payload mapping is attempted.
+impl SpecialInodeKind {
+    /// Recognizes a record whose `i_block` field maps no payload, whether or not it is linked.
     /// # Errors
-    /// Returns invalid inode metadata for a recognized special kind with incompatible layout flags,
-    /// no namespace links or malformed allocation or time fields.
-    pub(crate) fn parse(
-        inode: InodeId,
-        raw: &[u8],
-        encoding: InodeDataEncoding,
-    ) -> Result<Option<Self>> {
+    /// Returns invalid inode metadata for a special mode combined with payload layout flags, or
+    /// truncated mode and flag fields.
+    pub(crate) fn of_record(raw: &[u8]) -> Result<Option<Self>> {
         let mode = le_u16(raw, disk_offset(INODE_MODE_OFFSET))?;
         let kind = match mode & MODE_KIND_MASK {
-            0x1000 => SpecialInodeKind::Fifo,
-            0x2000 => SpecialInodeKind::CharacterDevice,
-            0x6000 => SpecialInodeKind::BlockDevice,
-            0xC000 => SpecialInodeKind::Socket,
+            0x1000 => Self::Fifo,
+            0x2000 => Self::CharacterDevice,
+            0x6000 => Self::BlockDevice,
+            0xC000 => Self::Socket,
             _ => return Ok(None),
         };
         let flags = InodeFlags::from_u32(le_u32(raw, disk_offset(INODE_FLAGS_OFFSET))?);
@@ -1270,6 +1271,25 @@ impl SpecialInode {
         {
             return Err(Error::InvalidInode);
         }
+        Ok(Some(kind))
+    }
+}
+
+impl SpecialInode {
+    /// Interprets the mode of a live namespace record before any payload mapping is attempted.
+    /// # Errors
+    /// Returns invalid inode metadata for a recognized special kind with incompatible layout flags,
+    /// no namespace links or malformed allocation or time fields.
+    pub(crate) fn parse(
+        inode: InodeId,
+        raw: &[u8],
+        encoding: InodeDataEncoding,
+    ) -> Result<Option<Self>> {
+        let Some(kind) = SpecialInodeKind::of_record(raw)? else {
+            return Ok(None);
+        };
+        let mode = le_u16(raw, disk_offset(INODE_MODE_OFFSET))?;
+        let flags = InodeFlags::from_u32(le_u32(raw, disk_offset(INODE_FLAGS_OFFSET))?);
         Ext4LinkCount::new(le_u16(raw, disk_offset(INODE_LINKS_COUNT_OFFSET))?)?;
         Ok(Some(Self {
             inode,

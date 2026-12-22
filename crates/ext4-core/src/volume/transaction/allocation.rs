@@ -27,9 +27,7 @@ use crate::disk_format::inode::Ext4Timestamp;
 use crate::disk_format::inode::InodeFlags;
 #[cfg(test)]
 use crate::disk_format::inode::NewFileMetadata;
-use crate::disk_format::inode::{
-    FileDataPersistence, Inode, InodeId, InodeKind, InodeMode, InodeStorage,
-};
+use crate::disk_format::inode::{FileDataPersistence, Inode, InodeId, InodeMode, InodeStorage};
 use crate::disk_format::superblock::{BlockGroupId, ClusterAddress, FreeClusterDelta, Superblock};
 use crate::error::{Error, Result};
 use crate::memory;
@@ -268,7 +266,7 @@ impl MetadataMutation<'_, '_> {
             self.release_xattr_block_ref(block)?;
         }
         self.free_inode(raw.id())?;
-        if InodeMode::from_disk(raw.mode()?)?.kind() == InodeKind::Directory {
+        if InodeMode::selects_directory(raw.mode()?) {
             let group = InodeBitmapPosition::from_inode(&self.volume.superblock, raw.id())?.group();
             self.record_group_used_dirs_delta(group, -1)?;
         }

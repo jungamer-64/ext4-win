@@ -591,6 +591,82 @@ fn terminal_empty_orphan_reclaims_only_its_inode_once() -> Result<()> {
     Ok(())
 }
 
+/// A bound socket or open pipe that was unlinked before a crash stays on the orphan list.
+#[test]
+fn unlinked_special_orphans_release_their_inode_and_attributes() -> Result<()> {
+    let root = DirectoryNodeId::ROOT;
+    for mode in [0x11a4_u16, 0x21a4, 0x61a4, 0xc1ed] {
+        let mut fixture = Fixture::new()?;
+        let free_inodes = fixture_u32(&fixture.disk.filesystem, 1040)?;
+        let free_clusters = fixture.epoch.geometry().free_cluster_count();
+        let directory = fixture
+            .read(|pass| pass.node_data_allocation(NodeId::Directory(root), FileOffset::ZERO))?
+            .ok_or(Error::InvalidExtentTree)?;
+        let start = usize::try_from(directory.physical().ok_or(Error::DeviceRange)?.get())
+            .map_err(|_| Error::DeviceRange)?;
+        let end = start.checked_add(4096).ok_or(Error::DeviceRange)?;
+        let names = fixture
+            .disk
+            .filesystem
+            .get(start..end)
+            .ok_or(Error::DeviceRange)?
+            .to_vec();
+        let file = fixture.mutate(|pass| {
+            let parent = pass.directory(root)?;
+            let metadata = NewFileMetadata::new(namespace_owner(), Ext4Permissions::new(0o644)?);
+            let file = pass.create_file(parent, &Ext4Name::new(b"special")?, metadata)?;
+            let node = pass.node(NodeId::File(file.id()))?;
+            pass.set_xattr(
+                node,
+                XattrName::new(XattrNamespace::User, b"label")?,
+                XattrValue::new(&[0x42; 1200])?,
+            )?;
+            Ok(file.id())
+        })?;
+        let node = NodeId::File(file);
+        assert_eq!(
+            fixture
+                .epoch
+                .geometry()
+                .free_cluster_count()
+                .as_u64()
+                .checked_add(1),
+            Some(free_clusters.as_u64())
+        );
+
+        let disk = &mut fixture.disk;
+        put(&mut disk.filesystem, start, &names)?;
+        let inode = fixture_inode_offset(disk, node)?;
+        let record = disk
+            .filesystem
+            .get_mut(inode..)
+            .ok_or(Error::InvalidInode)?;
+        put(record, 0, &mode.to_le_bytes())?;
+        record.get_mut(26..28).ok_or(Error::InvalidInode)?.fill(0);
+        // Special inodes keep a device number where files keep their extent root.
+        record.get_mut(40..100).ok_or(Error::InvalidInode)?.fill(0);
+        put(record, 40, &0x0103_u32.to_le_bytes())?;
+        disk.encode_inode(node, 0, None)?;
+        track_legacy_chain_head(disk, node)?;
+
+        fixture.disk.mount(MountAccess::ReadOnly {
+            recovery: ext4_core::ReadOnlyRecovery::Memory {
+                limit: RecoveryMemoryLimit::DEFAULT,
+            },
+        })?;
+        fixture.remount()?;
+        assert_eq!(
+            fixture_u32(&fixture.disk.filesystem, 1256)?,
+            0,
+            "mode {mode:#x}"
+        );
+        assert_eq!(fixture_u32(&fixture.disk.filesystem, 1040)?, free_inodes);
+        assert_eq!(fixture.epoch.geometry().free_cluster_count(), free_clusters);
+        fixture.remount()?;
+    }
+    Ok(())
+}
+
 #[test]
 fn orphan_recovery_releases_a_reserved_tail_in_two_batches() -> Result<()> {
     let mut fixture = Fixture::new()?;

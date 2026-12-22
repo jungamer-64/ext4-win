@@ -395,10 +395,10 @@ impl InodeAllocation {
         inode: &RecoverableOrphanInode,
     ) -> Result<Self> {
         use crate::disk_format::extent::{ExtentAllocation, visit_allocations};
-        let data = inode.data()?;
+        let charged = inode.allocation_size()?;
         let superblock = volume.superblock;
         let reference_budget = core::cmp::min(
-            data.allocation_size()
+            charged
                 .bytes()
                 .checked_div(u64::from(superblock.block_size().bytes()))
                 .ok_or(Error::ArithmeticOverflow)?,
@@ -421,12 +421,15 @@ impl InodeAllocation {
             attribute_values: inline.attribute_value_allocation(superblock)?,
             inode_charge: QuotaInodes::from_count(inode_charge),
         };
-        if let InodeStorage::Extents(root) = data.storage() {
+        let payload = inode.payload()?;
+        if let Some(data) = &payload
+            && let InodeStorage::Extents(root) = data.storage()
+        {
             visit_allocations(
                 root,
                 superblock.block_size(),
                 &mut volume.device,
-                extent_context(superblock, &data),
+                extent_context(superblock, data),
                 |item| {
                     match item {
                         ExtentAllocation::Data(extent) => {
@@ -494,7 +497,7 @@ impl InodeAllocation {
             drop(bytes);
             allocation.add(superblock, block)?;
         }
-        if allocation.size(superblock)? != data.allocation_size() {
+        if allocation.size(superblock)? != charged {
             return Err(Error::InvalidOrphanTracking);
         }
         Ok(allocation)
