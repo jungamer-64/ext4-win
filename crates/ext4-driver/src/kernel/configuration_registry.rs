@@ -6,11 +6,11 @@ use ext4_core::FilesystemUuid;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SaveOutcome {
     /// No value effect was accepted.
-    NotSaved,
+    NotSaved(i32),
     /// The whole record is durable.
     Durable,
     /// A persistent value effect may have happened.
-    Unknown,
+    Unknown(i32),
 }
 /// Service-owned configuration namespace fixed when a root is opened.
 #[derive(Clone, Copy, Debug)]
@@ -170,7 +170,7 @@ impl RegistryStore {
     }
     /// Replaces the whole record and reports its effect with the native status. A record that the
     /// registry cannot address in one value has no effect.
-    pub(crate) fn save(&self, uuid: &[u16; 36], record: &[u8]) -> (SaveOutcome, i32) {
+    pub(crate) fn save(&self, uuid: &[u16; 36], record: &[u8]) -> SaveOutcome {
         #[cfg(not(test))]
         {
             let Ok(length) = u32::try_from(record.len()) else {
@@ -265,7 +265,7 @@ fn persist<K>(
     open: impl FnOnce() -> Result<K, i32>,
     replace: impl FnOnce(&K) -> Result<(), i32>,
     flush: impl FnOnce(&K) -> Result<(), i32>,
-) -> (SaveOutcome, i32) {
+) -> SaveOutcome {
     let key = match open() {
         Ok(key) => key,
         Err(status) => return (SaveOutcome::NotSaved, status),
