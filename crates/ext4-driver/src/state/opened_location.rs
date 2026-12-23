@@ -443,6 +443,28 @@ impl OpenedLocations {
         }
         Ok(())
     }
+    /// Copies each named link that an unclosed handle still retains and no deletion has removed.
+    ///
+    /// A cleaned handle stays listed until Close, because its cached data may still reach the media.
+    /// # Errors
+    /// Returns name or list allocation failure.
+    pub(super) fn retained_names(&self) -> DriverResult<DriverVec<OpenedLocation>> {
+        let mut names = DriverVec::new();
+        let Some(table) = &self.table else {
+            return Ok(names);
+        };
+        for slot in borrow(table.get()).slots.iter().flatten() {
+            if let LinkIdentity::Link(link) = &slot.identity
+                && !link.deletion.is_deleted()
+                && matches!(link.location, OpenedLocation::DirectoryEntry { .. })
+            {
+                names
+                    .try_push_owned(link.location.try_to_owned_location()?)
+                    .map_err(|failure| failure.into_parts().0)?;
+            }
+        }
+        Ok(names)
+    }
     /// Checks deletion status without opening a handle. A named lookup considers only the
     /// matching namespace entry; a node-only lookup considers every tracked link.
     ///

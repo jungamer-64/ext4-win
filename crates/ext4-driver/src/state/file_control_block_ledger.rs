@@ -2259,6 +2259,21 @@ impl FileControlBlockLedger {
         Ok(links)
     }
 
+    /// Copies the link names through which unclosed handles reached one inode.
+    /// # Errors
+    /// Returns name or list allocation failure.
+    pub(super) fn retained_link_names(
+        &self,
+        node: NodeId,
+    ) -> DriverResult<DriverVec<OpenedLocation>> {
+        let tables = self.lock.acquire();
+        let table = &tables.table;
+        match find_file_control_block_in_table(table, node) {
+            Some(fcb) => table.open_state(fcb).locations.retained_names(),
+            None => Ok(DriverVec::new()),
+        }
+    }
+
     /// Classifies the admitted handles of an inode that a namespace change would orphan or move.
     pub(super) fn node_handle_occupancy(&self, node: NodeId) -> NodeHandleOccupancy {
         let tables = self.lock.acquire();

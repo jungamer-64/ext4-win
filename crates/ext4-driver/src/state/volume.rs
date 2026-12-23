@@ -2066,6 +2066,16 @@ impl MountedVolumeAccess<'_> {
         self.volume.file_control_blocks.open_namespace_links()
     }
 
+    /// Copies the link names through which unclosed handles reached one inode.
+    /// # Errors
+    /// Returns name or list allocation failure.
+    pub(crate) fn retained_link_names(
+        &self,
+        node: NodeId,
+    ) -> DriverResult<DriverVec<OpenedLocation>> {
+        self.volume.file_control_blocks.retained_link_names(node)
+    }
+
     /// Classifies the admitted handles of an inode that a namespace change would orphan or move.
     pub(crate) fn node_handle_occupancy(&self, node: NodeId) -> NodeHandleOccupancy {
         self.volume.file_control_blocks.node_handle_occupancy(node)

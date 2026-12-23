@@ -14,7 +14,7 @@ pub(super) fn prepare(
     existing: Option<&crate::request::create::PendingExistingCreateOpen>,
     owned: &mut OwnedIrp,
     mutation: &mut crate::request::DriverMutationPass<'_, '_, '_>,
-    capture_identity: impl FnOnce() -> DriverResult<crate::identity::IdentitySnapshot>,
+    operations: &crate::state::MountedVolumeAccess<'_>,
 ) -> DriverResult<DriverVec<DirectoryChange>> {
     let mut compare_xattrs = false;
     let node = match request {
@@ -119,7 +119,7 @@ pub(super) fn prepare(
         | PreparedMutationRequest::Security { mapping, .. }
         | PreparedMutationRequest::SetInformation(mapping) => &mapping.get().map,
         _ => {
-            captured_identity = capture_identity()?;
+            captured_identity = operations.identity_snapshot()?;
             &captured_identity.get().map
         }
     };
@@ -136,49 +136,39 @@ pub(super) fn prepare(
             if before_inode.links_count().on_disk_count() == 0 {
                 return Ok(changes);
             }
-            // A sole validated link identifies the complete notification target without a
-            // filesystem-wide hard-link query. File-id and CCB-less paging retain discovery.
-            if before_inode.links_count().on_disk_count() == 1 {
+            // A namespace-wide link search would stall every edit of a multiply linked file.
+            // Only names retained by unclosed handles are reported.
+            let snapshot;
+            let selected = if matches!(request, PreparedMutationRequest::Create { .. }) {
                 // A reset already owns its validated location. Only a CCB view needs an
                 // owned snapshot before leaving the active IRP borrow.
-                let snapshot;
-                let selected = if matches!(request, PreparedMutationRequest::Create { .. }) {
-                    existing
-                        .and_then(|open| open.reset_target())
-                        .map(|(_, location)| location)
-                } else {
-                    snapshot = owned.request().with_active(|active| {
-                        let file = active.current_stack()?.file_object()?;
-                        if file.handle_context().is_null() {
-                            return Ok::<_, DriverError>(None);
-                        }
-                        let opened = crate::state::OpenedObject::decode(file)?;
-                        opened.location().try_to_owned_location().map(Some)
-                    })?;
-                    snapshot.as_ref()
+                existing
+                    .and_then(|open| open.reset_target())
+                    .map(|(_, location)| location)
+            } else {
+                snapshot = owned.request().with_active(|active| {
+                    let file = active.current_stack()?.file_object()?;
+                    if file.handle_context().is_null() {
+                        return Ok::<_, DriverError>(None);
+                    }
+                    let opened = crate::state::OpenedObject::decode(file)?;
+                    opened.location().try_to_owned_location().map(Some)
+                })?;
+                snapshot.as_ref()
+            };
+            let retained = operations.retained_link_names(node)?;
+            let others = retained.iter().filter(|name| Some(*name) != selected);
+            for location in selected.into_iter().chain(others) {
+                let crate::state::OpenedLocation::DirectoryEntry { parent, name } = location else {
+                    continue;
                 };
-                if let Some(crate::state::OpenedLocation::DirectoryEntry { parent, name }) =
-                    selected
-                    && matches!(mutation.lookup_child(*parent, name)?, ext4_core::ChildLookup::Found(child) if *child.node() == node)
+                if !matches!(mutation.lookup_child(*parent, name)?, ext4_core::ChildLookup::Found(child) if *child.node() == node)
                 {
-                    changes
-                        .try_push_owned(DirectoryChange::modified(
-                            mutation, mapping, *parent, name, filter,
-                        )?)
-                        .map_err(|error| error.into_parts().0)?;
-                    return Ok(changes);
+                    continue;
                 }
-            }
-            let target = ext4_core::HardLinkNodeId::try_from(node)?;
-            let links = mutation.read_hard_links(target)?;
-            for link in links.entries() {
                 changes
                     .try_push_owned(DirectoryChange::modified(
-                        mutation,
-                        mapping,
-                        link.parent(),
-                        link.name(),
-                        filter,
+                        mutation, mapping, *parent, name, filter,
                     )?)
                     .map_err(|error| error.into_parts().0)?;
             }

@@ -406,6 +406,18 @@ mod index_tests {
         deactivate(&other);
         assert!(ledger.open_namespace_links()?.is_empty());
         assert_eq!(saved.as_slice(), &[link, link]);
+        let names = ledger.retained_link_names(node)?;
+        let expected = ["shared", "already-cleaned", "other-link"];
+        assert_eq!(names.len(), expected.len());
+        for (name, expected) in names.iter().zip(expected) {
+            let expected = ext4_core::Ext4Name::new(expected.as_bytes())?;
+            assert_eq!(
+                *name,
+                OpenedLocation::try_directory_entry(parent, &expected)?
+            );
+        }
+        drop((first, repeated, deactivated, other));
+        assert!(ledger.retained_link_names(node)?.is_empty());
         drop(by_id);
         Ok(())
     }
