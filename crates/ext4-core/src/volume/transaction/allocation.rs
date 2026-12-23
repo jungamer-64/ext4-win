@@ -206,7 +206,17 @@ impl ClusterAvailability<'_> {
         };
         let limit = geometry.full_cluster_end()?;
         let (mut until, mut available) = (origin, false);
-        for bits in free_bitmap_runs(bitmap, start..geometry.clusters_in_group(group)?)? {
+        let end_bit = geometry.clusters_in_group(group)?;
+        // A short clear run can still reveal a conflicting staged owner before
+        // the first fit. Only prune when this scan has no reference changes.
+        let mut minimum = count.as_u64();
+        if minimum > 1 && !self.staged.is_empty() {
+            let end = address(end_bit)?;
+            if self.staged.segment(address(start)?, end) != (end, 0) {
+                minimum = 1;
+            }
+        }
+        for bits in free_bitmap_runs(bitmap, start..end_bit, minimum)? {
             let mut cluster = address(bits.start)?;
             let end = address(bits.end)?.min(limit);
             while cluster < end {
@@ -1198,6 +1208,53 @@ mod tests {
 
     /// Byte offset of the second group's block bitmap in the two-group volume.
     const GROUP_ONE_BITMAP: u64 = 8195 * 1024;
+
+    /// # Errors
+    /// Propagates fixture, bitmap replay and reference staging failures.
+    /// # Panics
+    /// Fails if the first fitting physical interval changes with word or group
+    /// alignment, or a short preceding hole hides a staged owner.
+    #[test]
+    fn fragmented_search_matches_first_fit_across_words_and_groups() -> Result<()> {
+        let epoch = two_group_epoch(0, &[])?;
+        let holes = [
+            3_u64..4,
+            8..10,
+            13..16,
+            27..32,
+            60..68,
+            173..185,
+            255..288,
+            510..574,
+            8184..8249,
+            8529..8677,
+        ];
+        let mut free = Vec::new();
+        for cluster in holes.iter().cloned().flatten() {
+            free.try_push(cluster)?;
+        }
+        let (result, _) = drive_two_groups(&epoch, &free, |mutation| {
+            for length in 1..=149 {
+                let expected = holes
+                    .iter()
+                    .find(|hole| hole.end.saturating_sub(hole.start) >= length)
+                    .map(|hole| ClusterAddress::new(hole.start))
+                    .ok_or(Error::NoSpace);
+                let found = mutation.find_free_cluster_run(crate::ClusterCount::new(length)?);
+                if found == Err(Error::OperationSuspended) {
+                    return Err(Error::OperationSuspended);
+                }
+                assert_eq!(found, expected, "requested {length} clusters");
+            }
+            mutation.record_cluster_reference_delta(ClusterAddress::new(8), 1)?;
+            assert_eq!(
+                mutation.find_free_cluster_run(crate::ClusterCount::new(3)?),
+                Err(Error::ClusterReferenceConflict)
+            );
+            Ok(())
+        })?;
+        result
+    }
 
     /// # Errors
     /// Propagates geometry, ownership staging and bitmap I/O failures.

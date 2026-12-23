@@ -533,47 +533,72 @@ pub(super) fn free_bitmap_bits(
     bytes: &[u8],
     range: core::ops::Range<u32>,
 ) -> Result<impl Iterator<Item = u32> + '_> {
-    Ok(free_bitmap_runs(bytes, range)?.flatten())
+    Ok(free_bitmap_runs(bytes, range, 1)?.flatten())
 }
 
-/// Yields nonempty clear intervals, split at word boundaries so even the first
-/// candidate in a long free region needs only one word of lookahead.
+/// A bit in `blocked` rules out a run starting there. Each shift extends
+/// the checked span by at most its current length. Zero fill leaves runs
+/// reaching the next word eligible, and bit zero can extend a preceding run.
+fn free_run_starts(free: u64, valid_bits: u32, minimum: u64) -> u64 {
+    let starts = free & !(free << 1);
+    if minimum <= 1 || starts <= 1 {
+        return starts;
+    }
+    // Padding cannot break a run that may continue in the next group.
+    let padding = u64::MAX.checked_shl(valid_bits).unwrap_or(0);
+    let mut blocked = !(free | padding);
+    let mut span = 1_u64;
+    while span < minimum && span < u64::from(u64::BITS) {
+        let extra = span.min(minimum.saturating_sub(span));
+        blocked |= blocked >> extra;
+        span = span.saturating_add(extra);
+    }
+    starts & (!blocked | 1)
+}
+
+/// Yields clear intervals split at word boundaries. Interior runs shorter
+/// than `minimum` bits cannot contribute even when neighboring words are free.
 /// # Errors
 /// Rejects a bitmap shorter than the requested group prefix.
 pub(super) fn free_bitmap_runs(
     bytes: &[u8],
     range: core::ops::Range<u32>,
+    minimum: u64,
 ) -> Result<impl Iterator<Item = core::ops::Range<u32>> + '_> {
     let count = range.end;
-    let skip = usize::try_from(range.start >> 6).map_err(|_| Error::ArithmeticOverflow)?;
+    // Seek to the cursor's word before constructing the iterator. Repeated
+    // first-fit claims must not walk the group's occupied prefix each time.
+    let start = range.start.min(count);
+    let first_bit = start & !(u64::BITS - 1);
+    let first_byte =
+        usize::try_from(first_bit / u8::BITS).map_err(|_| Error::ArithmeticOverflow)?;
     let len = usize::try_from(count.div_ceil(8)).map_err(|_| Error::ArithmeticOverflow)?;
     let (words, tail) = bytes
-        .get(..len)
+        .get(first_byte..len)
         .ok_or(Error::InvalidSuperblock)?
         .as_chunks::<8>();
     let mut last = [u8::MAX; 8];
-    memory::copy_exact(
-        last.get_mut(..tail.len()).ok_or(Error::InvalidSuperblock)?,
-        tail,
-    )?;
+    if !tail.is_empty() {
+        memory::copy_exact(
+            last.get_mut(..tail.len()).ok_or(Error::InvalidSuperblock)?,
+            tail,
+        )?;
+    }
     let occupied = words.iter().copied().chain(core::iter::once(last));
-    Ok((0..count)
+    Ok((first_bit..count)
         .step_by(64)
         .zip(occupied)
-        .skip(skip)
         .flat_map(move |(base, word)| {
-            let mut free =
-                !u64::from_le_bytes(word) & (u64::MAX << range.start.saturating_sub(base));
+            let free = !u64::from_le_bytes(word) & (u64::MAX << start.saturating_sub(base));
+            let mut starts = free_run_starts(free, count.saturating_sub(base), minimum);
             core::iter::from_fn(move || {
-                if free == 0 {
+                if starts == 0 {
                     return None;
                 }
-                let offset = free.trailing_zeros();
+                let offset = starts.trailing_zeros();
+                starts &= starts.wrapping_sub(1);
                 let start = base | offset;
                 let length = (free >> offset).trailing_ones();
-                // Adding the lowest set bit carries through exactly this run,
-                // including a run reaching the high bit of the word.
-                free &= free.wrapping_add(1_u64 << offset);
                 (start < count).then(|| start..start.saturating_add(length).min(count))
             })
         }))
@@ -834,7 +859,9 @@ pub(super) fn round_up_div(value: u64, divisor: u64) -> Result<u64> {
 mod tests {
     use alloc::vec;
 
-    use super::{free_bitmap_bits, parse_resize_pointer_block, reserve_bitmap_padding};
+    use super::{
+        free_bitmap_bits, free_bitmap_runs, parse_resize_pointer_block, reserve_bitmap_padding,
+    };
     use crate::disk::block::BlockAddress;
     use crate::disk::endian::{DiskOffset, put_le_u32};
     use crate::error::Error;
@@ -862,6 +889,11 @@ mod tests {
             free_bitmap_bits(&bytes, 0..137),
             Err(Error::InvalidSuperblock)
         ));
+        for start in [130, 192, u32::MAX] {
+            assert!(
+                free_bitmap_bits(&bytes, start..130).is_ok_and(|mut bits| bits.next().is_none())
+            );
+        }
     }
 
     #[test]
@@ -881,6 +913,18 @@ mod tests {
                     free_bitmap_bits(&bytes, range.clone()).is_ok_and(|bits| bits.eq(expected))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn short_bitmap_suffix_can_continue_in_the_next_group() {
+        let mut bitmap = [u8::MAX; 9];
+        // A single interior hole precedes the two clear bits at the end of the group.
+        for padding in [0, 0x80] {
+            bitmap[8] = padding | 0b0001_1011;
+            assert!(
+                free_bitmap_runs(&bitmap, 65..71, 96).is_ok_and(|runs| runs.flatten().eq(69..71))
+            );
         }
     }
 
