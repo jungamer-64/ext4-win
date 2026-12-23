@@ -3,6 +3,7 @@ use super::{FileHandle, completed, control, stat};
 use crate::LinkMode;
 use ext4_control::attributes::*;
 use ext4_core::{AclKind, XattrValue};
+use ext4_security::{PrincipalQuery, RESOLVE_PRINCIPAL_FSCTL};
 use std::{io, path::Path};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_EA,
@@ -183,18 +184,60 @@ pub fn change_user_attribute(
     change(path, links, Edit::User, |_, _| Ok((bytes, ())))
 }
 
+/// ACLs and inode security from one committed epoch, on the handle that may later edit them.
+#[derive(Debug)]
+pub struct AclObservation<'a> {
+    /// Handle whose filesystem interprets Windows principals.
+    file: &'a FileHandle,
+    /// Complete state on which an edit is conditional.
+    pub snapshot: AclSnapshot<'a>,
+    /// Only directories can hold an inheritance ACL.
+    pub directory: bool,
+}
+
+impl AclObservation<'_> {
+    /// Interprets a Windows account through the identity table of this filesystem.
+    /// # Errors
+    /// Reports an account without a configured number and native control failures.
+    pub fn resolve(&self, query: PrincipalQuery) -> io::Result<u32> {
+        let input = query
+            .encode()
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        let mut id = [0; 4];
+        let length = control::exchange(self.file, RESOLVE_PRINCIPAL_FSCTL, &input, &mut id)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::PermissionDenied => {
+                    io::Error::other("Windows account has no numeric ID on this filesystem")
+                }
+                _ => error,
+            })?;
+        if length != id.len() {
+            return Err(io::Error::other("invalid principal reply"));
+        }
+        Ok(u32::from_le_bytes(id))
+    }
+}
+
 /// # Errors
 /// Both ACL payloads must fit the returned frame exactly.
-fn acl<T>(file: &FileHandle, read: impl FnOnce(AclSnapshot<'_>) -> io::Result<T>) -> io::Result<T> {
+fn acl<T>(
+    file: &FileHandle,
+    mode: u16,
+    read: impl FnOnce(&AclObservation<'_>) -> io::Result<T>,
+) -> io::Result<T> {
     let mut bytes = vec![0; ACL_BYTES];
     let n = file.control(QUERY_POSIX_ACL_FSCTL, &mut bytes)?;
     bytes.truncate(n);
-    let (record, tail) =
+    let (snapshot, tail) =
         AclSnapshot::split(&bytes).map_err(|_| io::Error::other("invalid ACL snapshot"))?;
     if !tail.is_empty() {
         return Err(io::Error::other("trailing ACL data"));
     }
-    read(record)
+    read(&AclObservation {
+        file,
+        snapshot,
+        directory: mode & 0o170000 == 0o040000,
+    })
 }
 
 /// # Errors
@@ -202,10 +245,11 @@ fn acl<T>(file: &FileHandle, read: impl FnOnce(AclSnapshot<'_>) -> io::Result<T>
 pub fn read_acl<T>(
     path: &Path,
     links: LinkMode,
-    read: impl FnOnce(AclSnapshot<'_>) -> io::Result<T>,
+    read: impl FnOnce(&AclObservation<'_>) -> io::Result<T>,
 ) -> io::Result<T> {
     let file = open(path, links, READ_CONTROL)?;
-    completed(acl(&file, read), file.close())
+    let result = stat::query(&file).and_then(|current| acl(&file, current.mode, read));
+    completed(result, file.close())
 }
 
 /// # Errors
@@ -214,15 +258,16 @@ pub fn change_acl(
     path: &Path,
     links: LinkMode,
     kind: AclKind,
-    select: impl FnOnce(&AclSnapshot<'_>) -> io::Result<Vec<u8>>,
+    select: impl FnOnce(&AclObservation<'_>) -> io::Result<Vec<u8>>,
 ) -> Result<(), InodeChangeError> {
-    change(path, links, Edit::Acl, |file, _| {
-        acl(file, |start| {
-            let replacement = select(&start)?;
+    change(path, links, Edit::Acl, |file, current| {
+        acl(file, current.mode, |start| {
+            let replacement = select(start)?;
             if !(4..=XattrValue::MAX_BYTES).contains(&replacement.len()) {
                 return Err(io::Error::other("invalid replacement length"));
             }
             let mut bytes: Vec<_> = start
+                .snapshot
                 .encode()
                 .map_err(|_| io::Error::other("invalid ACL snapshot"))?
                 .collect();

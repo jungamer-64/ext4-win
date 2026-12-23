@@ -34,45 +34,76 @@ fn scheduled_trim_needs_a_filesystem_uuid() -> std::io::Result<()> {
 )]
 #[test]
 fn file_commands_validate_before_submission() -> std::io::Result<()> {
-    for (program, args, message) in [
+    for (program, args, message, status) in [
         (
             env!("CARGO_BIN_EXE_chmod"),
             ["u+q", "absent"],
             "invalid chmod mode",
+            1,
         ),
         (
             env!("CARGO_BIN_EXE_chattr"),
             ["+Fi", "absent"],
             "unsupported attribute",
+            1,
         ),
         (
             env!("CARGO_BIN_EXE_lsattr"),
             ["-Q", "absent"],
             "unknown option",
+            1,
         ),
         (
             env!("CARGO_BIN_EXE_stat"),
             ["-Q", "absent"],
             "unknown option",
+            1,
         ),
         (
             env!("CARGO_BIN_EXE_chown"),
             ["+1001:", "absent"],
             "login group requires --passwd",
+            1,
         ),
         (
             env!("CARGO_BIN_EXE_chgrp"),
             ["1:2", "absent"],
             "expected a group",
+            1,
+        ),
+        (
+            env!("CARGO_BIN_EXE_getfacl"),
+            ["-L", "absent"],
+            "unknown option",
+            2,
+        ),
+        (
+            env!("CARGO_BIN_EXE_setfacl"),
+            ["-mu:5:rwz", "absent"],
+            "invalid",
+            2,
+        ),
+        (
+            env!("CARGO_BIN_EXE_getfattr"),
+            ["-ehex", "--only-values"],
+            "requires -n",
+            1,
+        ),
+        (
+            env!("CARGO_BIN_EXE_setfattr"),
+            ["-xsecurity.selinux", "absent"],
+            "unsupported or reserved attribute",
+            1,
         ),
     ] {
         let help = Command::new(program).arg("--help").output()?;
         assert!(help.status.success());
         assert!(String::from_utf8_lossy(&help.stdout).contains("Usage:"));
         let invalid = Command::new(program).args(args).output()?;
-        assert_eq!(invalid.status.code(), Some(1));
+        assert_eq!(invalid.status.code(), Some(status));
         assert!(invalid.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&invalid.stderr).contains(message));
+        let errors = String::from_utf8_lossy(&invalid.stderr);
+        assert!(errors.contains(message), "{program}: {errors}");
     }
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! Validate the entire requested edit or restore input before modifying an inode.
 use ext4_control::attributes::UserEdit;
-use ext4ctl::xattr;
+use ext4ctl::{options::Options, xattr};
 use std::{path::Path, process::ExitCode};
 use windows_host::LinkMode;
 
@@ -11,6 +11,15 @@ const USAGE: &str = "Usage: setfattr [-h] {-n user.NAME [-v VALUE] | -x user.NAM
   -n, --name       set a user attribute (empty if -v omitted)
   -v, --value      text, 0xHEX, or 0sBASE64
   -x, --remove     remove the named attribute";
+
+/// Long spellings of the single-letter options.
+const LONG: &[(&str, char)] = &[
+    ("no-dereference", 'h'),
+    ("name", 'n'),
+    ("value", 'v'),
+    ("remove", 'x'),
+    ("restore", 'B'),
+];
 
 /// # Errors
 /// Submission or close failures are reported without automatic retries.
@@ -92,44 +101,25 @@ fn restore(source: &str, links: LinkMode) -> Result<ExitCode, String> {
 /// # Errors
 /// Rejects conflicting operations before opening any target.
 fn run(args: Vec<String>) -> Result<ExitCode, String> {
-    let mut args = args.into_iter();
+    let mut options = Options::new(args, "hnvx", LONG);
     let mut links = LinkMode::Follow;
     let (mut set, mut remove, mut data, mut source) = (None, None, None, None);
-    let mut paths = Vec::new();
-    while let Some(arg) = args.next() {
-        if arg == "--" {
-            paths.extend(args);
-            break;
-        }
-        if !arg.starts_with('-') || arg == "-" {
-            paths.push(arg);
-            continue;
-        }
-        if matches!(arg.as_str(), "-h" | "--no-dereference") {
-            links = LinkMode::Itself;
-            continue;
-        }
-        let (key, inline) = arg
-            .split_once('=')
-            .map_or((arg.as_str(), None), |(k, v)| (k, Some(v.to_owned())));
-        let slot = match key {
-            "-n" | "--name" => &mut set,
-            "-x" | "--remove" => &mut remove,
-            "-v" | "--value" => &mut data,
-            "--restore" => &mut source,
-            _ => return Err(format!("unknown option {key}")),
+    while let Some(flag) = options.next_flag()? {
+        let (name, slot) = match flag {
+            'h' => {
+                links = LinkMode::Itself;
+                continue;
+            }
+            'n' => ("--name", &mut set),
+            'v' => ("--value", &mut data),
+            'x' => ("--remove", &mut remove),
+            _ => ("--restore", &mut source),
         };
-        if slot
-            .replace(
-                inline
-                    .or_else(|| args.next())
-                    .ok_or_else(|| format!("missing value for {key}"))?,
-            )
-            .is_some()
-        {
-            return Err(format!("duplicate {key}"));
+        if slot.replace(options.value()?).is_some() {
+            return Err(format!("duplicate {name}"));
         }
     }
+    let paths = options.into_operands();
     if let Some(source) = source {
         if set.is_some() || remove.is_some() || data.is_some() || !paths.is_empty() {
             return Err("--restore conflicts with other assignments".into());

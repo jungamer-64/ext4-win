@@ -1,6 +1,7 @@
 //! Read public user attributes with reversible byte output.
 use ext4ctl::{
     Selection,
+    options::Options,
     xattr::{self, Encoding},
 };
 use std::{path::Path, process::ExitCode};
@@ -10,9 +11,21 @@ use windows_host::LinkMode;
 const USAGE: &str =
     "Usage: getfattr [-dhR] [-n user.NAME] [-e text|hex|base64] [--only-values] FILE...
   -d, --dump         include values with the names
+  -n, --name NAME    only the named attribute
+  -e, --encoding E   text, hex or base64
   -h, --no-dereference
   -R, --recursive    walk real directories
-  --only-values      raw bytes, requires -n";
+      --only-values  raw bytes, requires -n";
+
+/// Long spellings of the single-letter options.
+const LONG: &[(&str, char)] = &[
+    ("dump", 'd'),
+    ("name", 'n'),
+    ("encoding", 'e'),
+    ("no-dereference", 'h'),
+    ("recursive", 'R'),
+    ("only-values", 'V'),
+];
 
 /// # Errors
 /// A non-Unicode name cannot be represented by the Windows restore command.
@@ -74,46 +87,28 @@ fn show(
 /// # Errors
 /// Validates the name, encoding and raw output selection before opening a path.
 fn run(args: Vec<String>) -> Result<ExitCode, String> {
-    let mut args = args.into_iter();
+    let mut options = Options::new(args, "dneRh", LONG);
     let (mut dump, mut raw, mut recursive, mut physical) = (false, false, false, false);
     let mut encoding = Encoding::Automatic;
     let mut name = None;
-    let mut paths = Vec::new();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--" => {
-                paths.extend(args);
-                break;
-            }
-            "--only-values" => raw = true,
-            "--no-dereference" => physical = true,
-            "--dump" => dump = true,
-            "--recursive" => recursive = true,
-            "-n" | "--name" => name = Some(args.next().ok_or("missing attribute name")?),
-            "-e" | "--encoding" => {
-                encoding = match args.next().as_deref() {
-                    Some("text") => Encoding::Text,
-                    Some("hex") => Encoding::Hex,
-                    Some("base64") => Encoding::Base64,
+    while let Some(flag) = options.next_flag()? {
+        match flag {
+            'd' => dump = true,
+            'n' => name = Some(options.value()?),
+            'e' => {
+                encoding = match options.value()?.as_str() {
+                    "text" => Encoding::Text,
+                    "hex" => Encoding::Hex,
+                    "base64" => Encoding::Base64,
                     _ => return Err("invalid output encoding".into()),
                 }
             }
-            _ if arg.starts_with("--name=") => {
-                name = arg.split_once('=').map(|(_, n)| n.to_owned())
-            }
-            _ if arg.starts_with('-') && arg.len() > 1 => {
-                for c in arg.chars().skip(1) {
-                    match c {
-                        'h' => physical = true,
-                        'd' => dump = true,
-                        'R' => recursive = true,
-                        _ => return Err(format!("unknown option -{c}")),
-                    }
-                }
-            }
-            _ => paths.push(arg),
+            'h' => physical = true,
+            'R' => recursive = true,
+            _ => raw = true,
         }
     }
+    let paths = options.into_operands();
     let local = name.as_deref().map(xattr::local).transpose()?;
     if raw && (local.is_none() || encoding != Encoding::Automatic) {
         return Err("--only-values requires -n and no -e".into());

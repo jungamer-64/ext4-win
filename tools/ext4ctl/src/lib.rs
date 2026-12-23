@@ -1,12 +1,28 @@
 //! Process boundaries shared by the independent ext4 file commands.
+extern crate alloc;
+
+pub mod accounts;
+pub mod acl;
+pub mod options;
 pub mod ownership;
 pub mod xattr;
 use std::{io, path::Path, process::ExitCode};
 
-/// Validates all argument encodings before the first file can change.
+/// Runs a command whose usage errors exit like its file errors.
 pub fn command(
     name: &str,
     usage: &str,
+    run: impl FnOnce(Vec<String>) -> Result<ExitCode, String>,
+) -> ExitCode {
+    command_with_usage_status(name, usage, ExitCode::FAILURE, run)
+}
+
+/// Validates all argument encodings before the first file can change.
+/// `misuse` is the status of a command line rejected before visiting any file.
+pub fn command_with_usage_status(
+    name: &str,
+    usage: &str,
+    misuse: ExitCode,
     run: impl FnOnce(Vec<String>) -> Result<ExitCode, String>,
 ) -> ExitCode {
     let args = std::env::args_os()
@@ -34,7 +50,7 @@ pub fn command(
     });
     result.unwrap_or_else(|error| {
         eprintln!("{name}: {error}");
-        ExitCode::FAILURE
+        misuse
     })
 }
 
@@ -114,7 +130,16 @@ pub enum Selection {
     },
 }
 
-/// Examines reparse points before deciding whether to enumerate a directory.
+/// Reports whether an operand is itself a symbolic link or another redirection.
+/// # Errors
+/// Propagates a failure to inspect the final path component.
+pub fn is_link(path: &Path) -> Result<bool, String> {
+    std::fs::symlink_metadata(path)
+        .map(|meta| redirect(&meta))
+        .map_err(|e| e.to_string())
+}
+
+/// Recognizes a path that redirects to another inode, which recursion must not enter.
 fn redirect(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
