@@ -1261,3 +1261,66 @@ pub(crate) fn with_mounted_host_actor(
         run(MountedHostActor(reactor))
     })
 }
+
+/// Cancels one mounted request whose native work was prepared but never queued, and returns the
+/// status its IRP completed with.
+///
+/// `suspend` places the request in the state that retains the IRP during that work.
+/// # Errors
+/// Propagates mount, capture, slot and operation setup failures.
+#[expect(
+    unsafe_code,
+    reason = "the IRP and its stack stay in this frame until the actor has completed the request"
+)]
+pub(crate) fn cancel_before_native_work(
+    suspend: impl FnOnce(
+        super::OwnedIrp,
+        &mut crate::state::MountedVolumeAccess<'_>,
+    )
+        -> Result<SuspendedOperation, crate::request::operation::AdmitOperationError>,
+) -> Result<wdk_sys::NTSTATUS, DriverError> {
+    let major = super::DispatchMajor::FlushBuffers;
+    let mut stack = wdk_sys::IO_STACK_LOCATION {
+        MajorFunction: u8::try_from(major.table_index())
+            .map_err(|_| DriverError::InvalidParameter)?,
+        ..wdk_sys::IO_STACK_LOCATION::default()
+    };
+    let mut irp = wdk_sys::IRP::default();
+    irp.IoStatus.__bindgen_anon_1.Status = wdk_sys::STATUS_PENDING;
+    irp.Tail
+        .Overlay
+        .__bindgen_anon_2
+        .__bindgen_anon_1
+        .CurrentStackLocation = &raw mut stack;
+    crate::state::with_mounted_volume(|mounted| {
+        with_mounted_host_actor(mounted, |MountedHostActor(reactor)| {
+            let received = unsafe {
+                // SAFETY: The enclosing frame retains the IRP and stack through completion.
+                super::ReceivedIrp::decode(reactor.device.as_ptr(), &raw mut irp)
+            }?;
+            let pending = super::PendingIrp::capture(received, major)
+                .map_err(|_| DriverError::InvalidParameter)?;
+            let owned = unsafe {
+                // SAFETY: Publication returned the sole pointer to this never-enqueued IRP.
+                super::OwnedIrp::from_queued_raw(reactor.device, pending.publish())
+            };
+            let operation = match reactor.with_mounted_access(|access| suspend(owned, access)) {
+                Ok(operation) => operation,
+                Err(failure) => {
+                    let (error, owned) = failure.into_parts();
+                    owned.prepare_result(Err(error)).notify();
+                    return Err(error);
+                }
+            };
+            let index = reactor.reserve_active_slot(ExecutionClass::Ordinary)?;
+            reactor.set_ready_operation_event(
+                index,
+                operation,
+                CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
+            );
+            reactor.drive_ready_operations();
+            Ok(())
+        })
+    })?;
+    Ok(irp_status(&irp))
+}

@@ -113,3 +113,5 @@ pub(crate) use volume_runtime::{
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::with_test_directory;
+#[cfg(test)]
+pub(crate) use volume_runtime::host_mount_fixture::with_mounted_volume;

@@ -537,6 +537,11 @@ impl MountedVolumeOperation for ReadRequestOperation {
                         return Self::complete(owned, Err(error));
                     }
                 },
+                (
+                    ReadOperationState::Purging { owned, .. }
+                    | ReadOperationState::FlushingRanges { owned, .. },
+                    CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
+                ) => return Self::complete(owned, Err(Error::OperationCancelled.into())),
                 (ReadOperationState::Running { owned, read }, event) => {
                     (owned, read, event.into_dispatch(), false)
                 }
@@ -712,4 +717,51 @@ pub(crate) fn read(
     access: &mut MountedVolumeAccess<'_>,
 ) -> Result<Box<dyn CompletionOperation>, AdmitOperationError> {
     ReadRequestOperation::try_new(owned, kind, access)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// # Errors
+    /// Propagates mounted fixture, crypto and operation allocation failures.
+    /// # Panics
+    /// Fails if a read cancelled before its purge or range writeback was queued reports another
+    /// status.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "the completed IRP status is the property under test; setup errors propagate separately"
+    )]
+    fn cancelled_cache_preparation_completes_the_retained_read() -> DriverResult<()> {
+        let waits: [fn(OwnedIrp, EpochReadOperation) -> ReadOperationState; 2] = [
+            |owned, read| ReadOperationState::Purging { owned, read },
+            |owned, read| ReadOperationState::FlushingRanges { owned, read },
+        ];
+        for wait in waits {
+            let status = crate::irp::reactor::cancel_before_native_work(|owned, access| {
+                let crypto = match access.new_crypto_operation() {
+                    Ok(crypto) => crypto,
+                    Err(error) => return Err(AdmitOperationError::new(error, owned)),
+                };
+                let devices = access.storage_route();
+                let read = EpochReadOperation::new(access.mounted_profile());
+                memory::boxed_try_map((owned, crypto), |(owned, crypto)| ReadRequestOperation {
+                    devices,
+                    request: PreparedReadRequest::Other(ReadRequestKind::QueryFileRegions),
+                    crypto,
+                    direct_scratch: DirectReadScratch::new(),
+                    allocation_scratch: AllocationQueryScratch::new(),
+                    state: wait(owned, read),
+                })
+                .map(|operation| -> Box<dyn CompletionOperation> { operation })
+                .map_err(|failure| {
+                    let (error, (owned, _crypto)) = failure.into_parts();
+                    AdmitOperationError::new(error, owned)
+                })
+            })?;
+            assert_eq!(status, wdk_sys::STATUS_CANCELLED);
+        }
+        Ok(())
+    }
 }

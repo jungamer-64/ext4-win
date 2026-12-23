@@ -14,7 +14,7 @@ mod pending_irps;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::with_mounted_host_actor;
+pub(crate) use tests::{cancel_before_native_work, with_mounted_host_actor};
 mod timers;
 mod wake;
 mod write_pair;

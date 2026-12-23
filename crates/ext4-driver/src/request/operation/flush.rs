@@ -382,11 +382,8 @@ impl MountedVolumeOperation for FlushRequestOperation {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                     .bugcheck()
             }
-            FlushOperationState::CacheFlushing { .. } => {
-                crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
-                    .bugcheck()
-            }
-            FlushOperationState::Waiting { owned } => match event {
+            FlushOperationState::CacheFlushing { owned, .. }
+            | FlushOperationState::Waiting { owned } => match event {
                 DispatchEvent::CancelRequested => {
                     Self::complete(owned, Err(DriverError::from(Error::OperationCancelled)))
                 }
@@ -463,4 +460,38 @@ pub(crate) fn flush(
     access: &MountedVolumeAccess<'_>,
 ) -> Result<Box<dyn CompletionOperation>, AdmitOperationError> {
     FlushRequestOperation::try_new(owned, access)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// # Errors
+    /// Propagates mounted fixture and operation allocation failures.
+    /// # Panics
+    /// Fails if a flush cancelled before its cache writeback was queued reports another status.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "the completed IRP status is the property under test; setup errors propagate separately"
+    )]
+    fn cancelled_cache_flush_completes_its_retained_irp() -> DriverResult<()> {
+        let status = crate::irp::reactor::cancel_before_native_work(|owned, access| {
+            let devices = access.storage_route();
+            memory::boxed_try_map(owned, |owned| FlushRequestOperation {
+                devices,
+                state: FlushOperationState::CacheFlushing {
+                    owned,
+                    scope: crate::state::VolumeFlushScope::Filesystem,
+                },
+            })
+            .map(|operation| -> Box<dyn CompletionOperation> { operation })
+            .map_err(|failure| {
+                let (error, owned) = failure.into_parts();
+                AdmitOperationError::new(error, owned)
+            })
+        })?;
+        assert_eq!(status, wdk_sys::STATUS_CANCELLED);
+        Ok(())
+    }
 }

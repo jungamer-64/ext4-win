@@ -993,6 +993,7 @@ impl MutationRequestOperation {
     pub(super) fn try_new(
         mut owned: OwnedIrp,
         kind: MutationRequestKind,
+        clock: impl FnOnce() -> DriverResult<ext4_core::Ext4Timestamp>,
         access: &mut MountedVolumeAccess<'_>,
     ) -> Result<Box<Self>, AdmitOperationError> {
         let mut request = match PreparedMutationRequest::prepare(kind, &mut owned, access) {
@@ -1020,7 +1021,7 @@ impl MutationRequestOperation {
         };
         let trace = access.operational_trace();
         let paging = request.is_paging();
-        let now = match crate::kernel::time::current_ext4_timestamp() {
+        let now = match clock() {
             Ok(now) => now,
             Err(error) => return Err(AdmitOperationError::new(error, owned)),
         };
@@ -1663,13 +1664,13 @@ impl MutationRequestOperation {
                     event,
                 }
             }
-            MutationOperationState::CacheWriting { .. }
-            | MutationOperationState::CachePurging { .. }
-            | MutationOperationState::MetadataFlushing { .. } => {
+            MutationOperationState::CacheWriting { .. } => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
                     .bugcheck()
             }
-            MutationOperationState::PreparingSizeChange { owned, .. }
+            MutationOperationState::CachePurging { owned, .. }
+            | MutationOperationState::MetadataFlushing { owned, .. }
+            | MutationOperationState::PreparingSizeChange { owned, .. }
             | MutationOperationState::AwaitingHandleRelease { owned }
             | MutationOperationState::VerifyingCreateAdmission { owned, .. }
             | MutationOperationState::PreparingDeletion { owned, .. }
@@ -2007,7 +2008,68 @@ pub(crate) fn mutation(
             crate::irp::PreparedKeyControl::Remove,
             access,
         ),
-        _ => MutationRequestOperation::try_new(owned, kind, access)
-            .map(|operation| -> Box<dyn CompletionOperation> { operation }),
+        _ => MutationRequestOperation::try_new(
+            owned,
+            kind,
+            crate::kernel::time::current_ext4_timestamp,
+            access,
+        )
+        .map(|operation| -> Box<dyn CompletionOperation> { operation }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// # Errors
+    /// Propagates mounted fixture and mutation admission failures.
+    /// # Panics
+    /// Fails if admission skips resolution, or if a mutation cancelled before its purge or
+    /// writeback was queued reports another status.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "the completed IRP status is the property under test; setup errors propagate separately"
+    )]
+    fn cancelled_cache_preparation_completes_the_retained_mutation() -> DriverResult<()> {
+        let waits: [fn(OwnedIrp, EpochLease, MutationResolveOperation) -> MutationOperationState;
+            2] = [
+            |owned, epoch, resolve| MutationOperationState::CachePurging {
+                owned,
+                epoch,
+                resolve,
+            },
+            |owned, epoch, resolve| MutationOperationState::MetadataFlushing {
+                owned,
+                epoch,
+                resolve,
+            },
+        ];
+        for wait in waits {
+            let status = crate::irp::reactor::cancel_before_native_work(|owned, access| {
+                let mut operation = MutationRequestOperation::try_new(
+                    owned,
+                    MutationRequestKind::ReleaseAllocation,
+                    || Ok(ext4_core::Ext4Timestamp::from_seconds(10)),
+                    access,
+                )?;
+                let state =
+                    core::mem::replace(&mut operation.state, MutationOperationState::Terminal);
+                assert!(matches!(state, MutationOperationState::Resolving { .. }));
+                if let MutationOperationState::Resolving {
+                    owned,
+                    epoch,
+                    resolve,
+                    ..
+                } = state
+                {
+                    operation.state = wait(owned, epoch, resolve);
+                }
+                Ok(operation)
+            })?;
+            assert_eq!(status, wdk_sys::STATUS_CANCELLED);
+        }
+        Ok(())
     }
 }

@@ -479,6 +479,19 @@ pub(in crate::state) fn binding(
     )
 }
 
+/// Lends one mounted fixture volume whose RAM devices outlive the borrower.
+pub(crate) fn with_mounted_volume(
+    run: impl FnOnce(crate::state::MountedVolumeBinding) -> crate::kernel::status::DriverResult<()>,
+) -> crate::kernel::status::DriverResult<()> {
+    let mut disk = Device::fixture()?;
+    let mut native = wdk_sys::DEVICE_OBJECT {
+        SectorSize: 512,
+        Flags: wdk_sys::DO_DIRECT_IO,
+        ..wdk_sys::DEVICE_OBJECT::default()
+    };
+    run(binding(&mut disk, &mut native)?)
+}
+
 #[test]
 #[expect(
     unsafe_code,

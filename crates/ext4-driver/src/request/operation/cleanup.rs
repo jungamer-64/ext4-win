@@ -204,7 +204,12 @@ impl CleanupOperation {
         } else {
             MutationRequestKind::ReleaseAllocation
         };
-        match MutationRequestOperation::try_new(owned, kind, access) {
+        match MutationRequestOperation::try_new(
+            owned,
+            kind,
+            crate::kernel::time::current_ext4_timestamp,
+            access,
+        ) {
             Ok(mut operation) => {
                 operation.cleanup_deletion = deletion;
                 operation.cleanup_deferred_error = self.failure;
