@@ -394,6 +394,17 @@ mod tests {
     }
 
     #[test]
+    fn input_budget_counts_the_prefix_and_both_devices() {
+        let mut input = vec![0; MAX_INPUT_BYTES + 1];
+        input[0] = 1;
+        assert!(journal_pair(&input).is_none());
+        input.truncate(MAX_INPUT_BYTES);
+        let (filesystem, journal) = journal_pair(&input).expect("the encoded limit is inclusive");
+        assert_eq!(filesystem.len(), 1);
+        assert_eq!(journal.len(), MAX_INPUT_BYTES - 5);
+    }
+
+    #[test]
     fn independent_seed_reaches_external_recovery() -> Result<(), Box<dyn std::error::Error>> {
         let fixtures =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/xtask/fixtures/journal");
@@ -404,6 +415,7 @@ mod tests {
         let (disk, log) = journal_pair(&seed).ok_or("generated journal seed was discarded")?;
         assert_eq!(disk, filesystem);
         assert_eq!(log, journal);
+        assert_journal_recovery(&seed);
         for access in MOUNT_ACCESS_MODES {
             assert_eq!(run_mount(disk, Some(log), access), MountOutcome::Mounted);
             assert_eq!(
