@@ -62,7 +62,10 @@ impl MetadataMutation<'_, '_> {
     ///
     /// Rejects an empty or out-of-volume range, missing ownership and a cluster whose bitmap bit
     /// is already free. Bitmap reads, accounting overflow and allocation can also fail.
-    fn release_blocks(&mut self, blocks: core::ops::Range<BlockAddress>) -> Result<()> {
+    pub(in crate::volume::transaction) fn release_blocks(
+        &mut self,
+        blocks: core::ops::Range<BlockAddress>,
+    ) -> Result<()> {
         for coverage in cluster_coverage(&self.volume.superblock, blocks.clone())? {
             let count = i32::try_from(coverage.blocks).map_err(|_| Error::ArithmeticOverflow)?;
             self.cluster_deltas.record(

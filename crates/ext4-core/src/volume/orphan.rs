@@ -7,14 +7,16 @@ use crate::disk_format::extent::{ExtentTreeContext, exact_initialized_single_roo
 use crate::disk_format::inode::{
     Ext4LinkCount, FileAllocationSize, Inode, InodeGeneration, InodeId, InodeKind, InodeStorage,
 };
-use crate::disk_format::superblock::{ClusterAddress, MetadataChecksum, RecoveryState, Superblock};
+use crate::disk_format::superblock::{MetadataChecksum, RecoveryState, Superblock};
 use crate::disk_format::xattr as xattr_storage;
 use crate::error::{Error, Result};
 use crate::memory;
 use crate::memory::FallibleVec;
+use crate::volume::block_group::{ClusterReferenceDeltas, ClusterReferenceIndex, cluster_coverage};
 use crate::volume::inode_record::{RawInodeRecord, RecoverableOrphanInode};
 use crate::volume::view::EpochReadView;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::QuotaInodes;
 use crate::disk_format::inode::InodeData;
@@ -315,19 +317,6 @@ impl OrphanRecoveryQueue {
                     .allocation = allocation;
                 return Ok(());
             }
-            OrphanProgress::RemainingSuffix(suffix) => {
-                let allocation = &mut self
-                    .inventory
-                    .entries
-                    .get_mut(index)
-                    .ok_or(Error::InvalidOrphanTracking)?
-                    .allocation;
-                if suffix.keep >= allocation.clusters.len() {
-                    return Err(Error::InvalidOrphanTracking);
-                }
-                allocation.clusters.truncate(suffix.keep);
-                return Ok(());
-            }
             OrphanProgress::Complete => {}
         }
         let _entry = self.inventory.entries.try_remove_at(index)?;
@@ -399,36 +388,20 @@ impl OrphanRecoveryTarget {
 pub(super) enum OrphanProgress {
     /// The tracker remains until more allocation is removed.
     Remaining(InodeAllocation),
-    /// Apply a proven suffix removal to the existing charge ledger after preparation.
-    RemainingSuffix(InodeAllocationSuffix),
     /// The batch atomically removes the inode's persistent tracker.
     Complete,
-}
-
-/// An admitted suffix removal that leaves the owner's ledger prefix unchanged.
-pub(super) struct InodeAllocationSuffix {
-    /// Exact number of cluster charges retained by the remainder of this orphan.
-    keep: usize,
 }
 
 /// Per-inode cluster charge, including shared xattr allocation and partial BIGALLOC clusters.
 #[derive(Debug)]
 pub(super) struct InodeAllocation {
-    /// Sorted cluster reference multiplicities derived from this inode alone.
-    clusters: Vec<InodeClusterCharge>,
+    /// Cluster reference multiplicities derived from this inode alone: one reference for each
+    /// block of its extents, extent metadata and external xattr.
+    clusters: ClusterReferenceIndex,
     /// Entry-derived value charge retained until terminal attribute reclamation.
     attribute_values: FileAllocationSize,
     /// The owner inode and each separately charged value reference, including shared values.
     inode_charge: QuotaInodes,
-}
-
-/// One charged cluster, independent of other inodes' references to shared metadata.
-#[derive(Clone, Copy, Debug)]
-struct InodeClusterCharge {
-    /// Physical allocation-cluster identity.
-    cluster: ClusterAddress,
-    /// References from this inode's extents, extent metadata, and external xattr.
-    references: u32,
 }
 
 impl InodeAllocation {
@@ -450,6 +423,7 @@ impl InodeAllocation {
             superblock.block_count().as_u64(),
         );
         let mut references = 0_u64;
+        let mut ranges = Vec::new();
         let inline = xattr_storage::parse_inline_xattrs(inode.raw().inline_xattr_region()?)?;
         let mut inode_charge = 1_u64;
         let quotas = superblock.has_internal_quotas();
@@ -461,11 +435,7 @@ impl InodeAllocation {
                 )
                 .ok_or(Error::ArithmeticOverflow)?;
         }
-        let mut allocation = Self {
-            clusters: Vec::new(),
-            attribute_values: inline.attribute_value_allocation(superblock)?,
-            inode_charge: QuotaInodes::from_count(inode_charge),
-        };
+        let mut attribute_values = inline.attribute_value_allocation(superblock)?;
         let payload = inode.payload()?;
         if let Some(data) = &payload
             && let InodeStorage::Extents(root) = data.storage()
@@ -476,37 +446,19 @@ impl InodeAllocation {
                 &mut volume.device,
                 extent_context(superblock, data),
                 |item| {
-                    match item {
+                    let (start, blocks) = match item {
                         ExtentAllocation::Data(extent) => {
-                            references = references
-                                .checked_add(extent.len().as_u64())
-                                .ok_or(Error::ArithmeticOverflow)?;
-                            if references > reference_budget {
-                                return Err(Error::InvalidOrphanTracking);
-                            }
-                            for offset in 0..extent.len().as_u64() {
-                                allocation.add(
-                                    superblock,
-                                    BlockAddress::new(
-                                        extent
-                                            .physical_start()
-                                            .get()
-                                            .checked_add(offset)
-                                            .ok_or(Error::ArithmeticOverflow)?,
-                                    ),
-                                )?;
-                            }
+                            (extent.physical_start(), extent.len().as_u64())
                         }
-                        ExtentAllocation::Metadata(block) => {
-                            references =
-                                references.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
-                            if references > reference_budget {
-                                return Err(Error::InvalidOrphanTracking);
-                            }
-                            allocation.add(superblock, block)?;
-                        }
+                        ExtentAllocation::Metadata(block) => (block, 1),
+                    };
+                    references = references
+                        .checked_add(blocks)
+                        .ok_or(Error::ArithmeticOverflow)?;
+                    if references > reference_budget {
+                        return Err(Error::InvalidOrphanTracking);
                     }
-                    Ok(())
+                    ranges.try_push(physical_range(start, blocks)?)
                 },
             )?;
         }
@@ -529,136 +481,60 @@ impl InodeAllocation {
                             .map_err(|_| Error::ArithmeticOverflow)?,
                     )
                     .ok_or(Error::ArithmeticOverflow)?;
-                allocation.inode_charge = QuotaInodes::from_count(inode_charge);
             }
-            allocation.attribute_values = FileAllocationSize::from_bytes(
-                allocation
-                    .attribute_values
+            attribute_values = FileAllocationSize::from_bytes(
+                attribute_values
                     .bytes()
                     .checked_add(xattrs.attribute_value_allocation(superblock)?.bytes())
                     .ok_or(Error::ArithmeticOverflow)?,
             );
             drop(xattrs);
             drop(bytes);
-            allocation.add(superblock, block)?;
+            ranges.try_push(physical_range(block, 1)?)?;
         }
+        let allocation = Self {
+            clusters: charged_clusters(superblock, ranges)?,
+            attribute_values,
+            inode_charge: QuotaInodes::from_count(inode_charge),
+        };
         if allocation.size(superblock)? != charged {
             return Err(Error::InvalidOrphanTracking);
         }
         Ok(allocation)
     }
 
-    /// Adds a block's inode-local ownership reference.
-    /// # Errors
-    /// Returns an allocation, range, or reference-count overflow error.
-    fn add(&mut self, superblock: Superblock, block: BlockAddress) -> Result<()> {
-        let cluster = superblock.cluster_of_block(block)?;
-        match self
-            .clusters
-            .binary_search_by_key(&cluster, |entry| entry.cluster)
-        {
-            Ok(index) => {
-                let entry = self
-                    .clusters
-                    .get_mut(index)
-                    .ok_or(Error::InvalidOrphanTracking)?;
-                entry.references = entry
-                    .references
-                    .checked_add(1)
-                    .ok_or(Error::ArithmeticOverflow)?;
-            }
-            Err(index) => self.clusters.try_insert(
-                index,
-                InodeClusterCharge {
-                    cluster,
-                    references: 1,
-                },
-            )?,
-        }
-        Ok(())
-    }
-
-    /// Checks for a reverse suffix of singly owned blocks, returning `None` if that proof
-    /// is unavailable or a cluster spans multiple blocks. A compact ledger retains its
-    /// allocation; an oversized one copies only the surviving prefix.
-    /// # Errors
-    /// Computing the remaining charge or copying a retained prefix can fail. A block that
-    /// does not match the suffix selects the general release path instead.
-    pub(super) fn releasing_suffix(
-        &self,
-        superblock: Superblock,
-        blocks: &[BlockAddress],
-    ) -> Result<Option<(OrphanProgress, FileAllocationSize)>> {
-        if blocks.is_empty() || superblock.blocks_per_cluster().as_u32() != 1 {
-            return Ok(None);
-        }
-        let Some(keep) = self.clusters.len().checked_sub(blocks.len()) else {
-            return Ok(None);
-        };
-        let Some((remaining, suffix)) = self.clusters.split_at_checked(keep) else {
-            return Ok(None);
-        };
-        if !blocks
-            .iter()
-            .zip(suffix.iter().rev())
-            .all(|(block, charge)| {
-                charge.references == 1 && superblock.cluster_of_block(*block) == Ok(charge.cluster)
-            })
-        {
-            return Ok(None);
-        }
-        // Truncation retains capacity. Compact only the proven prefix when the ledger is oversized.
-        let progress = if self.clusters.capacity() > keep.saturating_mul(2).max(4) {
-            OrphanProgress::Remaining(self.copy_with_clusters(remaining)?)
-        } else {
-            OrphanProgress::RemainingSuffix(InodeAllocationSuffix { keep })
-        };
-        Ok(Some((
-            progress,
-            self.size_of_clusters(superblock, remaining)?,
-        )))
-    }
-
-    /// Preserves all non-cluster charges, including when the last extent was retired.
-    /// # Errors
-    /// Returns an allocation error if the retained charges cannot be copied.
-    fn copy_with_clusters(&self, clusters: &[InodeClusterCharge]) -> Result<Self> {
-        Ok(Self {
-            clusters: memory::copied_slice(clusters)?,
-            attribute_values: self.attribute_values,
-            inode_charge: self.inode_charge,
-        })
-    }
-
     /// Prepares an independent next charge before a cleanup batch can issue writes.
     /// # Errors
-    /// Rejects an unmappable block, an absent charge or a reference underflow. Copying
-    /// or updating the independent charge ledger can also fail.
+    /// Rejects an unmappable range, an absent charge or a reference underflow. Building
+    /// the independent charge ledger can also fail.
     pub(super) fn releasing(
         &self,
         superblock: Superblock,
-        blocks: &[BlockAddress],
+        released: &[Range<BlockAddress>],
     ) -> Result<Self> {
-        let mut next = self.copy_with_clusters(&self.clusters)?;
-        for block in blocks {
-            let cluster = superblock.cluster_of_block(*block)?;
-            let index = next
-                .clusters
-                .binary_search_by_key(&cluster, |entry| entry.cluster)
-                .map_err(|_| Error::InvalidOrphanTracking)?;
-            let entry = next
-                .clusters
-                .get_mut(index)
-                .ok_or(Error::InvalidOrphanTracking)?;
-            entry.references = entry
-                .references
-                .checked_sub(1)
-                .ok_or(Error::InvalidOrphanTracking)?;
-            if entry.references == 0 {
-                let _released = next.clusters.try_remove_at(index)?;
+        let mut deltas = ClusterReferenceDeltas::new();
+        for blocks in released {
+            for coverage in cluster_coverage(&superblock, blocks.clone())? {
+                let count =
+                    i32::try_from(coverage.blocks).map_err(|_| Error::ArithmeticOverflow)?;
+                deltas
+                    .record(
+                        &self.clusters,
+                        coverage.start,
+                        coverage.end,
+                        count.checked_neg().ok_or(Error::ArithmeticOverflow)?,
+                    )
+                    .map_err(untracked_ownership)?;
             }
         }
-        Ok(next)
+        Ok(Self {
+            clusters: self
+                .clusters
+                .with_deltas(&deltas)
+                .map_err(untracked_ownership)?,
+            attribute_values: self.attribute_values,
+            inode_charge: self.inode_charge,
+        })
     }
 
     /// Quota ownership retired at final reclamation; a partial truncate retains these charges.
@@ -670,29 +546,54 @@ impl InodeAllocation {
     /// # Errors
     /// Returns a geometry or arithmetic error.
     pub(super) fn size(&self, superblock: Superblock) -> Result<FileAllocationSize> {
-        self.size_of_clusters(superblock, &self.clusters)
-    }
-
-    /// Charges an unchanged prefix or the complete inode allocation.
-    /// # Errors
-    /// Returns a geometry or arithmetic error.
-    fn size_of_clusters(
-        &self,
-        superblock: Superblock,
-        clusters: &[InodeClusterCharge],
-    ) -> Result<FileAllocationSize> {
-        let mut blocks = 0_u64;
-        for entry in clusters {
-            blocks = blocks
-                .checked_add(u64::from(superblock.blocks_in_cluster(entry.cluster)?))
-                .ok_or(Error::ArithmeticOverflow)?;
-        }
         Ok(FileAllocationSize::from_bytes(
-            blocks
+            self.clusters
+                .owned_blocks(superblock)?
                 .checked_mul(u64::from(superblock.block_size().bytes()))
                 .and_then(|bytes| bytes.checked_add(self.attribute_values.bytes()))
                 .ok_or(Error::ArithmeticOverflow)?,
         ))
+    }
+}
+
+/// Names the blocks an inode structure occupies.
+/// # Errors
+/// Returns overflow when the range ends beyond the address width.
+fn physical_range(start: BlockAddress, blocks: u64) -> Result<Range<BlockAddress>> {
+    let end = start
+        .get()
+        .checked_add(blocks)
+        .ok_or(Error::ArithmeticOverflow)?;
+    Ok(start..BlockAddress::new(end))
+}
+
+/// Charges every block of one inode to its cluster. Logical order says nothing about physical
+/// order, so the ranges are sorted once instead of being placed individually.
+/// # Errors
+/// Rejects a block claimed twice and ranges outside the filesystem. Sorting arithmetic and
+/// ledger allocation can also fail.
+fn charged_clusters(
+    superblock: Superblock,
+    mut ranges: Vec<Range<BlockAddress>>,
+) -> Result<ClusterReferenceIndex> {
+    crate::order::heap_sort_by(&mut ranges, |left, right| left.start.cmp(&right.start))?;
+    let mut clusters = ClusterReferenceIndex::new();
+    let mut occupied = None;
+    for blocks in ranges {
+        if occupied.is_some_and(|end| blocks.start < end) {
+            return Err(Error::InvalidOrphanTracking);
+        }
+        occupied = Some(blocks.end);
+        clusters.append_blocks(&superblock, blocks)?;
+    }
+    Ok(clusters)
+}
+
+/// A missing charge contradicts the orphan's own ledger, not another transaction's epoch.
+const fn untracked_ownership(error: Error) -> Error {
+    match error {
+        Error::ClusterReferenceConflict => Error::InvalidOrphanTracking,
+        other => other,
     }
 }
 
@@ -998,94 +899,131 @@ mod tests {
         Ok(())
     }
 
-    /// Compares the compacted prefix with a general release, including an empty prefix.
+    /// Names one physical run by its first block and its exclusive end.
+    fn blocks(start: u64, end: u64) -> Range<BlockAddress> {
+        BlockAddress::new(start)..BlockAddress::new(end)
+    }
+
+    /// Builds an orphan's ledger with one charged attribute value.
     ///
     /// # Errors
-    /// Propagates fixture, release and charge calculation errors. Requires the selected
-    /// suffix to produce a separate compacted ledger.
-    ///
-    /// # Panics
-    /// Fails if storage does not shrink, the original length changes, or retained charges
-    /// differ from the general release.
-    #[test]
-    fn oversized_reverse_suffix_copies_only_the_retained_orphan_charges() -> Result<()> {
-        let superblock = orphan_superblock()?;
-        let clusters = [300, 301, 302, 303, 304, 305, 306, 307].map(|cluster| InodeClusterCharge {
-            cluster: ClusterAddress::new(cluster),
-            references: 1,
-        });
-        let allocation = InodeAllocation {
-            clusters: memory::copied_slice(&clusters)?,
+    /// Propagates rejected ranges.
+    fn ledger(superblock: Superblock, ranges: &[Range<BlockAddress>]) -> Result<InodeAllocation> {
+        Ok(InodeAllocation {
+            clusters: charged_clusters(superblock, ranges.to_vec())?,
             attribute_values: FileAllocationSize::from_bytes(4096),
             inode_charge: QuotaInodes::from_count(2),
+        })
+    }
+
+    /// Charges a file whose extents lie out of physical order and share partial clusters,
+    /// then releases it in tail batches.
+    ///
+    /// # Errors
+    /// Propagates fixture, ledger construction and release errors.
+    ///
+    /// # Panics
+    /// Fails if a cluster is charged other than once while any of its blocks remains, a
+    /// release changes the source ledger, or the attribute and inode charges move.
+    #[test]
+    fn scattered_extents_charge_each_cluster_until_its_last_block_is_released() -> Result<()> {
+        let superblock = crate::volume::transaction::allocation_range_tests::bigalloc_geometry()?;
+        // The volume has four 1 KiB blocks per cluster and a three-block tail cluster at 4092.
+        let extents = [
+            blocks(4093, 4095),
+            blocks(2050, 2070),
+            blocks(406, 409),
+            blocks(4092, 4093),
+            blocks(400, 402),
+            blocks(409, 410),
+            blocks(402, 405),
+        ];
+        let expected_size = |remaining: &[Range<BlockAddress>]| -> Result<FileAllocationSize> {
+            let mut charged = 0_u64;
+            for cluster in 0..superblock.cluster_count().as_u64() {
+                let first = cluster * 4;
+                if remaining
+                    .iter()
+                    .any(|run| run.start.get() < first + 4 && first < run.end.get())
+                {
+                    charged += if first == 4092 { 3 } else { 4 };
+                }
+            }
+            Ok(FileAllocationSize::from_bytes(charged * 1024 + 4096))
         };
-        let all = [307, 306, 305, 304, 303, 302, 301, 300].map(BlockAddress::new);
-        let tail = [307, 306, 305, 304, 303, 302].map(BlockAddress::new);
-        for (released, keep) in [(all.as_slice(), 0), (tail.as_slice(), 2)] {
-            let (progress, remaining) = allocation
-                .releasing_suffix(superblock, released)?
-                .ok_or(Error::InvalidOrphanTracking)?;
-            let OrphanProgress::Remaining(retained) = progress else {
-                return Err(Error::InvalidOrphanTracking);
-            };
-            let ordinary = allocation.releasing(superblock, released)?;
-            assert_eq!(allocation.clusters.len(), clusters.len());
-            assert_eq!(retained.clusters.len(), keep);
-            if keep == 0 {
-                assert_eq!(retained.clusters.capacity(), 0);
+        let mut remaining = extents.to_vec();
+        let mut allocation = ledger(superblock, &extents)?;
+        assert_eq!(allocation.size(superblock)?, expected_size(&remaining)?);
+        while let Some(tail) = remaining.pop() {
+            // Splitting a run leaves a batch boundary inside a cluster.
+            let middle = BlockAddress::new(tail.start.get().midpoint(tail.end.get()));
+            let released = if middle > tail.start {
+                remaining.push(tail.start..middle);
+                middle..tail.end
             } else {
-                assert!(retained.clusters.capacity() < allocation.clusters.len());
-            }
-            assert_eq!(retained.clusters.len(), ordinary.clusters.len());
-            for (actual, expected) in retained.clusters.iter().zip(&ordinary.clusters) {
-                assert_eq!(actual.cluster, expected.cluster);
-                assert_eq!(actual.references, expected.references);
-            }
-            assert_eq!(retained.attribute_values, allocation.attribute_values);
-            assert_eq!(retained.inode_charge(), allocation.inode_charge());
-            assert_eq!(retained.size(superblock)?, remaining);
-            assert_eq!(remaining, ordinary.size(superblock)?);
+                tail
+            };
+            let before = allocation.size(superblock)?;
+            let next = allocation.releasing(superblock, core::slice::from_ref(&released))?;
+            assert_eq!(allocation.size(superblock)?, before);
+            assert_eq!(next.size(superblock)?, expected_size(&remaining)?);
+            assert_eq!(next.attribute_values, allocation.attribute_values);
+            assert_eq!(next.inode_charge(), allocation.inode_charge());
+            allocation = next;
+        }
+        assert_eq!(
+            allocation.size(superblock)?,
+            FileAllocationSize::from_bytes(4096)
+        );
+        Ok(())
+    }
+
+    /// Rejects one block claimed by two extents and the release of blocks the orphan never held.
+    ///
+    /// # Errors
+    /// Propagates fixture and ledger construction errors.
+    ///
+    /// # Panics
+    /// Fails if aliased or foreign blocks are accepted, or are reported as a conflict with
+    /// another transaction.
+    #[test]
+    fn aliased_and_foreign_blocks_contradict_the_orphan() -> Result<()> {
+        let superblock = orphan_superblock()?;
+        for aliased in [
+            [blocks(300, 304), blocks(303, 305)],
+            [blocks(300, 301), blocks(300, 301)],
+        ] {
+            assert!(matches!(
+                charged_clusters(superblock, aliased.to_vec()),
+                Err(Error::InvalidOrphanTracking)
+            ));
+        }
+        let allocation = ledger(superblock, &[blocks(310, 312), blocks(300, 304)])?;
+        for foreign in [blocks(303, 305), blocks(311, 313), blocks(320, 321)] {
+            assert!(matches!(
+                allocation.releasing(superblock, &[foreign]),
+                Err(Error::InvalidOrphanTracking)
+            ));
         }
         Ok(())
     }
 
-    /// Checks that preparing a reverse suffix leaves the original ledger intact until the
-    /// queue advances, then truncates the same allocation.
+    /// Advances the recovery queue over a partial release and then the final one.
     ///
     /// # Errors
-    /// Propagates fixture, release, charge calculation and queue preparation errors.
-    /// Requires a recognized suffix and an active target before and after advancement.
+    /// Propagates fixture, release and queue preparation errors.
     ///
     /// # Panics
-    /// Fails if a nonsuffix qualifies, the suffix is copied or the retained storage,
-    /// length or charge differs from the expected result.
+    /// Fails if a partial release loses the target's identity or charge, or a completed
+    /// target stays queued.
     #[test]
-    fn reverse_suffix_advances_the_same_orphan_allocation_after_preparation() -> Result<()> {
+    fn queue_keeps_an_orphan_with_its_remaining_charge_until_completion() -> Result<()> {
         let superblock = orphan_superblock()?;
         let inode = InodeId::try_from(12)?;
-        let clusters = [300, 301, 302, 303].map(|cluster| InodeClusterCharge {
-            cluster: ClusterAddress::new(cluster),
-            references: 1,
-        });
-        let allocation = InodeAllocation {
-            clusters: memory::copied_slice(&clusters)?,
-            attribute_values: FileAllocationSize::from_bytes(4096),
-            inode_charge: QuotaInodes::from_count(2),
-        };
-        assert!(
-            allocation
-                .releasing_suffix(superblock, &[BlockAddress::new(302)])?
-                .is_none()
-        );
-        let released = [BlockAddress::new(303), BlockAddress::new(302)];
-        let (progress, remaining) = allocation
-            .releasing_suffix(superblock, &released)?
-            .ok_or(Error::InvalidOrphanTracking)?;
-        assert!(matches!(progress, OrphanProgress::RemainingSuffix(_)));
-        let ordinary = allocation.releasing(superblock, &released)?;
-        assert_eq!(remaining, ordinary.size(superblock)?);
-        let storage = allocation.clusters.as_ptr();
         let generation = InodeGeneration::from_u32(8);
+        let allocation = ledger(superblock, &[blocks(300, 304)])?;
+        let next = allocation.releasing(superblock, &[blocks(302, 304)])?;
+        let remaining = next.size(superblock)?;
         let mut queue = ValidatedOrphanInventory {
             entries: alloc::vec![OrphanRecoveryTarget {
                 tracking: TrackedOrphan {
@@ -1099,24 +1037,13 @@ mod tests {
             head: Some(inode),
         }
         .into_queue();
-        assert_eq!(
-            queue
-                .current()
-                .ok_or(Error::InvalidOrphanTracking)?
-                .allocation
-                .clusters
-                .len(),
-            4
-        );
-        queue.prepare_advance(inode, progress)?;
+        queue.prepare_advance(inode, OrphanProgress::Remaining(next))?;
         let current = queue.current().ok_or(Error::InvalidOrphanTracking)?;
         assert_eq!(current.tracking.inode, inode);
         assert_eq!(current.generation, generation);
-        let retained = &current.allocation;
-        assert_eq!(retained.clusters.as_ptr(), storage);
-        assert_eq!(retained.clusters.len(), 2);
-        assert_eq!(retained.size(superblock)?, remaining);
-        assert_eq!(retained.inode_charge(), ordinary.inode_charge());
+        assert_eq!(current.allocation.size(superblock)?, remaining);
+        queue.prepare_advance(inode, OrphanProgress::Complete)?;
+        assert!(queue.current().is_none());
         Ok(())
     }
 }

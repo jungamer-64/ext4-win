@@ -1,10 +1,11 @@
 //! Run-compressed ownership counts for committed allocation clusters.
 
-use crate::disk_format::superblock::ClusterAddress;
+use crate::disk::block::BlockAddress;
+use crate::disk_format::superblock::{ClusterAddress, Superblock};
 use crate::error::{Error, Result};
 use crate::memory;
 use crate::memory::FallibleVec;
-use crate::volume::block_group::ClusterReferenceDeltas;
+use crate::volume::block_group::{ClusterReferenceDeltas, cluster_coverage};
 use alloc::vec::Vec;
 
 use core::num::NonZeroU32;
@@ -32,8 +33,8 @@ struct ReferenceRun {
 }
 
 impl ClusterReferenceIndex {
-    /// Starts the mount accumulator before any recovered ownership is admitted.
-    pub(super) const fn new() -> Self {
+    /// Starts an accumulator before any ownership is admitted.
+    pub(in crate::volume) const fn new() -> Self {
         Self { runs: Vec::new() }
     }
 
@@ -125,6 +126,32 @@ impl ClusterReferenceIndex {
             cluster = stop;
         }
         Ok(())
+    }
+
+    /// Appends one reference per block of a physical range at or above every earlier one.
+    /// # Errors
+    /// Rejects an empty or out-of-volume range and the failures of
+    /// [`Self::append_owned_range`].
+    pub(in crate::volume) fn append_blocks(
+        &mut self,
+        superblock: &Superblock,
+        blocks: core::ops::Range<BlockAddress>,
+    ) -> Result<()> {
+        for coverage in cluster_coverage(superblock, blocks)? {
+            self.append_owned_range(coverage.start, coverage.end, coverage.blocks)?;
+        }
+        Ok(())
+    }
+
+    /// Counts the filesystem blocks in every owned cluster, each cluster once.
+    /// # Errors
+    /// Rejects an interval outside the filesystem and a total beyond the block width.
+    pub(in crate::volume) fn owned_blocks(&self, superblock: Superblock) -> Result<u64> {
+        self.runs.iter().try_fold(0_u64, |total, run| {
+            total
+                .checked_add(superblock.blocks_in_clusters(run.start, run.end)?)
+                .ok_or(Error::ArithmeticOverflow)
+        })
     }
 
     /// Appends monotonically ordered recovered block contributions. Distinct block

@@ -43,7 +43,7 @@ use crate::protection::fscrypt::FscryptMasterKey;
 use crate::volume::block_group::set_inode_bitmap_bit;
 use crate::volume::block_group::{
     BitmapBitState, ClusterBitmapPosition, ClusterReferenceIndex, InodeBitmapPosition,
-    cluster_coverage, inode_bitmap_bit_state, materialize_uninitialized_block_bitmap,
+    inode_bitmap_bit_state, materialize_uninitialized_block_bitmap,
     materialize_uninitialized_inode_bitmap,
 };
 use crate::volume::inode_record::RawInodeRecord;
@@ -964,9 +964,7 @@ fn finish_ranges(
                 .ok_or(Error::ArithmeticOverflow)?,
         );
         bitmaps.require_allocated_clusters(superblock, first_cluster, end_cluster)?;
-        for coverage in cluster_coverage(superblock, range.start..range.end)? {
-            index.append_owned_range(coverage.start, coverage.end, coverage.blocks)?;
-        }
+        index.append_blocks(superblock, range.start..range.end)?;
         if range.ownership == BlockOwnership::SharedXattr {
             if let Some(xattr) = xattrs.last_mut()
                 && xattr.block == range.start

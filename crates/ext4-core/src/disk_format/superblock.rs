@@ -2982,6 +2982,30 @@ impl Superblock {
         ))
     }
 
+    /// Counts the physical blocks present in `start..end`, whose last cluster may be partial.
+    /// # Errors
+    ///
+    /// Rejects an empty interval or one that ends beyond the filesystem's clusters.
+    pub(crate) fn blocks_in_clusters(
+        self,
+        start: ClusterAddress,
+        end: ClusterAddress,
+    ) -> Result<u64> {
+        if start >= end || end.get() > self.cluster_count.as_u64() {
+            return Err(Error::InvalidClusterGeometry);
+        }
+        let remaining = self
+            .block_count
+            .as_u64()
+            .checked_sub(self.first_block_of_cluster(start)?.get())
+            .ok_or(Error::InvalidClusterGeometry)?;
+        end.get()
+            .checked_sub(start.get())
+            .and_then(|clusters| clusters.checked_mul(u64::from(self.blocks_per_cluster.as_u32())))
+            .map(|blocks| blocks.min(remaining))
+            .ok_or(Error::ArithmeticOverflow)
+    }
+
     /// Returns the block group containing an allocation cluster.
     /// # Errors
     ///

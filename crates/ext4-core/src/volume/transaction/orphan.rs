@@ -12,6 +12,7 @@ use crate::volume::block_group::{ClusterBitmapPosition, ClusterReferenceIndex, r
 use crate::volume::inode_record::{RecoverableOrphanInode, StagedInodeRecord};
 use crate::volume::view::EpochReadView;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use super::*;
 use crate::disk_format::extent::ExtentTail;
@@ -116,14 +117,8 @@ pub(in crate::volume) fn prepare_orphan_batch(
         mutation.inode_updates.insert(inode.finish()?)?;
         OrphanProgress::Complete
     } else {
-        let (progress, remaining) =
-            if let Some(prepared) = target.allocation.releasing_suffix(superblock, &released)? {
-                prepared
-            } else {
-                let allocation = target.allocation.releasing(superblock, &released)?;
-                let remaining = allocation.size(superblock)?;
-                (OrphanProgress::Remaining(allocation), remaining)
-            };
+        let allocation = target.allocation.releasing(superblock, &released)?;
+        let remaining = allocation.size(superblock)?;
         if quotas {
             retired_space = target
                 .allocation
@@ -139,7 +134,7 @@ pub(in crate::volume) fn prepare_orphan_batch(
         mutation
             .inode_updates
             .insert(StagedInodeRecord::Recovering(inode))?;
-        progress
+        OrphanProgress::Remaining(allocation)
     };
     drop(released);
     if let Some((owner, project)) = ownership {
@@ -200,12 +195,13 @@ pub(in crate::volume) fn prepare_orphan_batch(
 }
 
 /// Stages extent retirement within one group and the batch credit budget.
+/// Returns the released physical ranges, none when no allocated tail remains.
 /// # Errors
 /// Returns storage, mapping, allocation or staged-image failure.
 pub(super) fn release_orphan_tail(
     mutation: &mut MetadataMutation<'_, '_>,
     inode: &mut RecoverableOrphanInode,
-) -> Result<Vec<BlockAddress>> {
+) -> Result<Vec<Range<BlockAddress>>> {
     let superblock = mutation.volume.superblock;
     let block_size = superblock.block_size();
     // Secure retirement contributes complete journaled data images in addition to metadata.
@@ -245,40 +241,42 @@ pub(super) fn release_orphan_tail(
                 .checked_add(extent.len().as_u64())
                 .and_then(|end| end.checked_sub(1))
                 .ok_or(Error::ArithmeticOverflow)?;
-            let group = ClusterBitmapPosition::from_cluster(
-                &superblock,
-                superblock.cluster_of_block(BlockAddress::new(last))?,
-            )?
-            .group();
-            for offset in 0..core::cmp::min(available, release_budget) {
-                let block =
-                    BlockAddress::new(last.checked_sub(offset).ok_or(Error::ArithmeticOverflow)?);
-                if ClusterBitmapPosition::from_cluster(
-                    &superblock,
-                    superblock.cluster_of_block(block)?,
-                )?
-                .group()
-                    != group
-                {
-                    break;
-                }
-                released.try_push(block)?;
-            }
-            let keep = extent
-                .len()
-                .as_u64()
-                .checked_sub(u64::try_from(released.len()).map_err(|_| Error::ArithmeticOverflow)?)
+            let last_cluster = superblock.cluster_of_block(BlockAddress::new(last))?;
+            let group_start = last_cluster
+                .get()
+                .checked_sub(u64::from(
+                    ClusterBitmapPosition::from_cluster(&superblock, last_cluster)?.bit(),
+                ))
+                .ok_or(Error::InvalidClusterGeometry)?;
+            let end = last.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
+            let start = end
+                .checked_sub(core::cmp::min(available, release_budget))
+                .ok_or(Error::ArithmeticOverflow)?
+                .max(
+                    superblock
+                        .first_block_of_cluster(ClusterAddress::new(group_start))?
+                        .get(),
+                );
+            released.try_push(BlockAddress::new(start)..BlockAddress::new(end))?;
+            let keep = start
+                .checked_sub(extent.physical_start().get())
                 .ok_or(Error::ArithmeticOverflow)?;
             let (serialized, metadata) =
                 tail.trim(u16::try_from(keep).map_err(|_| Error::ArithmeticOverflow)?)?;
             for block in metadata {
-                released.try_push(block)?;
+                let end = block
+                    .get()
+                    .checked_add(1)
+                    .ok_or(Error::ArithmeticOverflow)?;
+                released.try_push(block..BlockAddress::new(end))?;
             }
-            for block in &released {
+            for blocks in &released {
                 if inode.raw().flags()?.zero_on_deallocation() {
-                    mutation.protect_zero_retirement(*block)?;
+                    for block in blocks.start.get()..blocks.end.get() {
+                        mutation.protect_zero_retirement(BlockAddress::new(block))?;
+                    }
                 }
-                mutation.release_cluster_reference(*block)?;
+                mutation.release_blocks(blocks.clone())?;
             }
             inode
                 .raw_mut()

@@ -229,32 +229,9 @@ impl InodeAllocationClusterRange {
     /// Returns the physical filesystem-block charge for this cluster range.
     /// # Errors
     ///
-    /// Returns an error when cluster arithmetic overflows or the filesystem's final cluster cannot
-    /// be inspected.
+    /// Returns an error when the range lies outside the filesystem's clusters.
     fn charged_blocks(self, superblock: Superblock) -> Result<u64> {
-        let clusters = self
-            .end_exclusive
-            .checked_sub(self.start.get())
-            .ok_or(Error::InvalidClusterGeometry)?;
-        let blocks_per_cluster = u64::from(superblock.blocks_per_cluster().as_u32());
-        let mut blocks = clusters
-            .checked_mul(blocks_per_cluster)
-            .ok_or(Error::ArithmeticOverflow)?;
-        if self.end_exclusive == superblock.cluster_count().as_u64() {
-            let final_cluster = ClusterAddress::new(
-                self.end_exclusive
-                    .checked_sub(1)
-                    .ok_or(Error::InvalidClusterGeometry)?,
-            );
-            let final_blocks = u64::from(superblock.blocks_in_cluster(final_cluster)?);
-            let missing_tail = blocks_per_cluster
-                .checked_sub(final_blocks)
-                .ok_or(Error::InvalidClusterGeometry)?;
-            blocks = blocks
-                .checked_sub(missing_tail)
-                .ok_or(Error::InvalidClusterGeometry)?;
-        }
-        Ok(blocks)
+        superblock.blocks_in_clusters(self.start, ClusterAddress::new(self.end_exclusive))
     }
 
     /// Sorts coverage by start and charges each merged cluster interval once.
@@ -1457,14 +1434,14 @@ impl MetadataMutation<'_, '_> {
     clippy::panic_in_result_fn,
     reason = "assertion failures belong to the test harness while fixture errors propagate"
 )]
-mod allocation_range_tests {
+pub(super) mod allocation_range_tests {
     use super::*;
 
     /// Builds a BIGALLOC volume with four blocks per cluster and only three in the last cluster.
     ///
     /// # Errors
     /// Propagates field encoding errors or rejection by the read-write superblock parser.
-    pub(super) fn bigalloc_geometry() -> Result<Superblock> {
+    pub(in crate::volume) fn bigalloc_geometry() -> Result<Superblock> {
         let mut primary = [0_u8; 1024];
         for (offset, value) in [
             (0, 128),
