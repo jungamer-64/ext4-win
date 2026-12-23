@@ -78,6 +78,8 @@ enum NamespaceName {
 pub(super) struct LookupOptions<'a> {
     /// Only the current mounted actor can lend a complete sibling projection.
     pub(super) names: &'a crate::namespace::NameIndex,
+    /// Determines whether a missing named leaf can enter child authorization.
+    pub(super) disposition: CreateDisposition,
     /// Caller-requested name comparison, subject to the directory's policy.
     pub(super) name_case: NameCase,
     /// Selects whether a final reparse point may be opened directly.
@@ -130,7 +132,7 @@ impl CreateTarget {
 pub(super) enum CreateTargetLookup {
     /// Existing node selected for an open or reset.
     Existing(ResolvedNode),
-    /// Missing leaf under an existing parent directory.
+    /// Missing named leaf for which the disposition permits creation.
     Missing {
         /// Directory traversed before the missing-leaf result.
         parent: DirectoryNodeId,
@@ -536,6 +538,7 @@ fn resolve_path<R: CommittedReadPass>(
 ) -> DriverResult<CreateTargetLookup> {
     let LookupOptions {
         names,
+        disposition,
         reparse_point_mode,
         name_case,
         target_selection,
@@ -574,10 +577,19 @@ fn resolve_path<R: CommittedReadPass>(
                 ));
             }
             Ok(ChildLookup::NotFound) if position == PathComponentPosition::Final => {
-                return Ok(CreateTargetLookup::Missing {
-                    parent: parent_id,
-                    name: component.name().to_ext4()?,
-                });
+                // An existing-only lookup needs traversal, never add-child rights on the parent.
+                return match disposition {
+                    CreateDisposition::Open | CreateDisposition::Overwrite => {
+                        Err(DriverError::ObjectNameNotFound)
+                    }
+                    CreateDisposition::Create
+                    | CreateDisposition::OpenIf
+                    | CreateDisposition::OverwriteIf
+                    | CreateDisposition::Supersede => Ok(CreateTargetLookup::Missing {
+                        parent: parent_id,
+                        name: component.name().to_ext4()?,
+                    }),
+                };
             }
             Ok(ChildLookup::Special(_))
                 if position == PathComponentPosition::Final
@@ -811,14 +823,14 @@ mod tests {
     use alloc::vec::Vec;
     use wdk_sys::FILE_OBJECT;
 
-    /// An unavailable namespace whose file-ID lookup records each attempt.
+    /// An empty namespace whose file-ID lookup records each attempt and fails.
     #[derive(Default)]
-    struct UnavailableNamespace {
+    struct EmptyNamespace {
         /// Records whether resolution submitted an inode lookup.
         inode_lookup_attempted: bool,
     }
 
-    impl CommittedReadPass for UnavailableNamespace {
+    impl CommittedReadPass for EmptyNamespace {
         fn open_retained_link_identity(
             &mut self,
             _: DirectoryNodeId,
@@ -912,17 +924,83 @@ mod tests {
             _: DirectoryNodeId,
             _: &Ext4Name,
         ) -> ext4_core::Result<ChildLookup> {
-            Err(ext4_core::Error::DeviceIo)
+            Ok(ChildLookup::NotFound)
         }
+    }
+
+    #[test]
+    fn missing_leaf_respects_disposition_after_traversal() -> DriverResult<()> {
+        let resolve = |disposition, target_selection, traversal: DriverResult<()>| {
+            resolve_path(
+                CreatePathName::decode(&[u16::from(b'x')])?,
+                CreatePathAnchor::VolumeRoot,
+                LookupOptions {
+                    names: &crate::namespace::NameIndex::default(),
+                    disposition,
+                    name_case: NameCase::Exact,
+                    reparse_point_mode: CreateReparsePointMode::ResolveFinalTarget,
+                    target_selection,
+                },
+                &mut EmptyNamespace::default(),
+                |_| Ok(()),
+                |_, _| Ok(()),
+                |_, _| traversal,
+            )
+        };
+        let named = CreateTargetSelection::NamedObject;
+        for disposition in [CreateDisposition::Open, CreateDisposition::Overwrite] {
+            assert_eq!(
+                resolve(disposition, named, Ok(())),
+                Err(DriverError::ObjectNameNotFound)
+            );
+        }
+        assert_eq!(
+            resolve(
+                CreateDisposition::Open,
+                named,
+                Err(DriverError::AccessDenied)
+            ),
+            Err(DriverError::AccessDenied)
+        );
+        for disposition in [
+            CreateDisposition::Create,
+            CreateDisposition::OpenIf,
+            CreateDisposition::OverwriteIf,
+            CreateDisposition::Supersede,
+        ] {
+            assert_eq!(
+                resolve(disposition, named, Ok(())),
+                Ok(CreateTargetLookup::Missing {
+                    parent: DirectoryNodeId::ROOT,
+                    name: Ext4Name::new(b"x")?,
+                })
+            );
+        }
+        assert_eq!(
+            resolve(
+                CreateDisposition::Open,
+                CreateTargetSelection::ParentDirectory,
+                Ok(())
+            ),
+            Ok(CreateTargetLookup::ParentDirectory(
+                ResolvedParentDirectory {
+                    directory: DirectoryNodeId::ROOT,
+                    location: OpenedLocation::Root,
+                    leaf: TargetDirectoryLeaf::Missing,
+                }
+            ))
+        );
+        Ok(())
     }
 
     #[test]
     fn file_reference_rejects_parent_selection_before_inode_lookup() -> DriverResult<()> {
         let reference = CreateFileReference::decode(&[12, 0, 0, 0, 7, 0, 0, 0])?;
-        let resolve = |target_selection, read: &mut UnavailableNamespace| {
+        let resolve = |target_selection, read: &mut EmptyNamespace| {
             NamespaceTarget(NamespaceName::FileReference(reference)).resolve(
                 LookupOptions {
                     names: &crate::namespace::NameIndex::default(),
+                    disposition: CreateDisposition::Open,
                     name_case: NameCase::Exact,
                     reparse_point_mode: CreateReparsePointMode::ResolveFinalTarget,
                     target_selection,
@@ -933,7 +1011,7 @@ mod tests {
                 |_, _| Ok(()),
             )
         };
-        let mut read = UnavailableNamespace::default();
+        let mut read = EmptyNamespace::default();
         assert_eq!(
             resolve(CreateTargetSelection::ParentDirectory, &mut read),
             Err(DriverError::InvalidParameter)

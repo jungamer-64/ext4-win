@@ -1336,6 +1336,19 @@ fn exercise_io(
     fs::rename(&alpha, &beta)?;
     fs::rename(&beta, &alpha)?;
     if matches!(session.state().workload, LiveWorkload::Assurance) {
+        let missing = root.join("locked/missing");
+        // The 0555 parent allows lookup. Require ERROR_FILE_NOT_FOUND for the leaf
+        // and ERROR_ACCESS_DENIED only when requesting a namespace change.
+        match fs::metadata(&missing) {
+            Err(error) if error.raw_os_error() == Some(2) => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err(io::Error::other("unexpected entry in locked directory").into()),
+        }
+        match fs::create_dir(&missing) {
+            Err(error) if error.raw_os_error() == Some(5) => {}
+            Err(error) => return Err(error.into()),
+            Ok(()) => return Err(io::Error::other("unauthorized directory creation").into()),
+        }
         for denied in ["locked/denied", "shared/foreign"] {
             match fs::remove_file(root.join(denied)) {
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}

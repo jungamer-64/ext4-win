@@ -562,6 +562,7 @@ fn open_or_create<P: CreatePass>(
     let lookup = target.resolve(
         LookupOptions {
             names: operations.names(),
+            disposition: parameters.disposition(),
             name_case: parameters.name_case(),
             reparse_point_mode: parameters.reparse_point_mode(),
             target_selection: parameters.target_selection(),
@@ -585,7 +586,6 @@ fn open_or_create<P: CreatePass>(
             parameters.disposition(),
             parameters.target_requirement(),
         )),
-        CreateTargetLookup::Missing { .. } if P::READ_ONLY => Err(DriverError::ObjectNameNotFound),
         CreateTargetLookup::Missing { parent, name } => {
             let creation =
                 child::AuthorizedChildCreation::authorize(owner, parent, name, mutation)?;

@@ -7,7 +7,7 @@ use ext4_security::ChildKind;
 
 use crate::{
     irp::{
-        AtomicOplockReservation, CreateAction, CreateCompletion, CreateDeletion, CreateDisposition,
+        AtomicOplockReservation, CreateAction, CreateCompletion, CreateDeletion,
         CreateTargetRequirement, GrantedAccess, NamespaceOplockPlan, NamespaceParentOplockEffect,
     },
     kernel::{
@@ -101,7 +101,7 @@ impl<'a> AuthorizedChildCreation<'a> {
     /// step retains the file-object identity; it does not commit or attach the handle.
     /// # Errors
     ///
-    /// Rejects an existing-only disposition, invalid EA or paging requirements and an
+    /// Rejects invalid EA or paging requirements and an
     /// incompatible handle policy. Parent lookup, creation, notification and metadata
     /// staging, stream projection and capturing the file object can also fail.
     pub(super) fn stage(
@@ -118,7 +118,6 @@ impl<'a> AuthorizedChildCreation<'a> {
             target,
         } = self;
         let parameters = owner.parameters();
-        let disposition = parameters.disposition();
         create_ea.authorize_knowledge(parameters.no_ea_knowledge())?;
         let paging_target = if parameters.file_mode() == crate::irp::CreateFileMode::PagingFile {
             let target = paging_file::allocation_bound(
@@ -139,14 +138,6 @@ impl<'a> AuthorizedChildCreation<'a> {
         };
         let policy =
             CreateHandlePolicy::from_authorized(parameters, granted_access, owner.device())?;
-        match disposition {
-            CreateDisposition::Create
-            | CreateDisposition::OpenIf
-            | CreateDisposition::OverwriteIf
-            | CreateDisposition::Supersede => {}
-            CreateDisposition::Open => return Err(DriverError::ObjectNameNotFound),
-            CreateDisposition::Overwrite => return Err(DriverError::ObjectNameNotFound),
-        }
 
         let pending_deletion = match policy.deletion() {
             CreateDeletion::Retain => None,
