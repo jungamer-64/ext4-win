@@ -11,7 +11,9 @@ extern crate alloc;
 mod control;
 mod creation;
 mod descriptor;
+mod edit;
 mod identity;
+pub use edit::{Ownership, Principal, SET_POSIX_SECURITY_FSCTL, SecurityEdit};
 mod rights;
 pub use control::{
     CONTROL_REPLY_BYTES, MappingReply, MappingState, PublicationOutcome, Replacement,
