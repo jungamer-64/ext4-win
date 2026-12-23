@@ -6,8 +6,8 @@
 #![forbid(unsafe_code)]
 use ext4_core::{FilesystemUuid, MountAccess, ReadOnlyRecovery, RecoveryMemoryLimit};
 
-/// Directory comparison query on a retained directory handle, using buffered I/O.
-pub const QUERY_DIRECTORY_CASEFOLD_FSCTL: u32 = 0x0009_2414;
+/// Committed ext4 flags, inode generation and project on the opened object.
+pub const QUERY_INODE_ATTRIBUTES_FSCTL: u32 = 0x0009_2428;
 /// Empty-directory comparison transition; the driver requires retained attribute-write access.
 pub const SET_DIRECTORY_CASEFOLD_FSCTL: u32 = 0x0009_2418;
 /// Complete directory comparison query reply or transition input.
