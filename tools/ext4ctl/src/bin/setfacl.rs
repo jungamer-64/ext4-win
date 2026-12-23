@@ -1,5 +1,4 @@
 //! Edit access and inheritance ACLs against one observation of each inode.
-use ext4_core::AclKind;
 use ext4_security::Principal;
 use ext4ctl::{
     Selection,
@@ -76,6 +75,7 @@ fn apply(
     recursive: bool,
     test: bool,
 ) -> Result<(), String> {
+    use ext4_core::AclKind;
     use ext4ctl::acl::{Plan, policy, slot_value, summary};
     use std::io::Error;
     let plan = |observed: &windows_host::AclObservation<'_>| -> Result<Plan, String> {

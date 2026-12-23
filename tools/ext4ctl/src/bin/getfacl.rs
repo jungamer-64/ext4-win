@@ -48,6 +48,7 @@ struct Display {
 /// Renders one file, or nothing when it is filtered out.
 /// # Errors
 /// Reports malformed stored ACLs and a name that would break the restore format.
+#[cfg(any(windows, test))]
 fn record(
     path: &Path,
     snapshot: &ext4_control::attributes::AclSnapshot<'_>,

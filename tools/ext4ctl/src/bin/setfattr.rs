@@ -30,8 +30,10 @@ fn apply(path: &Path, links: LinkMode, edit: &UserEdit<'_>) -> Result<(), String
     }
     #[cfg(not(windows))]
     {
-        let _ = (path, links, edit);
-        Err("requires Windows".into())
+        Err(format!(
+            "{}: {edit:?} ({links:?}) requires Windows",
+            path.display()
+        ))
     }
 }
 
