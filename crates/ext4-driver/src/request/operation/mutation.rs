@@ -1877,8 +1877,7 @@ impl MountedVolumeOperation for MutationRequestOperation {
             publication,
             ..
         } = &self.state
-            && publication.obligations.durability
-                == ext4_core::MutationCompletionDurability::JournalCommit
+            && publication.allows_journal_acknowledgment()
         {
             return Some(reserved);
         }

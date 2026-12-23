@@ -46,6 +46,18 @@ pub(super) struct CommitObligations {
 }
 
 impl CommitObligations {
+    /// A discarded pass owns no delivery. Only durable publication consumes its
+    /// crossings and releases the success barrier for that same pass.
+    fn publish(
+        self,
+        mut report: impl FnMut(ext4_core::UserQuotaEvent),
+    ) -> ext4_core::MutationCompletionDurability {
+        for crossing in self.crossings {
+            report(crossing);
+        }
+        self.durability
+    }
+
     /// An unreadable write-through flag cannot authorize an early acknowledgement.
     pub(super) fn for_attempt(
         minimum: ext4_core::MutationCompletionDurability,
@@ -77,6 +89,11 @@ pub(super) struct PreparedDriverPublication {
 }
 
 impl PreparedDriverPublication {
+    /// A request requiring home writes cannot join an open journal batch.
+    pub(super) fn allows_journal_acknowledgment(&self) -> bool {
+        self.obligations.durability == ext4_core::MutationCompletionDurability::JournalCommit
+    }
+
     /// Returns the exact staged-new stream whose create IRP must establish an atomic oplock.
     pub(super) fn oplock_reservation_target(
         &self,
@@ -587,6 +604,31 @@ mod tests {
             barrier(JournalCommit, Err(DriverError::InvalidDeviceRequest), false),
             HomeCheckpoint
         );
+    }
+
+    /// # Panics
+    /// Fails if an abandoned quota charge leaks or the accepted write-through attempt
+    /// inherits the previous journal acknowledgment.
+    #[test]
+    fn retry_publishes_only_its_own_crossing_and_barrier() {
+        use ext4_core::{
+            Ext4Uid,
+            MutationCompletionDurability::{HomeCheckpoint, JournalCommit},
+            UserQuotaEvent::{Limit, Threshold},
+        };
+        let attempt = |through, event| {
+            let mut crossings = crate::memory::DriverVec::new();
+            assert!(crossings.try_push(event).is_ok());
+            CommitObligations::for_attempt(JournalCommit, Ok(through), false, crossings)
+        };
+        let earlier = Threshold(Ext4Uid::from_u32(41));
+        let accepted = Limit(Ext4Uid::from_u32(42));
+        let mut events = crate::memory::DriverVec::new();
+        drop(attempt(false, earlier));
+        let barrier =
+            attempt(true, accepted).publish(|event| assert!(events.try_push(event).is_ok()));
+        assert_eq!(barrier, HomeCheckpoint);
+        assert_eq!(events.as_slice(), &[accepted]);
     }
 
     /// # Panics
