@@ -1,8 +1,8 @@
-//! Cancel-safe pending queues, terminal reservations and scheduler admission.
+//! Cancel-safe pending queues and scheduler admission.
 
 use super::*;
 
-/// Service order across the terminal FIFO and the pending FIFO.
+/// Service order across the terminal FIFO and the pending FIFOs.
 const ADMISSION_ORDER: [ExecutionClass; 6] = [
     ExecutionClass::Finalization,
     ExecutionClass::Verification,
@@ -12,104 +12,185 @@ const ADMISSION_ORDER: [ExecutionClass; 6] = [
     ExecutionClass::Writeback,
 ];
 
-/// Selection retained only during one actor-owned FIFO traversal.
+/// Waiting requests that leave without entering execution.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum PendingIrpSelection<'scan> {
+pub(super) enum PendingIrpSelection {
     /// Native cancellation took the pending route before admission.
     Cancelled,
     /// No waiting request can enter execution after drain.
     Drain,
     /// Cleanup may cancel only eligible ordinary requests on its FILE_OBJECT.
     Cleanup(KernelFileObject),
-    /// Admit work only from the class whose execution and notification reserves are available.
-    Execution(ExecutionClass),
-    /// Synchronous overflow scan retaining neither IRPs nor scheduler authority after removal.
-    Writeback(&'scan WritebackOrder<'scan>),
 }
 
-/// A write must not overtake an earlier ordinary request on the same FILE_OBJECT.
-/// Each ordinary queue entry can contribute at most one identity during one traversal.
-#[derive(Debug)]
-pub(super) struct WritebackOrder<'scan> {
-    /// Immutable during the sole actor's synchronous selection.
-    scheduler: &'scan Scheduler,
-    /// Earlier ordinary requests skipped during this traversal.
-    earlier: [core::cell::Cell<Option<crate::irp::scheduler::HandleId>>; MAX_OPERATIONS],
+/// Actor-private FIFOs using `IRP.Tail.Overlay.ListEntry`.
+///
+/// Each waiting IRP supplies its own node, so waiting has no capacity of its own. Callers
+/// submit overlapped requests without expecting a busy status. Memory pressure is reported
+/// when a request is captured, before it can wait.
+///
+/// Classes with their own execution slots wait apart from ordinary work. Paging that ordinary
+/// work depends on is found without traversing an arbitrarily deep ordinary backlog.
+pub(super) struct PendingFifos {
+    /// Ordinary and writeback requests share one arrival order because ordinary slots serve both.
+    ordered: UnsafeCell<LIST_ENTRY>,
+    /// Oplock acknowledgements and byte-range unlocks.
+    release: UnsafeCell<LIST_ENTRY>,
+    /// Kernel-origin volume verification.
+    verification: UnsafeCell<LIST_ENTRY>,
+    /// Cache and Memory Manager I/O.
+    paging: UnsafeCell<LIST_ENTRY>,
 }
 
-impl WritebackOrder<'_> {
-    /// The actor traverses in FIFO order. An ineligible write remains queued until its
-    /// predecessor retires or ordinary service can install its handle dependency.
-    fn select(
-        &self,
-        class: ExecutionClass,
-        handle: Option<crate::irp::scheduler::HandleId>,
-    ) -> bool {
-        let Some(handle) = handle else { return false };
+impl PendingFifos {
+    /// Creates heads that [`Self::initialize`] must link at their final address.
+    pub(super) const fn unlinked() -> Self {
+        const HEAD: LIST_ENTRY = LIST_ENTRY {
+            Flink: core::ptr::null_mut(),
+            Blink: core::ptr::null_mut(),
+        };
+        Self {
+            ordered: UnsafeCell::new(HEAD),
+            release: UnsafeCell::new(HEAD),
+            verification: UnsafeCell::new(HEAD),
+            paging: UnsafeCell::new(HEAD),
+        }
+    }
+
+    /// Links every head to itself.
+    /// # Safety
+    ///
+    /// This must run once at the final address, before any request can be published.
+    #[expect(
+        unsafe_code,
+        reason = "each FIFO head becomes self-referential only once the reactor stops moving"
+    )]
+    pub(super) unsafe fn initialize(&self) {
+        for head in self.heads() {
+            unsafe {
+                // SAFETY: The caller holds the unpublished heads exclusively at their final address.
+                initialize_list_head(head);
+            }
+        }
+    }
+
+    /// Every FIFO, for removals that ignore the execution class.
+    const fn heads(&self) -> [PLIST_ENTRY; 4] {
+        [
+            self.ordered.get(),
+            self.release.get(),
+            self.verification.get(),
+            self.paging.get(),
+        ]
+    }
+
+    /// FIFO holding a captured class. Finalization uses its own non-cancellable queue.
+    fn head(&self, class: ExecutionClass) -> PLIST_ENTRY {
         match class {
-            ExecutionClass::Ordinary => {
-                for entry in &self.earlier {
-                    if entry.get().is_none() || entry.get() == Some(handle) {
-                        entry.set(Some(handle));
-                        break;
-                    }
-                }
-                false
+            ExecutionClass::Ordinary | ExecutionClass::Writeback => self.ordered.get(),
+            ExecutionClass::Release => self.release.get(),
+            ExecutionClass::Verification => self.verification.get(),
+            ExecutionClass::Paging => self.paging.get(),
+            ExecutionClass::Finalization => {
+                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
             }
-            ExecutionClass::Writeback => {
-                self.scheduler.writeback_turn_available(handle)
-                    && !self.earlier.iter().any(|entry| entry.get() == Some(handle))
-            }
-            _ => false,
         }
     }
 }
 
-impl PendingIrpSelection<'_> {
-    /// Selects ordinary requests that Cleanup owns cancellation authority over.
-    pub(super) const fn cleanup(file_object: KernelFileObject) -> Self {
-        Self::Cleanup(file_object)
+/// Oldest waiting write or flush on one handle, examined during a single traversal.
+#[derive(Clone, Copy)]
+struct WritebackCandidate {
+    /// Handle whose arrival order the write must keep.
+    handle: HandleId,
+    /// Node still linked in the ordered FIFO.
+    entry: PLIST_ENTRY,
+    /// An ordinary request on the same handle arrived first.
+    overtakes: bool,
+}
+
+/// Distinct handles examined together. Further handles take another traversal, so this
+/// bounds actor stack use without limiting which writes can be found.
+const WRITEBACK_CANDIDATES: usize = 32;
+
+/// Finds the oldest write or flush that can run without overtaking its own handle.
+///
+/// A write behind an earlier ordinary request on the same FILE_OBJECT stays queued until that
+/// predecessor retires or ordinary service can install its handle dependency.
+/// # Safety
+///
+/// `head` must be the initialized ordered FIFO, owned by the actor until this returns.
+#[expect(
+    unsafe_code,
+    reason = "ordering is decided by walking intrusive links whose IRPs the actor retains"
+)]
+unsafe fn runnable_writeback(head: PLIST_ENTRY, scheduler: &Scheduler) -> Option<PLIST_ENTRY> {
+    let mut cursor = unsafe {
+        // SAFETY: The actor owns the initialized head.
+        (*head).Flink
+    };
+    loop {
+        let mut candidates = [None::<WritebackCandidate>; WRITEBACK_CANDIDATES];
+        while cursor != head {
+            let Some(vacant) = candidates.iter().position(Option::is_none) else {
+                break;
+            };
+            let (class, handle) = unsafe {
+                // SAFETY: Every non-head node belongs to a distinct retained IRP.
+                queued_identity(cursor)
+            };
+            if let (ExecutionClass::Writeback, Some(handle)) = (class, handle)
+                && !candidates
+                    .iter()
+                    .flatten()
+                    .any(|seen| seen.handle == handle)
+                && scheduler.writeback_turn_available(handle)
+                && let Some(slot) = candidates.get_mut(vacant)
+            {
+                *slot = Some(WritebackCandidate {
+                    handle,
+                    entry: cursor,
+                    overtakes: false,
+                });
+            }
+            cursor = unsafe {
+                // SAFETY: Traversal leaves every node linked.
+                (*cursor).Flink
+            };
+        }
+        // Without a candidate the previous traversal reached the end of the FIFO.
+        candidates.iter().flatten().next()?;
+        let mut entry = unsafe {
+            // SAFETY: The head stays initialized and owned by the actor.
+            (*head).Flink
+        };
+        while entry != cursor {
+            let (class, handle) = unsafe {
+                // SAFETY: The traversal ends before the head and unlinks nothing.
+                queued_identity(entry)
+            };
+            if let Some(candidate) = candidates
+                .iter_mut()
+                .flatten()
+                .find(|candidate| Some(candidate.handle) == handle)
+            {
+                if class == ExecutionClass::Ordinary {
+                    candidate.overtakes = true;
+                } else if candidate.entry == entry && !candidate.overtakes {
+                    return Some(entry);
+                }
+            }
+            entry = unsafe {
+                // SAFETY: The current node is still linked.
+                (*entry).Flink
+            };
+        }
     }
 }
 
-/// Pending-queue admission rolled back on drop unless transferred to queue-owned bookkeeping.
-#[derive(Debug)]
-struct OperationReservation<'counter> {
-    /// Counter retained by its borrow until rollback or queue publication.
-    pending: &'counter AtomicUsize,
-}
-
-impl<'counter> OperationReservation<'counter> {
-    /// Reserves one request in this independent pending queue budget.
-    /// # Errors
-    ///
-    /// Returns [`DriverError::DeviceBusy`] when this finite pending queue budget is exhausted.
-    pub(super) fn acquire(pending: &'counter AtomicUsize) -> DriverResult<Self> {
-        pending
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                current
-                    .checked_add(1)
-                    .filter(|next| *next <= MAX_OPERATIONS)
-            })
-            .map_err(|_| DriverError::DeviceBusy)?;
-        Ok(Self { pending })
-    }
-
-    /// Moves this reservation into queue-owned context bookkeeping.
-    fn publish(self) {
-        core::mem::forget(self);
-    }
-}
-
-impl Drop for OperationReservation<'_> {
-    fn drop(&mut self) {
-        release_operation_reservation(self.pending);
-    }
-}
-
-/// Releases one operation capacity unit.
-pub(super) fn release_operation_reservation(admitted: &AtomicUsize) {
-    if admitted.fetch_sub(1, Ordering::AcqRel) == 0 {
+/// Records that one request left its pending queue.
+pub(super) fn retire_pending(waiting: &AtomicUsize) {
+    if waiting.fetch_sub(1, Ordering::AcqRel) == 0 {
         KernelWideInconsistency::completion_reactor_state_corruption().bugcheck();
     }
 }
@@ -150,7 +231,6 @@ pub(super) unsafe fn list_is_empty(head: PLIST_ENTRY) -> bool {
     }
 }
 
-#[cfg(not(test))]
 /// Removes and returns the head entry of a nonempty intrusive list.
 /// # Safety
 ///
@@ -277,14 +357,61 @@ pub(super) unsafe fn irp_from_list_entry(entry: PLIST_ENTRY) -> PIRP {
         .cast::<wdk_sys::IRP>()
 }
 
-/// Applies one actor-owned selection without borrowing an IRP across removal.
+/// Recovers a waiting request from its list node.
+/// # Safety
+///
+/// `entry` must be the list node of a live IRP owned by the actor, never a FIFO head.
+#[expect(
+    unsafe_code,
+    reason = "every request node lies inside the pended IRP that supplied it"
+)]
+unsafe fn queued_irp(entry: PLIST_ENTRY) -> KernelIrp {
+    let raw = unsafe {
+        // SAFETY: The caller supplies the list entry of one retained IRP.
+        irp_from_list_entry(entry)
+    };
+    KernelIrp {
+        irp: NonNull::new(raw).unwrap_or_else(|| {
+            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
+        }),
+    }
+}
+
+/// Reads the class and handle fixed when a waiting request was captured.
+/// # Safety
+///
+/// `entry` must be the list node of a retained, captured request that the actor owns until this
+/// returns.
+#[expect(
+    unsafe_code,
+    reason = "the capture stays published in the IRP while the actor keeps the request queued"
+)]
+unsafe fn queued_identity(entry: PLIST_ENTRY) -> (ExecutionClass, Option<HandleId>) {
+    let irp = unsafe {
+        // SAFETY: The caller supplies the embedded node of one retained IRP.
+        queued_irp(entry)
+    };
+    let mut identity = None;
+    let _matched = unsafe {
+        // SAFETY: The caller retains the capture. A null key accepts every request.
+        irp.published_queue_context_matches(core::ptr::null_mut(), false, |class, handle| {
+            identity = Some((class, handle));
+            true
+        })
+    };
+    identity.unwrap_or_else(|| {
+        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
+    })
+}
+
+/// Applies one actor-owned selection to a waiting request.
 /// # Safety
 /// The actor retains the request in its private FIFO until this comparison returns.
 #[expect(
     unsafe_code,
     reason = "only the sole actor can retain the captured context and its registration during a selection"
 )]
-unsafe fn matches_selection(irp: KernelIrp, selection: PendingIrpSelection<'_>) -> bool {
+unsafe fn matches_selection(irp: KernelIrp, selection: PendingIrpSelection) -> bool {
     match selection {
         PendingIrpSelection::Drain => true,
         PendingIrpSelection::Cancelled => unsafe {
@@ -294,18 +421,6 @@ unsafe fn matches_selection(irp: KernelIrp, selection: PendingIrpSelection<'_>) 
         PendingIrpSelection::Cleanup(file_object) => unsafe {
             // SAFETY: Only the actor can take the queue capture.
             irp.published_queue_context_matches(file_object.as_ptr().cast(), true, |_, _| true)
-        },
-        PendingIrpSelection::Execution(class) => unsafe {
-            // SAFETY: The actor retains the captured class throughout selection.
-            irp.published_queue_context_matches(core::ptr::null_mut(), false, |request, _| {
-                class.accepts(request)
-            })
-        },
-        PendingIrpSelection::Writeback(order) => unsafe {
-            // SAFETY: Synchronous selection retains the ordering observations and capture.
-            irp.published_queue_context_matches(core::ptr::null_mut(), false, |class, handle| {
-                order.select(class, handle)
-            })
         },
     }
 }
@@ -321,22 +436,14 @@ impl CompletionReactor {
             Err(status) => return status,
         };
         let class = pending.execution_class();
-        let reservation = if class == ExecutionClass::Finalization {
-            None
-        } else {
-            match OperationReservation::acquire(self.pending_budget(class)) {
-                Ok(reservation) => Some(reservation),
-                Err(error) => return pending.reject(error),
-            }
-        };
         let status = pending.dispatch_status();
-        self.enqueue(pending, reservation, class);
+        self.enqueue(pending, class);
         status
     }
 
     /// Cleanup also covers nonordinary execution classes with the same file key.
     pub(super) fn cancel_pending_ordinary(&self, file_object: KernelFileObject) {
-        self.cancel_waiting(PendingIrpSelection::cleanup(file_object));
+        self.cancel_waiting(PendingIrpSelection::Cleanup(file_object));
     }
 
     /// Pending cancellation needs neither a free execution slot nor a worker
@@ -345,44 +452,58 @@ impl CompletionReactor {
         unsafe_code,
         reason = "only a detached IRP transfers the capture and cancellation registration to completion"
     )]
-    pub(super) fn cancel_waiting(&self, selection: PendingIrpSelection<'_>) {
+    pub(super) fn cancel_waiting(&self, selection: PendingIrpSelection) {
         // Only consume this snapshot. Continuous arrivals (including already
         // cancelled IRPs) must not prevent active operations making progress.
         self.collect_incoming();
-        loop {
-            let irp = self.remove_waiting(selection);
-            if irp.is_null() {
-                return;
-            }
-            let owned = unsafe {
-                // SAFETY: Actor removal returned this live IRP with exclusive queue ownership.
-                OwnedIrp::from_queued_raw(
-                    self.device,
-                    irp,
-                    #[cfg(not(test))]
-                    crate::irp::notification::IrpNotification::Deferred(NonNull::from(self)),
-                )
+        for head in self.pending.heads() {
+            let mut entry = unsafe {
+                // SAFETY: The sole actor owns every initialized FIFO.
+                (*head).Flink
             };
-            release_operation_reservation(self.pending_budget(owned.execution_class()));
-            let _status = owned.prepare_cancelled().notify();
+            while entry != head {
+                let irp = unsafe {
+                    // SAFETY: Every non-head node belongs to a distinct retained IRP.
+                    queued_irp(entry)
+                };
+                let selected = entry;
+                entry = unsafe {
+                    // SAFETY: The node is linked. Its successor outlives this step because
+                    // completion can only publish to the incoming list, never unlink here.
+                    (*selected).Flink
+                };
+                if !unsafe {
+                    // SAFETY: Neither dispatch nor the cancel callback can unlink this request.
+                    matches_selection(irp, selection)
+                } {
+                    continue;
+                }
+                unsafe {
+                    // SAFETY: Only the selecting actor can detach the live node.
+                    remove_entry_list(selected);
+                }
+                let owned = unsafe {
+                    // SAFETY: Actor removal gave this live IRP one exclusive owner.
+                    OwnedIrp::from_queued_raw(
+                        self.device,
+                        irp.as_ptr(),
+                        #[cfg(not(test))]
+                        crate::irp::notification::IrpNotification::Deferred(NonNull::from(self)),
+                    )
+                };
+                retire_pending(self.waiting(owned.execution_class()));
+                let _status = owned.prepare_cancelled().notify();
+            }
         }
     }
 
-    /// Finalization keeps a separate, non-cancellable FIFO and admission budget.
+    /// Finalization keeps a separate, non-cancellable FIFO.
     #[expect(
         unsafe_code,
         reason = "dispatch transfers the intrusive IRP node and pins the registration through the matching actor handoff"
     )]
-    fn enqueue(
-        &self,
-        pending: PendingIrp,
-        reservation: Option<OperationReservation<'_>>,
-        class: ExecutionClass,
-    ) {
+    fn enqueue(&self, pending: PendingIrp, class: ExecutionClass) {
         let irp = pending.publish();
-        if let Some(reservation) = reservation {
-            reservation.publish();
-        }
         if class == ExecutionClass::Finalization {
             // A normal kernel APC can initiate a synchronous close on this same thread.
             // Exclude it through the link publication and the wakeup it owes the reactor.
@@ -396,7 +517,7 @@ impl CompletionReactor {
                     unsafe { wdk::file_system::CriticalRegionGuard::enter() }
                 })
             };
-            self.terminal_pending.fetch_add(1, Ordering::AcqRel);
+            self.waiting(class).fetch_add(1, Ordering::AcqRel);
             let node = unsafe {
                 // SAFETY: The pended finalization IRP owns its unlinked queue storage.
                 irp_list_entry(irp)
@@ -413,6 +534,8 @@ impl CompletionReactor {
             self.wake();
             return;
         }
+        // The actor cannot stop while this publication is in progress.
+        self.waiting(class).fetch_add(1, Ordering::AcqRel);
         let request = KernelIrp {
             irp: NonNull::new(irp).unwrap_or_else(|| {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
@@ -424,66 +547,32 @@ impl CompletionReactor {
             .unwrap_or_else(|| {
                 KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
             });
-        // SAFETY: The reservation outlives publication. Dispatch keeps the device
+        // SAFETY: The waiting count precedes publication. Dispatch keeps the device
         // live until wakeup, then the queued request pins it until cancellation rundown.
         unsafe { self.incoming.submit(request, node, &self.pending_cancel) };
         self.wake();
     }
 
     /// Takes a finite snapshot of incoming requests before each selection.
-    /// Previous batches precede new arrivals, including disjoint admission classes.
+    /// Previous batches precede new arrivals within each FIFO.
     #[expect(
         unsafe_code,
-        reason = "the actor alone splices detached IRP links into its private FIFO"
+        reason = "the actor alone splices detached IRP links into its private FIFOs"
     )]
     fn collect_incoming(&self) {
-        let head = self.pending_head.get();
         let mut batch = self.incoming.take();
         while let Some(node) = batch {
             // SAFETY: The actor owns this detached node and its remaining chain.
             batch = NonNull::new(unsafe { (*node.as_ptr()).Flink });
+            // SAFETY: Dispatch published this node inside a captured, retained IRP.
+            let (class, _) = unsafe { queued_identity(node.as_ptr()) };
             // SAFETY: The forward link is consumed and the private FIFO is initialized.
-            unsafe { insert_tail_list(head, node.as_ptr()) };
+            unsafe { insert_tail_list(self.pending.head(class), node.as_ptr()) };
         }
     }
 
-    /// Includes preceding publications before offering a free execution slot.
-    pub(super) fn remove_next_irp(&self, selection: PendingIrpSelection<'_>) -> PIRP {
-        self.collect_incoming();
-        self.remove_waiting(selection)
-    }
-
-    /// Detaches one matching IRP from the actor's finite snapshot.
-    #[expect(
-        unsafe_code,
-        reason = "only the actor traverses and removes native list entries after dispatch transfers them"
-    )]
-    fn remove_waiting(&self, selection: PendingIrpSelection<'_>) -> PIRP {
-        let head = self.pending_head.get();
-        // SAFETY: The sole actor owns the initialized FIFO throughout selection.
-        let mut entry = unsafe { (*head).Flink };
-        while entry != head {
-            // SAFETY: Every non-head node belongs to a distinct retained IRP.
-            let raw = unsafe { irp_from_list_entry(entry) };
-            let candidate = KernelIrp {
-                irp: NonNull::new(raw).unwrap_or_else(|| {
-                    KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-                }),
-            };
-            // SAFETY: Neither dispatch nor the cancel callback can unlink this candidate.
-            if unsafe { matches_selection(candidate, selection) } {
-                // SAFETY: Only the selecting actor can detach the live node.
-                unsafe { remove_entry_list(entry) };
-                return raw;
-            }
-            // SAFETY: A skipped node stays linked throughout this scan.
-            entry = unsafe { (*entry).Flink };
-        }
-        core::ptr::null_mut()
-    }
-
-    /// The charged class is fixed at capture, independent of the executing slot.
-    pub(super) fn pending_budget(&self, class: ExecutionClass) -> &AtomicUsize {
+    /// Requests waiting in one class, fixed at capture and independent of the executing slot.
+    pub(super) fn waiting(&self, class: ExecutionClass) -> &AtomicUsize {
         match class {
             ExecutionClass::Ordinary => &self.ordinary_pending,
             ExecutionClass::Writeback => &self.writeback_pending,
@@ -494,34 +583,47 @@ impl CompletionReactor {
         }
     }
 
-    /// Ordinary service consumes the shared FIFO first. Under oplock pressure only a
+    /// Ordinary service consumes the ordered FIFO first. Under oplock pressure only a
     /// runnable write or flush may borrow the independent writeback notification and slot.
     #[expect(
         unsafe_code,
-        reason = "a detached finalization node returns the enclosing pended IRP to its sole reactor"
+        reason = "a detached node returns the enclosing pended IRP to its sole reactor"
     )]
     pub(super) fn remove_for_execution(&self, class: ExecutionClass) -> PIRP {
-        match class {
-            ExecutionClass::Finalization => {
-                self.finalization_queue
-                    .pop()
-                    .map_or(core::ptr::null_mut(), |node| unsafe {
-                        // SAFETY: Every published node is the list entry of a retained terminal IRP.
-                        irp_from_list_entry(node.as_ptr())
-                    })
+        let node = match class {
+            ExecutionClass::Finalization => self.finalization_queue.pop(),
+            ExecutionClass::Writeback => {
+                self.collect_incoming();
+                self.with_scheduler(|scheduler| {
+                    if !scheduler.has_oplock_wait() {
+                        return None;
+                    }
+                    let entry = unsafe {
+                        // SAFETY: The actor owns the FIFO throughout this synchronous selection.
+                        runnable_writeback(self.pending.head(class), scheduler)
+                    }?;
+                    unsafe {
+                        // SAFETY: Selection returned a node that is still linked.
+                        remove_entry_list(entry);
+                    }
+                    NonNull::new(entry)
+                })
             }
-            ExecutionClass::Writeback => self.with_scheduler(|scheduler| {
-                if !scheduler.has_oplock_wait() {
-                    return core::ptr::null_mut();
+            ExecutionClass::Ordinary
+            | ExecutionClass::Release
+            | ExecutionClass::Verification
+            | ExecutionClass::Paging => {
+                self.collect_incoming();
+                unsafe {
+                    // SAFETY: The actor owns the initialized FIFO of this class.
+                    remove_head_list(self.pending.head(class))
                 }
-                let order = WritebackOrder {
-                    scheduler,
-                    earlier: [const { core::cell::Cell::new(None) }; MAX_OPERATIONS],
-                };
-                self.remove_next_irp(PendingIrpSelection::Writeback(&order))
-            }),
-            _ => self.remove_next_irp(PendingIrpSelection::Execution(class)),
-        }
+            }
+        };
+        node.map_or(core::ptr::null_mut(), |node| unsafe {
+            // SAFETY: Every published node is the list entry of a retained IRP.
+            irp_from_list_entry(node.as_ptr())
+        })
     }
 
     /// The issued request and its original process leave the pending queue together.
@@ -568,11 +670,11 @@ impl CompletionReactor {
                 // their own capacity; Ready reclaim takes at most one ordinary vacancy.
                 admitted_any |= self.maintain_retained_reclaim(&timestamp);
             }
-            // Each queued IRP retains its own reservation until removal. A producer
+            // Each queued IRP is counted until removal. A producer
             // racing an empty observation signals the actor after insertion. Positive
             // counts can include in-flight enqueues, so only removal grants ownership.
             while ADMISSION_ORDER.into_iter().any(|request| {
-                class.accepts(request) && self.pending_budget(request).load(Ordering::Acquire) != 0
+                class.accepts(request) && self.waiting(request).load(Ordering::Acquire) != 0
             }) && self.with_scheduler(|scheduler| scheduler.available(class))
             {
                 #[cfg(not(test))]
@@ -596,9 +698,9 @@ impl CompletionReactor {
                         crate::irp::notification::IrpNotification::Reserved(notification),
                     )
                 };
-                // Ordinary service can remove a writeback capture. Its queue reservation
-                // always belongs to the captured class, independent of the execution slot.
-                release_operation_reservation(self.pending_budget(owned.execution_class()));
+                // Ordinary service can remove a writeback capture. The waiting count
+                // follows the captured class, independent of the execution slot.
+                retire_pending(self.waiting(owned.execution_class()));
                 let index = self.reserve_active_slot(class).unwrap_or_else(|_| {
                     KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
                 });

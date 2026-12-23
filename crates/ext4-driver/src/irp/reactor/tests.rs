@@ -22,7 +22,7 @@ use crate::state::{KernelDevice, KernelFileObject};
 use super::{
     ActorTimerState, AdmittedOperation, CompletionEvent, CompletionOperation, CompletionReactor,
     ExecutionClass, HandleOperationLane, MAX_OPERATIONS, OperationAdmission, OperationTransition,
-    PendingIrpSelection, SlotPayload, SuspendedOperation, driver_error_to_core, slot_bit,
+    SlotPayload, SuspendedOperation, driver_error_to_core, slot_bit,
 };
 
 #[test]
@@ -193,7 +193,7 @@ fn cancelled_create_retires_between_fifo_batches_without_a_free_slot() -> Result
             assert_eq!(raw, expected);
             // SAFETY: Removal uniquely transfers this fixture's queued capture.
             let owned = unsafe { super::OwnedIrp::from_queued_raw(reactor.device, raw) };
-            super::release_operation_reservation(reactor.pending_budget(owned.execution_class()));
+            super::retire_pending(reactor.waiting(owned.execution_class()));
             assert_eq!(
                 owned.prepare_cancelled().notify(),
                 wdk_sys::STATUS_CANCELLED
@@ -221,28 +221,25 @@ fn cancelled_create_retires_between_fifo_batches_without_a_free_slot() -> Result
 )]
 #[expect(
     clippy::panic_in_result_fn,
-    reason = "ordinary saturation and the status of every terminal IRP are test assertions"
+    reason = "an accepted ordinary backlog and the status of every terminal IRP are test assertions"
 )]
-fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation()
+fn terminal_queue_survives_deep_ordinary_backlog_and_cleanup_cancellation()
 -> Result<(), DriverError> {
     use super::DispatchMajor;
 
+    // Waiting is not limited by the number of execution slots.
+    const BACKLOG: usize = MAX_OPERATIONS + 6;
     // Creates carry a FILE_OBJECT cancellation key. Use unrelated files so cleanup
-    // cannot accidentally free ordinary capacity before we exercise the terminal queue.
-    let mut opening = [wdk_sys::FILE_OBJECT::default(); MAX_OPERATIONS + 1];
-    let mut creates = [wdk_sys::IRP::default(); MAX_OPERATIONS + 1];
-    let mut create_stacks = [wdk_sys::IO_STACK_LOCATION::default(); MAX_OPERATIONS + 1];
+    // cannot remove any of them before we exercise the terminal queue.
+    let mut opening = [wdk_sys::FILE_OBJECT::default(); BACKLOG];
+    let mut creates = [wdk_sys::IRP::default(); BACKLOG];
+    let mut create_stacks = [wdk_sys::IO_STACK_LOCATION::default(); BACKLOG];
     let mut first = wdk_sys::FILE_OBJECT::default();
     let mut second = wdk_sys::FILE_OBJECT::default();
     let mut terminal = [wdk_sys::IRP::default(); 4];
     let mut stacks = [wdk_sys::IO_STACK_LOCATION::default(); 4];
     with_actor(|reactor| {
-        for (index, ((irp, stack), file)) in creates
-            .iter_mut()
-            .zip(&mut create_stacks)
-            .zip(&mut opening)
-            .enumerate()
-        {
+        for ((irp, stack), file) in creates.iter_mut().zip(&mut create_stacks).zip(&mut opening) {
             let status = unsafe {
                 // SAFETY: Teardown drains the pending creates before any array leaves scope.
                 queue_request(
@@ -253,11 +250,7 @@ fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation()
                     DispatchMajor::Create,
                 )
             }?;
-            if index == MAX_OPERATIONS {
-                assert_eq!(status, DriverError::DeviceBusy.ntstatus());
-            } else {
-                assert_eq!(status, wdk_sys::STATUS_PENDING);
-            }
+            assert_eq!(status, wdk_sys::STATUS_PENDING);
         }
         let file = unsafe {
             // SAFETY: The first file is retained through both queue selection and teardown.
@@ -282,10 +275,7 @@ fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation()
         assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 4);
         reactor.cancel_pending_ordinary(file);
         assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 4);
-        assert_eq!(
-            reactor.ordinary_pending.load(Ordering::Acquire),
-            MAX_OPERATIONS
-        );
+        assert_eq!(reactor.ordinary_pending.load(Ordering::Acquire), BACKLOG);
 
         // During drain only the terminal lane can run. Neither file has contexts. Both
         // immediate outcomes must free the reserve and slot for the next pair in this pass.
@@ -293,10 +283,7 @@ fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation()
         assert!(reactor.admit_pending_requests());
         assert!(!reactor.admit_pending_requests());
         assert_eq!(reactor.terminal_pending.load(Ordering::Acquire), 0);
-        assert_eq!(
-            reactor.ordinary_pending.load(Ordering::Acquire),
-            MAX_OPERATIONS
-        );
+        assert_eq!(reactor.ordinary_pending.load(Ordering::Acquire), BACKLOG);
         assert_eq!(
             terminal.each_ref().map(irp_status),
             [
@@ -307,14 +294,16 @@ fn terminal_queue_survives_normal_budget_exhaustion_and_cleanup_cancellation()
             ]
         );
         assert!(reactor.finalization_queue.pop().is_none());
-        let selection = PendingIrpSelection::Execution(ExecutionClass::Paging);
-        assert!(reactor.remove_next_irp(selection).is_null());
+        assert!(
+            reactor
+                .remove_for_execution(ExecutionClass::Paging)
+                .is_null()
+        );
         Ok(())
     })?;
     assert!(
         creates
             .iter()
-            .take(MAX_OPERATIONS)
             .all(|irp| irp_status(irp) == wdk_sys::STATUS_CANCELLED)
     );
     Ok(())
@@ -559,7 +548,7 @@ fn oplock_saturation_preserves_runnable_writeback_and_file_order() {
         // SAFETY: The synchronous traversal removed only the owner's independent flush.
         super::OwnedIrp::from_queued_raw(device, raw)
     };
-    super::release_operation_reservation(reactor.pending_budget(owned.execution_class()));
+    super::retire_pending(reactor.waiting(owned.execution_class()));
     let reserve = reactor
         .with_scheduler(|scheduler| scheduler.reserve(ExecutionClass::Writeback))
         .expect("an independent flush must retain writeback capacity under saturation");
@@ -591,7 +580,7 @@ fn oplock_saturation_preserves_runnable_writeback_and_file_order() {
         super::OwnedIrp::from_queued_raw(device, raw)
     };
     assert_eq!(owned.execution_class(), ExecutionClass::Writeback);
-    super::release_operation_reservation(reactor.pending_budget(owned.execution_class()));
+    super::retire_pending(reactor.waiting(owned.execution_class()));
     assert_eq!(
         owned.prepare_cancelled().notify(),
         wdk_sys::STATUS_CANCELLED
@@ -602,6 +591,89 @@ fn oplock_saturation_preserves_runnable_writeback_and_file_order() {
         // SAFETY: Teardown cancels the last two pending requests with their fixtures still live.
         CompletionReactor::release_at(storage.get().cast());
     }
+}
+
+/// # Errors
+/// Propagates actor initialization and dispatch fixture failures.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "every file, request and stack outlives the actor that cancels them during teardown"
+)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "selecting any write that would overtake its own handle is the failure this scenario detects"
+)]
+fn deep_backlog_never_lets_writeback_overtake_its_handle() -> Result<(), DriverError> {
+    use super::DispatchMajor;
+    use crate::irp::scheduler::{Admission, AdmissionStart, Phase};
+
+    // More handles than one traversal examines, and more than the actor has execution slots.
+    const BLOCKED: usize = MAX_OPERATIONS + 6;
+    let mut files = [wdk_sys::FILE_OBJECT::default(); BLOCKED];
+    let mut earlier = [wdk_sys::IRP::default(); BLOCKED];
+    let mut earlier_stacks = [wdk_sys::IO_STACK_LOCATION::default(); BLOCKED];
+    let mut flushes = [wdk_sys::IRP::default(); BLOCKED];
+    let mut flush_stacks = [wdk_sys::IO_STACK_LOCATION::default(); BLOCKED];
+    let mut owner = wdk_sys::FILE_OBJECT::default();
+    let mut runnable = wdk_sys::IRP::default();
+    let mut runnable_stack = wdk_sys::IO_STACK_LOCATION::default();
+    with_actor(|reactor| {
+        for (irps, stacks, major) in [
+            (&mut earlier, &mut earlier_stacks, DispatchMajor::Create),
+            (&mut flushes, &mut flush_stacks, DispatchMajor::FlushBuffers),
+        ] {
+            for ((irp, stack), file) in irps.iter_mut().zip(stacks).zip(&mut files) {
+                let status = unsafe {
+                    // SAFETY: Each request keeps its own storage until the final drain.
+                    queue_request(reactor, irp, stack, core::ptr::from_mut(file), major)
+                }?;
+                assert_eq!(status, wdk_sys::STATUS_PENDING);
+            }
+        }
+        let waiting = reactor
+            .with_scheduler(|scheduler| {
+                let waiting = scheduler.reserve(ExecutionClass::Ordinary)?;
+                assert_eq!(
+                    scheduler.install(waiting, Admission::Device, false),
+                    Some(AdmissionStart::Admitted)
+                );
+                assert_eq!(scheduler.take_ready(), Some(waiting));
+                assert!(scheduler.set_phase(waiting, Phase::Oplock));
+                Some(waiting)
+            })
+            .ok_or(DriverError::InvalidParameter)?;
+        assert!(
+            reactor
+                .remove_for_execution(ExecutionClass::Writeback)
+                .is_null()
+        );
+        let status = unsafe {
+            // SAFETY: This independent flush also outlives the actor.
+            queue_request(
+                reactor,
+                &mut runnable,
+                &mut runnable_stack,
+                &raw mut owner,
+                DispatchMajor::FlushBuffers,
+            )
+        }?;
+        assert_eq!(status, wdk_sys::STATUS_PENDING);
+        let raw = reactor.remove_for_execution(ExecutionClass::Writeback);
+        assert_eq!(raw, &raw mut runnable);
+        // SAFETY: Removal uniquely transfers this fixture's queued capture.
+        let owned = unsafe { super::OwnedIrp::from_queued_raw(reactor.device, raw) };
+        super::retire_pending(reactor.waiting(owned.execution_class()));
+        assert_eq!(
+            owned.prepare_cancelled().notify(),
+            wdk_sys::STATUS_CANCELLED
+        );
+        reactor.with_scheduler(|scheduler| {
+            assert!(scheduler.reclaim_oplock(waiting));
+            assert!(scheduler.complete(waiting));
+        });
+        Ok(())
+    })
 }
 
 #[test]

@@ -140,7 +140,7 @@ impl CompletionReactor {
             incoming: _,
             pending_cancel: _,
             pending_cancel_ready: _,
-            pending_head: _,
+            pending: _,
             #[cfg(not(test))]
                 storage_irps: _,
             #[cfg(not(test))]
@@ -187,8 +187,8 @@ impl CompletionReactor {
             cancel_envelopes: _,
         } = reactor;
         unsafe {
-            // SAFETY: This is an exclusive, final-address list head before reactor publication.
-            initialize_list_head(reactor.pending_head.get());
+            // SAFETY: The exclusive reactor reached its final address and is not yet published.
+            reactor.pending.initialize();
         }
         unsafe {
             // SAFETY: Exclusive final-address initialization owns the completion backlog head.
@@ -318,7 +318,7 @@ impl CompletionReactor {
             incoming: PendingInbox::default(),
             pending_cancel: CancelEnvelope::inert(CancelTarget::Pending),
             pending_cancel_ready: core::sync::atomic::AtomicBool::new(false),
-            pending_head: UnsafeCell::new(LIST_ENTRY::default()),
+            pending: super::pending_irps::PendingFifos::unlinked(),
             #[cfg(not(test))]
             storage_irps: Default::default(),
             #[cfg(not(test))]

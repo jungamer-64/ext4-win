@@ -1011,13 +1011,6 @@ impl PendingIrp {
         self.context.execution_class()
     }
 
-    /// Releases captures before completing a request rejected prior to queue publication.
-    pub(super) fn reject(self, error: DriverError) -> NTSTATUS {
-        let Self { target, context } = self;
-        drop(context);
-        target.irp.complete(IrpCompletion::from_error(error))
-    }
-
     /// Publishes the context into `DriverContext[0]` and transfers queue ownership.
     pub(super) fn publish(self) -> PIRP {
         self.target.irp.mark_pending();

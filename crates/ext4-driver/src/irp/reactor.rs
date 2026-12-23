@@ -34,10 +34,11 @@ pub(super) use media_verification::MediaVerification;
 use media_verification::verification_completion_result;
 #[cfg(not(test))]
 pub(super) use passive_work::PassiveContinuation;
+use pending_irps::PendingFifos;
 #[cfg(test)]
-use pending_irps::release_operation_reservation;
+use pending_irps::initialize_list_head;
 #[cfg(test)]
-use pending_irps::{PendingIrpSelection, initialize_list_head};
+use pending_irps::retire_pending;
 #[cfg(not(test))]
 use pending_irps::{insert_tail_list, list_is_empty, remove_head_list};
 #[cfg(not(test))]
@@ -1026,8 +1027,8 @@ pub(crate) struct CompletionReactor {
     pending_cancel: CancelEnvelope,
     /// A callback consumed a pending route since the actor's last sweep.
     pending_cancel_ready: core::sync::atomic::AtomicBool,
-    /// FIFO pending IRPs using `IRP.Tail.Overlay.ListEntry`.
-    pending_head: UnsafeCell<LIST_ENTRY>,
+    /// Waiting requests in arrival order within each independently served group.
+    pending: PendingFifos,
     /// Actor-only storage stack reserve, dropped after thread and callback rundown.
     #[cfg(not(test))]
     storage_irps: super::lower::StorageIrps,
@@ -1043,15 +1044,15 @@ pub(crate) struct CompletionReactor {
     /// Oplock waits have independent cancellation and completion ownership.
     #[cfg(not(test))]
     oplock_inbox: CompletionInbox<OplockEnvelope>,
-    /// Ordinary pending queue budget; execution capacity is independently reserved.
+    /// Ordinary requests waiting for execution. Waiting is unlimited; only execution is bounded.
     ordinary_pending: AtomicUsize,
-    /// Exhausting ordinary queue capacity cannot exclude oplock owner writeback.
+    /// Waiting writes and flushes, which oplock owners may need before acknowledging a break.
     writeback_pending: AtomicUsize,
-    /// Release requests have independent queue and notification admission.
+    /// Waiting release requests, admitted independently of ordinary work.
     release_pending: AtomicUsize,
     /// Kernel verification cannot queue behind an oplock acknowledgment or paging I/O.
     verification_pending: AtomicUsize,
-    /// Paging pending budget cannot be consumed by ordinary callers.
+    /// Waiting paging I/O, found without traversing ordinary requests.
     paging_pending: AtomicUsize,
     /// Non-cancellable terminal IRPs retain the native FILE_OBJECT resources they release.
     terminal_pending: AtomicUsize,

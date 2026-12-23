@@ -123,8 +123,8 @@ pub(super) struct PendingInbox {
 impl PendingInbox {
     /// Arms cancellation and publishes the node before a callback can run.
     /// # Safety
-    /// The caller transfers a unique pended IRP, its unlinked list entry and
-    /// its pending budget. The envelope and device survive through rundown.
+    /// The caller transfers a unique pended IRP and its unlinked list entry, already
+    /// counted as waiting. The envelope and device survive through rundown.
     /// Host fixtures serialize submission in place of the I/O Manager.
     #[expect(
         unsafe_code,

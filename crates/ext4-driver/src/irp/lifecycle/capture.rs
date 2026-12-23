@@ -2488,54 +2488,44 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "the fixture retains device, IRP, stack and output through consuming completion"
+        reason = "the fixture retains device, IRP and stack through consuming completion"
     )]
-    fn capture_and_prequeue_rejection_complete_without_publication()
+    fn failed_capture_completes_without_publication()
     -> Result<(), crate::kernel::status::DriverError> {
         use crate::kernel::status::DriverError;
         let mut device = wdk_sys::DEVICE_OBJECT::default();
         let mut file = wdk_sys::FILE_OBJECT::default();
-        let mut output = [0xA5_u8; 1];
-        for buffer in [core::ptr::null_mut(), output.as_mut_ptr().cast::<c_void>()] {
-            let mut irp = wdk_sys::IRP {
-                Flags: wdk_sys::IRP_BUFFERED_IO,
-                ..Default::default()
-            };
-            irp.AssociatedIrp.SystemBuffer = buffer;
-            let mut stack = wdk_sys::IO_STACK_LOCATION {
-                MajorFunction: u8::try_from(wdk_sys::IRP_MJ_READ)
-                    .map_err(|_| DriverError::InvalidParameter)?,
-                FileObject: &raw mut file,
-                ..Default::default()
-            };
-            stack.Parameters.Read.Length = 1;
-            let received = unsafe {
-                // SAFETY: Every published fixture allocation remains live through completion.
-                build_target(&raw mut device, &raw mut irp, &raw mut stack)
-            }
-            .ok_or(DriverError::InvalidParameter)?;
-            let expected = if buffer.is_null() {
-                DriverError::InvalidParameter
-            } else {
-                DriverError::InsufficientResources
-            }
-            .ntstatus();
-            let status = match PendingIrp::capture(received, DispatchMajor::Read) {
-                Ok(pending) => pending.reject(DriverError::InsufficientResources),
-                Err(status) => status,
-            };
-            assert_eq!(status, expected);
-            assert_eq!(
-                unsafe {
-                    // SAFETY: Consuming completion initialized the status arm of this retained IRP.
-                    irp.IoStatus.__bindgen_anon_1.Status
-                },
-                expected
-            );
-            assert_eq!(irp.IoStatus.Information, 0);
-            assert_eq!(stack.Control, 0);
+        let mut irp = wdk_sys::IRP {
+            Flags: wdk_sys::IRP_BUFFERED_IO,
+            ..Default::default()
+        };
+        irp.AssociatedIrp.SystemBuffer = core::ptr::null_mut();
+        let mut stack = wdk_sys::IO_STACK_LOCATION {
+            MajorFunction: u8::try_from(wdk_sys::IRP_MJ_READ)
+                .map_err(|_| DriverError::InvalidParameter)?,
+            FileObject: &raw mut file,
+            ..Default::default()
+        };
+        stack.Parameters.Read.Length = 1;
+        let received = unsafe {
+            // SAFETY: Every published fixture allocation remains live through completion.
+            build_target(&raw mut device, &raw mut irp, &raw mut stack)
         }
-        assert_eq!(output, [0xA5]);
+        .ok_or(DriverError::InvalidParameter)?;
+        let expected = DriverError::InvalidParameter.ntstatus();
+        assert_eq!(
+            PendingIrp::capture(received, DispatchMajor::Read).err(),
+            Some(expected)
+        );
+        assert_eq!(
+            unsafe {
+                // SAFETY: Consuming completion initialized the status arm of this retained IRP.
+                irp.IoStatus.__bindgen_anon_1.Status
+            },
+            expected
+        );
+        assert_eq!(irp.IoStatus.Information, 0);
+        assert_eq!(stack.Control, 0);
         Ok(())
     }
 

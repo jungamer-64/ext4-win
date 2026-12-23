@@ -49,7 +49,7 @@ impl FinalizationQueue {
     }
 
     /// Only the actor consumes entries. None can also mean the next link is in flight;
-    /// the pending budget stays charged and its publisher owes a wakeup.
+    /// the waiting count stays raised and its publisher owes a wakeup.
     #[expect(
         unsafe_code,
         reason = "the consumer acquires a published IRP link before returning exclusive list storage"
