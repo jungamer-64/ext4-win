@@ -367,8 +367,12 @@ impl PolicyWork {
     /// Queue failure is pre-effect; previous uncertainty remains authoritative.
     pub(crate) fn failed(self, error: DriverError) -> [u8; POLICY_REPLY_BYTES] {
         let observation = PolicyState {
+            outcome: match self.kind {
+                WorkKind::Replace(_) => PolicyOutcome::NotSaved,
+                WorkKind::Reconcile(_) => PolicyOutcome::Unknown,
+            },
             status: error.ntstatus(),
-            ..self.old
+            selected: self.old.selected,
         };
         self.reservation
             .binding
@@ -419,6 +423,18 @@ mod tests {
         });
         assert_eq!(selected.policy, MountAccess::ReadWrite);
         assert_eq!(catalog.directory.select(uuid)?, readonly);
+        let replacement = PolicyReplacement::new(1, uuid, MountAccess::ReadWrite)?;
+        let PreparedPolicyAction::Work(work) =
+            catalog.prepare(PolicyCommand::Replace(replacement), POLICY_REPLY_BYTES)?
+        else {
+            return Err(DriverError::InternalInvariantViolation);
+        };
+        let failure = DriverError::InsufficientResources;
+        let reply = PolicyState::decode(&work.failed(failure))?;
+        assert_eq!(reply.selected, readonly);
+        assert_eq!(reply.outcome, PolicyOutcome::NotSaved);
+        assert_eq!(reply.status, failure.ntstatus());
+        assert_eq!(catalog.directory.select(uuid)?, readonly);
         binding
             .get()
             .0
@@ -427,7 +443,6 @@ mod tests {
             catalog.directory.select(uuid),
             Err(DriverError::DeviceBusy)
         ));
-        let replacement = PolicyReplacement::new(1, uuid, MountAccess::ReadWrite)?;
         let PreparedPolicyAction::Reply(bytes) =
             catalog.prepare(PolicyCommand::Replace(replacement), POLICY_REPLY_BYTES)?
         else {

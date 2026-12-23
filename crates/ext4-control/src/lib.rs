@@ -516,6 +516,19 @@ impl PolicyReplacement {
     pub const fn next(self) -> PolicySnapshot {
         self.next
     }
+    /// Binds a save acknowledgement to the requested UUID and exact successor.
+    /// # Errors
+    /// A malformed or unrelated reply leaves the submitted replacement unacknowledged.
+    pub fn decode_reply(self, bytes: &[u8]) -> Result<PolicyState, Error> {
+        let state = PolicyState::decode(bytes)?;
+        if state.selected.uuid != self.next.uuid
+            || (state.outcome == PolicyOutcome::Saved
+                && (state.status != 0 || state.selected != self.next))
+        {
+            return Err(Error::MalformedEncoding);
+        }
+        Ok(state)
+    }
     /// Encodes a whole-record replacement.
     pub fn encode(self) -> [u8; POLICY_RECORD_BYTES] {
         self.next.encode()
@@ -722,6 +735,37 @@ mod tests {
         for bytes in [&[2, 0, 0, 0][..], &[1, 0, 0][..], &[1, 0, 0, 0, 0][..]] {
             assert_eq!(decode_casefold(bytes), Err(Error::MalformedEncoding));
         }
+    }
+
+    #[test]
+    fn only_the_requested_policy_can_acknowledge_a_save() {
+        let uuid = FilesystemUuid::from_bytes([8; 16]);
+        let request = PolicyReplacement {
+            next: PolicySnapshot {
+                generation: 8,
+                uuid,
+                policy: MountAccess::ReadWrite,
+            },
+        };
+        let mut reply = PolicyState {
+            selected: request.next(),
+            status: 0,
+            outcome: PolicyOutcome::Saved,
+        };
+        assert_eq!(request.decode_reply(&reply.encode()), Ok(reply));
+        reply.selected.generation = 7;
+        assert_eq!(
+            request.decode_reply(&reply.encode()),
+            Err(Error::MalformedEncoding)
+        );
+        reply.outcome = PolicyOutcome::NotSaved;
+        reply.status = -1;
+        assert_eq!(request.decode_reply(&reply.encode()), Ok(reply));
+        reply.selected.uuid = FilesystemUuid::from_bytes([9; 16]);
+        assert_eq!(
+            request.decode_reply(&reply.encode()),
+            Err(Error::MalformedEncoding)
+        );
     }
 
     #[test]

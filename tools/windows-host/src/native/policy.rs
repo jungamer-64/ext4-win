@@ -19,6 +19,13 @@ pub fn query_policy(uuid: FilesystemUuid) -> Result<PolicyState, ControlError<Po
         Submission::Query,
         |bytes| {
             PolicyState::decode(bytes)
+                .and_then(|state| {
+                    if state.selected.uuid == uuid {
+                        Ok(state)
+                    } else {
+                        Err(ext4_control::Error::MalformedEncoding)
+                    }
+                })
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))
         },
     )
@@ -40,7 +47,8 @@ pub fn replace_policy(
             expected_generation: replacement.expected_generation(),
         },
         |bytes| {
-            PolicyState::decode(bytes)
+            replacement
+                .decode_reply(bytes)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))
         },
     )
