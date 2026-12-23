@@ -61,29 +61,33 @@ impl Media {
             .ok_or_else(overflow)?;
         let mut file = &self.file;
         file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::new();
-        // An image can end inside the last aligned unit, so only the requested range is required.
-        let mut remaining = vec![0; usize::try_from(end.abs_diff(start)).map_err(|_| overflow())?];
-        while bytes.len() < remaining.len() {
-            let space = remaining
-                .get_mut(bytes.len()..)
-                .ok_or_else(|| damaged("transfer exceeded its buffer"))?;
-            let count = file.read(space)?;
-            if count == 0 {
-                break;
-            }
-            bytes.extend(space.iter().take(count));
+        // A short final transfer may contain every requested byte but no trailing padding.
+        let required = skip.checked_add(length).ok_or_else(overflow)?;
+        let mut bytes = vec![0; usize::try_from(end.abs_diff(start)).map_err(|_| overflow())?];
+        let mut filled = 0_usize;
+        while filled < required {
+            let space = bytes.get_mut(filled..).ok_or_else(overflow)?;
+            let count = match file.read(space) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("media ends inside {length} bytes at offset {offset}"),
+                    ));
+                }
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            filled = filled.checked_add(count).ok_or_else(overflow)?;
+        }
+        if skip == 0 {
+            bytes.truncate(length);
+            return Ok(bytes);
         }
         bytes
-            .get(skip..)
-            .and_then(|bytes| bytes.get(..length))
+            .get(skip..required)
             .map(<[u8]>::to_vec)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("media ends before byte offset {end}"),
-                )
-            })
+            .ok_or_else(overflow)
     }
 }
 
@@ -153,6 +157,14 @@ mod tests {
         std::fs::write(&path, &image)?;
         let result = (|| {
             let media = Media::open(&path.display().to_string())?;
+            assert_eq!(
+                media.read(0, 4096)?.as_slice(),
+                image.get(..4096).ok_or_else(|| damaged("short fixture"))?
+            );
+            assert_eq!(
+                media.read(4096, 904)?.as_slice(),
+                image.get(4096..).ok_or_else(|| damaged("short fixture"))?
+            );
             Ok::<_, io::Error>((
                 media.read(4090, 20)?,
                 media.read(4999, 1)?,
