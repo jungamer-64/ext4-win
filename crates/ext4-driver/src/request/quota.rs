@@ -7,8 +7,9 @@ use crate::irp::{
 use crate::kernel::status::{DriverError, DriverResult};
 use crate::memory::DriverVec;
 use crate::quota_control::byte_limit;
-use crate::state::{MountedVolumeAccess, OpenedFileObject};
+use crate::state::{AttributeAccess, MountedVolumeAccess, OpenedFileObject, OpenedObject};
 use crate::wire::{LittleEndianOutput, WireOffset};
+use ext4_control::quota as numeric;
 use ext4_core::{EpochReadPass, Ext4Uid, QuotaRecord, QuotaSpaceLimits, QuotaSubject};
 use ext4_security::{IdentityMap, Sid};
 use wdk_sys::FILE_QUOTA_INFORMATION;
@@ -347,9 +348,10 @@ fn record_at_or_after(
 ) -> DriverResult<Option<(Ext4Uid, Sid, QuotaRecord)>> {
     match authority {
         QuotaQueryAuthority::Volume => {
-            let Some((uid, record)) = read.next_user_quota(minimum)? else {
+            let Some((subject, record)) = read.next_quota(QuotaSubject::User(minimum))? else {
                 return Ok(None);
             };
+            let uid = Ext4Uid::from_u32(subject.id());
             Ok(Some((uid, mapping.user_sid(uid)?, record)))
         }
         QuotaQueryAuthority::Own(sid) => {
@@ -364,6 +366,146 @@ fn record_at_or_after(
                 .map(|record| (uid, sid, record)))
         }
     }
+}
+
+/// Copies one complete numeric page. The buffered input shares this memory, so no byte is
+/// written before every quota read has finished.
+/// # Errors
+/// Rejects an output buffer smaller than the page.
+fn publish_page(request: &mut PendingIrpLease<'_>, bytes: &[u8]) -> DriverResult<IrpCompletion> {
+    request.with_active(|active| {
+        let length = active
+            .current_stack()?
+            .file_system_control()?
+            .output_buffer_length()
+            .prefix(bytes.len())?;
+        crate::memory::copy_exact(active.buffered_output(length)?, bytes)?;
+        IrpCompletion::from_usize(bytes.len())
+    })
+}
+
+/// Starts a numeric page with the grace periods of an enabled domain.
+/// # Errors
+/// Rejects a volume without this ledger and propagates metadata failures.
+fn page_header(
+    read: &mut EpochReadPass<'_, '_, '_>,
+    kind: ext4_core::QuotaKind,
+) -> DriverResult<DriverVec<u8>> {
+    let grace = read
+        .quota_grace(kind)?
+        .ok_or(DriverError::InvalidDeviceRequest)?;
+    let mut bytes = DriverVec::new();
+    bytes.try_extend_from_copy_slice(&numeric::encode_grace(grace))?;
+    Ok(bytes)
+}
+
+/// Lists numeric records for a requestor admitted with the volume-management privilege.
+/// # Errors
+/// Rejects malformed selectors, a buffer without room for one record and a missing ledger.
+pub(crate) fn list(
+    mut request: PendingIrpLease<'_>,
+    read: &mut EpochReadPass<'_, '_, '_>,
+    access: &MountedVolumeAccess<'_>,
+) -> DriverResult<IrpCompletion> {
+    super::file_system_control::authorize_path_handle(&mut request, access)?;
+    let (first, records) = request.with_active(|active| {
+        let control = active.current_stack()?.file_system_control()?;
+        let first = numeric::decode_subject(active.buffered_input(control.input_buffer_length())?)?;
+        let records = control
+            .output_buffer_length()
+            .as_usize()
+            .checked_sub(numeric::PAGE_HEADER_BYTES)
+            .map(|bytes| bytes / numeric::RECORD_BYTES)
+            .filter(|records| *records != 0)
+            .ok_or(DriverError::InvalidBufferSize)?;
+        Ok::<_, DriverError>((first, records.min(numeric::PAGE_RECORDS)))
+    })?;
+    let mut bytes = page_header(read, first.kind())?;
+    let mut next = Some(first);
+    for _ in 0..records {
+        let Some(minimum) = next else { break };
+        let Some((subject, record)) = read.next_quota(minimum)? else {
+            break;
+        };
+        bytes.try_extend_from_copy_slice(&numeric::encode_record(subject, &record))?;
+        next = subject
+            .id()
+            .checked_add(1)
+            .map(|id| first.kind().subject(id));
+    }
+    publish_page(&mut request, bytes.as_slice())
+}
+
+/// Reads the record of a SID that dispatch found in the requestor's token.
+/// # Errors
+/// Rejects a SID without a numeric identity on this volume and a missing ledger.
+pub(crate) fn query_own(
+    mut request: PendingIrpLease<'_>,
+    read: &mut EpochReadPass<'_, '_, '_>,
+    access: &MountedVolumeAccess<'_>,
+    mapping: &IdentityMap,
+) -> DriverResult<IrpCompletion> {
+    super::file_system_control::authorize_path_handle(&mut request, access)?;
+    let query = request.with_active(|active| {
+        let control = active.current_stack()?.file_system_control()?;
+        Ok::<_, DriverError>(ext4_security::PrincipalQuery::decode(
+            active.buffered_input(control.input_buffer_length())?,
+        )?)
+    })?;
+    let kind = match query {
+        ext4_security::PrincipalQuery::User(_) => ext4_core::QuotaKind::User,
+        ext4_security::PrincipalQuery::Group(_) => ext4_core::QuotaKind::Group,
+    };
+    let subject = kind.subject(query.resolve(mapping)?);
+    let mut bytes = page_header(read, kind)?;
+    if let Some(record) = read.quota_record(subject)? {
+        bytes.try_extend_from_copy_slice(&numeric::encode_record(subject, &record))?;
+    }
+    publish_page(&mut request, bytes.as_slice())
+}
+
+/// Decodes one numeric policy change after dispatch checked the requestor's privilege.
+/// # Errors
+/// Rejects malformed updates and an unexpected output buffer.
+pub(crate) fn prepare_policy(
+    mut request: PendingIrpLease<'_>,
+) -> DriverResult<numeric::QuotaUpdate> {
+    request.with_active(|active| {
+        let control = active.current_stack()?.file_system_control()?;
+        if !control.output_buffer_length().is_empty() {
+            return Err(DriverError::InvalidBufferSize);
+        }
+        Ok(numeric::QuotaUpdate::decode(
+            active.buffered_input(control.input_buffer_length())?,
+        )?)
+    })
+}
+
+/// Changes the opened inode's project and moves its charge in the same transaction.
+/// # Errors
+/// Rejects stale links, a handle without the owner-equivalent grant, malformed edits and
+/// changes that the format or the destination project's limits do not admit.
+pub(crate) fn set_project(
+    mut request: PendingIrpLease<'_>,
+    mutation: &mut super::DriverMutationPass<'_, '_, '_>,
+    access: &MountedVolumeAccess<'_>,
+) -> DriverResult<()> {
+    super::file_system_control::authorize_path_handle(&mut request, access)?;
+    request.with_active(|active| {
+        let stack = active.current_stack()?;
+        let opened = OpenedObject::decode(stack.file_object()?)?;
+        opened.require_linked()?;
+        opened.require_attribute_access(AttributeAccess::WriteProject)?;
+        let control = stack.file_system_control()?;
+        if !control.output_buffer_length().is_empty() {
+            return Err(DriverError::InvalidBufferSize);
+        }
+        let edit =
+            numeric::decode_project_edit(active.buffered_input(control.input_buffer_length())?)?;
+        let node = mutation.node(opened.node())?;
+        mutation.edit_project(node, edit)?;
+        Ok(())
+    })
 }
 
 #[cfg(test)]

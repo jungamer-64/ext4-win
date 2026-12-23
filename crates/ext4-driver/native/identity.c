@@ -31,6 +31,41 @@ ext4win_requestor_user_sid(PIRP irp, PUCHAR sid, PULONG length)
     return status;
 }
 
+/* TOKEN_GROUPS attribute values, which only the user-mode winnt.h declares. */
+#define EXT4WIN_GROUP_ENABLED 0x00000004UL
+#define EXT4WIN_GROUP_DENY_ONLY 0x00000010UL
+
+/* Reports membership only. A group that can solely deny access grants no quota visibility. */
+NTSTATUS NTAPI
+ext4win_requestor_holds_group(PIRP irp, const UCHAR *sid, PBOOLEAN held)
+{
+    SECURITY_SUBJECT_CONTEXT subject;
+    PTOKEN_GROUPS groups = NULL;
+    NTSTATUS status;
+    ULONG index;
+    *held = FALSE;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) { return STATUS_INVALID_DEVICE_STATE; }
+    status = ext4win_capture_irp_subject(irp, &subject);
+    if (!NT_SUCCESS(status)) { return status; }
+    SeLockSubjectContext(&subject);
+    status = SeQueryInformationToken(SeQuerySubjectContextToken(&subject),
+        TokenGroups, (PVOID *)&groups);
+    if (NT_SUCCESS(status)) {
+        for (index = 0; index < groups->GroupCount; index++) {
+            if ((groups->Groups[index].Attributes & EXT4WIN_GROUP_ENABLED) != 0 &&
+                (groups->Groups[index].Attributes & EXT4WIN_GROUP_DENY_ONLY) == 0 &&
+                RtlEqualSid(groups->Groups[index].Sid, (PSID)sid)) {
+                *held = TRUE;
+                break;
+            }
+        }
+        ExFreePool(groups);
+    }
+    SeUnlockSubjectContext(&subject);
+    SeReleaseSubjectContext(&subject);
+    return status;
+}
+
 /* Token information is owned here; only complete copied SIDs cross into Rust. */
 NTSTATUS
 ext4win_creator_sids(

@@ -29,6 +29,10 @@ pub(crate) enum ReadRequestKind {
     QueryInodeAttributes,
     /// Public user attribute value or name list.
     QueryUserXattr,
+    /// Numeric quota page for an administrator.
+    ListQuota,
+    /// Numeric quota record of a SID already matched against the issuing token.
+    QueryOwnQuota,
     /// Access and default ACL observation.
     QueryPosixAcl,
     /// Buffered file data usage query.
@@ -44,6 +48,8 @@ enum PreparedReadRequest {
     Stat(crate::identity::IdentitySnapshot),
     /// Quota selectors and emitted SIDs share this immutable mapping across I/O.
     Quota(crate::identity::IdentitySnapshot),
+    /// The admitted SID is interpreted through one mapping across I/O.
+    OwnQuota(crate::identity::IdentitySnapshot),
     /// UID resolved once from the issuing token, when its SID has an ext4 identity.
     Capacity(Option<ext4_core::Ext4Uid>),
     /// Regular-file data read with handle or paging stream authority.
@@ -74,6 +80,8 @@ impl PreparedReadRequest {
             access.identity_snapshot().map(Self::Security)
         } else if kind == ReadRequestKind::QueryQuota {
             access.identity_snapshot().map(Self::Quota)
+        } else if kind == ReadRequestKind::QueryOwnQuota {
+            access.identity_snapshot().map(Self::OwnQuota)
         } else if kind == ReadRequestKind::QuotaCapacity {
             let crate::irp::ActorRequest::Captured(
                 crate::irp::PreparedRequest::QueryVolumeInformation(Some(sid)),
@@ -196,6 +204,7 @@ impl ReadRequestOperation {
             | PreparedReadRequest::Quota(_)
             | PreparedReadRequest::Capacity(_)
             | PreparedReadRequest::Stat(_)
+            | PreparedReadRequest::OwnQuota(_)
             | PreparedReadRequest::Security(_) => Ok(None),
         }
     }
@@ -358,6 +367,12 @@ impl ReadRequestOperation {
             PreparedReadRequest::Other(ReadRequestKind::QueryUserXattr) => {
                 crate::request::attributes::query_user(owned.request(), read, access)
             }
+            PreparedReadRequest::OwnQuota(mapping) => {
+                crate::request::quota::query_own(owned.request(), read, access, &mapping.get().map)
+            }
+            PreparedReadRequest::Other(ReadRequestKind::ListQuota) => {
+                crate::request::quota::list(owned.request(), read, access)
+            }
             PreparedReadRequest::Other(ReadRequestKind::QueryPosixAcl) => {
                 crate::request::attributes::query_acl(owned.request(), read, access)
             }
@@ -375,6 +390,7 @@ impl ReadRequestOperation {
                 ReadRequestKind::Read
                 | ReadRequestKind::QuerySecurity
                 | ReadRequestKind::QueryQuota
+                | ReadRequestKind::QueryOwnQuota
                 | ReadRequestKind::QuotaCapacity,
             ) => {
                 crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()

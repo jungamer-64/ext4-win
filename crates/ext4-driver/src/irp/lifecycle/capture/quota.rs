@@ -251,6 +251,54 @@ fn query_authority(target: &ActiveIrp<'_>) -> Result<QuotaQueryAuthority, IrpCom
     }
 }
 
+/// Admits a numeric quota query only for the requestor's own user or one of its enabled groups.
+/// # Errors
+/// Denies any other SID and propagates a token that could not be read.
+pub(super) fn authorize_own_principal(
+    target: &ActiveIrp<'_>,
+    query: ext4_security::PrincipalQuery,
+) -> Result<(), IrpCompletion> {
+    let held = match query {
+        ext4_security::PrincipalQuery::User(sid) => requestor_user_sid(target)? == sid,
+        ext4_security::PrincipalQuery::Group(sid) => requestor_holds_group(target, sid)?,
+    };
+    if held {
+        Ok(())
+    } else {
+        Err(IrpCompletion::from_error(DriverError::AccessDenied))
+    }
+}
+
+/// Checks the issuing thread's effective token before dispatch returns.
+/// # Errors
+/// Propagates native token failure separately from a group that is absent or disabled.
+#[cfg_attr(
+    not(test),
+    expect(
+        unsafe_code,
+        reason = "the issuing IRP and the borrowed SID outlive the synchronous native token comparison"
+    )
+)]
+fn requestor_holds_group(_target: &ActiveIrp<'_>, sid: Sid) -> Result<bool, IrpCompletion> {
+    #[cfg(not(test))]
+    {
+        let mut held = 0;
+        let status = unsafe {
+            // SAFETY: The active IRP retains the dispatch context. `Sid` always holds one complete
+            // native SID, and the routine writes only the local flag.
+            ffi::ext4win_requestor_holds_group(
+                _target.irp.as_ptr(),
+                sid.bytes().as_ptr(),
+                &raw mut held,
+            )
+        };
+        ensure_native_success(status)?;
+        Ok(held != 0)
+    }
+    #[cfg(test)]
+    Ok(Sid::unix(2, 1000).is_ok_and(|group| group == sid))
+}
+
 /// Reads the issuing thread's effective user SID before dispatch returns.
 ///
 /// # Errors

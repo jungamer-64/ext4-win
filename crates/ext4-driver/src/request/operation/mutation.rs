@@ -41,8 +41,12 @@ pub(crate) enum MutationRequestKind {
     SetEa,
     /// Native ext4 user attribute edit, independent of Windows EA serialization.
     SetUserXattr,
+    /// Project assignment of one inode.
+    SetProject,
     /// Privileged quota limit update for one native batch.
     SetQuota,
+    /// Privileged numeric update of one quota policy.
+    SetQuotaPolicy,
     /// Security-descriptor mutation.
     SetSecurity(crate::request::security::SecuritySource),
     /// Volume-label mutation.
@@ -110,8 +114,12 @@ enum PreparedMutationRequest {
     SetEa,
     /// Native ext4 user attribute edit, independent of Windows EA serialization.
     SetUserXattr,
+    /// Project assignment uses the retained owner-equivalent grant.
+    SetProject,
     /// Each SID has already been converted through the same mounted identity snapshot.
     SetQuota(crate::memory::DriverVec<(ext4_core::QuotaSubject, ext4_core::QuotaSpaceLimits)>),
+    /// One numeric policy change decoded before the first resolve attempt.
+    SetQuotaPolicy(ext4_control::quota::QuotaUpdate),
     /// Reparse creation uses captured privilege and retained write authority.
     SetReparsePoint,
     /// Reparse deletion uses retained write authority.
@@ -250,6 +258,10 @@ impl PreparedMutationRequest {
             }
             MutationRequestKind::SetUserXattr => Ok(Self::SetUserXattr),
             MutationRequestKind::SetEa => Ok(Self::SetEa),
+            MutationRequestKind::SetProject => Ok(Self::SetProject),
+            MutationRequestKind::SetQuotaPolicy => {
+                crate::request::quota::prepare_policy(owned.request()).map(Self::SetQuotaPolicy)
+            }
             MutationRequestKind::SetQuota => {
                 crate::request::quota::prepare_set(owned, access).map(Self::SetQuota)
             }
@@ -278,7 +290,9 @@ impl PreparedMutationRequest {
             Self::SetInformation(_) => MutationRequestKind::SetInformation,
             Self::SetUserXattr => MutationRequestKind::SetUserXattr,
             Self::SetEa => MutationRequestKind::SetEa,
+            Self::SetProject => MutationRequestKind::SetProject,
             Self::SetQuota(_) => MutationRequestKind::SetQuota,
+            Self::SetQuotaPolicy(_) => MutationRequestKind::SetQuotaPolicy,
             Self::DirectoryCasefold { .. } => MutationRequestKind::SetDirectoryCasefold,
             Self::SetReparsePoint => MutationRequestKind::SetReparsePoint,
             Self::DeleteReparsePoint => MutationRequestKind::DeleteReparsePoint,
@@ -944,12 +958,14 @@ impl MutationRequestOperation {
                 })?
             }
             PreparedMutationRequest::SetUserXattr
+            | PreparedMutationRequest::SetProject
             | PreparedMutationRequest::SetEa
             | PreparedMutationRequest::DirectoryCasefold { .. }
             | PreparedMutationRequest::SetReparsePoint
             | PreparedMutationRequest::DeleteReparsePoint => true,
             PreparedMutationRequest::SetVolumeInformation
             | PreparedMutationRequest::SetQuota(_)
+            | PreparedMutationRequest::SetQuotaPolicy(_)
             | PreparedMutationRequest::ReleaseAllocation
             | PreparedMutationRequest::CleanupDeletion => false,
         };

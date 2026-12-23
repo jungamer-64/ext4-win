@@ -207,6 +207,7 @@ impl MutationRequestOperation {
             | PreparedMutationRequest::SetInformation(_)
             | PreparedMutationRequest::SetEa
             | PreparedMutationRequest::SetUserXattr
+            | PreparedMutationRequest::SetProject
             | PreparedMutationRequest::Frozen {
                 operation: FrozenOperation::Zero { .. } | FrozenOperation::Sparse(_),
                 ..
@@ -333,8 +334,35 @@ impl MutationRequestOperation {
                     operations,
                 )?;
                 for &(subject, limits) in entries.as_slice() {
-                    mutation.set_quota_space_limits(subject, limits)?;
+                    mutation.edit_quota(subject, ext4_core::QuotaEdit::Space(limits))?;
                 }
+                Ok(DriverResolveDisposition::Mutation(
+                    PendingDriverPublication::new(PendingDriverEffect::Normal(
+                        IrpCompletion::EMPTY,
+                    )),
+                ))
+            }
+            PreparedMutationRequest::SetQuotaPolicy(update) => {
+                crate::request::file_system_control::authorize_path_handle(
+                    &mut owned.request(),
+                    operations,
+                )?;
+                match *update {
+                    ext4_control::quota::QuotaUpdate::Subject(subject, edit) => {
+                        mutation.edit_quota(subject, edit)?;
+                    }
+                    ext4_control::quota::QuotaUpdate::Grace(kind, grace) => {
+                        mutation.set_quota_grace(kind, grace)?;
+                    }
+                }
+                Ok(DriverResolveDisposition::Mutation(
+                    PendingDriverPublication::new(PendingDriverEffect::Normal(
+                        IrpCompletion::EMPTY,
+                    )),
+                ))
+            }
+            PreparedMutationRequest::SetProject => {
+                crate::request::quota::set_project(owned.request(), mutation, operations)?;
                 Ok(DriverResolveDisposition::Mutation(
                     PendingDriverPublication::new(PendingDriverEffect::Normal(
                         IrpCompletion::EMPTY,

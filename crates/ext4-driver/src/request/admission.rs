@@ -419,6 +419,16 @@ fn classify(request: &PreparedRequest) -> DriverResult<MountedRequest> {
             PreparedFsControl::QueryUserXattr => {
                 MountedRequest::Read(ReadRequestKind::QueryUserXattr)
             }
+            PreparedFsControl::ListQuota => MountedRequest::Read(ReadRequestKind::ListQuota),
+            PreparedFsControl::QueryOwnQuota => {
+                MountedRequest::Read(ReadRequestKind::QueryOwnQuota)
+            }
+            PreparedFsControl::SetQuotaPolicy => {
+                MountedRequest::Mutation(MutationRequestKind::SetQuotaPolicy)
+            }
+            PreparedFsControl::SetProject => {
+                MountedRequest::Mutation(MutationRequestKind::SetProject)
+            }
             PreparedFsControl::QueryPosixAcl => {
                 MountedRequest::Read(ReadRequestKind::QueryPosixAcl)
             }

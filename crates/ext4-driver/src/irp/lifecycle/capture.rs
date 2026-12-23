@@ -1141,6 +1141,10 @@ pub(crate) enum PreparedFsControl {
     QueryUserXattr,
     SetUserXattr,
     ResolvePrincipal,
+    ListQuota,
+    QueryOwnQuota,
+    SetQuotaPolicy,
+    SetProject,
     QueryPosixAcl,
     SetPosixAcl,
     SetPosixSecurity,
@@ -1406,6 +1410,24 @@ impl PreparedRequest {
             FsControlCode::QueryUserXattr => PreparedFsControl::QueryUserXattr,
             FsControlCode::SetUserXattr => PreparedFsControl::SetUserXattr,
             FsControlCode::ResolvePrincipal => PreparedFsControl::ResolvePrincipal,
+            FsControlCode::ListQuota => {
+                authorize_volume_management(target)?;
+                PreparedFsControl::ListQuota
+            }
+            FsControlCode::SetQuotaPolicy => {
+                authorize_volume_management(target)?;
+                PreparedFsControl::SetQuotaPolicy
+            }
+            FsControlCode::QueryOwnQuota => {
+                let bytes = target
+                    .buffered_input(control.input_buffer_length())
+                    .map_err(IrpCompletion::from_error)?;
+                let query = ext4_security::PrincipalQuery::decode(bytes)
+                    .map_err(|error| IrpCompletion::from_error(error.into()))?;
+                quota::authorize_own_principal(target, query)?;
+                PreparedFsControl::QueryOwnQuota
+            }
+            FsControlCode::SetProject => PreparedFsControl::SetProject,
             FsControlCode::QueryPosixAcl => PreparedFsControl::QueryPosixAcl,
             FsControlCode::SetPosixAcl => {
                 let bytes = target

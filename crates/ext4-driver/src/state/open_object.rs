@@ -1014,6 +1014,8 @@ pub(crate) enum AttributeAccess {
     ReadAcl,
     /// Replace an observed policy.
     WriteAcl,
+    /// Move an inode between projects, which ext4 leaves to its owner.
+    WriteProject,
 }
 
 /// Captured component grants, independent of ordinary file and attribute writes.
@@ -1548,6 +1550,7 @@ impl<'owner> OpenedObject<'owner> {
             Access::WriteUser => wdk_sys::FILE_WRITE_EA,
             Access::ReadAcl => wdk_sys::READ_CONTROL,
             Access::WriteAcl => wdk_sys::WRITE_DAC | wdk_sys::READ_CONTROL,
+            Access::WriteProject => wdk_sys::WRITE_DAC,
         };
         if self.handle().state.metadata_grants.0 & required != required {
             return Err(DriverError::AccessDenied);

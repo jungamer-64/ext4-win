@@ -5,6 +5,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 pub mod attributes;
+pub mod quota;
 use ext4_core::{FilesystemUuid, MountAccess, ReadOnlyRecovery, RecoveryMemoryLimit};
 
 /// Committed ext4 flags, inode generation and project on the opened object.

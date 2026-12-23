@@ -33,6 +33,7 @@ pub(super) fn prepare(
         | PreparedMutationRequest::SetInformation(_)
         | PreparedMutationRequest::SetEa
         | PreparedMutationRequest::SetUserXattr
+        | PreparedMutationRequest::SetProject
         | PreparedMutationRequest::Security { .. }
         | PreparedMutationRequest::Frozen { .. }
         | PreparedMutationRequest::SetReparsePoint

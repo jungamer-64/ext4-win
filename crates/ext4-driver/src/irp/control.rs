@@ -186,6 +186,14 @@ pub(crate) enum FsControlCode {
     SetUserXattr,
     /// Interpret a Windows SID through the mounted identity mapping.
     ResolvePrincipal,
+    /// Read one page of numeric quota records.
+    ListQuota,
+    /// Read the quota record of a SID held by the requestor.
+    QueryOwnQuota,
+    /// Change numeric quota policy.
+    SetQuotaPolicy,
+    /// Change the opened inode's project assignment.
+    SetProject,
     /// Read ACLs with the exact projected security state.
     QueryPosixAcl,
     /// Apply a conditional ACL edit.
@@ -291,6 +299,10 @@ impl FsControlCode {
             ext4_control::QUERY_FEATURES_FSCTL => Ok(Self::QueryFeatures),
             ext4_control::attributes::QUERY_USER_XATTR_FSCTL => Ok(Self::QueryUserXattr),
             ext4_control::attributes::SET_USER_XATTR_FSCTL => Ok(Self::SetUserXattr),
+            ext4_control::quota::LIST_QUOTA_FSCTL => Ok(Self::ListQuota),
+            ext4_control::quota::QUERY_OWN_QUOTA_FSCTL => Ok(Self::QueryOwnQuota),
+            ext4_control::quota::SET_QUOTA_FSCTL => Ok(Self::SetQuotaPolicy),
+            ext4_control::quota::SET_PROJECT_FSCTL => Ok(Self::SetProject),
             ext4_control::attributes::QUERY_POSIX_ACL_FSCTL => Ok(Self::QueryPosixAcl),
             ext4_control::attributes::SET_POSIX_ACL_FSCTL => Ok(Self::SetPosixAcl),
             ext4_security::SET_POSIX_SECURITY_FSCTL => Ok(Self::SetPosixSecurity),
@@ -364,6 +376,10 @@ impl FsControlCode {
             | Self::QueryUserXattr
             | Self::SetUserXattr
             | Self::ResolvePrincipal
+            | Self::ListQuota
+            | Self::QueryOwnQuota
+            | Self::SetQuotaPolicy
+            | Self::SetProject
             | Self::QueryPosixAcl
             | Self::SetPosixAcl
             | Self::SetPosixSecurity

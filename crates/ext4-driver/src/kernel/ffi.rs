@@ -418,6 +418,15 @@ unsafe extern "system" {
         sid: *mut u8,
         length: *mut wdk_sys::ULONG,
     ) -> wdk_sys::NTSTATUS;
+    /// Checks whether the issuing thread's effective token holds an enabled group.
+    /// # Safety
+    /// Call from the dispatch that retains the live IRP, with one complete SID at `sid` and a
+    /// writable `held`. No pointer is retained.
+    pub(crate) fn ext4win_requestor_holds_group(
+        irp: wdk_sys::PIRP,
+        sid: *const u8,
+        held: *mut u8,
+    ) -> wdk_sys::NTSTATUS;
     /// Snapshots the original quota-setting input before the IRP is queued.
     /// # Safety
     /// Retain the initiating IRP in its requestor context and provide exactly `length`
