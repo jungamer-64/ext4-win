@@ -2,6 +2,15 @@
 //! `--`. The command assigns meaning and decides which options consume a value.
 use alloc::vec::IntoIter;
 
+/// A switch or file in command-line order. Option values are consumed by `value`.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Argument {
+    /// Recognized short option or equivalent long spelling.
+    Flag(char),
+    /// Argument not consumed by an option, including everything after `--`.
+    Operand(String),
+}
+
 /// Scanner over one complete argument vector.
 #[derive(Debug)]
 pub struct Options {
@@ -17,6 +26,8 @@ pub struct Options {
     inline: Option<String>,
     /// Current option as written, for diagnostics.
     current: String,
+    /// The option terminator has been consumed.
+    operands_only: bool,
     /// Arguments that are not options.
     operands: Vec<String>,
 }
@@ -35,6 +46,7 @@ impl Options {
             cluster: String::new(),
             inline: None,
             current: String::new(),
+            operands_only: false,
             operands: Vec::new(),
         }
     }
@@ -43,6 +55,19 @@ impl Options {
     /// # Errors
     /// Rejects unknown options and a value attached to an option that did not consume it.
     pub fn next_flag(&mut self) -> Result<Option<char>, String> {
+        while let Some(arg) = self.next_argument()? {
+            match arg {
+                Argument::Flag(flag) => return Ok(Some(flag)),
+                Argument::Operand(path) => self.operands.push(path),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Yields operands where they occur, so a command may delimit edit groups with them.
+    /// # Errors
+    /// Rejects unknown switches and unused attached values just like `next_flag`.
+    pub fn next_argument(&mut self) -> Result<Option<Argument>, String> {
         if self.inline.is_some() {
             return Err(format!("unexpected value for {}", self.current));
         }
@@ -52,16 +77,19 @@ impl Options {
                 self.cluster = letters.as_str().to_owned();
                 self.current = format!("-{letter}");
                 if self.short.contains(letter) {
-                    return Ok(Some(letter));
+                    return Ok(Some(Argument::Flag(letter)));
                 }
                 return Err(format!("unknown option {}", self.current));
             }
             let Some(arg) = self.args.next() else {
                 return Ok(None);
             };
+            if self.operands_only {
+                return Ok(Some(Argument::Operand(arg)));
+            }
             if arg == "--" {
-                self.operands.extend(self.args.by_ref());
-                return Ok(None);
+                self.operands_only = true;
+                continue;
             }
             if let Some(option) = arg.strip_prefix("--") {
                 let (name, value) = option
@@ -75,12 +103,12 @@ impl Options {
                     .long
                     .iter()
                     .find(|(spelling, _)| *spelling == name)
-                    .map(|(_, letter)| Some(*letter))
+                    .map(|(_, letter)| Some(Argument::Flag(*letter)))
                     .ok_or_else(|| format!("unknown option --{name}"));
             }
             match arg.strip_prefix('-').filter(|letters| !letters.is_empty()) {
                 Some(letters) => self.cluster = letters.to_owned(),
-                None => self.operands.push(arg),
+                None => return Ok(Some(Argument::Operand(arg))),
             }
         }
     }

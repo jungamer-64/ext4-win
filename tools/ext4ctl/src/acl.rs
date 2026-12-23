@@ -223,6 +223,7 @@ fn parse_entry(
         AclKind::Access
     };
     let fields = match fields.as_slice() {
+        ["d" | "default", ..] if promote => return Err(invalid()),
         ["d" | "default", rest @ ..] if !rest.is_empty() => {
             kind = AclKind::Default;
             rest

@@ -4,7 +4,7 @@ use ext4ctl::{
     Selection,
     accounts::{Accounts, Database},
     acl::{Edit, MaskPolicy, Step, Syntax, parse_entries},
-    options::Options,
+    options::{Argument, Options},
 };
 use std::{path::Path, process::ExitCode};
 use windows_host::LinkMode;
@@ -246,16 +246,92 @@ fn restore_one(file: &Saved<'_>, _: bool) -> Result<(), String> {
     Err(format!("{} requires Windows", file.path.display()))
 }
 
+/// Options in effect when a group reaches its first target.
+#[derive(Clone, Copy, Default)]
+struct Settings {
+    /// Bound on group-class permissions.
+    mask: MaskPolicy,
+    /// Descend into directories.
+    recursive: bool,
+    /// Skip symbolic link operands.
+    physical: bool,
+    /// Print rather than submit the change.
+    test: bool,
+}
+
+/// Consecutive file operands share only the edit requests which precede them.
+#[derive(Default)]
+struct Group {
+    /// As-written entries, resolved after reading any explicit account databases.
+    requests: Vec<(char, bool, String)>,
+    /// Files to which these entries apply, in command-line order.
+    paths: Vec<String>,
+}
+
+impl Group {
+    /// # Errors
+    /// Validates each operation, including those for later files, before the first write.
+    fn prepare(
+        self,
+        settings: Settings,
+        accounts: &Accounts,
+    ) -> Result<(Vec<String>, Edit, Settings), String> {
+        if self.requests.is_empty() {
+            return Err("no ACL operation specified".into());
+        }
+        if self.paths.is_empty() || self.paths.iter().any(String::is_empty) {
+            return Err("missing file operand".into());
+        }
+        let steps = self
+            .requests
+            .into_iter()
+            .map(|(flag, promote, text)| {
+                let entries = |syntax| parse_entries(&text, syntax, promote, accounts);
+                Ok(match flag {
+                    'm' => Step::Modify(entries(Syntax::Assign)?),
+                    'x' => Step::Remove(entries(Syntax::Remove)?),
+                    's' => Step::Replace(entries(Syntax::Assign)?),
+                    'b' => Step::RemoveExtended,
+                    _ => Step::RemoveDefault,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        Ok((
+            self.paths,
+            Edit {
+                steps,
+                mask: settings.mask,
+            },
+            settings,
+        ))
+    }
+}
+
 /// # Errors
 /// Rejects malformed specifications and unknown accounts before opening any target.
-fn run(args: Vec<String>) -> Result<ExitCode, String> {
+fn run_groups(
+    args: Vec<String>,
+    mut visit: impl FnMut(&[String], &Edit, Settings) -> Result<ExitCode, String>,
+) -> Result<ExitCode, String> {
     let mut options = Options::new(args, "mMxXbkndRP", LONG);
     let mut accounts = Accounts::default();
-    let mut requests = Vec::new();
-    let mut mask = MaskPolicy::Automatic;
-    let (mut promote, mut recursive, mut physical, mut test) = (false, false, false, false);
+    let mut group = Group::default();
+    let mut groups = Vec::new();
+    let mut settings = Settings::default();
+    let mut promote = false;
     let mut listing = None;
-    while let Some(flag) = options.next_flag()? {
+    while let Some(arg) = options.next_argument()? {
+        let flag = match arg {
+            Argument::Operand(path) => {
+                group.paths.push(path);
+                continue;
+            }
+            Argument::Flag(flag) => flag,
+        };
+        // Account databases are command-wide extensions, not Linux edit options.
+        if !group.paths.is_empty() && !matches!(flag, 'p' | 'g') {
+            groups.push((core::mem::take(&mut group), settings));
+        }
         match flag {
             'm' | 'M' | 'x' | 'X' | 's' | 'S' => {
                 let value = options.value()?;
@@ -264,68 +340,75 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
                 } else {
                     value
                 };
-                requests.push((flag.to_ascii_lowercase(), promote, text));
+                group
+                    .requests
+                    .push((flag.to_ascii_lowercase(), promote, text));
             }
-            'b' | 'k' => requests.push((flag, false, String::new())),
-            'r' => mask = MaskPolicy::Always,
-            'n' => mask = MaskPolicy::Keep,
-            'd' if !requests
-                .iter()
-                .any(|(kind, ..)| matches!(kind, 'm' | 'x' | 's')) =>
-            {
-                promote = true
-            }
-            'd' => return Err("-d must precede the entries it applies to".into()),
-            'R' => recursive = true,
-            'P' => physical = true,
-            't' => test = true,
+            'b' | 'k' => group.requests.push((flag, false, String::new())),
+            'r' => settings.mask = MaskPolicy::Always,
+            'n' => settings.mask = MaskPolicy::Keep,
+            'd' => promote = true,
+            'R' => settings.recursive = true,
+            'P' => settings.physical = true,
+            't' => settings.test = true,
             'B' => listing = Some(read_input(&options.value()?)?),
             'p' => accounts.load(Database::Passwd, &options.value()?)?,
             _ => accounts.load(Database::Group, &options.value()?)?,
         }
     }
-    let paths = options.into_operands();
     if let Some(listing) = listing {
-        if !requests.is_empty() || !paths.is_empty() || recursive || physical {
+        if !groups.is_empty()
+            || !group.requests.is_empty()
+            || !group.paths.is_empty()
+            || settings.recursive
+            || settings.physical
+        {
             return Err("--restore conflicts with other edits and operands".into());
         }
         let mut status = ExitCode::SUCCESS;
         for file in parse_listing(&listing, &accounts)? {
-            if let Err(error) = restore_one(&file, test) {
+            if let Err(error) = restore_one(&file, settings.test) {
                 eprintln!("setfacl: '{}': {error}", file.path.display());
                 status = ExitCode::FAILURE;
             }
         }
         return Ok(status);
     }
-    if requests.is_empty() {
-        return Err("no ACL operation specified".into());
-    }
-    // Account files may follow the entries on the command line.
-    let steps = requests
+    groups.push((group, settings));
+    let prepared = groups
         .into_iter()
-        .map(|(flag, promote, text)| {
-            let entries = |syntax| parse_entries(&text, syntax, promote, &accounts);
-            Ok(match flag {
-                'm' => Step::Modify(entries(Syntax::Assign)?),
-                'x' => Step::Remove(entries(Syntax::Remove)?),
-                's' => Step::Replace(entries(Syntax::Assign)?),
-                'b' => Step::RemoveExtended,
-                _ => Step::RemoveDefault,
-            })
-        })
-        .collect::<Result<_, String>>()?;
-    let edit = Edit { steps, mask };
-    let selection = if recursive {
-        Selection::Tree
-    } else {
-        Selection::Named
-    };
-    ext4ctl::visit_paths("setfacl", &paths, selection, false, |path, _| {
-        if physical && ext4ctl::is_link(path)? {
-            return Ok(());
+        .map(|(group, settings)| group.prepare(settings, &accounts))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut status = ExitCode::SUCCESS;
+    for (paths, edit, settings) in prepared {
+        if visit(&paths, &edit, settings)? != ExitCode::SUCCESS {
+            status = ExitCode::FAILURE;
         }
-        apply(path, LinkMode::Follow, &edit, recursive, test)
+    }
+    Ok(status)
+}
+
+/// # Errors
+/// Returns argument errors before visiting the selected groups.
+fn run(args: Vec<String>) -> Result<ExitCode, String> {
+    run_groups(args, |paths, edit, settings| {
+        let selection = if settings.recursive {
+            Selection::Tree
+        } else {
+            Selection::Named
+        };
+        ext4ctl::visit_paths("setfacl", paths, selection, false, |path, _| {
+            if settings.physical && ext4ctl::is_link(path)? {
+                return Ok(());
+            }
+            apply(
+                path,
+                LinkMode::Follow,
+                edit,
+                settings.recursive,
+                settings.test,
+            )
+        })
     })
 }
 
@@ -337,6 +420,81 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use ext4_core::{Ext4Gid, Ext4Uid};
+
+    /// # Errors
+    /// Reports edit syntax or planning errors from a command accepting two independent groups.
+    /// # Panics
+    /// Later edits and flags must not affect the files in the first group.
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "each group and its resolved policy are compared with the Linux command sequence"
+    )]
+    fn ordered_edits_do_not_cross_operands() -> Result<(), String> {
+        let args = [
+            "-m", "u::r--", "a", "a2", "--test", "-n", "-m", "u::rw-", "--", "-b",
+        ];
+        let snapshot = ext4_control::attributes::AclSnapshot {
+            security: ext4_core::Ext4Security::new(
+                ext4_core::Ext4Owner::new(Ext4Uid::from_u32(1), Ext4Gid::from_u32(1)),
+                ext4_core::Ext4Permissions::new(0o640).map_err(|e| format!("{e:?}"))?,
+            ),
+            access: &[],
+            default_acl: &[],
+        };
+        let mut seen = Vec::new();
+        let status = run_groups(args.map(str::to_owned).to_vec(), |paths, edit, settings| {
+            let plan = edit.plan(&snapshot, false, false, |_| {
+                Err("unexpected named principal".into())
+            })?;
+            seen.push((
+                paths.to_vec(),
+                plan.access.owner().bits(),
+                edit.mask,
+                settings.test,
+            ));
+            Ok(ExitCode::SUCCESS)
+        })?;
+        assert_eq!(status, ExitCode::SUCCESS);
+        assert_eq!(
+            seen,
+            [
+                (
+                    vec!["a".to_owned(), "a2".to_owned()],
+                    4,
+                    MaskPolicy::Automatic,
+                    false
+                ),
+                (vec!["-b".to_owned()], 6, MaskPolicy::Keep, true)
+            ]
+        );
+        Ok(())
+    }
+
+    /// # Panics
+    /// A malformed promoted entry rejects the command before either group's files change.
+    #[test]
+    fn promotion_rejects_explicit_defaults_before_visiting() {
+        for explicit in ["d:u::rw-", "default:user::rw-"] {
+            let args = [
+                "-m", "u::r--", "a", "-d", "-m", "g::r--", "-m", explicit, "b",
+            ];
+            let mut visited = false;
+            let result = run_groups(args.map(str::to_owned).to_vec(), |_, _, _| {
+                visited = true;
+                Ok(ExitCode::SUCCESS)
+            });
+            assert!(result.is_err());
+            assert!(!visited);
+        }
+        let args = ["-m", "d:u::rw-", "-d", "-m", "g::r--", "dir"];
+        assert!(
+            run_groups(args.map(str::to_owned).to_vec(), |_, _, _| Ok(
+                ExitCode::SUCCESS
+            ))
+            .is_ok()
+        );
+    }
 
     /// # Errors
     /// Reports an unexpected rejection of a complete listing.

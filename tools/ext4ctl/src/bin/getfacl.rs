@@ -85,11 +85,13 @@ fn record(
             text.push_str(&format!("# flags: {flags}\n"));
         }
     }
-    if let Some(acl) = access.filter(|_| display.access || !display.default_acl) {
+    let show_access = display.access || !display.default_acl;
+    if let Some(acl) = access.filter(|_| show_access) {
         text.push_str(&render(&acl, "", display.effective));
     }
     if let Some(acl) = default_acl.filter(|_| display.default_acl || !display.access) {
-        text.push_str(&render(&acl, "default:", display.effective));
+        let prefix = if show_access { "default:" } else { "" };
+        text.push_str(&render(&acl, prefix, display.effective));
     }
     text.push('\n');
     Ok(text)
@@ -192,6 +194,41 @@ mod tests {
         assert!(list(&snapshot, &display)?.starts_with("user::rwx\nuser:5:rw-\ngroup::"));
         snapshot.access = &[];
         assert_eq!(list(&snapshot, &display)?, "");
+        snapshot.default_acl = &access;
+        display.default_acl = true;
+        let only_default = list(&snapshot, &display)?;
+        assert_eq!(
+            only_default,
+            "user::rwx\nuser:5:rw-\ngroup::r--\nmask::r--\nother::---\n\n"
+        );
+        // getfacl -cd DIR | setfacl --set-file=- REGULAR copies grants into its access ACL.
+        let entries = ext4ctl::acl::parse_entries(
+            &only_default,
+            ext4ctl::acl::Syntax::Assign,
+            false,
+            &ext4ctl::accounts::Accounts::default(),
+        )?;
+        let edit = ext4ctl::acl::Edit {
+            steps: vec![ext4ctl::acl::Step::Replace(entries)],
+            ..Default::default()
+        };
+        let target = ext4_control::attributes::AclSnapshot {
+            security: snapshot.security,
+            access: &[],
+            default_acl: &[],
+        };
+        let copy = edit.plan(&target, false, false, |_| {
+            Err("numeric user expected".into())
+        })?;
+        assert_eq!(
+            Some(copy.access),
+            ext4ctl::acl::policy(&snapshot, ext4_core::AclKind::Default)?
+        );
+        assert!(copy.default_acl.is_none());
+        display.access = true;
+        let both = list(&snapshot, &display)?;
+        assert!(both.starts_with("user::rwx\ngroup::r--\nother::---\n"));
+        assert!(both.ends_with("default:other::---\n\n"));
         Ok(())
     }
 }
