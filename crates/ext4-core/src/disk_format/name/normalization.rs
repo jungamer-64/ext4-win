@@ -4,6 +4,9 @@
 //! emitted alongside the table in the build output and retained in distributions.
 //! The build generator owns its layout and verifies authenticated normalization vectors.
 
+#[path = "../../../../../tools/unicode-gen/src/layout.rs"]
+mod layout;
+
 use super::NameKey;
 use crate::{Error, Result, memory::FallibleVec as _};
 use alloc::vec::Vec;
@@ -40,9 +43,9 @@ impl OrderedScalar {
 #[derive(Clone, Copy, Debug)]
 struct Table {
     /// Sorted scalar records with closed casefold and canonical-decomposition mappings.
-    records: &'static [[u8; layout::RECORD_BYTES]],
+    records: &'static [[[u8; 4]; layout::RECORD_WORDS]],
     /// Sorted inclusive ranges of assigned scalars.
-    assigned: &'static [[u8; layout::RANGE_BYTES]],
+    assigned: &'static [[[u8; 4]; layout::RANGE_WORDS]],
     /// UTF-8 mapping payload, addressed only by record offsets.
     payload: &'static [u8],
 }
@@ -51,88 +54,57 @@ impl Table {
     /// # Errors
     /// Rejects stale layout markers, truncated sections or overflow.
     fn load() -> Result<Self> {
-        if DATA.get(..8) != Some(b"U121CF03") {
+        let (header, sections) = DATA
+            .split_first_chunk::<{ layout::HEADER_BYTES }>()
+            .ok_or(Error::InvalidName)?;
+        let (magic, counts) = header
+            .split_first_chunk::<{ layout::MAGIC.len() }>()
+            .ok_or(Error::InvalidName)?;
+        if magic != layout::MAGIC {
             return Err(Error::InvalidName);
         }
-        let records_len = usize::try_from(word(DATA, 8)?)
-            .map_err(|_| Error::ArithmeticOverflow)?
-            .checked_mul(RECORD_BYTES)
-            .ok_or(Error::ArithmeticOverflow)?;
-        let ranges_len = usize::try_from(word(DATA, 12)?)
-            .map_err(|_| Error::ArithmeticOverflow)?
-            .checked_mul(8)
-            .ok_or(Error::ArithmeticOverflow)?;
-        let records_end = 16_usize
-            .checked_add(records_len)
-            .ok_or(Error::ArithmeticOverflow)?;
-        let ranges_end = records_end
-            .checked_add(ranges_len)
-            .ok_or(Error::ArithmeticOverflow)?;
+        let [records, ranges] = counts.as_chunks::<4>().0 else {
+            return Err(Error::InvalidName);
+        };
+        let (records, sections) = section::<{ layout::RECORD_WORDS }>(sections, *records)?;
+        let (assigned, payload) = section::<{ layout::RANGE_WORDS }>(sections, *ranges)?;
         Ok(Self {
-            records: DATA.get(16..records_end).ok_or(Error::InvalidName)?,
-            assigned: DATA
-                .get(records_end..ranges_end)
-                .ok_or(Error::InvalidName)?,
-            payload: DATA.get(ranges_end..).ok_or(Error::InvalidName)?,
+            records,
+            assigned,
+            payload,
         })
     }
-    /// Selects one scalar record without allocating or interpreting a different coordinate space.
-    /// # Errors
-    /// Rejects malformed artifact fields.
-    fn record(self, cp: u32) -> Result<Option<&'static [u8]>> {
-        let mut low = 0_usize;
-        let mut high = self.records.len() / RECORD_BYTES;
-        while low < high {
-            let middle = low
-                .checked_add(high.checked_sub(low).ok_or(Error::ArithmeticOverflow)? / 2)
-                .ok_or(Error::ArithmeticOverflow)?;
-            let start = middle
-                .checked_mul(RECORD_BYTES)
-                .ok_or(Error::ArithmeticOverflow)?;
-            let end = start
-                .checked_add(RECORD_BYTES)
-                .ok_or(Error::ArithmeticOverflow)?;
-            let record = self.records.get(start..end).ok_or(Error::InvalidName)?;
-            match word(record, 0)?.cmp(&cp) {
-                core::cmp::Ordering::Equal => return Ok(Some(record)),
-                core::cmp::Ordering::Greater => high = middle,
-                core::cmp::Ordering::Less => {
-                    low = middle.checked_add(1).ok_or(Error::ArithmeticOverflow)?
+
+    /// Looks up the scalar without comparing the offset and class fields.
+    fn record(self, cp: u32) -> Option<&'static [[u8; 4]; layout::RECORD_WORDS]> {
+        let index = self
+            .records
+            .binary_search_by_key(&cp, |row| {
+                let [scalar, ..] = *row;
+                u32::from_le_bytes(scalar)
+            })
+            .ok()?;
+        self.records.get(index)
+    }
+
+    /// Checks the closed ranges for the filesystem's declared Unicode age.
+    fn admits(self, cp: u32) -> bool {
+        self.assigned
+            .binary_search_by(|&[first, last]| {
+                if cp < u32::from_le_bytes(first) {
+                    core::cmp::Ordering::Greater
+                } else if cp > u32::from_le_bytes(last) {
+                    core::cmp::Ordering::Less
+                } else {
+                    core::cmp::Ordering::Equal
                 }
-            }
-        }
-        Ok(None)
+            })
+            .is_ok()
     }
-    /// Checks age membership in the exact supported database, including future-unassigned scalars.
-    /// # Errors
-    /// Rejects malformed artifact range fields.
-    fn admits(self, cp: u32) -> Result<bool> {
-        let mut low = 0_usize;
-        let mut high = self.assigned.len() / 8;
-        while low < high {
-            let middle = low
-                .checked_add(high.checked_sub(low).ok_or(Error::ArithmeticOverflow)? / 2)
-                .ok_or(Error::ArithmeticOverflow)?;
-            let start = middle.checked_mul(8).ok_or(Error::ArithmeticOverflow)?;
-            let end = start.checked_add(8).ok_or(Error::ArithmeticOverflow)?;
-            let range = self.assigned.get(start..end).ok_or(Error::InvalidName)?;
-            if cp < word(range, 0)? {
-                high = middle;
-            } else if cp > word(range, 4)? {
-                low = middle.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
-            } else {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-    /// Reads the canonical ordering class of an already admitted scalar.
-    /// # Errors
-    /// Rejects malformed artifact records.
-    fn class(self, cp: char) -> Result<u8> {
-        self.record(u32::from(cp))?
-            .map(|record| record.get(12).copied().ok_or(Error::InvalidName))
-            .unwrap_or(Ok(0))
+    /// Omitted identity mappings are starters.
+    fn class(self, cp: char) -> u8 {
+        self.record(u32::from(cp))
+            .map_or(0, |&[_, _, _, [class, ..]]| class)
     }
     /// Expands each closed scalar mapping, then stably orders the resulting non-starters.
     /// # Errors
@@ -143,21 +115,18 @@ impl Table {
         let mut first_record = None;
         for (offset, cp) in input.char_indices() {
             let mut identity = [0; 4];
-            let mapping = match self.record(u32::from(cp))? {
+            let mapping = match self.record(u32::from(cp)) {
                 // U121CF03 omits only identity mappings of class zero. No later mark
                 // can reorder across this prefix of starters, so keep it as UTF-8.
                 None if first_record.is_none() => continue,
                 None => cp.encode_utf8(&mut identity),
                 Some(record) => {
                     first_record.get_or_insert(offset);
-                    let field = 4_usize;
-                    let start = usize::try_from(word(record, field)?)
+                    let [_, start, size, _] = *record;
+                    let start = usize::try_from(u32::from_le_bytes(start))
                         .map_err(|_| Error::ArithmeticOverflow)?;
-                    let size = usize::try_from(word(
-                        record,
-                        field.checked_add(4).ok_or(Error::ArithmeticOverflow)?,
-                    )?)
-                    .map_err(|_| Error::ArithmeticOverflow)?;
+                    let size = usize::try_from(u32::from_le_bytes(size))
+                        .map_err(|_| Error::ArithmeticOverflow)?;
                     let end = start.checked_add(size).ok_or(Error::ArithmeticOverflow)?;
                     core::str::from_utf8(self.payload.get(start..end).ok_or(Error::InvalidName)?)
                         .map_err(|_| Error::InvalidName)?
@@ -169,7 +138,7 @@ impl Table {
                 segment_start = output.len();
             }
             for mapped in mapping.chars() {
-                let class = self.class(mapped)?;
+                let class = self.class(mapped);
                 let mut at = output.len();
                 if class != 0 {
                     while at > segment_start {
@@ -209,7 +178,7 @@ pub(super) fn fold(bytes: &[u8]) -> Result<NameKey<'_>> {
     let input = core::str::from_utf8(bytes).map_err(|_| Error::InvalidName)?;
     let table = Table::load()?;
     for cp in input.chars() {
-        if !table.admits(u32::from(cp))? {
+        if !table.admits(u32::from(cp)) {
             return Err(Error::InvalidName);
         }
     }
@@ -238,18 +207,16 @@ fn encode(prefix: &[u8], scalars: Vec<OrderedScalar>) -> Result<Vec<u8>> {
     }
     Ok(output)
 }
-/// Reads one little-endian field within its own immutable table section.
+/// Splits a checked record count from the following table sections.
 /// # Errors
-/// Rejects truncated fields and overflow.
-fn word(bytes: &[u8], offset: usize) -> Result<u32> {
-    let end = offset.checked_add(4).ok_or(Error::ArithmeticOverflow)?;
-    Ok(u32::from_le_bytes(
-        bytes
-            .get(offset..end)
-            .ok_or(Error::InvalidName)?
-            .try_into()
-            .map_err(|_| Error::InvalidName)?,
-    ))
+/// Rejects a count whose byte extent overflows or exceeds the generated table.
+fn section<const N: usize>(data: &[u8], count: [u8; 4]) -> Result<(&[[[u8; 4]; N]], &[u8])> {
+    let length = usize::try_from(u32::from_le_bytes(count))
+        .map_err(|_| Error::ArithmeticOverflow)?
+        .checked_mul(size_of::<[[u8; 4]; N]>())
+        .ok_or(Error::ArithmeticOverflow)?;
+    let (rows, rest) = data.split_at_checked(length).ok_or(Error::InvalidName)?;
+    Ok((rows.as_chunks::<4>().0.as_chunks::<N>().0, rest))
 }
 
 #[cfg(test)]

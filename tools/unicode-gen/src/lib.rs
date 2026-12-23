@@ -16,6 +16,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod layout;
 /// Acquires pinned, authenticated UCD inputs outside the repository.
 mod source;
 
@@ -83,7 +84,6 @@ struct Properties {
     /// Assigned-age ranges supported by this fixed database.
     assigned: Vec<(u32, u32)>,
 }
-
 
 /// Serialized scalar mappings retained until the conformance checks are complete.
 struct GeneratedMappings {
@@ -186,7 +186,7 @@ fn parse_properties(sources: &BTreeMap<&'static str, String>) -> GenerationResul
 /// Propagates normalization errors and rejects invalid mapped scalars or a payload offset,
 /// mapping length or record count that does not fit the table's `u32` fields.
 fn generate_mappings(properties: &Properties) -> GenerationResult<GeneratedMappings> {
-    let mut header_and_records = Vec::from(TABLE_HEADER);
+    let mut header_and_records = Vec::from([0_u8; layout::HEADER_BYTES]);
     let mut payload = Vec::new();
     let mut count = 0_u32;
     let mut scratch = NormalizationScratch::default();
@@ -207,10 +207,13 @@ fn generate_mappings(properties: &Properties) -> GenerationResult<GeneratedMappi
         if mapping.as_bytes() == scalar.encode_utf8(&mut identity).as_bytes() && combining == 0 {
             continue;
         }
-        header_and_records.extend_from_slice(&cp.to_le_bytes());
-        header_and_records.extend_from_slice(&u32::try_from(payload.len())?.to_le_bytes());
-        header_and_records.extend_from_slice(&u32::try_from(mapping.len())?.to_le_bytes());
-        header_and_records.extend_from_slice(&[combining, 0, 0, 0]);
+        let record: [[u8; 4]; layout::RECORD_WORDS] = [
+            cp.to_le_bytes(),
+            u32::try_from(payload.len())?.to_le_bytes(),
+            u32::try_from(mapping.len())?.to_le_bytes(),
+            [combining, 0, 0, 0],
+        ];
+        header_and_records.extend_from_slice(record.as_flattened());
         payload.extend_from_slice(mapping.as_bytes());
         count = count
             .checked_add(1)
@@ -281,15 +284,21 @@ fn encode_table(assigned: &[(u32, u32)], mappings: GeneratedMappings) -> Generat
         payload,
         count,
     } = mappings;
-    // The first two four-byte words hold the magic; the next two hold the counts.
-    let [_, _, record_count, assigned_count, ..] = output.as_chunks_mut::<4>().0 else {
+    let Some((header, _)) = output.split_first_chunk_mut::<{ layout::HEADER_BYTES }>() else {
         return Err(io::Error::other("missing Unicode table header").into());
+    };
+    let Some((magic, counts)) = header.split_first_chunk_mut::<{ layout::MAGIC.len() }>() else {
+        return Err(io::Error::other("missing Unicode magic").into());
+    };
+    *magic = *layout::MAGIC;
+    let [record_count, assigned_count] = counts.as_chunks_mut::<4>().0 else {
+        return Err(io::Error::other("invalid Unicode count fields").into());
     };
     *record_count = count.to_le_bytes();
     *assigned_count = u32::try_from(assigned.len())?.to_le_bytes();
     for &(start, end) in assigned {
-        output.extend_from_slice(&start.to_le_bytes());
-        output.extend_from_slice(&end.to_le_bytes());
+        let range: [[u8; 4]; layout::RANGE_WORDS] = [start.to_le_bytes(), end.to_le_bytes()];
+        output.extend_from_slice(range.as_flattened());
     }
     output.extend_from_slice(&payload);
     Ok(output)
@@ -481,7 +490,7 @@ mod tests {
         let records = b"A\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\
                         \x15\x03\0\0\x01\0\0\0\x02\0\0\0\xe8\0\0\0";
         let payload = b"a\xcc\x95";
-        let mut header_and_records = Vec::from(TABLE_HEADER);
+        let mut header_and_records = Vec::from([0_u8; layout::HEADER_BYTES]);
         header_and_records.try_reserve_exact(64)?;
         header_and_records.extend_from_slice(records);
         let original = header_and_records.as_ptr();
