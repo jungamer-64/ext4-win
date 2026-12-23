@@ -626,6 +626,9 @@ fn select(
     let Some(offset) = cursor.next else {
         return Ok(selection);
     };
+    if offset.get() >= geometry.end {
+        return Err(Error::DeviceRange);
+    }
     let mut position = offset.get().max(geometry.first);
     let limit = geometry.end.min(cursor.end.get());
     if position >= limit {
@@ -939,6 +942,26 @@ mod tests {
         assert_fixture_ranges(selection, &full)?;
         Ok(())
     }
+    /// The request may end past the volume, but its starting block must belong to it.
+    #[test]
+    fn discard_offset_must_start_on_the_filesystem() -> Result<()> {
+        let end = u64::try_from(TRIM_FIXTURE.len()).map_err(|_| Error::DeviceRange)?;
+        let length = DeviceLength::from_bytes(end);
+        let epoch = fixture_epoch(length)?;
+        for start in [end, end.checked_add(4096).ok_or(Error::DeviceRange)?] {
+            let cursor = TrimCursor::bounded(ByteOffset::new(start), ByteOffset::new(u64::MAX), 0)?;
+            assert!(matches!(
+                fixture_selection(&epoch, length, cursor, 4096),
+                Err(Error::DeviceRange)
+            ));
+        }
+        let start = end.checked_sub(4096).ok_or(Error::DeviceRange)?;
+        let cursor = TrimCursor::bounded(ByteOffset::new(start), ByteOffset::new(u64::MAX), 0)?;
+        let (selection, _) = fixture_selection(&epoch, length, cursor, 4096)?;
+        assert_fixture_ranges(selection, &[(4095, 4096)])?;
+        Ok(())
+    }
+
     #[test]
     fn device_alignment_never_expands_free_intervals() -> Result<()> {
         let alignment = TrimAlignment::new(4096)?;

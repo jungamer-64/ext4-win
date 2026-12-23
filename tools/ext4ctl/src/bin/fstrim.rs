@@ -178,12 +178,41 @@ fn status(all: bool, success: bool, failed: bool) -> ExitCode {
 }
 
 /// Includes progress on the error stream even when success output is disabled.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn progress(report: ext4_control::TrimReport) -> String {
     format!(
         "{:?} ({:#010x}), acknowledged bytes {}, uncertain bytes {}",
         report.outcome, report.status, report.acknowledged_bytes, report.uncertain_bytes
     )
+}
+
+#[cfg(any(windows, test))]
+impl Scan {
+    /// A known unsupported target is not a failed filesystem in an all-mount scan.
+    /// # Errors
+    /// Never hide partial progress or uncertainty as a skipped target.
+    fn report(&self, target: &str, report: ext4_control::TrimReport) -> Result<(), String> {
+        match report.outcome {
+            ext4_control::TrimOutcome::Complete => {
+                let count = report.acknowledged_bytes;
+                if self.verbose {
+                    println!("{target}: {count} B ({count} bytes) trimmed");
+                }
+                Ok(())
+            }
+            ext4_control::TrimOutcome::Unsupported
+                if report.uncertain_bytes == 0
+                    && report.acknowledged_bytes == 0
+                    && (self.quiet || matches!(self.targets, Targets::All)) =>
+            {
+                if !self.quiet {
+                    eprintln!("fstrim: {target}: {}", progress(report));
+                }
+                Ok(())
+            }
+            _ => Err(progress(report)),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -205,21 +234,7 @@ impl Scan {
             }
             _ => error.to_string(),
         })?;
-        match report.outcome {
-            ext4_control::TrimOutcome::Complete => {
-                let count = report.acknowledged_bytes;
-                if self.verbose {
-                    println!("{target}: {count} B ({count} bytes) trimmed");
-                }
-                Ok(())
-            }
-            ext4_control::TrimOutcome::Unsupported
-                if self.quiet && report.uncertain_bytes == 0 && report.acknowledged_bytes == 0 =>
-            {
-                Ok(())
-            }
-            _ => Err(progress(report)),
-        }
+        self.report(target, report)
     }
 
     /// # Errors
@@ -298,6 +313,39 @@ mod tests {
             &["X:", "Y:"],
         ] {
             assert!(command(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn unsupported_target_selection_preserves_progress_and_errors() {
+        let report = ext4_control::TrimReport {
+            uuid: ext4_core::FilesystemUuid::from_bytes([0; 16]),
+            outcome: ext4_control::TrimOutcome::Unsupported,
+            status: -1,
+            acknowledged_bytes: 0,
+            uncertain_bytes: 0,
+        };
+        for (args, success) in [
+            (&["--all"][..], true),
+            (&["X:"][..], false),
+            (&["--quiet-unsupported", "X:"][..], true),
+        ] {
+            let outcomes = parse(args.iter().map(|arg| (*arg).to_owned())).map(|scan| {
+                scan.map(|scan| {
+                    [(0, 0), (0, 4096), (4096, 0)].map(|(acknowledged_bytes, uncertain_bytes)| {
+                        scan.report(
+                            "X:",
+                            ext4_control::TrimReport {
+                                acknowledged_bytes,
+                                uncertain_bytes,
+                                ..report
+                            },
+                        )
+                        .is_ok()
+                    })
+                })
+            });
+            assert_eq!(outcomes, Ok(Some([success, false, false])), "{args:?}");
         }
     }
 
