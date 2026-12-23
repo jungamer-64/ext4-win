@@ -10,7 +10,50 @@ use ext4_core::{FilesystemUuid, MountAccess, ReadOnlyRecovery, RecoveryMemoryLim
 pub const QUERY_INODE_ATTRIBUTES_FSCTL: u32 = 0x0009_2428;
 /// Empty-directory comparison transition; the driver requires retained attribute-write access.
 pub const SET_DIRECTORY_CASEFOLD_FSCTL: u32 = 0x0009_2418;
-/// Complete directory comparison query reply or transition input.
+/// Committed flags, generation, project presence tag and project number.
+pub const INODE_ATTRIBUTES_BYTES: usize = 16;
+
+/// Serializes the four words independently of host layout.
+pub fn encode_inode_attributes(value: ext4_core::InodeAttributes) -> [u8; INODE_ATTRIBUTES_BYTES] {
+    let mut bytes = [0; INODE_ATTRIBUTES_BYTES];
+    let fields = [
+        value.flags,
+        value.generation.as_u32(),
+        u32::from(value.project_id.is_some()),
+        value.project_id.map_or(0, ext4_core::Ext4ProjectId::as_u32),
+    ];
+    for (out, byte) in bytes
+        .iter_mut()
+        .zip(fields.into_iter().flat_map(u32::to_le_bytes))
+    {
+        *out = byte;
+    }
+    bytes
+}
+
+/// Decodes an observation without treating project zero as a feature probe.
+/// # Errors
+/// Rejects invalid lengths, unknown tags and nonzero payloads for absent projects.
+pub fn decode_inode_attributes(bytes: &[u8]) -> Result<ext4_core::InodeAttributes, Error> {
+    if bytes.len() != INODE_ATTRIBUTES_BYTES {
+        return Err(Error::MalformedEncoding);
+    }
+    let project_id = match (
+        u32::from_le_bytes(field(bytes, 8)?),
+        u32::from_le_bytes(field(bytes, 12)?),
+    ) {
+        (0, 0) => None,
+        (1, id) => Some(ext4_core::Ext4ProjectId::from_u32(id)),
+        _ => return Err(Error::MalformedEncoding),
+    };
+    Ok(ext4_core::InodeAttributes {
+        flags: u32::from_le_bytes(field(bytes, 0)?),
+        generation: ext4_core::InodeGeneration::from_u32(u32::from_le_bytes(field(bytes, 4)?)),
+        project_id,
+    })
+}
+
+/// Complete directory comparison transition input.
 pub const CASEFOLD_STATE_BYTES: usize = 4;
 
 /// Buffered mounted-volume discard requiring a writable volume handle and management privilege.
@@ -639,6 +682,30 @@ mod tests {
         invalid[32..40].fill(0xff);
         assert_eq!(TrimReport::decode(&invalid), Err(Error::MalformedEncoding));
     }
+    #[test]
+    fn inode_attribute_reply_distinguishes_absence_from_project_zero() {
+        let wire = [0, 0, 0, 32, 1, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        let value = ext4_core::InodeAttributes {
+            flags: 0x2000_0000,
+            generation: ext4_core::InodeGeneration::from_u32(513),
+            project_id: Some(ext4_core::Ext4ProjectId::DEFAULT_PROJECT),
+        };
+        assert_eq!(super::encode_inode_attributes(value), wire);
+        assert_eq!(super::decode_inode_attributes(&wire), Ok(value));
+        assert_eq!(
+            super::decode_inode_attributes(&[0; 16]).map(|a| a.project_id),
+            Ok(None)
+        );
+        assert_eq!(
+            super::decode_inode_attributes(&[0; 15]),
+            Err(Error::MalformedEncoding)
+        );
+        assert_eq!(
+            super::decode_inode_attributes(&[1; 16]),
+            Err(Error::MalformedEncoding)
+        );
+    }
+
     #[test]
     fn directory_casefold_wire_contract() {
         assert_eq!(

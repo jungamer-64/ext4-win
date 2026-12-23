@@ -413,8 +413,8 @@ fn classify(request: &PreparedRequest) -> DriverResult<MountedRequest> {
             PreparedFsControl::QueryFileRegions => {
                 MountedRequest::Read(ReadRequestKind::QueryFileRegions)
             }
-            PreparedFsControl::QueryDirectoryCasefold => {
-                MountedRequest::Read(ReadRequestKind::QueryDirectoryCasefold)
+            PreparedFsControl::QueryInodeAttributes => {
+                MountedRequest::Read(ReadRequestKind::QueryInodeAttributes)
             }
             PreparedFsControl::SetDirectoryCasefold => {
                 MountedRequest::Mutation(MutationRequestKind::SetDirectoryCasefold)

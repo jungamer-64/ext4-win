@@ -2911,8 +2911,8 @@ mod stat;
 pub use stat::posix_stat;
 mod directory;
 pub use directory::{
-    DirectoryControlError, DirectoryControlState, query_directory_case_sensitivity,
-    query_directory_casefold, set_directory_case_sensitivity, set_directory_casefold,
+    DirectoryControlError, DirectoryControlState, inode_attributes,
+    query_directory_case_sensitivity, set_directory_case_sensitivity, set_directory_casefold,
 };
 mod file_controls;
 pub use file_controls::verify_mutable_file_controls;

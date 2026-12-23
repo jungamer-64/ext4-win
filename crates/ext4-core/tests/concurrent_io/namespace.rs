@@ -293,11 +293,15 @@ fn project_boundaries_inherit_and_survive_remount() -> Result<()> {
     })?;
     fixture.remount()?;
     assert_eq!(
-        fixture.read(|pass| pass.project_attributes(NodeId::Directory(container)))?,
+        fixture
+            .read(|pass| pass.inode_attributes(NodeId::Directory(container)))?
+            .project(),
         Some(project)
     );
     assert_eq!(
-        fixture.read(|pass| pass.project_attributes(NodeId::File(child)))?,
+        fixture
+            .read(|pass| pass.inode_attributes(NodeId::File(child)))?
+            .project(),
         Some(ProjectAttributes {
             id: project.id,
             inherit: false
@@ -305,7 +309,7 @@ fn project_boundaries_inherit_and_survive_remount() -> Result<()> {
     );
     fixture.read(|pass| {
         assert_eq!(
-            pass.project_attributes(NodeId::Symlink(symlink))?,
+            pass.inode_attributes(NodeId::Symlink(symlink))?.project(),
             Some(ProjectAttributes {
                 id: project.id,
                 inherit: false,
@@ -333,7 +337,9 @@ fn project_boundaries_inherit_and_survive_remount() -> Result<()> {
     });
     assert_eq!(link, Err(Error::ProjectBoundary));
     assert_eq!(
-        fixture.read(|pass| pass.project_attributes(NodeId::File(outside)))?,
+        fixture
+            .read(|pass| pass.inode_attributes(NodeId::File(outside)))?
+            .project(),
         Some(ProjectAttributes {
             id: Ext4ProjectId::DEFAULT_PROJECT,
             inherit: false

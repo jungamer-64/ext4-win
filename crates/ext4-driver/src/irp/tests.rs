@@ -1322,8 +1322,8 @@ fn ext4win_private_fsctl_codes_decode_to_domain_variants() {
         Ok(FsControlCode::EnableVerity)
     );
     assert_eq!(
-        FsControlCode::from_raw(0x0009_2414),
-        Ok(FsControlCode::QueryDirectoryCasefold)
+        FsControlCode::from_raw(0x0009_2428),
+        Ok(FsControlCode::QueryInodeAttributes)
     );
     assert_eq!(
         FsControlCode::from_raw(0x0009_2418),

@@ -1137,7 +1137,7 @@ impl MountAdmission {
 pub(crate) enum PreparedFsControl {
     QueryVolumeIdentity,
     QueryFeatures,
-    QueryDirectoryCasefold,
+    QueryInodeAttributes,
     /// Buffered logical data usage.
     QueryFileRegions,
     SetDirectoryCasefold,
@@ -1397,7 +1397,7 @@ impl PreparedRequest {
             }
             FsControlCode::QueryVolumeIdentity => PreparedFsControl::QueryVolumeIdentity,
             FsControlCode::QueryFeatures => PreparedFsControl::QueryFeatures,
-            FsControlCode::QueryDirectoryCasefold => PreparedFsControl::QueryDirectoryCasefold,
+            FsControlCode::QueryInodeAttributes => PreparedFsControl::QueryInodeAttributes,
             FsControlCode::SetDirectoryCasefold => PreparedFsControl::SetDirectoryCasefold,
             FsControlCode::IsVolumeDirty => PreparedFsControl::IsVolumeDirty,
             FsControlCode::SetSparse => PreparedFsControl::SetSparse,

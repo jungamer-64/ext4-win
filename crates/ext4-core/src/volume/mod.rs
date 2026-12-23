@@ -63,8 +63,9 @@ pub use node::{
     SymlinkNode, SymlinkNodeId,
 };
 pub use operation::{
-    CommittedReadPass, EpochReadOperation, EpochReadPass, MutationResolveOperation,
-    MutationResolveReady, MutationResolveTransition, NodeObservation, ReadTransition,
+    CommittedReadPass, EpochReadOperation, EpochReadPass, InodeAttributes,
+    MutationResolveOperation, MutationResolveReady, MutationResolveTransition, NodeObservation,
+    ReadTransition,
 };
 pub use session::{
     CheckpointLease, CommitAcquisition, CommitLease, CommittedEpoch, CommittedOpenContext,

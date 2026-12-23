@@ -45,7 +45,7 @@ fn fresh_inline_file_preserves_empty_attributes_and_inherited_project() -> Resul
         assert_eq!(metadata.generation(), generation);
         assert!(pass.read_xattrs(node)?.is_empty());
         assert_eq!(
-            pass.project_attributes(node)?,
+            pass.inode_attributes(node)?.project(),
             Some(ProjectAttributes {
                 id: project,
                 inherit: false

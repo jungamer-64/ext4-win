@@ -21,7 +21,7 @@ use crate::memory::{DriverVec, SensitiveBytes};
 use crate::state::{MountedVolumeAccess, OpenedObject, OpenedRegularFile, VolumeControlBlock};
 use crate::wire::{LittleEndianInput, LittleEndianOutput, WireByteLen, WireOffset, WireRange};
 use ext4_core::{
-    CommittedReadPass, FscryptKeyIdentifier, FscryptKeyPresence, FsverityBlockSize, FsverityEnable,
+    FscryptKeyIdentifier, FscryptKeyPresence, FsverityBlockSize, FsverityEnable,
     FsverityHashAlgorithm, FsveritySalt, FsveritySignature,
 };
 
@@ -183,10 +183,10 @@ pub(crate) fn prepare_directory_casefold(
     })
 }
 
-/// Observes comparison state from the current committed inode through a retained directory handle.
+/// Observes the opened inode's administrative fields in one committed epoch.
 /// # Errors
-/// Rejects malformed buffers, a non-directory handle, storage or output admission failure.
-pub(crate) fn query_directory_casefold(
+/// Rejects malformed buffers, an unlinked handle, storage or output admission failure.
+pub(crate) fn query_inode_attributes(
     mut request: PendingIrpLease<'_>,
     read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
 ) -> DriverResult<IrpCompletion> {
@@ -196,18 +196,17 @@ pub(crate) fn query_directory_casefold(
         if !control.input_buffer_length().is_empty() {
             return Err(DriverError::InvalidParameter);
         }
-        let file = stack.file_object()?;
-        let directory = crate::state::OpenedDirectory::decode(file)?.id();
-        OpenedObject::decode(file)?.require_linked()?;
-        let state = read.load_directory(directory)?.casefold();
+        let opened = OpenedObject::decode(stack.file_object()?)?;
+        opened.require_linked()?;
+        let attributes = read.inode_attributes(opened.node())?;
         let output = active.buffered_output(
             control
                 .output_buffer_length()
-                .prefix(ext4_control::CASEFOLD_STATE_BYTES)?,
+                .prefix(ext4_control::INODE_ATTRIBUTES_BYTES)?,
         )?;
-        crate::memory::copy_exact(output, &ext4_control::encode_casefold(state))?;
+        crate::memory::copy_exact(output, &ext4_control::encode_inode_attributes(attributes))?;
         Ok(IrpCompletion::with_information(
-            crate::irp::InformationLength::from_usize(ext4_control::CASEFOLD_STATE_BYTES)?,
+            crate::irp::InformationLength::from_usize(ext4_control::INODE_ATTRIBUTES_BYTES)?,
         ))
     })
 }

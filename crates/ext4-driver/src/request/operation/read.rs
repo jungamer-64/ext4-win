@@ -25,8 +25,8 @@ pub(crate) enum ReadRequestKind {
     GetVolumeBitmap,
     /// Reparse-point FSCTL query.
     GetReparsePoint,
-    /// Committed directory comparison-state query.
-    QueryDirectoryCasefold,
+    /// Committed inode attribute query.
+    QueryInodeAttributes,
     /// Buffered file data usage query.
     QueryFileRegions,
 }
@@ -351,10 +351,10 @@ impl ReadRequestOperation {
                 crate::request::file_system_control::authorize_path_handle(&mut request, access)?;
                 crate::request::retrieval::regions(request)
             }
-            PreparedReadRequest::Other(ReadRequestKind::QueryDirectoryCasefold) => {
+            PreparedReadRequest::Other(ReadRequestKind::QueryInodeAttributes) => {
                 let mut request = owned.request();
                 crate::request::file_system_control::authorize_path_handle(&mut request, access)?;
-                crate::request::fsctl::query_directory_casefold(request, read)
+                crate::request::fsctl::query_inode_attributes(request, read)
             }
             PreparedReadRequest::Other(ReadRequestKind::GetReparsePoint) => {
                 let mut request = owned.request();

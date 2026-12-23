@@ -14,16 +14,16 @@ const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x0000_0001;
 
 /// Directory state controlled through one directory handle.
 pub trait DirectoryControlState: Copy + core::fmt::Debug {
-    /// `ext4ctl` command that observes this state before a retry.
+    /// Command that observes this state before a retry.
     const OBSERVE_COMMAND: &'static str;
 }
 
 impl DirectoryControlState for DirectoryCasefold {
-    const OBSERVE_COMMAND: &'static str = "casefold show";
+    const OBSERVE_COMMAND: &'static str = "lsattr -d";
 }
 
 impl DirectoryControlState for DirectoryCaseSensitivity {
-    const OBSERVE_COMMAND: &'static str = "case-sensitive show";
+    const OBSERVE_COMMAND: &'static str = "ext4ctl case-sensitive show";
 }
 
 /// Directory control failures retain whether a journaled transition may have completed.
@@ -134,37 +134,27 @@ fn request<S: DirectoryControlState>(
     }
 }
 
-/// Exchanges ext4 casefold state through the driver's directory controls.
+/// Reads inode attributes without dereferencing a final reparse point.
 /// # Errors
-/// Returns transport or reply validation failures.
-fn casefold_exchange(
-    file: &FileHandle,
-    action: DirectoryControl<DirectoryCasefold>,
-) -> io::Result<DirectoryCasefold> {
-    match action {
-        DirectoryControl::Query => {
-            let mut output = [0; ext4_control::CASEFOLD_STATE_BYTES];
-            let length = control::exchange(
-                file,
-                ext4_control::QUERY_DIRECTORY_CASEFOLD_FSCTL,
-                &[],
-                &mut output,
-            )?;
-            ext4_control::decode_casefold(
-                output
-                    .get(..length)
-                    .ok_or_else(|| io::Error::other("invalid comparison reply length"))?,
-            )
-            .map_err(|error| io::Error::other(format!("invalid comparison reply: {error:?}")))
-        }
-        DirectoryControl::Set(state) => control::exchange(
-            file,
-            ext4_control::SET_DIRECTORY_CASEFOLD_FSCTL,
-            &ext4_control::encode_casefold(state),
-            &mut [],
-        )
-        .map(|_length| state),
-    }
+/// Reports an inaccessible object, unsupported control, malformed reply or close failure.
+pub fn inode_attributes(path: &Path) -> io::Result<ext4_core::InodeAttributes> {
+    let file = FileHandle::open(
+        path,
+        FILE_READ_ATTRIBUTES,
+        FILE_FLAG_BACKUP_SEMANTICS
+            | windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    let mut bytes = [0; ext4_control::INODE_ATTRIBUTES_BYTES];
+    let result = file
+        .control(ext4_control::QUERY_INODE_ATTRIBUTES_FSCTL, &mut bytes)
+        .and_then(|length| {
+            let reply = bytes
+                .get(..length)
+                .ok_or_else(|| io::Error::other("invalid attribute reply length"))?;
+            ext4_control::decode_inode_attributes(reply)
+                .map_err(|error| io::Error::other(format!("invalid inode attributes: {error:?}")))
+        });
+    super::completed(result, file.close())
 }
 
 /// Exchanges Windows case sensitivity through `FileCaseSensitiveInfo`.
@@ -225,15 +215,6 @@ fn case_sensitivity_exchange(
     }
 }
 
-/// Observes the committed comparison state of the directory selected by `path`.
-/// # Errors
-/// Reports failure to open or query the directory. A query error also retains any close
-/// failure. If only closing fails, the error holds the observed casefold state.
-pub fn query_directory_casefold(
-    path: &Path,
-) -> Result<DirectoryCasefold, DirectoryControlError<DirectoryCasefold>> {
-    request(path, DirectoryControl::Query, casefold_exchange)
-}
 /// Changes comparison state through a retained attribute-write handle; no automatic retry occurs.
 /// The filesystem must declare casefold and the directory must be empty at commit preparation.
 /// # Errors
@@ -243,7 +224,15 @@ pub fn set_directory_casefold(
     path: &Path,
     state: DirectoryCasefold,
 ) -> Result<DirectoryCasefold, DirectoryControlError<DirectoryCasefold>> {
-    request(path, DirectoryControl::Set(state), casefold_exchange)
+    request(path, DirectoryControl::Set(state), |file, _| {
+        control::exchange(
+            file,
+            ext4_control::SET_DIRECTORY_CASEFOLD_FSCTL,
+            &ext4_control::encode_casefold(state),
+            &mut [],
+        )
+        .map(|_| state)
+    })
 }
 
 /// Observes the Windows case sensitivity of the directory selected by `path`.

@@ -38,6 +38,26 @@ pub enum ReadTransition<T> {
     Complete(Result<T>),
 }
 
+/// Administrative fields observed together, without fetching extended attribute blocks.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct InodeAttributes {
+    /// Raw i_flags preserves bits unknown to the observer.
+    pub flags: u32,
+    /// Allocation generation, independent of the current journal sequence.
+    pub generation: crate::InodeGeneration,
+    /// Zero is a real project ID and is distinct from an absent project feature.
+    pub project_id: Option<crate::Ext4ProjectId>,
+}
+impl InodeAttributes {
+    /// Derives inheritance from the same flags used to report the directory attributes.
+    pub fn project(self) -> Option<crate::ProjectAttributes> {
+        self.project_id.map(|id| crate::ProjectAttributes {
+            id,
+            inherit: crate::disk_format::inode::InodeFlags::from_u32(self.flags).inherits_project(),
+        })
+    }
+}
+
 /// Coherent fields and public attributes decoded from one live inode record.
 #[derive(Debug)]
 pub struct NodeObservation {
@@ -249,23 +269,31 @@ impl EpochReadPass<'_, '_, '_> {
         file.read(self.view, offset, out, self.crypto)
     }
 
-    /// Observes the inode's project fields where the filesystem has declared project IDs.
+    /// Reads the linked inode in this epoch, including project identity only where declared.
     ///
     /// # Errors
     /// Propagates inode reads and rejects metadata-owned or stale inode identities.
-    pub fn project_attributes(&mut self, node: NodeId) -> Result<Option<crate::ProjectAttributes>> {
-        if !self.view.superblock.has_projects() {
-            return Ok(None);
-        }
+    pub fn inode_attributes(&mut self, node: NodeId) -> Result<InodeAttributes> {
         self.view.superblock.require_namespace_inode(node.inode())?;
         let (raw, inode) = self
             .view
             .read_raw_inode_record(node.inode())?
             .into_parsed_live()?;
+        let generation = inode.generation();
+        let flags = inode.flags().as_u32();
         if LoadedNode::from_inode(inode).id() != node {
             return Err(Error::WrongInodeKind);
         }
-        raw.project_attributes().map(Some)
+        let project_id = if self.view.superblock.has_projects() {
+            Some(raw.project_attributes()?.id)
+        } else {
+            None
+        };
+        Ok(InodeAttributes {
+            flags,
+            generation,
+            project_id,
+        })
     }
     /// Observes a committed quota record, if the accounting domain and subject exist.
     ///
