@@ -295,19 +295,18 @@ impl PolicyWork {
                         ..self.old
                     }
                 });
-                let (effect, status) = self.registry.get().save(&self.key, &next.encode());
-                match effect {
-                    SaveOutcome::Durable if status >= 0 => PolicyState {
+                match self.registry.get().save(&self.key, &next.encode()) {
+                    SaveOutcome::Durable => PolicyState {
                         outcome: PolicyOutcome::Saved,
                         status: 0,
                         selected: *next,
                     },
-                    SaveOutcome::NotSaved => PolicyState {
+                    SaveOutcome::NotSaved(status) => PolicyState {
                         outcome: PolicyOutcome::NotSaved,
                         status,
                         ..self.old
                     },
-                    SaveOutcome::Unknown | SaveOutcome::Durable => PolicyState {
+                    SaveOutcome::Unknown(status) => PolicyState {
                         outcome: PolicyOutcome::Unknown,
                         status,
                         ..self.old

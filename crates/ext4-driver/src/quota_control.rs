@@ -346,11 +346,10 @@ impl Save {
         let binding = self.binding.get();
         let registry = binding.registry.get();
         let key = key_text(binding.uuid);
-        let (outcome, status) = registry.save(&key, &self.record);
-        let current = match outcome {
-            SaveOutcome::Durable => Some(self.next),
-            SaveOutcome::NotSaved => return Err(DriverError::RegistryFailure(status)),
-            SaveOutcome::Unknown => {
+        let (current, result) = match registry.save(&key, &self.record) {
+            SaveOutcome::Durable => (Some(self.next), Ok(())),
+            SaveOutcome::NotSaved(status) => return Err(DriverError::RegistryFailure(status)),
+            SaveOutcome::Unknown(status) => {
                 let observed = registry.read(&key, &mut self.buffer).and_then(|length| {
                     let value = match length {
                         Some(length) => QuotaControl::restore(
@@ -365,15 +364,11 @@ impl Save {
                     Ok(value)
                 });
                 // Unknown remains closed to new admissions until an explicit durable replacement.
-                observed.ok()
+                (observed.ok(), Err(DriverError::RegistryFailure(status)))
             }
         };
         binding.publication.with(|state| state.current = current);
-        if outcome == SaveOutcome::Durable {
-            Ok(())
-        } else {
-            Err(DriverError::RegistryFailure(status))
-        }
+        result
     }
 }
 

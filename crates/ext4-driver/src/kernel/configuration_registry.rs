@@ -174,10 +174,7 @@ impl RegistryStore {
         #[cfg(not(test))]
         {
             let Ok(length) = u32::try_from(record.len()) else {
-                return (
-                    SaveOutcome::NotSaved,
-                    DriverError::InvalidBufferSize.ntstatus(),
-                );
+                return SaveOutcome::NotSaved(DriverError::InvalidBufferSize.ntstatus());
             };
             persist(
                 || RecordKey::create(self, uuid),
@@ -188,7 +185,7 @@ impl RegistryStore {
         #[cfg(test)]
         {
             let _inputs = (uuid, record);
-            (SaveOutcome::NotSaved, DriverError::NotSupported.ntstatus())
+            SaveOutcome::NotSaved(DriverError::NotSupported.ntstatus())
         }
     }
     /// Makes an observed table durable before it can replace live authority.
@@ -268,11 +265,11 @@ fn persist<K>(
 ) -> SaveOutcome {
     let key = match open() {
         Ok(key) => key,
-        Err(status) => return (SaveOutcome::NotSaved, status),
+        Err(status) => return SaveOutcome::NotSaved(status),
     };
     match replace(&key).and_then(|()| flush(&key)) {
-        Ok(()) => (SaveOutcome::Durable, wdk_sys::STATUS_SUCCESS),
-        Err(status) => (SaveOutcome::Unknown, status),
+        Ok(()) => SaveOutcome::Durable,
+        Err(status) => SaveOutcome::Unknown(status),
     }
 }
 
@@ -454,7 +451,7 @@ mod tests {
                 Ok(())
             },
         );
-        assert_eq!(outcome, (SaveOutcome::NotSaved, -17));
+        assert_eq!(outcome, SaveOutcome::NotSaved(-17));
         assert!(!attempted.get(), "an unopened key was used");
     }
 
@@ -471,12 +468,9 @@ mod tests {
             },
         );
         assert!(!flushed.get(), "a rejected replacement was flushed");
-        assert_eq!((rejected, released.get()), ((SaveOutcome::Unknown, -18), 1));
+        assert_eq!((rejected, released.get()), (SaveOutcome::Unknown(-18), 1));
         let unflushed = persist(|| Ok(Key(&released)), |_| Ok(()), |_| Err(-19));
-        assert_eq!(
-            (unflushed, released.get()),
-            ((SaveOutcome::Unknown, -19), 2)
-        );
+        assert_eq!((unflushed, released.get()), (SaveOutcome::Unknown(-19), 2));
     }
 
     #[test]
@@ -494,7 +488,7 @@ mod tests {
                 Ok(())
             },
         );
-        assert_eq!(outcome, (SaveOutcome::Durable, wdk_sys::STATUS_SUCCESS));
+        assert_eq!(outcome, SaveOutcome::Durable);
         assert_eq!(released.get(), 1);
     }
 }

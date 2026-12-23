@@ -520,25 +520,22 @@ impl IdentityWork {
                 saved,
             } => {
                 slot.record_failure(PublicationOutcome::Unknown, wdk_sys::STATUS_PENDING);
-                let (effect, status) = self.registry.get().save(&self.key, &record);
-                let phase = match effect {
-                    SaveOutcome::NotSaved => PublicationOutcome::NotSaved,
-                    SaveOutcome::Durable => PublicationOutcome::SavedNotApplied,
-                    SaveOutcome::Unknown => PublicationOutcome::Unknown,
+                let (phase, status) = match self.registry.get().save(&self.key, &record) {
+                    SaveOutcome::NotSaved(status) => (PublicationOutcome::NotSaved, status),
+                    SaveOutcome::Unknown(status) => (PublicationOutcome::Unknown, status),
+                    SaveOutcome::Durable => {
+                        let generation = next.get().generation;
+                        slot.state.with(|state| {
+                            state.saved = generation;
+                            state.outcome = PublicationOutcome::SavedNotApplied;
+                            state.status = 0;
+                        });
+                        slot.publish(next);
+                        return next_reply.complete(PublicationOutcome::Applied, 0, generation);
+                    }
                 };
-                if phase == PublicationOutcome::SavedNotApplied && status >= 0 {
-                    let generation = next.get().generation;
-                    slot.state.with(|state| {
-                        state.saved = generation;
-                        state.outcome = PublicationOutcome::SavedNotApplied;
-                        state.status = 0;
-                    });
-                    slot.publish(next);
-                    next_reply.complete(PublicationOutcome::Applied, 0, generation)
-                } else {
-                    slot.record_failure(phase, status);
-                    old_reply.complete(phase, status, saved)
-                }
+                slot.record_failure(phase, status);
+                old_reply.complete(phase, status, saved)
             }
             IdentityWorkKind::Reconcile {
                 mut buffer,
