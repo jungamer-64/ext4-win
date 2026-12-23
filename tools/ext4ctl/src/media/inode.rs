@@ -324,13 +324,20 @@ impl Inode {
 
     /// Resolves one logical block to a physical block and whether it was written.
     /// # Errors
-    /// Reports malformed mappings.
+    /// Inline data has no physical block; only block-mapped files can have holes.
+    /// Also reports malformed mapping metadata.
     pub fn map(
         &self,
         media: &Media,
         superblock: &Superblock,
         logical: u64,
     ) -> io::Result<Option<(u64, bool)>> {
+        if self.flags()? & INLINE_DATA != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "inline data has no physical block",
+            ));
+        }
         Ok(self
             .mappings(media, superblock)?
             .into_iter()

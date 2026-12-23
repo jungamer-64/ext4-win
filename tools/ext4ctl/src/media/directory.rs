@@ -102,7 +102,8 @@ fn scan(mut block: &[u8], found: &mut Vec<Entry>) -> io::Result<()> {
     Ok(())
 }
 
-/// Resolves a path without following a final symbolic link. `<N>` names an inode directly.
+/// Resolves a path, following a symbolic link only when a slash follows its name.
+/// `<N>` names an inode directly.
 /// # Errors
 /// Reports missing names, files used as directories and chains of too many links.
 pub fn lookup(
@@ -124,9 +125,10 @@ pub fn lookup(
             .ok_or_else(missing);
     }
     let mut position = if path.starts_with('/') { root } else { current };
-    let mut pending: Vec<Vec<u8>> = components(path.as_bytes());
+    let mut pending: Vec<_> = components(path.as_bytes()).collect();
     let mut links = 0;
-    while let Some(name) = pending.pop() {
+    while let Some(step) = pending.pop() {
+        let PathStep::Name(name) = step else { continue };
         if position == root && name == b".." {
             continue;
         }
@@ -160,13 +162,27 @@ pub fn lookup(
     Ok(position)
 }
 
-/// Splits a path so that the first component is the last element.
-fn components(path: &[u8]) -> Vec<Vec<u8>> {
-    path.split(|byte| *byte == b'/')
-        .rev()
-        .filter(|name| !name.is_empty())
-        .map(<[u8]>::to_vec)
-        .collect()
+/// The end of a slash-terminated path still requires following the preceding link.
+enum PathStep {
+    /// Look up these bytes in the current directory. An empty interior name does not exist.
+    Name(Vec<u8>),
+    /// There is no further name to look up after the last slash.
+    End,
+}
+
+/// Reverses the path for the lookup stack. The caller selects the root for an absolute path.
+fn components(path: &[u8]) -> impl Iterator<Item = PathStep> + '_ {
+    path.strip_prefix(b"/")
+        .unwrap_or(path)
+        .rsplit(|byte| *byte == b'/')
+        .enumerate()
+        .map(|(index, name)| {
+            if index == 0 && name.is_empty() {
+                PathStep::End
+            } else {
+                PathStep::Name(name.to_vec())
+            }
+        })
 }
 
 /// Rebuilds the absolute path of a directory from its parent entries.

@@ -327,6 +327,84 @@ fn small_filesystem() -> Vec<u8> {
     image
 }
 
+/// A slash makes the preceding symlink non-final in a debugfs request, but it does
+/// not by itself require the result to be a directory. An inline inode has no bmap.
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "compares command output for link following, holes and inline file contents"
+)]
+/// # Errors
+/// Returns temporary image, process startup or image cleanup errors.
+/// # Panics
+/// Ordinary directory and file targets must resolve without exposing inline data as a hole.
+fn debugfs_resolves_trailing_slashes_and_distinguishes_unmapped_inline_data() -> std::io::Result<()>
+{
+    use std::io::Write;
+    let mut bytes = small_filesystem();
+    let names = 7 * 1024;
+    place(&mut bytes, names + 44, &16_u16.to_le_bytes());
+    for (offset, inode, length, kind, name) in [
+        (56, 13, 16_u16, 7, b"rootlink".as_slice()),
+        (72, 14, 16, 7, b"filelink"),
+        (88, 15, 936, 1, b"tiny"),
+    ] {
+        let [low, high] = length.to_le_bytes();
+        let size = u8::try_from(name.len()).map_err(std::io::Error::other)?;
+        place(
+            &mut bytes,
+            names + offset,
+            &[&[inode, 0, 0, 0, low, high, size, kind], name].concat(),
+        );
+    }
+    for (number, mode, flags, contents) in [
+        (13, 0o120_777, 0, b"/".as_slice()),
+        (14, 0o120_777, 0, b"sparse"),
+        (15, 0o100_644, 0x1000_0000, b"abc"),
+    ] {
+        let base = 5 * 1024 + 128 * (number - 1);
+        let size = u32::try_from(contents.len()).map_err(std::io::Error::other)?;
+        place_words(&mut bytes, base, &[mode, size]);
+        place_words(&mut bytes, base + 0x18, &[1 << 16, 0, flags]);
+        place(&mut bytes, base + 0x28, contents);
+    }
+    place(&mut bytes, 4 * 1024, &[0xff, 0x7f]);
+    let path = std::env::temp_dir().join(format!("ext4ctl-lookup-{}.img", std::process::id()));
+    std::fs::File::create_new(&path)?.write_all(&bytes)?;
+    let request = |line| {
+        Command::new(env!("CARGO_BIN_EXE_debugfs"))
+            .args(["-R", line])
+            .arg(&path)
+            .output()
+    };
+    let results = [
+        "ls -p /",
+        "ls -p /rootlink/",
+        "stat /filelink",
+        "stat /filelink/",
+        "stat /sparse/",
+        "stat //",
+        "bmap /tiny 0",
+        "bmap /sparse 1",
+    ]
+    .map(request);
+    std::fs::remove_file(path)?;
+    let [root, link, raw, followed, file, empty, inline, hole] = results;
+    let (root, link, raw, followed, file, empty, inline, hole) =
+        (root?, link?, raw?, followed?, file?, empty?, inline?, hole?);
+    assert!(root.status.success() && link.status.success());
+    assert_eq!(root.stdout, link.stdout);
+    assert!(String::from_utf8_lossy(&raw.stdout).contains("Inode: 14"));
+    assert!(String::from_utf8_lossy(&followed.stdout).contains("Inode: 12"));
+    assert_eq!(file.stdout, followed.stdout);
+    assert!(!empty.status.success());
+    assert!(!inline.status.success() && inline.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&inline.stderr).contains("inline data"));
+    assert!(hole.status.success());
+    assert_eq!(String::from_utf8_lossy(&hole.stdout).trim(), "0");
+    Ok(())
+}
+
 /// # Errors
 /// Reports a failed fixture write, process startup or cleanup.
 /// # Panics
