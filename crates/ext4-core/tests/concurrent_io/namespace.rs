@@ -279,7 +279,13 @@ fn project_boundaries_inherit_and_survive_remount() -> Result<()> {
             NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?);
         let directory = pass.create_directory(root, &container_name, directory_meta)?;
         let directory_node = pass.node(NodeId::Directory(directory.id()))?;
-        pass.set_project_attributes(directory_node, project)?;
+        pass.edit_project(
+            directory_node,
+            ProjectEdit {
+                id: Some(project.id),
+                inherit: Some(project.inherit),
+            },
+        )?;
         let child = pass.create_file(directory, &new_name, metadata)?;
         let directory_child = pass.create_directory(directory, &moved_name, directory_meta)?;
         let outside = pass.create_file(root, &outside_name, metadata)?;

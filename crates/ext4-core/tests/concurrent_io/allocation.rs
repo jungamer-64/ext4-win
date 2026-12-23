@@ -796,7 +796,7 @@ pub(super) fn user_quota_fixture(prior_eof: u32) -> Result<Fixture> {
 /// Returns quota fixture, page growth, commit, or checkpoint failures.
 fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
     use core::num::NonZeroU64;
-    use ext4_core::{QuotaBlocks, QuotaSpaceLimits, QuotaSubject};
+    use ext4_core::{QuotaBlocks, QuotaEdit, QuotaSpaceLimits, QuotaSubject};
 
     let mut fixture = user_quota_fixture(prior_eof)?;
     let inode = fixture_inode_offset(&fixture.disk, NodeId::File(fixture.a))?;
@@ -826,7 +826,10 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
     for limit in [32, 64] {
         let hard = NonZeroU64::new(limit).map(QuotaBlocks::from_nonzero_kib);
         fixture.mutate(|pass| {
-            pass.set_quota_space_limits(subject, QuotaSpaceLimits { soft: None, hard })
+            pass.edit_quota(
+                subject,
+                QuotaEdit::Space(QuotaSpaceLimits { soft: None, hard }),
+            )
         })?;
         fixture.remount()?;
         let record = fixture
@@ -868,9 +871,9 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
             }
         }
         for uid in 2001..=2013 {
-            pass.set_quota_space_limits(
+            pass.edit_quota(
                 QuotaSubject::User(Ext4Uid::from_u32(uid)),
-                QuotaSpaceLimits { soft: None, hard },
+                QuotaEdit::Space(QuotaSpaceLimits { soft: None, hard }),
             )?;
         }
         Ok(())
@@ -916,7 +919,70 @@ fn check_user_quota_growth(prior_eof: u32) -> Result<()> {
     check_info(&fixture.disk, 0)?;
     let ledger = quota_fixture_bytes(&fixture.disk, inode, 2, 6)?;
     check_filled_user_quota_page(&ledger)?;
+    check_quota_administration(&mut fixture)?;
     check_branched_user_quota_growth(&mut fixture, inode, size, free_after_charges)
+}
+
+/// Changes complete limits and grace periods without a charge, then enumerates the domain.
+/// # Errors
+/// Propagates mutation, remount and enumeration failures.
+/// # Panics
+/// Panics when a committed policy, grace period or the subject order differs.
+fn check_quota_administration(fixture: &mut Fixture) -> Result<()> {
+    use core::num::NonZeroU64;
+    use ext4_core::{
+        QuotaEdit, QuotaGrace, QuotaInodeLimits, QuotaInodes, QuotaKind, QuotaSubject,
+    };
+
+    let subject = QuotaSubject::User(Ext4Uid::from_u32(2013));
+    let before = fixture
+        .read(|pass| pass.quota_record(subject))?
+        .ok_or(Error::InvalidQuota)?;
+    let space = ext4_core::QuotaSpaceLimits {
+        soft: before.space_soft_limit,
+        hard: before.space_hard_limit,
+    };
+    let hard = NonZeroU64::new(5).map(QuotaInodes::from_nonzero);
+    let grace = QuotaGrace {
+        space_seconds: 100,
+        inode_seconds: 200,
+    };
+    fixture.mutate(|pass| {
+        pass.set_quota_grace(QuotaKind::User, grace)?;
+        pass.edit_quota(
+            subject,
+            QuotaEdit::Limits {
+                space,
+                inodes: QuotaInodeLimits { soft: None, hard },
+            },
+        )
+    })?;
+    fixture.remount()?;
+    assert_eq!(
+        fixture.read(|pass| pass.quota_grace(QuotaKind::User))?,
+        Some(grace)
+    );
+    let mut minimum = QuotaSubject::User(Ext4Uid::from_u32(2001));
+    for uid in 2001..=2013 {
+        let (found, record) = fixture
+            .read(|pass| pass.next_quota(minimum))?
+            .ok_or(Error::InvalidQuota)?;
+        assert_eq!(found.id(), uid);
+        if found == subject {
+            assert_eq!(
+                record,
+                ext4_core::QuotaRecord {
+                    inode_hard_limit: hard,
+                    ..before
+                }
+            );
+        }
+        minimum = QuotaSubject::User(Ext4Uid::from_u32(
+            uid.checked_add(1).ok_or(Error::ArithmeticOverflow)?,
+        ));
+    }
+    assert_eq!(fixture.read(|pass| pass.next_quota(minimum))?, None);
+    Ok(())
 }
 
 /// Checks that the full former head is detached and kept its physical record and radix order.
@@ -956,14 +1022,17 @@ fn check_branched_user_quota_growth(
     free_before_growth: u64,
 ) -> Result<()> {
     use core::num::NonZeroU64;
-    use ext4_core::{QuotaBlocks, QuotaSpaceLimits, QuotaSubject};
+    use ext4_core::{QuotaBlocks, QuotaEdit, QuotaSpaceLimits, QuotaSubject};
 
     const PAGE: usize = 1024;
     let hard = NonZeroU64::new(128).map(QuotaBlocks::from_nonzero_kib);
     let subjects = [2256, 2512].map(|uid| QuotaSubject::User(Ext4Uid::from_u32(uid)));
     fixture.mutate(|pass| {
         for subject in subjects {
-            pass.set_quota_space_limits(subject, QuotaSpaceLimits { soft: None, hard })?;
+            pass.edit_quota(
+                subject,
+                QuotaEdit::Space(QuotaSpaceLimits { soft: None, hard }),
+            )?;
         }
         Ok(())
     })?;

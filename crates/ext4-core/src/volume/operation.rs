@@ -323,24 +323,19 @@ impl EpochReadPass<'_, '_, '_> {
         self.view.quota_grace(kind)
     }
 
-    /// Finds the first on-disk user quota at or above an inclusive UID.
+    /// Finds the first on-disk record of the same domain at or above an inclusive subject.
     ///
     /// # Errors
     /// Skipped recovery or a corrupt route prevents observation of current accounting.
-    pub fn next_user_quota(
+    pub fn next_quota(
         &mut self,
-        minimum: crate::Ext4Uid,
-    ) -> Result<Option<(crate::Ext4Uid, crate::QuotaRecord)>> {
-        if self
-            .view
-            .superblock
-            .quota_inode(crate::QuotaKind::User)
-            .is_none()
-        {
+        minimum: crate::QuotaSubject,
+    ) -> Result<Option<(crate::QuotaSubject, crate::QuotaRecord)>> {
+        if self.view.superblock.quota_inode(minimum.kind()).is_none() {
             return Ok(None);
         }
         self.quota_visibility.require_current()?;
-        self.view.next_user_quota(minimum)
+        self.view.next_quota(minimum)
     }
 
     /// Reads allocation bits from one committed view, including filesystem metadata. Bit zero

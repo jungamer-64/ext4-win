@@ -17,11 +17,11 @@ fn fresh_inline_file_preserves_empty_attributes_and_inherited_project() -> Resul
             NewDirectoryMetadata::new(namespace_owner(), Ext4Permissions::new(0o755)?),
         )?;
         let parent_node = pass.node(NodeId::Directory(parent.id()))?;
-        pass.set_project_attributes(
+        pass.edit_project(
             parent_node,
-            ProjectAttributes {
-                id: project,
-                inherit: true,
+            ProjectEdit {
+                id: Some(project),
+                inherit: Some(true),
             },
         )?;
         let file = pass.create_file(

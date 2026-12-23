@@ -2862,7 +2862,7 @@ fn legacy_orphan_recovery_accounts_for_external_block_and_value_inode() -> Resul
 
 #[test]
 fn retained_quota_releases_each_extent_once_across_reclaim_restart() -> Result<()> {
-    use ext4_core::{QuotaSpaceLimits, QuotaSubject};
+    use ext4_core::{QuotaEdit, QuotaSpaceLimits, QuotaSubject};
     let uid = Ext4Uid::from_u32(2077);
     let subject = QuotaSubject::User(uid);
     let name = Ext4Name::new(b"quota-orphan")?;
@@ -2870,13 +2870,13 @@ fn retained_quota_releases_each_extent_once_across_reclaim_restart() -> Result<(
     for restart in [true, false] {
         let mut fixture = super::allocation::user_quota_fixture(2048)?;
         fixture.mutate(|pass| {
-            pass.set_quota_space_limits(
+            pass.edit_quota(
                 subject,
-                QuotaSpaceLimits {
+                QuotaEdit::Space(QuotaSpaceLimits {
                     soft: None,
                     hard: core::num::NonZeroU64::new(16)
                         .map(ext4_core::QuotaBlocks::from_nonzero_kib),
-                },
+                }),
             )
         })?;
         let free = fixture.epoch.geometry().free_cluster_count();

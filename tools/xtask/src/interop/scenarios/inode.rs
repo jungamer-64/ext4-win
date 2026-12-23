@@ -74,8 +74,7 @@ fn verify_project_inheritance(linux: LinuxEnvironment, root: &Path) -> TaskResul
     let project_id = ext4_core::Ext4ProjectId::from_u32(42);
     drive_internal_core_mutation(&image, |pass| {
         use ext4_core::{
-            DirectoryNodeId, Ext4Name, Ext4Permissions, NewDirectoryMetadata, NodeId,
-            ProjectAttributes,
+            DirectoryNodeId, Ext4Name, Ext4Permissions, NewDirectoryMetadata, NodeId, ProjectEdit,
         };
         let root = pass.directory(DirectoryNodeId::ROOT)?;
         let file = mutation_file_metadata()?;
@@ -85,11 +84,11 @@ fn verify_project_inheritance(linux: LinuxEnvironment, root: &Path) -> TaskResul
             NewDirectoryMetadata::new(file.owner(), Ext4Permissions::new(0o755)?),
         )?;
         let entry = pass.node(NodeId::Directory(directory.id()))?;
-        pass.set_project_attributes(
+        pass.edit_project(
             entry,
-            ProjectAttributes {
-                id: project_id,
-                inherit: true,
+            ProjectEdit {
+                id: Some(project_id),
+                inherit: Some(true),
             },
         )?;
         let _file = pass.create_file(directory, &Ext4Name::new(b"file")?, file)?;

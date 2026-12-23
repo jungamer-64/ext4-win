@@ -37,8 +37,9 @@ pub use disk_format::inode::{
 };
 pub use disk_format::name::{DirectoryCasefold, Ext4Name};
 pub use disk_format::quota::{
-    Ext4ProjectId, ProjectAttributes, QuotaBlocks, QuotaBytes, QuotaGrace, QuotaInodes, QuotaKind,
-    QuotaMode, QuotaPolicy, QuotaRecord, QuotaSpaceLimits, QuotaSubject, UserQuotaEvent,
+    Ext4ProjectId, ProjectAttributes, ProjectEdit, QuotaBlocks, QuotaBytes, QuotaEdit, QuotaGrace,
+    QuotaInodeLimits, QuotaInodes, QuotaKind, QuotaMode, QuotaPolicy, QuotaRecord,
+    QuotaSpaceLimits, QuotaSubject, UserQuotaEvent,
 };
 pub use disk_format::superblock::{
     ClusterAddress, ClusterCount, ClusterSize, CompatibleFeatures, Ext4VolumeLabel,

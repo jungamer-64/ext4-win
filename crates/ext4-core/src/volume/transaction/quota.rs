@@ -21,7 +21,9 @@ use crate::disk_format::quota::{
     Crossings, QUOTA_PAGE_BYTES, QuotaDelta, QuotaHeader, QuotaPage, QuotaRecordEdit,
 };
 use crate::volume::quota::QuotaStream;
-use crate::{Ext4ProjectId, QuotaBytes, QuotaInodes, QuotaKind, QuotaSpaceLimits, QuotaSubject};
+use crate::{
+    Ext4ProjectId, QuotaBytes, QuotaEdit, QuotaGrace, QuotaInodes, QuotaKind, QuotaSubject,
+};
 use ledger::QuotaFileEdit;
 
 impl<'storage> MutationResolvePass<'storage, '_, '_> {
@@ -40,31 +42,26 @@ impl<'storage> MutationResolvePass<'storage, '_, '_> {
         self
     }
 
-    /// Replaces one subject's space policy in the transaction without altering its usage
-    /// or inode limits. An explicitly lowered limit can be smaller than current usage.
+    /// Changes one subject's policy without altering its usage. An explicitly lowered limit
+    /// can be smaller than current usage. Edits apply in call order after the transaction's
+    /// own charges.
     /// # Errors
     /// Returns an unsupported feature for a missing ledger or a failure to retain the update.
-    pub fn set_quota_space_limits(
-        &mut self,
-        subject: QuotaSubject,
-        limits: QuotaSpaceLimits,
-    ) -> Result<()> {
+    pub fn edit_quota(&mut self, subject: QuotaSubject, edit: QuotaEdit) -> Result<()> {
         self.edit(|pass| {
-            if pass
-                .mutation
-                .volume
-                .superblock
-                .quota_inode(subject.kind())
-                .is_none()
-            {
-                return Err(Error::UnsupportedWriteFeature);
-            }
-            let updates = &mut pass.mutation.quota_limits;
-            if let Some((_, existing)) = updates.iter_mut().find(|(key, _)| *key == subject) {
-                *existing = limits;
-                return Ok(());
-            }
-            updates.try_push((subject, limits))
+            pass.mutation.require_quota_ledger(subject.kind())?;
+            pass.mutation.quota_edits.try_push((subject, edit))
+        })
+    }
+
+    /// Replaces the grace periods of one accounting domain. Deadlines already started keep
+    /// their value.
+    /// # Errors
+    /// Returns an unsupported feature for a missing ledger or a failure to retain the update.
+    pub fn set_quota_grace(&mut self, kind: QuotaKind, grace: QuotaGrace) -> Result<()> {
+        self.edit(|pass| {
+            pass.mutation.require_quota_ledger(kind)?;
+            pass.mutation.quota_graces.try_push((kind, grace))
         })
     }
 }
@@ -102,7 +99,7 @@ impl DomainChanges {
         if delta.is_zero() {
             return Ok(());
         }
-        let key = subject.tree_key();
+        let key = subject.id();
         if let Some((_, current)) = self.0.iter_mut().find(|(id, _)| *id == key) {
             *current = current.combine(delta)?;
         } else {
@@ -144,6 +141,16 @@ impl DomainChanges {
 }
 
 impl MetadataMutation<'_, '_> {
+    /// # Errors
+    /// Rejects an accounting domain without an internal ledger.
+    fn require_quota_ledger(&self, kind: QuotaKind) -> Result<()> {
+        self.volume
+            .superblock
+            .quota_inode(kind)
+            .map(|_| ())
+            .ok_or(Error::UnsupportedWriteFeature)
+    }
+
     /// Stages the release for one partial or terminal orphan batch.
     /// # Errors
     /// An absent or undersized charge makes the recovery update invalid.
@@ -171,7 +178,7 @@ impl MetadataMutation<'_, '_> {
                 let mut ledger = QuotaFileEdit::open(&mut self.volume, id, kind)?;
                 ledger.edit(
                     &mut self.volume,
-                    charge.subject(kind).tree_key(),
+                    charge.subject(kind).id(),
                     QuotaRecordEdit::Usage(delta, crate::QuotaPolicy::default()),
                     0,
                 )?;
@@ -234,7 +241,8 @@ impl MetadataMutation<'_, '_> {
             }
         }
         let now = u64::try_from(now.seconds()).unwrap_or(0);
-        let limits = core::mem::take(&mut self.quota_limits);
+        let edits = core::mem::take(&mut self.quota_edits);
+        let graces = core::mem::take(&mut self.quota_graces);
         for (kind, changes) in changes {
             let Some(id) = superblock.quota_inode(kind) else {
                 continue;
@@ -244,14 +252,21 @@ impl MetadataMutation<'_, '_> {
                 .into_iter()
                 .filter(|(_, delta)| !delta.is_zero())
                 .peekable();
-            let mut policies = limits
+            let mut policies = edits
                 .iter()
                 .filter(|(subject, _)| subject.kind() == kind)
                 .peekable();
-            if subjects.peek().is_none() && policies.peek().is_none() {
+            let grace = graces
+                .iter()
+                .rev()
+                .find_map(|(domain, grace)| (*domain == kind).then_some(*grace));
+            if subjects.peek().is_none() && policies.peek().is_none() && grace.is_none() {
                 continue;
             }
             let mut ledger = QuotaFileEdit::open(&mut self.volume, id, kind)?;
+            if let Some(grace) = grace {
+                ledger.set_grace(grace);
+            }
             let policy = match kind {
                 QuotaKind::User => self.user_quota,
                 QuotaKind::Group | QuotaKind::Project => crate::QuotaPolicy::default(),
@@ -284,11 +299,11 @@ impl MetadataMutation<'_, '_> {
                 }
                 charge?;
             }
-            for (subject, policy) in policies {
+            for (subject, edit) in policies {
                 ledger.edit(
                     &mut self.volume,
-                    subject.tree_key(),
-                    QuotaRecordEdit::SpaceLimits(*policy),
+                    subject.id(),
+                    QuotaRecordEdit::Policy(*edit),
                     now,
                 )?;
             }

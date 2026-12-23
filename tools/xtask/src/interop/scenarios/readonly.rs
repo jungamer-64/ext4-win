@@ -358,13 +358,13 @@ fn verify_quota_observation(linux: LinuxEnvironment, root: &Path) -> TaskResult<
                         pass.quota_record(group)?,
                         pass.quota_record(project)?,
                     ],
-                    pass.next_user_quota(Ext4Uid::from_u32(0))?,
-                    pass.next_user_quota(Ext4Uid::from_u32(1))?,
-                    pass.next_user_quota(Ext4Uid::from_u32(65_537))?,
+                    pass.next_quota(QuotaSubject::User(Ext4Uid::from_u32(0)))?,
+                    pass.next_quota(QuotaSubject::User(Ext4Uid::from_u32(1)))?,
+                    pass.next_quota(QuotaSubject::User(Ext4Uid::from_u32(65_537)))?,
                 ))
             })?;
-        if first.map(|(uid, _)| uid.as_u32()) != Some(0)
-            || sparse.map(|(uid, _)| uid.as_u32()) != Some(65_536)
+        if first.map(|(user, _)| user.id()) != Some(0)
+            || sparse.map(|(user, _)| user.id()) != Some(65_536)
             || exhausted.is_some()
         {
             return Err(

@@ -192,6 +192,11 @@ impl QuotaFileEdit {
         })
     }
 
+    /// Replaces the grace periods used by later record edits and stored with the ledger.
+    pub(super) const fn set_grace(&mut self, grace: crate::QuotaGrace) {
+        self.header.grace = grace;
+    }
+
     /// Copies the latest staged page, including a newly appended page without a physical
     /// address. Falls back to the committed stream only when no staged page matches.
     /// # Errors
@@ -440,7 +445,7 @@ impl QuotaFileEdit {
                     bytes,
                 }
             };
-            self.header.write_inventory(&mut info.bytes)?;
+            self.header.write_info(&mut info.bytes)?;
             Self::store(&mut self.pages, info)?;
         } else {
             drop(self.stream);
@@ -546,7 +551,7 @@ mod tests {
     /// not take effect, or unrelated usage or records change.
     #[test]
     fn terminal_quota_edits_reuse_staged_page_and_location() -> Result<()> {
-        use crate::QuotaBlocks;
+        use crate::{QuotaBlocks, QuotaSpaceLimits};
         use core::num::NonZeroU64;
 
         let mut info = [0_u8; 32];
@@ -580,10 +585,10 @@ mod tests {
             bytes,
         }];
         for (key, hard) in [(1000, 8), (1001, 12), (1000, 9)] {
-            let edit = QuotaRecordEdit::SpaceLimits(QuotaSpaceLimits {
+            let edit = QuotaRecordEdit::Policy(QuotaEdit::Space(QuotaSpaceLimits {
                 soft: None,
                 hard: NonZeroU64::new(hard).map(QuotaBlocks::from_nonzero_kib),
-            });
+            }));
             assert_eq!(
                 edit_staged_record(header, &mut staged, page, key, edit, 100)?,
                 Some(Crossings::default())

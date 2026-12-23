@@ -11,7 +11,7 @@ use ext4_core::CommittedReadPass;
 use ext4_core::{
     DirectoryNodeId, Ext4Gid, Ext4Name, Ext4Owner, Ext4Permissions, Ext4ProjectId, Ext4Security,
     Ext4Uid, FileAllocationSize, FileOffset, FileSize, HardLinkNodeId, NamespaceDestination,
-    NewFileMetadata, NodeId, ProjectAttributes, QuotaBlocks, QuotaSpaceLimits, QuotaSubject,
+    NewFileMetadata, NodeId, ProjectEdit, QuotaBlocks, QuotaEdit, QuotaSpaceLimits, QuotaSubject,
 };
 
 /// Reads byte and inode usage from e2fsprogs independently of the production quota parser.
@@ -215,11 +215,11 @@ fn verify_charges(linux: LinuxEnvironment, image: &Path, cluster: u64) -> TaskRe
         let owner = Ext4Owner::new(Ext4Uid::from_u32(UID), Ext4Gid::from_u32(GID));
         let created = pass.create_file(root, &name, NewFileMetadata::new(owner, permissions))?;
         let node = pass.node(NodeId::File(created.id()))?;
-        pass.set_project_attributes(
+        pass.edit_project(
             node,
-            ProjectAttributes {
-                id: Ext4ProjectId::from_u32(PROJECT),
-                inherit: false,
+            ProjectEdit {
+                id: Some(Ext4ProjectId::from_u32(PROJECT)),
+                inherit: Some(false),
             },
         )?;
         let file = pass.file(created.id())?;
@@ -265,11 +265,11 @@ fn verify_charges(linux: LinuxEnvironment, image: &Path, cluster: u64) -> TaskRe
                 permissions,
             ),
         )?;
-        pass.set_project_attributes(
+        pass.edit_project(
             node,
-            ProjectAttributes {
-                id: Ext4ProjectId::from_u32(88),
-                inherit: false,
+            ProjectEdit {
+                id: Some(Ext4ProjectId::from_u32(88)),
+                inherit: Some(false),
             },
         )
     })?;
@@ -311,7 +311,7 @@ fn require_space_limit(
     let hard = NonZeroU64::new(cluster.saturating_mul(3) >> 10).map(QuotaBlocks::from_nonzero_kib);
     let soft = NonZeroU64::new(cluster.saturating_mul(2) >> 10).map(QuotaBlocks::from_nonzero_kib);
     drive_internal_core_mutation(image, |pass| {
-        pass.set_quota_space_limits(subject, QuotaSpaceLimits { soft, hard })
+        pass.edit_quota(subject, QuotaEdit::Space(QuotaSpaceLimits { soft, hard }))
     })?;
     drive_internal_core_mutation(image, |pass| {
         let (_, id) = mutation_root_file(pass, name)?;

@@ -230,7 +230,7 @@ impl EpochReadView<'_, '_> {
         let Some(id) = self.superblock.quota_inode(subject.kind()) else {
             return Ok(None);
         };
-        QuotaStream::open(self, id, subject.kind())?.lookup(self, subject.tree_key())
+        QuotaStream::open(self, id, subject.kind())?.lookup(self, subject.id())
     }
 
     /// Reads the grace intervals of an admitted accounting domain.
@@ -244,23 +244,24 @@ impl EpochReadView<'_, '_> {
             .transpose()
     }
 
-    /// Finds the first stored user quota at or above an inclusive UID.
+    /// Finds the first stored record of the same domain at or above an inclusive subject.
     ///
     /// # Errors
     /// Propagates invalid metadata, storage failure and suspension while walking the radix tree.
-    pub(super) fn next_user_quota(
+    pub(super) fn next_quota(
         &mut self,
-        minimum: crate::Ext4Uid,
-    ) -> Result<Option<(crate::Ext4Uid, QuotaRecord)>> {
-        let Some(id) = self.superblock.quota_inode(QuotaKind::User) else {
+        minimum: QuotaSubject,
+    ) -> Result<Option<(QuotaSubject, QuotaRecord)>> {
+        let kind = minimum.kind();
+        let Some(id) = self.superblock.quota_inode(kind) else {
             return Ok(None);
         };
-        let mut stream = QuotaStream::open(self, id, QuotaKind::User)?;
+        let mut stream = QuotaStream::open(self, id, kind)?;
         stream
             .header
-            .next_record(minimum.as_u32(), &mut stream.page, |page, bytes| {
+            .next_record(minimum.id(), &mut stream.page, |page, bytes| {
                 read_page(self, &mut stream.mapping, page, bytes).map(|_| ())
             })
-            .map(|record| record.map(|(uid, usage)| (crate::Ext4Uid::from_u32(uid), usage)))
+            .map(|record| record.map(|(id, usage)| (kind.subject(id), usage)))
     }
 }

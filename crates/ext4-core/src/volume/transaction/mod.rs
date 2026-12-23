@@ -464,8 +464,10 @@ struct MetadataMutation<'storage, 'epoch> {
     primary: SuperblockUpdate,
     /// Committed directory relations used by this mutation and its post-commit publications.
     directory_dependencies: Vec<InodeId>,
-    /// Operator-selected space policies installed after accounting on this transaction's inodes.
-    quota_limits: Vec<(crate::QuotaSubject, crate::QuotaSpaceLimits)>,
+    /// Operator-selected policies installed after accounting on this transaction's inodes.
+    quota_edits: Vec<(crate::QuotaSubject, crate::QuotaEdit)>,
+    /// Operator-selected grace periods installed before any record of their domain changes.
+    quota_graces: Vec<(crate::QuotaKind, crate::QuotaGrace)>,
     /// Admission snapshot scoped to user charges. Group and project limits always apply.
     user_quota: crate::QuotaPolicy,
     /// Scoped to the current resolve attempt, never retained by a suspended request.
@@ -595,16 +597,16 @@ impl ReservedMutation {
 }
 
 impl MutationResolvePass<'_, '_, '_> {
-    /// Sets one inode's project and, for directories, whether future children inherit it.
+    /// Changes one inode's project and, for directories, whether future children inherit it.
     ///
     /// # Errors
     /// Rejects a missing project feature, inheritance on a non-directory or a nonzero ID
     /// that would overwrite existing inline attributes. Loading and staging the inode,
     /// checking metadata policy or updating its change time can also fail.
-    pub fn set_project_attributes(
+    pub fn edit_project(
         &mut self,
         node: TransactionNode,
-        project: crate::ProjectAttributes,
+        change: crate::ProjectEdit,
     ) -> Result<()> {
         self.edit(|pass| {
             if !pass.mutation.volume.superblock.has_projects() {
@@ -613,6 +615,7 @@ impl MutationResolvePass<'_, '_, '_> {
             let (edit, mut raw) = pass.mutation.edit_live_inode(node.inode())?;
             let inode = raw.parse()?;
             let _metadata = inode.metadata_mutation()?;
+            let project = change.apply(raw.project_attributes()?);
             if project.inherit && inode.kind() != InodeKind::Directory {
                 return Err(Error::WrongInodeKind);
             }
@@ -1135,7 +1138,8 @@ impl<'storage, 'epoch> MetadataMutation<'storage, 'epoch> {
             released_storage: false,
             primary: SuperblockUpdate::EMPTY,
             directory_dependencies: Vec::new(),
-            quota_limits: Vec::new(),
+            quota_edits: Vec::new(),
+            quota_graces: Vec::new(),
             user_quota: crate::QuotaPolicy::default(),
             user_observer: None,
         }

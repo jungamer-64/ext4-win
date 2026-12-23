@@ -81,6 +81,25 @@ pub struct ProjectAttributes {
     pub inherit: bool,
 }
 
+/// Change to either project field of one inode, leaving an absent field as it is.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ProjectEdit {
+    /// Replacement project.
+    pub id: Option<Ext4ProjectId>,
+    /// Whether new children take the directory's project.
+    pub inherit: Option<bool>,
+}
+
+impl ProjectEdit {
+    /// Completes the edit from the current assignment.
+    pub(crate) fn apply(self, current: ProjectAttributes) -> ProjectAttributes {
+        ProjectAttributes {
+            id: self.id.unwrap_or(current.id),
+            inherit: self.inherit.unwrap_or(current.inherit),
+        }
+    }
+}
+
 /// Independent accounting domains, each backed by its own internal inode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QuotaKind {
@@ -90,6 +109,18 @@ pub enum QuotaKind {
     Group,
     /// Inode project assignments.
     Project,
+}
+
+impl QuotaKind {
+    /// Interprets a number within this accounting domain.
+    #[must_use]
+    pub const fn subject(self, id: u32) -> QuotaSubject {
+        match self {
+            Self::User => QuotaSubject::User(Ext4Uid::from_u32(id)),
+            Self::Group => QuotaSubject::Group(Ext4Gid::from_u32(id)),
+            Self::Project => QuotaSubject::Project(Ext4ProjectId::from_u32(id)),
+        }
+    }
 }
 
 /// Identity within one quota tree; the same number in another tree names a different subject.
@@ -114,8 +145,9 @@ impl QuotaSubject {
         }
     }
 
-    /// The tree key within the selected accounting domain.
-    pub(crate) const fn tree_key(self) -> u32 {
+    /// The numeric identity within the selected accounting domain.
+    #[must_use]
+    pub const fn id(self) -> u32 {
         match self {
             Self::User(uid) => uid.as_u32(),
             Self::Group(gid) => gid.as_u32(),
@@ -149,6 +181,37 @@ pub struct QuotaSpaceLimits {
     pub soft: Option<QuotaBlocks>,
     /// Immediately enforced space limit.
     pub hard: Option<QuotaBlocks>,
+}
+
+/// Replacement policy for a subject's inode limits. An absent limit is unlimited.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct QuotaInodeLimits {
+    /// Grace-limited inode threshold.
+    pub soft: Option<QuotaInodes>,
+    /// Immediately enforced inode limit.
+    pub hard: Option<QuotaInodes>,
+}
+
+/// Administrative change to one record. No variant alters measured usage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuotaEdit {
+    /// Replaces the space limits and keeps the inode limits.
+    Space(QuotaSpaceLimits),
+    /// Replaces every limit.
+    Limits {
+        /// Complete space policy.
+        space: QuotaSpaceLimits,
+        /// Complete inode policy.
+        inodes: QuotaInodeLimits,
+    },
+    /// Replaces the grace deadlines of counters above their soft limit. An absent deadline
+    /// is started again by the next charge. Counters within their limits keep none.
+    Deadlines {
+        /// Absolute space deadline in Unix seconds.
+        space: Option<NonZeroU64>,
+        /// Absolute inode deadline in Unix seconds.
+        inodes: Option<NonZeroU64>,
+    },
 }
 
 /// Limit admission for a ledger that always records usage and grace deadlines.
@@ -213,8 +276,8 @@ impl Crossings {
 pub(crate) enum QuotaRecordEdit {
     /// Changes measured usage subject to current limits.
     Usage(QuotaDelta, QuotaPolicy),
-    /// Replaces space limits without altering inode limits or either usage counter.
-    SpaceLimits(QuotaSpaceLimits),
+    /// Replaces limits or deadlines without altering either usage counter.
+    Policy(QuotaEdit),
 }
 
 /// Disk-space usage measured in bytes.
@@ -241,6 +304,11 @@ impl QuotaInodes {
     /// Creates a charge in the quota inode-count domain.
     pub(crate) const fn from_count(value: u64) -> Self {
         Self(value)
+    }
+    /// Creates a finite inode limit.
+    #[must_use]
+    pub const fn from_nonzero(count: NonZeroU64) -> Self {
+        Self(count.get())
     }
     /// Returns the inode count.
     #[must_use]
@@ -370,10 +438,12 @@ impl QuotaHeader {
         Ok(page)
     }
 
-    /// Persists the page inventory without modifying grace periods or flags.
+    /// Persists the page inventory and grace periods without modifying flags.
     /// # Errors
     /// Rejects a truncated information page.
-    pub(crate) fn write_inventory(self, page: &mut [u8]) -> Result<()> {
+    pub(crate) fn write_info(self, page: &mut [u8]) -> Result<()> {
+        put_le_u32(page, DiskOffset::new(8), self.grace.space_seconds)?;
+        put_le_u32(page, DiskOffset::new(12), self.grace.inode_seconds)?;
         put_le_u32(page, DiskOffset::new(20), self.pages)?;
         put_le_u32(
             page,
@@ -694,26 +764,61 @@ impl QuotaRecord {
     fn edited(self, edit: QuotaRecordEdit, grace: QuotaGrace, now: u64) -> Result<Self> {
         match edit {
             QuotaRecordEdit::Usage(delta, policy) => self.adjusted(delta, policy.mode, grace, now),
-            QuotaRecordEdit::SpaceLimits(limits) => {
-                let above = limits
-                    .soft
-                    .is_some_and(|soft| self.space_used.0.div_ceil(1024) > soft.0);
-                let space_deadline = if !above {
-                    None
-                } else if limits.soft == self.space_soft_limit && self.space_deadline.is_some() {
-                    // Replaying a limit update must not renew even an expired grace period.
-                    self.space_deadline
-                } else {
-                    Some(grace_expiration(now, grace.space_seconds)?)
-                };
+            QuotaRecordEdit::Policy(QuotaEdit::Space(limits)) => {
+                self.with_space_limits(limits, grace, now)
+            }
+            QuotaRecordEdit::Policy(QuotaEdit::Limits { space, inodes }) => {
+                let inode_deadline = relimited_deadline(
+                    self.inodes_used.0,
+                    inodes.soft.map(QuotaInodes::as_u64),
+                    self.inode_soft_limit.map(QuotaInodes::as_u64),
+                    self.inode_deadline,
+                    grace.inode_seconds,
+                    now,
+                )?;
                 Ok(Self {
-                    space_soft_limit: limits.soft,
-                    space_hard_limit: limits.hard,
-                    space_deadline,
-                    ..self
+                    inode_soft_limit: inodes.soft,
+                    inode_hard_limit: inodes.hard,
+                    inode_deadline,
+                    ..self.with_space_limits(space, grace, now)?
                 })
             }
+            QuotaRecordEdit::Policy(QuotaEdit::Deadlines { space, inodes }) => Ok(Self {
+                space_deadline: space.filter(|_| {
+                    self.space_soft_limit
+                        .is_some_and(|soft| self.space_used.0.div_ceil(1024) > soft.0)
+                }),
+                inode_deadline: inodes.filter(|_| {
+                    self.inode_soft_limit
+                        .is_some_and(|soft| self.inodes_used.0 > soft.0)
+                }),
+                ..self
+            }),
         }
+    }
+
+    /// Installs space limits and the grace deadline they imply for current usage.
+    /// # Errors
+    /// Returns a deadline outside the format.
+    fn with_space_limits(
+        self,
+        limits: QuotaSpaceLimits,
+        grace: QuotaGrace,
+        now: u64,
+    ) -> Result<Self> {
+        Ok(Self {
+            space_soft_limit: limits.soft,
+            space_hard_limit: limits.hard,
+            space_deadline: relimited_deadline(
+                self.space_used.0.div_ceil(1024),
+                limits.soft.map(QuotaBlocks::as_u64),
+                self.space_soft_limit.map(QuotaBlocks::as_u64),
+                self.space_deadline,
+                grace.space_seconds,
+                now,
+            )?,
+            ..self
+        })
     }
 
     /// Computes both counters and deadlines before changing the page.
@@ -766,6 +871,8 @@ impl QuotaRecord {
     /// Rejects a truncated slot.
     fn write(self, bytes: &mut [u8]) -> Result<()> {
         for (offset, value) in [
+            (8, self.inode_hard_limit.map_or(0, QuotaInodes::as_u64)),
+            (16, self.inode_soft_limit.map_or(0, QuotaInodes::as_u64)),
             (32, self.space_hard_limit.map_or(0, QuotaBlocks::as_u64)),
             (40, self.space_soft_limit.map_or(0, QuotaBlocks::as_u64)),
         ] {
@@ -866,6 +973,27 @@ fn updated_deadline(
             return Err(Error::DiskQuotaExceeded);
         }
         return Ok(Some(deadline));
+    }
+    grace_expiration(now, grace).map(Some)
+}
+
+/// Derives the deadline for a replaced soft limit in the counter's limit units.
+/// # Errors
+/// Rejects a new deadline outside the format.
+fn relimited_deadline(
+    used: u64,
+    soft: Option<u64>,
+    previous_soft: Option<u64>,
+    deadline: Option<NonZeroU64>,
+    grace: u32,
+    now: u64,
+) -> Result<Option<NonZeroU64>> {
+    if soft.is_none_or(|soft| used <= soft) {
+        return Ok(None);
+    }
+    // Replaying a limit update must not renew even an expired grace period.
+    if soft == previous_soft && deadline.is_some() {
+        return Ok(deadline);
     }
     grace_expiration(now, grace).map(Some)
 }
@@ -1143,10 +1271,10 @@ mod tests {
             },
         };
         let mut page = [0; QUOTA_PAGE_BYTES];
-        let limits = QuotaRecordEdit::SpaceLimits(QuotaSpaceLimits {
+        let limits = QuotaRecordEdit::Policy(QuotaEdit::Space(QuotaSpaceLimits {
             soft: Some(QuotaBlocks(2)),
             hard: Some(QuotaBlocks(4)),
-        });
+        }));
         let _full = quota.insert_record(&mut page, 42, limits, 100)?;
         let grow =
             |space| QuotaRecordEdit::Usage(QuotaDelta { space, inodes: 0 }, QuotaPolicy::default());
@@ -1202,10 +1330,10 @@ mod tests {
         };
         let mut page = [0; QUOTA_PAGE_BYTES];
         let limits = |soft: Option<u64>, hard: Option<u64>| {
-            QuotaRecordEdit::SpaceLimits(QuotaSpaceLimits {
+            QuotaRecordEdit::Policy(QuotaEdit::Space(QuotaSpaceLimits {
                 soft: soft.map(QuotaBlocks),
                 hard: hard.map(QuotaBlocks),
-            })
+            }))
         };
         let usage =
             |space| QuotaRecordEdit::Usage(QuotaDelta { space, inodes: 0 }, QuotaPolicy::default());
@@ -1246,6 +1374,74 @@ mod tests {
             quota.edit_record(&mut cleared, 42, limits(soft, Some(8)), 190)?;
             assert_eq!(quota.record(&cleared, 42)?.space_deadline, None);
         }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Propagates malformed quota data or an unexpected admission failure.
+    /// # Panics
+    /// Inode limits must be stored and enforced like space limits, and an explicit deadline
+    /// must apply only to a counter above its soft limit.
+    #[test]
+    fn inode_limits_and_explicit_deadlines_are_independent_of_space() -> Result<()> {
+        let mut quota = QuotaHeader {
+            pages: 8,
+            unused: None,
+            available: None,
+            grace: QuotaGrace {
+                space_seconds: 60,
+                inode_seconds: 30,
+            },
+        };
+        let mut page = [0; QUOTA_PAGE_BYTES];
+        let usage = |inodes| {
+            QuotaRecordEdit::Usage(QuotaDelta { space: 0, inodes }, QuotaPolicy::default())
+        };
+        let limits = QuotaRecordEdit::Policy(QuotaEdit::Limits {
+            space: QuotaSpaceLimits {
+                soft: Some(QuotaBlocks(1)),
+                hard: None,
+            },
+            inodes: QuotaInodeLimits {
+                soft: Some(QuotaInodes(1)),
+                hard: Some(QuotaInodes(3)),
+            },
+        });
+        quota.insert_record(&mut page, 9, usage(2), 90)?;
+        quota.edit_record(&mut page, 9, limits, 100)?;
+        let limited = quota.record(&page, 9)?;
+        assert_eq!(limited.inode_soft_limit, Some(QuotaInodes(1)));
+        assert_eq!(limited.inode_hard_limit, Some(QuotaInodes(3)));
+        assert_eq!(limited.inode_deadline, NonZeroU64::new(130));
+        assert_eq!(limited.space_deadline, None);
+        assert_eq!(
+            quota.edit_record(&mut page, 9, usage(2), 101),
+            Err(Error::DiskQuotaExceeded)
+        );
+
+        let deadlines = QuotaRecordEdit::Policy(QuotaEdit::Deadlines {
+            space: NonZeroU64::new(500),
+            inodes: NonZeroU64::new(600),
+        });
+        quota.edit_record(&mut page, 9, deadlines, 140)?;
+        let extended = quota.record(&page, 9)?;
+        assert_eq!(extended.inode_deadline, NonZeroU64::new(600));
+        assert_eq!(extended.space_deadline, None);
+        quota.edit_record(&mut page, 9, usage(1), 599)?;
+
+        let space_only = QuotaRecordEdit::Policy(QuotaEdit::Space(QuotaSpaceLimits::default()));
+        quota.edit_record(&mut page, 9, space_only, 140)?;
+        assert_eq!(
+            quota.record(&page, 9)?.inode_hard_limit,
+            Some(QuotaInodes(3))
+        );
+
+        quota.grace.inode_seconds = 10;
+        let mut info = [0; QUOTA_PAGE_BYTES];
+        put_le_u32(&mut info, DiskOffset::new(0), 0xd9c0_3f14)?;
+        put_le_u32(&mut info, DiskOffset::new(4), 1)?;
+        quota.write_info(&mut info)?;
+        assert_eq!(QuotaHeader::parse(QuotaKind::Project, &info, 8192)?, quota);
         Ok(())
     }
 
