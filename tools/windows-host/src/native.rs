@@ -2909,8 +2909,8 @@ pub use identity::*;
 
 mod attributes;
 pub use attributes::{
-    AclObservation, InodeChangeError, UserAttribute, change_acl, change_user_attribute, read_acl,
-    user_attributes,
+    AclObservation, ChangeError, UserAttribute, change_acl, change_project, change_user_attribute,
+    read_acl, user_attributes,
 };
 mod stat;
 pub use stat::posix_stat;
@@ -2931,7 +2931,15 @@ mod reparse;
 pub use reparse::verify_reparse_point_lifecycle;
 
 mod trim;
-pub use trim::{TrimError, TrimSubmission, TrimTarget, trim_volume};
+pub use trim::{TrimError, TrimSubmission, trim_volume};
+/// Mounted filesystem selection shared by volume administration.
+mod volume;
+pub use volume::VolumeTarget;
+/// Quota observation and administration.
+mod quota;
+pub use quota::{
+    QuotaListing, change_quota, list_quotas, query_own_quota, query_quota, resolve_principal,
+};
 
 mod features;
 pub use features::{FeaturesQueryError, query_volume_features};

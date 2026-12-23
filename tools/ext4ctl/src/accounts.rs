@@ -46,6 +46,13 @@ fn numeric(value: &str) -> Result<Option<u32>, String> {
     Ok(None)
 }
 
+/// Parses a project, which has a number but no Windows account.
+/// # Errors
+/// Rejects project names and malformed numbers.
+pub fn project(value: &str) -> Result<u32, String> {
+    numeric(value)?.ok_or_else(|| format!("project '{value}' must be a numeric ID"))
+}
+
 /// # Errors
 /// Reports an invalid SID, unresolved Windows name or unavailable lookup service.
 fn windows_account(name: &str) -> Result<Sid, String> {

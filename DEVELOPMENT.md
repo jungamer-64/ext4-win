@@ -210,6 +210,11 @@ setid requires enabled `SeManageVolumePrivilege`. Short numeric modes retain
 directory setid bits. Use a five-digit mode such as `00755` to clear them.
 After an uncertain outcome, check `stat.exe -L -c %a` before retrying.
 
+`chown.exe`, `chgrp.exe`, `setfacl.exe` and the quota commands accept Linux IDs and
+Windows accounts. An account takes its number from the identity mapping of the
+filesystem holding the target. `--passwd` and the matching group option replace
+that lookup with Linux account files. Listings print numeric IDs.
+
 ### Mounted-session policy
 
 `policy set` affects subsequent mounts. Omitting `--access` retains the observed
@@ -253,7 +258,7 @@ retains the comparison selected with its expression.
 before recovery. Feature declarations cannot establish current write permission.
 Memory recovery reports the committed private view. `noload` reports home metadata.
 
-### Native user quota controls
+### Quota controls
 
 With an internal user quota file, `NtQueryQuotaInformationFile` permits explicit
 queries for the effective user's SID. Other SIDs and enumeration require enabled
@@ -276,6 +281,16 @@ Physical capacity fields remain volume-wide.
   The whole SID batch is validated before journaling. Use positive multiples
   of 1 KiB or `-1` for unlimited. Updates preserve usage and inode limits.
   Reapplying an exceeded soft limit preserves its grace deadline.
+
+`quota.exe` shows the caller's own user and group records without a privilege.
+Other accounts, projects, `repquota.exe` and `setquota.exe` require
+`SeManageVolumePrivilege`, which the commands enable for their own requests.
+`setquota.exe` replaces all four limits of an account. An unchanged soft limit
+keeps its running grace deadline.
+
+`chattr.exe -p <project>` moves an inode and its charge to another project, and
+`+P` lets a directory pass its project to new children. Both require `WRITE_DAC`.
+Existing children keep their project unless `-R` is given.
 
 Paging files are unsupported on quota volumes. Cached and mapped writes require
 [initialized storage through EOF](crates/ext4-core/src/volume/node.rs) and no

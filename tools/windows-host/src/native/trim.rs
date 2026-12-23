@@ -1,7 +1,6 @@
 //! Requested discard preserves physical progress independently of transport and native release.
-use super::{FileHandle, control, identity, volume_at_mount};
+use super::{FileHandle, control, identity, volume::VolumeTarget};
 use ext4_control::TrimReport;
-use ext4_core::FilesystemUuid;
 use std::{io, path::Path};
 use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
 
@@ -62,93 +61,21 @@ impl core::error::Error for TrimError {
     }
 }
 
-/// Resolves a filesystem identity without choosing between mounted copies of the same UUID.
-/// # Errors
-/// Returns not-found for an unmounted UUID and ambiguity for multiple mounted copies.
-fn select_volume(
-    uuid: FilesystemUuid,
-    volumes: Vec<(String, FilesystemUuid)>,
-) -> io::Result<String> {
-    let mut matching = volumes
-        .into_iter()
-        .filter(|(_, identity)| *identity == uuid);
-    let (volume, _) = matching.next().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "ext4 filesystem UUID is not mounted",
-        )
-    })?;
-    if matching.next().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "multiple mounted volumes have this ext4 UUID; select a volume path",
-        ));
-    }
-    Ok(volume)
-}
-
-/// Discovery binds a device name to the filesystem that must still be present at submission.
-#[derive(Debug)]
-pub struct TrimTarget {
-    /// Mount Manager device selected before enabling volume management.
-    device: String,
-    /// Rechecked on the same handle that submits the scan.
-    expected: FilesystemUuid,
-}
-impl TrimTarget {
-    /// # Errors
-    /// Refuses an unmounted UUID, multiple mounted copies or an inaccessible mount point.
-    pub fn resolve(target: &str) -> io::Result<Self> {
-        let (device, expected) = match ext4_security::parse_uuid(target) {
-            Ok(uuid) => (select_volume(uuid, identity::identity_volumes()?)?, uuid),
-            Err(_) => {
-                let expected = identity::volume_identity(target)?;
-                let root = format!("{}\\", target.trim_end_matches('\\'));
-                (volume_at_mount(Path::new(&root))?, expected)
-            }
-        };
-        Ok(Self { device, expected })
-    }
-
-    /// # Errors
-    /// Fails if the volume enumeration cannot complete. Unavailable volumes are omitted.
-    pub fn mounted() -> io::Result<Vec<Self>> {
-        Ok(identity::identity_volumes()?
-            .into_iter()
-            .map(|(device, expected)| Self { device, expected })
-            .collect())
-    }
-
-    /// Identifies the individual device even when mounted copies share a UUID.
-    pub fn device(&self) -> &str {
-        &self.device
-    }
-}
-
 /// Submits once through a writable volume handle bound to the requested filesystem identity.
 /// # Errors
 /// Discovery or same-handle UUID verification fails before submission. Transport/release failure
 /// retains acknowledged progress or an unacknowledged submission independently of native cleanup.
-fn request(target: &TrimTarget, bounds: ext4_control::TrimBounds) -> Result<TrimReport, TrimError> {
+fn request(
+    target: &VolumeTarget,
+    bounds: ext4_control::TrimBounds,
+) -> Result<TrimReport, TrimError> {
     let file = FileHandle::open(
-        Path::new(target.device.trim_end_matches('\\')),
+        Path::new(target.device().trim_end_matches('\\')),
         FILE_WRITE_DATA,
         0,
     )
     .map_err(|error| TrimError::new(TrimSubmission::NotSubmitted, error))?;
-    let mut bytes = [0; 16];
-    let verified = file
-        .control(ext4_security::QUERY_VOLUME_IDENTITY_FSCTL, &mut bytes)
-        .and_then(|length| {
-            if length == bytes.len() && FilesystemUuid::from_bytes(bytes) == target.expected {
-                Ok(())
-            } else {
-                Err(io::Error::other(
-                    "opened volume does not match the requested ext4 UUID",
-                ))
-            }
-        });
-    if let Err(source) = verified {
+    if let Err(source) = target.verify(&file) {
         return Err(TrimError {
             handle_release: file.close().err(),
             ..TrimError::new(TrimSubmission::NotSubmitted, source)
@@ -188,7 +115,7 @@ fn request(target: &TrimTarget, bounds: ext4_control::TrimBounds) -> Result<Trim
 /// # Errors
 /// Preserves no-submission, unknown outcome and acknowledged progress after release failure.
 pub fn trim_volume(
-    volume: &TrimTarget,
+    volume: &VolumeTarget,
     bounds: ext4_control::TrimBounds,
 ) -> Result<TrimReport, TrimError> {
     let (result, reversion) = identity::with_volume_management(|| request(volume, bounds))
@@ -209,40 +136,5 @@ pub fn trim_volume(
                 error
             }
         }),
-    }
-}
-
-#[cfg(test)]
-#[expect(
-    clippy::missing_panics_doc,
-    reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
-)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn filesystem_uuid_selects_exactly_one_mounted_volume() {
-        let target = FilesystemUuid::from_bytes([1; 16]);
-        let other = FilesystemUuid::from_bytes([2; 16]);
-        assert_eq!(
-            select_volume(
-                target,
-                vec![("other".into(), other), ("target".into(), target)]
-            )
-            .map_err(|error| error.kind()),
-            Ok("target".to_owned())
-        );
-        assert_eq!(
-            select_volume(target, vec![("other".into(), other)]).map_err(|e| e.kind()),
-            Err(io::ErrorKind::NotFound)
-        );
-        assert_eq!(
-            select_volume(
-                target,
-                vec![("first".into(), target), ("copy".into(), target)]
-            )
-            .map_err(|e| e.kind()),
-            Err(io::ErrorKind::AlreadyExists)
-        );
     }
 }

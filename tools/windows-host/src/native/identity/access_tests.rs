@@ -140,8 +140,8 @@ fn restricted(token: &OwnedHandle, sid: Sid, deny_only: bool) -> io::Result<Owne
 #[test]
 fn native_owner_group_priority_and_maximum_rights() -> io::Result<()> {
     let source = process_token()?;
-    let user = token_sid(&source, TokenUser)?;
-    let group = token_sid(&source, TokenPrimaryGroup)?;
+    let user = TokenInformation::query(&source, TokenUser)?.sid(0)?;
+    let group = TokenInformation::query(&source, TokenPrimaryGroup)?.sid(0)?;
     let token = impersonation(&source)?;
     let owner640 = descriptor(0o640, user, group, 1000)?;
     assert!(matches!(
@@ -229,8 +229,8 @@ fn native_owner_group_priority_and_maximum_rights() -> io::Result<()> {
 #[ignore = "requires an elevated Windows token with ownership and security privileges"]
 fn native_explicit_privileges_contract() -> io::Result<()> {
     let source = process_token()?;
-    let user = token_sid(&source, TokenUser)?;
-    let group = token_sid(&source, TokenPrimaryGroup)?;
+    let user = TokenInformation::query(&source, TokenUser)?.sid(0)?;
+    let group = TokenInformation::query(&source, TokenPrimaryGroup)?.sid(0)?;
     let token = impersonation(&source)?;
     set_privilege(&token, "SeTakeOwnershipPrivilege", true)?;
     set_privilege(&token, "SeSecurityPrivilege", true)?;
@@ -351,8 +351,8 @@ fn native_restore_namespace_contract() -> io::Result<()> {
 #[test]
 fn native_posix_acl_precedence_mask_and_group_requests() -> io::Result<()> {
     let source = process_token()?;
-    let user = token_sid(&source, TokenUser)?;
-    let group = token_sid(&source, TokenPrimaryGroup)?;
+    let user = TokenInformation::query(&source, TokenUser)?.sid(0)?;
+    let group = TokenInformation::query(&source, TokenPrimaryGroup)?.sid(0)?;
     let token = impersonation(&source)?;
     let table = IdentityMap::new(
         vec![UserMapping {
@@ -555,5 +555,28 @@ fn native_restore_privilege_replacement_authority() -> io::Result<()> {
             ("restore without backup intent", Err(Some(5))),
         ],
     );
+    Ok(())
+}
+
+#[test]
+fn listed_groups_are_enabled_memberships() -> io::Result<()> {
+    let groups = effective_groups()?;
+    assert!(!groups.is_empty());
+    for group in groups {
+        let mut storage = [0_u32; 17];
+        for (word, bytes) in storage.iter_mut().zip(group.bytes().as_chunks::<4>().0) {
+            *word = u32::from_ne_bytes(*bytes);
+        }
+        let mut member = 0;
+        let checked = unsafe {
+            // SAFETY: The aligned array holds one complete SID, and a null token selects this
+            // thread's effective token for the synchronous check.
+            CheckTokenMembership(ptr::null_mut(), storage.as_mut_ptr().cast(), &mut member)
+        };
+        if checked == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        assert_ne!(member, 0, "{group}");
+    }
     Ok(())
 }

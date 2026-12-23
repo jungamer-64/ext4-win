@@ -1,5 +1,5 @@
 //! Inode-relative security changes preserve ACLs and do not round-trip Windows ACEs.
-use super::super::attributes::{Edit, InodeChangeError, change};
+use super::super::attributes::{ChangeError, Edit, change};
 use super::invalid;
 use crate::LinkMode;
 use ext4_core::{Ext4Gid, Ext4Owner, Ext4Permissions, Ext4Security, Ext4Uid};
@@ -13,7 +13,7 @@ pub fn change_permissions(
     path: &Path,
     links: LinkMode,
     select: impl FnOnce(u16, bool) -> u16,
-) -> Result<(u16, u16), InodeChangeError> {
+) -> Result<(u16, u16), ChangeError> {
     change(path, links, Edit::Mode, |_, current| {
         let directory = match current.mode & 0o170000 {
             0o040000 => true,
@@ -49,7 +49,7 @@ pub fn change_ownership(
     path: &Path,
     links: LinkMode,
     ownership: Ownership,
-) -> Result<(), InodeChangeError> {
+) -> Result<(), ChangeError> {
     change(path, links, Edit::Ownership, |_, _| {
         Ok((
             SecurityEdit::Ownership(ownership)

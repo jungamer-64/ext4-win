@@ -70,65 +70,117 @@ fn effective_token() -> io::Result<OwnedHandle> {
         OwnedHandle::from_raw_handle(token)
     })
 }
-/// Copies the selected user/primary-group SID from aligned token-information storage.
-/// # Errors
-/// Preserves native query failure and rejects malformed returned pointers or SID lengths.
-fn token_sid(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Sid> {
-    let mut storage = [0_u64; 16];
-    let mut length = 0;
-    let success = unsafe {
-        // SAFETY: Storage is aligned and writable for 128 bytes; the token remains retained.
-        GetTokenInformation(
-            token.as_raw_handle(),
-            class,
-            storage.as_mut_ptr().cast(),
-            128,
-            &mut length,
-        )
-    };
-    if success == 0 {
-        return Err(io::Error::last_os_error());
+/// One complete token information reply, whose embedded pointers address its own bytes.
+struct TokenInformation {
+    /// Aligned storage retained while pointers into it are interpreted.
+    storage: Vec<u64>,
+    /// Initialized reply length in bytes.
+    length: usize,
+}
+
+impl TokenInformation {
+    /// # Errors
+    /// Preserves native query failure, including growth between the size and data queries.
+    fn query(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Self> {
+        let mut length = 0;
+        unsafe {
+            // SAFETY: A null buffer of zero length only requests the required size.
+            GetTokenInformation(
+                token.as_raw_handle(),
+                class,
+                ptr::null_mut(),
+                0,
+                &mut length,
+            );
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(122) {
+            return Err(error);
+        }
+        let words = usize::try_from(length)
+            .map_err(io::Error::other)?
+            .div_ceil(8);
+        let mut storage = vec![0_u64; words];
+        let success = unsafe {
+            // SAFETY: Storage is aligned and writable for at least `length` bytes; the token
+            // remains retained.
+            GetTokenInformation(
+                token.as_raw_handle(),
+                class,
+                storage.as_mut_ptr().cast(),
+                length,
+                &mut length,
+            )
+        };
+        if success == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let length = usize::try_from(length).map_err(io::Error::other)?;
+        if length.div_ceil(8) > words {
+            return Err(io::Error::other("token reply exceeded its buffer"));
+        }
+        Ok(Self { storage, length })
     }
-    if class != TokenUser && class != TokenPrimaryGroup {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unsupported token principal",
-        ));
+
+    /// Borrows the reply bytes.
+    fn bytes(&self) -> &[u8] {
+        unsafe {
+            // SAFETY: The constructor bounds `length` by the initialized storage, which no native
+            // call accesses after construction.
+            core::slice::from_raw_parts(self.storage.as_ptr().cast::<u8>(), self.length)
+        }
     }
-    let sid = unsafe {
-        // SAFETY: TOKEN_USER and TOKEN_PRIMARY_GROUP both start with an aligned PSID field.
-        // The initialized local storage owns the copied field and the returned SID bytes.
-        ptr::read(storage.as_ptr().cast::<PSID>())
-    };
-    let offset = (sid.addr())
-        .checked_sub(storage.as_ptr().addr())
-        .ok_or_else(|| io::Error::other("SID precedes token buffer"))?;
-    let returned = usize::try_from(length).map_err(io::Error::other)?;
-    if returned > 128 || offset.checked_add(8).is_none_or(|end| end > returned) {
-        return Err(io::Error::other("SID outside token buffer"));
-    }
-    let bytes = unsafe {
-        // SAFETY: The native output is fully initialized within this stack buffer; no native call overlaps.
-        core::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), returned)
-    };
-    let remaining = bytes
-        .get(offset..)
-        .ok_or_else(|| io::Error::other("invalid SID offset"))?;
-    let count = usize::from(
-        *remaining
+
+    /// Copies the SID addressed by the pointer field at one offset.
+    /// # Errors
+    /// Rejects a pointer outside the reply and malformed SIDs.
+    fn sid(&self, field: usize) -> io::Result<Sid> {
+        let bytes = self.bytes();
+        let address = usize::from_ne_bytes(super::field(bytes, field)?);
+        let sid = address
+            .checked_sub(bytes.as_ptr().addr())
+            .and_then(|offset| bytes.get(offset..))
+            .ok_or_else(|| io::Error::other("SID outside token buffer"))?;
+        let length = sid
             .get(1)
-            .ok_or_else(|| io::Error::other("truncated SID"))?,
-    );
-    let length = count
-        .checked_mul(4)
-        .and_then(|v| v.checked_add(8))
-        .ok_or_else(|| io::Error::other("invalid SID length"))?;
-    Sid::parse(
-        remaining
-            .get(..length)
-            .ok_or_else(|| io::Error::other("truncated token SID"))?,
-    )
-    .map_err(invalid)
+            .and_then(|count| usize::from(*count).checked_mul(4))
+            .and_then(|bytes| bytes.checked_add(8))
+            .ok_or_else(|| io::Error::other("truncated token SID"))?;
+        Sid::parse(
+            sid.get(..length)
+                .ok_or_else(|| io::Error::other("truncated token SID"))?,
+        )
+        .map_err(invalid)
+    }
+}
+
+/// Lists the groups that currently grant access through the effective token.
+/// # Errors
+/// Returns native token failures and rejects malformed replies.
+pub fn effective_groups() -> io::Result<Vec<Sid>> {
+    let token = effective_token()?;
+    let groups = TokenInformation::query(&token, TokenGroups)?;
+    let bytes = groups.bytes();
+    let count =
+        usize::try_from(u32::from_ne_bytes(super::field(bytes, 0)?)).map_err(io::Error::other)?;
+    let (entries, _) = bytes
+        .get(core::mem::offset_of!(TOKEN_GROUPS, Groups)..)
+        .ok_or_else(|| io::Error::other("truncated token groups"))?
+        .as_chunks::<{ size_of::<SID_AND_ATTRIBUTES>() }>();
+    if entries.len() < count {
+        return Err(io::Error::other("truncated token groups"));
+    }
+    let attributes = core::mem::offset_of!(SID_AND_ATTRIBUTES, Attributes);
+    let base = bytes.as_ptr().addr();
+    let mut sids = Vec::new();
+    for entry in entries.iter().take(count) {
+        let flags = u32::from_ne_bytes(super::field(entry, attributes)?);
+        // SE_GROUP_ENABLED without SE_GROUP_USE_FOR_DENY_ONLY.
+        if flags & 0x14 == 0x4 {
+            sids.push(groups.sid(entry.as_ptr().addr().saturating_sub(base))?);
+        }
+    }
+    Ok(sids)
 }
 /// Returns effective user and primary group, suitable for explicit administrator mappings.
 /// # Errors
@@ -136,8 +188,8 @@ fn token_sid(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<
 pub fn effective_identity() -> io::Result<EffectiveIdentity> {
     let token = effective_token()?;
     Ok(EffectiveIdentity {
-        user: token_sid(&token, TokenUser)?,
-        primary_group: token_sid(&token, TokenPrimaryGroup)?,
+        user: TokenInformation::query(&token, TokenUser)?.sid(0)?,
+        primary_group: TokenInformation::query(&token, TokenPrimaryGroup)?.sid(0)?,
     })
 }
 /// Resolves account names in user mode; textual SIDs require no account lookup.

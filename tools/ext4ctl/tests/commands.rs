@@ -44,7 +44,25 @@ fn file_commands_validate_before_submission() -> std::io::Result<()> {
         (
             env!("CARGO_BIN_EXE_chattr"),
             ["+Fi", "absent"],
-            "unsupported attribute",
+            "unsupported option or attribute",
+            1,
+        ),
+        (
+            env!("CARGO_BIN_EXE_quota"),
+            ["-ug", "absent"],
+            "exactly one of",
+            1,
+        ),
+        (
+            env!("CARGO_BIN_EXE_repquota"),
+            ["-a", "absent"],
+            "conflicts",
+            1,
+        ),
+        (
+            env!("CARGO_BIN_EXE_setquota"),
+            ["-Pc", "absent"],
+            "requires -b",
             1,
         ),
         (

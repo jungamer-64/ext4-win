@@ -5,6 +5,7 @@ pub mod accounts;
 pub mod acl;
 pub mod options;
 pub mod ownership;
+pub mod quota;
 pub mod xattr;
 use std::{io, path::Path, process::ExitCode};
 

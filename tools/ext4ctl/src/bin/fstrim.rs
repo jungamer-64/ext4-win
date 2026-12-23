@@ -190,7 +190,7 @@ fn progress(report: ext4_control::TrimReport) -> String {
 impl Scan {
     /// # Errors
     /// A lost response or a release failure never authorizes a repeat of this target.
-    fn one(&self, target: &str, volume: &windows_host::TrimTarget) -> Result<(), String> {
+    fn one(&self, target: &str, volume: &windows_host::VolumeTarget) -> Result<(), String> {
         if self.dry_run {
             if self.verbose {
                 println!("{target}: 0 B (0 bytes) trimmed (dry run)");
@@ -229,7 +229,7 @@ impl Scan {
         let mut failed = false;
         let mut success = false;
         let mut visit =
-            |target: &str, volume: &windows_host::TrimTarget| match self.one(target, volume) {
+            |target: &str, volume: &windows_host::VolumeTarget| match self.one(target, volume) {
                 Ok(()) => success = true,
                 Err(error) => {
                     failed = true;
@@ -239,11 +239,11 @@ impl Scan {
         match &self.targets {
             Targets::One(path) => visit(
                 path,
-                &windows_host::TrimTarget::resolve(path)
+                &windows_host::VolumeTarget::resolve(path)
                     .map_err(|error| format!("{path}: {error}"))?,
             ),
             Targets::All => {
-                for volume in windows_host::TrimTarget::mounted().map_err(|e| e.to_string())? {
+                for volume in windows_host::VolumeTarget::mounted().map_err(|e| e.to_string())? {
                     visit(volume.device(), &volume);
                 }
             }

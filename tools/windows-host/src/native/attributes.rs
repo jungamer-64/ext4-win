@@ -2,7 +2,7 @@
 use super::{FileHandle, completed, control, stat};
 use crate::LinkMode;
 use ext4_control::attributes::*;
-use ext4_core::{AclKind, XattrValue};
+use ext4_core::{AclKind, ProjectEdit, XattrValue};
 use ext4_security::{PrincipalQuery, RESOLVE_PRINCIPAL_FSCTL};
 use std::{io, path::Path};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -11,8 +11,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 /// The last acknowledged stage determines whether another command can safely retry.
 #[derive(Debug)]
-pub enum InodeChangeError {
-    /// No inode control was submitted.
+pub enum ChangeError {
+    /// No change was submitted.
     Preparation(io::Error),
     /// Re-query the target before retrying an edit.
     Unacknowledged {
@@ -21,17 +21,17 @@ pub enum InodeChangeError {
         /// A separate failure releasing this handle.
         release: Option<io::Error>,
     },
-    /// Inode change completed but the handle could not be released.
+    /// The change completed but the handle could not be released.
     Release(io::Error),
 }
-impl core::fmt::Display for InodeChangeError {
+impl core::fmt::Display for ChangeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Preparation(error) => write!(f, "inode change not submitted: {error}"),
+            Self::Preparation(error) => write!(f, "change not submitted: {error}"),
             Self::Unacknowledged { source, release } => {
                 write!(
                     f,
-                    "inode change not acknowledged: {source}. Re-query the inode before retrying"
+                    "change not acknowledged: {source}. Query the current state before retrying"
                 )?;
                 if let Some(error) = release {
                     write!(f, ". Handle release failed: {error}")?;
@@ -39,12 +39,12 @@ impl core::fmt::Display for InodeChangeError {
                 Ok(())
             }
             Self::Release(error) => {
-                write!(f, "inode changed but handle release failed: {error}")
+                write!(f, "change applied but handle release failed: {error}")
             }
         }
     }
 }
-impl core::error::Error for InodeChangeError {}
+impl core::error::Error for ChangeError {}
 
 /// A mutation selects its handle grant together with the protocol to be submitted.
 pub(super) enum Edit {
@@ -56,6 +56,8 @@ pub(super) enum Edit {
     Acl,
     /// Set or remove a public user value.
     User,
+    /// Move the inode between projects.
+    Project,
 }
 
 /// # Errors
@@ -77,28 +79,50 @@ pub(super) fn change<T>(
     links: LinkMode,
     kind: Edit,
     prepare: impl FnOnce(&FileHandle, crate::PosixStat) -> io::Result<(Vec<u8>, T)>,
-) -> Result<T, InodeChangeError> {
+) -> Result<T, ChangeError> {
     let (access, code) = match kind {
         Edit::Mode => (WRITE_DAC, ext4_security::SET_POSIX_SECURITY_FSCTL),
         Edit::Ownership => (WRITE_OWNER, ext4_security::SET_POSIX_SECURITY_FSCTL),
         Edit::Acl => (WRITE_DAC | READ_CONTROL, SET_POSIX_ACL_FSCTL),
         Edit::User => (FILE_WRITE_EA, SET_USER_XATTR_FSCTL),
+        Edit::Project => (WRITE_DAC, ext4_control::quota::SET_PROJECT_FSCTL),
     };
-    let file = open(path, links, access).map_err(InodeChangeError::Preparation)?;
+    let file = open(path, links, access).map_err(ChangeError::Preparation)?;
     let (bytes, output) = match stat::query(&file).and_then(|current| prepare(&file, current)) {
         Ok(value) => value,
         Err(error) => {
-            return completed(Err(error), file.close()).map_err(InodeChangeError::Preparation);
+            return completed(Err(error), file.close()).map_err(ChangeError::Preparation);
         }
     };
-    if let Err(source) = control::exchange(&file, code, &bytes, &mut []) {
-        return Err(InodeChangeError::Unacknowledged {
+    submit(file, code, &bytes)?;
+    Ok(output)
+}
+
+/// Submits one change and consumes its handle.
+/// # Errors
+/// Any transport failure leaves the outcome unknown, because the driver may have committed.
+pub(super) fn submit(file: FileHandle, code: u32, bytes: &[u8]) -> Result<(), ChangeError> {
+    match control::exchange(&file, code, bytes, &mut []) {
+        Ok(_) => file.close().map_err(ChangeError::Release),
+        Err(source) => Err(ChangeError::Unacknowledged {
             source,
             release: file.close().err(),
-        });
+        }),
     }
-    file.close().map_err(InodeChangeError::Release)?;
-    Ok(output)
+}
+
+/// Changes the named inode's project, its inheritance, or both.
+/// # Errors
+/// Refuses inheritance on anything but a directory before submitting the change.
+pub fn change_project(path: &Path, edit: ProjectEdit) -> Result<(), ChangeError> {
+    change(path, LinkMode::Itself, Edit::Project, |_, current| {
+        if edit.inherit == Some(true) && current.mode & 0o170000 != 0o040000 {
+            return Err(io::Error::other(
+                "only a directory passes its project to new children",
+            ));
+        }
+        Ok((ext4_control::quota::encode_project_edit(edit).to_vec(), ()))
+    })
 }
 
 /// # Errors
@@ -176,10 +200,10 @@ pub fn change_user_attribute(
     path: &Path,
     links: LinkMode,
     edit: &UserEdit<'_>,
-) -> Result<(), InodeChangeError> {
+) -> Result<(), ChangeError> {
     let bytes = edit
         .encode()
-        .map_err(|_| InodeChangeError::Preparation(io::Error::other("invalid user attribute")))?
+        .map_err(|_| ChangeError::Preparation(io::Error::other("invalid user attribute")))?
         .collect();
     change(path, links, Edit::User, |_, _| Ok((bytes, ())))
 }
@@ -200,21 +224,24 @@ impl AclObservation<'_> {
     /// # Errors
     /// Reports an account without a configured number and native control failures.
     pub fn resolve(&self, query: PrincipalQuery) -> io::Result<u32> {
-        let input = query
-            .encode()
-            .map_err(|e| io::Error::other(format!("{e:?}")))?;
-        let mut id = [0; 4];
-        let length = control::exchange(self.file, RESOLVE_PRINCIPAL_FSCTL, &input, &mut id)
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::PermissionDenied => {
-                    io::Error::other("Windows account has no numeric ID on this filesystem")
-                }
-                _ => error,
-            })?;
-        if length != id.len() {
-            return Err(io::Error::other("invalid principal reply"));
-        }
-        Ok(u32::from_le_bytes(id))
+        resolve(self.file, query)?
+            .ok_or_else(|| io::Error::other("Windows account has no numeric ID on this filesystem"))
+    }
+}
+
+/// Interprets an account on the filesystem of an open handle. An unmapped account has no number.
+/// # Errors
+/// Reports allocation, transport and reply failures.
+pub(super) fn resolve(file: &FileHandle, query: PrincipalQuery) -> io::Result<Option<u32>> {
+    let input = query
+        .encode()
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let mut id = [0; 4];
+    match control::exchange(file, RESOLVE_PRINCIPAL_FSCTL, &input, &mut id) {
+        Ok(length) if length == id.len() => Ok(Some(u32::from_le_bytes(id))),
+        Ok(_) => Err(io::Error::other("invalid principal reply")),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -259,7 +286,7 @@ pub fn change_acl(
     links: LinkMode,
     kind: AclKind,
     select: impl FnOnce(&AclObservation<'_>) -> io::Result<Vec<u8>>,
-) -> Result<(), InodeChangeError> {
+) -> Result<(), ChangeError> {
     change(path, links, Edit::Acl, |file, current| {
         acl(file, current.mode, |start| {
             let replacement = select(start)?;
