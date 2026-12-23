@@ -1042,7 +1042,8 @@ pub(crate) struct OwnedIrp {
     target: DispatchTarget,
     /// Request capture removed exactly once from `DriverContext[0]` with queue ownership.
     context: QueueContextOwnership,
-    /// Cancel-routine ownership until native delegation or terminal completion.
+    /// Cancel-routine ownership until native delegation or terminal completion. Only finalization
+    /// work, which has no cancel routine, carries `None`.
     #[cfg(not(test))]
     cancel_registration: Option<cancel::CancelRegistration>,
 }
@@ -1070,13 +1071,24 @@ impl DelegatedIrp {
         self.target.irp.irp
     }
 
-    /// Restores unique driver completion authority after the FsRtl callback returns the IRP.
-    pub(super) fn reclaim(self) -> OwnedIrp {
+    /// Restores unique driver completion and cancellation authority once FsRtl returns the IRP.
+    ///
+    /// `cancel` must belong to the slot that stays reserved until the returned owner is consumed.
+    #[expect(
+        unsafe_code,
+        reason = "delegation removed the driver cancel routine, so only consuming the delegate can prove the right to install the next one"
+    )]
+    pub(super) fn reclaim(self, cancel: NonNull<CancelEnvelope>) -> OwnedIrp {
+        let cancel_registration = unsafe {
+            // SAFETY: Consuming this delegate returns the sole right to install a cancel routine,
+            // and the reserved slot keeps the envelope stable until the registration is dropped.
+            cancel::CancelRegistration::install(self.target.irp.as_ptr(), cancel)
+        };
         OwnedIrp {
             target: self.target,
             notification: self.notification,
             context: self.context,
-            cancel_registration: None,
+            cancel_registration: Some(cancel_registration),
         }
     }
 }
@@ -1518,24 +1530,6 @@ impl OwnedIrp {
     /// Borrows this pending IRP as an active request without releasing completion authority.
     pub(crate) const fn request(&mut self) -> PendingIrpLease<'_> {
         PendingIrpLease { owner: self }
-    }
-
-    /// Restores cancellation when native delegation returns its IRP.
-    #[cfg(not(test))]
-    #[expect(
-        unsafe_code,
-        reason = "installing a cancel routine writes the IRP's native cancellation fields, after a delegate returns exclusive authority"
-    )]
-    pub(crate) fn restore_cancel_registration(&mut self, envelope: NonNull<CancelEnvelope>) {
-        if self.cancel_registration.is_some() {
-            crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
-                .bugcheck();
-        }
-        self.cancel_registration = Some(unsafe {
-            // SAFETY: Return from native delegation grants this owner the sole right to install a cancel
-            // routine, and the selected envelope is stable until this token is dropped.
-            cancel::CancelRegistration::install(self.target.irp.as_ptr(), envelope)
-        });
     }
 
     /// Returns the exact IRP identity for a prepared external-ownership publication.

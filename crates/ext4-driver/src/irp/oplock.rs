@@ -681,6 +681,8 @@ pub(super) struct OplockEnvelope {
     identity: SlotId,
     /// Completion destination lifetime authority.
     rundown: CompletionRundownLease,
+    /// Reserved slot's cancel destination, reinstalled whenever FsRtl returns the IRP.
+    cancel: NonNull<super::CancelEnvelope>,
     /// Stream-owned oplock and its deferred lifetime lease.
     check: Option<OplockCheck>,
     /// Driver completion authority retained until the native call starts.
@@ -719,6 +721,7 @@ impl OplockEnvelope {
     pub(super) fn try_new(
         reactor: NonNull<CompletionReactor>,
         identity: SlotId,
+        cancel: NonNull<super::CancelEnvelope>,
         check: OplockCheck,
         owned: OwnedIrp,
         suspended: Box<dyn OplockContinuation>,
@@ -730,6 +733,7 @@ impl OplockEnvelope {
                 reactor,
                 identity,
                 rundown,
+                cancel,
                 check: Some(check),
                 owned: Some(owned),
                 delegated: None,
@@ -749,7 +753,8 @@ impl OplockEnvelope {
         })
     }
 
-    /// Reclaims a fully allocated envelope before its oplock-break effect boundary.
+    /// Reclaims a fully allocated envelope before its oplock-break effect boundary. The returned
+    /// IRP still carries the cancel registration that delegation would have removed.
     #[expect(
         clippy::boxed_local,
         reason = "return the captured IRP and check directly from the nonpaged allocation without staging another oplock envelope on the dispatch stack"
@@ -781,16 +786,6 @@ impl OplockEnvelope {
             envelope: NonNull::from(self),
             irp: owned.external_irp_identity(),
         }
-    }
-
-    /// Restores driver cancellation while a pre-effect admission timer owns this envelope.
-    pub(super) fn restore_cancellation(&mut self, cancel: NonNull<super::CancelEnvelope>) {
-        self.owned
-            .as_mut()
-            .unwrap_or_else(|| {
-                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-            })
-            .restore_cancel_registration(cancel);
     }
 
     /// Removes driver cancel authority, transfers the stable allocation, and calls FsRtl once.
@@ -831,7 +826,7 @@ impl OplockEnvelope {
                 let delegated = envelope.delegated.take().unwrap_or_else(|| {
                     KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
                 });
-                envelope.owned = Some(delegated.reclaim());
+                envelope.owned = Some(delegated.reclaim(envelope.cancel));
                 return OplockSubmission::Deferred(envelope);
             }
             return OplockSubmission::Immediate {
@@ -907,7 +902,7 @@ impl OplockEnvelope {
         let suspended = envelope.suspended.take().unwrap_or_else(|| {
             KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
         });
-        (delegated.reclaim(), suspended, status)
+        (delegated.reclaim(envelope.cancel), suspended, status)
     }
 }
 

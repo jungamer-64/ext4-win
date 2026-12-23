@@ -143,22 +143,16 @@ impl CompletionReactor {
         let rundown = match self.completion_rundown.acquire() {
             Ok(Some(rundown)) => rundown,
             Ok(None) => {
-                let operation = suspended
-                    .resume_after_oplock(owned, DriverError::InvalidDeviceRequest.ntstatus());
-                self.set_ready_operation_event(
+                self.resume_oplock_operation(
                     index,
-                    operation,
-                    CompletionEvent::Dispatch(DispatchEvent::Admitted),
+                    owned,
+                    suspended,
+                    DriverError::InvalidDeviceRequest.ntstatus(),
                 );
                 return;
             }
             Err(error) => {
-                let operation = suspended.resume_after_oplock(owned, error.ntstatus());
-                self.set_ready_operation_event(
-                    index,
-                    operation,
-                    CompletionEvent::Dispatch(DispatchEvent::Admitted),
-                );
+                self.resume_oplock_operation(index, owned, suspended, error.ntstatus());
                 return;
             }
         };
@@ -168,9 +162,13 @@ impl CompletionReactor {
         ));
         #[cfg(not(test))]
         {
+            let cancel = self.cancel_envelopes.get(index).unwrap_or_else(|| {
+                KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
+            });
             let prepared = match OplockEnvelope::try_new(
                 NonNull::from(self),
                 identity,
+                NonNull::from(cancel),
                 check,
                 owned,
                 suspended,
@@ -179,12 +177,7 @@ impl CompletionReactor {
                 Ok(prepared) => prepared,
                 Err(failure) => {
                     let (error, _check, owned, suspended) = failure.into_parts();
-                    let operation = suspended.resume_after_oplock(owned, error.ntstatus());
-                    self.set_ready_operation_event(
-                        index,
-                        operation,
-                        CompletionEvent::Dispatch(DispatchEvent::Admitted),
-                    );
+                    self.resume_oplock_operation(index, owned, suspended, error.ntstatus());
                     return;
                 }
             };
@@ -192,12 +185,7 @@ impl CompletionReactor {
             // cancellation now must leave later cancellation enabled until the IRP is returned.
             if self.cancellation_is_pending(index) {
                 let (_check, owned, suspended) = OplockEnvelope::cancel_before_submit(prepared);
-                let operation = suspended.resume_after_oplock(owned, STATUS_SUCCESS);
-                self.set_ready_operation_event(
-                    index,
-                    operation,
-                    CompletionEvent::Dispatch(DispatchEvent::CancelRequested),
-                );
+                self.resume_oplock_operation(index, owned, suspended, STATUS_SUCCESS);
                 return;
             }
             self.submit_prepared_oplock(index, prepared);
@@ -215,15 +203,10 @@ impl CompletionReactor {
                 self.take_oplock_slot(identity, NonNull::from(envelope.as_ref()));
                 let (owned, suspended, status) =
                     OplockEnvelope::reclaim_immediate(envelope, status);
-                self.restore_oplock_operation(index, owned, suspended, status);
+                self.resume_oplock_operation(index, owned, suspended, status);
             }
-            OplockSubmission::Deferred(mut envelope) => {
+            OplockSubmission::Deferred(envelope) => {
                 self.take_oplock_slot(identity, NonNull::from(envelope.as_ref()));
-                envelope.restore_cancellation(NonNull::from(
-                    self.cancel_envelopes.get(index).unwrap_or_else(|| {
-                        KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-                    }),
-                ));
                 self.publish_slot(identity, Phase::Retry, SlotPayload::OplockRetry(envelope));
                 self.operation_timers
                     .get(index)
@@ -248,19 +231,15 @@ impl CompletionReactor {
         }
     }
 
-    /// Reinstalls driver cancellation only after FsRtl has returned the exact IRP.
-    #[cfg(not(test))]
-    pub(super) fn restore_oplock_operation(
+    /// Returns the driver-owned IRP to its operation with the oplock result. A cancellation that is
+    /// already pending replaces the admission event.
+    pub(super) fn resume_oplock_operation(
         &self,
         index: usize,
-        mut owned: OwnedIrp,
+        owned: OwnedIrp,
         suspended: Box<dyn OplockContinuation>,
         status: NTSTATUS,
     ) {
-        let envelope = self.cancel_envelopes.get(index).unwrap_or_else(|| {
-            KernelWideInconsistency::completion_reactor_state_corruption().bugcheck()
-        });
-        owned.restore_cancel_registration(NonNull::from(envelope));
         let operation = suspended.resume_after_oplock(owned, status);
         self.set_ready_operation_event(
             index,
@@ -425,7 +404,7 @@ impl CompletionReactor {
                 Box::from_raw(envelope.as_ptr())
             };
             let (owned, suspended, status) = OplockEnvelope::reclaim_completed(envelope);
-            self.restore_oplock_operation(index, owned, suspended, status);
+            self.resume_oplock_operation(index, owned, suspended, status);
         }
         progressed
     }

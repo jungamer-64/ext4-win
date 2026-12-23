@@ -606,7 +606,7 @@ impl CompletionReactor {
                     if self.cancellation_is_pending(index) {
                         let (_check, owned, suspended) =
                             OplockEnvelope::cancel_before_submit(envelope);
-                        self.restore_oplock_operation(index, owned, suspended, STATUS_SUCCESS);
+                        self.resume_oplock_operation(index, owned, suspended, STATUS_SUCCESS);
                     } else {
                         self.submit_prepared_oplock(index, envelope);
                     }
