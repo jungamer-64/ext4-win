@@ -49,7 +49,7 @@ function Assert-TaskContract(
         'Settings.RestartCount' = @($definition.Settings.RestartCount, 0)
         'Action.Type' = @($command.Type, 0)
         'Action.Path' = @($command.Path, $executable)
-        'Action.Arguments' = @($command.Arguments, "trim $($uuid.ToString('D'))")
+        'Action.Arguments' = @($command.Arguments, "--uuid $($uuid.ToString('D'))")
         'Trigger.Type' = @($trigger.Type, 3)
         'Trigger.WeeksInterval' = @($trigger.WeeksInterval, 1)
         'Trigger.Enabled' = @($trigger.Enabled, $true)

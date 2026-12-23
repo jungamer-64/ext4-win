@@ -711,16 +711,6 @@ mod tests {
         }
     }
     #[test]
-    fn trim_requires_one_explicit_volume() {
-        assert_eq!(
-            parse(["trim", "X:"].into_iter().map(str::to_owned)),
-            Ok(Command::Trim("X:".to_owned()))
-        );
-        for args in [vec!["trim"], vec!["trim", "X:", "--retry"]] {
-            assert!(parse(args.into_iter().map(str::to_owned)).is_err());
-        }
-    }
-    #[test]
     fn policy_options_are_complete_before_submission() {
         assert_eq!(
             parse(

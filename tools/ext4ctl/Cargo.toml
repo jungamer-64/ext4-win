@@ -1,5 +1,6 @@
 [package]
 name = "ext4ctl"
+default-run = "ext4ctl"
 version = "0.1.0"
 edition = "2024"
 license.workspace = true

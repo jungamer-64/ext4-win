@@ -30,7 +30,7 @@ $source = 'ext4win free-space TRIM'
 
 if ($Action -in @('Register', 'Export')) {
     if ([string]::IsNullOrWhiteSpace($Executable)) {
-        throw 'Register and Export require -Executable with the installed ext4ctl.exe path.'
+        throw 'Register and Export require -Executable with the installed fstrim.exe path.'
     }
     $program = Get-Item -LiteralPath $Executable
     if ($program.PSIsContainer -or $program.Extension -ine '.exe') {
@@ -97,7 +97,7 @@ $trigger.Enabled = $true
 
 $command = $definition.Actions.Create(0) # TASK_ACTION_EXEC; no intervening shell.
 $command.Path = $program.FullName
-$command.Arguments = "trim $uuid"
+$command.Arguments = "--uuid $uuid"
 $command.WorkingDirectory = $program.DirectoryName
 
 if ($Action -eq 'Export') {

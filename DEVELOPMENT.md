@@ -289,19 +289,24 @@ Delivery is best effort and cannot change the I/O outcome.
 
 ### Free-space discard
 
-`trim` requires a writable mount and enabled `SeManageVolumePrivilege`.
+`fstrim <mount-point>` and `fstrim --uuid <ext4-uuid>` require a writable mount and enabled `SeManageVolumePrivilege`.
 A UUID must resolve to exactly one mounted volume. Cancellation, unsupported
 discard or a lower error ends the scan. The reply separates acknowledged
 bytes from bytes with an uncertain outcome. The scan never retries a batch.
 
-For periodic TRIM, build with `cargo build --release --package ext4ctl` and
+For periodic TRIM, build with `cargo build --release --package ext4ctl --bin fstrim` and
 install the executable in a stable directory writable only by administrators
 and SYSTEM. From elevated PowerShell, use the
 [Task Scheduler script](tools/ext4ctl/trim-schedule.ps1).
 
 ```powershell
-.\tools\ext4ctl\trim-schedule.ps1 -Action Register -FilesystemUuid <ext4-uuid> -Executable <installed-ext4ctl.exe>
+.\tools\ext4ctl\trim-schedule.ps1 -Action Register -FilesystemUuid <ext4-uuid> -Executable <installed-fstrim.exe>
 ```
+
+To update a registered task, inspect its definition with `-Action Show`. In Task
+Scheduler edit only the executable action to use the absolute path of `fstrim.exe`,
+its installation directory and arguments `--uuid <ext4-uuid>`. Preserve the
+principal, trigger and task settings. Recheck the saved definition before the next run.
 
 Registration creates a weekly task without replacing an existing task or
 starting a scan. Each run resolves the UUID and starts a fresh scan as SYSTEM.
