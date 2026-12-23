@@ -283,6 +283,27 @@ fn security_components_require_their_own_grant() -> Result<(), DriverError> {
     use ext4_security::SecurityEdit;
     let mode = SecurityEdit::decode(&[0; 17])?;
     let owner = SecurityEdit::decode(&[1, 4, 1, 0, 0, 0])?;
+    let keep = SecurityEdit::decode(&[4])?;
+    assert_eq!(
+        MetadataGrants::from_mask(wdk_sys::WRITE_OWNER).require(&keep),
+        Ok(())
+    );
+    assert_eq!(
+        MetadataGrants::from_mask(wdk_sys::WRITE_DAC).require(&keep),
+        Err(DriverError::AccessDenied)
+    );
+    for (access, expected) in [
+        (0, Err(DriverError::AccessDenied)),
+        (wdk_sys::FILE_READ_DATA, Err(DriverError::AccessDenied)),
+        (wdk_sys::READ_CONTROL, Err(DriverError::AccessDenied)),
+        (wdk_sys::FILE_READ_ATTRIBUTES, Ok(())),
+    ] {
+        assert_eq!(
+            MetadataGrants::from_mask(access)
+                .require_attribute(super::AttributeAccess::ReadLinkTarget),
+            expected
+        );
+    }
     for (access, allowed, denied) in [
         (wdk_sys::WRITE_OWNER, &owner, &mode),
         (wdk_sys::WRITE_DAC, &mode, &owner),

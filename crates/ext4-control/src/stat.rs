@@ -5,6 +5,38 @@ use crate::{Error, field};
 pub const QUERY_POSIX_STAT_FSCTL: u32 = 0x0009_2454;
 /// Eleven little-endian 64-bit words.
 pub const POSIX_STAT_BYTES: usize = 88;
+/// The largest ext4 block is 64 KiB and must also hold the target's terminator.
+pub const MAX_LINK_TARGET_BYTES: usize = 65_535;
+
+/// The original empty-input query retains its exact 88-byte output layout. A link query
+/// returns only the native ext4 target bytes, without Windows path or Unicode conversion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StatQuery {
+    /// Numeric fields for the selected handle.
+    Fields,
+    /// Raw readlink payload, valid only for a handle opened on a native ext4 symlink.
+    LinkTarget,
+}
+
+impl StatQuery {
+    /// Exact input for the buffered control.
+    pub const fn input(self) -> &'static [u8] {
+        match self {
+            Self::Fields => &[],
+            Self::LinkTarget => &[1],
+        }
+    }
+
+    /// # Errors
+    /// Rejects unknown selectors and trailing data.
+    pub fn decode(input: &[u8]) -> Result<Self, Error> {
+        match input {
+            [] => Ok(Self::Fields),
+            [1] => Ok(Self::LinkTarget),
+            _ => Err(Error::MalformedEncoding),
+        }
+    }
+}
 
 /// Identity, permissions, sizes and times from one committed epoch. Times are whole Unix seconds.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -29,7 +61,7 @@ pub struct PosixStat {
     pub modified: i64,
     /// Last metadata change.
     pub changed: i64,
-    /// Creation time, or the change time of an inode without storage for one.
+    /// Creation time, or zero if the inode carries no birth time.
     pub created: i64,
 }
 
@@ -90,6 +122,11 @@ mod tests {
     /// Fails if a field moves, loses its sign or accepts bits outside its width.
     #[test]
     fn stat_wire_contract() {
+        for query in [StatQuery::Fields, StatQuery::LinkTarget] {
+            assert_eq!(StatQuery::decode(query.input()), Ok(query));
+        }
+        assert!(StatQuery::decode(&[0]).is_err());
+        assert!(StatQuery::decode(&[1, 0]).is_err());
         let stat = PosixStat {
             inode: 12,
             mode: 0o100_000,

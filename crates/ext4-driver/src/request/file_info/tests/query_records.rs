@@ -16,6 +16,19 @@ use crate::request::file_info::test_support::*;
 use alloc::vec;
 
 #[test]
+fn posix_birth_time_is_zero_only_when_missing() -> Result<(), DriverError> {
+    let mut metadata = test_metadata(super::FileMetadataKind::File)
+        .ok_or(DriverError::InternalInvariantViolation)?;
+    let stamp = Ext4Timestamp::from_seconds(164);
+    for (birth, expected) in [(Some(Ext4Timestamp::from_seconds(-9)), -9), (None, 0)] {
+        metadata.times = Ext4Times::new(stamp, stamp, stamp, birth);
+        let stat = metadata.linux_stat(crate::kernel::stream::StreamSizes::EMPTY)?;
+        assert_eq!((stat.changed, stat.created), (164, expected));
+    }
+    Ok(())
+}
+
+#[test]
 fn large_file_information_preserves_eof_and_inode_allocation_size() {
     let metadata = test_metadata(super::FileMetadataKind::File);
     assert!(metadata.is_some());

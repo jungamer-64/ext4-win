@@ -732,7 +732,7 @@ impl FileMetadata {
     /// Only a file's stream can be ahead of its inode; other payload sizes are the inode's own.
     /// # Errors
     /// Returns invalid buffer size for a stream length outside the unsigned byte range.
-    fn linux_stat(
+    pub(super) fn linux_stat(
         &self,
         streams: crate::kernel::stream::StreamSizes,
     ) -> DriverResult<ext4_control::stat::PosixStat> {
@@ -761,8 +761,7 @@ impl FileMetadata {
             created: self
                 .times
                 .created()
-                .unwrap_or(self.times.changed())
-                .seconds(),
+                .map_or(0, ext4_core::Ext4Timestamp::seconds),
         })
     }
 }
@@ -1129,7 +1128,8 @@ pub(crate) fn query_stat(
 }
 
 /// Reports the inode as Linux `stat` does, from one read epoch. The descriptor of every inode
-/// already exposes its owner and permissions, so the handle needs no particular grant.
+/// already exposes its owner and permissions, so numeric fields need no particular grant.
+/// Raw target bytes require a linked symlink handle with FILE_READ_ATTRIBUTES.
 /// # Errors
 /// Rejects malformed buffers and propagates metadata or output admission failures.
 pub(crate) fn query_posix_stat(
@@ -1137,21 +1137,47 @@ pub(crate) fn query_posix_stat(
     read: &mut ext4_core::EpochReadPass<'_, '_, '_>,
     volume: &MountedVolumeAccess<'_>,
 ) -> DriverResult<IrpCompletion> {
-    let (node, streams) = request.with_active(|active| {
+    use ext4_control::stat::StatQuery;
+    let (query, node, streams) = request.with_active(|active| {
         let current = active.current_stack()?;
-        if !current
-            .file_system_control()?
-            .input_buffer_length()
-            .is_empty()
-        {
-            return Err(DriverError::InvalidParameter);
-        }
+        let stack = current.file_system_control()?;
+        let query = StatQuery::decode(active.buffered_input(stack.input_buffer_length())?)
+            .map_err(|_| DriverError::InvalidParameter)?;
         let opened = OpenedObject::decode(current.file_object()?)?;
-        Ok((
+        if query == StatQuery::LinkTarget {
+            opened.require_linked()?;
+            opened.require_attribute_access(crate::state::AttributeAccess::ReadLinkTarget)?;
+        }
+        Ok::<_, DriverError>((
+            query,
             OpenedInode::select(&opened, volume)?,
             opened.file_control_block().stream_sizes()?,
         ))
     })?;
+    if query == StatQuery::LinkTarget {
+        let OpenedInode::Linked(NodeId::Symlink(id)) = node else {
+            return Err(DriverError::InvalidParameter);
+        };
+        let size = read.load_symlink(id)?.size().to_usize()?;
+        if size > ext4_control::stat::MAX_LINK_TARGET_BYTES {
+            return Err(DriverError::InvalidBufferSize);
+        }
+        let length = request.with_active(|active| {
+            active
+                .current_stack()?
+                .file_system_control()?
+                .output_buffer_length()
+                .prefix(size)
+        })?;
+        let target = read.read_symlink(id)?;
+        if target.len() != size {
+            return Err(DriverError::InvalidBufferSize);
+        }
+        return request.with_active(|active| {
+            memory::copy_exact(active.buffered_output(length)?, &target)?;
+            IrpCompletion::from_usize(size)
+        });
+    }
     let metadata: FileMetadata = {
         let (inode, xattrs) = node.observe(read)?.into_parts();
         WindowsNodeMetadata::from_ext4(inode, &xattrs)?.into()

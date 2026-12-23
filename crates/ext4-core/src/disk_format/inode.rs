@@ -1028,12 +1028,22 @@ impl SymlinkTarget {
     /// Returns `InvalidName` for an empty target, embedded NUL or a length beyond the low
     /// 32-bit size field. Copying a valid target into owned storage can also fail.
     pub fn new(bytes: &[u8]) -> Result<Self> {
-        if bytes.is_empty() || bytes.contains(&0) || u32::try_from(bytes.len()).is_err() {
+        if !Self::valid_bytes(bytes) {
             return Err(Error::InvalidName);
         }
         Ok(Self {
             bytes: memory::copied_slice(bytes)?,
         })
+    }
+
+    /// The on-disk i_size excludes the terminator; both must fit in the same block.
+    pub(crate) const fn fits_block(len: usize, block_bytes: usize) -> bool {
+        len != 0 && len < block_bytes
+    }
+
+    /// Native link targets are bytes, not necessarily UTF-8, but cannot contain the terminator.
+    pub(crate) fn valid_bytes(bytes: &[u8]) -> bool {
+        !bytes.is_empty() && !bytes.contains(&0) && u32::try_from(bytes.len()).is_ok()
     }
 
     /// Returns the raw target bytes.
@@ -2353,6 +2363,21 @@ fn parse_times(raw: &[u8]) -> Result<Ext4Times> {
     reason = "assertion failures belong to the test harness while fallible fixture setup propagates through `?`"
 )]
 mod tests {
+    /// The largest target leaves its terminator inside this filesystem's block.
+    #[test]
+    fn native_link_targets_fit_the_mounted_geometry() {
+        use super::SymlinkTarget;
+        for block in [1024, 4096, 65536] {
+            assert!(!SymlinkTarget::fits_block(0, block));
+            assert!(SymlinkTarget::fits_block(block - 1, block));
+            assert!(!SymlinkTarget::fits_block(block, block));
+            assert!(!SymlinkTarget::fits_block(block + 1, block));
+        }
+        assert!(!SymlinkTarget::valid_bytes(b""));
+        assert!(!SymlinkTarget::valid_bytes(b"a\0b"));
+        assert!(SymlinkTarget::valid_bytes(b"../\xff//a\n"));
+    }
+
     #[test]
     fn directory_link_accounting_preserves_uncounted_state() -> crate::Result<()> {
         use super::DirectoryLinkEncoding;

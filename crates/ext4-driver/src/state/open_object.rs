@@ -1006,6 +1006,8 @@ pub(super) struct OpenedHandleState {
 
 /// Each operation requires its own grant on the opened object.
 pub(crate) enum AttributeAccess {
+    /// Read native symlink metadata without permission to open its referent.
+    ReadLinkTarget,
     /// List and read public attributes.
     ReadUser,
     /// Apply a single public user edit.
@@ -1028,6 +1030,7 @@ impl MetadataGrants {
             mask & (wdk_sys::WRITE_DAC
                 | wdk_sys::WRITE_OWNER
                 | wdk_sys::READ_CONTROL
+                | wdk_sys::FILE_READ_ATTRIBUTES
                 | wdk_sys::FILE_READ_EA
                 | wdk_sys::FILE_WRITE_EA),
         )
@@ -1041,6 +1044,24 @@ impl MetadataGrants {
             ext4_security::SecurityEdit::Ownership(_) => wdk_sys::WRITE_OWNER,
         };
         if self.0 & required == 0 {
+            return Err(DriverError::AccessDenied);
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// The exact open must grant all requested attribute or ACL rights.
+    pub(super) fn require_attribute(self, access: AttributeAccess) -> DriverResult<()> {
+        use AttributeAccess as Access;
+        let required = match access {
+            Access::ReadLinkTarget => wdk_sys::FILE_READ_ATTRIBUTES,
+            Access::ReadUser => wdk_sys::FILE_READ_EA,
+            Access::WriteUser => wdk_sys::FILE_WRITE_EA,
+            Access::ReadAcl => wdk_sys::READ_CONTROL,
+            Access::WriteAcl => wdk_sys::WRITE_DAC | wdk_sys::READ_CONTROL,
+            Access::WriteProject => wdk_sys::WRITE_DAC,
+        };
+        if self.0 & required != required {
             return Err(DriverError::AccessDenied);
         }
         Ok(())
@@ -1544,18 +1565,10 @@ impl<'owner> OpenedObject<'owner> {
     /// # Errors
     /// Fails when the selected namespace or direction was not authorized at open.
     pub(crate) fn require_attribute_access(&self, access: AttributeAccess) -> DriverResult<()> {
-        use AttributeAccess as Access;
-        let required = match access {
-            Access::ReadUser => wdk_sys::FILE_READ_EA,
-            Access::WriteUser => wdk_sys::FILE_WRITE_EA,
-            Access::ReadAcl => wdk_sys::READ_CONTROL,
-            Access::WriteAcl => wdk_sys::WRITE_DAC | wdk_sys::READ_CONTROL,
-            Access::WriteProject => wdk_sys::WRITE_DAC,
-        };
-        if self.handle().state.metadata_grants.0 & required != required {
-            return Err(DriverError::AccessDenied);
-        }
-        Ok(())
+        self.handle()
+            .state
+            .metadata_grants
+            .require_attribute(access)
     }
 
     /// Requires the grant captured on this particular open, even for a privileged requestor.

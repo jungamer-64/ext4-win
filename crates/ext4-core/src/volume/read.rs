@@ -27,7 +27,7 @@ use crate::disk_format::group::{
 };
 use crate::disk_format::inode::{
     DirectoryStorageKind, Ext4Security, FileOffset, FileSize, Inode, InodeId, InodeKind,
-    InodeStorage, ReadBytes,
+    InodeStorage, ReadBytes, SymlinkTarget,
 };
 use crate::disk_format::name::{Ext4Name, NameKey, NameSemantics};
 use crate::disk_format::superblock::{
@@ -772,29 +772,38 @@ impl EpochReadView<'_, '_> {
     /// Copies a fast symlink from the inode or reads its mapped target from offset zero.
     ///
     /// # Errors
-    /// Rejects unsupported payload protection. Size conversion, inline bounds, target
-    /// allocation and mapped reads can fail.
+    /// Rejects unsupported protection and a target that is empty, contains NUL, or leaves no
+    /// room for a terminator in this filesystem's block. Allocation and mapped reads can fail.
     pub(super) fn read_symlink(&mut self, symlink: &SymlinkNode) -> Result<Vec<u8>> {
         self.reject_unsupported_protected_payload_access(symlink.inode())?;
         let len = symlink.size().to_usize()?;
-        if let Ok(inline) = symlink.inode().fast_symlink() {
-            return memory::copied_slice(inline.prefix(symlink.size())?);
-        }
         let block_size = self.superblock.block_size();
-        if len != 0
-            && len <= MAX_READ_WINDOW_BYTES
-            && symlink.size().bytes() <= u64::from(block_size.bytes())
+        let block_bytes =
+            usize::try_from(block_size.bytes()).map_err(|_| Error::ArithmeticOverflow)?;
+        if !SymlinkTarget::fits_block(len, block_bytes) {
+            return Err(Error::InvalidInode);
+        }
+        let target = if let Ok(inline) = symlink.inode().fast_symlink() {
+            memory::copied_slice(inline.prefix(symlink.size())?)?
+        } else if len <= MAX_READ_WINDOW_BYTES
             && self.device.exact_reads_are_passthrough()
             && let InodeStorage::Extents(root) = symlink.inode().storage()
             && let Some(block) = ExtentMappingCursor::single_initialized_root_origin(root)
         {
             // At logical zero the stream would read just this prefix, not the block's padding.
-            return self
-                .device
-                .read_copied_exact_unstamped(len, || block_size.offset_of(block));
+            self.device
+                .read_copied_exact_unstamped(len, || block_size.offset_of(block))?
+        } else {
+            let mut target = memory::repeated_vec(0_u8, len)?;
+            let read = self.read_inode_data(symlink.inode(), FileOffset::ZERO, &mut target)?;
+            if read.as_usize() != len {
+                return Err(Error::InvalidInode);
+            }
+            target
+        };
+        if !SymlinkTarget::valid_bytes(&target) {
+            return Err(Error::InvalidInode);
         }
-        let mut target = memory::repeated_vec(0_u8, len)?;
-        let _bytes_read = self.read_inode_data(symlink.inode(), FileOffset::ZERO, &mut target)?;
         Ok(target)
     }
 

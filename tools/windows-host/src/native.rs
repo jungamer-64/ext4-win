@@ -2913,7 +2913,7 @@ pub use attributes::{
     read_acl, user_attributes,
 };
 mod stat;
-pub use stat::posix_stat;
+pub use stat::{posix_stat, posix_stat_with_target};
 mod directory;
 pub use directory::{
     DirectoryControlError, DirectoryControlState, inode_attributes,

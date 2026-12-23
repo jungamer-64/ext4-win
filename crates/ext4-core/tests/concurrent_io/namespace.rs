@@ -1758,6 +1758,36 @@ fn symlink_names_share_storage_until_the_final_unlink() -> Result<()> {
 }
 
 #[test]
+fn readlink_keeps_raw_spelling_without_looking_up_a_referent() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    for bytes in [
+        b"../missing//a\\b'\xff".as_slice(),
+        b"long/dangling-destination/with-original-components//and-a-literal-quote-'\xfe",
+    ] {
+        let target = SymlinkTarget::new(bytes)?;
+        let name = Ext4Name::new(if bytes.len() < 60 { b"fast" } else { b"mapped" })?;
+        let link = fixture.mutate(|pass| {
+            let root = pass.directory(DirectoryNodeId::ROOT)?;
+            Ok(pass
+                .create_symlink(
+                    root,
+                    &name,
+                    &target,
+                    NewSymlinkMetadata::new(namespace_owner(), Ext4Permissions::new(0o777)?),
+                )?
+                .id())
+        })?;
+        fixture.remount()?;
+        fixture.read(|pass| {
+            assert_eq!(pass.load_symlink(link)?.size().to_usize()?, bytes.len());
+            assert_eq!(pass.read_symlink(link)?, bytes);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn long_symlink_orders_one_zero_terminated_block_before_publication() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let target = SymlinkTarget::new(&[b'x'; 4095])?;

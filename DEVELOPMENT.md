@@ -501,3 +501,14 @@ Use `--passwd FILE` and `--group FILE` to select Linux name databases for
 each component. An unknown name in a selected file fails without falling
 back to Windows. A trailing colon selects the primary GID from `--passwd`.
 None of these lookups changes the caller's access token.
+
+`stat -c %N` quotes the Unicode operand and, on an undereferenced native ext4
+symlink, its stored target. Unlike the Windows reparse buffer, this preserves
+slashes and does not replace invalid UTF-8 bytes. The CLI uses default shell
+escaping, not the locale or GNU `QUOTING_STYLE` environment. Reading the target
+requires the matching driver and read-attributes access on the link, not access
+to its referent. `%W` is zero for an inode without a stored birth time; this is
+separate from the creation-time fallback in Windows file-information records.
+Without a format option the File line writes the name and link target literally.
+For a non-UTF-8 target, redirect stdout to preserve its bytes or use `-c %N`
+for text suitable for the Windows console.

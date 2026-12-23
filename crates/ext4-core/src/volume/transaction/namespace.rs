@@ -549,10 +549,11 @@ impl MutationResolvePass<'_, '_, '_> {
         metadata: NewSymlinkMetadata,
     ) -> Result<TransactionSymlink> {
         self.edit(|pass| {
-            if target.bytes().len()
-                >= usize::try_from(pass.mutation.volume.superblock.block_size().bytes())
-                    .map_err(|_| Error::ArithmeticOverflow)?
-            {
+            if !SymlinkTarget::fits_block(
+                target.bytes().len(),
+                usize::try_from(pass.mutation.volume.superblock.block_size().bytes())
+                    .map_err(|_| Error::ArithmeticOverflow)?,
+            ) {
                 return Err(Error::InvalidName);
             }
             pass.ensure_child_absent(parent.inode(), name)?;
