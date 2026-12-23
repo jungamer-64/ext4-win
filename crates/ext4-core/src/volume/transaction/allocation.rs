@@ -34,14 +34,14 @@ use crate::memory;
 use crate::memory::FallibleVec;
 #[cfg(test)]
 use crate::protection::fscrypt::FscryptKeySet;
-#[cfg(test)]
-use crate::volume::block_group::ClusterReferenceIndex;
 use crate::volume::block_group::{
     BitmapBitState, ClusterBitmapPosition, InodeBitmapPosition, cluster_bitmap_bit_state,
-    free_bitmap_bits, inode_bitmap_bit_state, materialize_uninitialized_block_bitmap,
-    materialize_uninitialized_inode_bitmap, read_group_metadata_layouts, set_cluster_bitmap_bit,
-    set_inode_bitmap_bit,
+    cluster_coverage, free_bitmap_bits, free_used_bitmap_range, inode_bitmap_bit_state,
+    materialize_uninitialized_block_bitmap, materialize_uninitialized_inode_bitmap,
+    read_group_metadata_layouts, set_cluster_bitmap_bit, set_inode_bitmap_bit,
 };
+#[cfg(test)]
+use crate::volume::block_group::{ClusterReferenceDeltas, ClusterReferenceIndex};
 use crate::volume::inode_record::{AllocatedInodeRecord, RawInodeRecord};
 #[cfg(test)]
 use crate::volume::session::CommittedEpoch;
@@ -796,7 +796,7 @@ mod tests {
     #[test]
     fn single_recovery_add_protects_only_the_intersecting_clusters() -> Result<()> {
         use crate::disk_format::journal::fast_commit::LogicalRange;
-        let ordinary = two_group_epoch(0)?.superblock;
+        let ordinary = two_group_epoch(0, &[])?.superblock;
         let bigalloc = super::super::allocation_range_tests::bigalloc_geometry()?;
         let inode = InodeId::try_from(12)?;
         for (superblock, physical, length, first, end) in [
@@ -966,11 +966,22 @@ mod tests {
     }
 
     /// Builds a writable two-group epoch with `free_inodes` advertised in the superblock.
-    /// The shared cluster index starts empty so the scan has no prior file charges.
+    /// `owned` lists committed `start..end` cluster intervals with their reference counts.
     ///
     /// # Errors
     /// Returns geometry encoding or admission errors, or failure to create the index or mount ID.
-    fn two_group_epoch(free_inodes: u32) -> Result<CommittedEpoch> {
+    fn two_group_epoch(free_inodes: u32, owned: &[(u64, u64, i32)]) -> Result<CommittedEpoch> {
+        let mut clusters = ClusterReferenceIndex::empty_fixture();
+        for (start, end, count) in owned.iter().copied() {
+            let mut added = ClusterReferenceDeltas::new();
+            added.record(
+                &clusters,
+                ClusterAddress::new(start),
+                ClusterAddress::new(end),
+                count,
+            )?;
+            clusters = clusters.with_deltas(&added)?;
+        }
         let mut primary = [0_u8; 1024];
         for (offset, value) in [
             (0, 256),
@@ -996,14 +1007,167 @@ mod tests {
         Ok(CommittedEpoch::initial(
             superblock,
             FscryptKeySet::empty(),
-            Some(
-                ext4_shared::Shared::try_new(ClusterReferenceIndex::empty_fixture())
-                    .map_err(memory::shared_failure)?,
-            ),
+            Some(ext4_shared::Shared::try_new(clusters).map_err(memory::shared_failure)?),
             crate::MountAccess::ReadWrite,
             super::super::super::session::MountIdentity::new()?,
             None,
         ))
+    }
+
+    /// Drives `run` over the two-group volume, answering descriptor and bitmap reads.
+    /// Bitmaps are fully used except for the listed free clusters. Returns the pass result
+    /// and the offsets of the lower reads.
+    ///
+    /// # Errors
+    /// Propagates fixture encoding and transcript failures; the outcome of `run` is returned
+    /// separately.
+    fn drive_two_groups(
+        epoch: &CommittedEpoch,
+        free: &[u64],
+        mut run: impl FnMut(&mut MetadataMutation<'_, '_>) -> Result<()>,
+    ) -> Result<(Result<()>, Vec<u64>)> {
+        let mut transcript = StorageTranscript::new(
+            StorageTarget::Filesystem,
+            DeviceLength::from_bytes(16385 * 1024),
+        );
+        let mut reads = Vec::new();
+        loop {
+            let view = EpochReadView::committed(OperationDevice::new(&mut transcript), epoch);
+            let mut mutation = MetadataMutation::begin(
+                view,
+                AllocationExclusionSource::Discard(
+                    super::super::super::trim::AllocationExclusions::unreserved(),
+                ),
+            );
+            let result = run(&mut mutation);
+            drop(mutation);
+            if result != Err(Error::OperationSuspended) {
+                return Ok((result, reads));
+            }
+            let mut request = transcript.take_pending_request()?;
+            let StorageRequest::Read { offset, buffer, .. } = &mut request else {
+                return Err(Error::DeviceIo);
+            };
+            reads.try_push(offset.get())?;
+            let group = match offset.get() {
+                2048 => {
+                    for (at, block) in [(0, 3), (4, 4), (8, 5), (32, 8195), (36, 8196), (40, 8197)]
+                    {
+                        put_le_u32(buffer, DiskOffset::new(at), block)?;
+                    }
+                    None
+                }
+                3072 => Some(0),
+                GROUP_ONE_BITMAP => Some(1),
+                _ => return Err(Error::DeviceIo),
+            };
+            if let Some(group) = group {
+                buffer.fill(0xff);
+                for cluster in free.iter().copied() {
+                    let position = ClusterBitmapPosition::from_cluster(
+                        &epoch.superblock,
+                        ClusterAddress::new(cluster),
+                    )?;
+                    if position.group().as_u32() == group {
+                        set_cluster_bitmap_bit(buffer, position, BitmapBitState::Free)?;
+                    }
+                }
+            }
+            let count = request.byte_count();
+            transcript.complete(StorageCompletion::success(
+                CompletedStorageTransfer::from_request(request),
+                count,
+            ))?;
+        }
+    }
+
+    /// Byte offset of the second group's block bitmap in the two-group volume.
+    const GROUP_ONE_BITMAP: u64 = 8195 * 1024;
+
+    /// Releases an extent suffix across a group boundary while other owners keep a middle
+    /// interval, then releases those owners and compares each bitmap bit.
+    ///
+    /// # Errors
+    /// Propagates fixture, storage replay and release failures.
+    ///
+    /// # Panics
+    /// Fails if a retained cluster is freed, a released one stays used or a counter differs.
+    #[test]
+    fn extent_release_frees_each_unshared_cluster_across_groups() -> Result<()> {
+        // Block N belongs to cluster N - 1 in this volume.
+        let epoch = two_group_epoch(0, &[(8000, 8400, 1), (8100, 8110, 1)])?;
+        let release = |mutation: &mut MetadataMutation<'_, '_>, first, len, keep| {
+            mutation.free_extent(
+                Extent::initialized(
+                    LogicalBlock::try_from(0_u64)?,
+                    ExtentLength::new(len)?,
+                    BlockAddress::new(first),
+                ),
+                keep,
+            )
+        };
+        let (result, reads) = drive_two_groups(&epoch, &[], |mutation| {
+            release(mutation, 8051, 300, 10)?;
+            for (shared_released, freed) in [(false, 280), (true, 290)] {
+                if shared_released {
+                    release(mutation, 8101, 10, 0)?;
+                }
+                assert_eq!(mutation.primary.clusters.as_i64(), freed);
+                for cluster in 0..16384_u64 {
+                    let position = ClusterBitmapPosition::from_cluster(
+                        &epoch.superblock,
+                        ClusterAddress::new(cluster),
+                    )?;
+                    let bitmap = mutation
+                        .block_bitmap_updates
+                        .iter()
+                        .find(|image| image.block.get() == if cluster < 8192 { 3 } else { 8195 })
+                        .ok_or(Error::InvalidSuperblock)?;
+                    let released = (8060..8350).contains(&cluster)
+                        && (shared_released || !(8100..8110).contains(&cluster));
+                    let expected = if released {
+                        BitmapBitState::Free
+                    } else {
+                        BitmapBitState::Used
+                    };
+                    assert_eq!(cluster_bitmap_bit_state(&bitmap.bytes, position)?, expected);
+                }
+            }
+            assert_eq!(mutation.cluster_deltas.touched_clusters()?, 290);
+            // The last reference is gone, so releasing any part again must not underflow.
+            assert_eq!(
+                release(mutation, 8101, 1, 0),
+                Err(Error::ClusterReferenceConflict)
+            );
+            Ok(())
+        })?;
+        result?;
+        assert_eq!(reads, [2048, 3072, GROUP_ONE_BITMAP]);
+        Ok(())
+    }
+
+    /// A committed owner whose bitmap bit is already free contradicts the mounted ownership.
+    ///
+    /// # Errors
+    /// Propagates fixture and storage replay failures.
+    ///
+    /// # Panics
+    /// Fails if the inconsistent interval is accepted.
+    #[test]
+    fn extent_release_rejects_a_cluster_already_free_in_the_bitmap() -> Result<()> {
+        let epoch = two_group_epoch(0, &[(8180, 8210, 1)])?;
+        let (result, _) = drive_two_groups(&epoch, &[8200], |mutation| {
+            mutation.free_extent(
+                Extent::initialized(
+                    LogicalBlock::try_from(0_u64)?,
+                    ExtentLength::new(30)?,
+                    BlockAddress::new(8181),
+                ),
+                0,
+            )
+        })?;
+        assert_eq!(result, Err(Error::ClusterReferenceConflict));
+        Ok(())
     }
 
     /// Allocates consecutive inodes from one group and verifies their generation reads.
@@ -1017,7 +1181,7 @@ mod tests {
     fn consecutive_inode_allocations_use_the_selected_groups_table() -> Result<()> {
         const BITMAP: u64 = 8196 * 1024;
         const TABLE: u64 = 8197 * 1024;
-        let epoch = two_group_epoch(128)?;
+        let epoch = two_group_epoch(128, &[])?;
         let reads = DescriptorReads::default();
         let mut transcript = StorageTranscript::new(
             StorageTarget::Filesystem,
@@ -1107,7 +1271,7 @@ mod tests {
     #[test]
     fn allocation_past_full_initialized_group_keeps_only_a_dependency() -> Result<()> {
         const NEXT_BITMAP_OFFSET: u64 = 8195 * 1024;
-        let epoch = two_group_epoch(0)?;
+        let epoch = two_group_epoch(0, &[])?;
         let mut transcript = StorageTranscript::new(
             StorageTarget::Filesystem,
             DeviceLength::from_bytes(16385 * 1024),

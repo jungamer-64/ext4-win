@@ -643,6 +643,71 @@ pub(super) fn set_inode_bitmap_bit(
     set_bitmap_bit(bytes, position.bit(), state)
 }
 
+/// Locates the bytes holding the half-open bit interval `first..end`.
+/// # Errors
+/// Rejects empty/reversed intervals.
+fn bitmap_byte_range(first: u32, end: u32) -> Result<core::ops::Range<usize>> {
+    if first >= end {
+        return Err(Error::InvalidClusterGeometry);
+    }
+    let first_byte = usize::try_from(first / 8).map_err(|_| Error::ArithmeticOverflow)?;
+    let end_byte = usize::try_from(end.div_ceil(8)).map_err(|_| Error::ArithmeticOverflow)?;
+    Ok(first_byte..end_byte)
+}
+
+/// Selects the bits of `first..end` within one byte of its `len`-byte range.
+/// # Errors
+/// Reports a shift outside the byte width.
+fn bitmap_byte_mask(offset: usize, len: usize, first: u32, end: u32) -> Result<u8> {
+    let mut mask = u8::MAX;
+    if offset == 0 {
+        mask &= u8::MAX
+            .checked_shl(first % 8)
+            .ok_or(Error::ArithmeticOverflow)?;
+    }
+    if offset.checked_add(1) == Some(len) && !end.is_multiple_of(8) {
+        mask &= u8::MAX
+            .checked_shr(
+                8_u32
+                    .checked_sub(end % 8)
+                    .ok_or(Error::ArithmeticOverflow)?,
+            )
+            .ok_or(Error::ArithmeticOverflow)?;
+    }
+    Ok(mask)
+}
+
+/// Validates exactly the requested half-open bit interval, including partial edge bytes.
+/// # Errors
+/// Rejects empty/reversed ranges, truncated bitmaps, and any free covered bit.
+pub(super) fn require_used_bitmap_range(bytes: &[u8], first: u32, end: u32) -> Result<()> {
+    let selected = bytes
+        .get(bitmap_byte_range(first, end)?)
+        .ok_or(Error::InvalidClusterGeometry)?;
+    for (offset, byte) in selected.iter().copied().enumerate() {
+        let mask = bitmap_byte_mask(offset, selected.len(), first, end)?;
+        if byte & mask != mask {
+            return Err(Error::ClusterReferenceConflict);
+        }
+    }
+    Ok(())
+}
+
+/// Frees a half-open bit interval that is entirely used; a rejected interval is unchanged.
+/// # Errors
+/// Rejects empty/reversed ranges, truncated bitmaps, and any bit that is already free.
+pub(super) fn free_used_bitmap_range(bytes: &mut [u8], first: u32, end: u32) -> Result<()> {
+    require_used_bitmap_range(bytes, first, end)?;
+    let selected = bytes
+        .get_mut(bitmap_byte_range(first, end)?)
+        .ok_or(Error::InvalidClusterGeometry)?;
+    let len = selected.len();
+    for (offset, byte) in selected.iter_mut().enumerate() {
+        *byte &= !bitmap_byte_mask(offset, len, first, end)?;
+    }
+    Ok(())
+}
+
 /// Returns the first physical block in a block group.
 /// # Errors
 ///

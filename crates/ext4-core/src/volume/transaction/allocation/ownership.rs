@@ -49,47 +49,101 @@ impl MetadataMutation<'_, '_> {
         &mut self,
         block: BlockAddress,
     ) -> Result<()> {
-        let cluster = self.volume.superblock.cluster_of_block(block)?;
-        self.record_cluster_reference_delta(cluster, -1)?;
-        self.release_block_images(block);
-        if self.staged_cluster_reference_count(cluster)? == 0 {
-            self.free_cluster(cluster)?;
+        let end = block
+            .get()
+            .checked_add(1)
+            .ok_or(Error::ArithmeticOverflow)?;
+        self.release_blocks(block..BlockAddress::new(end))
+    }
+
+    /// Releases one reference per block and frees every cluster left without an owner.
+    /// The cost follows ownership intervals and block groups, not the number of blocks.
+    /// # Errors
+    ///
+    /// Rejects an empty or out-of-volume range, missing ownership and a cluster whose bitmap bit
+    /// is already free. Bitmap reads, accounting overflow and allocation can also fail.
+    fn release_blocks(&mut self, blocks: core::ops::Range<BlockAddress>) -> Result<()> {
+        for coverage in cluster_coverage(&self.volume.superblock, blocks.clone())? {
+            let count = i32::try_from(coverage.blocks).map_err(|_| Error::ArithmeticOverflow)?;
+            self.cluster_deltas.record(
+                self.volume.committed_clusters()?,
+                coverage.start,
+                coverage.end,
+                count.checked_neg().ok_or(Error::ArithmeticOverflow)?,
+            )?;
+        }
+        self.release_block_images(&blocks);
+        for coverage in cluster_coverage(&self.volume.superblock, blocks)? {
+            let mut cluster = coverage.start;
+            while cluster < coverage.end {
+                let (stop, staged) = self.cluster_deltas.segment(cluster, coverage.end);
+                let (stop, committed) = self.volume.committed_clusters()?.segment(cluster, stop);
+                let remaining = i32::try_from(committed)
+                    .map_err(|_| Error::ArithmeticOverflow)?
+                    .checked_add(staged)
+                    .ok_or(Error::ArithmeticOverflow)?;
+                if remaining == 0 {
+                    self.free_clusters(cluster, stop)?;
+                }
+                cluster = stop;
+            }
         }
         Ok(())
     }
 
-    /// Clears one cluster bitmap bit and records the affected accounting deltas.
+    /// Clears a cluster interval in each group bitmap and records its accounting deltas.
     /// # Errors
     ///
-    /// Returns an error when the cluster is not currently allocated, its bitmap cannot be staged, or
+    /// Returns an error when any cluster is not currently allocated, a bitmap cannot be staged, or
     /// free-cluster counters overflow.
-    pub(in crate::volume::transaction) fn free_cluster(
-        &mut self,
-        cluster: ClusterAddress,
-    ) -> Result<()> {
+    fn free_clusters(&mut self, start: ClusterAddress, end: ClusterAddress) -> Result<()> {
         self.released_storage = true;
-        let position = ClusterBitmapPosition::from_cluster(&self.volume.superblock, cluster)?;
-        let group = position.group();
-        let descriptor = BlockGroupDescriptor::read_from(
-            &mut self.volume.device,
-            &self.volume.superblock,
-            group,
-        )?;
-        let bitmap_index = self.ensure_block_bitmap_update(group, &descriptor)?;
-        let bitmap = self
-            .block_bitmap_updates
-            .get_mut(bitmap_index)
-            .ok_or(Error::InvalidSuperblock)?;
-        if cluster_bitmap_bit_state(bitmap.bytes.as_slice(), position)? == BitmapBitState::Used {
-            set_cluster_bitmap_bit(bitmap.bytes.as_mut_slice(), position, BitmapBitState::Free)?;
-            self.allocation_cursor = None;
-            self.record_group_free_clusters_delta(group, FreeClusterDelta::from_i64(1))?;
-
-            self.zero_retired_cluster(cluster)?;
-            Ok(())
-        } else {
-            Err(Error::ClusterReferenceConflict)
+        self.allocation_cursor = None;
+        let mut cluster = start;
+        while cluster < end {
+            let position = ClusterBitmapPosition::from_cluster(&self.volume.superblock, cluster)?;
+            let group = position.group();
+            let in_group = self
+                .volume
+                .superblock
+                .clusters_in_group(group)?
+                .checked_sub(position.bit())
+                .ok_or(Error::InvalidClusterGeometry)?;
+            let remaining = end
+                .get()
+                .checked_sub(cluster.get())
+                .ok_or(Error::ArithmeticOverflow)?;
+            // A remainder too wide for a group-local count is bounded by the group itself.
+            let count = u32::try_from(remaining).map_or(in_group, |count| count.min(in_group));
+            let descriptor = BlockGroupDescriptor::read_from(
+                &mut self.volume.device,
+                &self.volume.superblock,
+                group,
+            )?;
+            let bitmap_index = self.ensure_block_bitmap_update(group, &descriptor)?;
+            let bitmap = self
+                .block_bitmap_updates
+                .get_mut(bitmap_index)
+                .ok_or(Error::InvalidSuperblock)?;
+            let bit_end = position
+                .bit()
+                .checked_add(count)
+                .ok_or(Error::ArithmeticOverflow)?;
+            free_used_bitmap_range(&mut bitmap.bytes, position.bit(), bit_end)?;
+            self.record_group_free_clusters_delta(
+                group,
+                FreeClusterDelta::from_i64(i64::from(count)),
+            )?;
+            let stop = ClusterAddress::new(
+                cluster
+                    .get()
+                    .checked_add(u64::from(count))
+                    .ok_or(Error::ArithmeticOverflow)?,
+            );
+            self.zero_retired_clusters(cluster, stop)?;
+            cluster = stop;
         }
+        Ok(())
     }
 
     /// Frees the suffix of an extent after `keep_len` blocks.
@@ -102,27 +156,16 @@ impl MetadataMutation<'_, '_> {
         extent: Extent,
         keep_len: u16,
     ) -> Result<()> {
-        let start = u64::from(keep_len);
-        let len = extent.len().as_u64();
-        let physical_start = extent
-            .physical_start()
-            .get()
-            .checked_add(start)
+        let physical = extent.physical_start().get();
+        let start = physical
+            .checked_add(u64::from(keep_len))
             .ok_or(Error::ArithmeticOverflow)?;
-        for offset in start..len {
-            let block = BlockAddress::new(
-                extent
-                    .physical_start()
-                    .get()
-                    .checked_add(offset)
-                    .ok_or(Error::ArithmeticOverflow)?,
-            );
-            self.release_cluster_reference(block)?;
+        let end = physical
+            .checked_add(extent.len().as_u64())
+            .ok_or(Error::ArithmeticOverflow)?;
+        if start >= end {
+            return Ok(());
         }
-        if physical_start > extent.physical_start().get() || keep_len == 0 {
-            Ok(())
-        } else {
-            Err(Error::ArithmeticOverflow)
-        }
+        self.release_blocks(BlockAddress::new(start)..BlockAddress::new(end))
     }
 }

@@ -139,33 +139,56 @@ impl MetadataMutation<'_, '_> {
     }
 
     /// Journals zero images after the last old owner is retired, never as precommit home writes.
+    /// Only policy-owned clusters of `start..end` are zeroed, each once and in ascending order.
     /// The commit lane excludes every successor allocation until this checkpoint completes.
     /// # Errors
     /// Returns invalid cluster geometry, image allocation or journal-staging failures.
-    pub(super) fn zero_retired_cluster(&mut self, cluster: ClusterAddress) -> Result<()> {
-        if !self
+    pub(super) fn zero_retired_clusters(
+        &mut self,
+        start: ClusterAddress,
+        end: ClusterAddress,
+    ) -> Result<()> {
+        let mut cluster = start.get();
+        while let Some(range) = self
             .zero_retirement_ranges
             .iter()
-            .any(|range| range.start <= cluster && cluster.get() < range.end_exclusive)
+            .copied()
+            .filter(|range| cluster < range.end_exclusive && range.start < end)
+            .min_by_key(|range| range.start)
         {
-            return Ok(());
+            // Overlapping policy ranges resume past the clusters already zeroed.
+            let first = cluster.max(range.start.get());
+            cluster = range.end_exclusive.min(end.get());
+            if first >= cluster {
+                break;
+            }
+            for retired in first..cluster {
+                self.zero_retired_cluster(ClusterAddress::new(retired))?;
+            }
         }
+        Ok(())
+    }
+
+    /// Replaces every staged representation of one policy-owned cluster with journaled zeroes.
+    /// # Errors
+    /// Returns invalid cluster geometry, image allocation or journal-staging failures.
+    fn zero_retired_cluster(&mut self, cluster: ClusterAddress) -> Result<()> {
         let superblock = self.volume.superblock;
         let first = superblock.first_block_of_cluster(cluster)?;
         let width = usize::try_from(superblock.block_size().bytes())
             .map_err(|_| Error::ArithmeticOverflow)?;
-        for within in 0..superblock.blocks_in_cluster(cluster)? {
-            let block = BlockAddress::new(
-                first
-                    .get()
-                    .checked_add(u64::from(within))
-                    .ok_or(Error::ArithmeticOverflow)?,
-            );
-            self.release_block_images(block);
+        let end = first
+            .get()
+            .checked_add(u64::from(superblock.blocks_in_cluster(cluster)?))
+            .ok_or(Error::ArithmeticOverflow)?;
+        self.release_block_images(&(first..BlockAddress::new(end)));
+        for block in first.get()..end {
             self.stage_file_write(
                 FileDataPersistence::Journaled,
                 RangeWrite {
-                    offset: superblock.block_size().offset_of(block)?,
+                    offset: superblock
+                        .block_size()
+                        .offset_of(BlockAddress::new(block))?,
                     bytes: memory::repeated_vec(0_u8, width)?,
                 },
             )?;

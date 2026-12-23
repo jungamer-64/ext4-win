@@ -516,12 +516,13 @@ impl MetadataMutation<'_, '_> {
     }
 
     /// Revokes every staged representation whose owning physical block has been released.
-    pub(super) fn release_block_images(&mut self, block: BlockAddress) {
+    pub(super) fn release_block_images(&mut self, blocks: &core::ops::Range<BlockAddress>) {
         self.released_storage = true;
-        self.file_writes.retain(|write| write.block != block);
-        self.directory_updates.discard(block);
-        self.extent_updates.discard(block);
-        self.xattr_updates.discard(block);
+        self.file_writes
+            .retain(|write| !blocks.contains(&write.block));
+        self.directory_updates.discard(blocks);
+        self.extent_updates.discard(blocks);
+        self.xattr_updates.discard(blocks);
     }
 }
 
@@ -568,9 +569,9 @@ impl StagedBlocks {
         core::mem::take(&mut self.0)
     }
 
-    /// Retire the image with its allocation.
-    fn discard(&mut self, block: BlockAddress) {
-        self.0.retain(|image| image.block != block);
+    /// Retire the images with their allocation.
+    fn discard(&mut self, blocks: &core::ops::Range<BlockAddress>) {
+        self.0.retain(|image| !blocks.contains(&image.block));
     }
 }
 

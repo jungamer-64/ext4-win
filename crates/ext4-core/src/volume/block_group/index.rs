@@ -1072,41 +1072,6 @@ impl AllocationBitmapScan<'_> {
     }
 }
 
-/// Validates exactly the requested half-open bit interval, including partial edge bytes.
-/// # Errors
-/// Rejects empty/reversed ranges, truncated bitmaps, and any free covered bit.
-fn require_used_bitmap_range(bytes: &[u8], first: u32, end: u32) -> Result<()> {
-    if first >= end {
-        return Err(Error::InvalidClusterGeometry);
-    }
-    let first_byte = usize::try_from(first / 8).map_err(|_| Error::ArithmeticOverflow)?;
-    let end_byte = usize::try_from(end.div_ceil(8)).map_err(|_| Error::ArithmeticOverflow)?;
-    let selected = bytes
-        .get(first_byte..end_byte)
-        .ok_or(Error::InvalidClusterGeometry)?;
-    for (offset, byte) in selected.iter().copied().enumerate() {
-        let mut mask = u8::MAX;
-        if offset == 0 {
-            mask &= u8::MAX
-                .checked_shl(first % 8)
-                .ok_or(Error::ArithmeticOverflow)?;
-        }
-        if offset.checked_add(1) == Some(selected.len()) && !end.is_multiple_of(8) {
-            mask &= u8::MAX
-                .checked_shr(
-                    8_u32
-                        .checked_sub(end % 8)
-                        .ok_or(Error::ArithmeticOverflow)?,
-                )
-                .ok_or(Error::ArithmeticOverflow)?;
-        }
-        if byte & mask != mask {
-            return Err(Error::ClusterReferenceConflict);
-        }
-    }
-    Ok(())
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// One block group's verified layout and allocation bitmap images.
 struct GroupAllocationSnapshot {
@@ -1772,6 +1737,19 @@ mod tests {
                         Ok(())
                     };
                     assert_eq!(require_used_bitmap_range(&bytes, first, end), expected);
+                    let before = bytes;
+                    assert_eq!(free_used_bitmap_range(&mut bytes, first, end), expected);
+                    for bit in 0..24 {
+                        let freed = expected.is_ok() && (first..end).contains(&bit);
+                        assert_eq!(
+                            bitmap_bit_state(&bytes, bit)?,
+                            if freed {
+                                BitmapBitState::Free
+                            } else {
+                                bitmap_bit_state(&before, bit)?
+                            }
+                        );
+                    }
                 }
             }
         }
@@ -2192,6 +2170,55 @@ mod tests {
         );
         assert_eq!(last.block_bitmap.as_ptr(), current);
         assert_eq!(last.block_bitmap.len(), 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn block_ranges_split_into_the_per_cluster_counts_of_their_blocks() -> Result<()> {
+        for cluster_log in [0, 2] {
+            let (superblock, _) = allocation_fixture(cluster_log, 4096, 128)?;
+            for start in 1_u64..14 {
+                for end in start + 1..=20 {
+                    let mut expected = [0_u32; 20];
+                    for block in start..end {
+                        let cluster = superblock.cluster_of_block(BlockAddress::new(block))?;
+                        *expected
+                            .get_mut(
+                                usize::try_from(cluster.get())
+                                    .map_err(|_| Error::ArithmeticOverflow)?,
+                            )
+                            .ok_or(Error::InvalidClusterGeometry)? += 1;
+                    }
+                    let mut covered = [0_u32; 20];
+                    let mut previous = None;
+                    for coverage in cluster_coverage(
+                        &superblock,
+                        BlockAddress::new(start)..BlockAddress::new(end),
+                    )? {
+                        assert!(previous.is_none_or(|end| end == coverage.start));
+                        previous = Some(coverage.end);
+                        for cluster in coverage.start.get()..coverage.end.get() {
+                            *covered
+                                .get_mut(
+                                    usize::try_from(cluster)
+                                        .map_err(|_| Error::ArithmeticOverflow)?,
+                                )
+                                .ok_or(Error::InvalidClusterGeometry)? += coverage.blocks;
+                        }
+                    }
+                    assert_eq!(covered, expected);
+                }
+            }
+            for (start, end) in [(5, 5), (4000, 4097)] {
+                assert!(
+                    cluster_coverage(
+                        &superblock,
+                        BlockAddress::new(start)..BlockAddress::new(end)
+                    )
+                    .is_err()
+                );
+            }
+        }
         Ok(())
     }
 
