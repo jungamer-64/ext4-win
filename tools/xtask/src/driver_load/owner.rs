@@ -616,7 +616,7 @@ pub(crate) fn start_session(
     )?;
     println!("service state: Running");
     session.publish(Phase::Observed(Operation::StartDriver))?;
-    Ok(session.state().bundle.artifact.clone())
+    Ok(session.state().bundle.artifact.to_string())
 }
 
 /// A bound driver whose mount intake is closed until its next load. Dropping this authority

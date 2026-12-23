@@ -296,6 +296,28 @@ impl<T: Serialize + DeserializeOwned> Session<T> {
     }
 }
 
+/// Journal records use the same canonical nonzero hexadecimal identity as production manifests.
+mod artifact_record {
+    use artifact_identity::ArtifactIdentity;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// Keeps the on-disk field a string independent of the in-memory representation.
+    pub(super) fn serialize<S: Serializer>(
+        id: &ArtifactIdentity,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(id)
+    }
+
+    /// Rejects development builds before a recovered session can acquire package authority.
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ArtifactIdentity, D::Error> {
+        let digits = String::deserialize(deserializer)?;
+        ArtifactIdentity::parse(digits.as_bytes()).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Persisted package identity used only after recovery revalidates bytes and signer.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -305,6 +327,7 @@ pub(crate) struct BundleIdentity {
     /// Published bundle directory.
     pub(crate) directory: PathBuf,
     /// Production artifact identity, independent of host session identity.
+    #[serde(with = "artifact_record")]
     pub(crate) artifact: artifact_identity::ArtifactIdentity,
     /// Admitted SYS SHA-256.
     pub(crate) sys: String,
@@ -319,7 +342,7 @@ impl BundleIdentity {
         Self {
             source: bundle.source,
             directory: bundle.as_path().to_path_buf(),
-            artifact: bundle.artifact_id().into(),
+            artifact: bundle.artifact_id(),
             sys: bundle.driver_hash().into(),
             cat: bundle.catalog_hash().into(),
             inf: bundle.inf_hash().into(),
@@ -331,9 +354,8 @@ impl BundleIdentity {
     pub(crate) fn revalidate(&self, root: &Path) -> TaskResult<()> {
         let parent = root.join("target/verified-production").canonicalize()?;
         let directory = self.directory.canonicalize()?;
-        SessionId::parse(OsStr::new(&self.artifact))?;
         if directory.parent() != Some(parent.as_path())
-            || directory.file_name() != Some(OsStr::new(&self.artifact))
+            || directory.file_name() != Some(OsStr::new(&self.artifact.to_string()))
         {
             return Err(io::Error::other("bundle escaped its production identity boundary").into());
         }

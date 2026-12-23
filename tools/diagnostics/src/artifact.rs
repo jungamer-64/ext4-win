@@ -62,6 +62,9 @@ impl Snapshot {
         if record("manifest_version")? != "1" {
             return Err(invalid("unsupported production manifest version"));
         }
+        let identity =
+            artifact_identity::ArtifactIdentity::parse(record("artifact_id")?.as_bytes())
+                .map_err(|error| invalid(error.to_string()))?;
         let source = record("source_snapshot_sha256")?;
         if source.len() != 64 || !source.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(invalid("invalid source snapshot digest"));
@@ -97,7 +100,7 @@ impl Snapshot {
             digests.insert((*kind).to_owned(), hash);
         }
         Ok(Self {
-            identity: identity.into(),
+            identity,
             source: source.to_ascii_lowercase(),
             contents,
             digests,
@@ -297,7 +300,8 @@ mod tests {
             (String::from("map"), digest(&map)),
         ]);
         let mut snapshot = Snapshot {
-            identity: "1".repeat(32),
+            identity: artifact_identity::ArtifactIdentity::from_bits([0x11; 16])
+                .map_err(io::Error::other)?,
             source: "2".repeat(64),
             digests: digests.clone(),
             contents: BTreeMap::from([(String::from("sys"), sys), (String::from("map"), map)]),
@@ -404,11 +408,19 @@ mod tests {
                 "2".repeat(64),
                 digest(b"initial")
             );
+            for invalid_id in ["0".repeat(32), "F".repeat(32)] {
+                fs::write(
+                    root.join("manifest-v1.txt"),
+                    manifest.replace(&"1".repeat(32), &invalid_id),
+                )?;
+                assert!(Snapshot::read(&root, &["ir"]).is_err());
+            }
             fs::write(root.join("manifest-v1.txt"), &manifest)?;
             let snapshot = Snapshot::read(&root, &["ir"])?;
             fs::write(root.join("driver.ir"), b"replacement")?;
             assert_eq!(snapshot.bytes("ir")?, b"initial");
             assert!(Snapshot::read(&root, &["ir"]).is_err());
+            fs::write(root.join("driver.ir"), b"initial")?;
             fs::write(
                 root.join("manifest-v1.txt"),
                 format!("{manifest}artifact_id={}\n", "3".repeat(32)),

@@ -314,6 +314,7 @@ dependencies = [
 name = "ext4-diagnostics"
 version = "0.1.0"
 dependencies = [
+ "ext4win-artifact-identity",
  "pe-unwind",
  "serde_json",
  "sha2",

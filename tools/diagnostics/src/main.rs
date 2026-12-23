@@ -176,7 +176,7 @@ fn decorate_snapshot_report(snapshot: artifact::Snapshot, mut report: Value) -> 
     let object = report
         .as_object_mut()
         .ok_or_else(|| invalid("non-object analysis report"))?;
-    object.insert("artifact_id".into(), json!(snapshot.identity));
+    object.insert("artifact_id".into(), json!(snapshot.identity.to_string()));
     object.insert("recorded_source_sha256".into(), json!(snapshot.source));
     object.insert("artifact_sha256".into(), json!(snapshot.digests));
     object.insert("success".into(), json!(true));

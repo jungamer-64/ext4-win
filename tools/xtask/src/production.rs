@@ -510,7 +510,7 @@ pub(crate) fn build_verified_production_bundle(
     let bundle = VerifiedProductionBundle {
         source: source_before,
         directory: bundle_directory,
-        artifact_id: identity.to_string(),
+        artifact_id: identity,
         driver_hash: sealed.driver_hash,
         catalog_hash: sealed.catalog_hash,
         inf_hash: sealed.inf_hash,
@@ -1784,11 +1784,11 @@ mod tests {
     /// Durable recovery evidence is projected directly from the verified production identity.
     #[test]
     #[cfg(windows)]
-    fn verified_bundle_recovery_identity() {
+    fn verified_bundle_recovery_identity() -> TaskResult<()> {
         let bundle = VerifiedProductionBundle {
             source: SourceSnapshot([7; 32]),
             directory: PathBuf::from("bundle with spaces/0123456789abcdef0123456789abcdef"),
-            artifact_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            artifact_id: ArtifactIdentity::parse(b"0123456789abcdef0123456789abcdef")?,
             driver_hash: "A".repeat(64),
             catalog_hash: "B".repeat(64),
             inf_hash: "C".repeat(64),
@@ -1800,6 +1800,19 @@ mod tests {
         assert_eq!(identity.cat, bundle.catalog_hash);
         assert_eq!(identity.inf, bundle.inf_hash);
         assert_eq!(identity.source, bundle.source);
+        let mut record = serde_json::to_value(&identity)?;
+        assert_eq!(
+            record.get("artifact").and_then(serde_json::Value::as_str),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        let restored: crate::session::BundleIdentity = serde_json::from_value(record.clone())?;
+        assert_eq!(restored.artifact, identity.artifact);
+        *record
+            .get_mut("artifact")
+            .ok_or_else(|| io::Error::other("missing production identity"))? =
+            serde_json::Value::String("0".repeat(32));
+        assert!(serde_json::from_value::<crate::session::BundleIdentity>(record).is_err());
+        Ok(())
     }
 
     /// Windows Kit ordering is numeric and rejects noncanonical or partial directory names.
