@@ -131,12 +131,19 @@ pub fn file_mode(path: &Path) -> io::Result<u16> {
 /// Preserves whether submission occurred and whether Windows acknowledged the replacement.
 pub fn change_file_mode(
     path: &Path,
+    links: crate::LinkMode,
     change: impl FnOnce(u16, bool) -> u16,
 ) -> Result<u16, ChmodError> {
     let file = FileHandle::open(
         path,
         READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
-        FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_BACKUP_SEMANTICS
+            | match links {
+                crate::LinkMode::Follow => 0,
+                crate::LinkMode::Itself => {
+                    windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT
+                }
+            },
     )
     .map_err(ChmodError::Preparation)?;
     let prepared = (|| {
@@ -151,6 +158,15 @@ pub fn change_file_mode(
         };
         if ok == 0 {
             return Err(io::Error::last_os_error());
+        }
+        if links == crate::LinkMode::Itself
+            && info.FileAttributes
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+        {
+            return Err(io::Error::other(
+                "refusing to change a redirected entry during traversal",
+            ));
         }
         let requested = change(
             current.bits(),
