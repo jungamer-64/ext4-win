@@ -21,7 +21,7 @@ impl AclPermissions {
     /// Rejects bits outside an ACL entry's permission domain.
     /// # Errors
     /// Returns invalid ACL for an unknown permission bit.
-    fn parse(bits: u16) -> Result<Self> {
+    pub fn parse(bits: u16) -> Result<Self> {
         if bits & !7 != 0 {
             Err(Error::InvalidAcl)
         } else {
@@ -39,6 +39,10 @@ pub struct AclUser {
     permissions: AclPermissions,
 }
 impl AclUser {
+    /// Binds an unmasked permission class to a filesystem user.
+    pub const fn new(uid: Ext4Uid, permissions: AclPermissions) -> Self {
+        Self { uid, permissions }
+    }
     /// Returns the filesystem identity.
     pub const fn uid(self) -> Ext4Uid {
         self.uid
@@ -58,6 +62,10 @@ pub struct AclGroup {
     permissions: AclPermissions,
 }
 impl AclGroup {
+    /// Binds an unmasked permission class to a filesystem group.
+    pub const fn new(gid: Ext4Gid, permissions: AclPermissions) -> Self {
+        Self { gid, permissions }
+    }
     /// Returns the filesystem identity.
     pub const fn gid(self) -> Ext4Gid {
         self.gid
@@ -87,6 +95,45 @@ pub struct PosixAcl {
 }
 
 impl PosixAcl {
+    /// Selects the base permissions when an inode has no stored access ACL.
+    pub const fn from_mode(mode: Ext4Permissions) -> Self {
+        let bits = mode.as_u16();
+        Self {
+            owner: AclPermissions((bits >> 6) & 7),
+            group: AclPermissions((bits >> 3) & 7),
+            other: AclPermissions(bits & 7),
+            mask: None,
+            users: Vec::new(),
+            groups: Vec::new(),
+        }
+    }
+    /// Builds a policy from unmasked entries ordered by ID within their respective domains.
+    /// # Errors
+    /// Rejects duplicate or unordered IDs, or named entries without a group-class mask.
+    pub fn from_entries(
+        owner: AclPermissions,
+        users: Vec<AclUser>,
+        group: AclPermissions,
+        groups: Vec<AclGroup>,
+        mask: Option<AclPermissions>,
+        other: AclPermissions,
+    ) -> Result<Self> {
+        if (mask.is_none() && (!users.is_empty() || !groups.is_empty()))
+            || !users.is_sorted_by(|a, b| a.uid.as_u32() < b.uid.as_u32())
+            || !groups.is_sorted_by(|a, b| a.gid.as_u32() < b.gid.as_u32())
+        {
+            return Err(Error::InvalidAcl);
+        }
+        Ok(Self {
+            owner,
+            users,
+            group,
+            groups,
+            mask,
+            other,
+        })
+    }
+
     /// Parses an ext4 version-one ACL payload, including reduced base-entry widths.
     /// # Errors
     /// Maps malformed ACLs to `InvalidAcl`, including truncated fields, invalid permissions,
@@ -103,12 +150,6 @@ impl PosixAcl {
             while cursor.tag()? == Some(2) {
                 let permissions = cursor.permissions(2)?;
                 let uid = Ext4Uid::from_u32(cursor.identity()?);
-                if users
-                    .last()
-                    .is_some_and(|last| last.uid.as_u32() >= uid.as_u32())
-                {
-                    return Err(Error::InvalidAcl);
-                }
                 users.try_push(AclUser { uid, permissions })?;
             }
             let group = cursor.permissions(4)?;
@@ -116,12 +157,6 @@ impl PosixAcl {
             while cursor.tag()? == Some(8) {
                 let permissions = cursor.permissions(8)?;
                 let gid = Ext4Gid::from_u32(cursor.identity()?);
-                if groups
-                    .last()
-                    .is_some_and(|last| last.gid.as_u32() >= gid.as_u32())
-                {
-                    return Err(Error::InvalidAcl);
-                }
                 groups.try_push(AclGroup { gid, permissions })?;
             }
             let mask = if cursor.tag()? == Some(16) {
@@ -129,21 +164,11 @@ impl PosixAcl {
             } else {
                 None
             };
-            if mask.is_none() && (!users.is_empty() || !groups.is_empty()) {
-                return Err(Error::InvalidAcl);
-            }
             let other = cursor.permissions(32)?;
             if cursor.offset != bytes.len() {
                 return Err(Error::InvalidAcl);
             }
-            Ok(Self {
-                owner,
-                users,
-                group,
-                groups,
-                mask,
-                other,
-            })
+            Self::from_entries(owner, users, group, groups, mask, other)
         };
         parse().map_err(|error| match error {
             Error::OutOfMemory => error,
@@ -193,7 +218,7 @@ impl PosixAcl {
     /// Derives inode rwx bits while retaining its independent special bits.
     /// # Errors
     /// Returns an invalid inode permission encoding.
-    pub(crate) fn mode(&self, mode: Ext4Permissions) -> Result<Ext4Permissions> {
+    pub fn mode(&self, mode: Ext4Permissions) -> Result<Ext4Permissions> {
         Ext4Permissions::new(
             (mode.as_u16() & !0o777)
                 | (self.owner.0 << 6)
@@ -229,7 +254,7 @@ impl PosixAcl {
     /// Serializes the ext4 reduced-width ACL payload.
     /// # Errors
     /// Returns an error on allocation failure or if the encoded value exceeds the xattr limit.
-    pub(crate) fn value(&self) -> Result<XattrValue> {
+    pub fn value(&self) -> Result<XattrValue> {
         let mut bytes = Vec::new();
         // Version and three base entries take 16 bytes, plus four for a mask.
         // Reserve only for representable xattrs; keep validation after encoding.
@@ -300,6 +325,7 @@ impl Ext4Access {
         self.acl.as_ref()
     }
     /// Computes the child access policy from the containing directory's default ACL.
+    /// A default without a mask is fully expressed by the child's mode bits.
     /// # Errors
     /// Returns an invalid permission representation.
     pub(crate) fn inherit(security: Ext4Security, default: Option<PosixAcl>) -> Result<Self> {
@@ -308,7 +334,7 @@ impl Ext4Access {
         };
         acl.restrict(security.permissions());
         let security = Ext4Security::new(security.owner(), acl.mode(security.permissions())?);
-        Self::new(security, Some(acl))
+        Self::new(security, acl.mask.is_some().then_some(acl))
     }
 }
 
@@ -458,6 +484,26 @@ mod tests {
             assert_eq!(value.bytes(), wire);
             assert_eq!(PosixAcl::parse(value.bytes())?, acl);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_base_policy_is_only_the_child_mode() -> Result<()> {
+        let request = Ext4Security::new(
+            crate::Ext4Owner::new(Ext4Uid::from_u32(1), Ext4Gid::from_u32(2)),
+            Ext4Permissions::new(0o2755)?,
+        );
+        let base = [1, 0, 0, 0, 1, 0, 6, 0, 4, 0, 7, 0, 32, 0, 0, 0];
+        let child = Ext4Access::inherit(request, Some(PosixAcl::parse(&base)?))?;
+        assert_eq!(child.acl(), None);
+        assert_eq!(child.security().permissions().as_u16(), 0o2650);
+        let masked = [1, 0, 0, 0, 1, 0, 6, 0, 4, 0, 7, 0, 16, 0, 6, 0, 32, 0, 0, 0];
+        let child = Ext4Access::inherit(request, Some(PosixAcl::parse(&masked)?))?;
+        assert_eq!(child.security().permissions().as_u16(), 0o2640);
+        assert_eq!(
+            child.acl().and_then(PosixAcl::mask).map(AclPermissions::bits),
+            Some(4)
+        );
         Ok(())
     }
 

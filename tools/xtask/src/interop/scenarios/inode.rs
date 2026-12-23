@@ -1081,5 +1081,20 @@ fn verify_acl_contract(linux: LinuxEnvironment, root: &Path, image: &Path) -> Ta
             return Err(io::Error::other("empty ACL retained a persistent policy slot").into());
         }
     }
-    verify_internal_e2fsck_clean(linux, image, "ACL removal")
+    verify_internal_e2fsck_clean(linux, image, "ACL removal")?;
+    drive_internal_core_mutation(image, |pass| {
+        let (_, file) = mutation_root_file(pass, &ext4_core::Ext4Name::new(b"payload")?)?;
+        let node = pass.node(ext4_core::NodeId::File(file))?;
+        pass.set_xattr(
+            node,
+            ext4_core::XattrName::new(ext4_core::XattrNamespace::System, b"posix_acl_access")?,
+            ext4_core::XattrValue::new(&[1, 0, 0, 0, 1, 0, 7, 0, 4, 0, 5, 0, 32, 0, 0, 0])?,
+        )
+    })?;
+    if request(linux, image, "ea_list /payload")?.contains("system.posix_acl_")
+        || !request(linux, image, "stat /payload")?.contains("Mode:  0750")
+    {
+        return Err(io::Error::other("base ACL was not reduced to inode mode bits").into());
+    }
+    verify_internal_e2fsck_clean(linux, image, "base ACL replacement")
 }

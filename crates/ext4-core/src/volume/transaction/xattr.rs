@@ -1,7 +1,7 @@
 //! Extended-attribute mutation and storage staging.
 
 use crate::disk::block::BlockAddress;
-use crate::disk_format::acl::{AclKind, Ext4Access};
+use crate::disk_format::acl::{AclKind, Ext4Access, PosixAcl};
 use crate::disk_format::extent::{BlockMapping, LogicalBlock, MutableExtentTree};
 use crate::disk_format::inode::{
     Ext4Timestamp, FileDataPersistence, FileSize, Inode, InodeId, InodeKind, InodeStorage,
@@ -28,6 +28,8 @@ enum XattrEdit {
     Store,
     /// A direct removal did not find its key in the fully resolved set.
     Missing,
+    /// Inode mode bits hold this entire access policy, so no ACL slot is stored for it.
+    StoreMode(PosixAcl),
 }
 
 /// How admitted inode-body bytes reach the working inode.
@@ -136,7 +138,8 @@ impl MutationResolvePass<'_, '_, '_> {
     }
 
     /// Sets or replaces one ext4 extended attribute.
-    /// Access ACL values synchronize inode rwx; a header-only ACL removes either reserved ACL slot.
+    /// Access ACL values synchronize inode rwx. An access ACL without a mask is exactly those
+    /// bits and leaves no stored slot. A header-only ACL removes either reserved slot.
     ///
     /// # Errors
     /// Rejects disabled xattr mutation, denied metadata changes and incompatible ACLs.
@@ -152,11 +155,19 @@ impl MutationResolvePass<'_, '_, '_> {
             let user_store = name.namespace() == XattrNamespace::User;
             pass.mutation
                 .update_xattrs(node, pass.now, user_store, |set| {
-                    if AclKind::of(&name).is_some() && AclKind::is_absent_value(&value) {
+                    let kind = AclKind::of(&name);
+                    if kind.is_some() && AclKind::is_absent_value(&value) {
                         set.remove(&name)?;
-                    } else {
-                        set.insert(name, value)?;
+                        return Ok(XattrEdit::Store);
                     }
+                    if kind == Some(AclKind::Access) {
+                        let acl = PosixAcl::parse(value.bytes())?;
+                        if acl.mask().is_none() {
+                            set.remove(&name)?;
+                            return Ok(XattrEdit::StoreMode(acl));
+                        }
+                    }
+                    set.insert(name, value)?;
                     Ok(XattrEdit::Store)
                 })
         })
@@ -390,7 +401,12 @@ impl MetadataMutation<'_, '_> {
         let (mut set, old_user_capacity) =
             self.xattr_set_and_unbacked_user_capacity(&raw_inode, prove_user_body)?;
         let change = update(set.public_mut())?;
-        if let Some(acl) = AclKind::Access.read(set.public())? {
+        let stored = AclKind::Access.read(set.public())?;
+        let access = match &change {
+            XattrEdit::StoreMode(acl) => Some(acl),
+            XattrEdit::Store | XattrEdit::Missing => stored.as_ref(),
+        };
+        if let Some(acl) = access {
             if inode.kind() == InodeKind::Symlink {
                 return Err(Error::InvalidAcl);
             }
