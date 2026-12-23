@@ -7,12 +7,8 @@ use crate::{
 };
 use alloc::collections::BTreeSet;
 #[cfg(windows)]
-use std::{env, process::Command};
-use std::{
-    fs, io,
-    io::{Read as _, Write as _},
-    path::Path,
-};
+use std::{env, io::Write as _, process::Command};
+use std::{fs, io, io::Read as _, path::Path};
 
 /// Input limits belong to the same source compiled into the fuzz harness.
 #[path = "../../../fuzz/limits.rs"]
