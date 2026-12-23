@@ -1335,6 +1335,13 @@ fn exercise_io(
     if windows_host::posix_stat(&alpha, windows_host::LinkMode::Follow)?.mode & 0o7777 != 0o744 {
         return Err(io::Error::other("owner execute bit was not published").into());
     }
+    println!("live filesystem I/O: grant and withdraw setid execution");
+    windows_host::change_permissions(&alpha, windows_host::LinkMode::Follow, |_, _| 0o4744)?;
+    let setid = windows_host::posix_stat(&alpha, windows_host::LinkMode::Follow)?;
+    windows_host::change_permissions(&alpha, windows_host::LinkMode::Follow, |_, _| 0o744)?;
+    if setid.mode & 0o7777 != 0o4744 {
+        return Err(io::Error::other("setid bit was not published").into());
+    }
     windows_host::verify_handle_reopen(&alpha)?;
     println!("live filesystem I/O: stat without read permission");
     windows_host::change_permissions(&alpha, windows_host::LinkMode::Follow, |_, _| 0)?;

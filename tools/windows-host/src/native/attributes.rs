@@ -1,4 +1,5 @@
 //! Inode controls retain the same handle through preparation and acknowledgement.
+use super::identity::{ManagementFailure, with_volume_management};
 use super::{FileHandle, completed, control, stat};
 use crate::LinkMode;
 use ext4_control::attributes::*;
@@ -9,17 +10,17 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_EA,
     FILE_WRITE_EA, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
-/// The last acknowledged stage determines whether another command can safely retry.
 /// Diagnostic for a name without a stored value.
 const NO_ATTRIBUTE: &str = "no such attribute";
 
+/// The last acknowledged stage determines whether another command can safely retry.
 #[derive(Debug)]
 pub enum ChangeError {
     /// No change was submitted.
     Preparation(io::Error),
-    /// Re-query the target before retrying an edit.
     /// The attribute to remove does not exist, so nothing changed.
     Absent,
+    /// Re-query the target before retrying an edit.
     Unacknowledged {
         /// Submission diagnostic.
         source: io::Error,
@@ -33,8 +34,8 @@ impl core::fmt::Display for ChangeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Preparation(error) => write!(f, "change not submitted: {error}"),
-            Self::Unacknowledged { source, release } => {
             Self::Absent => f.write_str(NO_ATTRIBUTE),
+            Self::Unacknowledged { source, release } => {
                 write!(
                     f,
                     "change not acknowledged: {source}. Query the current state before retrying"
@@ -101,6 +102,24 @@ pub(super) fn change<T>(
         }
     };
     submit(file, code, &bytes)?;
+    Ok(output)
+}
+
+/// Runs one change with the caller's volume-management privilege enabled on a private thread.
+/// # Errors
+/// A token without the privilege submits nothing. A lost thread leaves the outcome unknown.
+pub(super) fn managed<T: Send>(
+    work: impl FnOnce() -> Result<T, ChangeError> + Send,
+) -> Result<T, ChangeError> {
+    let (result, reversion) = with_volume_management(work).map_err(|failure| match failure {
+        ManagementFailure::Preparation(error) => ChangeError::Preparation(error),
+        ManagementFailure::Unacknowledged(source) => ChangeError::Unacknowledged {
+            source,
+            release: None,
+        },
+    })?;
+    let output = result?;
+    reversion.map_err(ChangeError::Release)?;
     Ok(output)
 }
 

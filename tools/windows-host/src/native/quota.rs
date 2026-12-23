@@ -1,5 +1,5 @@
 //! Quota observation and administration on mounted filesystems selected before any request.
-use super::attributes::{self, ChangeError, submit};
+use super::attributes::{self, ChangeError, managed, submit};
 use super::identity::{ManagementFailure, with_volume_management};
 use super::{FileHandle, completed, control, volume::VolumeTarget};
 use ext4_control::quota::{
@@ -154,17 +154,8 @@ pub fn change_quota(volume: &VolumeTarget, update: QuotaUpdate) -> Result<(), Ch
     let bytes = update
         .encode()
         .map_err(|_| ChangeError::Preparation(io::Error::other("quota value out of range")))?;
-    let (result, reversion) = with_volume_management(|| {
+    managed(|| {
         let file = volume.open_root().map_err(ChangeError::Preparation)?;
         submit(file, SET_QUOTA_FSCTL, &bytes)
     })
-    .map_err(|failure| match failure {
-        ManagementFailure::Preparation(error) => ChangeError::Preparation(error),
-        ManagementFailure::Unacknowledged(source) => ChangeError::Unacknowledged {
-            source,
-            release: None,
-        },
-    })?;
-    result?;
-    reversion.map_err(ChangeError::Release)
 }

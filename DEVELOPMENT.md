@@ -206,7 +206,8 @@ files with an execute bit set. Quote comma-separated modes in PowerShell.
 It requires `WRITE_DAC` and applies the mode and access ACL mask together.
 The driver checks the observed UID, GID and starting permissions again
 during journal preparation. Adding setid bits or enabling execution with
-setid requires enabled `SeManageVolumePrivilege`. Short numeric modes retain
+setid requires `SeManageVolumePrivilege`, which the command enables for
+that change if the account holds it. Short numeric modes retain
 directory setid bits. Use a five-digit mode such as `00755` to clear them.
 After an uncertain outcome, check `stat.exe -L -c %a` before retrying.
 
