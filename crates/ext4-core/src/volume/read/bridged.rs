@@ -27,7 +27,7 @@ struct BridgedRun {
     /// Payload bytes contributed by this run.
     length: usize,
     /// Absolute device byte offset of the run's first payload byte.
-    device: u64,
+    device: ByteOffset,
 }
 
 impl BridgedRun {
@@ -65,7 +65,7 @@ pub(super) struct BridgedRead {
 
 impl BridgedRead {
     /// Starts a plan with the first initialized run of a chunk.
-    pub(super) fn new(output: usize, length: usize, device: u64) -> Self {
+    pub(super) fn new(output: usize, length: usize, device: ByteOffset) -> Self {
         let mut runs = [BridgedRun::default(); MAX_BRIDGED_RUNS];
         if let Some(first) = runs.first_mut() {
             *first = BridgedRun {
@@ -102,7 +102,7 @@ impl BridgedRead {
     /// gap, span and capacity bounds. A refused run leaves the plan unchanged.
     /// # Errors
     /// Returns arithmetic or invariant failures; refusal is `Ok(false)`.
-    pub(super) fn try_extend(&mut self, length: usize, device: u64) -> Result<bool> {
+    pub(super) fn try_extend(&mut self, length: usize, device: ByteOffset) -> Result<bool> {
         if length == 0 || self.count >= MAX_BRIDGED_RUNS {
             return Ok(false);
         }
