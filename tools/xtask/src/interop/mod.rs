@@ -420,8 +420,6 @@ impl MutationCommit {
 /// Progress of one production workflow stopped only after a selected write or flush effect.
 #[derive(Debug, Eq, PartialEq)]
 struct EffectBoundaryRun {
-    /// Number of write/flush requests completed by this execution.
-    completed_effects: usize,
     /// Whether the workflow reached its semantic terminal state instead of simulating a crash.
     completed: bool,
     /// Exact ordered effect shapes observed before termination.
@@ -436,8 +434,6 @@ struct EffectBoundaryRun {
 struct EffectBoundaryController {
     /// Selected write-prefix or completed-flush crash boundary.
     cut: Option<EffectCut>,
-    /// Write/flush completions already applied to the host image.
-    completed_effects: usize,
     /// Ordered effect trace used to enumerate every subsequent crash run.
     effects: Vec<StorageEffect>,
     /// Becomes durable only at the mutation's journal commit flush.

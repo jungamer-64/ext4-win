@@ -759,6 +759,7 @@ pub(super) fn effect_cut_stem(cut: EffectCut) -> String {
 /// Returns premature completion or a different storage-effect count.
 pub(super) fn require_stopped_effect(
     label: &str,
+    probe: &[StorageEffect],
     expected: EffectCut,
     run: EffectBoundaryRun,
 ) -> TaskResult<MutationCommit> {
