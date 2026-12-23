@@ -32,7 +32,7 @@ pub(super) fn prepare(
         PreparedMutationRequest::DataWrite { .. }
         | PreparedMutationRequest::SetInformation(_)
         | PreparedMutationRequest::SetEa
-        | PreparedMutationRequest::Security(_)
+        | PreparedMutationRequest::Security { .. }
         | PreparedMutationRequest::Frozen { .. }
         | PreparedMutationRequest::SetReparsePoint
         | PreparedMutationRequest::DeleteReparsePoint => {
@@ -101,7 +101,7 @@ pub(super) fn prepare(
         if matches!(request, PreparedMutationRequest::SetEa) {
             filter |= wdk_sys::FILE_NOTIFY_CHANGE_EA;
         }
-        if matches!(request, PreparedMutationRequest::Security(_)) {
+        if matches!(request, PreparedMutationRequest::Security { .. }) {
             filter |= wdk_sys::FILE_NOTIFY_CHANGE_SECURITY;
         }
     }
@@ -111,7 +111,7 @@ pub(super) fn prepare(
     let captured_identity;
     let mapping = match request {
         PreparedMutationRequest::Create { mapping, .. }
-        | PreparedMutationRequest::Security(mapping)
+        | PreparedMutationRequest::Security { mapping, .. }
         | PreparedMutationRequest::SetInformation(mapping) => &mapping.get().map,
         _ => {
             captured_identity = capture_identity()?;
@@ -188,7 +188,7 @@ fn compares_xattrs<'owner>(
     operation: impl FnOnce() -> DriverResult<SetFileOperation<'owner>>,
 ) -> bool {
     match request {
-        PreparedMutationRequest::SetEa | PreparedMutationRequest::Security(_) => true,
+        PreparedMutationRequest::SetEa | PreparedMutationRequest::Security { .. } => true,
         // A failed early decode must not surface an error before the metadata reads
         // or when the xattrs are equal. Keep the original deferred check in that case.
         PreparedMutationRequest::SetInformation(_) => matches!(
@@ -278,7 +278,10 @@ mod tests {
         };
         for request in [
             PreparedMutationRequest::SetEa,
-            PreparedMutationRequest::Security(mapping),
+            PreparedMutationRequest::Security {
+                mapping,
+                source: crate::request::security::SecuritySource::Descriptor,
+            },
         ] {
             assert!(compares_xattrs(&request, &mut decode));
         }

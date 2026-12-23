@@ -42,7 +42,7 @@ pub(crate) enum MutationRequestKind {
     /// Privileged quota limit update for one native batch.
     SetQuota,
     /// Security-descriptor mutation.
-    SetSecurity,
+    SetSecurity(crate::request::security::SecuritySource),
     /// Volume-label mutation.
     SetVolumeInformation,
     /// Store a Windows reparse point.
@@ -207,7 +207,10 @@ impl PreparedMutationRequest {
                     snapshot: crate::request::file_info::WriteSnapshot::new(),
                 })
             }
-            MutationRequestKind::SetSecurity => access.identity_snapshot().map(Self::Security),
+            MutationRequestKind::SetSecurity(source) => Ok(Self::Security {
+                mapping: access.identity_snapshot()?,
+                source,
+            }),
             MutationRequestKind::SetInformation => {
                 access.identity_snapshot().map(Self::SetInformation)
             }
@@ -266,7 +269,7 @@ impl PreparedMutationRequest {
                 FrozenOperation::Zero { .. } => MutationRequestKind::SetZeroData,
             },
             Self::Create { .. } => MutationRequestKind::Create,
-            Self::Security(_) => MutationRequestKind::SetSecurity,
+            Self::Security { source, .. } => MutationRequestKind::SetSecurity(*source),
             Self::SetInformation(_) => MutationRequestKind::SetInformation,
             Self::SetEa => MutationRequestKind::SetEa,
             Self::SetQuota(_) => MutationRequestKind::SetQuota,
@@ -920,7 +923,7 @@ impl MutationRequestOperation {
             }
             PreparedMutationRequest::Create { .. } => false,
             PreparedMutationRequest::Frozen { .. } => true,
-            PreparedMutationRequest::Security(_) => true,
+            PreparedMutationRequest::Security { .. } => true,
             PreparedMutationRequest::SetInformation(_) => {
                 owned.request().with_active(|active| {
                     let class = active.current_stack()?.set_file()?.operation();

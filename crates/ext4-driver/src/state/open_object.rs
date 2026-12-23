@@ -972,6 +972,8 @@ impl HandleReleaseMark {
 #[derive(Debug)]
 /// Common per-handle state shared by every opened node kind.
 pub(super) struct OpenedHandleState {
+    /// Only the two component grants can authorize POSIX security controls.
+    security_write: SecurityWriteAccess,
     /// Namespace interpretation selected when this handle was opened.
     node_mode: OpenedNodeMode,
     /// Shared current identity of the namespace link selected by this handle.
@@ -1002,6 +1004,28 @@ pub(super) struct OpenedHandleState {
     timestamps: HandleTimestampState,
 }
 
+/// Captured component grants, independent of ordinary file and attribute writes.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SecurityWriteAccess(u32);
+impl SecurityWriteAccess {
+    /// Retain no unrelated access bits in this capability.
+    pub(super) const fn from_mask(mask: u32) -> Self {
+        Self(mask & (wdk_sys::WRITE_DAC | wdk_sys::WRITE_OWNER))
+    }
+
+    /// # Errors
+    /// Component grants are not interchangeable even for a combined owner/group request.
+    pub(super) fn require(self, edit: &ext4_security::SecurityEdit) -> DriverResult<()> {
+        let required = match edit {
+            ext4_security::SecurityEdit::Mode { .. } => wdk_sys::WRITE_DAC,
+            ext4_security::SecurityEdit::Ownership(_) => wdk_sys::WRITE_OWNER,
+        };
+        if self.0 & required == 0 {
+            return Err(DriverError::AccessDenied);
+        }
+        Ok(())
+    }
+}
 impl OpenedHandleState {
     /// Creates shared per-handle state.
     pub(super) const fn new(
@@ -1011,8 +1035,10 @@ impl OpenedHandleState {
         namespace_replacement: NamespaceReplacementAccess,
         data_transfer_mode: DataTransferMode,
         normalized_name_access: NormalizedNameAccess,
+        security_write: SecurityWriteAccess,
     ) -> Self {
         Self {
+            security_write,
             node_mode,
             location,
             lifecycle: HandleLifecycle::active(),
@@ -1216,6 +1242,7 @@ impl OpenedHandle {
             access.namespace_replacement(),
             data_transfer_mode,
             normalized_name_access,
+            SecurityWriteAccess::from_mask(access.as_raw()),
         );
         let kind = match node {
             NodeId::File(_) => OpenedHandleKind::File {
@@ -1491,6 +1518,16 @@ impl<'owner> OpenedObject<'owner> {
     /// Returns `FILE_WRITE_ATTRIBUTES` authority retained when this handle was created.
     pub(crate) fn file_attributes_write_access(&self) -> FileAttributesWriteAccess {
         self.handle().file_attributes_write_access()
+    }
+
+    /// Requires the grant captured on this particular open, even for a privileged requestor.
+    /// # Errors
+    /// Rejects a missing component grant before any security metadata is staged.
+    pub(crate) fn require_security_write(
+        &self,
+        edit: &ext4_security::SecurityEdit,
+    ) -> DriverResult<()> {
+        self.handle().state.security_write.require(edit)
     }
 
     /// Selects the regular file whose data stream this handle may write by either data right.

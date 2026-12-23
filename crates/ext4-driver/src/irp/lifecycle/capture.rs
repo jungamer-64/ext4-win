@@ -1138,6 +1138,7 @@ pub(crate) enum PreparedFsControl {
     QueryVolumeIdentity,
     QueryFeatures,
     QueryInodeAttributes,
+    SetPosixSecurity,
     /// Buffered logical data usage.
     QueryFileRegions,
     SetDirectoryCasefold,
@@ -1397,6 +1398,20 @@ impl PreparedRequest {
             }
             FsControlCode::QueryVolumeIdentity => PreparedFsControl::QueryVolumeIdentity,
             FsControlCode::QueryFeatures => PreparedFsControl::QueryFeatures,
+            FsControlCode::SetPosixSecurity => {
+                if !control.output_buffer_length().is_empty() {
+                    return Err(IrpCompletion::from_error(DriverError::InvalidBufferSize));
+                }
+                let bytes = target
+                    .buffered_input(control.input_buffer_length())
+                    .map_err(IrpCompletion::from_error)?;
+                let edit = ext4_security::SecurityEdit::decode(bytes)
+                    .map_err(|error| IrpCompletion::from_error(error.into()))?;
+                if edit.requires_management() {
+                    authorize_volume_management(target)?;
+                }
+                PreparedFsControl::SetPosixSecurity
+            }
             FsControlCode::QueryInodeAttributes => PreparedFsControl::QueryInodeAttributes,
             FsControlCode::SetDirectoryCasefold => PreparedFsControl::SetDirectoryCasefold,
             FsControlCode::IsVolumeDirty => PreparedFsControl::IsVolumeDirty,

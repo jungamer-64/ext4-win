@@ -178,6 +178,8 @@ pub(crate) enum FsControlCode {
     TrimVolume,
     /// Query flags, generation and project for the opened inode.
     QueryInodeAttributes,
+    /// Conditional mode or ownership change with component-specific rights.
+    SetPosixSecurity,
     /// Change comparison state on an empty opened directory.
     SetDirectoryCasefold,
     /// Requests a legacy level-1 grant, which conflicts with an active stream mutation.
@@ -276,6 +278,7 @@ impl FsControlCode {
             ext4_security::QUERY_VOLUME_IDENTITY_FSCTL => Ok(Self::QueryVolumeIdentity),
             ext4_control::TRIM_VOLUME_FSCTL => Ok(Self::TrimVolume),
             ext4_control::QUERY_FEATURES_FSCTL => Ok(Self::QueryFeatures),
+            ext4_security::SET_POSIX_SECURITY_FSCTL => Ok(Self::SetPosixSecurity),
             ext4_control::QUERY_INODE_ATTRIBUTES_FSCTL => Ok(Self::QueryInodeAttributes),
             ext4_control::SET_DIRECTORY_CASEFOLD_FSCTL => Ok(Self::SetDirectoryCasefold),
             FSCTL_REQUEST_OPLOCK_LEVEL_1 => Ok(Self::RequestOplockLevel1),
@@ -343,6 +346,7 @@ impl FsControlCode {
             Self::QueryVolumeIdentity
             | Self::QueryFeatures
             | Self::TrimVolume
+            | Self::SetPosixSecurity
             | Self::QueryInodeAttributes
             | Self::SetDirectoryCasefold
             | Self::LockVolume

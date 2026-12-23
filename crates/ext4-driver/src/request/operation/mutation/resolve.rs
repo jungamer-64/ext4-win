@@ -203,7 +203,7 @@ impl MutationRequestOperation {
                 authority: crate::request::file_info::RegularFileDataAuthority::Handle,
                 ..
             }
-            | PreparedMutationRequest::Security(_)
+            | PreparedMutationRequest::Security { .. }
             | PreparedMutationRequest::SetInformation(_)
             | PreparedMutationRequest::SetEa
             | PreparedMutationRequest::Frozen {
@@ -346,9 +346,14 @@ impl MutationRequestOperation {
                     PendingDriverPublication::new(PendingDriverEffect::Normal(completion)),
                 ))
             }
-            PreparedMutationRequest::Security(mapping) => {
-                match crate::request::security::set(owned.request(), mutation, &mapping.get().map)?
-                {
+            PreparedMutationRequest::Security { mapping, source } => {
+                match crate::request::security::set(
+                    owned.request(),
+                    mutation,
+                    &mapping.get().map,
+                    *source,
+                    operations,
+                )? {
                     crate::request::security::SetSecurityOutcome::Unchanged => {
                         Ok(DriverResolveDisposition::Complete(
                             TopLevelCompletion::Normal(IrpCompletion::EMPTY),

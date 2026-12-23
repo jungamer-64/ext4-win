@@ -99,6 +99,15 @@ pub(crate) enum SetSecurityOutcome {
     Staged,
 }
 
+/// Selects the representation already captured and checked in the issuing thread.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum SecuritySource {
+    /// Windows security descriptor and selection.
+    Descriptor,
+    /// Buffered inode control with requestor privilege checked before dispatch.
+    Posix,
+}
+
 /// Stages a representable POSIX security change, or reports unchanged fields without staging.
 /// # Errors
 /// Propagates request, metadata and staging failures. The selected descriptor fields must map
@@ -107,19 +116,45 @@ pub(crate) fn set(
     request: PendingIrpLease<'_>,
     mutation: &mut DriverMutationPass<'_, '_, '_>,
     map: &IdentityMap,
+    source: SecuritySource,
+    volume: &crate::state::MountedVolumeAccess<'_>,
 ) -> DriverResult<SetSecurityOutcome> {
-    let request = SetSecurityRequest::decode(request)?;
-    let current = mutation.load_access(request.node)?;
-    let security = Descriptor::decode(
-        request.descriptor,
-        map,
-        Components::new(request.selection.required_information())?,
-        &current,
-    )?;
-    if security == current.security() {
+    let (node, current, security) = match source {
+        SecuritySource::Descriptor => {
+            let request = SetSecurityRequest::decode(request)?;
+            let current = mutation.load_access(request.node)?;
+            let security = Descriptor::decode(
+                request.descriptor,
+                map,
+                Components::new(request.selection.required_information())?,
+                &current,
+            )?;
+            (request.node, current.security(), security)
+        }
+        SecuritySource::Posix => {
+            let mut request = request;
+            super::file_system_control::authorize_path_handle(&mut request, volume)?;
+            let (node, edit) = request.with_active(|active| {
+                let stack = active.current_stack()?;
+                let opened = OpenedObject::decode(stack.file_object()?)?;
+                opened.require_linked()?;
+                let control = stack.file_system_control()?;
+                let bytes = active.buffered_input(control.input_buffer_length())?;
+                let edit = ext4_security::SecurityEdit::decode(bytes)?;
+                opened.require_security_write(&edit)?;
+                Ok::<_, DriverError>((opened.node(), edit))
+            })?;
+            let current = mutation.load_access(node)?.security();
+            let security = edit
+                .resolve(current, map)?
+                .ok_or(ext4_core::Error::ReadConflict)?;
+            (node, current, security)
+        }
+    };
+    if security == current {
         return Ok(SetSecurityOutcome::Unchanged);
     }
-    let node = mutation.node(request.node)?;
+    let node = mutation.node(node)?;
     mutation.set_posix_security(node, security)?;
     Ok(SetSecurityOutcome::Staged)
 }

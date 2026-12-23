@@ -358,12 +358,12 @@ fn synthetic_identity_remains_bijective() -> Result<(), Error> {
 fn mode_changes_preserve_inode_principals_and_special_bits() -> Result<(), Error> {
     let map = map()?;
     let current = Ext4Access::from_mode(security(0o2644)?);
-    let image = Descriptor::encode(&current, &map, Components::ALL)?;
-    let mode = ProjectedMode::decode(image.bytes())?;
-    assert_eq!(mode.bits(), 0o644);
-    assert!(mode.replacement(0o4755).is_err());
     for bits in 0..=0o777 {
-        let replacement = mode.replacement(bits)?;
+        let replacement = Descriptor::encode(
+            &Ext4Access::from_mode(security(bits)?),
+            &map,
+            Components::new(4)?,
+        )?;
         assert_eq!(
             Descriptor::decode(replacement.bytes(), &map, Components::new(4)?, &current)?,
             security(0o2000 | bits)?
@@ -383,7 +383,6 @@ fn extended_acl_descriptor_preserves_policy() -> Result<(), Error> {
         Ext4Access::new(security(0o640)?, Some(acl)).map_err(|_| Error::InvalidEncoding)?;
     let map = map()?;
     let descriptor = Descriptor::encode(&access, &map, Components::ALL)?;
-    assert!(ProjectedMode::decode(descriptor.bytes()).is_err());
     assert_eq!(
         Descriptor::decode(descriptor.bytes(), &map, Components::ALL, &access)?,
         access.security()

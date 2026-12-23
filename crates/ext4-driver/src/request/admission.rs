@@ -380,9 +380,9 @@ fn classify(request: &PreparedRequest) -> DriverResult<MountedRequest> {
             MountedRequest::Mutation(MutationRequestKind::SetInformation)
         }
         PreparedRequest::SetEa => MountedRequest::Mutation(MutationRequestKind::SetEa),
-        PreparedRequest::SetSecurity { .. } => {
-            MountedRequest::Mutation(MutationRequestKind::SetSecurity)
-        }
+        PreparedRequest::SetSecurity { .. } => MountedRequest::Mutation(
+            MutationRequestKind::SetSecurity(crate::request::security::SecuritySource::Descriptor),
+        ),
         PreparedRequest::SetQuotaControl => MountedRequest::SetQuotaControl,
         PreparedRequest::SetVolumeInformation => {
             MountedRequest::Mutation(MutationRequestKind::SetVolumeInformation)
@@ -416,6 +416,9 @@ fn classify(request: &PreparedRequest) -> DriverResult<MountedRequest> {
             PreparedFsControl::QueryInodeAttributes => {
                 MountedRequest::Read(ReadRequestKind::QueryInodeAttributes)
             }
+            PreparedFsControl::SetPosixSecurity => MountedRequest::Mutation(
+                MutationRequestKind::SetSecurity(crate::request::security::SecuritySource::Posix),
+            ),
             PreparedFsControl::SetDirectoryCasefold => {
                 MountedRequest::Mutation(MutationRequestKind::SetDirectoryCasefold)
             }

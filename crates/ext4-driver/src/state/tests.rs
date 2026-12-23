@@ -209,6 +209,7 @@ fn directory_handle(
         NamespaceReplacementAccess::CheckDescriptor,
         data_transfer_mode,
         super::NormalizedNameAccess::Granted,
+        super::open_object::SecurityWriteAccess::from_mask(0),
     );
     let search = crate::memory::boxed_try_with(|| Ok(super::DirectorySearch::new()));
     assert!(search.is_ok());
@@ -262,6 +263,7 @@ fn reparse_mutation_accepts_either_retained_write_right() {
             NamespaceReplacementAccess::CheckDescriptor,
             DataTransferMode::Cached,
             super::NormalizedNameAccess::Granted,
+            super::open_object::SecurityWriteAccess::from_mask(0),
         );
         if let super::OpenedHandleKind::Directory { write_data, .. } = &mut handle.kind {
             *write_data = data == RegularFileWriteAccess::Positional;
@@ -273,6 +275,27 @@ fn reparse_mutation_accepts_either_retained_write_right() {
         };
         assert_eq!(handle.require_reparse_write_access(), expected);
     }
+}
+
+#[test]
+fn security_components_require_their_own_grant() -> Result<(), DriverError> {
+    use super::open_object::SecurityWriteAccess;
+    use ext4_security::SecurityEdit;
+    let mode = SecurityEdit::decode(&[0; 17])?;
+    let owner = SecurityEdit::decode(&[1, 4, 1, 0, 0, 0])?;
+    for (access, allowed, denied) in [
+        (wdk_sys::WRITE_OWNER, &owner, &mode),
+        (wdk_sys::WRITE_DAC, &mode, &owner),
+    ] {
+        let grant = SecurityWriteAccess::from_mask(access);
+        assert_eq!(grant.require(allowed), Ok(()));
+        assert_eq!(grant.require(denied), Err(DriverError::AccessDenied));
+        assert_eq!(
+            SecurityWriteAccess::from_mask(wdk_sys::FILE_WRITE_ATTRIBUTES).require(allowed),
+            Err(DriverError::AccessDenied)
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -310,6 +333,7 @@ fn data_stream_write_accepts_either_data_right_on_a_direct_file() {
                 NamespaceReplacementAccess::CheckDescriptor,
                 DataTransferMode::Cached,
                 super::NormalizedNameAccess::Granted,
+                super::open_object::SecurityWriteAccess::from_mask(0),
             ),
             kind: super::OpenedHandleKind::File {
                 write_access,
@@ -1590,6 +1614,7 @@ fn regular_file_handle_retains_write_authority() {
                 NamespaceReplacementAccess::CheckDescriptor,
                 DataTransferMode::Cached,
                 super::NormalizedNameAccess::Granted,
+                super::open_object::SecurityWriteAccess::from_mask(0),
             ),
             kind: super::OpenedHandleKind::File {
                 write_access,
