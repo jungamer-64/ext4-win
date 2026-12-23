@@ -54,7 +54,7 @@ impl Options {
     /// Selects the next option, collecting operands on the way.
     /// # Errors
     /// Rejects unknown options and a value attached to an option that did not consume it.
-    pub fn next_flag(&mut self) -> Result<Option<char>, String> {
+    pub fn next_flag(&mut self) -> Result<Option<char>, crate::CommandExit> {
         while let Some(arg) = self.next_argument()? {
             match arg {
                 Argument::Flag(flag) => return Ok(Some(flag)),
@@ -67,9 +67,9 @@ impl Options {
     /// Yields operands where they occur, so a command may delimit edit groups with them.
     /// # Errors
     /// Rejects unknown switches and unused attached values just like `next_flag`.
-    pub fn next_argument(&mut self) -> Result<Option<Argument>, String> {
+    pub fn next_argument(&mut self) -> Result<Option<Argument>, crate::CommandExit> {
         if self.inline.is_some() {
-            return Err(format!("unexpected value for {}", self.current));
+            return Err(format!("unexpected value for {}", self.current).into());
         }
         loop {
             let mut letters = self.cluster.chars();
@@ -79,7 +79,7 @@ impl Options {
                 if self.short.contains(letter) {
                     return Ok(Some(Argument::Flag(letter)));
                 }
-                return Err(format!("unknown option {}", self.current));
+                return Err(format!("unknown option {}", self.current).into());
             }
             let Some(arg) = self.args.next() else {
                 return Ok(None);
@@ -92,6 +92,7 @@ impl Options {
                 continue;
             }
             if let Some(option) = arg.strip_prefix("--") {
+                crate::CommandExit::check_option(&arg)?;
                 let (name, value) = option
                     .split_once('=')
                     .map_or((option, None), |(name, value)| {
@@ -104,7 +105,7 @@ impl Options {
                     .iter()
                     .find(|(spelling, _)| *spelling == name)
                     .map(|(_, letter)| Some(Argument::Flag(*letter)))
-                    .ok_or_else(|| format!("unknown option --{name}"));
+                    .ok_or_else(|| format!("unknown option --{name}").into());
             }
             match arg.strip_prefix('-').filter(|letters| !letters.is_empty()) {
                 Some(letters) => self.cluster = letters.to_owned(),
@@ -147,7 +148,7 @@ mod tests {
         clippy::panic_in_result_fn,
         reason = "each scan result is asserted separately from argument rejection"
     )]
-    fn mixed_spellings_and_operands() -> Result<(), String> {
+    fn mixed_spellings_and_operands() -> Result<(), crate::CommandExit> {
         let scan = |args: &[&str]| {
             let args = args.iter().map(|arg| (*arg).to_owned()).collect();
             let mut options = Options::new(args, "Rn", &[("name", 'n'), ("test", 'T')]);
@@ -160,7 +161,7 @@ mod tests {
                 };
                 seen.push((flag, value));
             }
-            Ok::<_, String>((seen, options.into_operands()))
+            Ok::<_, crate::CommandExit>((seen, options.into_operands()))
         };
         let named = |value: &str| ('n', Some(value.to_owned()));
         let (seen, operands) =

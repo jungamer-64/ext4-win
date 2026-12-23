@@ -11,11 +11,48 @@ pub mod quota;
 pub mod xattr;
 use std::{io, path::Path, process::ExitCode};
 
+/// A reason to stop parsing before submitting any file operation.
+#[derive(Debug, Eq, PartialEq)]
+pub enum CommandExit {
+    /// Show the command's usage instead of visiting operands.
+    Help,
+    /// Show the build's version instead of visiting operands.
+    Version,
+    /// The command line or requested operation failed.
+    Failure(String),
+}
+
+impl CommandExit {
+    /// Checks an argument that the parser is about to interpret as an option. Values of
+    /// other options, and operands after `--`, must not be passed here.
+    /// # Errors
+    /// Returns the informational exit requested by the argument.
+    pub fn check_option(arg: &str) -> Result<(), Self> {
+        match arg {
+            "--help" => Err(Self::Help),
+            "--version" => Err(Self::Version),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl From<String> for CommandExit {
+    fn from(error: String) -> Self {
+        Self::Failure(error)
+    }
+}
+
+impl From<&str> for CommandExit {
+    fn from(error: &str) -> Self {
+        Self::Failure(error.to_owned())
+    }
+}
+
 /// Runs a command whose usage errors exit like its file errors.
 pub fn command(
     name: &str,
     usage: &str,
-    run: impl FnOnce(Vec<String>) -> Result<ExitCode, String>,
+    run: impl FnOnce(Vec<String>) -> Result<ExitCode, CommandExit>,
 ) -> ExitCode {
     command_with_usage_status(name, usage, ExitCode::FAILURE, run)
 }
@@ -26,35 +63,30 @@ pub fn command_with_usage_status(
     name: &str,
     usage: &str,
     misuse: ExitCode,
-    run: impl FnOnce(Vec<String>) -> Result<ExitCode, String>,
+    run: impl FnOnce(Vec<String>) -> Result<ExitCode, CommandExit>,
 ) -> ExitCode {
     let args = std::env::args_os()
         .skip(1)
         .map(|s| {
             s.into_string()
-                .map_err(|_| "invalid Unicode argument".to_owned())
+                .map_err(|_| CommandExit::from("invalid Unicode argument"))
         })
         .collect::<Result<Vec<_>, _>>();
-    let result = args.and_then(|args| {
-        for arg in args.iter().take_while(|arg| arg.as_str() != "--") {
-            match arg.as_str() {
-                "--help" => {
-                    println!("{usage}");
-                    return Ok(ExitCode::SUCCESS);
-                }
-                "--version" => {
-                    println!("{name} (ext4-win) {}", env!("CARGO_PKG_VERSION"));
-                    return Ok(ExitCode::SUCCESS);
-                }
-                _ => {}
-            }
+    match args.and_then(run) {
+        Ok(status) => status,
+        Err(CommandExit::Help) => {
+            println!("{usage}");
+            ExitCode::SUCCESS
         }
-        run(args)
-    });
-    result.unwrap_or_else(|error| {
-        eprintln!("{name}: {error}");
-        misuse
-    })
+        Err(CommandExit::Version) => {
+            println!("{name} (ext4-win) {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Err(CommandExit::Failure(error)) => {
+            eprintln!("{name}: {error}");
+            misuse
+        }
+    }
 }
 
 /// Visits independent operands once, preserving earlier effects and continuing after errors.

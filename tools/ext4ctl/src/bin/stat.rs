@@ -81,13 +81,14 @@ fn render(format: &str, name: &str, stat: &PosixStat, escapes: bool) -> Result<S
 
 /// # Errors
 /// Requires one format value for each format option and at least one file.
-fn run(args: Vec<String>) -> Result<ExitCode, String> {
+fn run(args: Vec<String>) -> Result<ExitCode, ext4ctl::CommandExit> {
     let mut args = args.into_iter();
     let mut links = LinkMode::Itself;
     let mut format="  File: %n\n  Size: %s\tBlocks: %b\t%F\n Inode: %i\tLinks: %h\nAccess: (%04a/%A)  Uid: %u  Gid: %g\nAccess: %X\nModify: %Y\nChange: %Z\n Birth: %W".to_owned();
     let mut escapes = false;
     let mut paths = Vec::new();
     while let Some(arg) = args.next() {
+        ext4ctl::CommandExit::check_option(&arg)?;
         match arg.as_str() {
             "--" => {
                 paths.extend(args);
@@ -106,7 +107,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
                 escapes = false;
                 format = arg.trim_start_matches("-c").to_owned();
             }
-            _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
+            _ if arg.starts_with('-') => return Err(format!("unknown option {arg}").into()),
             _ => paths.push(arg),
         }
     }
@@ -120,6 +121,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
         }
         Ok(())
     })
+    .map_err(Into::into)
 }
 fn main() -> ExitCode {
     ext4ctl::command("stat", USAGE, run)

@@ -190,7 +190,7 @@ fn show(
 
 /// # Errors
 /// Rejects invalid options and unknown accounts before the first query.
-fn run(args: Vec<String>) -> Result<ExitCode, String> {
+fn run(args: Vec<String>) -> Result<ExitCode, ext4ctl::CommandExit> {
     let mut options = Options::new(args, "ugPvsqwpf", LONG);
     let mut display = Display::default();
     let mut accounts = Accounts::default();

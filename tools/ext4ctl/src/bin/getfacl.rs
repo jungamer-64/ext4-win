@@ -120,7 +120,7 @@ fn read(path: &Path, links: LinkMode, display: &Display) -> Result<(), String> {
 
 /// # Errors
 /// Rejects unsupported options before issuing native queries.
-fn run(args: Vec<String>) -> Result<ExitCode, String> {
+fn run(args: Vec<String>) -> Result<ExitCode, ext4ctl::CommandExit> {
     let mut options = Options::new(args, "adceEsRPpn", LONG);
     let mut selection = Selection::Named;
     let mut physical = false;
@@ -150,6 +150,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
         };
         read(path, links, &display)
     })
+    .map_err(Into::into)
 }
 
 fn main() -> ExitCode {

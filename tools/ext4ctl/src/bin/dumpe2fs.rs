@@ -1001,7 +1001,7 @@ fn extended(value: &str, selection: &mut Selection) -> Result<(), String> {
 
 /// # Errors
 /// Reports invalid options before opening the media, then the first unreadable structure.
-fn run(args: Vec<String>) -> Result<ExitCode, String> {
+fn run(args: Vec<String>) -> Result<ExitCode, ext4ctl::CommandExit> {
     let mut options = Options::new(args, "bfghxVo", &[]);
     let mut report = Report::default();
     let mut hex = false;

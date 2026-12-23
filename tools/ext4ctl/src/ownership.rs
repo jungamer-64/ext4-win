@@ -92,7 +92,7 @@ static OPTIONS: [(&str, char); 9] = [
 /// Runs one ownership command with a fixed interpretation of name and reference operands.
 /// # Errors
 /// Returns argument and name resolution errors before the first submission.
-pub fn run(operation: Operation, args: Vec<String>) -> Result<ExitCode, String> {
+pub fn run(operation: Operation, args: Vec<String>) -> Result<ExitCode, crate::CommandExit> {
     let name = match operation {
         Operation::Chown => "chown",
         Operation::Chgrp => "chgrp",
@@ -145,6 +145,7 @@ pub fn run(operation: Operation, args: Vec<String>) -> Result<ExitCode, String> 
         }
         Ok(())
     })
+    .map_err(Into::into)
 }
 
 #[cfg(test)]

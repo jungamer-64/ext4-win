@@ -113,7 +113,7 @@ fn restore(source: &str, links: LinkMode) -> Result<ExitCode, String> {
 
 /// # Errors
 /// Rejects conflicting operations before opening any target.
-fn run(args: Vec<String>) -> Result<ExitCode, String> {
+fn run(args: Vec<String>) -> Result<ExitCode, ext4ctl::CommandExit> {
     let mut options = Options::new(args, "hnvx", LONG);
     let mut links = LinkMode::Follow;
     let (mut set, mut remove, mut data, mut source) = (None, None, None, None);
@@ -129,7 +129,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
             _ => ("--restore", &mut source),
         };
         if slot.replace(options.value()?).is_some() {
-            return Err(format!("duplicate {name}"));
+            return Err(format!("duplicate {name}").into());
         }
     }
     let paths = options.into_operands();
@@ -137,7 +137,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
         if set.is_some() || remove.is_some() || data.is_some() || !paths.is_empty() {
             return Err("--restore conflicts with other assignments".into());
         }
-        return restore(&source, links);
+        return restore(&source, links).map_err(Into::into);
     }
     let (name, value) = match (set, remove, data) {
         (Some(name), None, value) => (
@@ -152,7 +152,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
         local: &local,
         value: value.as_deref(),
     };
-    ext4ctl::operands("setfattr", &paths, |path| apply(path, links, &edit))
+    ext4ctl::operands("setfattr", &paths, |path| apply(path, links, &edit)).map_err(Into::into)
 }
 fn main() -> ExitCode {
     ext4ctl::command("setfattr", USAGE, run)

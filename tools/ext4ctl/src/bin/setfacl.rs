@@ -312,7 +312,7 @@ impl Group {
 fn run_groups(
     args: Vec<String>,
     mut visit: impl FnMut(&[String], &Edit, Settings) -> Result<ExitCode, String>,
-) -> Result<ExitCode, String> {
+) -> Result<ExitCode, ext4ctl::CommandExit> {
     let mut options = Options::new(args, "mMxXbkndRP", LONG);
     let mut accounts = Accounts::default();
     let mut group = Group::default();
@@ -390,7 +390,7 @@ fn run_groups(
 
 /// # Errors
 /// Returns argument errors before visiting the selected groups.
-fn run(args: Vec<String>) -> Result<ExitCode, String> {
+fn run(args: Vec<String>) -> Result<ExitCode, ext4ctl::CommandExit> {
     run_groups(args, |paths, edit, settings| {
         let selection = if settings.recursive {
             Selection::Tree
@@ -430,7 +430,7 @@ mod tests {
         clippy::panic_in_result_fn,
         reason = "each group and its resolved policy are compared with the Linux command sequence"
     )]
-    fn ordered_edits_do_not_cross_operands() -> Result<(), String> {
+    fn ordered_edits_do_not_cross_operands() -> Result<(), ext4ctl::CommandExit> {
         let args = [
             "-m", "u::r--", "a", "a2", "--test", "-n", "-m", "u::rw-", "--", "-b",
         ];

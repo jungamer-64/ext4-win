@@ -111,7 +111,7 @@ fn set<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<(), String> {
 
 /// # Errors
 /// Validate the complete attribute expression before editing any inode.
-fn run(args: Vec<String>) -> Result<ExitCode, String> {
+fn run(args: Vec<String>) -> Result<ExitCode, ext4ctl::CommandExit> {
     let mut selection = Selection::Named;
     let mut quiet = false;
     let mut verbose = false;
@@ -119,6 +119,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
     let mut args = args.into_iter();
     let mut paths = Vec::new();
     while let Some(arg) = args.next() {
+        ext4ctl::CommandExit::check_option(&arg)?;
         if arg == "--" {
             paths.extend(args);
             break;
@@ -126,7 +127,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
         let enable = match arg.chars().next() {
             Some('+') => true,
             Some('-') if arg.len() > 1 => false,
-            Some('=') => return Err(format!("unsupported attribute {arg}")),
+            Some('=') => return Err(format!("unsupported attribute {arg}").into()),
             _ => {
                 paths.push(arg);
                 continue;
@@ -159,7 +160,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
                     set(&mut change.project.id, id, "project")?;
                     break;
                 }
-                _ => return Err(format!("unsupported option or attribute {arg}")),
+                _ => return Err(format!("unsupported option or attribute {arg}").into()),
             }
         }
     }
@@ -183,6 +184,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
         }
         Ok(())
     })
+    .map_err(Into::into)
 }
 
 fn main() -> ExitCode {

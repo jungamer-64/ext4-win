@@ -86,7 +86,7 @@ fn show(
 
 /// # Errors
 /// Validates the name, encoding and raw output selection before opening a path.
-fn run(args: Vec<String>) -> Result<ExitCode, String> {
+fn run(args: Vec<String>) -> Result<ExitCode, ext4ctl::CommandExit> {
     let mut options = Options::new(args, "dneRh", LONG);
     let (mut dump, mut raw, mut recursive, mut physical) = (false, false, false, false);
     let mut encoding = Encoding::Automatic;
@@ -126,6 +126,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
         };
         show(path, links, local, dump, encoding, raw)
     })
+    .map_err(Into::into)
 }
 fn main() -> ExitCode {
     ext4ctl::command("getfattr", USAGE, run)

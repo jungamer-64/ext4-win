@@ -71,7 +71,7 @@ fn apply(_: &Path, _: bool, _: &Change, _: Report) -> Result<(), String> {
 
 /// # Errors
 /// Rejects missing operands and malformed changes before submitting any edits.
-fn run(args: Vec<String>) -> Result<ExitCode, String> {
+fn run(args: Vec<String>) -> Result<ExitCode, ext4ctl::CommandExit> {
     let mut selection = Selection::Named;
     let mut report = Report::Silent;
     let mut quiet = false;
@@ -79,6 +79,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
     let mut paths = Vec::new();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
+        ext4ctl::CommandExit::check_option(&arg)?;
         match arg.as_str() {
             "--" => {
                 paths.extend(args);
@@ -108,7 +109,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
                     }
                 }
             }
-            _ if arg.starts_with("--") => return Err(format!("unknown option {arg}")),
+            _ if arg.starts_with("--") => return Err(format!("unknown option {arg}").into()),
             _ => paths.push(arg),
         }
     }
@@ -121,6 +122,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
     ext4ctl::visit_paths("chmod", targets, selection, quiet, |path, named| {
         apply(path, named, &change, report)
     })
+    .map_err(Into::into)
 }
 fn main() -> ExitCode {
     ext4ctl::command("chmod", USAGE, run)

@@ -73,12 +73,13 @@ fn read(path: &Path) -> Result<ext4_core::InodeAttributes, String> {
 
 /// # Errors
 /// Invalid options are diagnosed before enumeration.
-fn run(args: Vec<String>) -> Result<ExitCode, String> {
+fn run(args: Vec<String>) -> Result<ExitCode, ext4ctl::CommandExit> {
     let mut paths = Vec::new();
     let (mut recursive, mut directory, mut hidden, mut project, mut generation, mut long) =
         (false, false, false, false, false, false);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
+        ext4ctl::CommandExit::check_option(&arg)?;
         if arg == "--" {
             paths.extend(args);
             break;
@@ -93,7 +94,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
                     'v' => generation = true,
                     'l' => long = true,
                     'V' => eprintln!("lsattr (ext4-win) {}", env!("CARGO_PKG_VERSION")),
-                    _ => return Err(format!("unknown option -{option}")),
+                    _ => return Err(format!("unknown option -{option}").into()),
                 }
             }
         } else {
@@ -127,6 +128,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
         }
         Ok(())
     })
+    .map_err(Into::into)
 }
 fn main() -> ExitCode {
     ext4ctl::command("lsattr", USAGE, run)

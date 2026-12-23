@@ -1140,7 +1140,7 @@ fn serve(
 
 /// # Errors
 /// Reports invalid options, unreadable request files and media that cannot be opened.
-fn run(args: Vec<String>) -> Result<ExitCode, String> {
+fn run(args: Vec<String>) -> Result<ExitCode, ext4ctl::CommandExit> {
     let mut options = Options::new(args, "bsfRV", &[]);
     let mut selection = Selection::default();
     let (mut file, mut request) = (None, None);

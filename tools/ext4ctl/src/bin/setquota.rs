@@ -204,7 +204,7 @@ fn deadline(value: &str, now: u64) -> Result<Option<NonZeroU64>, String> {
 
 /// # Errors
 /// Rejects the entire command line before opening a filesystem.
-fn run(args: Vec<String>) -> Result<ExitCode, String> {
+fn run(args: Vec<String>) -> Result<ExitCode, ext4ctl::CommandExit> {
     let mut options = Options::new(args, "ugPpbctTa", LONG);
     let mut accounts = Accounts::default();
     let (mut kind, mut form, mut prototype) = (None, None, None);
@@ -282,7 +282,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
             status = parsed;
             (Change::Edits(edits), targets)
         }
-        _ => return Err(missing()),
+        _ => return Err(missing().into()),
     };
     let mut selected = false;
     for volume in volumes(all, targets)? {

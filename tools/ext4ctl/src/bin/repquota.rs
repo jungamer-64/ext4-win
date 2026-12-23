@@ -91,7 +91,7 @@ fn report(
 
 /// # Errors
 /// Rejects an invalid selection before the first report.
-fn run(args: Vec<String>) -> Result<ExitCode, String> {
+fn run(args: Vec<String>) -> Result<ExitCode, ext4ctl::CommandExit> {
     let mut options = Options::new(args, "augPvsnp", LONG);
     let (mut all, mut verbose) = (false, false);
     let mut format = Format::default();
