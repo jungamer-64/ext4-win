@@ -36,9 +36,10 @@ use crate::memory::FallibleVec;
 use crate::protection::fscrypt::FscryptKeySet;
 use crate::volume::block_group::{
     BitmapBitState, ClusterBitmapPosition, InodeBitmapPosition, cluster_bitmap_bit_state,
-    cluster_coverage, free_bitmap_bits, free_used_bitmap_range, inode_bitmap_bit_state,
-    materialize_uninitialized_block_bitmap, materialize_uninitialized_inode_bitmap,
-    read_group_metadata_layouts, set_cluster_bitmap_bit, set_inode_bitmap_bit,
+    cluster_coverage, free_bitmap_bits, free_bitmap_runs, free_used_bitmap_range,
+    inode_bitmap_bit_state, materialize_uninitialized_block_bitmap,
+    materialize_uninitialized_inode_bitmap, read_group_metadata_layouts, set_cluster_bitmap_bit,
+    set_inode_bitmap_bit,
 };
 #[cfg(test)]
 use crate::volume::block_group::{ClusterReferenceDeltas, ClusterReferenceIndex};
@@ -157,16 +158,14 @@ impl AllocationExclusionSource {
         }
         Ok(Self::Recovery(merged))
     }
-    /// Membership does not mutate a bitmap, reference count or reservation owner.
-    fn contains(&self, cluster: ClusterAddress) -> bool {
+    /// First protected interval containing or following this candidate.
+    fn next_range(&self, cluster: ClusterAddress) -> Option<core::ops::Range<ClusterAddress>> {
         match self {
-            Self::Discard(snapshot) => snapshot.contains(cluster),
-            Self::RecoverySingle(range) => range.first <= cluster && cluster < range.end,
+            Self::Discard(snapshot) => snapshot.next_range(cluster),
+            Self::RecoverySingle(range) => (cluster < range.end).then_some(range.first..range.end),
             Self::Recovery(ranges) => {
                 let index = ranges.partition_point(|range| range.end <= cluster);
-                ranges
-                    .get(index)
-                    .is_some_and(|range| range.first <= cluster)
+                ranges.get(index).map(|range| range.first..range.end)
             }
         }
     }
@@ -394,23 +393,22 @@ impl MetadataMutation<'_, '_> {
         bitmap_index: usize,
         start: u32,
     ) -> Result<Option<BlockAddress>> {
-        let count = self.volume.superblock.clusters_in_group(group)?;
         let bitmap = self
             .block_bitmap_updates
             .get(bitmap_index)
             .ok_or(Error::InvalidSuperblock)?;
-        let mut selected = None;
-        for bit in free_bitmap_bits(&bitmap.bytes, start..count)? {
-            let position = ClusterBitmapPosition::new(group, bit);
-            let cluster = position.cluster(&self.volume.superblock)?;
-            if self.cluster_available(cluster, position, &bitmap.bytes)? {
-                selected = Some((cluster, position));
-                break;
-            }
-        }
-        let Some((cluster, claimed)) = selected else {
+        let mut run = ClusterAddress::new(0)..ClusterAddress::new(0);
+        let Some(cluster) = self.scan_group(
+            &bitmap.bytes,
+            group,
+            start,
+            crate::ClusterCount::new(1)?,
+            &mut run,
+        )?
+        else {
             return Ok(None);
         };
+        let claimed = ClusterBitmapPosition::from_cluster(&self.volume.superblock, cluster)?;
         let block = self
             .claim_cluster(cluster, claimed, bitmap_index)?
             .ok_or(Error::NoSpace)?;
@@ -445,8 +443,7 @@ impl MetadataMutation<'_, '_> {
         &mut self,
         count: crate::ClusterCount,
     ) -> Result<ClusterAddress> {
-        let mut run = 0_u64;
-        let mut first = ClusterAddress::new(0);
+        let mut run = ClusterAddress::new(0)..ClusterAddress::new(0);
         // Only static descriptor locations are shared. A suspended scan drops this snapshot.
         let mut layouts = None;
         let mut from = ClusterAddress::new(0);
@@ -490,28 +487,62 @@ impl MetadataMutation<'_, '_> {
                 };
                 owned_bitmap.as_slice()
             };
-            for bit in free_bitmap_bits(
-                bitmap,
-                position.bit()..self.volume.superblock.clusters_in_group(group)?,
-            )? {
-                let position = ClusterBitmapPosition::new(group, bit);
-                let cluster = position.cluster(&self.volume.superblock)?;
-                if self.cluster_available(cluster, position, bitmap)? {
-                    // Occupied bits are skipped in bulk; a gap also ends a run across groups.
-                    if run == 0 || first.get().checked_add(run) != Some(cluster.get()) {
-                        first = cluster;
-                        run = 0;
-                    }
-                    run = run.checked_add(1).ok_or(Error::ArithmeticOverflow)?;
-                    if run == count.as_u64() {
-                        return Ok(first);
-                    }
-                } else {
-                    run = 0;
-                }
+            if let Some(first) = self.scan_group(bitmap, group, position.bit(), count, &mut run)? {
+                return Ok(first);
             }
         }
         Err(Error::NoSpace)
+    }
+
+    /// Extends the last candidate across adjacent words and groups. Bitmap gaps
+    /// break the run but do not invalidate ownership or reservation boundaries.
+    /// # Errors
+    /// Rejects invalid group geometry, short bitmaps and conflicting staged owners.
+    fn scan_group(
+        &self,
+        bitmap: &[u8],
+        group: BlockGroupId,
+        start: u32,
+        count: crate::ClusterCount,
+        run: &mut core::ops::Range<ClusterAddress>,
+    ) -> Result<Option<ClusterAddress>> {
+        let geometry = &self.volume.superblock;
+        let origin = ClusterBitmapPosition::new(group, 0).cluster(geometry)?;
+        let address = |bit: u32| {
+            origin
+                .get()
+                .checked_add(u64::from(bit))
+                .map(ClusterAddress::new)
+                .ok_or(Error::ArithmeticOverflow)
+        };
+        let limit = geometry.full_cluster_end()?;
+        let (mut until, mut available) = (origin, false);
+        for bits in free_bitmap_runs(bitmap, start..geometry.clusters_in_group(group)?)? {
+            let mut cluster = address(bits.start)?;
+            let end = address(bits.end)?.min(limit);
+            while cluster < end {
+                if cluster >= until {
+                    (until, available) = self.allocation_segment(cluster, limit)?;
+                }
+                let stop = until.min(end);
+                if available {
+                    if run.end != cluster {
+                        run.start = cluster;
+                    }
+                    run.end = stop;
+                    if stop
+                        .get()
+                        .checked_sub(run.start.get())
+                        .ok_or(Error::ArithmeticOverflow)?
+                        >= count.as_u64()
+                    {
+                        return Ok(Some(run.start));
+                    }
+                }
+                cluster = stop;
+            }
+        }
+        Ok(None)
     }
 
     /// Allocates a logical block at an exact physical coordinate, sharing only its own already
@@ -562,21 +593,38 @@ impl MetadataMutation<'_, '_> {
         position: ClusterBitmapPosition,
         bitmap: &[u8],
     ) -> Result<bool> {
-        if self.volume.superblock.blocks_in_cluster(cluster)?
-            != self.volume.superblock.blocks_per_cluster().as_u32()
-        {
+        let end = self.volume.superblock.full_cluster_end()?;
+        if cluster >= end || cluster_bitmap_bit_state(bitmap, position)? == BitmapBitState::Used {
             return Ok(false);
         }
-        if cluster_bitmap_bit_state(bitmap, position)? == BitmapBitState::Used
-            || self.allocation.contains(cluster)
-            || self.volume.committed_clusters()?.count(cluster) != 0
-        {
-            return Ok(false);
+        Ok(self.allocation_segment(cluster, end)?.1)
+    }
+
+    /// For full clusters with clear bitmap bits, returns the exclusive end of the
+    /// first interval with uniform availability. A committed owner still prevents
+    /// reuse when this transaction has staged its retirement.
+    /// # Errors
+    /// Rejects missing ownership or a staged owner on an otherwise free cluster.
+    fn allocation_segment(
+        &self,
+        cluster: ClusterAddress,
+        mut end: ClusterAddress,
+    ) -> Result<(ClusterAddress, bool)> {
+        if let Some(reserved) = self.allocation.next_range(cluster) {
+            if reserved.start <= cluster {
+                return Ok((end.min(reserved.end), false));
+            }
+            end = end.min(reserved.start);
         }
-        if self.staged_cluster_reference_count(cluster)? != 0 {
+        let (end, count) = self.volume.committed_clusters()?.segment(cluster, end);
+        if count != 0 {
+            return Ok((end, false));
+        }
+        let (end, delta) = self.cluster_deltas.segment(cluster, end);
+        if delta != 0 {
             return Err(Error::ClusterReferenceConflict);
         }
-        Ok(true)
+        Ok((end, true))
     }
 
     /// Claims a full unowned cluster, or reports a destination unavailable without changing it.
@@ -806,10 +854,11 @@ mod tests {
             }
             for cluster in 0..=25 {
                 assert_eq!(
-                    exclusion.contains(ClusterAddress::new(cluster)),
+                    exclusion.next_range(ClusterAddress::new(cluster)),
                     expected
                         .iter()
-                        .any(|&(first, end)| first <= cluster && cluster < end)
+                        .find(|&&(_, end)| cluster < end)
+                        .map(|&(first, end)| ClusterAddress::new(first)..ClusterAddress::new(end))
                 );
             }
         }
@@ -857,11 +906,13 @@ mod tests {
             };
             assert_eq!(range.first, ClusterAddress::new(first));
             assert_eq!(range.end, ClusterAddress::new(end));
-            assert!(!exclusion.contains(ClusterAddress::new(first - 1)));
-            for cluster in first..end {
-                assert!(exclusion.contains(ClusterAddress::new(cluster)));
+            for cluster in (first - 1)..end {
+                assert_eq!(
+                    exclusion.next_range(ClusterAddress::new(cluster)),
+                    Some(range.first..range.end)
+                );
             }
-            assert!(!exclusion.contains(ClusterAddress::new(end)));
+            assert_eq!(exclusion.next_range(ClusterAddress::new(end)), None);
         }
         Ok(())
     }
@@ -1110,6 +1161,87 @@ mod tests {
 
     /// Byte offset of the second group's block bitmap in the two-group volume.
     const GROUP_ONE_BITMAP: u64 = 8195 * 1024;
+
+    /// # Errors
+    /// Propagates geometry, ownership staging and bitmap I/O failures.
+    /// # Panics
+    /// Fails if first fit crosses a protected or committed interval, or a conflicting
+    /// staged reference is ignored or reported before the search reaches it.
+    #[test]
+    fn contiguous_candidates_stop_at_ownership_and_exclusion_boundaries() -> Result<()> {
+        let epoch = two_group_epoch(0, &[(81, 94, 1)])?;
+        let mut free = Vec::new();
+        for cluster in 51..211 {
+            free.try_push(cluster)?;
+        }
+        let (result, _) = drive_two_groups(&epoch, &free, |mutation| {
+            let cluster = ClusterAddress::new;
+            mutation.allocation = AllocationExclusionSource::RecoverySingle(ProtectedClusters {
+                first: cluster(65),
+                end: cluster(78),
+            });
+            mutation.record_cluster_reference_delta(cluster(129), 1)?;
+            for (length, expected) in [(14, 51), (15, 94), (35, 94)] {
+                assert_eq!(
+                    mutation.find_free_cluster_run(crate::ClusterCount::new(length)?)?,
+                    cluster(expected)
+                );
+            }
+            assert_eq!(
+                mutation.find_free_cluster_run(crate::ClusterCount::new(36)?),
+                Err(Error::ClusterReferenceConflict)
+            );
+            mutation.record_cluster_reference_delta(cluster(129), -1)?;
+            assert_eq!(
+                mutation.find_free_cluster_run(crate::ClusterCount::new(117)?)?,
+                cluster(94)
+            );
+            assert_eq!(
+                mutation.allocate_cluster_at(cluster(77)),
+                Err(Error::NoSpace)
+            );
+            assert_eq!(
+                mutation.allocate_cluster_at(cluster(82)),
+                Err(Error::NoSpace)
+            );
+            Ok(())
+        })?;
+        result
+    }
+
+    /// # Errors
+    /// Propagates BIGALLOC fixture setup and allocation scan errors.
+    /// # Panics
+    /// Fails if a clear bit for the short last cluster satisfies a whole-cluster request.
+    #[test]
+    fn contiguous_search_excludes_the_partial_bigalloc_tail() -> Result<()> {
+        let geometry = super::super::allocation_range_tests::bigalloc_geometry()?;
+        let epoch = CommittedEpoch::initial(
+            geometry,
+            FscryptKeySet::empty(),
+            Some(
+                ext4_shared::Shared::try_new(ClusterReferenceIndex::empty_fixture())
+                    .map_err(memory::shared_failure)?,
+            ),
+            crate::MountAccess::ReadWrite,
+            super::super::super::session::MountIdentity::new()?,
+            None,
+        );
+        let (result, _) = drive_two_groups(&epoch, &[1022, 1023], |mutation| {
+            let first = mutation.find_free_cluster_run(crate::ClusterCount::new(1)?)?;
+            assert_eq!(first, ClusterAddress::new(1022));
+            assert_eq!(
+                mutation.find_free_cluster_run(crate::ClusterCount::new(2)?),
+                Err(Error::NoSpace)
+            );
+            assert_eq!(
+                mutation.allocate_cluster_at(ClusterAddress::new(1023)),
+                Err(Error::NoSpace)
+            );
+            Ok(())
+        })?;
+        result
+    }
 
     /// Releases an extent suffix across a group boundary while other owners keep a middle
     /// interval, then releases those owners and compares each bitmap bit.

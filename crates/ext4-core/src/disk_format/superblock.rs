@@ -2952,6 +2952,19 @@ impl Superblock {
         ))
     }
 
+    /// Exclusive allocation boundary for requests requiring whole clusters.
+    /// A short final cluster remains addressable for existing mappings.
+    /// # Errors
+    /// Rejects an invalid first data block or cluster width.
+    pub(crate) fn full_cluster_end(self) -> Result<ClusterAddress> {
+        self.block_count
+            .as_u64()
+            .checked_sub(self.first_data_block.get())
+            .and_then(|blocks| blocks.checked_div(u64::from(self.blocks_per_cluster.as_u32())))
+            .map(ClusterAddress::new)
+            .ok_or(Error::InvalidClusterGeometry)
+    }
+
     /// Returns the number of physical blocks present in a cluster.
     /// # Errors
     ///

@@ -250,31 +250,26 @@ impl AllocationExclusions {
     pub(super) const fn unreserved() -> Self {
         Self(None)
     }
-    /// Tests an allocation candidate without modifying committed ownership or ext4 bitmaps.
-    pub(super) fn contains(&self, cluster: ClusterAddress) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|claim| claim.get().contains(cluster))
+    /// First reserved interval containing or following the allocation candidate.
+    pub(super) fn next_range(
+        &self,
+        cluster: ClusterAddress,
+    ) -> Option<core::ops::Range<ClusterAddress>> {
+        let span = self.0.as_ref()?.get().next_span(cluster)?;
+        Some(span.first..span.end)
     }
 }
 impl TrimClaim {
-    /// Finds a reservation in the bounded sorted interval set.
-    fn contains(&self, cluster: ClusterAddress) -> bool {
+    /// Earlier spans cannot intersect any allocation starting at `cluster`.
+    fn next_span(&self, cluster: ClusterAddress) -> Option<ClusterSpan> {
         let index = self
             .ranges
             .partition_point(|range| range.clusters.end <= cluster);
-        self.ranges
-            .get(index)
-            .is_some_and(|range| range.clusters.first <= cluster)
+        self.ranges.get(index).map(|range| range.clusters)
     }
     /// Finds a reservation overlapping the nonempty interval `start..end`.
     fn intersects(&self, start: ClusterAddress, end: ClusterAddress) -> bool {
-        let index = self
-            .ranges
-            .partition_point(|range| range.clusters.end <= start);
-        self.ranges
-            .get(index)
-            .is_some_and(|range| range.clusters.first < end)
+        self.next_span(start).is_some_and(|span| span.first < end)
     }
 }
 impl TrimReservations {

@@ -533,6 +533,17 @@ pub(super) fn free_bitmap_bits(
     bytes: &[u8],
     range: core::ops::Range<u32>,
 ) -> Result<impl Iterator<Item = u32> + '_> {
+    Ok(free_bitmap_runs(bytes, range)?.flatten())
+}
+
+/// Yields nonempty clear intervals, split at word boundaries so even the first
+/// candidate in a long free region needs only one word of lookahead.
+/// # Errors
+/// Rejects a bitmap shorter than the requested group prefix.
+pub(super) fn free_bitmap_runs(
+    bytes: &[u8],
+    range: core::ops::Range<u32>,
+) -> Result<impl Iterator<Item = core::ops::Range<u32>> + '_> {
     let count = range.end;
     let skip = usize::try_from(range.start >> 6).map_err(|_| Error::ArithmeticOverflow)?;
     let len = usize::try_from(count.div_ceil(8)).map_err(|_| Error::ArithmeticOverflow)?;
@@ -557,10 +568,13 @@ pub(super) fn free_bitmap_bits(
                 if free == 0 {
                     return None;
                 }
-                // Word bases are multiples of 64, so the low six bits hold only the local index.
-                let bit = base | free.trailing_zeros();
-                free &= free.wrapping_sub(1);
-                (bit < count).then_some(bit)
+                let offset = free.trailing_zeros();
+                let start = base | offset;
+                let length = (free >> offset).trailing_ones();
+                // Adding the lowest set bit carries through exactly this run,
+                // including a run reaching the high bit of the word.
+                free &= free.wrapping_add(1_u64 << offset);
+                (start < count).then(|| start..start.saturating_add(length).min(count))
             })
         }))
 }
@@ -848,6 +862,26 @@ mod tests {
             free_bitmap_bits(&bytes, 0..137),
             Err(Error::InvalidSuperblock)
         ));
+    }
+
+    #[test]
+    fn free_bits_match_individual_masks_at_word_and_padding_boundaries() {
+        for byte in 0..=u8::MAX {
+            let mut bytes = [byte; 17];
+            bytes[7] = !byte;
+            bytes[8] = byte.reverse_bits();
+            for range in [0..136, 1..135, 57..69, 63..128, 65..129] {
+                let clear = bytes
+                    .iter()
+                    .flat_map(|value| (0..8).map(move |bit| value & (1 << bit) == 0));
+                let expected = (0..)
+                    .zip(clear)
+                    .filter_map(|(bit, free)| (free && range.contains(&bit)).then_some(bit));
+                assert!(
+                    free_bitmap_bits(&bytes, range.clone()).is_ok_and(|bits| bits.eq(expected))
+                );
+            }
+        }
     }
 
     #[test]
