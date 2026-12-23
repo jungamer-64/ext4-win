@@ -1228,13 +1228,15 @@ mod tests {
             510..574,
             8184..8249,
             8529..8677,
+            8801..9150,
+            9151..9512,
         ];
         let mut free = Vec::new();
         for cluster in holes.iter().cloned().flatten() {
             free.try_push(cluster)?;
         }
         let (result, _) = drive_two_groups(&epoch, &free, |mutation| {
-            for length in 1..=149 {
+            for length in 1..=362 {
                 let expected = holes
                     .iter()
                     .find(|hole| hole.end.saturating_sub(hole.start) >= length)

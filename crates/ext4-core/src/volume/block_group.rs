@@ -556,8 +556,8 @@ fn free_run_starts(free: u64, valid_bits: u32, minimum: u64) -> u64 {
     starts & (!blocked | 1)
 }
 
-/// Yields clear intervals split at word boundaries. Interior runs shorter
-/// than `minimum` bits cannot contribute even when neighboring words are free.
+/// Skips interior runs shorter than `minimum` and combines consecutive clear
+/// words only until a request can fit. A one-bit search needs no lookahead.
 /// # Errors
 /// Rejects a bitmap shorter than the requested group prefix.
 pub(super) fn free_bitmap_runs(
@@ -573,7 +573,7 @@ pub(super) fn free_bitmap_runs(
     let first_byte =
         usize::try_from(first_bit / u8::BITS).map_err(|_| Error::ArithmeticOverflow)?;
     let len = usize::try_from(count.div_ceil(8)).map_err(|_| Error::ArithmeticOverflow)?;
-    let (words, tail) = bytes
+    let (mut words, tail) = bytes
         .get(first_byte..len)
         .ok_or(Error::InvalidSuperblock)?
         .as_chunks::<8>();
@@ -584,24 +584,42 @@ pub(super) fn free_bitmap_runs(
             tail,
         )?;
     }
-    let occupied = words.iter().copied().chain(core::iter::once(last));
-    Ok((first_bit..count)
-        .step_by(64)
-        .zip(occupied)
-        .flat_map(move |(base, word)| {
-            let free = !u64::from_le_bytes(word) & (u64::MAX << start.saturating_sub(base));
-            let mut starts = free_run_starts(free, count.saturating_sub(base), minimum);
-            core::iter::from_fn(move || {
-                if starts == 0 {
-                    return None;
-                }
-                let offset = starts.trailing_zeros();
-                starts &= starts.wrapping_sub(1);
-                let start = base | offset;
-                let length = (free >> offset).trailing_ones();
-                (start < count).then(|| start..start.saturating_add(length).min(count))
-            })
-        }))
+    let mut next = first_bit;
+    let mut base = first_bit;
+    let mut free = 0_u64;
+    let mut starts = 0_u64;
+    Ok(core::iter::from_fn(move || {
+        while starts == 0 {
+            if next >= count {
+                return None;
+            }
+            base = next;
+            next = base.saturating_add(u64::BITS);
+            let word = words.split_off_first().copied().unwrap_or(last);
+            free = !u64::from_le_bytes(word) & (u64::MAX << start.saturating_sub(base));
+            starts = free_run_starts(free, count.saturating_sub(base), minimum);
+        }
+        let offset = starts.trailing_zeros();
+        starts &= starts.wrapping_sub(1);
+        let first = base | offset;
+        if first >= count {
+            return None;
+        }
+        // Saturation only clips the exclusive end of the final word to the
+        // largest representable group bound. Mixed words retain their own starts.
+        let mut end = first.saturating_add((free >> offset).trailing_ones());
+        if end == next {
+            while u64::from(end.saturating_sub(first)) < minimum
+                && let Some((word, rest)) = words.split_first()
+                && *word == [0; 8]
+            {
+                words = rest;
+                end = end.saturating_add(u64::BITS);
+            }
+            next = end;
+        }
+        Some(first..end.min(count))
+    }))
 }
 
 /// Reads one allocation bitmap bit.
