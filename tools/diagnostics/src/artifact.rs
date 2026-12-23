@@ -11,7 +11,7 @@ use std::{
 #[derive(Debug)]
 pub(crate) struct Snapshot {
     /// Recorded build identity; this does not authorize loading a driver.
-    pub(crate) identity: String,
+    pub(crate) identity: artifact_identity::ArtifactIdentity,
     /// Source digest recorded at build time, without a current-checkout claim.
     pub(crate) source: String,
     /// Verified digests of every selected input.
@@ -61,15 +61,6 @@ impl Snapshot {
         };
         if record("manifest_version")? != "1" {
             return Err(invalid("unsupported production manifest version"));
-        }
-        let identity = record("artifact_id")?;
-        if identity.len() != 32
-            || !identity
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            || identity.bytes().all(|byte| byte == b'0')
-        {
-            return Err(invalid("invalid artifact identity"));
         }
         let source = record("source_snapshot_sha256")?;
         if source.len() != 64 || !source.bytes().all(|byte| byte.is_ascii_hexdigit()) {

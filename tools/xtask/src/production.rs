@@ -281,7 +281,7 @@ pub(crate) struct VerifiedProductionBundle {
     /// Exact atomically published bundle directory.
     directory: PathBuf,
     /// Build-generated identity embedded in the signed driver and directory name.
-    artifact_id: String,
+    artifact_id: ArtifactIdentity,
     /// Hash of the exact signed SYS admitted by the production gate.
     driver_hash: String,
     /// Hash of the exact signed catalog admitted by the production gate.
@@ -297,8 +297,8 @@ impl VerifiedProductionBundle {
     }
 
     /// Returns the exact embedded artifact identity established during production verification.
-    pub(crate) fn artifact_id(&self) -> &str {
-        &self.artifact_id
+    pub(crate) fn artifact_id(&self) -> ArtifactIdentity {
+        self.artifact_id
     }
 
     /// Returns the admitted signed-driver digest without reparsing the published manifest.

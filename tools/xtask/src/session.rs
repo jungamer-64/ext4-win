@@ -305,7 +305,7 @@ pub(crate) struct BundleIdentity {
     /// Published bundle directory.
     pub(crate) directory: PathBuf,
     /// Production artifact identity, independent of host session identity.
-    pub(crate) artifact: String,
+    pub(crate) artifact: artifact_identity::ArtifactIdentity,
     /// Admitted SYS SHA-256.
     pub(crate) sys: String,
     /// Admitted CAT SHA-256.
