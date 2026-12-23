@@ -10,8 +10,6 @@ use alloc::vec::Vec;
 
 /// Runtime artifact generated in Cargo's target-specific output directory.
 const DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/casefold.bin"));
-/// One closed scalar mapping record, including its canonical combining class.
-const RECORD_BYTES: usize = 16;
 /// Minimum output byte lower bound that warrants a second scalar pass for reservation.
 const MIN_EXACT_OUTPUT_BYTES: usize = 32;
 
@@ -42,9 +40,9 @@ impl OrderedScalar {
 #[derive(Clone, Copy, Debug)]
 struct Table {
     /// Sorted scalar records with closed casefold and canonical-decomposition mappings.
-    records: &'static [u8],
+    records: &'static [[u8; layout::RECORD_BYTES]],
     /// Sorted inclusive ranges of assigned scalars.
-    assigned: &'static [u8],
+    assigned: &'static [[u8; layout::RANGE_BYTES]],
     /// UTF-8 mapping payload, addressed only by record offsets.
     payload: &'static [u8],
 }

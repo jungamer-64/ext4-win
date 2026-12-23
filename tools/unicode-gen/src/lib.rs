@@ -84,8 +84,6 @@ struct Properties {
     assigned: Vec<(u32, u32)>,
 }
 
-/// Stable table magic followed by unfilled record and assigned-range counts.
-const TABLE_HEADER: [u8; 16] = *b"U121CF03\0\0\0\0\0\0\0\0";
 
 /// Serialized scalar mappings retained until the conformance checks are complete.
 struct GeneratedMappings {
