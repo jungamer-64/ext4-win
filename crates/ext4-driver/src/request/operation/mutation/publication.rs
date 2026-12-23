@@ -36,9 +36,40 @@ pub(super) struct PendingDriverPublication {
     pub(super) changes: crate::memory::DriverVec<crate::state::DirectoryChange>,
 }
 
+/// Both the success barrier and quota events are specific to the accepted postimages.
+#[derive(Debug)]
+pub(super) struct CommitObligations {
+    /// Windows can require stronger durability than the filesystem minimum.
+    pub(super) durability: ext4_core::MutationCompletionDurability,
+    /// Crossings are emitted only when this attempt becomes visible.
+    crossings: crate::memory::DriverVec<ext4_core::UserQuotaEvent>,
+}
+
+impl CommitObligations {
+    /// An unreadable write-through flag cannot authorize an early acknowledgement.
+    pub(super) fn for_attempt(
+        minimum: ext4_core::MutationCompletionDurability,
+        through: DriverResult<bool>,
+        paging: bool,
+        crossings: crate::memory::DriverVec<ext4_core::UserQuotaEvent>,
+    ) -> Self {
+        let durability = if !paging && matches!(through, Ok(false)) {
+            minimum
+        } else {
+            ext4_core::MutationCompletionDurability::HomeCheckpoint
+        };
+        Self {
+            durability,
+            crossings,
+        }
+    }
+}
+
 /// Post-commit driver publication whose durable path cannot allocate or fail.
 #[derive(Debug)]
 pub(super) struct PreparedDriverPublication {
+    /// Travels with the preallocated effects until publication or abort.
+    pub(super) obligations: CommitObligations,
     /// Handle, cursor, notification, or volume state published after stream metadata.
     effect: PreparedDriverEffect,
     /// Prepared notifications become observable only after durable epoch publication.
@@ -160,6 +191,7 @@ impl PendingDriverPublication {
     pub(super) fn prepare(
         self,
         operations: &MountedVolumeAccess<'_>,
+        obligations: CommitObligations,
     ) -> DriverResult<PreparedDriverPublication> {
         let effect = match self.effect {
             PendingDriverEffect::ReleaseAllocation => PreparedDriverEffect::ReleaseAllocation,
@@ -181,6 +213,7 @@ impl PendingDriverPublication {
             PendingDriverEffect::Normal(completion) => PreparedDriverEffect::Normal(completion),
         };
         Ok(PreparedDriverPublication {
+            obligations,
             effect,
             changes: self.changes,
         })
@@ -316,14 +349,19 @@ impl PreparedPublication for MutationRequestOperation {
                         ));
                     }
                 };
-                for crossing in core::mem::take(&mut self.quota_crossings) {
-                    access.report_user_quota(crossing);
-                }
-                let (pending, stream_projection) = publication.into_parts();
                 let PreparedDriverPublication {
                     effect,
                     mut changes,
+                    obligations:
+                        CommitObligations {
+                            durability,
+                            crossings,
+                        },
                 } = driver_publication;
+                for crossing in crossings {
+                    access.report_user_quota(crossing);
+                }
+                let (pending, stream_projection) = publication.into_parts();
                 while let Some(change) = changes.pop() {
                     access.report_directory_change(change);
                 }
@@ -428,7 +466,7 @@ impl PreparedPublication for MutationRequestOperation {
                     relocation.publish();
                 }
                 self.state = MutationOperationState::AwaitingCheckpoint(pending);
-                match (self.completion_durability, acknowledgment) {
+                match (durability, acknowledgment) {
                     (
                         ext4_core::MutationCompletionDurability::JournalCommit,
                         CheckpointAcknowledgment::Terminal {
@@ -532,6 +570,30 @@ impl PreparedPublication for MutationRequestOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// # Panics
+    /// A journal-only acknowledgement requires both filesystem and Windows admission.
+    #[test]
+    fn request_barriers_can_only_strengthen_the_resolved_minimum() {
+        use ext4_core::MutationCompletionDurability::{HomeCheckpoint, JournalCommit};
+        let barrier = |minimum, through, paging| {
+            CommitObligations::for_attempt(
+                minimum,
+                through,
+                paging,
+                crate::memory::DriverVec::new(),
+            )
+            .durability
+        };
+        assert_eq!(barrier(JournalCommit, Ok(false), false), JournalCommit);
+        assert_eq!(barrier(HomeCheckpoint, Ok(false), false), HomeCheckpoint);
+        assert_eq!(barrier(JournalCommit, Ok(true), false), HomeCheckpoint);
+        assert_eq!(barrier(JournalCommit, Ok(false), true), HomeCheckpoint);
+        assert_eq!(
+            barrier(JournalCommit, Err(DriverError::InvalidDeviceRequest), false),
+            HomeCheckpoint
+        );
+    }
 
     /// # Panics
     /// Fails if a no-op loses the native status or acknowledges an outstanding create claim.

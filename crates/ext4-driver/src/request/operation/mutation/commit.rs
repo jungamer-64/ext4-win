@@ -292,7 +292,6 @@ impl MutationRequestOperation {
         self.ticket = ticket;
         self._activity = activity;
         self.write_effect_observed = false;
-        self.completion_durability = ext4_core::MutationCompletionDurability::JournalCommit;
         self.state = MutationOperationState::Resolving {
             owned,
             epoch,
@@ -352,6 +351,7 @@ impl MutationRequestOperation {
             mut owned,
             resolved,
             publication,
+            obligations,
             size_changes,
             deletion,
         } = core::mem::replace(&mut self.state, MutationOperationState::Terminal)
@@ -482,7 +482,7 @@ impl MutationRequestOperation {
             }
             Err(error) => return MutationStep::Transition(self.complete_error(owned, error)),
         };
-        let publication = match publication.prepare(access) {
+        let publication = match publication.prepare(access, obligations) {
             Ok(publication) => publication,
             Err(error) => return MutationStep::Transition(self.complete_error(owned, error)),
         };

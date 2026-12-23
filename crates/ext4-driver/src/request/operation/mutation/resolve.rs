@@ -1200,7 +1200,6 @@ impl MutationRequestOperation {
             MutationResolveTransition::Complete(Ok(ext4_core::MutationResolution::Changed(
                 resolved,
             ))) => {
-                self.quota_crossings = notifications.crossings;
                 let through = owned.request().with_active(|active| -> DriverResult<bool> {
                     let stack = active.current_stack()?;
                     if matches!(self.request, PreparedMutationRequest::Create { .. }) {
@@ -1211,14 +1210,12 @@ impl MutationRequestOperation {
                     }
                     Ok(stack.file_object()?.flags() & wdk_sys::FO_WRITE_THROUGH != 0)
                 });
-                self.completion_durability = if through.unwrap_or(true)
-                    || self.paging.is_some()
-                    || self.paging_create.is_some()
-                {
-                    ext4_core::MutationCompletionDurability::HomeCheckpoint
-                } else {
-                    resolved.completion_durability()
-                };
+                let obligations = CommitObligations::for_attempt(
+                    resolved.completion_durability(),
+                    through,
+                    self.paging.is_some() || self.paging_create.is_some(),
+                    notifications.crossings,
+                );
                 let Some(publication) = publication else {
                     return MutationStep::Transition(
                         self.complete_error(owned, DriverError::InternalInvariantViolation),
@@ -1240,6 +1237,7 @@ impl MutationRequestOperation {
                     owned,
                     resolved,
                     publication,
+                    obligations,
                     size_changes,
                     deletion,
                 };

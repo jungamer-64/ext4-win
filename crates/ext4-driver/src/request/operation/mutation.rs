@@ -13,7 +13,8 @@ mod publication;
 mod resolve;
 
 use publication::{
-    PendingDriverEffect, PendingDriverPublication, PreparedDriverEffect, PreparedDriverPublication,
+    CommitObligations, PendingDriverEffect, PendingDriverPublication, PreparedDriverEffect,
+    PreparedDriverPublication,
 };
 
 /// Mutation request semantics selected entirely from captured queue metadata.
@@ -713,6 +714,8 @@ enum MutationOperationState {
         resolved: ResolvedMutation,
         /// Driver publication values prepared by resolve.
         publication: PendingDriverPublication,
+        /// Dropped with this resolve attempt on conflicts and native preparation restarts.
+        obligations: CommitObligations,
         /// Native gates retained while the resolved projection is revalidated under intent.
         size_changes: Option<crate::state::PreparedStreamSizeChanges>,
         /// Exact cleanup stream retained while its deletion is revalidated under intent.
@@ -1869,10 +1872,13 @@ impl MountedVolumeOperation for MutationRequestOperation {
     }
 
     fn append_reservation(&self) -> Option<&ReservedMutation> {
-        if let MutationOperationState::AwaitingCommit { reserved, .. } = &self.state
-            && self.completion_durability == ext4_core::MutationCompletionDurability::JournalCommit
-            && self.paging.is_none()
-            && self.paging_create.is_none()
+        if let MutationOperationState::AwaitingCommit {
+            reserved,
+            publication,
+            ..
+        } = &self.state
+            && publication.obligations.durability
+                == ext4_core::MutationCompletionDurability::JournalCommit
         {
             return Some(reserved);
         }
