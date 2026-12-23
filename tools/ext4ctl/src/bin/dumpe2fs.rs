@@ -1,10 +1,10 @@
 //! Report the superblock and block groups of an image or raw volume without modifying it.
 use ext4ctl::{
-    clock::time,
+    clock,
     media::{
         self, Media, be32,
         group::{BLOCK_UNINIT, Group, INODE_UNINIT, ITABLE_ZEROED, groups, inode_table_blocks},
-        inode::Inode,
+        inode::{Inode, Mapping},
         join, le16, le32, le64,
         superblock::{COMPAT_SPARSE_SUPER2, INCOMPAT_JOURNAL_DEV, Selection, Superblock},
         text,
@@ -132,6 +132,11 @@ fn uuid(bytes: [u8; 16]) -> String {
         text.push_str(&format!("{byte:02x}"));
     }
     text
+}
+
+/// Prints a superblock time, whose 40 bits count forward from 1970.
+fn time(seconds: u64) -> String {
+    clock::time(i64::try_from(seconds).unwrap_or(i64::MAX))
 }
 
 /// Prints a check interval in calendar units, with the remainder as a clock.
@@ -596,10 +601,8 @@ fn journal(out: &mut impl Write, media: &Media, sb: &Superblock) -> io::Result<(
             return Ok(());
         }
         Inode::read(media, sb, number)?
-            .extents(media, sb)?
-            .first()
-            .filter(|extent| extent.logical == 0)
-            .map(|extent| extent.physical)
+            .map(media, sb, 0)?
+            .map(|(block, _)| block)
             .ok_or_else(|| media::damaged("journal inode has no first block"))?
     };
     let raw = sb.read_block(media, block)?;
@@ -709,8 +712,9 @@ fn bad_blocks(media: &Media, sb: &Superblock) -> io::Result<Vec<u64>> {
         return Ok(Vec::new());
     }
     Ok(Inode::read(media, sb, 1)?
-        .extents(media, sb)?
+        .mappings(media, sb)?
         .into_iter()
+        .filter(Mapping::is_data)
         .flat_map(|extent| extent.physical..extent.physical.saturating_add(extent.blocks))
         .collect())
 }

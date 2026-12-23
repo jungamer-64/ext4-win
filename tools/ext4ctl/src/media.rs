@@ -2,6 +2,8 @@
 //!
 //! Every location is computed from fields that can be damaged, so each access checks its own
 //! range and reports the structure it was reading.
+pub mod attributes;
+pub mod directory;
 pub mod group;
 pub mod inode;
 pub mod superblock;

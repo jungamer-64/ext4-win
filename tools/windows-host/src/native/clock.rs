@@ -27,10 +27,11 @@ pub struct LocalTime {
 /// Converts Unix seconds with the system's historical daylight saving rules.
 /// # Errors
 /// Reports instants outside the Windows calendar.
-pub fn local_time(seconds: u64) -> io::Result<LocalTime> {
+pub fn local_time(seconds: i64) -> io::Result<LocalTime> {
     // Seconds from the Windows epoch in 1601 to the Unix epoch.
     let ticks = seconds
         .checked_add(11_644_473_600)
+        .and_then(|seconds| u64::try_from(seconds).ok())
         .and_then(|seconds| seconds.checked_mul(10_000_000))
         .ok_or_else(|| io::Error::other("time is outside the Windows calendar"))?;
     let [b0, b1, b2, b3, b4, b5, b6, b7] = ticks.to_le_bytes();

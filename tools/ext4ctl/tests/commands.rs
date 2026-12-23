@@ -273,3 +273,113 @@ Group 1: (Blocks 8193-16384) csum 0x9415 [INODE_UNINIT, BLOCK_UNINIT]
     );
     Ok(())
 }
+
+/// Places consecutive little-endian words in an image.
+fn place_words(image: &mut [u8], offset: usize, words: &[u32]) {
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    place(image, offset, &bytes);
+}
+
+/// Builds one group whose root lists a sparse extent file twice, once under a name that escapes
+/// a Windows directory.
+fn small_filesystem() -> Vec<u8> {
+    /// Root directory record in the table at block 5.
+    const ROOT: usize = 5 * 1024 + 128;
+    /// Record of inode 12.
+    const FILE: usize = 5 * 1024 + 11 * 128;
+    /// Root directory contents.
+    const NAMES: usize = 7 * 1024;
+    let mut image = vec![0; 64 * 1024];
+    // 16 inodes and 64 blocks of 1 KiB, one group, filetype and extent.
+    place_words(&mut image, 1024, &[16, 64]);
+    place_words(&mut image, 1024 + 0x14, &[1]);
+    place_words(&mut image, 1024 + 0x20, &[8192, 8192, 16]);
+    place_words(&mut image, 1024 + 0x38, &[0xef53]);
+    place_words(&mut image, 1024 + 0x4c, &[1, 0, 11, 128, 0, 0x42]);
+    // Block bitmap 3, inode bitmap 4, inode table 5.
+    place_words(&mut image, 2048, &[3, 4, 5]);
+    place(&mut image, 4 * 1024, &[0xff, 0x0f]);
+    // Mode, size, link count and first block.
+    place_words(&mut image, ROOT, &[0o40755, 1024]);
+    place_words(&mut image, ROOT + 0x18, &[2 << 16]);
+    place_words(&mut image, ROOT + 0x28, &[7]);
+    for (offset, inode, length, kind, name) in [
+        (NAMES, 2, 12_u16, 2, b".".as_slice()),
+        (NAMES + 12, 2, 12, 2, b".."),
+        (NAMES + 24, 12, 16, 1, b"sparse"),
+        (NAMES + 40, 12, 984, 1, br"..\evil"),
+    ] {
+        let size = u8::try_from(name.len()).unwrap_or_default();
+        let [low, high] = length.to_le_bytes();
+        let head = [inode, 0, 0, 0, low, high, size, kind];
+        place(&mut image, offset, &[&head, name].concat());
+    }
+    // 2500 bytes with data in logical blocks 0 and 2 and a hole between them.
+    place_words(&mut image, FILE, &[0o100_644, 2500]);
+    place_words(&mut image, FILE + 0x18, &[2 << 16, 0, 0x0008_0000]);
+    place_words(
+        &mut image,
+        FILE + 0x28,
+        &[0x0002_f30a, 4, 0, 0, 1, 8, 2, 1, 9],
+    );
+    place(&mut image, 8 * 1024, &[b'a'; 1024]);
+    place(&mut image, 9 * 1024, &[b'b'; 1024]);
+    image
+}
+
+/// # Errors
+/// Reports a failed fixture write, process startup or cleanup.
+/// # Panics
+/// Extraction must reproduce holes and lengths without leaving its destination.
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "extracted bytes are asserted separately from fixture and process errors"
+)]
+#[test]
+fn debugfs_extracts_files_inside_the_destination() -> std::io::Result<()> {
+    let directory = std::env::temp_dir().join(format!("ext4ctl-debugfs-{}", std::process::id()));
+    let output = directory.join("out");
+    std::fs::create_dir_all(&output)?;
+    let image = directory.join("small.img");
+    let script = directory.join("requests");
+    std::fs::write(&image, small_filesystem())?;
+    std::fs::write(
+        &script,
+        format!(
+            "ex sparse\nicheck 9\nncheck 12\ntesti sparse\nwrite a b\nrdump / \"{}\"\n",
+            output.display()
+        ),
+    )?;
+    let result = Command::new(env!("CARGO_BIN_EXE_debugfs"))
+        .arg("-f")
+        .arg(&script)
+        .arg(&image)
+        .output();
+    let copied = std::fs::read(output.join("sparse"));
+    let escaped = directory.join("evil").exists();
+    std::fs::remove_dir_all(&directory)?;
+    let (result, copied) = (result?, copied?);
+
+    let mut expected = vec![b'a'; 1024];
+    expected.resize(2048, 0);
+    expected.resize(2500, b'b');
+    assert_eq!(copied, expected);
+    assert!(!escaped);
+    let report = String::from_utf8_lossy(&result.stdout);
+    for line in [
+        " 0/ 0   2/  2     2 -     2     9 -     9      1 ",
+        "9\t12",
+        "12\t//sparse",
+        "Inode 12 is marked in use",
+    ] {
+        assert!(report.contains(line), "{line}: {report}");
+    }
+    let errors = String::from_utf8_lossy(&result.stderr);
+    assert!(errors.contains("write: request is not implemented"));
+    assert!(
+        errors.contains("1 of the entries were not copied"),
+        "{errors}"
+    );
+    assert_eq!(result.status.code(), Some(1));
+    Ok(())
+}
