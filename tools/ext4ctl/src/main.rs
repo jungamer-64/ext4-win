@@ -357,26 +357,20 @@ fn show_policy(state: &ext4_control::PolicyState) {
         println!("recovery memory {} bytes", limit.bytes());
     }
 }
-/// Retains an authoritative policy reply even when native handle release failed.
+/// The received state remains authoritative if releasing the control handle fails.
 /// # Errors
-/// Preserves preparation, query, uncertainty and release diagnostics.
+/// Reports transport or release failure without resubmitting the operation.
 #[cfg(windows)]
-fn policy_reply(
-    result: Result<
-        ext4_control::PolicyState,
-        windows_host::ControlError<ext4_control::PolicyState>,
-    >,
-) -> Result<ext4_control::PolicyState, String> {
-    match result {
-        Ok(state) => Ok(state),
-        Err(windows_host::ControlError::Release { state, source }) => {
-            show_policy(&state);
-            Err(format!(
-                "policy reply received; control handle release failed: {source}"
-            ))
+fn control_reply<S>(
+    result: Result<S, windows_host::ControlError<S>>,
+    display: impl FnOnce(&S),
+) -> Result<S, String> {
+    result.map_err(|error| {
+        if let windows_host::ControlError::Release { state, .. } = &error {
+            display(state);
         }
-        Err(error) => Err(error.to_string()),
-    }
+        error.to_string()
+    })
 }
 /// Executes a fully parsed command; complete validation precedes replacement submission.
 /// # Errors
@@ -415,13 +409,14 @@ fn execute(command: Command) -> Result<(), String> {
                 identity.user, identity.primary_group
             );
         }
-        Command::Show(target) => show(
-            &windows_host::query_identity(target_uuid(&target)?)
-                .map_err(|error| error.to_string())?,
-        ),
-        Command::PolicyShow(target) => show_policy(&policy_reply(windows_host::query_policy(
-            target_uuid(&target)?,
-        ))?),
+        Command::Show(target) => show(&control_reply(
+            windows_host::query_identity(target_uuid(&target)?),
+            show,
+        )?),
+        Command::PolicyShow(target) => show_policy(&control_reply(
+            windows_host::query_policy(target_uuid(&target)?),
+            show_policy,
+        )?),
         Command::PolicySet {
             target,
             access,
@@ -429,7 +424,7 @@ fn execute(command: Command) -> Result<(), String> {
             recovery_memory,
         } => {
             let uuid = target_uuid(&target)?;
-            let observed = policy_reply(windows_host::query_policy(uuid))?;
+            let observed = control_reply(windows_host::query_policy(uuid), show_policy)?;
             if observed.outcome == ext4_control::PolicyOutcome::Unknown {
                 show_policy(&observed);
                 return Err(
@@ -441,7 +436,7 @@ fn execute(command: Command) -> Result<(), String> {
             let replacement =
                 ext4_control::PolicyReplacement::new(observed.selected.generation, uuid, policy)
                     .map_err(|error| format!("invalid policy replacement: {error:?}"))?;
-            let state = policy_reply(windows_host::replace_policy(replacement))?;
+            let state = control_reply(windows_host::replace_policy(replacement), show_policy)?;
             show_policy(&state);
             if state.outcome != ext4_control::PolicyOutcome::Saved {
                 return Err(format!("policy was not saved: {:?}", state.outcome));
@@ -477,7 +472,7 @@ fn execute(command: Command) -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
             let map = ext4_security::IdentityMap::new(users, groups)
                 .map_err(|error| format!("invalid identity table: {error:?}"))?;
-            let observed = windows_host::query_identity(uuid).map_err(|error| error.to_string())?;
+            let observed = control_reply(windows_host::query_identity(uuid), show)?;
             if observed.outcome == ext4_security::PublicationOutcome::Unknown
                 || observed.saved_generation != observed.active.generation
             {
@@ -499,8 +494,7 @@ fn execute(command: Command) -> Result<(), String> {
                 },
             )
             .map_err(|error| format!("invalid replacement: {error:?}"))?;
-            let state =
-                windows_host::replace_identity(replacement).map_err(|error| error.to_string())?;
+            let state = control_reply(windows_host::replace_identity(replacement), show)?;
             show(&state);
             if state.outcome != ext4_security::PublicationOutcome::Applied {
                 return Err(format!("replacement was not applied: {:?}", state.outcome));
@@ -540,6 +534,19 @@ fn main() -> ExitCode {
     reason = "test functions report failed assertions by panicking into the harness; they have no caller-facing panic contract"
 )]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn release_failure_reports_the_reply_and_fails_the_command() {
+        let mut received = None;
+        let error = windows_host::ControlError::Release {
+            state: 8_u64,
+            source: std::io::Error::other("close failed"),
+        };
+        let result = control_reply(Err(error), |state| received = Some(*state));
+        assert_eq!(received, Some(8));
+        assert!(result.is_err());
+    }
+
     #[test]
     fn recovery_options_select_one_complete_policy() {
         use ext4_core::{MountAccess, ReadOnlyRecovery, RecoveryMemoryLimit};
