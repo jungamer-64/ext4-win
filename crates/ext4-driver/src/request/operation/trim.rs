@@ -65,32 +65,32 @@ pub(crate) fn trim(
             return Err(DriverError::AccessDenied);
         }
         TrimOperation::authorize(&mut owned, access)?;
-        owned.request().with_active(|active| {
+        let bounds = owned.request().with_active(|active| {
             let control = active.current_stack()?.file_system_control()?;
-            if !control.input_buffer_length().is_empty() {
-                return Err(DriverError::InvalidParameter);
-            }
+            let bounds = ext4_control::TrimBounds::decode(active.buffered_input(control.input_buffer_length())?)
+                .map_err(|_| DriverError::InvalidParameter)?;
             active.buffered_output(
                 control
                     .output_buffer_length()
                     .prefix(ext4_control::TRIM_REPLY_BYTES)?,
             )?;
-            Ok(())
+            Ok(bounds)
         })?;
         let epoch = access.acquire_epoch()?;
         Ok((
+            bounds.cursor(),
             epoch.epoch().identity().uuid(),
             access.storage_route().trim_alignment()?,
         ))
     })();
-    let (uuid, alignment) = match prepared {
+    let (cursor, uuid, alignment) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => return Err(AdmitOperationError::new(error, owned)),
     };
     memory::boxed_try_map(owned, |owned| TrimOperation {
         devices: access.storage_route(),
         alignment,
-        cursor: TrimCursor::start(),
+        cursor,
         report: ext4_control::TrimReport {
             uuid,
             outcome: ext4_control::TrimOutcome::Complete,

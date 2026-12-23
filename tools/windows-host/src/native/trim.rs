@@ -105,7 +105,7 @@ fn resolve_target(target: &str) -> io::Result<(String, FilesystemUuid)> {
 /// # Errors
 /// Discovery or same-handle UUID verification fails before submission. Transport/release failure
 /// retains acknowledged progress or an unacknowledged submission independently of native cleanup.
-fn request(target: &str) -> Result<TrimReport, TrimError> {
+fn request(target: &str, bounds: ext4_control::TrimBounds) -> Result<TrimReport, TrimError> {
     let (device, expected) = resolve_target(target)
         .map_err(|error| TrimError::new(TrimSubmission::NotSubmitted, error))?;
     let file = FileHandle::open(Path::new(device.trim_end_matches('\\')), FILE_WRITE_DATA, 0)
@@ -129,7 +129,7 @@ fn request(target: &str) -> Result<TrimReport, TrimError> {
         });
     }
     let mut output = [0; ext4_control::TRIM_REPLY_BYTES];
-    let result = control::exchange(&file, ext4_control::TRIM_VOLUME_FSCTL, &[], &mut output)
+    let result = control::exchange(&file, ext4_control::TRIM_VOLUME_FSCTL, &bounds.encode(), &mut output)
         .and_then(|length| {
             TrimReport::decode(
                 output
@@ -156,9 +156,9 @@ fn request(target: &str) -> Result<TrimReport, TrimError> {
 /// submission. Stopped scans return progress; transport success does not imply every batch succeeded.
 /// # Errors
 /// Preserves no-submission, unknown outcome and acknowledged progress after release failure.
-pub fn trim_volume(volume: &str) -> Result<TrimReport, TrimError> {
+pub fn trim_volume(volume: &str, bounds: ext4_control::TrimBounds) -> Result<TrimReport, TrimError> {
     let (result, reversion) =
-        identity::with_volume_management(|| request(volume)).map_err(|error| match error {
+        identity::with_volume_management(|| request(volume, bounds)).map_err(|error| match error {
             identity::ManagementFailure::Preparation(source) => {
                 TrimError::new(TrimSubmission::NotSubmitted, source)
             }
