@@ -40,7 +40,7 @@ pub(super) struct PendingDriverPublication {
 #[derive(Debug)]
 pub(super) struct CommitObligations {
     /// Windows can require stronger durability than the filesystem minimum.
-    pub(super) durability: ext4_core::MutationCompletionDurability,
+    durability: ext4_core::MutationCompletionDurability,
     /// Crossings are emitted only when this attempt becomes visible.
     crossings: crate::memory::DriverVec<ext4_core::UserQuotaEvent>,
 }
@@ -69,7 +69,7 @@ impl CommitObligations {
 #[derive(Debug)]
 pub(super) struct PreparedDriverPublication {
     /// Travels with the preallocated effects until publication or abort.
-    pub(super) obligations: CommitObligations,
+    obligations: CommitObligations,
     /// Handle, cursor, notification, or volume state published after stream metadata.
     effect: PreparedDriverEffect,
     /// Prepared notifications become observable only after durable epoch publication.
@@ -352,15 +352,9 @@ impl PreparedPublication for MutationRequestOperation {
                 let PreparedDriverPublication {
                     effect,
                     mut changes,
-                    obligations:
-                        CommitObligations {
-                            durability,
-                            crossings,
-                        },
+                    obligations,
                 } = driver_publication;
-                for crossing in crossings {
-                    access.report_user_quota(crossing);
-                }
+                let durability = obligations.publish(|crossing| access.report_user_quota(crossing));
                 let (pending, stream_projection) = publication.into_parts();
                 while let Some(change) = changes.pop() {
                     access.report_directory_change(change);
