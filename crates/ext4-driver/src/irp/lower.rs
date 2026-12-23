@@ -596,12 +596,12 @@ pub(crate) unsafe trait LowerCompletionRoute<O>:
     unsafe fn publish(self, envelope: NonNull<LowerCompletionEnvelope<O, Self>>);
 }
 
-/// A reactor retains enough idle stacks for one pair of independent storage writes.
+/// A reactor retains enough idle stacks for one full group of independent storage writes.
 /// Only the actor takes and returns them. Control requests never enter this reserve.
 #[derive(Default)]
 pub(crate) struct StorageIrps {
     /// Exclusive owners, with no transfer buffers, MDLs or cancellation registrations.
-    idle: [Cell<Option<PrivateIrp>>; 2],
+    idle: [Cell<Option<PrivateIrp>>; ext4_core::MAX_GROUP_WRITES],
 }
 
 impl StorageIrps {
@@ -1805,20 +1805,32 @@ mod tests {
     #[test]
     fn storage_reserve_bounds_idle_depth_matched_stacks() -> Result<(), DriverError> {
         let reserve = super::StorageIrps::default();
-        let first = super::PrivateIrp::acquire(3, Some(&reserve))?;
-        let second = super::PrivateIrp::acquire(3, Some(&reserve))?;
-        let third = super::PrivateIrp::acquire(3, Some(&reserve))?;
-        first.recycle(&reserve);
-        second.recycle(&reserve);
-        third.recycle(&reserve);
-        let a = reserve
-            .take(3)
-            .ok_or(DriverError::InternalInvariantViolation)?;
-        let b = reserve
-            .take(3)
-            .ok_or(DriverError::InternalInvariantViolation)?;
-        assert_ne!(a.address(), b.address());
+        let mut stacks = crate::memory::DriverVec::new();
+        for _ in 0..=ext4_core::MAX_GROUP_WRITES {
+            stacks
+                .try_push_owned(super::PrivateIrp::acquire(3, Some(&reserve))?)
+                .map_err(|error| error.into_parts().0)?;
+        }
+        while let Some(stack) = stacks.pop() {
+            stack.recycle(&reserve);
+        }
+        for _ in 0..ext4_core::MAX_GROUP_WRITES {
+            let stack = reserve
+                .take(3)
+                .ok_or(DriverError::InternalInvariantViolation)?;
+            assert!(
+                stacks
+                    .iter()
+                    .all(|held: &super::PrivateIrp| held.address() != stack.address())
+            );
+            stacks
+                .try_push_owned(stack)
+                .map_err(|error| error.into_parts().0)?;
+        }
         assert!(reserve.take(3).is_none());
+        let a = stacks
+            .pop()
+            .ok_or(DriverError::InternalInvariantViolation)?;
         a.recycle(&reserve);
         assert!(matches!(
             super::PrivateIrp::acquire(0, Some(&reserve)),

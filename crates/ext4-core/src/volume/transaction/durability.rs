@@ -231,28 +231,36 @@ impl<Next> StorageRequestSequence<Next> {
     }
 }
 
+/// Most writes of one group that the lower stack may own at the same time.
+pub const MAX_GROUP_WRITES: usize = 8;
+
+/// Writes that may leave the sequence before the first one of their group returns.
+const MAX_WRITE_PEERS: usize = MAX_GROUP_WRITES - 1;
+
 /// Disjoint writes on the filesystem device may share a precommit or home
 /// barrier. A commit record has a separate continuation and cannot join.
 #[derive(Debug)]
 pub struct PendingWrites<Next> {
     /// First lower request awaiting its own exact completion.
     first: crate::StorageRequestIdentity,
-    /// Only the optional second write may leave the queue before the first returns.
-    partner: Partner,
-    /// Held until both issued transfers finish successfully.
+    /// Following writes that share the group, in issue order.
+    peers: Vec<Peer>,
+    /// Held until every issued transfer finishes successfully.
     sequence: StorageRequestSequence<Next>,
 }
 
-/// Joining a second transfer consumes its identity even when the device failed.
+/// Joining a transfer consumes its identity even when the device failed.
 #[derive(Debug)]
-enum Partner {
-    /// The next request still belongs to the sequence.
-    Unissued,
-    /// The lower stack owns the second buffer.
+enum Peer {
+    /// The lower stack owns the buffer.
     InFlight(crate::StorageRequestIdentity),
     /// Its result cannot be overwritten by a later completion.
     Joined(Result<()>),
 }
+
+/// Place of one issued peer in its group, returned with that peer's completion.
+#[derive(Debug)]
+pub struct WritePeer(usize);
 
 impl From<crate::PendingStorageTransfer<StorageRequestSequence<HomeBlockDurability>>>
     for PendingWrites<HomeBlockDurability>
@@ -274,52 +282,60 @@ impl From<crate::PendingStorageTransfer<StorageRequestSequence<JournalPayloadDur
     }
 }
 
-/// Admission and completion of one neighboring request, independent of
-/// which durability phase resumes when both transfers succeed.
-pub trait WritePartner {
-    /// Whether the next write is disjoint and both cover whole device sectors.
+/// Admission and completion of the writes following the first of a group, independent
+/// of which durability phase resumes when every transfer succeeds.
+pub trait WriteGroup {
+    /// Counts the next writes that can join and allocates their places. They, the first
+    /// write and one another are disjoint and cover whole device sectors. A failed
+    /// allocation admits none, leaving the group to its first write.
     #[must_use]
-    fn can_pair(&self, sector_bytes: u32) -> bool;
-    /// Moves a validated request only after the host has reserved its lower owner.
-    fn issue_partner(&mut self, sector_bytes: u32) -> Option<crate::StorageRequest>;
-    /// Consumes the partner's result. An invalid return poisons this group.
-    fn join_partner(&mut self, completion: crate::StorageCompletion);
+    fn reserve_peers(&mut self, sector_bytes: u32) -> usize;
+    /// Moves the next independent write out of the sequence. The host reserves its lower
+    /// owner beforehand, because an issued write must reach a completion.
+    fn issue_peer(&mut self, sector_bytes: u32) -> Option<(WritePeer, crate::StorageRequest)>;
+    /// Consumes one peer's result. An invalid return poisons this group.
+    fn join_peer(&mut self, peer: WritePeer, completion: crate::StorageCompletion);
+    /// Whether no issued peer is still owned by the lower stack.
+    #[must_use]
+    fn peers_returned(&self) -> bool;
 }
 
-impl<Next> WritePartner for PendingWrites<Next> {
-    /// A caller may reserve lower owners without changing the sequence.
-    fn can_pair(&self, sector_bytes: u32) -> bool {
-        matches!(self.partner, Partner::Unissued)
-            && self
-                .sequence
-                .remaining
-                .as_slice()
-                .first()
-                .is_some_and(|request| {
-                    self.first.independent(
-                        crate::StorageRequestIdentity::from_request(request),
-                        sector_bytes,
-                    )
-                })
+impl<Next> WriteGroup for PendingWrites<Next> {
+    fn reserve_peers(&mut self, sector_bytes: u32) -> usize {
+        let count = self.independent_peers(sector_bytes);
+        if self.peers.try_reserve_exact(count).is_err() {
+            return 0;
+        }
+        count
     }
 
-    /// Removes one independently transferable write after both owners are available.
-    fn issue_partner(&mut self, sector_bytes: u32) -> Option<crate::StorageRequest> {
-        if !self.can_pair(sector_bytes) {
+    fn issue_peer(&mut self, sector_bytes: u32) -> Option<(WritePeer, crate::StorageRequest)> {
+        if self.independent_peers(sector_bytes) == 0 {
             return None;
         }
-        let request = self.sequence.remaining.next()?;
-        self.partner = Partner::InFlight(crate::StorageRequestIdentity::from_request(&request));
-        Some(request)
+        let identity = crate::StorageRequestIdentity::from_request(
+            self.sequence.remaining.as_slice().first()?,
+        );
+        let place = WritePeer(self.peers.len());
+        self.peers.try_push(Peer::InFlight(identity)).ok()?;
+        Some((place, self.sequence.remaining.next()?))
     }
 
-    /// Records the second result while the first is still owed. Duplicate
-    /// and unissued completions invalidate the entire continuation.
-    fn join_partner(&mut self, completion: crate::StorageCompletion) {
-        self.partner = Partner::Joined(match self.partner {
-            Partner::InFlight(expected) => expected.complete(completion),
-            _ => Err(Error::DeviceIo),
-        });
+    /// Duplicate completions invalidate the entire continuation.
+    fn join_peer(&mut self, peer: WritePeer, completion: crate::StorageCompletion) {
+        if let Some(place) = self.peers.get_mut(peer.0) {
+            *place = Peer::Joined(match place {
+                Peer::InFlight(expected) => expected.complete(completion),
+                Peer::Joined(_) => Err(Error::DeviceIo),
+            });
+        }
+    }
+
+    fn peers_returned(&self) -> bool {
+        !self
+            .peers
+            .iter()
+            .any(|peer| matches!(peer, Peer::InFlight(_)))
     }
 }
 
@@ -329,14 +345,48 @@ impl<Next> PendingWrites<Next> {
         Self {
             first,
             sequence,
-            partner: Partner::Unissued,
+            peers: Vec::new(),
         }
+    }
+
+    /// Counts the next writes disjoint from every member and from one another.
+    /// Membership closes at the first join, so a failure never admits another write.
+    fn independent_peers(&self, sector_bytes: u32) -> usize {
+        if self
+            .peers
+            .iter()
+            .any(|peer| matches!(peer, Peer::Joined(_)))
+        {
+            return 0;
+        }
+        let candidates = self.sequence.remaining.as_slice();
+        candidates
+            .iter()
+            .map(crate::StorageRequestIdentity::from_request)
+            .enumerate()
+            .take(MAX_WRITE_PEERS.saturating_sub(self.peers.len()))
+            .take_while(|(index, candidate)| {
+                let issued = self.peers.iter().filter_map(|peer| match peer {
+                    Peer::InFlight(identity) => Some(*identity),
+                    Peer::Joined(_) => None,
+                });
+                core::iter::once(self.first)
+                    .chain(issued)
+                    .chain(
+                        candidates
+                            .iter()
+                            .take(*index)
+                            .map(crate::StorageRequestIdentity::from_request),
+                    )
+                    .all(|member| member.independent(*candidate, sector_bytes))
+            })
+            .count()
     }
 
     /// A single failure no longer implies that no data could have reached storage.
     #[must_use]
-    pub fn partner_issued(&self) -> bool {
-        !matches!(self.partner, Partner::Unissued)
+    pub const fn peers_issued(&self) -> bool {
+        !self.peers.is_empty()
     }
 
     /// # Errors
@@ -347,10 +397,11 @@ impl<Next> PendingWrites<Next> {
         completion: crate::StorageCompletion,
     ) -> Result<StorageRequestSequence<Next>> {
         self.first.complete(completion)?;
-        match self.partner {
-            Partner::Unissued => {}
-            Partner::InFlight(_) => return Err(Error::DeviceIo),
-            Partner::Joined(result) => result?,
+        for peer in self.peers {
+            match peer {
+                Peer::InFlight(_) => return Err(Error::DeviceIo),
+                Peer::Joined(result) => result?,
+            }
         }
         Ok(self.sequence)
     }
@@ -871,12 +922,12 @@ mod storage_request_sequence_tests {
     use alloc::vec;
 
     /// # Errors
-    /// Rejects a missing first request or loss of the expected second buffer.
+    /// Rejects a missing first request or loss of an expected peer.
     /// # Panics
     /// The next phase must remain sealed on missing, short or foreign completions.
     #[test]
     fn disjoint_writes_join_before_a_barrier() -> Result<()> {
-        use super::{PendingWrites, WritePartner};
+        use super::{MAX_WRITE_PEERS, PendingWrites, WriteGroup, WritePeer};
         let write = |offset| StorageRequest::Write {
             target: StorageTarget::Filesystem,
             offset: ByteOffset::new(offset),
@@ -885,44 +936,62 @@ mod storage_request_sequence_tests {
         let success = |request| {
             StorageCompletion::success(CompletedStorageTransfer::from_request(request), 1024)
         };
-        let pair = |offset| {
-            let sequence = StorageRequestSequence::new(
-                vec![
-                    write(0),
-                    write(offset),
-                    StorageRequest::Flush {
-                        target: StorageTarget::Filesystem,
-                    },
-                ],
-                (),
-            );
-            let StorageRequestSequenceStep::Submit { request, suspended } = sequence.advance()
+        let group = |offsets: &[u64]| {
+            let mut requests = vec![write(0)];
+            requests.extend(offsets.iter().copied().map(write));
+            requests.push(StorageRequest::Flush {
+                target: StorageTarget::Filesystem,
+            });
+            let StorageRequestSequenceStep::Submit { request, suspended } =
+                StorageRequestSequence::new(requests, ()).advance()
             else {
                 return Err(Error::DeviceIo);
             };
             Ok((request, PendingWrites::new(suspended)))
         };
         for offset in [0, 512, 1025, u64::MAX] {
-            let (_, mut group) = pair(offset)?;
-            assert!(group.issue_partner(512).is_none());
+            let (_, mut group) = group(&[offset])?;
+            assert!(group.issue_peer(512).is_none());
         }
-        let (request, mut group) = pair(2048)?;
-        assert!(!group.can_pair(4096));
-        let partner = group.issue_partner(512).ok_or(Error::DeviceIo)?;
-        assert!(!group.can_pair(512));
-        group.join_partner(success(partner));
-        assert!(matches!(
-            group.complete(success(request))?.advance(),
-            StorageRequestSequenceStep::Submit {
-                request: StorageRequest::Flush { .. },
-                ..
+        // A write that meets an earlier peer waits, along with everything after it.
+        for (offsets, independent) in [
+            (&[2048, 4096][..], 2),
+            (&[2048, 2560, 8192], 1),
+            (&[2048, 4096, 2048], 2),
+        ] {
+            let (_, mut group) = group(offsets)?;
+            assert_eq!(group.reserve_peers(4096), 0);
+            for left in (0..independent).rev() {
+                assert!(group.issue_peer(512).is_some());
+                assert_eq!(group.reserve_peers(512), left);
             }
+        }
+        let many = [2048, 4096, 6144, 8192, 10_240, 12_288, 14_336, 16_384];
+        let (request, mut full) = group(&many)?;
+        assert_eq!(full.reserve_peers(512), MAX_WRITE_PEERS);
+        let mut issued = vec![];
+        while let Some(peer) = full.issue_peer(512) {
+            issued.push(peer);
+        }
+        assert_eq!(issued.len(), MAX_WRITE_PEERS);
+        while let Some((peer, transfer)) = issued.pop() {
+            assert!(!full.peers_returned());
+            full.join_peer(peer, success(transfer));
+            assert!(full.issue_peer(512).is_none());
+        }
+        assert!(full.peers_returned());
+        assert!(matches!(
+            full.complete(success(request))?.advance(),
+            StorageRequestSequenceStep::Submit {
+                request: StorageRequest::Write { offset, .. },
+                ..
+            } if offset == ByteOffset::new(16_384)
         ));
-        let (request, mut group) = pair(2048)?;
-        let partner = group.issue_partner(512).ok_or(Error::DeviceIo)?;
-        group.join_partner(success(partner));
+        let (request, mut failed) = group(&[2048])?;
+        let (peer, transfer) = failed.issue_peer(512).ok_or(Error::DeviceIo)?;
+        failed.join_peer(peer, success(transfer));
         assert!(
-            group
+            failed
                 .complete(StorageCompletion::failure(
                     CompletedStorageTransfer::from_request(request),
                     Error::DeviceIo,
@@ -941,13 +1010,20 @@ mod storage_request_sequence_tests {
                 Error::DeviceIo,
             )),
         ] {
-            let (request, mut group) = pair(2048)?;
-            let _partner = group.issue_partner(512).ok_or(Error::DeviceIo)?;
+            let (request, mut group) = group(&[2048, 4096])?;
+            let (peer, _) = group.issue_peer(512).ok_or(Error::DeviceIo)?;
+            let (other, transfer) = group.issue_peer(512).ok_or(Error::DeviceIo)?;
             if let Some(result) = result {
-                group.join_partner(result);
+                group.join_peer(peer, result);
             }
+            group.join_peer(other, success(transfer));
             assert!(group.complete(success(request)).is_err());
         }
+        let (request, mut repeated) = group(&[2048])?;
+        let (WritePeer(place), transfer) = repeated.issue_peer(512).ok_or(Error::DeviceIo)?;
+        repeated.join_peer(WritePeer(place), success(transfer));
+        repeated.join_peer(WritePeer(place), success(write(2048)));
+        assert!(repeated.complete(success(request)).is_err());
         Ok(())
     }
 
@@ -958,8 +1034,8 @@ mod storage_request_sequence_tests {
     /// # Panics
     /// Fails if a peer crosses a device boundary or the fence disappears on refusal.
     #[test]
-    fn precommit_pair_stops_at_fences_and_device_changes() -> Result<()> {
-        use super::{PendingWrites, WritePartner};
+    fn precommit_group_stops_at_fences_and_device_changes() -> Result<()> {
+        use super::{PendingWrites, WriteGroup};
         let write = |target, offset| StorageRequest::Write {
             target,
             offset: ByteOffset::new(offset),
@@ -977,7 +1053,7 @@ mod storage_request_sequence_tests {
                 return Err(Error::DeviceIo);
             };
             let mut group = PendingWrites::new(suspended);
-            assert!(group.issue_partner(512).is_none());
+            assert!(group.issue_peer(512).is_none());
             let next = group.complete(StorageCompletion::success(
                 CompletedStorageTransfer::from_request(request),
                 4096,

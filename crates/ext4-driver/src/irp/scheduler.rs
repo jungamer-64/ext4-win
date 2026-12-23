@@ -286,7 +286,7 @@ pub(crate) enum Phase {
     Waiting(WaitCondition),
     /// One retry timer is armed.
     Retry,
-    /// The actor retains the logical operation until both lower owners return.
+    /// The actor retains the logical operation until every lower owner returns.
     JoiningWrites,
     /// Lower IRP registration/call is executing.
     Registering,
@@ -478,23 +478,13 @@ impl Scheduler {
             .reserve(class.slots(), class != ExecutionClass::Finalization)
     }
 
-    /// Reserve both physical owners or neither. They have no handle or cancellation
+    /// Reserves one physical owner of a write group. It has no handle or cancellation
     /// authority. Only ordinary capacity may be used, including on the paging path.
-    pub(super) fn reserve_write_pair(&mut self) -> Option<(SlotId, SlotId)> {
+    pub(super) fn reserve_group_write(&mut self) -> Option<SlotId> {
         if self.draining {
             return None;
         }
-        let first = self
-            .slots
-            .reserve(ExecutionClass::Ordinary.slots(), false)?;
-        if let Some(second) = self.slots.reserve(ExecutionClass::Ordinary.slots(), false) {
-            return Some((first, second));
-        }
-        if !self.complete(first) {
-            crate::kernel::fatal::KernelWideInconsistency::completion_reactor_state_corruption()
-                .bugcheck();
-        }
-        None
+        self.slots.reserve(ExecutionClass::Ordinary.slots(), false)
     }
 
     /// Reserves at most one ordinary slot without a top-level cancellation authority.
@@ -1250,28 +1240,23 @@ mod tests {
     }
 
     #[test]
-    fn write_pair_admission_is_atomic_and_preserves_reserved_capacity() {
+    fn group_writes_take_only_ordinary_capacity() {
         let mut scheduler = initialized_scheduler();
-        let first = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
-        let second = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
+        let vacancy = require_some!(scheduler.reserve(ExecutionClass::Ordinary));
         while scheduler.reserve(ExecutionClass::Ordinary).is_some() {}
-        assert!(scheduler.complete(first));
-        assert!(scheduler.reserve_write_pair().is_none());
-        assert!(scheduler.available(ExecutionClass::Ordinary));
-        assert!(scheduler.complete(second));
-        let (a, b) = require_some!(scheduler.reserve_write_pair());
+        assert!(scheduler.reserve_group_write().is_none());
+        assert!(scheduler.complete(vacancy));
+        let child = require_some!(scheduler.reserve_group_write());
         assert!(!scheduler.available(ExecutionClass::Ordinary));
         assert!(scheduler.ownership_available());
         assert!(scheduler.available(ExecutionClass::Finalization));
-        for child in [a, b] {
-            assert!(matches!(
-                scheduler.request_cancel(child.index()),
-                CancelDisposition::Ignored
-            ));
-            assert!(scheduler.complete(child));
-        }
+        assert!(matches!(
+            scheduler.request_cancel(child.index()),
+            CancelDisposition::Ignored
+        ));
+        assert!(scheduler.complete(child));
         scheduler.begin_drain();
-        assert!(scheduler.reserve_write_pair().is_none());
+        assert!(scheduler.reserve_group_write().is_none());
     }
 
     #[test]

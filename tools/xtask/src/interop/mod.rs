@@ -1845,7 +1845,7 @@ where
 ///
 /// Returns an error for mount/resolve/commit typestate failure or host image I/O failure.
 fn drive_core_commit_without_checkpoint(image: &Path, label: &[u8]) -> TaskResult<()> {
-    use ext4_core::WritePartner as _;
+    use ext4_core::WriteGroup as _;
 
     let mut storage = FileStorageAdapter::open_internal(image)?;
     let completed = mount_internal_core(
@@ -1858,7 +1858,7 @@ fn drive_core_commit_without_checkpoint(image: &Path, label: &[u8]) -> TaskResul
     // On this fresh internal log all writes preceding the commit share one
     // persistence domain. Fail the fixture on either an early or a missing fence.
     let mut sequence = prepared.start();
-    let mut reversed_pair = false;
+    let mut reversed_group = false;
     let payloads = loop {
         match sequence.advance() {
             ext4_core::StorageRequestSequenceStep::Submit { request, suspended } => {
@@ -1877,9 +1877,13 @@ fn drive_core_commit_without_checkpoint(image: &Path, label: &[u8]) -> TaskResul
                 // Exercise a real dirty superblock and log payload in reverse completion
                 // order. Independent replay must still find the committed label.
                 let mut group = ext4_core::PendingWrites::from(suspended);
-                if let Some(peer) = group.issue_partner(512) {
-                    group.join_partner(complete_file_request(&mut storage, peer)?);
-                    reversed_pair = true;
+                let mut peers = Vec::new();
+                while let Some(peer) = group.issue_peer(512) {
+                    peers.push(peer);
+                }
+                for (peer, transfer) in peers.into_iter().rev() {
+                    group.join_peer(peer, complete_file_request(&mut storage, transfer)?);
+                    reversed_group = true;
                 }
                 sequence = group
                     .complete(complete_file_request(&mut storage, request)?)
@@ -1888,8 +1892,8 @@ fn drive_core_commit_without_checkpoint(image: &Path, label: &[u8]) -> TaskResul
             ext4_core::StorageRequestSequenceStep::Finished(payloads) => break payloads,
         }
     };
-    if !reversed_pair {
-        return Err(io::Error::other("fresh internal log has no disjoint write pair").into());
+    if !reversed_group {
+        return Err(io::Error::other("fresh internal log has no disjoint writes").into());
     }
     let barrier = payloads.submit();
     if !matches!(

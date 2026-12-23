@@ -127,8 +127,8 @@ impl MutationRequestOperation {
             return self.fail_commit_path(context, Error::DeviceIo.into(), access);
         };
         let wrote = phase.writes();
-        let paired =
-            matches!(&phase, CommitIoPhase::PrecommitWrite {pending} if pending.partner_issued());
+        let grouped =
+            matches!(&phase, CommitIoPhase::PrecommitWrite {pending} if pending.peers_issued());
         match phase.complete(completion) {
             Ok(DurabilityStep::Submit(request, phase)) => {
                 let this = if wrote { self.observed_write() } else { self };
@@ -145,7 +145,7 @@ impl MutationRequestOperation {
             }
             Err(error) => {
                 // A peer may already have succeeded even if the first failed without progress.
-                let this = if paired { self.observed_write() } else { self };
+                let this = if grouped { self.observed_write() } else { self };
                 this.fail_commit_path(context, error.into(), access)
             }
         }

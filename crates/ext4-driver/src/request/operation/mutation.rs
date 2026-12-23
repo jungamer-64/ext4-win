@@ -351,7 +351,7 @@ struct ResolutionAttempt {
 enum CommitIoPhase {
     /// Ordered data or journal bytes before the payload barrier.
     PrecommitWrite {
-        /// Both lower owners must return before continuing to any intervening fence.
+        /// Every lower owner must return before continuing to any intervening fence.
         pending: ext4_core::PendingWrites<JournalPayloadDurability>,
     },
     /// Fences the filesystem before an external log or protects a relocated replay tail.
@@ -1857,7 +1857,7 @@ impl MutationRequestOperation {
 }
 
 impl MountedVolumeOperation for MutationRequestOperation {
-    fn mounted_writes(&mut self) -> Option<&mut dyn ext4_core::WritePartner> {
+    fn mounted_writes(&mut self) -> Option<&mut dyn ext4_core::WriteGroup> {
         match &mut self.state {
             MutationOperationState::CheckpointIo {
                 phase: CheckpointIoPhase::HomeWrite { pending },

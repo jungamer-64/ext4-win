@@ -17,7 +17,7 @@ mod tests;
 pub(crate) use tests::{cancel_before_native_work, with_mounted_host_actor};
 mod timers;
 mod wake;
-mod write_pair;
+mod write_group;
 pub(crate) use wake::ReactorWake;
 
 use cancellation::publish_cancel;
@@ -176,8 +176,8 @@ impl AdmittedOperation {
 /// Multiple request, mount, and checkpoint state machines implement this boundary. The boxed
 /// receiver is an owned continuation, not a `Future`; the reactor never probes it for readiness.
 pub(crate) trait CompletionOperation: fmt::Debug + Send + 'static {
-    /// A phase that can split a second transfer while keeping its continuation sealed.
-    fn parallel_writes(&mut self) -> Option<&mut dyn ext4_core::WritePartner> {
+    /// A phase that can issue further transfers while keeping its continuation sealed.
+    fn parallel_writes(&mut self) -> Option<&mut dyn ext4_core::WriteGroup> {
         None
     }
 
@@ -378,7 +378,7 @@ pub(crate) trait ControlDeviceOperation: fmt::Debug + Send + 'static {
 /// Operation payload valid only for a mounted-volume device.
 pub(crate) trait MountedVolumeOperation: fmt::Debug + Send + 'static {
     /// Only ordered data and home writes can supply this capability.
-    fn mounted_writes(&mut self) -> Option<&mut dyn ext4_core::WritePartner> {
+    fn mounted_writes(&mut self) -> Option<&mut dyn ext4_core::WriteGroup> {
         None
     }
 
@@ -419,7 +419,7 @@ pub(crate) trait MountedVolumeOperation: fmt::Debug + Send + 'static {
 /// The reactor borrows the binding for exactly one callback. Suspended requests retain
 /// their own leases and cannot carry this borrow into a worker or lower-device completion.
 impl<T: MountedVolumeOperation> CompletionOperation for T {
-    fn parallel_writes(&mut self) -> Option<&mut dyn ext4_core::WritePartner> {
+    fn parallel_writes(&mut self) -> Option<&mut dyn ext4_core::WriteGroup> {
         self.mounted_writes()
     }
 
@@ -494,10 +494,10 @@ pub(crate) enum PublicationOutcome {
 /// One consuming action emitted by an event-driven operation.
 #[derive(Debug)]
 pub(crate) enum OperationTransition {
-    /// Return one child to the parent that owns both write identities.
+    /// Return one child to the parent that owns every write identity of the group.
     ReturnWrite {
         /// Parent generation and the exact position in its write set.
-        child: Box<write_pair::WriteChild>,
+        child: Box<write_group::WriteChild>,
         /// The lower result after any permitted zero-progress retries.
         completion: ext4_core::StorageCompletion,
     },
@@ -742,7 +742,7 @@ impl ReactorState {
 /// WDK-shell payload ownership paired with the pointer-free scheduler slot at the same index.
 enum SlotPayload {
     /// The parent owns the operation, logical grants and physical accounting.
-    JoiningWrites(write_pair::Join),
+    JoiningWrites(write_group::Join),
 
     /// One operation waiting for a complete monotonic observation interval.
     Observation(Box<dyn CompletionOperation>),
