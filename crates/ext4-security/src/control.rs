@@ -176,6 +176,20 @@ impl Replacement {
     pub const fn next(&self) -> &MappingSnapshot {
         &self.next
     }
+    /// Accepts an applied reply only for this exact successor.
+    /// # Errors
+    /// A mismatched UUID, stale mapping or inconsistent status leaves the update unacknowledged.
+    pub fn decode_reply(&self, bytes: &[u8]) -> Result<MappingState, Error> {
+        let state = MappingState::decode(bytes)?;
+        if state.active.uuid != self.next.uuid
+            || (state.outcome == PublicationOutcome::Applied
+                && (state.status != 0 || state.active != self.next))
+        {
+            return Err(Error::InvalidEncoding);
+        }
+        Ok(state)
+    }
+
     /// Consumes replacement preparation into its sole successor publication owner.
     pub fn into_next(self) -> MappingSnapshot {
         self.next

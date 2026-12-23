@@ -305,7 +305,13 @@ pub fn query_identity(uuid: FilesystemUuid) -> Result<MappingState, ControlError
         &uuid.bytes(),
         &mut output,
         Submission::Query,
-        |bytes| MappingState::decode(bytes).map_err(invalid),
+        |bytes| {
+            let state = MappingState::decode(bytes).map_err(invalid)?;
+            if state.active.uuid != uuid {
+                return Err(invalid(ext4_security::Error::InvalidEncoding));
+            }
+            Ok(state)
+        },
     )
 }
 /// Replaces the complete table using a generation CAS; no automatic retry is performed.
@@ -328,7 +334,7 @@ pub fn replace_identity(
             uuid: replacement.next().uuid,
             expected_generation: replacement.expected_generation(),
         },
-        |bytes| MappingState::decode(bytes).map_err(invalid),
+        |bytes| replacement.decode_reply(bytes).map_err(invalid),
     )
 }
 

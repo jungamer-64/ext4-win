@@ -158,6 +158,18 @@ fn bounded_identity_codec() -> Result<(), Error> {
     );
     let replacement = Replacement::new(6, snapshot)?;
     assert_eq!(Replacement::decode(&replacement.encode()?)?, replacement);
+    let mut applied = MappingState {
+        outcome: PublicationOutcome::Applied,
+        status: 0,
+        saved_generation: 7,
+        active: MappingSnapshot::decode(&bytes)?,
+    };
+    assert_eq!(replacement.decode_reply(&applied.encode()?)?, applied);
+    applied.active.map = IdentityMap::empty();
+    assert_eq!(
+        replacement.decode_reply(&applied.encode()?),
+        Err(Error::InvalidEncoding)
+    );
     let state = MappingState {
         outcome: PublicationOutcome::SavedNotApplied,
         status: -7,
