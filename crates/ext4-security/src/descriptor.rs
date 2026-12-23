@@ -77,29 +77,11 @@ impl Descriptor {
         selection: Components,
         required: u16,
     ) -> Result<Self, Error> {
-        let owner = map.user_sid(access.security().owner().uid())?;
-        let group = map.group_sid(access.security().owner().gid())?;
-        let acl = if selection.0 & 4 != 0 {
-            let mut length = 8_usize;
-            project_aces(access, map, required, |_, _, sid| {
-                length = length
-                    .checked_add(8)
-                    .and_then(|v| v.checked_add(sid.bytes().len()))
-                    .filter(|v| *v <= usize::from(u16::MAX))
-                    .ok_or(Error::RecordTooLarge)?;
-                Ok(())
-            })?;
-            let mut acl = NativeAcl::new(length)?;
-            project_aces(access, map, required, |kind, mask, sid| {
-                acl.push(kind, mask, sid)
-            })?;
-            Some(acl)
-        } else {
-            None
-        };
-        Ok(Self {
-            image: NativeImage::build(owner, group, acl.as_ref(), selection)?,
-        })
+        ProjectedMode::from_access(access, map)?.encode(
+            access.acl().map(|acl| (acl, map)),
+            selection,
+            required,
+        )
     }
     /// Complete immutable descriptor image.
     pub fn bytes(&self) -> &[u8] {
@@ -144,37 +126,12 @@ impl Descriptor {
                 }
                 return Ok(Ext4Security::new(owner, current.security().permissions()));
             }
-            let offset = usize::try_from(u32_at(bytes, 16)?).map_err(|_| Error::InvalidEncoding)?;
-            if offset < 20 || offset % 4 != 0 {
-                return Err(Error::InvalidEncoding);
-            }
-            let remaining = bytes.get(offset..).ok_or(Error::InvalidEncoding)?;
-            let length = usize::from(u16_at(remaining, 2)?);
-            let acl = remaining.get(..length).ok_or(Error::InvalidEncoding)?;
-            if acl.first() != Some(&2) || acl.get(1) != Some(&0) || u16_at(acl, 6)? != 0 {
-                return Err(Error::InvalidEncoding);
-            }
-            let count = u16_at(acl, 4)?;
-            let mut cursor = AceCursor {
-                bytes: acl,
-                offset: 8,
-                count: 0,
-            };
-            let owner_bits = cursor.class(map.user_sid(owner.uid())?)?;
-            let group_bits = cursor.class(map.group_sid(owner.gid())?)?;
-            let other = cursor.next()?;
-            if other.kind != 0
-                || other.sid != Sid::everyone()?
-                || other.mask & BASE_RIGHTS != BASE_RIGHTS
-            {
-                return Err(Error::UnrepresentableDescriptor);
-            }
-            let other_bits = rights_mode(other.mask & !BASE_RIGHTS)?;
-            if cursor.offset != acl.len() || cursor.count != count {
-                return Err(Error::UnrepresentableDescriptor);
-            }
-            permissions =
-                (permissions & !0o777) | (owner_bits << 6) | (group_bits << 3) | other_bits;
+            let rwx = decode_mode(
+                bytes,
+                map.user_sid(owner.uid())?,
+                map.group_sid(owner.gid())?,
+            )?;
+            permissions = (permissions & !0o777) | rwx;
         }
         Ok(Ext4Security::new(
             owner,
@@ -182,6 +139,128 @@ impl Descriptor {
         ))
     }
 }
+/// Owner and group SIDs bound to the nine rwx bits visible in a plain ext4 DACL.
+/// Special bits stay on the inode and are never inferred from Windows permissions.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProjectedMode {
+    /// Principal governing the owner class.
+    owner: Sid,
+    /// Principal governing the owning group class.
+    group: Sid,
+    /// Only the three access classes are representable.
+    bits: u16,
+}
+
+#[cfg(any(windows, test))]
+impl ProjectedMode {
+    /// Resolves the inode principals once for both ACL sizing and emission.
+    /// # Errors
+    /// Returns an identity projection failure for either principal.
+    fn from_access(access: &ext4_core::Ext4Access, map: &IdentityMap) -> Result<Self, Error> {
+        let security = access.security();
+        Ok(Self {
+            owner: map.user_sid(security.owner().uid())?,
+            group: map.group_sid(security.owner().gid())?,
+            bits: security.permissions().as_u16() & 0o777,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl ProjectedMode {
+    /// Reads a complete owner/group/DACL query without needing the privileged UID mapping table.
+    /// # Errors
+    /// Rejects malformed images and ACLs outside the plain three-class projection.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.first() != Some(&1) || u16_at(bytes, 2)? != 0x8004 || u32_at(bytes, 12)? != 0 {
+            return Err(Error::UnrepresentableDescriptor);
+        }
+        let owner = sid_component(bytes, 4)?;
+        let group = sid_component(bytes, 8)?;
+        Ok(Self {
+            owner,
+            group,
+            bits: decode_mode(bytes, owner, group)?,
+        })
+    }
+
+    /// Returns the rwx bits visible to Windows.
+    pub const fn bits(self) -> u16 {
+        self.bits
+    }
+
+    /// Constructs a DACL-only change for these exact principals.
+    /// # Errors
+    /// Rejects special or file type bits and propagates native construction failures.
+    pub fn replacement(self, bits: u16) -> Result<Descriptor, Error> {
+        if bits & !0o777 != 0 {
+            return Err(Error::UnrepresentableDescriptor);
+        }
+        Self { bits, ..self }.encode(None, Components::new(4)?, 0)
+    }
+
+    /// Measures and constructs the same ordered ACL before publishing an owned descriptor.
+    /// # Errors
+    /// Returns identity, size, allocation or RTL failures from either pass.
+    fn encode(
+        self,
+        extended: Option<(&ext4_core::PosixAcl, &IdentityMap)>,
+        selection: Components,
+        required: u16,
+    ) -> Result<Descriptor, Error> {
+        let acl = if selection.0 & 4 != 0 {
+            let mut length = 8_usize;
+            project_aces(self, extended, required, |_, _, sid| {
+                length = length
+                    .checked_add(8)
+                    .and_then(|v| v.checked_add(sid.bytes().len()))
+                    .filter(|v| *v <= usize::from(u16::MAX))
+                    .ok_or(Error::RecordTooLarge)?;
+                Ok(())
+            })?;
+            let mut acl = NativeAcl::new(length)?;
+            project_aces(self, extended, required, |kind, mask, sid| {
+                acl.push(kind, mask, sid)
+            })?;
+            Some(acl)
+        } else {
+            None
+        };
+        Ok(Descriptor {
+            image: NativeImage::build(self.owner, self.group, acl.as_ref(), selection)?,
+        })
+    }
+}
+
+/// Extracts the three classes only when every ACE belongs to their canonical projection.
+/// # Errors
+/// Rejects unmatched principals, malformed entries and additional ACL grants or restrictions.
+#[cfg(windows)]
+fn decode_mode(bytes: &[u8], owner: Sid, group: Sid) -> Result<u16, Error> {
+    let acl = acl_component(bytes)?;
+    if acl.first() != Some(&2) || acl.get(1) != Some(&0) || u16_at(acl, 6)? != 0 {
+        return Err(Error::InvalidEncoding);
+    }
+    let count = u16_at(acl, 4)?;
+    let mut cursor = AceCursor {
+        bytes: acl,
+        offset: 8,
+        count: 0,
+    };
+    let owner_bits = cursor.class(owner)?;
+    let group_bits = cursor.class(group)?;
+    let other = cursor.next()?;
+    if other.kind != 0 || other.sid != Sid::everyone()? || other.mask & BASE_RIGHTS != BASE_RIGHTS {
+        return Err(Error::UnrepresentableDescriptor);
+    }
+    let other_bits = rights_mode(other.mask & !BASE_RIGHTS)?;
+    if cursor.offset != acl.len() || cursor.count != count {
+        return Err(Error::UnrepresentableDescriptor);
+    }
+    Ok((owner_bits << 6) | (group_bits << 3) | other_bits)
+}
+
 /// Reads one checked sixteen-bit field.
 /// # Errors
 /// Returns `InvalidEncoding` if the two-byte range overflows or extends past `bytes`.
@@ -334,17 +413,18 @@ fn group_rights(permissions: u16, required: u16) -> u32 {
 /// Returns identity conversion or sink failure before a descriptor is published.
 #[cfg(any(windows, test))]
 fn project_aces(
-    access: &ext4_core::Ext4Access,
-    map: &IdentityMap,
+    mode: ProjectedMode,
+    extended: Option<(&ext4_core::PosixAcl, &IdentityMap)>,
     required: u16,
     mut emit: impl FnMut(AceKind, u32, Sid) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let security = access.security();
-    let owner = map.user_sid(security.owner().uid())?;
-    let group = map.group_sid(security.owner().gid())?;
-    let permissions = security.permissions().as_u16();
+    let ProjectedMode {
+        owner,
+        group,
+        bits: permissions,
+    } = mode;
     class(&mut emit, owner, (permissions >> 6) & 7)?;
-    if let Some(policy) = access.acl() {
+    if let Some((policy, map)) = extended {
         let mask = policy.mask().map_or(7, ext4_core::AclPermissions::bits);
         for entry in policy.users() {
             class(
@@ -442,13 +522,19 @@ mod tests {
         let access =
             ext4_core::Ext4Access::new(security, Some(acl)).map_err(|_| Error::InvalidEncoding)?;
         let mut groups = 0;
-        project_aces(&access, &IdentityMap::empty(), 6, |kind, rights, sid| {
-            if sid.unix_identity(2).is_some() && kind == AceKind::Allow {
-                assert_eq!(rights, 0);
-                groups += 1;
-            }
-            Ok(())
-        })?;
+        let map = IdentityMap::empty();
+        project_aces(
+            ProjectedMode::from_access(&access, &map)?,
+            access.acl().map(|acl| (acl, &map)),
+            6,
+            |kind, rights, sid| {
+                if sid.unix_identity(2).is_some() && kind == AceKind::Allow {
+                    assert_eq!(rights, 0);
+                    groups += 1;
+                }
+                Ok(())
+            },
+        )?;
         assert_eq!(groups, 2);
         Ok(())
     }

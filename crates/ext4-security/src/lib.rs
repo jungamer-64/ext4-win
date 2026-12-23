@@ -17,9 +17,9 @@ pub use control::{
     CONTROL_REPLY_BYTES, MappingReply, MappingState, PublicationOutcome, Replacement,
 };
 pub use creation::{ChildKind, child_security};
-#[cfg(windows)]
-pub use descriptor::Descriptor;
 pub use descriptor::{Components, MAX_DESCRIPTOR_BYTES, required_permissions};
+#[cfg(windows)]
+pub use descriptor::{Descriptor, ProjectedMode};
 pub use identity::{
     GroupMapping, IdentityMap, MappingSnapshot, Sid, UserMapping, parse_uuid, uuid_text,
 };

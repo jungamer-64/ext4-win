@@ -355,6 +355,25 @@ fn synthetic_identity_remains_bijective() -> Result<(), Error> {
 
 #[test]
 #[cfg(windows)]
+fn mode_changes_preserve_inode_principals_and_special_bits() -> Result<(), Error> {
+    let map = map()?;
+    let current = Ext4Access::from_mode(security(0o2644)?);
+    let image = Descriptor::encode(&current, &map, Components::ALL)?;
+    let mode = ProjectedMode::decode(image.bytes())?;
+    assert_eq!(mode.bits(), 0o644);
+    assert!(mode.replacement(0o4755).is_err());
+    for bits in 0..=0o777 {
+        let replacement = mode.replacement(bits)?;
+        assert_eq!(
+            Descriptor::decode(replacement.bytes(), &map, Components::new(4)?, &current)?,
+            security(0o2000 | bits)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(windows)]
 fn extended_acl_descriptor_preserves_policy() -> Result<(), Error> {
     let acl = ext4_core::PosixAcl::parse(&[
         1, 0, 0, 0, 1, 0, 6, 0, 2, 0, 6, 0, 233, 3, 0, 0, 4, 0, 6, 0, 16, 0, 4, 0, 32, 0, 0, 0,
@@ -364,6 +383,7 @@ fn extended_acl_descriptor_preserves_policy() -> Result<(), Error> {
         Ext4Access::new(security(0o640)?, Some(acl)).map_err(|_| Error::InvalidEncoding)?;
     let map = map()?;
     let descriptor = Descriptor::encode(&access, &map, Components::ALL)?;
+    assert!(ProjectedMode::decode(descriptor.bytes()).is_err());
     assert_eq!(
         Descriptor::decode(descriptor.bytes(), &map, Components::ALL, &access)?,
         access.security()
