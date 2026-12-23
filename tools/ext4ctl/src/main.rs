@@ -1,4 +1,5 @@
-//! Windows ext4 volume administration and per-directory comparison controls.
+//! Windows ext4 volume administration, permissions and directory comparison controls.
+mod chmod;
 use std::process::ExitCode;
 
 /// Explicit read-only access starts with replay. Only an omitted access mode
@@ -40,10 +41,19 @@ fn replace_policy_fields(
 }
 
 /// User-visible grammar; replacements contain the entire desired table.
-const USAGE: &str = "ext4ctl volumes\next4ctl features <volume-path>\next4ctl trim <volume-path|ext4-uuid>\next4ctl whoami\next4ctl identity show <volume-path|ext4-uuid>\next4ctl identity replace <volume-path|ext4-uuid> [--user <account|SID> <UID>]... [--group <account|SID> <GID>]...\next4ctl identity clear <volume-path|ext4-uuid>\next4ctl policy show <volume-path|ext4-uuid>\next4ctl policy set <volume-path|ext4-uuid> [--access read-write|read-only] [--recovery replay|noload|memory] [--recovery-memory <bytes>]\next4ctl casefold show <directory>\next4ctl casefold set <directory> on|off\next4ctl case-sensitive show <directory>\next4ctl case-sensitive set <directory> on|off";
+const USAGE: &str = "ext4ctl volumes\next4ctl chmod show <path>\next4ctl chmod <octal|symbolic> <path>  (e.g. 755, u+x, a+X, u=rw,go=r)\next4ctl features <volume-path>\next4ctl trim <volume-path|ext4-uuid>\next4ctl whoami\next4ctl identity show <volume-path|ext4-uuid>\next4ctl identity replace <volume-path|ext4-uuid> [--user <account|SID> <UID>]... [--group <account|SID> <GID>]...\next4ctl identity clear <volume-path|ext4-uuid>\next4ctl policy show <volume-path|ext4-uuid>\next4ctl policy set <volume-path|ext4-uuid> [--access read-write|read-only] [--recovery replay|noload|memory] [--recovery-memory <bytes>]\next4ctl casefold show <directory>\next4ctl casefold set <directory> on|off\next4ctl case-sensitive show <directory>\next4ctl case-sensitive set <directory> on|off";
 /// Fully parsed action before any replacement can be submitted.
 #[derive(Debug, Eq, PartialEq)]
 enum Command {
+    /// Display the three POSIX permission classes without requesting WRITE_DAC.
+    Mode(String),
+    /// Apply a parsed change to one opened file or directory.
+    Chmod {
+        /// Windows path resolved once for inspection and update.
+        path: String,
+        /// Octal replacement or ordered symbolic edits.
+        change: chmod::Change,
+    },
     /// Mounted ext4 volumes and UUIDs.
     Volumes,
     /// Discard free ranges through the currently mounted volume's allocation coordinator.
@@ -102,6 +112,21 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
     let action = args.next().ok_or_else(|| USAGE.to_owned())?;
     let command = match action.as_str() {
         "volumes" => Command::Volumes,
+        "chmod" => {
+            let mode = args.next().ok_or_else(|| USAGE.to_owned())?;
+            let path = args
+                .next()
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| USAGE.to_owned())?;
+            if mode == "show" {
+                Command::Mode(path)
+            } else {
+                Command::Chmod {
+                    path,
+                    change: mode.parse()?,
+                }
+            }
+        }
         "whoami" => Command::Whoami,
         "trim" => Command::Trim(args.next().ok_or_else(|| USAGE.to_owned())?),
         "features" => Command::Features(args.next().ok_or_else(|| USAGE.to_owned())?),
@@ -459,6 +484,19 @@ fn policy_reply(
 #[cfg(windows)]
 fn execute(command: Command) -> Result<(), String> {
     match command {
+        Command::Mode(path) => {
+            let bits = windows_host::file_mode(std::path::Path::new(&path))
+                .map_err(|error| format!("{path}: {error}"))?;
+            println!("{bits:03o} {path}");
+        }
+        Command::Chmod { path, change } => {
+            let bits =
+                windows_host::change_file_mode(std::path::Path::new(&path), |bits, directory| {
+                    change.apply(bits, directory)
+                })
+                .map_err(|error| format!("{path}: {error}"))?;
+            println!("{bits:03o} {path}");
+        }
         Command::Trim(volume) => trim_reply(windows_host::trim_volume(&volume))?,
         Command::Features(volume) => match windows_host::query_volume_features(&volume) {
             Ok(state) => show_features(state),
@@ -678,6 +716,28 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn chmod_requires_one_path_and_a_complete_mode() {
+        let parse_args = |args: &[&str]| parse(args.iter().map(|arg| (*arg).to_owned()));
+        let path = r"X:\デスクトップ\file (1).exe";
+        assert_eq!(
+            parse_args(&["chmod", "show", path]),
+            Ok(Command::Mode(path.to_owned()))
+        );
+        assert!(matches!(
+            parse_args(&["chmod", "u+x", path]),
+            Ok(Command::Chmod { path: p, change }) if p == path && change.apply(0o644, false) == 0o744
+        ));
+        for args in [
+            &["chmod", "755"][..],
+            &["chmod", "u+x", ""],
+            &["chmod", "u+x,", path],
+            &["chmod", "755", path, "extra"],
+        ] {
+            assert!(parse_args(args).is_err());
+        }
+    }
     #[test]
     fn features_is_an_explicit_mounted_observation() {
         assert_eq!(

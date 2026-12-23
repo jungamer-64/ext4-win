@@ -5,7 +5,7 @@ use windows_sys::Wdk::System::SystemServices::RtlValidRelativeSecurityDescriptor
 /// Reserves initialized DWORD-aligned storage covering every requested descriptor byte.
 /// # Errors
 /// Returns capacity or allocation failure before any native call can use the storage.
-fn descriptor_words(length: usize) -> io::Result<Vec<u32>> {
+pub(super) fn descriptor_words(length: usize) -> io::Result<Vec<u32>> {
     let count = length.div_ceil(size_of::<u32>());
     let mut words = Vec::new();
     words.try_reserve_exact(count).map_err(io::Error::other)?;

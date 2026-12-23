@@ -496,6 +496,8 @@ pub(super) fn with_volume_management<T: Send>(
 
 mod file_security;
 pub use file_security::{file_security, set_file_dacl};
+mod mode;
+pub use mode::{ChmodError, change_file_mode, file_mode};
 
 #[cfg(test)]
 mod access_tests;

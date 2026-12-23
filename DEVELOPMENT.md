@@ -192,6 +192,20 @@ Invalid saved mappings prevent driver initialization. Compare the saved and
 applied generations in `identity show`. `NotSaved` means no change was accepted.
 `SavedNotApplied` means the durable table still awaits publication.
 
+### File and directory permissions
+
+`ext4ctl chmod show <path>` reads the nine rwx bits. `ext4ctl chmod <mode> <path>`
+applies an octal mode such as `755` or symbolic edits such as `u+x` and
+`u=rw,go=r`. Omitted classes mean all users. `X` selects directories and
+files with an execute bit set. Quote comma-separated modes in PowerShell.
+
+The command follows the path and uses one handle for the query and DACL
+replacement. Changes require `WRITE_DAC`. Special bits remain unchanged.
+An extended access ACL cannot be represented by these three classes, so the
+command rejects it. Serialize concurrent permission edits to avoid overwriting
+another writer's changes. After an uncertain outcome, check `chmod show`
+before retrying.
+
 ### Mounted-session policy
 
 `policy set` affects subsequent mounts. Omitting `--access` retains the observed
