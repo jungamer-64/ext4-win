@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   build:
-    name: Build ext4win on NTFS and ext4 (WDK 28000)
+    name: Build ext4win on NTFS, ext4win and WSL (WDK 28000)
     runs-on: windows-2025-vs2026
     timeout-minutes: 360
     steps:
@@ -33,7 +33,7 @@ jobs:
         timeout-minutes: 70
         uses: ./.github/actions/windows-driver-host
 
-      - name: Measure clean and unchanged builds on NTFS and through ext4win
+      - name: Measure clean and unchanged builds on NTFS, through ext4win and through WSL
         timeout-minutes: 250
         shell: pwsh
         run: |
@@ -59,27 +59,33 @@ jobs:
           $report = Get-Content -Raw -LiteralPath "target/live-vhdx-sessions/$env:BUILD_SESSION/build-timing.json" | ConvertFrom-Json
           if ($report.session_id -cne $env:BUILD_SESSION -or
               [string]::IsNullOrWhiteSpace($report.driver_linker) -or
-              !$report.ntfs.clean.driver_rebuilt -or !$report.ext4.clean.driver_rebuilt) {
+              !$report.ntfs.clean.driver_rebuilt -or !$report.ext4.clean.driver_rebuilt -or
+              !$report.wsl.clean.driver_rebuilt) {
             throw 'Missing driver linker or clean build evidence for this session'
           }
           @(
-            "### ext4win build on NTFS and ext4 · $env:GITHUB_SHA"
+            "### Driver build on NTFS, ext4win and WSL · $env:GITHUB_SHA"
             ""
-            "Both builds link the driver with $($report.driver_linker) on the same Windows runner."
-            "ext4 runs first under Driver Verifier. NTFS follows driver unload and Linux readback. Host tools run on NTFS."
+            "All builds use the same Windows tools without incremental compilation and link the driver with $($report.driver_linker)."
+            "ext4win runs first under Driver Verifier. NTFS follows driver unload and Linux readback. WSL runs last: Linux mounts the reformatted ext4 partition and Windows opens it through the WSL file share. Host tools run on NTFS."
             ""
-            "| Build | NTFS (ms) | ext4 (ms) | ext4 / NTFS | Rebuilt units (NTFS / ext4) | Driver rebuilt (NTFS / ext4) |"
-            "| --- | ---: | ---: | ---: | ---: | --- |"
+            "| Build | NTFS (ms) | ext4win (ms) | WSL (ms) | ext4win / NTFS | WSL / NTFS | ext4win / WSL | Rebuilt units (NTFS / ext4win / WSL) | Driver rebuilt (NTFS / ext4win / WSL) |"
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"
             foreach ($phase in 'clean', 'unchanged') {
               $ntfs = $report.ntfs.$phase
               $ext4 = $report.ext4.$phase
-              if ($ntfs.elapsed_ms -le 0 -or $ext4.elapsed_ms -le 0 -or
-                  $ntfs.pdb_bytes -le 0 -or $ext4.pdb_bytes -le 0) {
-                throw "Missing or invalid $phase build timing or PDB evidence"
+              $wsl = $report.wsl.$phase
+              foreach ($sample in $ntfs, $ext4, $wsl) {
+                if ($sample.elapsed_ms -le 0 -or $sample.pdb_bytes -le 0) {
+                  throw "Missing or invalid $phase build timing or PDB evidence"
+                }
               }
-              "| {0} | {1:F2} | {2:F2} | {3:F2}× | {4} / {5} | {6} / {7} |" -f
-                $phase, $ntfs.elapsed_ms, $ext4.elapsed_ms, ($ext4.elapsed_ms / $ntfs.elapsed_ms),
-                $ntfs.rebuilt_units, $ext4.rebuilt_units, $ntfs.driver_rebuilt, $ext4.driver_rebuilt
+              "| {0} | {1:F2} | {2:F2} | {3:F2} | {4:F2}× | {5:F2}× | {6:F2}× | {7} / {8} / {9} | {10} / {11} / {12} |" -f
+                $phase, $ntfs.elapsed_ms, $ext4.elapsed_ms, $wsl.elapsed_ms,
+                ($ext4.elapsed_ms / $ntfs.elapsed_ms), ($wsl.elapsed_ms / $ntfs.elapsed_ms),
+                ($ext4.elapsed_ms / $wsl.elapsed_ms),
+                $ntfs.rebuilt_units, $ext4.rebuilt_units, $wsl.rebuilt_units,
+                $ntfs.driver_rebuilt, $ext4.driver_rebuilt, $wsl.driver_rebuilt
             }
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 

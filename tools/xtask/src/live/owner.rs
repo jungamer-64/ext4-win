@@ -2037,6 +2037,13 @@ fn cleanup(root: &Path, session: &mut Session<LiveState>) -> TaskResult<()> {
         }
         return Ok(());
     }
+    if matches!(session.state().workload, LiveWorkload::DriverBuild)
+        && session.state().wsl != WslAttachment::Detached
+    {
+        // An interrupted or finished WSL build can leave its Linux mount busy. The disk is
+        // disposable, so stop Linux instead of waiting for a clean unmount before detaching.
+        wsl_words(&["--shutdown"])?;
+    }
     finish_wsl(session, wsl)?;
     remove_fixture_image(session)?;
     if let Some(disk) = storage::disk(&vhdx(session))? {

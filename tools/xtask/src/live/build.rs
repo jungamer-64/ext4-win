@@ -1,6 +1,7 @@
-//! Compare the NTFS checkout with its verified copy on the ext4 drive.
-//! Mount ext4 at Cargo's target triple so host tools (build scripts and proc
-//! macros) execute from NTFS in both runs. New ext4 files have mode 0644.
+//! Compare the NTFS checkout with its verified copies on ext4, reached through
+//! ext4win and through the WSL file share of a Linux mount.
+//! Redirect Cargo's target triple to ext4 so host tools (build scripts and proc
+//! macros) execute from NTFS in every run. New ext4win files have mode 0644.
 use super::{
     LiveState, LiveWorkload, VerifierObservation, VerifierPlan, activate_driver,
     attach_wsl_partition, attachment, check_live_driver_host, cleanup_bound_driver,
@@ -24,8 +25,9 @@ use std::{
     ffi::OsStr,
     fs,
     io::{self, Write},
+    os::windows::fs::symlink_dir,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command, Stdio},
     time::Instant,
 };
 
@@ -33,16 +35,26 @@ use std::{
 pub(super) const TARGET: &str = "x86_64-pc-windows-msvc";
 /// Path relative to the root of the partition, also used for the offline readback.
 const IMAGE: &str = "debug/ext4win.dll";
-/// Both samples use the toolchain's COFF linker to write the image and its
+/// Every sample uses the toolchain's COFF linker to write the image and its
 /// debug database directly, independently of the host's MSVC PDB writer.
 const DRIVER_LINKER: &str = "rust-lld";
 /// Separate host and target outputs prevent reuse across filesystems.
 const NTFS_OUTPUTS: &str = "ntfs";
+/// Host outputs of the WSL run; its target triple links to the Linux mount.
+const WSL_OUTPUTS: &str = "wsl";
 
 /// # Errors
-/// Only a clean, writable root owned by the fixture creator can host both trees.
+/// Returns WSL attachment, formatting or detachment failures.
 fn format_volume(session: &mut Session<LiveState>) -> TaskResult<()> {
     let partition = attach_wsl_partition(session)?;
+    format_partition(session, &partition)?;
+    finish_wsl(session, wsl)
+}
+
+/// Gives both ext4 access paths the same empty filesystem.
+/// # Errors
+/// Only a clean, writable root owned by the fixture creator can host both trees.
+fn format_partition(session: &mut Session<LiveState>, partition: &str) -> TaskResult<()> {
     session.publish(Phase::Intent(Operation::Format))?;
     wsl_words(&[
         "--exec",
@@ -56,13 +68,12 @@ fn format_volume(session: &mut Session<LiveState>) -> TaskResult<()> {
         "metadata_csum,64bit,dir_index",
         "-E",
         "root_owner=1000:100",
-        &partition,
+        partition,
     ])?;
     require_clean_superblock(&wsl_words(&[
-        "--exec", "debugfs", "-R", "stats -h", &partition,
+        "--exec", "debugfs", "-R", "stats -h", partition,
     ])?)?;
-    session.publish(Phase::Observed(Operation::Format))?;
-    finish_wsl(session, wsl)
+    session.publish(Phase::Observed(Operation::Format))
 }
 
 /// # Errors
@@ -70,6 +81,7 @@ fn format_volume(session: &mut Session<LiveState>) -> TaskResult<()> {
 pub(super) fn remove_host_outputs(directory: &Path) -> io::Result<()> {
     for result in [
         fs::remove_dir_all(directory.join(NTFS_OUTPUTS)),
+        fs::remove_dir_all(directory.join(WSL_OUTPUTS)),
         fs::remove_dir_all(directory.join("debug")),
         fs::remove_file(directory.join(".rustc_info.json")),
     ] {
@@ -161,7 +173,12 @@ fn measure(
     source.require_unchanged(root)?;
     let ntfs = measure_ntfs(root, session.directory())?;
     source.require_unchanged(root)?;
-    if ntfs.cargo != ext4.cargo || ntfs.volume.eq_ignore_ascii_case(&volume) {
+    // Start the WSL virtual machine's competing memory and CPU use after both native runs.
+    let wsl = measure_wsl(root, session, &source)?;
+    if ntfs.cargo != ext4.cargo
+        || wsl.cargo != ext4.cargo
+        || ntfs.volume.eq_ignore_ascii_case(&volume)
+    {
         return Err(
             io::Error::other("comparison requires one Cargo version and distinct volumes").into(),
         );
@@ -170,7 +187,7 @@ fn measure(
         "session_id": session.id().as_str(), "artifact_id": artifact,
         "source_snapshot_sha256": source.hex_digest()?,
         "target": TARGET, "profile": "dev", "image": IMAGE, "driver_linker": DRIVER_LINKER,
-        "ext4": ext4, "ntfs": ntfs,
+        "ext4": ext4, "ntfs": ntfs, "wsl": wsl,
     }))
 }
 
@@ -214,7 +231,57 @@ fn ntfs_volume(workspace: &Path, output: &Path) -> TaskResult<String> {
     Ok(source)
 }
 
-/// Both samples use the same workspace, compiler and previously empty Cargo directories.
+/// Builds with the same Windows tools on the reformatted session partition, mounted by Linux
+/// and opened through the distribution's Windows file share.
+///
+/// The disk stays attached to WSL. Session cleanup ends Linux before detaching it, since
+/// Windows may keep share files open after Cargo exits.
+/// # Errors
+/// Returns WSL, share, staging or build failures, or an image absent from the session partition.
+fn measure_wsl(
+    root: &Path,
+    session: &mut Session<LiveState>,
+    source: &SourceSnapshot,
+) -> TaskResult<Measurements> {
+    let partition = attach_wsl_partition(session)?;
+    // Share access alone does not keep an idle distribution, and thus its mount, running.
+    let mut instance = Command::new("wsl.exe")
+        .args(["--user", "root", "--exec", "/bin/cat"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let result = (|| -> TaskResult<Measurements> {
+        format_partition(session, &partition)?;
+        session.publish(Phase::Intent(Operation::FilesystemIo))?;
+        // WSL shares mounts below this directory with the server behind the Windows share.
+        let mount = format!("/mnt/wsl/ext4win-build-{}", session.id().as_str());
+        wsl_words(&["--exec", "mkdir", &mount])?;
+        wsl_words(&["--exec", "mount", "-t", "ext4", &partition, &mount])?;
+        let share = wsl_words(&["--exec", "wslpath", "-w", &mount])?;
+        let share = Path::new(share.trim_end());
+        if !share.join("lost+found").is_dir() {
+            return Err(io::Error::other("Windows cannot see the Linux ext4 mount").into());
+        }
+        let directory = session.directory().join(WSL_OUTPUTS);
+        fs::create_dir(&directory)?;
+        symlink_dir(share, directory.join(TARGET))?;
+        let workspace = share.join("src");
+        source.stage(root, &workspace)?;
+        let result = measure_builds(&workspace, &directory, &share.to_string_lossy())?;
+        fs::File::options()
+            .write(true)
+            .open(share.join(IMAGE))?
+            .sync_all()?;
+        let digest = wsl_words(&["--exec", "sha256sum", &format!("{mount}/{IMAGE}")])?;
+        require_image_digest(&digest, &result.image_sha256)?;
+        session.publish(Phase::Observed(Operation::FilesystemIo))?;
+        Ok(result)
+    })();
+    let ended = instance.kill().and_then(|()| instance.wait());
+    combine_verification_and_cleanup(result, ended.map(|_status| ()).map_err(Into::into))
+}
+
+/// All samples use the same sources, compiler and previously empty Cargo directories.
 #[derive(Serialize)]
 struct Measurements {
     volume: String,
@@ -269,15 +336,22 @@ fn verify_image(session: &mut Session<LiveState>, expected: &str) -> TaskResult<
         IMAGE,
         &partition,
     ])?;
-    if !digest
+    require_image_digest(&digest, expected)?;
+    session.publish(Phase::Observed(Operation::InspectFilesystem))?;
+    finish_wsl(session, wsl)
+}
+
+/// # Errors
+/// Rejects `sha256sum` output that does not name the image hashed through Windows.
+fn require_image_digest(output: &str, expected: &str) -> TaskResult<()> {
+    if !output
         .split_whitespace()
         .next()
         .is_some_and(|hash| hash.eq_ignore_ascii_case(expected))
     {
         return Err(io::Error::other("Linux readback differs from the linked driver").into());
     }
-    session.publish(Phase::Observed(Operation::InspectFilesystem))?;
-    finish_wsl(session, wsl)
+    Ok(())
 }
 
 /// Expected Cargo reuse on the same source and target paths.
@@ -339,6 +413,8 @@ fn time_build(
         .arg(format!("-Clinker={DRIVER_LINKER}"))
         .env_remove(artifact_identity::ENVIRONMENT)
         .env("CARGO_NET_OFFLINE", "true")
+        // rustc's incremental cache fails without file locks, which the WSL share cannot promise.
+        .env("CARGO_INCREMENTAL", "0")
         .stderr(Stdio::inherit());
     println!("ext4win {phase:?} build: {command:?}");
     let start = Instant::now();
@@ -519,8 +595,10 @@ mod tests {
                     return Err(io::Error::other("incomplete driver outputs accepted").into());
                 }
             }
+            let share = target.join(WSL_OUTPUTS);
+            fs::create_dir(&share)?;
             remove_host_outputs(&target)?;
-            if baseline.try_exists()? || !image.try_exists()? {
+            if baseline.try_exists()? || share.try_exists()? || !image.try_exists()? {
                 return Err(
                     io::Error::other("host cleanup crossed the target mount boundary").into(),
                 );

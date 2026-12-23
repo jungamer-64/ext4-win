@@ -28,7 +28,7 @@ Cargo commands for a canonical gate.
 | `cargo xtask verify-live-vhdx <session-id>` | The same host with a prepared session, unchanged source inputs, an idle Driver Verifier, and English Windows runtime output | Exercises live I/O and remount with session-owned runtime verification. |
 | `cargo xtask verify-live-vhdx-boot-verifier <session-id>` | A dedicated guest booted with the required I/O and Deadlock Detection rules for the test driver, with the same preparation and evidence requirements | Exercises the same workload with all required rules active from driver initialization. |
 | `cargo xtask benchmark-mount <fixture-dir>` | A host that passes the live preflight | Measures kernel mount phases and synchronous file open on a sparsely populated volume, retained-handle remount, and a volume requiring journal replay. |
-| `cargo xtask benchmark-build <session-id>` | An NTFS checkout on a host that passes the live preflight with automount and a free drive letter, and a fresh 32-digit lowercase hexadecimal ID | Compares clean and unchanged Windows driver builds on NTFS and a disposable ext4 volume. |
+| `cargo xtask benchmark-build <session-id>` | An NTFS checkout on a host that passes the live preflight with automount and a free drive letter, and a fresh 32-digit lowercase hexadecimal ID | Compares clean and unchanged Windows driver builds on NTFS and on a disposable ext4 volume opened through ext4win and through WSL. |
 | `cargo xtask benchmark-multi-file` | A host that passes the live preflight | Measures native random reads and writes on independently populated disposable storage, retaining artifact-bound latency and flush evidence. |
 | `cargo xtask cleanup-live-vhdx-session <session-id>` | Dedicated elevated Windows host | Reconciles an interrupted session and removes only resources whose recorded identities still match. |
 
@@ -72,21 +72,30 @@ The [benchmark workflow](.github/workflows/benchmark.yml) runs the build job
 independently of required verification. It builds a verified copy of the
 signed driver's source snapshot on ext4. The NTFS checkout is measured on
 the same runner after driver unload and Linux readback to keep baseline
-build activity outside the driver lifetime. Each filesystem gets fresh
-Cargo outputs. Windows mounts ext4 at Cargo's target triple directory for
+build activity outside the driver lifetime. The WSL run follows both, so its
+virtual machine does not compete with them for memory. It reformats the same
+partition, mounts it in Linux and gives the same Windows tools another verified
+source copy through the `\\wsl.localhost` file share. This compares the two ways
+for Windows programs to use an ext4 disk, not a build inside Linux.
+
+Each run gets fresh Cargo outputs. Cargo's target triple directory is an ext4win
+mount point or a link to the WSL share, and holds
 target dependencies, intermediate files and the linked driver. Build scripts
 and procedural macros execute from separate NTFS directories because
 Windows-created ext4 files lack execute permission.
 
 Each run times a frozen Cargo development build and an unchanged rebuild.
-The measured driver library uses the Rust toolchain's COFF linker on both
-filesystems so its PDB writer is fixed by the toolchain. This selection
-is local to the benchmark. Both runs require the linked driver and its PDB
+Incremental compilation is off in every run because `rustc` rejects an
+incremental directory without file locking, which the WSL share cannot promise.
+The measured driver library uses the Rust toolchain's COFF linker in every
+run so its PDB writer is fixed by the toolchain. These selections
+are local to the benchmark. Every run requires the linked driver and its PDB
 in the same Cargo artifact record.
 Setup, signing, source staging and validation are outside the clock. The job
 leaves system caches in place and runs Driver Verifier on ext4win. The
-ext4/NTFS ratio compares elapsed time under these conditions. After unload,
-Linux checks ext4 integrity and the linked image digest. The job summary
+ratios compare elapsed time under these conditions. After unload,
+Linux checks ext4 integrity and the linked image digest. For the WSL run, Linux
+checks the image digest on its own mount. The job summary
 and `ext4-win-live-build-benchmark` artifact report the comparison only
 after successful readback and cleanup.
 
